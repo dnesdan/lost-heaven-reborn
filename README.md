@@ -13,7 +13,8 @@ playable; all six first-mission gates remain open.
   (no traffic, no scripts, pedestrians unanimated).
 - **Loads but does not play:** MISE01 intake loads 3,183 scene objects,
   293 actors, 39 scripts, the navigation and road graphs, runs GameInit's
-  prefix and the GameInitStart scripts, and disposes every owner. This
+  prefix and starts the mission scripts until the first command without a
+  reconstructed owner (`human_setproperty`), and disposes every owner. This
   happens only in headless probes; the windowed game does not run it yet.
 - **Host stand-ins, not original gameplay:** the MISE01 walk, the 8 s
   intro timer and "drive 150 m to complete" in the windowed menu path.

@@ -1620,7 +1620,7 @@ fn detector_inrange_out_of_range_register_still_advances() {
 }
 #[test]
 fn detector_inrange_ignores_base_programs() {
-    // Opcode 29 in a base program keeps the Remaining no-op advance: no scan,
+    // Opcode 29 in a base program has no case in the base Process switch: no scan,
     // no float store, and the shared tail zeroes the clock.
     let mut memory = Memory::default();
     let mut p = program(b"dim_flt 1\ndetector_inrange 0, 10", &mut memory);
@@ -1894,6 +1894,31 @@ fn dialogue_commands_without_effect_owners_refuse_to_advance() {
         assert_eq!(memory.events.len(), effects_before);
         let report = p.discard_runtime_host().unwrap();
         assert_eq!(report.human_talk_allocations, usize::from(opcode == 132));
+    }
+}
+#[test]
+fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
+    let cases: &[(&[u8], u32)] = &[
+        (b"autosavegame 1", 129),
+        (b"policemanager_on 0,1", 135),
+        (b"zatmyse 1", 234),
+    ];
+    for &(source, opcode) in cases {
+        let mut memory = Memory::default();
+        let mut p = program(source, &mut memory);
+        let progress = p.init_fresh_runtime(&mut memory).unwrap();
+        assert_eq!((progress.accepted, progress.errors), (1, 0), "{opcode}");
+        let result = p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory);
+        match result {
+            Err(RuntimeError::Scheduler(message)) => {
+                assert!(
+                    message.contains(&format!("UnsupportedCommand({opcode})")),
+                    "{message}"
+                );
+            }
+            other => panic!("expected unsupported opcode {opcode}, got {other:?}"),
+        }
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
     }
 }
 #[test]

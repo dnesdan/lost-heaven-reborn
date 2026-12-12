@@ -4327,17 +4327,24 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .map_err(RuntimeError::Lookup)?;
                 }
             }
-            29 | 36 | 45 | 68 | 101 | 102 | 103 | 106 | 122 | 129 | 135 | 136 | 181 | 187 | 234 => {
-                // Remaining MISE01 commands: detector_inrange (29),
-                // soundfade (36), recloadfull (45), loaddifferences (68),
-                // compareownerwithex (101), human_setproperty (102), human_getproperty (103),
-                // human_force_settocar (106), wingman_setindicator (122), autosavegame (129),
-                // policemanager_on/off (135/136), stream_create (181), stream_fadevol (187),
-                // zatmyse (234). Decode admitted via RemainingParameter;
-                // execution is a no-op advance for now (car, player etc remain stubs).
-                // Detector-vtable programs never reach this arm for 29: the
-                // C_detector::Process guard above runs the live INRANGE scan
-                // (GAME RVA 0x33d10, C_detector.cpp:205-227) instead.
+            29 => {
+                // detector_inrange in a base program: the base Process switch
+                // has no case for it, so the original falls through to the
+                // next command. Detector-vtable programs never reach this
+                // arm: the C_detector::Process guard above runs the live
+                // INRANGE scan (GAME RVA 0x33d10) instead.
+            }
+            36 | 45 | 68 | 101 | 102 | 103 | 106 | 122 | 129 | 135 | 136 | 181 | 187 | 234 => {
+                // Remaining MISE01 commands: soundfade (36), recloadfull (45),
+                // loaddifferences (68), compareownerwithex (101),
+                // human_setproperty (102), human_getproperty (103),
+                // human_force_settocar (106), wingman_setindicator (122),
+                // autosavegame (129), policemanager_on/off (135/136),
+                // stream_create (181), stream_fadevol (187), zatmyse (234).
+                // Their parameters decode, but their owners (car, player,
+                // police, streams) are not reconstructed, so execution stops
+                // here instead of advancing as a no-op success.
+                return Err(RuntimeError::UnsupportedCommand(opcode));
             }
             57 => {
                 // Original CMD_GETACTORSDIST (mafia-re 113b5b6
