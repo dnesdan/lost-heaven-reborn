@@ -88,6 +88,8 @@ pub struct LoadedFrame {
     /// Particle-emitter derived state (LS3DF RVAs 0x3cbb0-0x3eb30). Same
     /// carrier precedent as projector/mirror/shadow: no new FrameKind.
     pub(crate) emitor: Option<crate::frame_emitor::I3dEmitorState>,
+    /// An emission backend may hold links the arena cannot enumerate.
+    pub(crate) emitor_external_emission: bool,
     pub(crate) hr_bounds_error: Option<ModelError>,
     pub(crate) hr_world_bounds_error: Option<ModelError>,
     /// `I3D_visual::vis_bound_w` (+0x184), the cache `UpdateWBoundProc`
@@ -205,6 +207,7 @@ pub enum ModelError {
     MirrorFrameRequired(FrameKey),
     ShadowFrameRequired(FrameKey),
     EmitorFrameRequired(FrameKey),
+    EmitorCleanupUnavailable(FrameKey),
     Frame(FrameError),
     Camera(crate::frame_camera::CameraError),
     Area(crate::frame_area::AreaError),
@@ -570,6 +573,7 @@ impl ModelArena {
             mirror: None,
             shadow: None,
             emitor: None,
+            emitor_external_emission: false,
             hr_bounds_error: None,
             hr_world_bounds_error: None,
             visual_world_bound_cache: crate::mesh_bounds::MeshBoundVolume::CONSTRUCTOR,
@@ -2184,6 +2188,18 @@ impl ModelArena {
         .map_err(ModelError::LoadedVisual)
     }
     fn check_frame_destruction(&self, key: FrameKey) -> Result<(), ModelError> {
+        let frame = self.frame(key)?;
+        if frame.emitor.as_ref().is_some_and(|emitor| {
+            emitor.mesh.is_some()
+                || !emitor.elements.is_empty()
+                || frame.emitor_external_emission
+                || self
+                    .scenes
+                    .iter()
+                    .any(|scene| scene.tick_frames.contains(&key))
+        }) {
+            return Err(ModelError::EmitorCleanupUnavailable(key));
+        }
         if self.state(key)?.kind == FrameKind::Sound
             && self
                 .sound_frames
@@ -3399,7 +3415,9 @@ impl ModelArena {
         if self.graph.state(key)?.kind == FrameKind::Sector {
             self.destroy_sector_derived(crate::scene_ownership::SectorKey(key))?;
         }
-        if self.graph.state(key)?.kind == FrameKind::Model {
+        // An emitter uses the model transform carrier without owning a model.
+        // Preflight already checked for derived resources and registrations.
+        if self.graph.state(key)?.kind == FrameKind::Model && self.frames[i].emitor.is_none() {
             // Host guard for independently constructed ownership graphs. This
             // is an explicit availability bound, not a recovered native limit.
             if self.destruction_depth >= 64 {
@@ -3476,6 +3494,7 @@ impl ModelArena {
         self.frames[i].original_name_bytes = None;
         self.frames[i].dummy_bounds = None;
         self.frames[i].source = None;
+        self.frames[i].emitor = None;
         self.frames[i].user_data = crate::actor_frames::FrameUserData::Null;
         self.callbacks.remove_slot(key);
         self.sectors.retain(|sector| sector.key.frame() != key);

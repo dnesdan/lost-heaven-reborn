@@ -912,6 +912,12 @@ impl ModelArena {
         if let Some(mesh) = mesh {
             backend.release_mesh(mesh);
         }
+        // The destructor is the point where the native emitor drops every
+        // link to its emitted elements; the caller's `clear_element` and
+        // mesh backend have now retired what the emission backend handed
+        // out, so ordinary Release may retire the frame again.
+        let index = self.frame_index(key)?;
+        self.frames[index].emitor_external_emission = false;
         Ok(())
     }
 
@@ -1155,6 +1161,11 @@ impl ModelArena {
                         samples,
                         late_ms: late,
                     };
+                    // The callback can acquire external resources before
+                    // reporting failure. Until it returns arena-owned element
+                    // identities, ordinary Release cannot retire this frame.
+                    let index = self.frame_index(key)?;
+                    self.frames[index].emitor_external_emission = true;
                     backend.emit_particle(key, &input)?;
                     let state = self.emitor_state_mut(key)?;
                     state.emit_countdown = derived.emit_time;
@@ -1225,6 +1236,7 @@ mod tests {
         samples: Vec<f32>,
         ticks: Vec<(FrameKey, u32)>,
         tick_fail: bool,
+        emit_fail: bool,
         colors: std::collections::BTreeMap<u32, [f32; 3]>,
         next_id: u16,
         retained: Vec<EmitorMeshHandle>,
@@ -1281,7 +1293,11 @@ mod tests {
             // order (pos ×3, dir ×3, life, dir_period, rot, grow, emit).
             assert_eq!(i.samples.pos_jitter, [0.0; 3]);
             assert_eq!(i.samples.dir_jitter, [0.0; 3]);
-            Ok(())
+            if self.emit_fail {
+                Err(ModelError::AllocationOverflow)
+            } else {
+                Ok(())
+            }
         }
     }
     fn log() -> LogBackend {
@@ -1289,6 +1305,7 @@ mod tests {
             samples: vec![0.5; 32],
             ticks: Vec::new(),
             tick_fail: false,
+            emit_fail: false,
             colors: [(7u32, [0.25, 0.5, 0.75]), (8u32, [-1.0, 2.0, f32::NAN])]
                 .into_iter()
                 .collect(),
@@ -1555,6 +1572,10 @@ mod tests {
         arena.tick_emitor(key, 100, &mut backend).unwrap();
         assert_eq!(arena.emitor_emitted_count_of(key).unwrap(), 2);
         assert_eq!(arena.emitor_sector_of(key).unwrap(), Some(sector));
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
     }
 
     #[test]
@@ -1847,5 +1868,143 @@ mod tests {
         );
         arena.close_particle_visual(&mut backend);
         assert_eq!(backend.freed_orders.len(), 1);
+    }
+
+    #[test]
+    fn arena_release_retires_an_emitor_without_requiring_a_model() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        let key = arena.create_emitor_frame(&mut backend).unwrap();
+        arena.retain(key).unwrap();
+        arena.release(key).unwrap();
+        assert_eq!(arena.emitor_id_of(key), Ok(0));
+        assert_eq!(arena.live_frame_count(), 1);
+        arena.release(key).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+        assert_eq!(arena.release(key), Err(ModelError::UnknownFrame(key)));
+        let next = arena.create_emitor_frame(&mut backend).unwrap();
+        assert_ne!(next, key);
+        assert_eq!(arena.emitor_id_of(next), Ok(1));
+    }
+
+    #[test]
+    fn arena_release_preserves_emitor_resources_until_their_backend_cleans_up() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        let key = arena.create_emitor_frame(&mut backend).unwrap();
+        let mesh = EmitorMeshHandle(5);
+        let element = arena.create_model().unwrap().root();
+        arena
+            .emitor_set_mesh(key, Some(mesh), &mut backend)
+            .unwrap();
+
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
+        assert_eq!(arena.emitor_state(key).unwrap().mesh, Some(mesh));
+        assert_eq!(arena.frame(key).unwrap().references, 1);
+        assert!(backend.released.is_empty());
+
+        arena.emitor_set_mesh(key, None, &mut backend).unwrap();
+        arena.emitor_state_mut(key).unwrap().elements.push(element);
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
+        assert_eq!(arena.emitor_state(key).unwrap().elements, [element]);
+        assert_eq!(arena.frame(key).unwrap().references, 1);
+
+        let mut cleared = Vec::new();
+        arena
+            .destroy_emitor_derived(key, &mut backend, &mut |element| cleared.push(element))
+            .unwrap();
+        arena.release(key).unwrap();
+        assert_eq!(cleared, [element]);
+        assert_eq!(backend.released, [mesh]);
+        assert_eq!(arena.live_frame_count(), 1);
+    }
+
+    #[test]
+    fn arena_release_preserves_emitor_after_failed_external_emission() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        backend.samples = vec![0.0; 64];
+        backend.emit_fail = true;
+        let key = arena.create_emitor_frame(&mut backend).unwrap();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let sector = arena.scene(scene).unwrap().sectors[0];
+        arena.link_frame_base(key, Some(sector.frame()), 0).unwrap();
+        arena
+            .emitor_set_param(key, ParticleParam::MaxParticles as u32, 1, &mut backend)
+            .unwrap();
+        assert_eq!(
+            arena.tick_emitor(key, 100, &mut backend),
+            Err(ModelError::AllocationOverflow)
+        );
+        assert!(backend.order.contains(&"emit"));
+        assert!(arena.emitor_state(key).unwrap().elements.is_empty());
+
+        arena.emitor_reset(key).unwrap();
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
+        assert_eq!(arena.frame(key).unwrap().references, 1);
+    }
+
+    #[test]
+    fn arena_release_succeeds_after_successful_emission_and_destructor() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        backend.samples = vec![0.0; 64];
+        let key = arena.create_emitor_frame(&mut backend).unwrap();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let sector = arena.scene(scene).unwrap().sectors[0];
+        arena.link_frame_base(key, Some(sector.frame()), 0).unwrap();
+        arena
+            .emitor_set_param(key, ParticleParam::MaxParticles as u32, 1, &mut backend)
+            .unwrap();
+        arena.tick_emitor(key, 100, &mut backend).unwrap();
+        assert!(backend.order.contains(&"emit"));
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
+
+        let mut cleared = Vec::new();
+        arena
+            .destroy_emitor_derived(key, &mut backend, &mut |element| cleared.push(element))
+            .unwrap();
+        let live = arena.live_frame_count();
+        arena.release(key).unwrap();
+        assert_eq!(arena.live_frame_count(), live - 1);
+        assert_eq!(arena.release(key), Err(ModelError::UnknownFrame(key)));
+    }
+
+    #[test]
+    fn arena_release_refuses_to_leave_an_emitor_in_another_tick_list() {
+        let mut arena = ModelArena::default();
+        let key = arena.create_emitor_frame(&mut log()).unwrap();
+        let older = arena.construct_scene_owner_prefix().unwrap();
+        let newer = arena.construct_scene_owner_prefix().unwrap();
+        arena.scene_add_tick_frame(older, key).unwrap();
+        arena.scene_add_tick_frame(newer, key).unwrap();
+        arena.driver_delete_from_scene_tick_list(key);
+        assert_eq!(
+            arena.state(key).unwrap().flags & crate::scene_ownership::SCENE_TICK_FLAG,
+            0
+        );
+        assert!(arena.scene_tick_frames(newer).unwrap().is_empty());
+        assert_eq!(
+            arena.release(key),
+            Err(ModelError::EmitorCleanupUnavailable(key))
+        );
+        assert_eq!(arena.scene_tick_frames(older).unwrap(), [key]);
+        assert_eq!(arena.frame(key).unwrap().references, 1);
+
+        arena.driver_delete_from_scene_tick_list(key);
+        arena.release(key).unwrap();
+        assert!(arena.scene_tick_frames(older).unwrap().is_empty());
     }
 }
