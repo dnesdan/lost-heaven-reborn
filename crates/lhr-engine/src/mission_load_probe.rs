@@ -1483,6 +1483,38 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
         session.shadow_models_gate()
     )
     .unwrap();
+    let (shadow_temp, open_results) = session.shadow_models();
+    if session.shadow_models_gate() == Some(true) || !shadow_temp.is_empty() {
+        // One record per entry: its name with Open's result word.
+        let nofile = lhr_engine::scene_file_load::LoadStatus::NoFile.as_u32();
+        let opened: Vec<(String, u32)> = shadow_temp
+            .iter()
+            .zip(open_results)
+            .map(|(entry, &word)| {
+                let name = entry.name.as_deref().unwrap_or_default();
+                (String::from_utf8_lossy(name).into_owned(), word)
+            })
+            .collect();
+        let found = opened.iter().filter(|(_, word)| *word == 0).count();
+        let missing: Vec<&str> = opened
+            .iter()
+            .filter(|(_, word)| *word == nofile)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let other: Vec<String> = opened
+            .iter()
+            .filter(|(_, word)| *word != 0 && *word != nofile)
+            .map(|(name, word)| format!("{name}={word:#010x}"))
+            .collect();
+        writeln!(
+            report,
+            "Init AddShadowModel (shadow_temp over models\\*.6ds): entries={}; Open I3D_OK={found}, I3DERR_NOFILE={} {missing:?}, other={other:?}; shadow visuals live={}",
+            shadow_temp.len(),
+            missing.len(),
+            session.driver().shadow_visual_count()
+        )
+        .unwrap();
+    }
     let pump = session.host_message_pump();
     let counts = pump.counts();
     writeln!(

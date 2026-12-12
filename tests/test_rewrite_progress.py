@@ -517,11 +517,14 @@ class RewriteProgressTests(unittest.TestCase):
         # complete REA bodies + pin tests) and the anim cache
         # C_I3D_cache<I3D_animation_set>::Create 0x104f0 (contract; live
         # MISE01/Freeride wheel times over the installation Anims dir).
+        # C_game::AddShadowModel 0x1acfe0 stub replaced by the port
+        # (contract; same overlay count, one stub fewer; composed in Init
+        # ShadowModels over the session driver and installation).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 316 Game.exe
+        # STUB evidence) are reported apart from Implemented: 315 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 316)
-        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 316,
+        self.assertEqual(game["stubs"], 315)
+        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 315,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 532 - 2 - 2,
                          "differential-tier stubs no longer count as verified")

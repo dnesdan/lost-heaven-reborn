@@ -5494,7 +5494,7 @@
       "name": "LoadShadowImage",
       "symbol": "lhr_engine::scene_file_load::load_shadow_image",
       "tier": "contract",
-      "evidence": "mafia-re Load6ds path + parts/guard tests; tier contract (new-module wave-3 policy: contract regardless of bodies)"
+      "evidence": "mafia-re Load6ds path + parts/guard tests; mafia-re c894500 ls3df/I3D/load/load4ds.cpp:36-40,305-366; ShadowInfo read as three u16 counts (dtaRead 6 bytes, REA Ghidra body ev_75eed4698e6e882dc8d47748af925000a0ddb14c452101ae5cae053c72fec590), each header field checked right after its read; 38 opens of 37 distinct original .6ds files (deliveryS and deliverys resolve to the same file through the case-insensitive installation lookup); tier contract (new-module wave-3 policy: contract regardless of bodies)"
     },
     {
       "binary": "LS3DF.dll",
@@ -13141,8 +13141,7 @@
       "name": "C_game::AddShadowModel",
       "symbol": "lhr_engine::game_housekeeping::add_shadow_model",
       "tier": "contract",
-      "evidence": "STUB: frame owner deferred (GAME 0x5acfe0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/mission/game.cpp:3636-3650 (100% in docs/progress/Game.txt): driver CreateFrame(FRAME_SHADOW), Open(name, 0, NULL, NULL) with its result ignored, basename after the last backslash copied, shadow_temp push_back; composed in Init ShadowModels over the session driver/arena/installation (MISE01 and Freeride: 43 entries, 38 I3D_OK over 37 distinct files, 5 NOFILE; Init call order confirmed by a byte scan of GAME 0x5a12e5..0x5a14e9: 43 push imm32/mov ecx,esi/call 0x5acfe0 in table order) + rva_1acfe0 tests; tier contract (no Ghidra-body comparison)"
     },
     {
       "binary": "Game.exe",

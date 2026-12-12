@@ -142,6 +142,7 @@ pub enum MissionDiscardPhase {
     WorldStaging,
     GameDoneLists,
     Collision,
+    DoneInternShadows,
     Navigation,
     Roads,
     Cache(MissionCacheKind),
@@ -243,6 +244,11 @@ pub struct MissionOwnedCounts {
     /// Driver-owned `I3D_animation_set`s not yet deleted by their last
     /// `Release` (the anim cache's items included).
     pub animation_sets: usize,
+    /// `shadow_temp` entries `DoneIntern` has not released.
+    pub shadow_models: usize,
+    /// Shadow visuals (`I3D_shadow_visual`) not yet released by their
+    /// shadow's destructor.
+    pub shadow_visuals: usize,
 }
 
 #[derive(Debug)]
@@ -279,6 +285,8 @@ pub enum MissionDiscardCause {
         actors: usize,
     },
     RemainingOwners(Box<MissionOwnedCounts>),
+    /// `DoneIntern`'s `shadow_temp` release stopped on a host fault.
+    ShadowModels(String),
 }
 
 #[derive(Debug)]
@@ -413,6 +421,8 @@ impl MissionOwnedCounts {
             ai_pending_segments: segments
                 .map_or(0, |owner| usize::from(owner.pending_segment().is_some())),
             animation_sets: arena.animation_sets().live_count(),
+            shadow_models: game_lists.map_or(0, |lists| lists.shadow_temp.len()),
+            shadow_visuals: driver.shadow_visual_count(),
         })
     }
 }
@@ -557,8 +567,23 @@ pub struct MissionLoadSession {
     /// after a stop could repeat them: re-entry is refused, never replayed.
     hydrants_and_wheels_entered: bool,
     /// The `intern_load && anim_preload` gate `ShadowModels` read, once it
-    /// ran.
+    /// ran. Set on entry: a stop partway (a host fault, the 0.1 progress
+    /// `Present`) leaves the pushed shadows listed, so re-entry is refused
+    /// rather than pushing them again.
     shadow_models_gate: Option<bool>,
+    /// LS3DF's `loading` flag (the re-entry flag `LoadHierarchy` and
+    /// `LoadShadow` share), a DLL global natively; session-scoped here from
+    /// its process-start `false`, like `ls3df_loading_anim`. Only
+    /// `LoadShadow` reaches it: this session's model loads do not run
+    /// through `LoadHierarchy`'s guard.
+    ls3df_loading: bool,
+    /// `Open`'s ignored result word for each shadow `Init`'s
+    /// `AddShadowModel` pushed, index-aligned with `shadow_temp` (pushed and
+    /// truncated with it). Diagnostic only.
+    shadow_model_open_results: Vec<u32>,
+    /// A shadow frame `AddShadowModel` created but did not list before a
+    /// host stop; terminal disposal releases it after `shadow_temp`.
+    shadow_models_in_flight: Vec<crate::frame_transform::FrameKey>,
     /// `cbLoadScene`'s globals (`menuProgress` GAME 0x647b20, `last_bit`
     /// GAME 0x647b1c). Process globals natively; session-scoped here like
     /// the loading screen: each session starts from their zero/NULL
@@ -668,6 +693,68 @@ impl crate::game_housekeeping::SectorEnumFrames for SessionSectorFrames<'_> {
         // for the reinterpreted bits. Below a count of 2^31 every index the
         // walk passes is in range either way.
         self.arena.child_at(frame, index as i32)
+    }
+}
+
+/// The session owners `AddShadowModel` and `DoneIntern`'s `shadow_temp`
+/// release reach: the driver (`CreateFrame` and the shadow visuals' heap),
+/// the arena, and the installation behind `Open`'s `LoadShadow`. No shadow
+/// here ever gets a texture, so `Close` has none to release.
+struct SessionShadowModelOwners<'a> {
+    arena: &'a mut ModelArena,
+    driver: &'a mut DriverSceneOwner,
+    resources: &'a SceneResources,
+    scene: Option<SceneKey>,
+    installation: &'a lhr_assets::Installation,
+    loading: &'a mut bool,
+    pump: &'a mut crate::host_message_pump::HostMessagePump,
+}
+
+impl crate::game_housekeeping::ShadowModelOwners for SessionShadowModelOwners<'_> {
+    fn create_shadow_frame(&mut self) -> Result<crate::frame_transform::FrameKey, String> {
+        let scene = self
+            .scene
+            .ok_or("no mission Scene for the driver's CreateFrame")?;
+        self.driver
+            .create_shadow_frame(self.arena, self.resources, scene)
+            .map_err(|error| format!("{error:?}"))
+    }
+    fn open_shadow(
+        &mut self,
+        model: crate::frame_transform::FrameKey,
+        name: &[u8],
+        flags: u32,
+    ) -> Result<u32, String> {
+        crate::shadow_def_store::open_shadow_from_installation(
+            self.arena,
+            model,
+            name,
+            flags,
+            self.installation,
+            self.loading,
+            self.pump,
+            self.driver.shadow_visuals_mut(),
+        )
+    }
+    fn unlink_shadow(&mut self, model: crate::frame_transform::FrameKey) -> Result<(), String> {
+        self.arena
+            .link_shadow_frame(model, None, 0, self.driver.shadow_visuals_mut())
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+    fn close_shadow(&mut self, model: crate::frame_transform::FrameKey) -> Result<(), String> {
+        self.arena
+            .shadow_close(model, &mut crate::frame_shadow::UnownedShadowTextures)
+            .map_err(|error| format!("{error:?}"))
+    }
+    fn release_shadow(&mut self, model: crate::frame_transform::FrameKey) -> Result<(), String> {
+        self.arena
+            .release_shadow_frame(
+                model,
+                self.driver.shadow_visuals_mut(),
+                &mut crate::frame_shadow::UnownedShadowTextures,
+            )
+            .map_err(|error| format!("{error:?}"))
     }
 }
 
@@ -897,6 +984,9 @@ impl MissionLoadSession {
             host_message_pump: Default::default(),
             hydrants_and_wheels_entered: false,
             shadow_models_gate: None,
+            ls3df_loading: false,
+            shadow_model_open_results: Vec::new(),
+            shadow_models_in_flight: Vec::new(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
             public_physics_unknown_63d78c: Vec::new(),
@@ -2603,14 +2693,16 @@ impl MissionLoadSession {
         Ok(Some(end_time))
     }
 
-    /// `ShadowModels` in `Init` order (GAME 0x5a12cd-0x5a1544, game.cpp:
-    /// 422-512): with `intern_load` (+0x363c) and `anim_preload` (+0x2f9c)
-    /// both set, 43 `AddShadowModel` calls, whose owner is unported
-    /// ([`crate::game_housekeeping::add_shadow_model`] stops at the first);
-    /// then `shadow_items`/`car_shadow_items` are emptied and
+    /// `ShadowModels` in `Init` order (GAME 0x5a12cd-0x5a1544, mafia-re
+    /// c894500 game/mission/game.cpp:422-512): with `intern_load` (+0x363c)
+    /// and `anim_preload` (+0x2f9c) both set, the 43
+    /// [`crate::game_housekeeping::INIT_SHADOW_MODELS`] through
+    /// [`crate::game_housekeeping::add_shadow_model`] over the session
+    /// driver, arena and installation (a missing `.6ds` still pushes its
+    /// shadow); then `shadow_items`/`car_shadow_items` are emptied and
     /// `_show_progress_(0.1f)` (`push 0x3dcccccd`, call 0x5a3960) runs. As in
     /// `PlayerNavi`, without host presentation a live loading screen stops
-    /// at its `Present`, here after the clears.
+    /// at its `Present`, here after the clears. The step runs once.
     pub fn shadow_models_for_init(&mut self) -> Result<(), String> {
         self.shadow_models_for_init_presented(&mut |_| {
             Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
@@ -2626,15 +2718,59 @@ impl MissionLoadSession {
         ) -> Result<(), String>,
     ) -> Result<(), String> {
         self.game_init_admission()?;
+        if self.shadow_models_gate.is_some() {
+            return Err("ShadowModels already entered; no replay".into());
+        }
         let gate = self.game_inline.intern_load() && self.game_inline.anim_preload();
         self.shadow_models_gate = Some(gate);
         if gate {
-            crate::game_housekeeping::add_shadow_model("models\\ShadowManHIGH.i3d").map_err(
-                |error| format!("C_game::AddShadowModel(models\\ShadowManHIGH.i3d): {error:?}"),
-            )?;
+            for (_, name) in crate::game_housekeeping::INIT_SHADOW_MODELS {
+                self.add_shadow_model_for_init(name.as_bytes())
+                    .map_err(|error| format!("C_game::AddShadowModel({name}): {error}"))?;
+            }
         }
         self.game_lists.init_shadow_items_clear();
         self.show_progress_for_init(0.1, present)
+    }
+
+    /// One `AddShadowModel(name)` over the session's owners.
+    fn add_shadow_model_for_init(&mut self, name: &[u8]) -> Result<(), String> {
+        let scene = self
+            .scene()
+            .map_err(|error| format!("mission Scene owner: {error:?}"))?
+            .ok_or("no mission Scene for the driver's CreateFrame")?;
+        let mut owners = SessionShadowModelOwners {
+            arena: &mut self.arena,
+            driver: &mut self.driver,
+            resources: &self.resources,
+            scene: Some(scene),
+            installation: &self.installation,
+            loading: &mut self.ls3df_loading,
+            pump: &mut self.host_message_pump,
+        };
+        match crate::game_housekeeping::add_shadow_model(
+            &mut self.game_lists.shadow_temp,
+            name,
+            &mut owners,
+        ) {
+            Ok(opened) => {
+                self.shadow_model_open_results.push(opened);
+                Ok(())
+            }
+            Err(failure) => {
+                self.shadow_models_in_flight.extend(failure.in_flight);
+                Err(failure.detail)
+            }
+        }
+    }
+
+    /// `shadow_temp` with `Open`'s ignored result word for each entry
+    /// `Init` pushed.
+    pub fn shadow_models(&self) -> (&[crate::game_housekeeping::ShadowTemplateEntry], &[u32]) {
+        (
+            &self.game_lists.shadow_temp,
+            &self.shadow_model_open_results,
+        )
     }
 
     /// Selects what `IGraph::ProcessWinMessages` means for the presentation
@@ -3297,6 +3433,15 @@ impl MissionLoadSession {
         // while the scene is still open; their keys name its sectors.
         self.vehicle_sectors.clear_sound_sectors();
         self.vehicle_sectors.clear_light_sectors();
+        // `DoneIntern`'s `shadow_temp` release follows its light-sector
+        // clear, before the scene closes (mafia-re c894500
+        // game/mission/Mission.cpp:524-525 runs `Done`, then `DoneIntern`). Natively `DoneIntern` returns early unless
+        // `intern_loaded`, which only the end of `Init` sets; terminal
+        // disposal releases the shadows of an interrupted `Init` too, which
+        // natively stay until process exit.
+        self.discard.phase = MissionDiscardPhase::DoneInternShadows;
+        self.release_shadow_models_for_disposal()
+            .map_err(MissionDiscardCause::ShadowModels)?;
         self.discard.phase = MissionDiscardPhase::Navigation;
         self.navigation
             .destroy()
@@ -3395,6 +3540,34 @@ impl MissionLoadSession {
         self.startup_patches
             .unload_after_sources()
             .map_err(MissionDiscardCause::StartupPatches)?;
+        Ok(())
+    }
+
+    fn release_shadow_models_for_disposal(&mut self) -> Result<(), String> {
+        let scene = self.scene().ok().flatten();
+        let mut owners = SessionShadowModelOwners {
+            arena: &mut self.arena,
+            driver: &mut self.driver,
+            resources: &self.resources,
+            scene,
+            installation: &self.installation,
+            loading: &mut self.ls3df_loading,
+            pump: &mut self.host_message_pump,
+        };
+        let released = crate::game_housekeeping::done_intern_release_shadow_models(
+            &mut self.game_lists.shadow_temp,
+            &mut owners,
+        );
+        // The diagnostic results stay aligned with the entries still listed
+        // (entries leave from the back).
+        self.shadow_model_open_results
+            .truncate(self.game_lists.shadow_temp.len());
+        released?;
+        while let Some(&frame) = self.shadow_models_in_flight.last() {
+            crate::game_housekeeping::ShadowModelOwners::release_shadow(&mut owners, frame)
+                .map_err(|error| format!("in-flight shadow Release: {error}"))?;
+            self.shadow_models_in_flight.pop();
+        }
         Ok(())
     }
 

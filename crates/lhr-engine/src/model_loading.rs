@@ -206,6 +206,15 @@ pub enum ModelError {
     DummyFrameRequired(FrameKey),
     MirrorFrameRequired(FrameKey),
     ShadowFrameRequired(FrameKey),
+    /// A live `I3D_shadow` reached the general Release: its destructor
+    /// (LS3DF 0x50b90) needs the shadow's visual and texture owners, which
+    /// [`ModelArena::release_shadow_frame`] carries. Refused before any
+    /// effect.
+    ShadowReleaseRequiresBackends(FrameKey),
+    /// A shadow's `Close` reached `texture->Release()` with no owner of the
+    /// shadow texture here (only the unported render-time texture creation
+    /// makes one).
+    ShadowTextureOwnerUnavailable(crate::visual_resources::TextureKey),
     EmitorFrameRequired(FrameKey),
     EmitorCleanupUnavailable(FrameKey),
     /// An emitter mesh slot changed with no loaded visual-resource owner to
@@ -2211,6 +2220,14 @@ impl ModelArena {
     /// `destroy_emitor_derived`; the native destructor that does this inside
     /// Release is not composed, so such frames stay alive until then.
     fn check_frame_destruction(&self, key: FrameKey) -> Result<(), ModelError> {
+        if self.frame(key)?.shadow.is_some() {
+            return Err(ModelError::ShadowReleaseRequiresBackends(key));
+        }
+        self.check_frame_destruction_base(key)
+    }
+    /// [`Self::check_frame_destruction`] without the live-shadow guard: the
+    /// preflight `release_shadow_frame` runs before the shadow destructor.
+    pub(crate) fn check_frame_destruction_base(&self, key: FrameKey) -> Result<(), ModelError> {
         let frame = self.frame(key)?;
         if frame.emitor.as_ref().is_some_and(|emitor| {
             emitor.mesh.is_some()
@@ -3393,31 +3410,48 @@ impl ModelArena {
         self.duplicate_frame(dst, src)
     }
     pub(crate) fn release_inner(&mut self, key: FrameKey) -> Result<(), ModelError> {
+        self.release_inner_after_derived(key, false)
+    }
+    /// The Release body; `shadow_derived_done` marks a shadow carrier whose
+    /// derived destructor [`ModelArena::release_shadow_frame`] already ran,
+    /// so only the base frame tail remains (it is not a model to close).
+    /// The owner membership the base destructor removes, checked before any
+    /// Release effect.
+    pub(crate) fn release_owner_position(
+        &self,
+        key: FrameKey,
+    ) -> Result<Option<(crate::scene_ownership::FrameOwner, usize)>, ModelError> {
+        let Some(owner) = self.frame(key)?.owner else {
+            return Ok(None);
+        };
+        self.check_owner_available(owner)?;
+        let position = self
+            .owner_frames(owner)?
+            .iter()
+            .position(|&k| k == key)
+            .ok_or_else(|| match owner {
+                crate::scene_ownership::FrameOwner::Model(model) => {
+                    ModelError::FrameNotOwned { model, frame: key }
+                }
+                crate::scene_ownership::FrameOwner::Scene(scene) => {
+                    crate::scene_ownership::SceneOwnerError::FrameNotOwned { scene, frame: key }
+                        .into()
+                }
+            })?;
+        Ok(Some((owner, position)))
+    }
+    pub(crate) fn release_inner_after_derived(
+        &mut self,
+        key: FrameKey,
+        shadow_derived_done: bool,
+    ) -> Result<(), ModelError> {
         let i = self.frame_index(key)?;
         if self.frames[i].references > 1 {
             self.frames[i].references -= 1;
             return Ok(());
         }
         self.check_frame_destruction(key)?;
-        let owner_position = if let Some(owner) = self.frames[i].owner {
-            self.check_owner_available(owner)?;
-            let position = self
-                .owner_frames(owner)?
-                .iter()
-                .position(|&k| k == key)
-                .ok_or_else(|| match owner {
-                    crate::scene_ownership::FrameOwner::Model(model) => {
-                        ModelError::FrameNotOwned { model, frame: key }
-                    }
-                    crate::scene_ownership::FrameOwner::Scene(scene) => {
-                        crate::scene_ownership::SceneOwnerError::FrameNotOwned { scene, frame: key }
-                            .into()
-                    }
-                })?;
-            Some((owner, position))
-        } else {
-            None
-        };
+        let owner_position = self.release_owner_position(key)?;
         if self.graph.state(key)?.kind == FrameKind::Camera {
             self.destroy_camera_derived(self.camera_key(key)?)?;
         }
@@ -3440,7 +3474,10 @@ impl ModelArena {
         }
         // An emitter uses the model transform carrier without owning a model.
         // Preflight already checked for derived resources and registrations.
-        if self.graph.state(key)?.kind == FrameKind::Model && self.frames[i].emitor.is_none() {
+        if self.graph.state(key)?.kind == FrameKind::Model
+            && self.frames[i].emitor.is_none()
+            && !shadow_derived_done
+        {
             // Host guard for independently constructed ownership graphs. This
             // is an explicit availability bound, not a recovered native limit.
             if self.destruction_depth >= 64 {

@@ -56,8 +56,9 @@ pub enum InitStep {
     /// clear, then the steering wheels' animation times through the anim
     /// cache (game.cpp:400-420).
     HydrantsAndWheels,
-    /// Shadow-model preload (`intern_load && anim_preload`), shadow-item
-    /// clears, progress 0.1 (game.cpp:421-512).
+    /// Shadow-model preload (`intern_load && anim_preload`: the 43
+    /// `AddShadowModel` calls), shadow-item clears, progress 0.1
+    /// (game.cpp:421-512).
     ShadowModels,
     /// Player select (last non-cutscene `ACTOR_PLAYER`), radar cars,
     /// camera-behind-player, traffic visibility, door resets.
@@ -298,10 +299,12 @@ where
 /// `driver_men` clear and both steering-wheel times read through the anim
 /// cache's `Create` over the installation (each `LoadAnimation` pumping
 /// `ProcessWinMessages` once through the session's selected host message
-/// pump), and the `ShadowModels` gate with the shadow-item clears and the 0.1
-/// progress mark (presented like `PlayerNavi`'s). Listed hydrants or using
-/// objects, an unselected pump mode and a set gate (the `AddShadowModel`
-/// owner is unported) stop explicitly. The
+/// pump), and `ShadowModels`: with its gate set, the 43 `AddShadowModel`
+/// shadows created through the session driver and opened from the
+/// installation's `.6ds` files (a missing file keeps an empty shadow), then
+/// the shadow-item clears and the 0.1 progress mark (presented like
+/// `PlayerNavi`'s). Listed hydrants or using objects and an unselected pump
+/// mode stop explicitly. The
 /// `MarkInitialized` step owns its flag write. The driver stops at the first
 /// unowned step, reports its name and preserves earlier effects.
 /// Actor `GameInit` and rendering never run here. This is the owned

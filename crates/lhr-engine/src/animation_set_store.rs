@@ -182,31 +182,58 @@ pub fn animation_set_data_from_image(image: &[u8]) -> Result<AnimationSetData, O
     })
 }
 
-/// `dtaOpen`/`dtaRead`/`dtaClose` over the installation for the 5DS loader.
-/// One open handle at a time, as `LoadAnimation5ds` uses. A host read error
-/// is kept for the caller and never becomes `I3DERR_NOFILE`. A short read is
-/// refused too: native `LoadAnimation5ds` ignores `dtaRead`'s count and goes
-/// on with stale buffer bytes (mafia-re c894500
-/// ls3df/I3D/load/Load5ds.cpp:22-49), which no host result reproduces, so the
-/// loader's `FILECORRUPTED` for it never reaches the anim cache's
-/// release-and-return branch. `ProcessWinMessages` goes to the session's
-/// [`HostMessagePump`]; `dtaDelete`, the deadlock wait's clock and progress
-/// reports are not owned here and are kept as refusals.
-struct InstallationAnimationFiles<'a> {
+/// `dtaOpen`/`dtaRead`/`dtaClose` over the installation for LS3DF's file
+/// loaders (`LoadAnimation5ds` here, `LoadShadowImage` in
+/// [`crate::shadow_def_store`]). One open handle at a time, as each image
+/// loader uses. A host read error is kept for the caller and never becomes
+/// `I3DERR_NOFILE`. A short read is refused too: the native image loaders
+/// ignore `dtaRead`'s count and go on with stale buffer bytes (mafia-re
+/// c894500 ls3df/I3D/load/Load5ds.cpp:22-49, load4ds.cpp:305-365), which no
+/// host result reproduces, so the loaders' `FILECORRUPTED` for it never
+/// reaches a caller's result branch. `ProcessWinMessages` goes to the
+/// session's [`HostMessagePump`]; `dtaDelete`, the deadlock wait's clock and
+/// progress reports are not owned here and are kept as refusals.
+pub(crate) struct InstallationLoadFiles<'a> {
     installation: &'a lhr_assets::Installation,
     pump: &'a mut HostMessagePump,
+    /// The guarded entry (`LoadAnimation`, `LoadShadow`) and its image
+    /// loader, named in refusals.
+    loader: &'static str,
+    image_loader: &'static str,
     open: Option<(Vec<u8>, usize)>,
     host_error: Option<String>,
     clock_reads: u32,
 }
 
-impl InstallationAnimationFiles<'_> {
-    fn refuse(&mut self, what: String) {
+impl<'a> InstallationLoadFiles<'a> {
+    pub(crate) fn new(
+        installation: &'a lhr_assets::Installation,
+        pump: &'a mut HostMessagePump,
+        loader: &'static str,
+        image_loader: &'static str,
+    ) -> Self {
+        Self {
+            installation,
+            pump,
+            loader,
+            image_loader,
+            open: None,
+            host_error: None,
+            clock_reads: 0,
+        }
+    }
+
+    pub(crate) fn refuse(&mut self, what: String) {
         self.host_error.get_or_insert(what);
+    }
+
+    /// The first host fault met, which no HRESULT stands in for.
+    pub(crate) fn take_host_error(&mut self) -> Option<String> {
+        self.host_error.take()
     }
 }
 
-impl LoadFileBackend for InstallationAnimationFiles<'_> {
+impl LoadFileBackend for InstallationLoadFiles<'_> {
     fn open(&mut self, name: &str) -> i32 {
         match self.installation.read_optional_original_path(name) {
             Ok(Some(bytes)) => {
@@ -227,8 +254,9 @@ impl LoadFileBackend for InstallationAnimationFiles<'_> {
         *at = end;
         if out.len() != n {
             self.refuse(format!(
-                "dtaRead short read ({} of {n} bytes); native LoadAnimation5ds ignores the count",
-                out.len()
+                "dtaRead short read ({} of {n} bytes); native {} ignores the count",
+                out.len(),
+                self.image_loader
             ));
         }
         Some(out)
@@ -244,7 +272,10 @@ impl LoadFileBackend for InstallationAnimationFiles<'_> {
     /// Refused; the two reads it returns (0, then `u32::MAX`) only end the
     /// wait loop so the refusal surfaces instead of spinning.
     fn now_ms(&mut self) -> u32 {
-        self.refuse("LoadAnimation deadlock wait (timeGetTime) is not owned".into());
+        self.refuse(format!(
+            "{} deadlock wait (timeGetTime) is not owned",
+            self.loader
+        ));
         self.clock_reads += 1;
         if self.clock_reads == 1 {
             0
@@ -258,14 +289,14 @@ impl LoadFileBackend for InstallationAnimationFiles<'_> {
         }
     }
     fn progress(&mut self, _id: u32, _bits: u32, _step: u32) {
-        self.refuse("LoadAnimation progress callback is not owned".into());
+        self.refuse(format!("{} progress callback is not owned", self.loader));
     }
     /// The loaders' `dbgPrintf`s: debugger output only.
     fn log(&mut self, _msg: &'static str) {}
 }
 
 struct InstallationAnimationLoad<'a, 'b> {
-    files: InstallationAnimationFiles<'a>,
+    files: InstallationLoadFiles<'a>,
     loading_anim: &'b mut bool,
     image: Option<Vec<u8>>,
     relocation: Option<OpenError>,
@@ -324,19 +355,13 @@ pub fn open_animation_set_from_installation(
     pump: &mut HostMessagePump,
 ) -> Result<i32, String> {
     let mut backend = InstallationAnimationLoad {
-        files: InstallationAnimationFiles {
-            installation,
-            pump,
-            open: None,
-            host_error: None,
-            clock_reads: 0,
-        },
+        files: InstallationLoadFiles::new(installation, pump, "LoadAnimation", "LoadAnimation5ds"),
         loading_anim,
         image: None,
         relocation: None,
     };
     let result = open_animation_set(set, file.as_bytes(), flags, &mut backend);
-    if let Some(error) = backend.files.host_error {
+    if let Some(error) = backend.files.take_host_error() {
         return Err(format!("I3D_animation_set::Open {file}: {error}"));
     }
     match result {

@@ -334,7 +334,7 @@ pub fn load_shadow(
     busy: &mut bool,
     file: &str,
     def_present: bool,
-    image: &dyn Fn(&mut dyn LoadFileBackend, &str) -> LoadStatus,
+    image: &mut dyn FnMut(&mut dyn LoadFileBackend, &str) -> LoadStatus,
 ) -> LoadStatus {
     if !def_present || file.is_empty() {
         return LoadStatus::InvalidParams;
@@ -361,9 +361,13 @@ pub fn load_shadow(
 
 /// F8 0x61450 LoadShadowImage (827B/282insn/39BB). Order: null→
 /// INVALIDPARAMS; open<0→NOFILE; "6DS\\0"; u16==2; timestamp; ShadowInfo
-/// (u32×3); verts (S_vector f32×3); faces u16; parts: (u32 nv, u32 nf) + u8
-/// len + `new char[len+1]` + bytes + NUL. Callee 0x10061790 = per-part store
-/// (backend `push_part` contract).
+/// (u16×3: verts, indices, parts — the body's `dtaRead(h, &ShadowInfo, 6)`
+/// into three ushort globals at 0x101c3be8/ea/ec, REA Ghidra body
+/// ev_75eed4698e6e882dc8d47748af925000a0ddb14c452101ae5cae053c72fec590;
+/// mafia-re c894500 ls3df/I3D/load/load4ds.cpp:36-40); verts (S_vector
+/// f32×3); faces u16; parts: (u32 nv, u32 nf), u8 len, `new char[len+1]`,
+/// bytes and NUL. Callee 0x10061790 = per-part store (backend `push_part`
+/// contract).
 pub fn load_shadow_image(
     b: &mut dyn LoadFileBackend,
     sink: &mut dyn ShadowGeometrySink,
@@ -382,12 +386,12 @@ pub fn load_shadow_image(
             .filter(|v| v.len() == n)
             .ok_or(LoadStatus::FileCorrupted)
     };
-    let id = take(4);
-    let v = take(2);
-    let ft = take(8);
-    let (id, v, ft) = match (id, v, ft) {
-        (Ok(a), Ok(b_), Ok(c)) => (a, b_, c),
-        _ => {
+    // Each header field is checked right after its read, as natively: a
+    // wrong id closes before the version is read, a wrong version before
+    // the timestamp.
+    let id = match take(4) {
+        Ok(x) => x,
+        Err(_) => {
             b.close(h);
             return LoadStatus::FileCorrupted;
         }
@@ -396,10 +400,24 @@ pub fn load_shadow_image(
         b.close(h);
         return LoadStatus::FileCorrupted;
     }
+    let v = match take(2) {
+        Ok(x) => x,
+        Err(_) => {
+            b.close(h);
+            return LoadStatus::FileCorrupted;
+        }
+    };
     if u16::from_le_bytes([v[0], v[1]]) != I3D_6DS_VERSION {
         b.close(h);
         return LoadStatus::BadVersion;
     }
+    let ft = match take(8) {
+        Ok(x) => x,
+        Err(_) => {
+            b.close(h);
+            return LoadStatus::FileCorrupted;
+        }
+    };
     if let Some(t) = time {
         let f = [
             u32::from_le_bytes([ft[0], ft[1], ft[2], ft[3]]),
@@ -410,7 +428,7 @@ pub fn load_shadow_image(
             return LoadStatus::BadTimestamp;
         }
     }
-    let si = match take(12) {
+    let si = match take(6) {
         Ok(x) => x,
         Err(_) => {
             b.close(h);
@@ -418,9 +436,9 @@ pub fn load_shadow_image(
         }
     };
     let (nv, ni, np) = (
-        u32::from_le_bytes([si[0], si[1], si[2], si[3]]) as usize,
-        u32::from_le_bytes([si[4], si[5], si[6], si[7]]) as usize,
-        u32::from_le_bytes([si[8], si[9], si[10], si[11]]) as usize,
+        usize::from(u16::from_le_bytes([si[0], si[1]])),
+        usize::from(u16::from_le_bytes([si[2], si[3]])),
+        usize::from(u16::from_le_bytes([si[4], si[5]])),
     );
     sink.reserve_verts(nv);
     for _ in 0..nv {
@@ -940,10 +958,10 @@ mod scene_file_load_tests {
                 self.parts.push((a, b, n));
             }
         }
+        // ShadowInfo is three u16 counts (1 vert, 1 index, 1 part).
         let mut file = vec![
-            b'6', b'D', b'S', 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
-            0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 7, 0, 4, 0, 0, 0, 5, 0, 0, 0, 3, b'a', b'b',
-            b'c',
+            b'6', b'D', b'S', 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 128, 63, 0,
+            0, 0, 64, 0, 0, 64, 64, 7, 0, 4, 0, 0, 0, 5, 0, 0, 0, 3, b'a', b'b', b'c',
         ];
         file.push(0xCC);
         let mut b = MemBackend::with(&[("s.6ds", file)]);
@@ -1043,11 +1061,11 @@ mod scene_file_load_tests {
         let mut b = MemBackend::with(&[]);
         let mut busy = false;
         assert_eq!(
-            load_shadow(&mut b, &mut busy, "", false, &|_, _| LoadStatus::Ok),
+            load_shadow(&mut b, &mut busy, "", false, &mut |_, _| LoadStatus::Ok),
             LoadStatus::InvalidParams
         );
         assert_eq!(
-            load_shadow(&mut b, &mut busy, "sh.4ds", true, &|_, _| {
+            load_shadow(&mut b, &mut busy, "sh.4ds", true, &mut |_, _| {
                 LoadStatus::BadVersion
             }),
             LoadStatus::BadVersion
@@ -1058,7 +1076,9 @@ mod scene_file_load_tests {
         // path (only the deadlock wait does).
         let mut b = MemBackend::with(&[]);
         assert_eq!(
-            load_shadow(&mut b, &mut busy, "sh.4ds", true, &|_, _| LoadStatus::Ok),
+            load_shadow(&mut b, &mut busy, "sh.4ds", true, &mut |_, _| {
+                LoadStatus::Ok
+            }),
             LoadStatus::Ok
         );
         assert!(!b.events.iter().any(|e| e == "pump"), "{:?}", b.events);

@@ -22,6 +22,8 @@
 //! - `SaveGame*` (GAME region near `game.h:612`) needs the save-game owner.
 #![forbid(unsafe_code)]
 
+use crate::frame_transform::FrameKey;
+
 #[path = "game_clock.rs"]
 mod game_clock;
 pub use game_clock::{GameClock, GameClockSource};
@@ -2140,26 +2142,167 @@ pub fn clear_temporary_actors(
     temporary.clear();
 }
 
-/// STUB: GAME RVA 0x1acfe0, VA 0x5acfe0 (`game.cpp:2874-2888`,
-/// `C_game::AddShadowModel`): creates a `FRAME_SHADOW` frame through the
-/// render driver, opens the named shadow model and pushes the basename copy.
-/// The driver and frame owners are DEFERRED; explicit unsupported boundary.
+/// FUNCTION: GAME RVA 0x1acfe0, VA 0x5acfe0 (`C_game::AddShadowModel`,
+/// mafia-re c894500 game/mission/game.cpp:3636-3650, 100% there).
 pub const ADD_SHADOW_MODEL_ENTRY: u32 = 0x5acfe0;
 
-/// Original `C_game::AddShadowModel` stub: always reports the boundary
-/// instead of inventing driver/frame ownership.
-pub fn add_shadow_model(_name: &str) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_SHADOW_MODEL_ENTRY,
-    })
+/// The 43 `AddShadowModel` names `C_game::Init` loads when `intern_load` and
+/// `anim_preload` are both set, in call order, with the Game.exe VA of each
+/// pushed string (mafia-re c894500 game/mission/game.cpp:424-509; every
+/// string checked against the Game.exe bytes at its VA). That `Init` scores
+/// 76.81% there, so the order was confirmed on the binary: a byte scan of
+/// GAME 0x5a12e5..0x5a14e9 finds exactly 43 `push imm32; mov ecx, esi;
+/// call 0x5acfe0` sequences (the last push at 0x5a14dd) whose immediates are
+/// this table's VAs in this order.
+pub const INIT_SHADOW_MODELS: [(u32, &str); 43] = [
+    (0x63769c, "models\\ShadowManHIGH.i3d"),
+    (0x637680, "models\\ShadowGirlHIGH.i3d"),
+    (0x637668, "models\\ShadowMan.i3d"),
+    (0x637650, "models\\ShadowGirl.i3d"),
+    (0x63763c, "models\\alfaS.i3d"),
+    (0x637624, "models\\buick_coupS.i3d"),
+    (0x63760c, "models\\car_shadow.i3d"),
+    (0x6375f4, "models\\deliveryS.i3d"),
+    (0x6375dc, "models\\fordAcabS.i3d"),
+    (0x6375c4, "models\\fordAtudS.i3d"),
+    (0x6375ac, "models\\fordor_bigS.i3d"),
+    (0x637598, "models\\fordorS.i3d"),
+    (0x637580, "models\\fordTrunS.i3d"),
+    (0x63756c, "models\\hudCoupS.i3d"),
+    (0x637554, "models\\chryslerS.i3d"),
+    (0x637540, "models\\mercedS.i3d"),
+    (0x63752c, "models\\phantomS.i3d"),
+    (0x637518, "models\\pickupS.i3d"),
+    (0x637504, "models\\pierceS.i3d"),
+    (0x6374f0, "models\\truckAS.i3d"),
+    (0x6374dc, "models\\truckBS.i3d"),
+    (0x6374c8, "models\\bugattiS.i3d"),
+    (0x6374ac, "models\\duesenRacingS.i3d"),
+    (0x637498, "models\\milerS.i3d"),
+    (0x637484, "models\\Fv8SHDW.i3d"),
+    (0x637470, "models\\xedosS.i3d"),
+    (0x63745c, "models\\broukS.i3d"),
+    (0x637448, "models\\toyotaS.i3d"),
+    (0x637430, "models\\cord_sedanhs.i3d"),
+    (0x637418, "models\\flamer00s.i3d"),
+    (0x637400, "models\\fordapicks.i3d"),
+    (0x6373ec, "models\\fordthd.i3d"),
+    (0x6373d4, "models\\fordtrons.i3d"),
+    (0x6373bc, "models\\hotrodp2s.i3d"),
+    (0x6373a4, "models\\hotrodp3s.i3d"),
+    (0x63738c, "models\\hotrodp4s.i3d"),
+    (0x637374, "models\\hotrodp5s.i3d"),
+    (0x637358, "models\\chevroletm6hs.i3d"),
+    (0x637340, "models\\hotrodp6sh.i3d"),
+    (0x637328, "models\\deliverys.i3d"),
+    (0x637314, "models\\thunders.i3d"),
+    (0x637300, "models\\fordths.i3d"),
+    (0x6372e8, "models\\hotrodp6s.i3d"),
+];
+
+/// The owners `AddShadowModel` and `DoneIntern`'s `shadow_temp` release
+/// reach through the shadow's interface. `Err` is a host stop; the native
+/// calls cannot fail.
+pub trait ShadowModelOwners {
+    /// `driver->CreateFrame(FRAME_SHADOW)` (LS3DF 0x193e0, type 0xf).
+    fn create_shadow_frame(&mut self) -> Result<FrameKey, String>;
+    /// `shadow->Open(name, flags, NULL, NULL)` (LS3DF 0x515e0): the native
+    /// result word.
+    fn open_shadow(&mut self, model: FrameKey, name: &[u8], flags: u32) -> Result<u32, String>;
+    /// `shadow->LinkTo(NULL, 0)` (vtable +0x2c, LS3DF 0x513d0).
+    fn unlink_shadow(&mut self, model: FrameKey) -> Result<(), String>;
+    /// `shadow->Close()` (vtable +0x54, LS3DF 0x514e0).
+    fn close_shadow(&mut self, model: FrameKey) -> Result<(), String>;
+    /// `shadow->Release()` (vtable +0x0, LS3DF 0x1aae0).
+    fn release_shadow(&mut self, model: FrameKey) -> Result<(), String>;
 }
 
-/// Shadow-model template entry (`S_shadow_temp`): only the compared `name`
-/// (`None` is the native NULL) participates here; the `I3D_shadow` model stays
-/// with the scene owner.
+/// A host stop inside [`add_shadow_model`]: the frame created before it, if
+/// any, is not in `shadow_temp` and stays live for its holder to release.
+#[derive(Debug, Eq, PartialEq)]
+pub struct AddShadowModelFailure {
+    pub in_flight: Option<FrameKey>,
+    pub detail: String,
+}
+
+/// `C_game::AddShadowModel` (GAME 0x5acfe0): a shadow frame from the
+/// driver, `Open(name, 0, NULL, NULL)` with its result ignored (a missing
+/// file keeps the shadow with an empty definition and still pushes it),
+/// then the name after the last `\` (the whole name without one) copied into
+/// a new buffer, and the entry pushed to `shadow_temp`. Returns `Open`'s
+/// ignored result word for diagnostics only.
+pub fn add_shadow_model(
+    shadow_temp: &mut Vec<ShadowTemplateEntry>,
+    name: &[u8],
+    owners: &mut impl ShadowModelOwners,
+) -> Result<u32, AddShadowModelFailure> {
+    let model = owners
+        .create_shadow_frame()
+        .map_err(|detail| AddShadowModelFailure {
+            in_flight: None,
+            detail: format!("CreateFrame(FRAME_SHADOW): {detail}"),
+        })?;
+    let failure = |detail: String| AddShadowModelFailure {
+        in_flight: Some(model),
+        detail,
+    };
+    let opened = owners.open_shadow(model, name, 0).map_err(failure)?;
+    let file = match name.iter().rposition(|&byte| byte == b'\\') {
+        Some(slash) => &name[slash + 1..],
+        None => name,
+    };
+    // `new char[strlen(file) + 1]`: the host bytes carry no NUL terminator.
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(file.len())
+        .map_err(|_| failure("new char[strlen(file) + 1] failed".into()))?;
+    copy.extend_from_slice(file);
+    shadow_temp
+        .try_reserve(1)
+        .map_err(|_| failure("shadow_temp.push_back allocation failed".into()))?;
+    shadow_temp.push(ShadowTemplateEntry {
+        model,
+        name: Some(copy),
+    });
+    Ok(opened)
+}
+
+/// The `shadow_temp` release of `C_game::DoneIntern` (GAME 0x5a4d20;
+/// mafia-re c894500 game/mission/game.cpp:1455-1467, confirmed on the REA
+/// Ghidra body ev_b83683dc9061b92a2fd0c59b55c841a087ad6e4d7e4cb7f0c0ab5c06a606f65d
+/// because that reference scores 93.31%): from the last entry,
+/// `LinkTo(NULL, 0)` (vtable +0x2c), `Close` (+0x54), `Release` (+0x0) and
+/// the name's `delete[]`, then `clear()`. An entry leaves the list once its
+/// `Release` returns, so a host stop keeps exactly the entries whose frames
+/// are still live. Working name for one span of `DoneIntern`; no function
+/// credit.
+pub fn done_intern_release_shadow_models(
+    shadow_temp: &mut Vec<ShadowTemplateEntry>,
+    owners: &mut impl ShadowModelOwners,
+) -> Result<(), String> {
+    while let Some(entry) = shadow_temp.last() {
+        let model = entry.model;
+        owners
+            .unlink_shadow(model)
+            .map_err(|error| format!("shadow_temp LinkTo(NULL, 0): {error}"))?;
+        owners
+            .close_shadow(model)
+            .map_err(|error| format!("shadow_temp Close: {error}"))?;
+        owners
+            .release_shadow(model)
+            .map_err(|error| format!("shadow_temp Release: {error}"))?;
+        shadow_temp.pop();
+    }
+    Ok(())
+}
+
+/// One `S_shadow_temp` (mafia-re c894500 game/mission/game.h:223-228; member
+/// names are mafia-re's): the driver-created shadow opened from a file and
+/// the file's name without its path (`None` is the native NULL, which only
+/// `DoneIntern`'s delete stores). `SetupShadow` duplicates from these.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShadowTemplateEntry {
-    pub name: Option<String>,
+    pub model: FrameKey,
+    pub name: Option<Vec<u8>>,
 }
 
 /// Selected duplicate source for [`setup_shadow_select`].
@@ -2182,7 +2325,7 @@ pub enum ShadowDuplicateSource {
 /// owner (DEFERRED).
 pub fn setup_shadow_select(
     templates: &[ShadowTemplateEntry],
-    name: Option<&str>,
+    name: Option<&[u8]>,
     model_index: usize,
 ) -> ShadowDuplicateSource {
     match name {
@@ -2512,7 +2655,8 @@ impl ShadowNameBuffers {
 /// `unknown_140` (+0x140, actors). Their writers (`PauseAllSounds`,
 /// `DelFrameForShadow`, the `unknown_140` producers) are not ported yet, so
 /// a new session holds them empty; `Init` still performs every clear, and
-/// none of them releases what the entries name.
+/// none of them releases what the entries name. `shadow_temp` is the
+/// exception: it owns its shadows, which `DoneIntern` releases.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameInitLists {
     /// `C_blood_manager` (+0x2d90): the authoritative active-stain list,
@@ -2576,6 +2720,10 @@ pub struct GameInitLists {
     /// `S_shadow_item` projection; `Init`'s `clear()` releases nothing.
     pub shadow_items: Vec<ShadowItem>,
     pub car_shadow_items: Vec<ShadowItem>,
+    /// `shadow_temp` (+0x280, `std::vector<S_shadow_temp>`): the shadows
+    /// `AddShadowModel` opens and owns (one creator reference each) until
+    /// `DoneIntern` releases them; `SetupShadow` duplicates from them.
+    pub shadow_temp: Vec<ShadowTemplateEntry>,
 }
 
 impl GameInitLists {
@@ -5486,7 +5634,8 @@ mod tests {
 
     fn shadow_template(name: Option<&str>) -> ShadowTemplateEntry {
         ShadowTemplateEntry {
-            name: name.map(str::to_owned),
+            model: FrameKey(0),
+            name: name.map(|name| name.as_bytes().to_vec()),
         }
     }
 
@@ -5501,11 +5650,11 @@ mod tests {
         ];
         // Last match wins, ASCII-case-insensitive.
         assert_eq!(
-            setup_shadow_select(&templates, Some("car"), 0),
+            setup_shadow_select(&templates, Some(b"car"), 0),
             ShadowDuplicateSource::Template(1)
         );
         assert_eq!(
-            setup_shadow_select(&templates, Some("TREE"), 0),
+            setup_shadow_select(&templates, Some(b"TREE"), 0),
             ShadowDuplicateSource::Template(3)
         );
     }
@@ -5521,23 +5670,218 @@ mod tests {
         );
         // Named item with no match duplicates nothing.
         assert_eq!(
-            setup_shadow_select(&templates, Some("house"), 0),
+            setup_shadow_select(&templates, Some(b"house"), 0),
             ShadowDuplicateSource::NoMatch
         );
         assert_eq!(
-            setup_shadow_select(&[], Some("car"), 2),
+            setup_shadow_select(&[], Some(b"car"), 2),
             ShadowDuplicateSource::NoMatch
         );
     }
 
+    #[derive(Default)]
+    struct ShadowLog {
+        next: u32,
+        calls: Vec<(&'static str, FrameKey, Vec<u8>, u32)>,
+        missing: Vec<&'static [u8]>,
+        fail_open: bool,
+        fail_release: Option<FrameKey>,
+    }
+
+    impl ShadowModelOwners for ShadowLog {
+        fn create_shadow_frame(&mut self) -> Result<FrameKey, String> {
+            self.next += 1;
+            let key = FrameKey(self.next);
+            self.calls.push(("create", key, Vec::new(), 0));
+            Ok(key)
+        }
+        fn open_shadow(&mut self, model: FrameKey, name: &[u8], flags: u32) -> Result<u32, String> {
+            self.calls.push(("open", model, name.to_vec(), flags));
+            if self.fail_open {
+                return Err("archive unreadable".into());
+            }
+            Ok(if self.missing.contains(&name) {
+                0x8000_0001
+            } else {
+                0
+            })
+        }
+        fn unlink_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.calls.push(("unlink", model, Vec::new(), 0));
+            Ok(())
+        }
+        fn close_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.calls.push(("close", model, Vec::new(), 0));
+            Ok(())
+        }
+        fn release_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.calls.push(("release", model, Vec::new(), 0));
+            if self.fail_release == Some(model) {
+                return Err("held".into());
+            }
+            Ok(())
+        }
+    }
+
     #[test]
-    fn rva_1acfe0_add_shadow_model_reports_boundary() {
+    fn rva_1acfe0_add_shadow_model_creates_opens_and_pushes_the_basename() {
         // C_game::AddShadowModel GAME RVA 0x1acfe0 (VA 0x5acfe0).
         assert_eq!(ADD_SHADOW_MODEL_ENTRY, 0x5acfe0);
+        let mut owners = ShadowLog::default();
+        let mut shadow_temp = Vec::new();
+        let opened =
+            add_shadow_model(&mut shadow_temp, b"models\\ShadowManHIGH.i3d", &mut owners).unwrap();
+        assert_eq!(opened, 0);
+        // CreateFrame, then Open with the full name and flags 0.
         assert_eq!(
-            add_shadow_model("car_shadow"),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5acfe0 })
+            owners.calls,
+            vec![
+                ("create", FrameKey(1), Vec::new(), 0),
+                (
+                    "open",
+                    FrameKey(1),
+                    b"models\\ShadowManHIGH.i3d".to_vec(),
+                    0
+                ),
+            ]
         );
+        assert_eq!(
+            shadow_temp,
+            vec![ShadowTemplateEntry {
+                model: FrameKey(1),
+                name: Some(b"ShadowManHIGH.i3d".to_vec()),
+            }]
+        );
+    }
+
+    #[test]
+    fn rva_1acfe0_add_shadow_model_basename_follows_the_last_backslash() {
+        let mut owners = ShadowLog::default();
+        let mut shadow_temp = Vec::new();
+        for name in [&b"car.i3d"[..], b"a\\b\\c.i3d", b"dir\\", b"x/y.i3d"] {
+            add_shadow_model(&mut shadow_temp, name, &mut owners).unwrap();
+        }
+        let names: Vec<_> = shadow_temp
+            .iter()
+            .map(|entry| entry.name.clone().unwrap())
+            .collect();
+        // No backslash keeps the whole name; only '\\' separates.
+        assert_eq!(
+            names,
+            vec![
+                b"car.i3d".to_vec(),
+                b"c.i3d".to_vec(),
+                Vec::new(),
+                b"x/y.i3d".to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn rva_1acfe0_add_shadow_model_pushes_a_missing_file_in_call_order() {
+        let mut owners = ShadowLog {
+            missing: vec![b"models\\alfaS.i3d"],
+            ..Default::default()
+        };
+        let mut shadow_temp = Vec::new();
+        let results: Vec<u32> = INIT_SHADOW_MODELS[3..6]
+            .iter()
+            .map(|(_, name)| {
+                add_shadow_model(&mut shadow_temp, name.as_bytes(), &mut owners).unwrap()
+            })
+            .collect();
+        // Open's NOFILE is ignored: the entry is still pushed.
+        assert_eq!(results, vec![0, 0x8000_0001, 0]);
+        assert_eq!(
+            shadow_temp,
+            vec![
+                ShadowTemplateEntry {
+                    model: FrameKey(1),
+                    name: Some(b"ShadowGirl.i3d".to_vec()),
+                },
+                ShadowTemplateEntry {
+                    model: FrameKey(2),
+                    name: Some(b"alfaS.i3d".to_vec()),
+                },
+                ShadowTemplateEntry {
+                    model: FrameKey(3),
+                    name: Some(b"buick_coupS.i3d".to_vec()),
+                },
+            ]
+        );
+        // SetupShadow can select from the pushed list.
+        assert_eq!(
+            setup_shadow_select(&shadow_temp, Some(b"ALFAS.I3D"), 0),
+            ShadowDuplicateSource::Template(1)
+        );
+    }
+
+    #[test]
+    fn rva_1acfe0_add_shadow_model_host_stop_hands_back_the_created_frame() {
+        let mut owners = ShadowLog {
+            fail_open: true,
+            ..Default::default()
+        };
+        let mut shadow_temp = Vec::new();
+        let failure =
+            add_shadow_model(&mut shadow_temp, b"models\\x.i3d", &mut owners).unwrap_err();
+        assert_eq!(failure.in_flight, Some(FrameKey(1)));
+        assert!(shadow_temp.is_empty());
+    }
+
+    #[test]
+    fn init_shadow_model_table_matches_the_init_calls() {
+        assert_eq!(
+            INIT_SHADOW_MODELS[0],
+            (0x63769c, "models\\ShadowManHIGH.i3d")
+        );
+        assert_eq!(INIT_SHADOW_MODELS.len(), 43);
+        assert_eq!(INIT_SHADOW_MODELS[6], (0x63760c, "models\\car_shadow.i3d"));
+        // Two entries name the same file in different case.
+        assert_eq!(INIT_SHADOW_MODELS[7], (0x6375f4, "models\\deliveryS.i3d"));
+        assert_eq!(INIT_SHADOW_MODELS[24], (0x637484, "models\\Fv8SHDW.i3d"));
+        assert_eq!(INIT_SHADOW_MODELS[39], (0x637328, "models\\deliverys.i3d"));
+        assert_eq!(INIT_SHADOW_MODELS[42], (0x6372e8, "models\\hotrodp6s.i3d"));
+        assert!(INIT_SHADOW_MODELS
+            .iter()
+            .all(|(_, name)| name.starts_with("models\\") && name.ends_with(".i3d")));
+    }
+
+    #[test]
+    fn done_intern_releases_shadow_models_from_the_last() {
+        let mut owners = ShadowLog::default();
+        let mut shadow_temp = Vec::new();
+        add_shadow_model(&mut shadow_temp, b"a.i3d", &mut owners).unwrap();
+        add_shadow_model(&mut shadow_temp, b"b.i3d", &mut owners).unwrap();
+        owners.calls.clear();
+        done_intern_release_shadow_models(&mut shadow_temp, &mut owners).unwrap();
+        let order: Vec<_> = owners.calls.iter().map(|call| (call.0, call.1)).collect();
+        assert_eq!(
+            order,
+            vec![
+                ("unlink", FrameKey(2)),
+                ("close", FrameKey(2)),
+                ("release", FrameKey(2)),
+                ("unlink", FrameKey(1)),
+                ("close", FrameKey(1)),
+                ("release", FrameKey(1)),
+            ]
+        );
+        assert!(shadow_temp.is_empty());
+    }
+
+    #[test]
+    fn done_intern_shadow_release_stop_keeps_the_live_entries() {
+        let mut owners = ShadowLog::default();
+        let mut shadow_temp = Vec::new();
+        for name in [&b"a.i3d"[..], b"b.i3d", b"c.i3d"] {
+            add_shadow_model(&mut shadow_temp, name, &mut owners).unwrap();
+        }
+        owners.fail_release = Some(FrameKey(2));
+        let error = done_intern_release_shadow_models(&mut shadow_temp, &mut owners).unwrap_err();
+        assert!(error.starts_with("shadow_temp Release"), "{error}");
+        let kept: Vec<_> = shadow_temp.iter().map(|entry| entry.model).collect();
+        assert_eq!(kept, vec![FrameKey(1), FrameKey(2)]);
     }
 
     struct EntityLog {

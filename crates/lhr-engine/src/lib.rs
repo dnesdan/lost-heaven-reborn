@@ -235,6 +235,7 @@ pub mod sector_sound_data;
 pub mod selected_loop;
 pub mod session_effects;
 pub mod session_input;
+pub mod shadow_def_store;
 pub mod shadow_pass;
 pub mod singlemesh_binding;
 pub mod singlemesh_bounds;

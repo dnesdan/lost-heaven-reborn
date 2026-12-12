@@ -105,7 +105,8 @@ Render and global blend step remain diagnostic. The report counts scheduled
 presents, not observed frames. A reached error stops startup without replay.
 On Windows with Direct3D 12, the original-data selection above scheduled 25
 Open loading frames, the Init scene and one Init loading frame at 800×600
-with layout `1,1,0`. On November 23, 2026, the first run completed
+with layout `1,1,0`. Since `ShadowModels` completes, the run schedules two
+Init loading frames (see below). On November 23, 2026, the first run completed
 `GameInitStart`, including `TraffSndSect` and `FREERIDE_TRAFFSETUP` (389),
 then stopped at `SegmentsLoad` with `original asset unavailable`.
 
@@ -152,10 +153,23 @@ the materials; if it returned with zero material records, the original loader
 publishes its single default row.
 
 With that segment loader, a December 12, 2026 DX12 window run of the
-selection and layout above passed `SegmentsLoad` (`MissingSource`), completed
-`HydrantsAndWheels` (wheel animations 400 ms each) and stopped at the
-`AddShadowModel` stub in `ShadowModels`: Freeride's `GameInitStart` has no
-`noanimpreload` either. It scheduled the same presents. The one-shot window
+selection and layout above passed `SegmentsLoad` (`MissingSource`) and
+completed `HydrantsAndWheels` (wheel animations 400 ms each). Freeride's
+`GameInitStart` has no `noanimpreload` either, so `ShadowModels` runs the 43
+`AddShadowModel` calls: each creates a shadow frame through the session
+driver and opens `models\<name>.6ds` from the installation. On this
+installation 38 opens of 37 distinct files return `I3D_OK` (`deliveryS` and
+`deliverys` resolve to the same file through the case-insensitive
+installation lookup) and 5 return `I3DERR_NOFILE` (`xedosS`, `broukS`,
+`toyotaS`, `fordthd`, `fordtrons`); as in the original, those shadows are
+kept with an empty definition. The step then presents the 0.1 loading frame
+and the start stops at `PlayerSelect`. The run scheduled 25 Open loading
+presents, one Init scene present and two Init loading presents. Terminal
+disposal then releases the 43 shadow frames in `DoneIntern`'s order and
+leaves no owner. This is host cleanup: the original `DoneIntern` returns
+early unless `intern_loaded`, which only the end of `Init` sets, so after
+this interrupted `Init` it would release nothing. The shadows' visuals are
+host records, not `I3D_shadow_visual` frames. The one-shot window
 runs the whole attempt inside one redraw and exits afterwards, so each
 `ProcessWinMessages` of `LoadAnimation` is counted as not pumped; events
 queued meanwhile are discarded at exit.
@@ -172,12 +186,15 @@ emitters, then publishes the new table. The session tests complete
 tested at the actor-world level and in the MISE01 load probe with
 `--probe-model-dir Models` (23 records, 22 live emitters), where Init next
 completes `HydrantsAndWheels` (both wheel animations open through the anim
-cache over `Anims\`, 400 ms each) and stops at the `AddShadowModel` stub in
-`ShadowModels`: MISE01's `GameInitStart` has no `noanimpreload`, so
-`anim_preload` stays set. Each `LoadAnimation` calls `ProcessWinMessages`
+cache over `Anims\`, 400 ms each), completes `ShadowModels` (MISE01's
+`GameInitStart` has no `noanimpreload`, so `anim_preload` stays set and the
+43 shadow models load: 38 opens of 37 distinct files succeed and 5 files
+are missing, as for Freeride) and stops at `PlayerSelect`. Each `LoadAnimation` calls `ProcessWinMessages`
 once; the headless probe creates no window (a host configuration; the
 original always has its IGraph window), so it reports each as an empty
-drain, and no key input is supplied. Terminal disposal leaves no owner. With
+drain, and no key input is supplied. Terminal disposal leaves no owner; its
+release of the shadows is host cleanup of an interrupted `Init`, as for
+Freeride. With
 `intern_load` clear,
 Init skips all three loaders. The loader branches are tested with synthetic
 inputs. In the November 26, 2026 DX12 diagnostic on the same installation,
@@ -357,9 +374,8 @@ after the live audio mute. A failed
 or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
 the probe now loads the startup definition tables before Open, so MISE01
-completes `CarTables` and `HydrantsAndWheels` and stops at the
-`AddShadowModel` stub in `ShadowModels`, not completed
-GameInit. Of the 23 particle definitions, 22 get live emitters with
+completes `CarTables`, `HydrantsAndWheels` and `ShadowModels` and stops at
+`PlayerSelect`, not completed GameInit. Of the 23 particle definitions, 22 get live emitters with
 `--probe-model-dir Models`; the unnamed record keeps none. Without a model
 directory every model open fails and all 23 entries stay without emitters.
 Terminal disposal closes the emitters as host cleanup; the original game

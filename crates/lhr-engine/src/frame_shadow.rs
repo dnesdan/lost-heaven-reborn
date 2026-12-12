@@ -36,9 +36,10 @@ pub const SHADOW_OUT_OF_MEM: u32 = 0x8000_0002;
 /// Host analog of `I3DLOCK_NONE` (PS2/mafia-re name; ctor stores lock 0).
 pub const SHADOW_LOCK_NONE: u32 = 0;
 
-/// Device/visual lifetime of one shadow stays a backend contract: the
+/// Visual lifetime of one shadow stays a backend contract: the
 /// `0x26c`-byte visual allocation/ctor (0x50950), `Release` (0x50b90) and the
-/// `LinkTo(NULL,0)` unlink (0x50d80) never touch host state here.
+/// `LinkTo(NULL,0)` unlink (0x50d80) touch no arena state; the production
+/// backend, [`ShadowVisualHeap`], keeps one host record per visual.
 pub trait ShadowVisualBackend {
     fn create_shadow_visual(&mut self, shadow: FrameKey) -> Result<(), ModelError>;
     fn release_shadow_visual(&mut self, shadow: FrameKey) -> Result<(), ModelError>;
@@ -233,9 +234,11 @@ impl ModelArena {
 
     /// Original ctor, PC RVA 0x50950 (differential). Order: insert carrier →
     /// registry reserve → backend visual create → store derived state → push
-    /// registry (native `push_back` order). A backend/visual OOM leaves the
-    /// inserted frame retained and reports `AllocationOverflow` (native calls
-    /// the fatal `ErrorHandler`; the host has no fatal path — disclosed).
+    /// registry (native `push_back` order). A registry reservation or visual
+    /// failure releases the inserted base frame again (no shadow state yet,
+    /// so only the base tail runs) and reports the error: native calls the
+    /// fatal `ErrorHandler`, the host has no fatal path and leaves no frame
+    /// behind — disclosed.
     pub fn create_shadow_frame(
         &mut self,
         visual: &mut impl ShadowVisualBackend,
@@ -243,10 +246,15 @@ impl ModelArena {
         let state = I3dFrameState::model();
         debug_assert!(state.kind == crate::frame_transform::FrameKind::Model);
         let key = self.insert(state, None, Vec::new(), Vec::new(), None)?;
-        self.shadow_registry
+        let constructed = self
+            .shadow_registry
             .try_reserve(1)
-            .map_err(|_| ModelError::AllocationOverflow)?;
-        visual.create_shadow_visual(key)?;
+            .map_err(|_| ModelError::AllocationOverflow)
+            .and_then(|()| visual.create_shadow_visual(key));
+        if let Err(error) = constructed {
+            self.release_inner_after_derived(key, true)?;
+            return Err(error);
+        }
         let index = self.frame_index(key)?;
         self.frames[index].shadow = Some(I3dShadowState::constructor());
         self.shadow_registry.push(key);
@@ -1102,6 +1110,162 @@ impl ModelArena {
     /// state moves.
     pub fn shadow_light_dir_of(&self, key: FrameKey) -> Result<[f32; 3], ModelError> {
         Ok(self.shadow(key)?.light_dir)
+    }
+}
+
+/// Host heap of the `I3D_shadow_visual`s the shadow constructor allocates
+/// with `new` (LS3DF 0x50950; the 0x26c-byte visual's constructor 0x52ce0
+/// and destructor 0x52e90, mafia-re c894500
+/// ls3df/I3D/visuals/I3d_shadow.cpp:782-820). That constructor only stores
+/// CPU words and zeroes its vertex/index buffer handles, and the destructor
+/// frees buffers only the unported render path (`Prepare`/`AddFGroups`)
+/// fills, so a constructed visual is host state: one record per owning
+/// shadow, gone at its `Release`. Its one parent link is `Prepare`'s
+/// `LinkTo(scene->omni_sector)` (I3d_shadow.cpp:767), unported, so a host
+/// visual never has a parent and `SetTo`'s guarded `visual->LinkTo(NULL)`
+/// (I3d_shadow.cpp:162-163) has nothing to do. The records carry none of
+/// the visual's own fields, which nothing ported reads; this is no port of
+/// the visual's constructor or destructor.
+#[derive(Debug, Default)]
+pub struct ShadowVisualHeap {
+    shadows: Vec<FrameKey>,
+}
+
+impl ShadowVisualHeap {
+    /// Visuals not yet released by their shadow's destructor.
+    pub fn live_count(&self) -> usize {
+        self.shadows.len()
+    }
+}
+
+impl ShadowVisualBackend for ShadowVisualHeap {
+    fn create_shadow_visual(&mut self, shadow: FrameKey) -> Result<(), ModelError> {
+        if self.shadows.contains(&shadow) {
+            return Err(ModelError::ShadowFrameRequired(shadow));
+        }
+        self.shadows
+            .try_reserve(1)
+            .map_err(|_| ModelError::AllocationOverflow)?;
+        self.shadows.push(shadow);
+        Ok(())
+    }
+    fn release_shadow_visual(&mut self, shadow: FrameKey) -> Result<(), ModelError> {
+        let position = self
+            .shadows
+            .iter()
+            .position(|&owner| owner == shadow)
+            .ok_or(ModelError::ShadowFrameRequired(shadow))?;
+        self.shadows.swap_remove(position);
+        Ok(())
+    }
+    fn unlink_shadow_visual(&mut self, shadow: FrameKey) -> Result<(), ModelError> {
+        if !self.shadows.contains(&shadow) {
+            return Err(ModelError::ShadowFrameRequired(shadow));
+        }
+        Ok(())
+    }
+}
+
+/// The shadow-texture side for shadows that never got a texture: only the
+/// unported render-time `SetTextureSize`/`RenderTexture` path creates one,
+/// so `Close`'s `if (texture) texture->Release()` (I3d_shadow.cpp:345-346)
+/// never reaches this; if it does, it stops instead of dropping a texture
+/// it does not own.
+#[derive(Debug, Default)]
+pub struct UnownedShadowTextures;
+
+impl ShadowTextureBackend for UnownedShadowTextures {
+    fn release_shadow_texture(
+        &mut self,
+        texture: crate::visual_resources::TextureKey,
+    ) -> Result<(), ModelError> {
+        Err(ModelError::ShadowTextureOwnerUnavailable(texture))
+    }
+}
+
+/// The `ShadowDef` that `LoadShadowImage` (LS3DF 0x61450) fills, as a
+/// [`ShadowGeometrySink`](crate::scene_file_load::ShadowGeometrySink). A part
+/// name is the loader's `new char[len + 1]` C string: it ends at its first
+/// NUL, which is how `FindParts`' `strcmp` (I3d_shadow.cpp:252) reads it, the
+/// host [`ModelArena::set_shadow_to`] comparing the same bytes. A failed
+/// reservation
+/// (native `C_list::reserve` would run out of memory) is kept and reported
+/// by [`ShadowDefBuilder::finish`] instead of aborting the host; later pushes
+/// are skipped.
+#[derive(Debug, Default)]
+pub struct ShadowDefBuilder {
+    data: ShadowDefData,
+    reserve_failed: bool,
+}
+
+impl ShadowDefBuilder {
+    /// The filled definition, or `None` when a reservation failed.
+    pub fn finish(self) -> Option<ShadowDefData> {
+        (!self.reserve_failed).then_some(self.data)
+    }
+}
+
+impl crate::scene_file_load::ShadowGeometrySink for ShadowDefBuilder {
+    fn reserve_verts(&mut self, n: usize) {
+        self.reserve_failed |= self.data.verts.try_reserve(n).is_err();
+    }
+    fn push_vert(&mut self, v: [f32; 3]) {
+        if !self.reserve_failed {
+            self.data.verts.push(v);
+        }
+    }
+    fn reserve_faces(&mut self, n: usize) {
+        self.reserve_failed |= self.data.faces.try_reserve(n).is_err();
+    }
+    fn push_face(&mut self, f: u16) {
+        if !self.reserve_failed {
+            self.data.faces.push(f);
+        }
+    }
+    fn reserve_parts(&mut self, n: usize) {
+        self.reserve_failed |= self.data.parts.try_reserve(n).is_err();
+    }
+    fn push_part(&mut self, nv: u32, nf: u32, mut name: Vec<u8>) {
+        if self.reserve_failed {
+            return;
+        }
+        if let Some(end) = name.iter().position(|&byte| byte == 0) {
+            name.truncate(end);
+        }
+        self.data.parts.push(ShadowPart {
+            name,
+            num_verts: nv,
+            num_faces: nf,
+        });
+    }
+}
+
+impl ModelArena {
+    /// `I3D_frame::Release` (LS3DF 0x1aae0) on a shadow: the reference drop,
+    /// and at zero the shadow's destructor (0x50b90, through
+    /// [`ModelArena::destroy_shadow_derived`] with the visual and texture
+    /// owners the general Release lacks) followed by the base frame tail. A
+    /// shadow carrier is no model, so no model `Close` runs. The base checks
+    /// (destruction preflight, owner membership) run before the destructor.
+    pub fn release_shadow_frame(
+        &mut self,
+        key: FrameKey,
+        visual: &mut impl ShadowVisualBackend,
+        tex: &mut impl ShadowTextureBackend,
+    ) -> Result<(), ModelError> {
+        self.check_scene_frame_available(key)?;
+        self.shadow_state(key)?;
+        let index = self.frame_index(key)?;
+        if self.frames[index].references > 1 {
+            self.frames[index].references -= 1;
+            return Ok(());
+        }
+        // The base Release's refusals come first, so a refused release
+        // leaves the shadow untouched.
+        self.check_frame_destruction_base(key)?;
+        self.release_owner_position(key)?;
+        self.destroy_shadow_derived(key, visual, tex)?;
+        self.release_inner_after_derived(key, true)
     }
 }
 
@@ -2181,5 +2345,135 @@ mod tests {
                 .unwrap_err(),
             ModelError::UnknownFrame(FrameKey(u32::MAX))
         );
+    }
+
+    #[test]
+    fn shadow_release_runs_the_destructor_with_the_visual_heap() {
+        let mut arena = ModelArena::default();
+        let mut visuals = ShadowVisualHeap::default();
+        let key = arena.create_shadow_frame(&mut visuals).unwrap();
+        assert_eq!(visuals.live_count(), 1);
+        let live = arena.live_frame_count();
+        // The general Release lacks the shadow's owners: refused, no effect.
+        assert_eq!(
+            arena.release(key).unwrap_err(),
+            ModelError::ShadowReleaseRequiresBackends(key)
+        );
+        assert!(arena.frame(key).unwrap().shadow.is_some());
+        // An extra reference only drops the count.
+        arena.retain(key).unwrap();
+        arena
+            .release_shadow_frame(key, &mut visuals, &mut UnownedShadowTextures)
+            .unwrap();
+        assert_eq!(arena.live_frame_count(), live);
+        // DoneIntern's order: LinkTo(NULL, 0), Close, Release.
+        arena.link_shadow_frame(key, None, 0, &mut visuals).unwrap();
+        arena.shadow_close(key, &mut UnownedShadowTextures).unwrap();
+        arena
+            .release_shadow_frame(key, &mut visuals, &mut UnownedShadowTextures)
+            .unwrap();
+        assert_eq!(arena.live_frame_count(), live - 1);
+        assert_eq!(visuals.live_count(), 0);
+        assert!(arena.shadow_registry.is_empty());
+        assert!(arena.frame(key).is_err());
+    }
+
+    #[test]
+    fn a_refused_base_release_leaves_the_shadow_intact() {
+        let mut arena = ModelArena::default();
+        let mut visuals = ShadowVisualHeap::default();
+        let key = arena.create_shadow_frame(&mut visuals).unwrap();
+        let model = arena.create_model().unwrap();
+        // An owner that does not list the frame: the base Release refuses.
+        let index = arena.frame_index(key).unwrap();
+        arena.frames[index].owner = Some(crate::scene_ownership::FrameOwner::Model(model));
+        assert_eq!(
+            arena.release_shadow_frame(key, &mut visuals, &mut UnownedShadowTextures),
+            Err(ModelError::FrameNotOwned { model, frame: key })
+        );
+        // Nothing of the shadow destructor ran.
+        assert!(arena.frame(key).unwrap().shadow.is_some());
+        assert_eq!(arena.shadow_registry, [key]);
+        assert_eq!(visuals.live_count(), 1);
+        assert_eq!(arena.frame(key).unwrap().references, 1);
+    }
+
+    #[test]
+    fn a_failed_visual_create_releases_the_inserted_frame() {
+        struct FailingVisual;
+        impl ShadowVisualBackend for FailingVisual {
+            fn create_shadow_visual(&mut self, _: FrameKey) -> Result<(), ModelError> {
+                Err(ModelError::AllocationOverflow)
+            }
+            fn release_shadow_visual(&mut self, _: FrameKey) -> Result<(), ModelError> {
+                unreachable!()
+            }
+            fn unlink_shadow_visual(&mut self, _: FrameKey) -> Result<(), ModelError> {
+                unreachable!()
+            }
+        }
+        let mut arena = ModelArena::default();
+        let live = arena.live_frame_count();
+        assert_eq!(
+            arena.create_shadow_frame(&mut FailingVisual),
+            Err(ModelError::AllocationOverflow)
+        );
+        assert_eq!(arena.live_frame_count(), live);
+        assert!(arena.shadow_registry.is_empty());
+    }
+
+    #[test]
+    fn shadow_def_builder_skips_pushes_after_a_failed_reservation() {
+        use crate::scene_file_load::ShadowGeometrySink;
+        let mut builder = ShadowDefBuilder::default();
+        builder.reserve_verts(usize::MAX);
+        builder.push_vert([1.0; 3]);
+        builder.push_face(0);
+        builder.push_part(0, 0, b"a".to_vec());
+        assert!(builder.data.verts.is_empty() && builder.data.faces.is_empty());
+        assert!(builder.data.parts.is_empty());
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn shadow_visual_heap_refuses_an_unknown_visual() {
+        let mut visuals = ShadowVisualHeap::default();
+        assert_eq!(
+            visuals.release_shadow_visual(FrameKey(9)),
+            Err(ModelError::ShadowFrameRequired(FrameKey(9)))
+        );
+        assert_eq!(
+            visuals.unlink_shadow_visual(FrameKey(9)),
+            Err(ModelError::ShadowFrameRequired(FrameKey(9)))
+        );
+    }
+
+    #[test]
+    fn unowned_shadow_textures_refuse_a_release() {
+        let texture = crate::visual_resources::TextureKey(3);
+        assert_eq!(
+            UnownedShadowTextures.release_shadow_texture(texture),
+            Err(ModelError::ShadowTextureOwnerUnavailable(texture))
+        );
+    }
+
+    #[test]
+    fn shadow_def_builder_keeps_part_names_to_their_first_nul() {
+        use crate::scene_file_load::ShadowGeometrySink;
+        let mut builder = ShadowDefBuilder::default();
+        builder.reserve_verts(1);
+        builder.push_vert([1.0, 2.0, 3.0]);
+        builder.reserve_faces(3);
+        for face in [0, 0, 0] {
+            builder.push_face(face);
+        }
+        builder.reserve_parts(2);
+        builder.push_part(1, 1, b"door\0".to_vec());
+        builder.push_part(0, 0, b"ab\0cd\0".to_vec());
+        let def = builder.finish().unwrap();
+        assert_eq!(def.verts, vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(def.faces, vec![0, 0, 0]);
+        assert_eq!(def.parts[0].name, b"door");
+        assert_eq!(def.parts[1].name, b"ab");
     }
 }

@@ -1091,13 +1091,82 @@ fn hydrants_and_wheels_reads_both_wheel_times_through_the_anim_cache() {
     );
     assert!(session.game_lists().driver_men.is_empty());
     assert!(session.using_object().objects().is_empty());
-    let error = session.execute(InitStep::ShadowModels).unwrap_err();
-    assert!(
-        error.0.starts_with("ShadowModels: C_game::AddShadowModel"),
-        "{error}"
-    );
+    // The gate is set and no `.6ds` is installed: all 43 AddShadowModel
+    // calls push a shadow whose Open reported I3DERR_NOFILE.
+    assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
     assert_eq!(session.shadow_models_gate(), Some(true));
-    // Terminal disposal destructs the anim cache, deleting both sets.
+    let (shadow_temp, results) = session.shadow_models();
+    assert_eq!(shadow_temp.len(), 43);
+    assert!(results.iter().all(|&word| word == 0x8000_0001));
+    let counts = session.owned_counts().unwrap();
+    assert_eq!((counts.shadow_models, counts.shadow_visuals), (43, 43));
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.starts_with("PlayerSelect:"), "{error}");
+    // Terminal disposal destructs the anim cache, deleting both sets, and
+    // DoneIntern's release frees every shadow frame and visual.
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn shadow_models_open_installed_6ds_files_and_disposal_releases_them() {
+    use crate::frame_transform::FrameKey;
+    let fixture = Fixture::new();
+    fixture.write(
+        "models/ShadowManHIGH.6ds",
+        &crate::shadow_def_store::tests::six_ds(),
+    );
+    fixture.write(
+        "models/alfaS.6ds",
+        &crate::shadow_def_store::tests::six_ds(),
+    );
+    // Short files failing their header checks: FILECORRUPTED after the id,
+    // BADVERSION after the version, each still pushed.
+    fixture.write("models/ShadowGirlHIGH.6ds", b"7DS\0\x02\0");
+    fixture.write("models/ShadowMan.6ds", b"6DS\0\x03\0\x01");
+    let mut session = session_after_car_tables(&fixture);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    let frames_before = session.owned_counts().unwrap().live_frames;
+    assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
+    let (shadow_temp, results) = session.shadow_models();
+    let names: Vec<&[u8]> = shadow_temp
+        .iter()
+        .map(|entry| entry.name.as_deref().unwrap())
+        .collect();
+    let expected: Vec<&[u8]> = crate::game_housekeeping::INIT_SHADOW_MODELS
+        .iter()
+        .map(|(_, name)| name.strip_prefix("models\\").unwrap().as_bytes())
+        .collect();
+    assert_eq!(names, expected);
+    assert_eq!(results[0], 0);
+    assert_eq!(results[1], 0x8000_000a);
+    assert_eq!(results[2], 0x8000_0013);
+    assert_eq!(results[4], 0);
+    assert_eq!(results.iter().filter(|&&word| word == 0).count(), 2);
+    assert_eq!(
+        results.iter().filter(|&&word| word == 0x8000_0001).count(),
+        39
+    );
+    let models: Vec<FrameKey> = shadow_temp.iter().map(|entry| entry.model).collect();
+    let arena = session.arena();
+    let loaded = arena.shadow_def_of(models[0]).unwrap().unwrap();
+    assert_eq!(loaded.parts[0].name, b"door");
+    assert_eq!(loaded.verts.len(), 2);
+    // A missing file leaves Open's empty definition.
+    let missing = arena.shadow_def_of(models[1]).unwrap().unwrap();
+    assert!(missing.verts.is_empty() && missing.parts.is_empty());
+    // AddShadowModel links the shadows nowhere.
+    assert!(models
+        .iter()
+        .all(|&model| arena.links(model).unwrap().parent.is_none()));
+    assert_eq!(
+        session.owned_counts().unwrap().live_frames,
+        frames_before + 43
+    );
+    // The step runs once: a second entry would push the 43 again.
+    let error = session.execute(InitStep::ShadowModels).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    assert_eq!(session.shadow_models().0.len(), 43);
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }
@@ -1189,6 +1258,29 @@ fn shadow_models_with_the_gate_clear_empties_the_shadow_items() {
     assert!(session.game_lists().car_shadow_items.is_empty());
     let error = session.execute(InitStep::PlayerSelect).unwrap_err();
     assert!(error.0.starts_with("PlayerSelect:"), "{error}");
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn a_shadow_model_host_fault_keeps_the_created_frame_for_disposal() {
+    let fixture = Fixture::new();
+    let mut truncated = crate::shadow_def_store::tests::six_ds();
+    truncated.truncate(truncated.len() - 3);
+    fixture.write("models/ShadowManHIGH.6ds", &truncated);
+    let mut session = session_after_car_tables(&fixture);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    let error = session.execute(InitStep::ShadowModels).unwrap_err();
+    assert!(
+        error.0.starts_with(
+            "ShadowModels: C_game::AddShadowModel(models\\ShadowManHIGH.i3d): I3D_shadow::Open"
+        ) && error.0.contains("short read"),
+        "{error}"
+    );
+    // Stopped inside the first call: nothing listed, its frame still live.
+    assert!(session.shadow_models().0.is_empty());
+    let counts = session.owned_counts().unwrap();
+    assert_eq!((counts.shadow_models, counts.shadow_visuals), (0, 1));
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }

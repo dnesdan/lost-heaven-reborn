@@ -107,6 +107,9 @@ pub struct DriverSceneOwner {
     /// is upstream's): each emitter constructor takes it and post-increments
     /// it (LS3DF 0x3de50). The driver constructor (LS3DF 0x15620) stores 0.
     next_emitor_id: u16,
+    /// The visuals the shadows this driver created hold (see
+    /// [`crate::frame_shadow::ShadowVisualHeap`]).
+    shadow_visuals: crate::frame_shadow::ShadowVisualHeap,
 }
 impl Default for DriverSceneOwner {
     fn default() -> Self {
@@ -124,6 +127,7 @@ impl Default for DriverSceneOwner {
             allocation_incomplete: false,
             host_sound_backend: None,
             next_emitor_id: 0,
+            shadow_visuals: crate::frame_shadow::ShadowVisualHeap::default(),
         }
     }
 }
@@ -376,6 +380,33 @@ impl DriverSceneOwner {
     /// The id the next emitter constructor takes (read only).
     pub fn next_emitor_id(&self) -> u16 {
         self.next_emitor_id
+    }
+    /// Original CreateFrame FRAME_SHADOW arm (type 0xf, `new I3D_shadow`,
+    /// LS3DF 0x50950; mafia-re c894500 ls3df/I3D/I3d_driver.cpp:1477-1479):
+    /// the constructor's creator reference, its visual recorded in this
+    /// driver's [`crate::frame_shadow::ShadowVisualHeap`]. No scene or
+    /// registry membership is added. Host precondition, not native: like the
+    /// other frame arms here it requires a live scene domain to validate the
+    /// arena against, which native `CreateFrame(FRAME_SHADOW)` does not.
+    pub fn create_shadow_frame(
+        &mut self,
+        arena: &mut ModelArena,
+        resources: &SceneResources,
+        scene: SceneKey,
+    ) -> Result<crate::frame_transform::FrameKey, DriverSceneError<std::convert::Infallible>> {
+        self.validate_scene_domain(arena, resources, scene)?;
+        arena
+            .create_shadow_frame(&mut self.shadow_visuals)
+            .map_err(DriverSceneError::Model)
+    }
+    /// The shadow visuals' host heap, for the shadows' `Open`/`SetTo`/
+    /// destructor.
+    pub fn shadow_visuals_mut(&mut self) -> &mut crate::frame_shadow::ShadowVisualHeap {
+        &mut self.shadow_visuals
+    }
+    /// Shadow visuals not yet released.
+    pub fn shadow_visual_count(&self) -> usize {
+        self.shadow_visuals.live_count()
     }
     /// Native CreateFrame case 4: create a real sound frame with a derived
     /// host PCM owner and append it to this driver's borrowed sound registry.
