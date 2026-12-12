@@ -507,10 +507,10 @@ class RewriteProgressTests(unittest.TestCase):
         # plus LoadStaticParticles 0x4ad30 contract (creatable effects
         # retain an explicit unported CreateSParticle dependency).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 318 Game.exe
+        # STUB evidence) are reported apart from Implemented: 316 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 318)
-        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 318,
+        self.assertEqual(game["stubs"], 316)
+        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 316,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 530 - 2 - 2,
                          "differential-tier stubs no longer count as verified")

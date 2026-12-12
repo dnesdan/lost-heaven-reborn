@@ -41,6 +41,7 @@ struct FakeEntityWorld {
     fail_human_car: Option<ActorReferenceId>,
     human_properties: HashMap<(ActorReferenceId, usize), crate::script_lookup::HumanPropertyRead>,
     property_sets: Vec<(ActorReferenceId, usize, f32)>,
+    wingman_sets: Vec<(ActorReferenceId, i32, u32)>,
     car_speeds: HashMap<ActorReferenceId, f32>,
     non_cars: HashSet<ActorReferenceId>,
     fail_car: Option<ActorReferenceId>,
@@ -253,6 +254,21 @@ impl LookupWorldBackend for FakeEntityWorld {
         value: f32,
     ) -> Result<(), LookupError> {
         self.property_sets.push((actor, property, value));
+        if let Some(read) = self.human_properties.get_mut(&(actor, property)) {
+            read.current = value;
+            if property == crate::human_actor::HUMAN_PROPERTY_ENERGY {
+                read.energy = value;
+            }
+        }
+        Ok(())
+    }
+    fn set_human_wingman(
+        &mut self,
+        actor: ActorReferenceId,
+        slot: i32,
+        name: u32,
+    ) -> Result<(), LookupError> {
+        self.wingman_sets.push((actor, slot, name));
         Ok(())
     }
     fn car_speed(&self, actor: ActorReferenceId) -> Result<Option<f32>, LookupError> {
@@ -1926,7 +1942,7 @@ fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
     let cases: &[(&[u8], u32)] = &[
         (b"autosavegame 1", 129),
         (b"policemanager_on 0,1", 135),
-        (b"zatmyse 1", 234),
+        (b"loaddifferences \"dif.chg\"", 68),
     ];
     for &(source, opcode) in cases {
         let mut memory = Memory::default();
@@ -3847,46 +3863,28 @@ fn human_setproperty_stores_percent_of_maximum() {
 }
 
 #[test]
-fn human_setproperty_stops_before_unowned_death_and_hud_effects() {
+fn human_setproperty_stops_before_the_unowned_death_hit() {
     use crate::original_program::RuntimeReferenceSlot::Reference;
     let human = ActorReferenceId::from_existing(23);
-    let cases = [
-        // Energy falling below 0.01 needs the death Hit.
-        (
-            &b"human_setproperty 0,0,Energy"[..],
-            property_read(50.0, 100.0),
-        ),
-        // The player's and a wingman's lives are on the HUD.
-        (
-            &b"human_setproperty 0,90,Energy"[..],
-            crate::script_lookup::HumanPropertyRead {
-                game_player: true,
-                ..property_read(50.0, 100.0)
-            },
-        ),
-        (
-            &b"human_setproperty 0,90,Energy"[..],
-            crate::script_lookup::HumanPropertyRead {
-                wingman: 1,
-                ..property_read(50.0, 100.0)
-            },
-        ),
-    ];
-    for (source, read) in cases {
-        let mut memory = Memory::default();
-        memory
-            .entity_world
-            .human_properties
-            .insert((human, 1), read);
-        let mut p = property_program(source, &mut memory, vec![Reference(human)], vec![]);
-        let result = p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory);
-        assert!(
-            matches!(&result, Err(RuntimeError::Scheduler(m)) if m.contains("UnsupportedCommand(102)")),
-            "{result:?}"
-        );
-        assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
-        assert!(memory.entity_world.property_sets.is_empty());
-    }
+    // Energy falling below 0.01 needs C_human::Hit.
+    let mut memory = Memory::default();
+    memory
+        .entity_world
+        .human_properties
+        .insert((human, 1), property_read(50.0, 100.0));
+    let mut p = property_program(
+        b"human_setproperty 0,0,Energy",
+        &mut memory,
+        vec![Reference(human)],
+        vec![],
+    );
+    let result = p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory);
+    assert!(
+        matches!(&result, Err(RuntimeError::Scheduler(m)) if m.contains("UnsupportedCommand(102)")),
+        "{result:?}"
+    );
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
+    assert!(memory.entity_world.property_sets.is_empty());
     // An already-dead human can be set to zero again without a Hit.
     let mut memory = Memory::default();
     memory.entity_world.human_properties.insert(
@@ -3905,6 +3903,159 @@ fn human_setproperty_stops_before_unowned_death_and_hud_effects() {
     p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
         .unwrap();
     assert_eq!(memory.entity_world.property_sets, vec![(human, 1, 0.0)]);
+}
+
+#[test]
+fn human_setproperty_shows_player_and_wingman_lives() {
+    use crate::original_program::RuntimeReferenceSlot::Reference;
+    let human = ActorReferenceId::from_existing(24);
+    for (read, expected) in [
+        (
+            crate::script_lookup::HumanPropertyRead {
+                game_player: true,
+                ..property_read(50.0, 100.0)
+            },
+            // Lives follow the stored energy: 90 percent.
+            RuntimeEffect::HudPlayerLives(90),
+        ),
+        (
+            crate::script_lookup::HumanPropertyRead {
+                wingman: 2,
+                ..property_read(45.0, 60.0)
+            },
+            // 90 percent of 60, back as a percentage, in the original's
+            // single-precision order (the stored value, then lives).
+            RuntimeEffect::HudWingmanLives(
+                2,
+                ftol_low_word(90.0f32 * 0.01 * 60.0 / 60.0 * 100.0) as u32,
+            ),
+        ),
+    ] {
+        let mut memory = Memory::default();
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, 1), read);
+        let mut p = property_program(
+            b"human_setproperty 0,90,Energy",
+            &mut memory,
+            vec![Reference(human)],
+            vec![],
+        );
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert_eq!(memory.entity_world.property_sets.len(), 1);
+        let lives: Vec<RuntimeEffect> = memory
+            .events
+            .iter()
+            .map(|event| event.0)
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    RuntimeEffect::HudPlayerLives(_) | RuntimeEffect::HudWingmanLives(..)
+                )
+            })
+            .collect();
+        assert_eq!(lives, vec![expected]);
+    }
+}
+
+#[test]
+fn hud_lives_cast_matches_the_ftol_low_word() {
+    assert_eq!(ftol_low_word(89.9), 89);
+    assert_eq!(ftol_low_word(-0.5), 0);
+    // Indefinite i64::MIN keeps a zero low word; large values wrap.
+    assert_eq!(ftol_low_word(f32::INFINITY), 0);
+    assert_eq!(ftol_low_word(f32::NAN), 0);
+    assert_eq!(ftol_low_word(3.0e9), -1_294_967_296);
+}
+
+#[test]
+fn zatmyse_fades_with_the_default_time() {
+    for (source, expected) in [
+        (&b"zatmyse 1,1"[..], RuntimeEffect::HudFadeInOut(true, 1)),
+        (b"zatmyse 0", RuntimeEffect::HudFadeInOut(false, 500)),
+    ] {
+        let mut memory = Memory::default();
+        let mut p = program(source, &mut memory);
+        p.init_fresh_runtime(&mut memory).unwrap();
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert!(memory.events.iter().any(|event| event.0 == expected));
+    }
+}
+
+#[test]
+fn wingman_setindicator_sets_the_human_and_the_hud() {
+    use crate::original_program::RuntimeReferenceSlot::{Empty, Reference};
+    let human = ActorReferenceId::from_existing(25);
+    let mut memory = Memory::default();
+    memory
+        .entity_world
+        .human_properties
+        .insert((human, 1), property_read(30.0, 60.0));
+    let mut p = property_program(
+        b"wingman_setindicator 0,5,1",
+        &mut memory,
+        vec![Reference(human)],
+        vec![],
+    );
+    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert_eq!(memory.entity_world.wingman_sets, vec![(human, 1, 5)]);
+    let hud: Vec<RuntimeEffect> = memory
+        .events
+        .iter()
+        .map(|event| event.0)
+        .filter(|effect| {
+            matches!(
+                effect,
+                RuntimeEffect::HudWingmanName(..)
+                    | RuntimeEffect::HudWingmanLives(..)
+                    | RuntimeEffect::HudAddFlags(_)
+            )
+        })
+        .collect();
+    assert_eq!(
+        hud,
+        vec![
+            RuntimeEffect::HudWingmanName(1, 5),
+            RuntimeEffect::HudWingmanLives(1, 50),
+            RuntimeEffect::HudAddFlags(crate::indicators::INDF_WINGMAN2),
+        ]
+    );
+    // Fewer than three words are rejected when the line compiles.
+    let mut memory = Memory::default();
+    let mut p = program(b"wingman_setindicator 0,5", &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!((progress.accepted, progress.errors), (0, 1));
+    // A slot outside MAX_WINGMEN, an empty register or a non-human: nothing.
+    for (source, actors, non_human) in [
+        (
+            &b"wingman_setindicator 0,5,4"[..],
+            vec![Reference(human)],
+            false,
+        ),
+        (b"wingman_setindicator 0,5,0", vec![Empty], false),
+        (b"wingman_setindicator 0,5,0", vec![Reference(human)], true),
+    ] {
+        let mut memory = Memory::default();
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, 1), property_read(30.0, 60.0));
+        if non_human {
+            memory.entity_world.non_humans.insert(human);
+        }
+        let mut p = property_program(source, &mut memory, actors, vec![]);
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert!(memory.entity_world.wingman_sets.is_empty());
+    }
 }
 
 #[test]

@@ -139,6 +139,33 @@ fn owned_program_updates_live_game_flags_and_resolves_the_retained_actor() {
 }
 
 #[test]
+fn zatmyse_reaches_the_installed_indicators() {
+    let source = b"commandblock 1\nzatmyse 1,0\ncommandblock 0";
+    // Without mafiaIndicators the command stops at its effect.
+    let owner = fixture(source);
+    let mut session = owner.session();
+    load(&mut session, &[]).unwrap();
+    session.indicators = None;
+    session.initialize_owned_global_programs().unwrap();
+    let error = run(&mut session).unwrap_err();
+    assert!(format!("{error:?}").contains("session mafiaIndicators unavailable"));
+    let program = &session.loader().unwrap().content.programs()[0];
+    assert_eq!(program.runtime().unwrap().fields.program_counter(), 1);
+    finish(&mut session);
+    // The fixture's installed HUD fades to dark at once.
+    let owner = fixture(source);
+    let mut session = owner.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    assert!(!session.indicators.as_ref().unwrap().fade_in_out_is_dark());
+    run(&mut session).unwrap();
+    let hud = session.indicators.as_ref().unwrap();
+    assert!(hud.fade_in_out_is_dark());
+    assert_eq!(hud.fade_color(), 0xff00_0000);
+    finish(&mut session);
+}
+
+#[test]
 fn policemanager_add_follows_the_live_manager_activity() {
     let source =
         b"commandblock 1\npolicemanager_add \"nobody\"\ngame_nightmission 1\ncommandblock 0";

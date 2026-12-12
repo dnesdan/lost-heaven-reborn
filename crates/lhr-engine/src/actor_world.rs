@@ -4383,6 +4383,28 @@ impl ActorWorld {
             wingman: human.wingman(),
         }))
     }
+    /// C_human::SetWingman store for WINGMAN_SETINDICATOR. Non-humans are a
+    /// host defect here: the caller has already passed the type gate.
+    pub fn set_human_wingman(
+        &mut self,
+        actor: ActorReferenceId,
+        slot: i32,
+        name: u32,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Entity | ActorVtable::Player
+        ) {
+            return Err(ActorWorldError::NotHuman);
+        }
+        self.actors[i]
+            .human
+            .as_mut()
+            .ok_or(ActorWorldError::NotHuman)?
+            .set_wingman(slot, name);
+        Ok(())
+    }
     /// Current-bank store for HUMAN_SETPROPERTY. Non-humans are a host
     /// defect here: the caller has already passed the type gate.
     pub fn set_human_property(

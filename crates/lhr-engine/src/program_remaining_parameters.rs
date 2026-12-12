@@ -10,7 +10,8 @@
 //! HUMAN_SETFIRETARGET defaults its second word to -1. EMITPARTICLE owns
 //! three words and publishes the third-word default (-1) after conversion
 //! of the second word, before any explicit third-word conversion.
-//! Other selectors retain the legacy 1-3-integer fallback. That fallback
+//! WINGMAN_SETINDICATOR admits exactly three words. Other selectors retain
+//! the legacy 1-3-integer fallback. That fallback
 //! is not evidence of their original parameter layouts or execution.
 
 #![forbid(unsafe_code)]
@@ -112,6 +113,11 @@ impl RemainingParameterSlot {
                 return Ok(false);
             }
             3
+        } else if let Some(exact) = exact_word_count(opcode) {
+            if params.count != exact {
+                return Ok(false);
+            }
+            exact
         } else {
             // Legacy admission for selectors whose layouts are still unaudited.
             if params.count < 1 || params.count > 3 {
@@ -160,6 +166,15 @@ fn optional_second_default(opcode: u32) -> Option<i32> {
     }
 }
 
+/// Selectors whose DecodeParams arm admits exactly this many words:
+/// WINGMAN_SETINDICATOR (mafia-re c894500 game/mission/C_program.cpp:1307).
+fn exact_word_count(opcode: u32) -> Option<usize> {
+    match opcode {
+        122 => Some(3),
+        _ => None,
+    }
+}
+
 fn optional_third_default(opcode: u32) -> Option<i32> {
     match opcode {
         113 => Some(-1),
@@ -185,7 +200,9 @@ mod tests {
     #[test]
     fn legacy_remaining_accepts_one_to_three_ints() {
         for opcode in REMAINING_OPCODE_IDS {
-            if optional_second_default(opcode).is_some() || optional_third_default(opcode).is_some()
+            if optional_second_default(opcode).is_some()
+                || optional_third_default(opcode).is_some()
+                || exact_word_count(opcode).is_some()
             {
                 continue;
             }

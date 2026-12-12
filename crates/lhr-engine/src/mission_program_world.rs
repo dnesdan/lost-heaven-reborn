@@ -600,6 +600,16 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .human_property(actor, property)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
+    fn set_human_wingman(
+        &mut self,
+        actor: ActorReferenceId,
+        slot: i32,
+        name: u32,
+    ) -> Result<(), LookupError> {
+        self.world
+            .set_human_wingman(actor, slot, name)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
     fn set_human_property(
         &mut self,
         actor: ActorReferenceId,

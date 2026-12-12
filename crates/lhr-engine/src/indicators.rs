@@ -442,6 +442,9 @@ pub struct IndicatorsState {
     thief_indicator: f32,
     refulling_indicator: f32,
     fade_color: u32,
+    fade_length: u32,
+    fade_time: u32,
+    fade_in: bool,
     overlay_fade: f32,
     overlay_color: u32,
     overlay_name: Option<Vec<u8>>,
@@ -546,6 +549,9 @@ impl IndicatorsState {
             thief_indicator: 0.0,
             refulling_indicator: 0.0,
             fade_color: 0,
+            fade_length: 0,
+            fade_time: 0,
+            fade_in: false,
             overlay_fade: 0.0,
             overlay_color: 0,
             overlay_name: None,
@@ -1067,33 +1073,73 @@ impl IndicatorsState {
     }
 
     /// `FadeInOutIsDark` (GAME 0x5fa400, `g_indicators.cpp:1225-1228`).
-    /// The `FadeInOut` state machine (GAME 0x5fa370/0x5fa3e0) stays an
-    /// explicit-Unsupported STUB (`fade_in_out`/`fade_in_out_get_state`).
     pub fn fade_in_out_is_dark(&self) -> bool {
         self.is_shown(INDF_FADE)
     }
 
-    /// `FadeInOut` (GAME RVA 0x1fa370, VA 0x5fa370; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:1219-1223`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// fade state machine owner is missing, so the on/time/color triple
-    /// stages nothing and the call is rejected.
-    pub fn fade_in_out(
-        &self,
-        _on: bool,
-        _time: u32,
-        _color: u32,
-    ) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("fade state machine"))
+    /// `FadeInOut` (GAME RVA 0x1fa370, VA 0x5fa370; mafia-re c894500
+    /// `game/ui/g_indicators.cpp:1561-1576`): start a fade towards dark
+    /// (`fade_in`) or back to the scene over `time` ms in `color`, showing
+    /// INDF_FADE. With no time a fade to dark is opaque at once and a fade
+    /// back removes INDF_FADE at once. `tick_fade` advances it; its caller,
+    /// the frame loop's `mafiaIndicators.Tick` (Main.cpp GameLoopSingle), is
+    /// not composed yet, so a timed fade holds its start state until then.
+    pub fn fade_in_out(&mut self, fade_in: bool, time: u32, color: u32) {
+        self.fade_length = time;
+        self.fade_time = time;
+        self.fade_in = fade_in;
+        self.fade_color = color;
+        self.show_flags |= INDF_FADE;
+        if self.fade_length == 0 {
+            if fade_in {
+                self.fade_color |= 0xff00_0000;
+            } else {
+                self.show_flags &= !INDF_FADE;
+            }
+        }
     }
 
-    /// `FadeInOutGetState` (GAME RVA 0x1fa3e0, VA 0x5fa3e0; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:1225-1230`, cited
-    /// only): explicit-Unsupported STUB. The reference STUB returns true,
-    /// but the fade state machine owner is missing, so no state is read
-    /// and the call is rejected instead of repeating the placeholder.
-    pub fn fade_in_out_get_state(&self) -> Result<bool, IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("fade state machine"))
+    /// `FadeInOutGetState` (GAME RVA 0x1fa3e0, VA 0x5fa3e0; mafia-re
+    /// c894500 `game/ui/g_indicators.cpp:1578-1584`): false while a fade is
+    /// still running, else true.
+    pub fn fade_in_out_get_state(&self) -> bool {
+        !(self.fade_time != 0 && self.show_flags & INDF_FADE != 0)
+    }
+
+    /// The fade step of `G_IndicatorsClass::Tick` (mafia-re c894500
+    /// `game/ui/g_indicators.cpp:4405-4426`; the rest of Tick is not ported,
+    /// so no RVA is claimed): count the remaining time down and set the
+    /// colour's alpha to the elapsed share (dark) or the remaining share
+    /// (back to the scene). At the end a fade to dark stays opaque and a fade
+    /// back removes INDF_FADE.
+    pub fn tick_fade(&mut self, time: u32) {
+        if self.show_flags & INDF_FADE == 0 {
+            return;
+        }
+        if self.fade_time > time {
+            self.fade_time -= time;
+            let mut share = if self.fade_time != 0 && self.fade_length != 0 {
+                self.fade_time as f32 / self.fade_length as f32
+            } else {
+                1.0
+            };
+            if self.fade_in {
+                share = 1.0 - share;
+            }
+            self.fade_color = (self.fade_color & 0x00ff_ffff) | (((share * 255.0) as u32) << 24);
+        } else {
+            self.fade_time = 0;
+            if self.fade_in {
+                self.fade_color = (self.fade_color & 0x00ff_ffff) | 0xff00_0000;
+            } else {
+                self.show_flags &= !INDF_FADE;
+            }
+        }
+    }
+
+    /// The fade colour the full-screen quad is drawn in while INDF_FADE shows.
+    pub fn fade_color(&self) -> u32 {
+        self.fade_color
     }
 
     /// `SetOverlayFade` (GAME 0x5fa410, `g_indicators.cpp:1231-1235`).
@@ -2464,28 +2510,38 @@ mod tests {
     }
 
     #[test]
-    fn rva_1fa370_fade_in_out_is_unsupported() {
-        // GAME VA 0x5fa370 (RVA 0x1fa370): reference STUB; neither the flag
-        // word nor any timer state moves.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.fade_in_out(true, 30, 0xff000000).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("fade state machine")
-        );
-        assert!(!state.fade_in_out_is_dark());
+    fn rva_1fa370_fade_to_dark_runs_over_its_time_and_stays_opaque() {
+        let mut state = IndicatorsState::constructed(staged_clock());
+        assert!(state.fade_in_out_get_state());
+        state.fade_in_out(true, 1000, 0x0012_3456);
+        assert!(state.fade_in_out_is_dark());
+        assert!(!state.fade_in_out_get_state());
+        // A quarter elapsed: 750 ms left of 1000, alpha (1 - 0.75) * 255.
+        state.tick_fade(250);
+        assert_eq!(state.fade_color(), 0x3f12_3456);
+        state.tick_fade(750);
+        assert_eq!(state.fade_color(), 0xff12_3456);
+        assert!(state.fade_in_out_is_dark());
+        assert!(state.fade_in_out_get_state());
     }
 
     #[test]
-    fn rva_1fa3e0_fade_in_out_get_state_is_unsupported() {
-        // GAME VA 0x5fa3e0 (RVA 0x1fa3e0): reference STUB; the placeholder
-        // true is not repeated, the call is rejected.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.fade_in_out_get_state().unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("fade state machine")
-        );
+    fn rva_1fa3e0_fade_back_ends_by_removing_the_flag() {
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.fade_in_out(false, 400, 0);
+        state.tick_fade(100);
+        // 300 of 400 left: alpha 0.75 * 255.
+        assert_eq!(state.fade_color() >> 24, 191);
+        assert!(!state.fade_in_out_get_state());
+        state.tick_fade(400);
+        assert!(!state.fade_in_out_is_dark());
+        assert!(state.fade_in_out_get_state());
+        // Without time: dark is opaque at once, back clears at once.
+        state.fade_in_out(true, 0, 0x10);
+        assert_eq!(state.fade_color(), 0xff00_0010);
+        assert!(state.fade_in_out_is_dark());
+        state.fade_in_out(false, 0, 0);
+        assert!(!state.fade_in_out_is_dark());
     }
 
     #[test]

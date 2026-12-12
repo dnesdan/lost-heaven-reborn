@@ -219,6 +219,18 @@ pub trait LookupWorldBackend {
         let _ = (actor, property);
         Err(LookupError::UnsupportedWorldBackend)
     }
+    /// C_human::SetWingman store (mafia-re c894500 game/actors/C_human.h
+    /// SetWingman, GAME 0x47b7c0) for WINGMAN_SETINDICATOR: the HUD wingman
+    /// slot and name of a resolved PLAYER/ENTITY human. The default refuses.
+    fn set_human_wingman(
+        &mut self,
+        actor: ActorReferenceId,
+        slot: i32,
+        name: u32,
+    ) -> Result<(), LookupError> {
+        let _ = (actor, slot, name);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
     /// Store into the current property bank of a resolved PLAYER/ENTITY
     /// human (HUMAN_SETPROPERTY). The default refuses.
     fn set_human_property(

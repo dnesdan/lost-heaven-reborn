@@ -974,6 +974,16 @@ pub enum RuntimeEffect {
     ReleaseGetActorsDist(u32),
     /// POLICEMANAGER_ADD: the game's police manager takes the named human.
     PoliceManagerAdd,
+    /// mafiaIndicators.FadeInOut(fade to dark, time ms, colour 0) (ZATMYSE).
+    HudFadeInOut(bool, u32),
+    /// mafiaIndicators.PlayerSetLives(lives).
+    HudPlayerLives(u32),
+    /// mafiaIndicators.PlayerSetWingmanName(slot, name).
+    HudWingmanName(u32, u32),
+    /// mafiaIndicators.PlayerSetWingmanLives(slot, lives).
+    HudWingmanLives(u32, u32),
+    /// mafiaIndicators.AddFlags(flags).
+    HudAddFlags(u32),
     AllocateHumanProperty,
     ConvertHumanProperty(usize),
     ReleaseHumanProperty(u32),
@@ -2999,6 +3009,35 @@ impl<B: RuntimeBackend> Process<'_, B> {
             _ => None,
         }
     }
+    /// The HUD lives value the property and wingman commands show: current
+    /// energy as a whole percentage of its maximum, at least 1 unless the
+    /// human is dead (C_program.cpp:4489-4500, 4837-4840).
+    fn hud_lives(&mut self, actor: ActorReferenceId) -> Result<u32, RuntimeError> {
+        let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
+        let read = world
+            .human_property(actor, crate::human_actor::HUMAN_PROPERTY_ENERGY)
+            .map_err(RuntimeError::Lookup)?
+            .ok_or(RuntimeError::Domain("hud lives read on a non-human"))?;
+        let dead = world.actor_dead(actor).map_err(RuntimeError::Lookup)?;
+        let mut lives = ftol_low_word(read.current / read.max * 100.0);
+        if !dead {
+            lives = lives.max(1);
+        }
+        Ok(lives as u32)
+    }
+    /// Current legacy integer words (the Remaining parameter family).
+    fn current_remaining_words(
+        &self,
+        state: &ResetState,
+    ) -> Result<Vec<Option<i32>>, RuntimeError> {
+        self.instructions
+            .active()
+            .get(state.program_counter as usize)
+            .and_then(|instruction| instruction.parameter.as_ref())
+            .and_then(|parameter| parameter.remaining_parameter())
+            .map(|parameter| parameter.values().to_vec())
+            .ok_or(RuntimeError::Domain("current integer words unavailable"))
+    }
     /// Current HUMAN_SETPROPERTY/GETPROPERTY payload.
     fn current_human_property(&self, state: &ResetState) -> Option<&HumanPropertyParameter> {
         self.instructions
@@ -4495,11 +4534,12 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 // game/mission/C_program.cpp:4456-4501): a bad actor
                 // register or a non-human advances without effect. The value
                 // is the literal, or the float register when it is in range;
-                // the property becomes that percentage of its maximum. Two
-                // follow-ups have no owner yet, so the command stops before
-                // any store when it would reach them: energy dropping below
-                // 0.01 (the death C_human::Hit) and a human shown on the HUD
-                // (the player's or a wingman's lives indicator).
+                // the property becomes that percentage of its maximum. Energy
+                // dropping below 0.01 needs the death C_human::Hit, which has
+                // no owner yet, so the command stops before any store there.
+                // The player's or a wingman's lives then go to the HUD; a
+                // missing HUD stops after the store, which a retry repeats
+                // with the same value.
                 let Some(&HumanPropertyParameter::Set {
                     actor,
                     value,
@@ -4525,8 +4565,8 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     } else {
                         read.energy
                     };
-                    let dies = read.energy >= 0.01 && energy_after < 0.01;
-                    if dies || read.game_player || read.wingman > -1 {
+                    // `!(x < .01)` keeps the original's NaN behaviour.
+                    if !(read.energy < 0.01) && energy_after < 0.01 {
                         return Err(RuntimeError::UnsupportedCommand(opcode));
                     }
                     let target = self.actor_register(actor).ok_or(RuntimeError::Domain(
@@ -4537,6 +4577,85 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .map_err(RuntimeError::Lookup)?
                         .set_human_property(target, property, stored)
                         .map_err(RuntimeError::Lookup)?;
+                    if read.game_player || read.wingman > -1 {
+                        let lives = self.hud_lives(target)?;
+                        let effect = if read.game_player {
+                            RuntimeEffect::HudPlayerLives(lives)
+                        } else {
+                            RuntimeEffect::HudWingmanLives(read.wingman as u32, lives)
+                        };
+                        self.effect(state, effect)?;
+                    }
+                }
+            }
+            234 => {
+                // ZATMYSE (mafia-re c894500 game/mission/C_program.cpp
+                // :6177-6185): the screen fades to dark (nonzero first word)
+                // or back over the second word's milliseconds (500 when
+                // omitted), in colour 0.
+                let values = self.current_remaining_words(state)?;
+                let (on, time) = (
+                    values
+                        .first()
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain("current zatmyse switch unavailable"))?,
+                    values
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain("current zatmyse time unavailable"))?,
+                );
+                self.effect(state, RuntimeEffect::HudFadeInOut(on != 0, time as u32))?;
+            }
+            122 => {
+                // WINGMAN_SETINDICATOR (mafia-re c894500
+                // game/mission/C_program.cpp:4827-4857): for a PLAYER/ENTITY
+                // in the register and a slot below MAX_WINGMEN, the human
+                // becomes that HUD wingman with the name word, and the HUD
+                // shows its name, lives and slot flag. Otherwise nothing.
+                // A missing HUD stops after SetWingman; a retry stores the
+                // same slot and name again.
+                let values = self.current_remaining_words(state)?;
+                let (register, name, slot) = (
+                    values
+                        .first()
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain("current wingman register unavailable"))?,
+                    values
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain("current wingman name unavailable"))?,
+                    values
+                        .get(2)
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain("current wingman slot unavailable"))?,
+                );
+                let target = if (0..crate::indicators::MAX_WINGMEN as i32).contains(&slot) {
+                    self.human_property_target(register, crate::human_actor::HUMAN_PROPERTY_ENERGY)?
+                        .and_then(|_| self.actor_register(register))
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    self.backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .set_human_wingman(target, slot, name as u32)
+                        .map_err(RuntimeError::Lookup)?;
+                    self.effect(
+                        state,
+                        RuntimeEffect::HudWingmanName(slot as u32, name as u32),
+                    )?;
+                    let lives = self.hud_lives(target)?;
+                    self.effect(state, RuntimeEffect::HudWingmanLives(slot as u32, lives))?;
+                    self.effect(
+                        state,
+                        RuntimeEffect::HudAddFlags(crate::indicators::INDF_WINGMAN1 << slot),
+                    )?;
                 }
             }
             136 => {
@@ -4555,12 +4674,12 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 self.effect(state, RuntimeEffect::PoliceManagerAdd)?;
             }
-            36 | 45 | 68 | 101 | 106 | 122 | 129 | 135 | 181 | 187 | 234 => {
+            36 | 45 | 68 | 101 | 106 | 129 | 135 | 181 | 187 => {
                 // Remaining MISE01 commands: soundfade (36), recloadfull (45),
                 // loaddifferences (68), compareownerwithex (101),
-                // human_force_settocar (106), wingman_setindicator (122),
+                // human_force_settocar (106),
                 // autosavegame (129), policemanager_on (135),
-                // stream_create (181), stream_fadevol (187), zatmyse (234).
+                // stream_create (181), stream_fadevol (187).
                 // Their parameters decode, but their owners (car, player,
                 // police, streams) are not reconstructed, so execution stops
                 // here instead of advancing as a no-op success.
@@ -5025,6 +5144,22 @@ impl<B: RuntimeBackend> Process<'_, B> {
         advance.apply(state, self.last_pc, self.elapsed, self.command_time, delta);
         Ok(None)
     }
+}
+
+/// The original's `(int)` cast through `__ftol` (GAME 0x6109d0): FISTP to a
+/// qword, then the caller keeps the low word. Outside the i64 range, an
+/// infinity or NaN store the qword indefinite i64::MIN, whose low word is 0;
+/// larger finite values wrap. Rust's `as` saturates instead.
+fn ftol_low_word(value: f32) -> i32 {
+    let value = f64::from(value);
+    let qword = if value.is_finite()
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
+    {
+        value.trunc() as i64
+    } else {
+        i64::MIN
+    };
+    qword as i32
 }
 
 impl Advance {

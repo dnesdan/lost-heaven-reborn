@@ -17844,8 +17844,7 @@
       "name": "G_IndicatorsClass::FadeInOut",
       "symbol": "lhr_engine::indicators::IndicatorsState::fade_in_out",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Behaviour from mafia-re c894500 game/ui/g_indicators.cpp:1561-1584 (FUNCTION: GAME); tests rva_1fa370_fade_to_dark_runs_over_its_time_and_stays_opaque, rva_1fa3e0_fade_back_ends_by_removing_the_flag; not yet diffed against the binary."
     },
     {
       "binary": "Game.exe",
@@ -17854,8 +17853,7 @@
       "name": "G_IndicatorsClass::FadeInOutGetState",
       "symbol": "lhr_engine::indicators::IndicatorsState::fade_in_out_get_state",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Behaviour from mafia-re c894500 game/ui/g_indicators.cpp:1561-1584 (FUNCTION: GAME); tests rva_1fa370_fade_to_dark_runs_over_its_time_and_stays_opaque, rva_1fa3e0_fade_back_ends_by_removing_the_flag; not yet diffed against the binary."
     },
     {
       "binary": "Game.exe",

@@ -17,6 +17,15 @@ pub struct SessionProgramEffects<'a> {
     game: &'a mut GameInlineState,
     lights: crate::mission_effects::SessionLightGraph,
     police: &'a crate::police_state::PoliceGameInitState,
+    indicators: Option<&'a mut crate::indicators::IndicatorsState>,
+}
+
+impl SessionProgramEffects<'_> {
+    fn hud(&mut self) -> Result<&mut crate::indicators::IndicatorsState, String> {
+        self.indicators
+            .as_deref_mut()
+            .ok_or_else(|| "session mafiaIndicators unavailable".to_string())
+    }
 }
 
 /// Snapshot one scene's light-relevant words for a program-effects owner.
@@ -102,6 +111,11 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             MissionObjectivesClear => self.game.mission_objectives_clear(),
             IntroSubtitleAdd(first, second) => self.game.mission_intro_subtitle_add(first, second),
             SubtitleAdd(id) => self.game.mission_subtitle_add(id),
+            HudFadeInOut(on, time) => self.hud()?.fade_in_out(on, time, 0),
+            HudPlayerLives(lives) => self.hud()?.player_set_lives(lives),
+            HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
+            HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
+            HudAddFlags(flags) => self.hud()?.add_flags(flags),
             PoliceManagerAdd => {
                 // AddPerson and DriveCar return at once on an inactive
                 // manager, so the name lookup has nothing to hand over.
@@ -443,6 +457,7 @@ impl MissionLoadSession {
                     game: &mut session.game_inline,
                     lights,
                     police: &session.police_init,
+                    indicators: session.indicators.as_mut(),
                 };
                 operation(
                     &mut session.loader.as_mut().unwrap().content.actors.world,
@@ -491,6 +506,7 @@ impl MissionLoadSession {
                         game: &mut session.game_inline,
                         lights,
                         police: &session.police_init,
+                        indicators: session.indicators.as_mut(),
                     })
             },
         )
@@ -528,6 +544,7 @@ impl MissionLoadSession {
                     game: &mut session.game_inline,
                     lights,
                     police: &session.police_init,
+                    indicators: session.indicators.as_mut(),
                 };
                 session
                     .loader
@@ -588,6 +605,7 @@ impl MissionLoadSession {
                     game: &mut session.game_inline,
                     lights,
                     police: &session.police_init,
+                    indicators: session.indicators.as_mut(),
                 };
                 session
                     .loader
