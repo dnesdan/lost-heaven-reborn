@@ -370,9 +370,6 @@ impl ParticleHlpQueue {
 }
 
 // ---- Contract boundaries (no parity credit) ----
-pub fn emitor_duplicate_contract() -> Out<()> {
-    Err(ParticleError::ContractBoundary { rva: 0x3f6b0 })
-}
 pub fn emitor_kill_elements_contract() -> Out<()> {
     Err(ParticleError::ContractBoundary { rva: 0x3f910 })
 }
@@ -502,11 +499,11 @@ mod particle_y2_tests {
     fn queue_and_render_are_boundaries() {
         // 0x41320 (part_base render arms) is contract via
         // frame_emitor::part_base_render_plan (reference-reported arms, no
-        // formed body); the add-fgroups queue and the emitor/element-tick
-        // interiors stay boundaries.
+        // formed body); the add-fgroups queue and the element-tick interior
+        // stay boundaries (emitor Duplicate 0x3f6b0 is
+        // frame_emitor::ModelArena::emitor_duplicate).
         for (f, rva) in [
             (part_base_add_fgroups_contract as fn() -> Out<()>, 0x40820),
-            (emitor_duplicate_contract as fn() -> Out<()>, 0x3f6b0),
             (part_element_tick_contract as fn() -> Out<()>, 0x3fe40),
         ] {
             assert_eq!(f(), Err(ParticleError::ContractBoundary { rva }));

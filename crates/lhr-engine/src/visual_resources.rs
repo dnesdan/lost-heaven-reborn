@@ -47,6 +47,13 @@ resource_key!(MaterialKey);
 resource_key!(FaceGroupKey);
 resource_key!(MeshLevelKey);
 resource_key!(MeshObjectKey);
+#[cfg(test)]
+impl MeshObjectKey {
+    /// Unowned identity for tests that only observe handle ordering.
+    pub(crate) fn synthetic(arena: u64, slot: u32) -> Self {
+        Self { arena, slot }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureKey(pub u64);

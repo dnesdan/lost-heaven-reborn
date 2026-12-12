@@ -3746,11 +3746,10 @@
       "binary": "LS3DF.dll",
       "rva": "0x3f6b0",
       "va": "0x1003f6b0",
-      "name": "I3D_emitor::Duplicate visual path (upstream working name, NOT original)",
-      "symbol": "lhr_engine::particle_emitor_elements::emitor_duplicate_contract",
+      "name": "I3D_emitor::Duplicate (upstream working name, NOT original)",
+      "symbol": "lhr_engine::frame_emitor::ModelArena::emitor_duplicate",
       "tier": "contract",
-      "evidence": "Ghidra formed no body (vtable-dispatched, fallback past probe window); guard + dispatch per mafia-re I3d_particle.cpp:776-831; tier contract per the unresolved-boundary rule",
-      "stub": true
+      "evidence": "Ghidra formed no body (vtable-dispatched, fallback past probe window); mafia-re c894500 ls3df/I3D/visuals/I3d_particle.cpp:777-831 (100% in its LS3DF progress): null/self 0x80000007, base I3D_frame::Duplicate, emitter source SetMesh + 29 parameter words, non-visual OK, visual billboard clear, object visual SetMesh (BBRD sets billboard), other visual 0x80000005; mesh reference owned by the loaded visual resources; lensflare and unloaded object visuals refused before effects; tier contract per the unresolved-boundary rule"
     },
     {
       "binary": "LS3DF.dll",

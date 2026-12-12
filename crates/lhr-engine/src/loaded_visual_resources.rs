@@ -995,6 +995,38 @@ impl LoadedVisualResources {
         }
         object.mesh.ok_or(LoadedVisualError::InvalidGeometry)
     }
+    /// Read-only admission for a holder outside the object owners (an
+    /// emitter's mesh slot): the mesh must be live in an available owner.
+    pub(crate) fn check_mesh_object(&self, mesh: MeshObjectKey) -> Result<()> {
+        if self.objects.is_poisoned() {
+            return Err(ObjectError::Poisoned.into());
+        }
+        self.objects
+            .managed()
+            .resources()
+            .mesh_object(mesh)
+            .map(|_| ())
+            .map_err(|e| LoadedVisualError::Object(ObjectError::Managed(e.into())))
+    }
+    /// The live reference count of a mesh object (native `I3D_mesh_object`
+    /// AddRef/Release counter).
+    pub fn mesh_object_references(&self, mesh: MeshObjectKey) -> Result<u32> {
+        self.objects
+            .managed()
+            .resources()
+            .mesh_object(mesh)
+            .map(|object| object.references)
+            .map_err(|e| LoadedVisualError::Object(ObjectError::Managed(e.into())))
+    }
+    /// AddRef for a holder outside the object owners.
+    pub(crate) fn retain_mesh_object(&mut self, mesh: MeshObjectKey) -> Result<()> {
+        Ok(self.objects.retain_mesh_object(mesh)?)
+    }
+    /// Release for a holder outside the object owners; the last Release
+    /// frees the mesh object and its levels through the CPU storage.
+    pub(crate) fn release_mesh_object(&mut self, mesh: MeshObjectKey) -> Result<u32> {
+        Ok(self.objects.release_mesh_object(mesh, &mut self.backend)?)
+    }
     pub fn source_materials(&self, key: ObjectResourceKey) -> Result<&[lhr_assets::Material]> {
         self.objects.object(key)?;
         self.sources

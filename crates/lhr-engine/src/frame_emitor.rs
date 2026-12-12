@@ -20,6 +20,8 @@
 //! primitive is a caller contract (algorithm unevidenced). Helper phases and
 //! pure planners get no function credit.
 use crate::frame_transform::{FrameKey, FrameKind, I3dFrameState};
+use crate::i3d_object::{ObjectResourceKey, ObjectVisualType};
+use crate::loaded_visual_resources::LoadedVisualResources;
 use crate::model_loading::{ModelArena, ModelError};
 use crate::native_transform::SMatrix;
 use crate::scene_ownership::SectorKey;
@@ -28,6 +30,9 @@ use crate::scene_ownership::SectorKey;
 /// mirror RVA 0x31ab0 (MOV EAX imm); re-pin for particle paths (OPEN).
 pub const EMITOR_OK: u32 = 0;
 pub const EMITOR_INVALIDPARAMS: u32 = 0x8000_0007;
+/// I3DERR_GENERIC (mafia-re c894500 ls3df/ls3df.h:26), the Duplicate result
+/// for a source visual outside its type switch.
+pub const EMITOR_GENERIC: u32 = 0x8000_0005;
 /// m_Type word stored by the ctor at +0x110 (Ghidra 0x3de50).
 pub const FRAME_EMITOR_TYPE: u32 = 0x11;
 /// m_FrmFlags words. ON from I3D.h:259 (upstream); UPDATE|CHANGED combined
@@ -143,10 +148,10 @@ impl ParticleParam {
     }
 }
 
-/// Opaque host handle for the emitter mesh (native I3D_mesh_object* with
-/// AddRef/Release; pointer values never cross into the host).
+/// The emitter's mesh reference (native `I3D_mesh_object *mesh` with
+/// AddRef/Release): a mesh object of the arena's loaded visual resources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EmitorMeshHandle(pub u32);
+pub struct EmitorMeshHandle(pub crate::visual_resources::MeshObjectKey);
 
 /// Full emitter parameter + runtime state (Reset defaults are
 /// emitor_reset_defaults; differential at 0x3e930).
@@ -254,10 +259,133 @@ pub trait EmitorParamBackend {
     fn resolve_param_color(&self, word: u32) -> Option<[f32; 3]>;
     fn alloc_emitor_id(&mut self) -> u16;
 }
-/// Mesh AddRef/Release pair for SetMesh/dtor (device/host resource contract).
-pub trait EmitorMeshBackend {
-    fn retain_mesh(&mut self, mesh: EmitorMeshHandle);
-    fn release_mesh(&mut self, mesh: EmitorMeshHandle);
+/// Mesh AddRef/Release pair behind SetMesh and the dtor. The session holder
+/// is `LoadedEmitorMeshes`; a failed call leaves the slot holding exactly the
+/// reference it still owns.
+trait EmitorMeshBackend {
+    /// Read-only admission of a mesh about to be stored. Native AddRef cannot
+    /// fail; the host refuses an unknown mesh before the old Release instead.
+    fn check_mesh(&self, mesh: EmitorMeshHandle) -> Result<(), ModelError>;
+    fn retain_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError>;
+    fn release_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError>;
+}
+
+/// Original SetMesh order, RVA 0x3dfc0 (mafia-re c894500
+/// ls3df/I3D/visuals/I3d_particle.cpp:356): an equal handle returns with no
+/// effects; the old Release precedes the new AddRef and the store. The slot
+/// is cleared only after its Release succeeded, so a refused Release never
+/// drops a reference the emitter still holds.
+fn set_emitor_mesh_slot(
+    slot: &mut Option<EmitorMeshHandle>,
+    mesh: Option<EmitorMeshHandle>,
+    backend: &mut impl EmitorMeshBackend,
+) -> Result<(), ModelError> {
+    if *slot == mesh {
+        return Ok(());
+    }
+    if let Some(new) = mesh {
+        backend.check_mesh(new)?;
+    }
+    if let Some(old) = *slot {
+        backend.release_mesh(old)?;
+        *slot = None;
+    }
+    if let Some(new) = mesh {
+        backend.retain_mesh(new)?;
+        *slot = Some(new);
+    }
+    Ok(())
+}
+
+/// The arena's loaded visual-resource owner as the emitter mesh holder.
+struct LoadedEmitorMeshes<'a> {
+    emitor: FrameKey,
+    owner: Option<&'a mut LoadedVisualResources>,
+}
+impl LoadedEmitorMeshes<'_> {
+    fn owner(&mut self) -> Result<&mut LoadedVisualResources, ModelError> {
+        self.owner
+            .as_deref_mut()
+            .ok_or(ModelError::EmitorMeshOwnerUnavailable(self.emitor))
+    }
+}
+impl EmitorMeshBackend for LoadedEmitorMeshes<'_> {
+    fn check_mesh(&self, mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+        self.owner
+            .as_deref()
+            .ok_or(ModelError::EmitorMeshOwnerUnavailable(self.emitor))?
+            .check_mesh_object(mesh.0)
+            .map_err(ModelError::LoadedVisual)
+    }
+    fn retain_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+        self.owner()?
+            .retain_mesh_object(mesh.0)
+            .map_err(ModelError::LoadedVisual)
+    }
+    fn release_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+        self.owner()?
+            .release_mesh_object(mesh.0)
+            .map(|_| ())
+            .map_err(ModelError::LoadedVisual)
+    }
+}
+
+/// Source arms of the original Duplicate after the base copy (mafia-re
+/// c894500 ls3df/I3D/visuals/I3d_particle.cpp:777-831).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmitorDuplicateSource {
+    /// FRAME_EMITOR: the mesh and every particle parameter.
+    Emitor,
+    /// FRAME_VISUAL inside the type switch: an `I3D_object` whose mesh the
+    /// emitter takes (OBJ_, LMAP, SNGM, SMMR, MRPH; BBRD also sets billboard).
+    ObjectVisual {
+        object: ObjectResourceKey,
+        billboard: bool,
+    },
+    /// FRAME_VISUAL outside the switch (PROJ, MIRR): billboard cleared,
+    /// I3DERR_GENERIC. Native PRTB/PRTE/LNDP visuals also land here; the
+    /// host has no frames for them yet, so a future carrier must map here
+    /// rather than fall into `NonVisual`.
+    OtherVisual,
+    /// Any other frame type (including FRAME_SHADOW, which is not a visual):
+    /// the base copy only.
+    NonVisual,
+}
+
+/// The parameter words the emitter arm copies (mafia-re c894500
+/// ls3df/I3D/visuals/I3d_particle.cpp:785-813). The runtime words (time,
+/// emit countdown, emitted count), sector, id, elements and the mesh slot
+/// stay with the destination.
+fn copy_duplicated_emitor_params(dst: &mut I3dEmitorState, src: &I3dEmitorState) {
+    dst.emit_time_ms = src.emit_time_ms;
+    dst.emit_time_rnd = src.emit_time_rnd;
+    dst.life_time = src.life_time;
+    dst.life_time_rnd = src.life_time_rnd;
+    dst.scale = src.scale;
+    dst.grow_1 = src.grow_1;
+    dst.grow_2 = src.grow_2;
+    dst.pos_rnd = src.pos_rnd;
+    dst.dir_rnd = src.dir_rnd;
+    dst.fade_in = src.fade_in;
+    dst.fade_out = src.fade_out;
+    dst.dir_time = src.dir_time;
+    dst.dir_time_rnd = src.dir_time_rnd;
+    dst.dir_time_stray = src.dir_time_stray;
+    dst.velocity = src.velocity;
+    dst.velocity_end = src.velocity_end;
+    dst.part_flags = src.part_flags;
+    dst.max_particles = src.max_particles;
+    dst.velocity_world = src.velocity_world;
+    dst.velocity_end_world = src.velocity_end_world;
+    dst.rot_speed_1 = src.rot_speed_1;
+    dst.rot_speed_2 = src.rot_speed_2;
+    dst.billboard = src.billboard;
+    dst.rot_axis = src.rot_axis;
+    dst.axis_mode = src.axis_mode;
+    dst.pre_tick = src.pre_tick;
+    dst.color = src.color;
+    dst.color_end = src.color_end;
+    dst.omni_sector = src.omni_sector;
 }
 
 /// Manual [0,1] clamp limbs (SetParam COLOR arms). NaN fails both compares
@@ -892,15 +1020,18 @@ impl ModelArena {
         Ok(key)
     }
 
-    /// Original dtor, RVA 0x3df20 (differential: 45 insn/6 BB). Order-exact:
-    /// element backlinks cleared in index order (backend contract — the
-    /// native `(*p)->emitor = NULL` walk), mesh Release-if-present
-    /// (backend), elements storage dropped, mesh None. Base dtor stays with
-    /// its producer.
+    /// Original dtor, RVA 0x3df20 (differential: 45 insn/6 BB). Element
+    /// backlinks cleared in index order (backend contract — the native
+    /// `(*p)->emitor = NULL` walk), elements storage dropped (natively the
+    /// vector is freed after the Release; only a refused Release can observe
+    /// the difference), mesh
+    /// Release-if-present through the loaded visual-resource owner, mesh
+    /// None. A refused Release keeps the mesh in the slot (Release of the
+    /// frame stays refused); a retry finds no elements and releases again.
+    /// Base dtor stays with its producer.
     pub fn destroy_emitor_derived(
         &mut self,
         key: FrameKey,
-        backend: &mut impl EmitorMeshBackend,
         clear_element: &mut impl FnMut(FrameKey),
     ) -> Result<(), ModelError> {
         self.emitor_state_ref(key)?;
@@ -908,40 +1039,194 @@ impl ModelArena {
         for element in &elements {
             clear_element(*element);
         }
-        let mesh = self.emitor_state_mut(key)?.mesh.take();
-        if let Some(mesh) = mesh {
-            backend.release_mesh(mesh);
+        let index = self.frame_index(key)?;
+        let state = self.frames[index]
+            .emitor
+            .as_mut()
+            .ok_or(ModelError::EmitorFrameRequired(key))?;
+        if let Some(mesh) = state.mesh {
+            LoadedEmitorMeshes {
+                emitor: key,
+                owner: self.loaded_visual_resources.as_mut(),
+            }
+            .release_mesh(mesh)?;
+            state.mesh = None;
         }
         // The destructor is the point where the native emitor drops every
         // link to its emitted elements; the caller's `clear_element` and
-        // mesh backend have now retired what the emission backend handed
-        // out, so ordinary Release may retire the frame again.
-        let index = self.frame_index(key)?;
+        // the mesh Release have now retired what the emitter held, so
+        // ordinary Release may retire the frame again.
         self.frames[index].emitor_external_emission = false;
         Ok(())
     }
 
-    /// Original SetMesh, RVA 0x3dfc0 (differential: 19 insn/7 BB). Equal
-    /// pointer returns with no effects; old Release precedes new AddRef
-    /// (backend) and the store.
+    /// Original SetMesh, RVA 0x3dfc0 (differential: 19 insn/7 BB), over the
+    /// arena's loaded visual-resource owner: order in `set_emitor_mesh_slot`.
+    /// A None-to-None store needs no owner.
     pub fn emitor_set_mesh(
         &mut self,
         key: FrameKey,
         mesh: Option<EmitorMeshHandle>,
-        backend: &mut impl EmitorMeshBackend,
     ) -> Result<(), ModelError> {
         self.emitor_state_ref(key)?;
-        if self.emitor_state_ref(key)?.mesh == mesh {
+        let index = self.frame_index(key)?;
+        let slot = &mut self.frames[index]
+            .emitor
+            .as_mut()
+            .ok_or(ModelError::EmitorFrameRequired(key))?
+            .mesh;
+        let mut owner = LoadedEmitorMeshes {
+            emitor: key,
+            owner: self.loaded_visual_resources.as_mut(),
+        };
+        set_emitor_mesh_slot(slot, mesh, &mut owner)
+    }
+
+    /// Read-only admission of the mesh a Duplicate arm will store, run before
+    /// the base copy so a refused mesh leaves no effects.
+    fn check_emitor_mesh(
+        &self,
+        key: FrameKey,
+        mesh: Option<EmitorMeshHandle>,
+    ) -> Result<(), ModelError> {
+        let Some(mesh) = mesh else {
             return Ok(());
+        };
+        self.loaded_visual_resources
+            .as_ref()
+            .ok_or(ModelError::EmitorMeshOwnerUnavailable(key))?
+            .check_mesh_object(mesh.0)
+            .map_err(ModelError::LoadedVisual)
+    }
+
+    /// The live mesh of an object visual (native `I3D_object::GetMesh`).
+    fn emitor_object_visual_mesh(
+        &self,
+        src: FrameKey,
+        object: ObjectResourceKey,
+    ) -> Result<Option<EmitorMeshHandle>, ModelError> {
+        let owner = self
+            .loaded_visual_resources
+            .as_ref()
+            .ok_or(ModelError::EmitorDuplicateSourceUnavailable(src))?;
+        let mesh = owner
+            .objects()
+            .object_mesh_handle(object)
+            .map_err(|e| ModelError::LoadedVisual(e.into()))?;
+        Ok(mesh.map(EmitorMeshHandle))
+    }
+
+    /// Classifies a Duplicate source by its native frame/visual type. The
+    /// emitter carrier is `FrameKind::Model`, so its state is tested first;
+    /// mirrors share that carrier and are visuals, shadows share it and are
+    /// FRAME_SHADOW. Visuals whose mesh has no owner here are refused.
+    fn emitor_duplicate_source(&self, src: FrameKey) -> Result<EmitorDuplicateSource, ModelError> {
+        let frame = self.frame(src)?;
+        if frame.emitor.is_some() {
+            return Ok(EmitorDuplicateSource::Emitor);
         }
-        if let Some(old) = self.emitor_state_mut(key)?.mesh.take() {
-            backend.release_mesh(old);
+        match self.state(src)?.kind {
+            FrameKind::Mesh | FrameKind::Singlemesh => {
+                let object = frame
+                    .object_resources
+                    .ok_or(ModelError::EmitorDuplicateSourceUnavailable(src))?;
+                let visual_type = self
+                    .loaded_visual_resources
+                    .as_ref()
+                    .ok_or(ModelError::EmitorDuplicateSourceUnavailable(src))?
+                    .objects()
+                    .object(object)
+                    .map_err(|e| ModelError::LoadedVisual(e.into()))?
+                    .visual_type();
+                let billboard = match visual_type {
+                    ObjectVisualType::Billboard => true,
+                    ObjectVisualType::Plain
+                    | ObjectVisualType::LitUnconstructed
+                    | ObjectVisualType::Singlemesh
+                    | ObjectVisualType::Singlemorph
+                    | ObjectVisualType::Morph => false,
+                };
+                Ok(EmitorDuplicateSource::ObjectVisual { object, billboard })
+            }
+            // Native reads the mesh word through an I3D_object cast of the
+            // lensflare, which is not an I3D_object; what that word holds is
+            // unevidenced, so the arm stays refused rather than guessed.
+            FrameKind::Lensflare => Err(ModelError::EmitorDuplicateSourceUnavailable(src)),
+            FrameKind::Projector => Ok(EmitorDuplicateSource::OtherVisual),
+            FrameKind::Model if frame.mirror.is_some() => Ok(EmitorDuplicateSource::OtherVisual),
+            FrameKind::Model if frame.object_resources.is_some() => {
+                Err(ModelError::EmitorDuplicateSourceUnavailable(src))
+            }
+            FrameKind::Model
+            | FrameKind::Camera
+            | FrameKind::Occluder
+            | FrameKind::Scene
+            | FrameKind::Sector
+            | FrameKind::Light
+            | FrameKind::Sound
+            | FrameKind::Dummy
+            | FrameKind::Area
+            | FrameKind::Joint
+            | FrameKind::Target => Ok(EmitorDuplicateSource::NonVisual),
         }
-        if let Some(new) = mesh {
-            backend.retain_mesh(new);
+    }
+
+    /// Original Duplicate, LS3DF RVA 0x3f6b0 (contract: no formed Ghidra
+    /// body; mafia-re c894500 ls3df/I3D/visuals/I3d_particle.cpp:777-831,
+    /// 100% in its LS3DF progress). A null or self source returns
+    /// I3DERR_INVALIDPARAMS with no effects; an unknown key is a host error
+    /// with no effects (the `duplicate_mirror_frame` precedent). Then the
+    /// base `I3D_frame::Duplicate`; an emitter source stores its mesh
+    /// through SetMesh and copies every parameter word; a non-visual source
+    /// returns OK; a visual clears billboard, an object visual (BBRD sets
+    /// billboard again) stores its mesh through SetMesh and returns OK, any
+    /// other visual returns I3DERR_GENERIC. The source class and the mesh
+    /// admission are resolved before the base copy, so a source with no
+    /// host mesh owner is refused before any effect.
+    pub fn emitor_duplicate(
+        &mut self,
+        dst: FrameKey,
+        src: Option<FrameKey>,
+    ) -> Result<u32, ModelError> {
+        self.emitor_state_ref(dst)?;
+        let src = match src {
+            Some(src) if src != dst => src,
+            _ => return Ok(EMITOR_INVALIDPARAMS),
+        };
+        self.frame(src).map_err(|_| ModelError::UnknownFrame(src))?;
+        let source = self.emitor_duplicate_source(src)?;
+        let incoming = match source {
+            EmitorDuplicateSource::Emitor => self.emitor_state_ref(src)?.mesh,
+            EmitorDuplicateSource::ObjectVisual { object, .. } => {
+                self.emitor_object_visual_mesh(src, object)?
+            }
+            EmitorDuplicateSource::OtherVisual | EmitorDuplicateSource::NonVisual => None,
+        };
+        self.check_emitor_mesh(dst, incoming)?;
+        // Native ignores the base copy's result; a host failure here (name
+        // allocation) stops instead of continuing over a partial copy.
+        self.duplicate_frame(dst, src)?;
+        match source {
+            EmitorDuplicateSource::Emitor => {
+                let mesh = self.emitor_state_ref(src)?.mesh;
+                self.emitor_set_mesh(dst, mesh)?;
+                let source = self.emitor_state_ref(src)?.clone();
+                copy_duplicated_emitor_params(self.emitor_state_mut(dst)?, &source);
+                Ok(EMITOR_OK)
+            }
+            EmitorDuplicateSource::NonVisual => Ok(EMITOR_OK),
+            EmitorDuplicateSource::OtherVisual => {
+                self.emitor_state_mut(dst)?.billboard = false;
+                Ok(EMITOR_GENERIC)
+            }
+            EmitorDuplicateSource::ObjectVisual { object, billboard } => {
+                // Native stores false, then true in the BBRD arm.
+                self.emitor_state_mut(dst)?.billboard = billboard;
+                let mesh = self.emitor_object_visual_mesh(src, object)?;
+                self.emitor_set_mesh(dst, mesh)?;
+                Ok(EMITOR_OK)
+            }
         }
-        self.emitor_state_mut(key)?.mesh = mesh;
-        Ok(())
     }
 
     /// SetParam wiring (RVA 0x3dff0, contract). Pure arms in
@@ -1237,6 +1522,7 @@ mod tests {
         ticks: Vec<(FrameKey, u32)>,
         tick_fail: bool,
         emit_fail: bool,
+        release_fail: bool,
         colors: std::collections::BTreeMap<u32, [f32; 3]>,
         next_id: u16,
         retained: Vec<EmitorMeshHandle>,
@@ -1269,11 +1555,21 @@ mod tests {
         }
     }
     impl EmitorMeshBackend for LogBackend {
-        fn retain_mesh(&mut self, mesh: EmitorMeshHandle) {
-            self.retained.push(mesh);
+        fn check_mesh(&self, _mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+            Ok(())
         }
-        fn release_mesh(&mut self, mesh: EmitorMeshHandle) {
+        fn retain_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+            self.order.push("retain");
+            self.retained.push(mesh);
+            Ok(())
+        }
+        fn release_mesh(&mut self, mesh: EmitorMeshHandle) -> Result<(), ModelError> {
+            self.order.push("release");
+            if self.release_fail {
+                return Err(ModelError::AllocationOverflow);
+            }
             self.released.push(mesh);
+            Ok(())
         }
     }
     impl ParticleBufferBackend for LogBackend {
@@ -1306,6 +1602,7 @@ mod tests {
             ticks: Vec::new(),
             tick_fail: false,
             emit_fail: false,
+            release_fail: false,
             colors: [(7u32, [0.25, 0.5, 0.75]), (8u32, [-1.0, 2.0, f32::NAN])]
                 .into_iter()
                 .collect(),
@@ -1822,21 +2119,38 @@ mod tests {
         assert_eq!(arena.emitor_state(a).unwrap().id, 0);
         assert_eq!(arena.emitor_state(b).unwrap().id, 1);
         assert_eq!(arena.state(a).unwrap().kind, FrameKind::Model);
-        arena
-            .emitor_set_mesh(a, Some(EmitorMeshHandle(5)), &mut backend)
-            .unwrap();
-        arena
-            .emitor_set_mesh(a, Some(EmitorMeshHandle(5)), &mut backend)
-            .unwrap();
-        assert_eq!(backend.retained, vec![EmitorMeshHandle(5)]);
-        arena
-            .emitor_set_mesh(a, Some(EmitorMeshHandle(6)), &mut backend)
-            .unwrap();
-        assert_eq!(backend.released, vec![EmitorMeshHandle(5)]);
+        // SetMesh order over the shared core (synthetic identities only
+        // observe ordering; the arena path below holds real meshes).
+        let m5 = EmitorMeshHandle(crate::visual_resources::MeshObjectKey::synthetic(1, 5));
+        let m6 = EmitorMeshHandle(crate::visual_resources::MeshObjectKey::synthetic(1, 6));
+        let mut slot = None;
+        set_emitor_mesh_slot(&mut slot, Some(m5), &mut backend).unwrap();
+        set_emitor_mesh_slot(&mut slot, Some(m5), &mut backend).unwrap();
+        assert_eq!(backend.retained, vec![m5]);
+        set_emitor_mesh_slot(&mut slot, Some(m6), &mut backend).unwrap();
+        assert_eq!(backend.released, vec![m5]);
+        assert_eq!(backend.retained, vec![m5, m6]);
+        assert_eq!(backend.order, ["retain", "release", "retain"]);
+        assert_eq!(slot, Some(m6));
+        // A refused Release keeps the reference the slot still owns.
+        backend.release_fail = true;
         assert_eq!(
-            backend.retained,
-            vec![EmitorMeshHandle(5), EmitorMeshHandle(6)]
+            set_emitor_mesh_slot(&mut slot, None, &mut backend),
+            Err(ModelError::AllocationOverflow)
         );
+        assert_eq!(slot, Some(m6));
+        backend.release_fail = false;
+        set_emitor_mesh_slot(&mut slot, None, &mut backend).unwrap();
+        assert_eq!(slot, None);
+        assert_eq!(backend.released, vec![m5, m6]);
+        // A None-to-None store needs no loaded visual-resource owner.
+        arena.emitor_set_mesh(a, None).unwrap();
+        assert!(arena.loaded_visual_resources().is_none());
+        assert_eq!(
+            arena.emitor_set_mesh(a, Some(m5)),
+            Err(ModelError::EmitorMeshOwnerUnavailable(a))
+        );
+        assert!(arena.emitor_state(a).unwrap().mesh.is_none());
         let (e0, e1) = (FrameKey(501), FrameKey(502));
         {
             let index = arena.frame_index(a).unwrap();
@@ -1845,13 +2159,11 @@ mod tests {
         let mut cleared: Vec<FrameKey> = Vec::new();
         {
             let mut clear = |k: FrameKey| cleared.push(k);
-            arena
-                .destroy_emitor_derived(a, &mut backend, &mut clear)
-                .unwrap();
+            arena.destroy_emitor_derived(a, &mut clear).unwrap();
         }
         backend.cleared_elements = cleared;
         assert_eq!(backend.cleared_elements, vec![e0, e1]);
-        assert_eq!(backend.released.last(), Some(&EmitorMeshHandle(6)));
+        assert!(arena.emitor_state(a).unwrap().elements.is_empty());
         assert!(arena.emitor_state(a).unwrap().mesh.is_none());
         arena.init_particle_visual();
         assert!(arena.particle_visual.is_some());
@@ -1889,14 +2201,15 @@ mod tests {
 
     #[test]
     fn arena_release_preserves_emitor_resources_until_their_backend_cleans_up() {
-        let mut arena = ModelArena::default();
+        let VisualFixture {
+            mut arena, mesh, ..
+        } = VisualFixture::load("release", 0);
         let mut backend = log();
         let key = arena.create_emitor_frame(&mut backend).unwrap();
-        let mesh = EmitorMeshHandle(5);
         let element = arena.create_model().unwrap().root();
-        arena
-            .emitor_set_mesh(key, Some(mesh), &mut backend)
-            .unwrap();
+        let live = arena.live_frame_count();
+        arena.emitor_set_mesh(key, Some(mesh)).unwrap();
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
 
         assert_eq!(
             arena.release(key),
@@ -1904,9 +2217,11 @@ mod tests {
         );
         assert_eq!(arena.emitor_state(key).unwrap().mesh, Some(mesh));
         assert_eq!(arena.frame(key).unwrap().references, 1);
-        assert!(backend.released.is_empty());
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
 
-        arena.emitor_set_mesh(key, None, &mut backend).unwrap();
+        arena.emitor_set_mesh(key, None).unwrap();
+        assert_eq!(mesh_references(&arena, mesh), Some(1));
+        arena.emitor_set_mesh(key, Some(mesh)).unwrap();
         arena.emitor_state_mut(key).unwrap().elements.push(element);
         assert_eq!(
             arena.release(key),
@@ -1917,12 +2232,12 @@ mod tests {
 
         let mut cleared = Vec::new();
         arena
-            .destroy_emitor_derived(key, &mut backend, &mut |element| cleared.push(element))
+            .destroy_emitor_derived(key, &mut |element| cleared.push(element))
             .unwrap();
+        assert_eq!(mesh_references(&arena, mesh), Some(1));
         arena.release(key).unwrap();
         assert_eq!(cleared, [element]);
-        assert_eq!(backend.released, [mesh]);
-        assert_eq!(arena.live_frame_count(), 1);
+        assert_eq!(arena.live_frame_count(), live - 1);
     }
 
     #[test]
@@ -1974,7 +2289,7 @@ mod tests {
 
         let mut cleared = Vec::new();
         arena
-            .destroy_emitor_derived(key, &mut backend, &mut |element| cleared.push(element))
+            .destroy_emitor_derived(key, &mut |element| cleared.push(element))
             .unwrap();
         let live = arena.live_frame_count();
         arena.release(key).unwrap();
@@ -2006,5 +2321,375 @@ mod tests {
         arena.driver_delete_from_scene_tick_list(key);
         arena.release(key).unwrap();
         assert!(arena.scene_tick_frames(older).unwrap().is_empty());
+    }
+
+    /// One quad visual (`visual` 0 = OBJ_, 4 = BBRD) admitted through the
+    /// real model and loaded visual-resource owners from an empty
+    /// installation (untextured material).
+    struct VisualFixture {
+        arena: ModelArena,
+        model: crate::model_loading::ModelKey,
+        frame: FrameKey,
+        mesh: EmitorMeshHandle,
+    }
+    impl VisualFixture {
+        fn load(tag: &str, visual: u8) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "lhr-emitor-duplicate-{tag}-{}-{}",
+                std::process::id(),
+                crate::frame_lookup::incarnation()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let installation = lhr_assets::Installation::open(&root).unwrap();
+            let mut frame = crate::model_loading::tests::frame(1, None, [0.; 3]);
+            frame.visual = Some(visual);
+            frame.render_flags = 0;
+            frame.name = "emitor_src".into();
+            frame.name_bytes = b"emitor_src".to_vec();
+            let vertex = |position: [f32; 3], uv: [f32; 2]| lhr_assets::Vertex {
+                position,
+                normal: [0., 0., 1.],
+                uv,
+            };
+            frame.lods = vec![lhr_assets::Lod {
+                distance: 16.,
+                uv_only: None,
+                vertices: vec![
+                    vertex([-1., -1., 0.], [0., 0.]),
+                    vertex([1., -1., 0.], [1., 0.]),
+                    vertex([1., 1., 0.], [1., 1.]),
+                    vertex([-1., 1., 0.], [0., 1.]),
+                ],
+                groups: vec![lhr_assets::FaceGroup {
+                    material: 0,
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                }],
+            }];
+            let source = std::sync::Arc::new(lhr_assets::Model {
+                materials: vec![lhr_assets::Material {
+                    flags: 1,
+                    ambient: [1.; 3],
+                    diffuse: [1.; 3],
+                    texture: String::new(),
+                    emission: [0.; 3],
+                    opacity: 1.,
+                    alpha_texture: None,
+                    reflection: None,
+                    environment_texture: None,
+                    animation: None,
+                }],
+                frames: vec![frame],
+            });
+            let mut arena = ModelArena::default();
+            let model = arena.create_model().unwrap();
+            if visual == 4 {
+                arena
+                    .load_parsed_billboards_into_model(
+                        model,
+                        source,
+                        &[lhr_assets::BillboardSource {
+                            frame_index: 0,
+                            rot_axis_word: 2,
+                            axis_mode_byte: 0,
+                        }],
+                    )
+                    .unwrap();
+            } else {
+                arena.load_parsed_into_model(model, source).unwrap();
+            }
+            arena
+                .load_plain_visual_resources(model, &installation)
+                .unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            let frame = arena.model(model).unwrap().frames[0];
+            let object = arena.frame(frame).unwrap().object_resources.unwrap();
+            let mesh = arena
+                .loaded_visual_resources()
+                .unwrap()
+                .objects()
+                .object_mesh_handle(object)
+                .unwrap()
+                .map(EmitorMeshHandle)
+                .unwrap();
+            assert_eq!(mesh_references(&arena, mesh), Some(1));
+            Self {
+                arena,
+                model,
+                frame,
+                mesh,
+            }
+        }
+    }
+    fn mesh_references(arena: &ModelArena, mesh: EmitorMeshHandle) -> Option<u32> {
+        arena
+            .loaded_visual_resources()?
+            .mesh_object_references(mesh.0)
+            .ok()
+    }
+    fn all_param_words(arena: &ModelArena, key: FrameKey) -> Vec<u32> {
+        (0..PARTICLE_PARAM_LAST)
+            .map(|param| arena.emitor_get_param(key, param).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_refuses_null_self_and_unknown_sources_without_effects() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        let dummy = arena
+            .insert(
+                I3dFrameState::dummy(),
+                None,
+                b"dummy_src".to_vec(),
+                Vec::new(),
+                Some([[0.; 3], [1.; 3]]),
+            )
+            .unwrap();
+        let before = arena.emitor_state(dst).unwrap().clone();
+        let name = arena.frame(dst).unwrap().name_bytes.clone();
+        assert_eq!(arena.emitor_duplicate(dst, None), Ok(EMITOR_INVALIDPARAMS));
+        assert_eq!(
+            arena.emitor_duplicate(dst, Some(dst)),
+            Ok(EMITOR_INVALIDPARAMS)
+        );
+        let unknown = FrameKey(u32::MAX);
+        assert_eq!(
+            arena.emitor_duplicate(dst, Some(unknown)),
+            Err(ModelError::UnknownFrame(unknown))
+        );
+        assert_eq!(
+            arena.emitor_duplicate(dummy, Some(dst)),
+            Err(ModelError::EmitorFrameRequired(dummy))
+        );
+        assert_eq!(arena.emitor_state(dst).unwrap(), &before);
+        assert_eq!(arena.frame(dst).unwrap().name_bytes, name);
+        assert_eq!(arena.frame(dummy).unwrap().name_bytes, b"dummy_src");
+    }
+
+    #[test]
+    fn duplicate_from_emitor_copies_every_param_and_retains_its_mesh() {
+        let VisualFixture {
+            mut arena, mesh, ..
+        } = VisualFixture::load("emitor", 0);
+        let mut backend = log();
+        let src = arena.create_emitor_frame(&mut backend).unwrap();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        // Every parameter word distinct from the Reset defaults, and runtime
+        // words on both sides, so a missed or an over-copied field fails.
+        {
+            let state = arena.emitor_state_mut(src).unwrap();
+            state.emit_time_ms = 150;
+            state.emit_time_rnd = 70;
+            state.life_time = 2000;
+            state.life_time_rnd = 500;
+            state.scale = 2.0;
+            state.grow_1 = 0.5;
+            state.grow_2 = 1.5;
+            state.pos_rnd = 0.25;
+            state.dir_rnd = 0.75;
+            state.fade_in = 0.2;
+            state.fade_out = 0.3;
+            state.dir_time = 40;
+            state.dir_time_rnd = 10;
+            state.dir_time_stray = 0.4;
+            state.velocity = [1.0, 3.0, 5.0];
+            state.velocity_end = [7.0, 9.0, 11.0];
+            state.max_particles = 64;
+            state.velocity_world = true;
+            state.velocity_end_world = true;
+            state.rot_speed_1 = -1.0;
+            state.rot_speed_2 = 1.0;
+            state.pre_tick = 12;
+            state.billboard = false;
+            state.rot_axis = 2;
+            state.axis_mode = 1;
+            state.color = [0.25, 0.5, 0.75];
+            state.color_end = [0.125, 0.375, 0.625];
+            state.omni_sector = true;
+            state.part_flags = 0x203;
+            state.time_ms = 1;
+            state.emit_countdown = 2;
+            state.num_emitted = 3;
+        }
+        arena.emitor_set_mesh(src, Some(mesh)).unwrap();
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
+        {
+            let state = arena.emitor_state_mut(dst).unwrap();
+            state.time_ms = 9;
+            state.emit_countdown = 8;
+            state.num_emitted = 7;
+            state.sector = Some(SectorKey(FrameKey(55)));
+            state.elements = vec![FrameKey(77)];
+        }
+        let before = arena.emitor_state(dst).unwrap().clone();
+        let draws = backend.order.len();
+
+        assert_eq!(arena.emitor_duplicate(dst, Some(src)), Ok(EMITOR_OK));
+        let mut expected = arena.emitor_state(src).unwrap().clone();
+        expected.time_ms = before.time_ms;
+        expected.emit_countdown = before.emit_countdown;
+        expected.num_emitted = before.num_emitted;
+        expected.sector = before.sector;
+        expected.id = before.id;
+        expected.elements = before.elements.clone();
+        assert_ne!(expected.id, arena.emitor_state(src).unwrap().id);
+        assert_eq!(arena.emitor_state(dst).unwrap(), &expected);
+        assert_eq!(all_param_words(&arena, dst), all_param_words(&arena, src));
+        assert_eq!(arena.emitor_state(dst).unwrap().mesh, Some(mesh));
+        assert_eq!(mesh_references(&arena, mesh), Some(3));
+        // No SetParam composer runs: no RNG draw, Tick or SetOn.
+        assert_eq!(backend.order.len(), draws);
+        // A repeated Duplicate hits the equal-handle SetMesh return.
+        assert_eq!(arena.emitor_duplicate(dst, Some(src)), Ok(EMITOR_OK));
+        assert_eq!(mesh_references(&arena, mesh), Some(3));
+        // A mesh-less emitter source releases the destination's mesh.
+        let bare = arena.create_emitor_frame(&mut backend).unwrap();
+        assert_eq!(arena.emitor_duplicate(dst, Some(bare)), Ok(EMITOR_OK));
+        assert_eq!(arena.emitor_state(dst).unwrap().mesh, None);
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
+        assert!(arena.emitor_state(dst).unwrap().billboard);
+    }
+
+    #[test]
+    fn duplicate_from_billboard_visual_sets_billboard_and_takes_its_mesh() {
+        let VisualFixture {
+            mut arena,
+            frame,
+            mesh,
+            ..
+        } = VisualFixture::load("billboard", 4);
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        arena.emitor_set_param(dst, 28, 0, &mut backend).unwrap();
+        assert!(!arena.emitor_state(dst).unwrap().billboard);
+        assert_eq!(arena.emitor_duplicate(dst, Some(frame)), Ok(EMITOR_OK));
+        let state = arena.emitor_state(dst).unwrap();
+        assert!(state.billboard);
+        assert_eq!(state.mesh, Some(mesh));
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
+        // The base I3D_frame::Duplicate ran first (name copy).
+        assert_eq!(arena.frame(dst).unwrap().name_bytes, b"emitor_src");
+    }
+
+    #[test]
+    fn duplicate_from_plain_object_takes_mesh_clears_billboard_and_outlives_the_source() {
+        let VisualFixture {
+            mut arena,
+            model,
+            frame,
+            mesh,
+        } = VisualFixture::load("plain", 0);
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        assert!(arena.emitor_state(dst).unwrap().billboard);
+        assert_eq!(arena.emitor_duplicate(dst, Some(frame)), Ok(EMITOR_OK));
+        assert!(!arena.emitor_state(dst).unwrap().billboard);
+        assert_eq!(arena.emitor_state(dst).unwrap().mesh, Some(mesh));
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
+        assert_eq!(arena.emitor_duplicate(dst, Some(frame)), Ok(EMITOR_OK));
+        assert_eq!(mesh_references(&arena, mesh), Some(2));
+        assert_eq!(arena.frame(dst).unwrap().name_bytes, b"emitor_src");
+
+        // C_car::LoadParticles shape: the source model goes away while the
+        // emitter keeps the mesh alive through its own reference.
+        arena.close(model).unwrap();
+        arena.release(model.root()).unwrap();
+        assert!(arena.frame(frame).is_err());
+        assert_eq!(mesh_references(&arena, mesh), Some(1));
+        assert_eq!(
+            arena.release(dst),
+            Err(ModelError::EmitorCleanupUnavailable(dst))
+        );
+        arena.destroy_emitor_derived(dst, &mut |_| {}).unwrap();
+        assert_eq!(arena.emitor_state(dst).unwrap().mesh, None);
+        assert_eq!(mesh_references(&arena, mesh), None);
+        arena.release(dst).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_from_other_visual_clears_billboard_and_returns_generic() {
+        let VisualFixture {
+            mut arena, mesh, ..
+        } = VisualFixture::load("generic", 0);
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        arena.emitor_set_mesh(dst, Some(mesh)).unwrap();
+        for (src, name) in [
+            (arena.create_mirror_frame().unwrap(), &b"mirror_src"[..]),
+            (arena.create_projector().unwrap(), &b"projector_src"[..]),
+        ] {
+            arena.set_frame_name(src, Some(name)).unwrap();
+            arena.emitor_set_param(dst, 28, 1, &mut backend).unwrap();
+            assert_eq!(arena.emitor_duplicate(dst, Some(src)), Ok(EMITOR_GENERIC));
+            // The base copy ran before the GENERIC arm.
+            assert_eq!(arena.frame(dst).unwrap().name_bytes, name);
+            let state = arena.emitor_state(dst).unwrap();
+            assert!(!state.billboard);
+            assert_eq!(state.mesh, Some(mesh));
+            assert_eq!(mesh_references(&arena, mesh), Some(2));
+        }
+    }
+
+    #[test]
+    fn duplicate_from_non_visual_runs_only_the_base_copy() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        arena.emitor_set_param(dst, 0, 150, &mut backend).unwrap();
+        let before = arena.emitor_state(dst).unwrap().clone();
+        let dummy = arena
+            .insert(
+                I3dFrameState::dummy(),
+                None,
+                b"dummy_src".to_vec(),
+                Vec::new(),
+                Some([[0.; 3], [1.; 3]]),
+            )
+            .unwrap();
+        let root = arena.create_model().unwrap().root();
+        for src in [dummy, root] {
+            assert_eq!(arena.emitor_duplicate(dst, Some(src)), Ok(EMITOR_OK));
+            assert_eq!(arena.emitor_state(dst).unwrap(), &before);
+        }
+        // The dummy's name arrived through the base copy (the later model
+        // root copy carries its own null name).
+        arena.emitor_duplicate(dst, Some(dummy)).unwrap();
+        assert_eq!(arena.frame(dst).unwrap().name_bytes, b"dummy_src");
+    }
+
+    #[test]
+    fn duplicate_refuses_visuals_without_a_mesh_owner_before_any_effect() {
+        let mut arena = ModelArena::default();
+        let mut backend = log();
+        let dst = arena.create_emitor_frame(&mut backend).unwrap();
+        let before = arena.emitor_state(dst).unwrap().clone();
+        let lensflare = arena
+            .insert(
+                I3dFrameState::lensflare(),
+                None,
+                b"flare".to_vec(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let unloaded = arena
+            .insert(
+                I3dFrameState::mesh(),
+                None,
+                b"unloaded".to_vec(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        for src in [lensflare, unloaded] {
+            assert_eq!(
+                arena.emitor_duplicate(dst, Some(src)),
+                Err(ModelError::EmitorDuplicateSourceUnavailable(src))
+            );
+            assert_eq!(arena.emitor_state(dst).unwrap(), &before);
+            assert!(arena.frame(dst).unwrap().name_bytes.is_empty());
+        }
     }
 }

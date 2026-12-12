@@ -208,6 +208,13 @@ pub enum ModelError {
     ShadowFrameRequired(FrameKey),
     EmitorFrameRequired(FrameKey),
     EmitorCleanupUnavailable(FrameKey),
+    /// An emitter mesh slot changed with no loaded visual-resource owner to
+    /// hold the mesh reference.
+    EmitorMeshOwnerUnavailable(FrameKey),
+    /// `I3D_emitor::Duplicate` reached a source visual whose mesh has no
+    /// owner here (a lensflare, or an object visual without loaded
+    /// resources). Refused before any effect.
+    EmitorDuplicateSourceUnavailable(FrameKey),
     Frame(FrameError),
     Camera(crate::frame_camera::CameraError),
     Area(crate::frame_area::AreaError),
@@ -371,7 +378,8 @@ pub struct ModelArena {
     actor_data_records: Vec<crate::actor_frames::ActorDataRecord>,
     filenames: Vec<Option<ModelFileName>>,
     static_load_profile: Option<StaticModelLoadProfile>,
-    loaded_visual_resources: Option<crate::loaded_visual_resources::LoadedVisualResources>,
+    pub(crate) loaded_visual_resources:
+        Option<crate::loaded_visual_resources::LoadedVisualResources>,
 }
 /// Borrowed target for explicit host skeletal playback in the actual shared
 /// scene arena. It owns no frames, controller, source mapping or pose copy.

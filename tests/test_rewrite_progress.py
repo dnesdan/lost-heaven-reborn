@@ -692,8 +692,10 @@ class RewriteProgressTests(unittest.TestCase):
         # +12 IGraph/global contracts (TEV/GetIGraph/drivers/HWND x2/AppName x2/
         # DlgHWND x2/SetTexture STUB + Tick-empty tail; VA-form fixed in docs;
         # 11 working-name uncredited; marker-only, tests green).
-        self.assertEqual(ls3df["stubs"], 33)
-        self.assertEqual(ls3df["ported"], 145 + 887 - 33)
+        # emitor Duplicate 0x3f6b0 stub replaced by the arena port (contract;
+        # same overlay count, one stub fewer; pin tests frame_emitor 28).
+        self.assertEqual(ls3df["stubs"], 32)
+        self.assertEqual(ls3df["ported"], 145 + 887 - 32)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
