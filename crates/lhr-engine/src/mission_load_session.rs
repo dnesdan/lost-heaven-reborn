@@ -2390,6 +2390,13 @@ impl MissionLoadSession {
             self,
             |session| &mut session.precision,
             |session| {
+                // `C_Vehicle::scene`, installed by `C_mission::Open`'s
+                // SetScene, resolved in this session's actual arena.
+                let scene = Self::resolve_scene_reference(&session.arena, &session.scene)
+                    .map_err(|error| format!("C_Vehicle::scene owner: {error:?}"))
+                    .and_then(|scene| {
+                        scene.ok_or_else(|| "no mission Scene (C_Vehicle::scene)".into())
+                    });
                 session.init_car_tables.run(&mut SessionCarTablesHost {
                     active_new_mission: &mut session.active_new_mission,
                     game: &session.game_inline,
@@ -2403,6 +2410,14 @@ impl MissionLoadSession {
                         StartupDefinitionIntake::Returned
                     )
                     .then_some(&session.definition_tables),
+                    particle_frames: SessionParticleFrameOwners {
+                        arena: &mut session.arena,
+                        driver: &mut session.driver,
+                        resources: &session.resources,
+                        scene,
+                        caches: &mut session.caches,
+                        cache_memory: &mut session.cache_memory,
+                    },
                 })
             },
         )
@@ -3202,6 +3217,21 @@ struct SessionCarTablesHost<'a> {
     car_world: Option<&'a mut crate::actor_world::ActorWorld>,
     installation: &'a lhr_assets::Installation,
     definitions: Option<&'a GameDefinitionTables>,
+    particle_frames: SessionParticleFrameOwners<'a>,
+}
+
+/// The session owners `C_car::LoadParticles` borrows: the driver's
+/// CreateFrame and emitter ids, the arena, the startup model cache and its
+/// directories, and `C_Vehicle::scene`. A missing Scene stops the load
+/// before its first record, including the zero-record branch that natively
+/// never reads the scene (an explicit refusal, never a fabricated entry).
+struct SessionParticleFrameOwners<'a> {
+    arena: &'a mut ModelArena,
+    driver: &'a mut DriverSceneOwner,
+    resources: &'a SceneResources,
+    scene: Result<SceneKey, String>,
+    caches: &'a mut MissionCaches,
+    cache_memory: &'a mut CpuMissionCacheMemory,
 }
 
 impl GameInitCarTablesHost for SessionCarTablesHost<'_> {
@@ -3238,10 +3268,30 @@ impl GameInitCarTablesHost for SessionCarTablesHost<'_> {
         let definitions = self
             .definitions
             .ok_or("startup particle definitions unavailable")?;
-        self.car_world
+        let world = self
+            .car_world
             .as_deref_mut()
-            .ok_or("mission actor world unavailable")?
-            .load_car_particles_for_init(definitions)
+            .ok_or("mission actor world unavailable")?;
+        let frames = &mut self.particle_frames;
+        let scene = frames.scene.clone()?;
+        let installation = self.installation;
+        let caches = &mut *frames.caches;
+        let cache_memory = &mut *frames.cache_memory;
+        let mut open_model = |arena: &mut ModelArena, target, name: &[u8]| {
+            caches
+                .open_static_model(arena, installation, target, name, cache_memory)
+                .map_err(|error| format!("{error:?}"))
+        };
+        world.load_car_particles_for_init(
+            definitions,
+            &mut crate::car_particles::CarParticleOwners {
+                arena: frames.arena,
+                driver: frames.driver,
+                resources: frames.resources,
+                scene,
+                open_model: &mut open_model,
+            },
+        )
     }
 }
 

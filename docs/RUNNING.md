@@ -153,17 +153,26 @@ publishes its single default row.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
-emitter. That completes `CarTables`; the next unimplemented Init step is
-`HydrantsAndWheels`. A nonzero count instead stops at `LoadParticles` before
-replacing the table: vehicle emitter creation is not connected. With
-`intern_load` clear, Init skips all three loaders. The loader branches are
-tested with synthetic inputs. In the November 26, 2026 DX12 diagnostic on the
-same installation, Init reported `MissingSource`, then loaded tyres and
-materials. It stopped at `LoadParticles` with
-`ParticleEmitterCreationUnavailable` for 23 complete definitions. The
-diagnostic scheduled 25 Open loading presents, one Init scene present and
-one Init loading present, then completed terminal disposal. No gameplay tick
-ran.
+emitter. Otherwise each record gets an emitter and a model from the scene
+driver. The model cache opens the record's model; when its first child is a
+visual, the emitter copies it, joins the mission scene's primary sector and
+takes the record's parameters. Any other result releases both frames and keeps
+an entry without an emitter. `SetParticles` first closes the previous
+emitters, then publishes the new table. The session tests complete
+`CarTables` with zero records and with emitter-less entries; live emitters are
+tested at the actor-world level and in the MISE01 load probe with
+`--probe-model-dir Models` (23 records, 22 live emitters), where Init next
+stops at `HydrantsAndWheels` and terminal disposal leaves no owner. With
+`intern_load` clear,
+Init skips all three loaders. The loader branches are tested with synthetic
+inputs. In the November 26, 2026 DX12 diagnostic on the same installation,
+made before emitters were connected, Init reported `MissingSource`, then
+loaded tyres and materials. It stopped at `LoadParticles` for 23 complete
+definitions. The diagnostic scheduled 25 Open loading presents, one Init scene
+present and one Init loading present, then completed terminal disposal. No
+gameplay tick ran. The offscreen capture form of the Freeride probe
+(`--freeride-start-probe` with `--probe-render-capture`) stops earlier, at
+`PlayerNavi`, because it does not draw the Freeride loading screen.
 
 `SETTRAFFSECTORSND` (317) registers a matching primary scene sector for vehicle
 sounds; it does not start audio or traffic. With the fresh profile used in this
@@ -333,8 +342,13 @@ after the live audio mute. A failed
 or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
 the probe now loads the startup definition tables before Open, so MISE01
-passes `LoadMaterials` and stops at `CarTables` `LoadParticles` (23 particle
-definitions, emitter creation not connected), not completed GameInit.
+completes `CarTables` and stops at `HydrantsAndWheels`, not completed
+GameInit. Of the 23 particle definitions, 22 get live emitters with
+`--probe-model-dir Models`; the unnamed record keeps none. Without a model
+directory every model open fails and all 23 entries stay without emitters.
+Terminal disposal closes the emitters as host cleanup; the original game
+closes them only in the next `SetParticles` or at process exit
+(`CloseSystem`).
 `--probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN` instead hosts the
 same composed start in the one-shot diagnostic window described for Freeride;
 it excludes the capture and the loading-present refusal and is not playable.

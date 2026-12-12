@@ -38,6 +38,7 @@ pub mod car_database;
 pub mod car_effects;
 pub mod car_ex_actor;
 pub mod car_inspection;
+mod car_particles;
 pub mod car_runtime;
 pub mod car_state_source;
 pub mod city_base_cache;

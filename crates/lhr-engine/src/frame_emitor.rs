@@ -259,6 +259,42 @@ pub trait EmitorParamBackend {
     fn resolve_param_color(&self, word: u32) -> Option<[f32; 3]>;
     fn alloc_emitor_id(&mut self) -> u16;
 }
+/// SetParam backend of `emitor_set_param_with_crt_random`.
+struct CrtRandomParams<'a> {
+    random: &'a mut crate::frame_light::LightCrtRandom,
+    color: &'a dyn Fn(u32) -> Option<[f32; 3]>,
+    failure: Option<ModelError>,
+}
+impl EmitorParamBackend for CrtRandomParams<'_> {
+    fn rand_float(&mut self) -> f32 {
+        match crate::native_transform::rand_float_sample(self.random.next_value()) {
+            Ok(sample) => sample,
+            Err(_) => {
+                self.failure.get_or_insert(ModelError::Frame(
+                    crate::frame_transform::FrameError::NumericDomain("RandFloat"),
+                ));
+                0.0
+            }
+        }
+    }
+    fn tick_emitor_for(&mut self, key: FrameKey, _: u32) -> Result<(), ModelError> {
+        // PP_PRE_TICK's re-entrant Tick has no owner on this path.
+        let failure = ModelError::Frame(
+            crate::frame_transform::FrameError::UnsupportedFrameUpdate(key),
+        );
+        self.failure.get_or_insert(failure.clone());
+        Err(failure)
+    }
+    fn resolve_param_color(&self, word: u32) -> Option<[f32; 3]> {
+        (self.color)(word)
+    }
+    fn alloc_emitor_id(&mut self) -> u16 {
+        // SetParam never constructs an emitter.
+        self.failure.get_or_insert(ModelError::AllocationOverflow);
+        0
+    }
+}
+
 /// Mesh AddRef/Release pair behind SetMesh and the dtor. The session holder
 /// is `LoadedEmitorMeshes`; a failed call leaves the slot holding exactly the
 /// reference it still owns.
@@ -1009,13 +1045,21 @@ impl ModelArena {
         &mut self,
         backend: &mut impl EmitorParamBackend,
     ) -> Result<FrameKey, ModelError> {
+        self.create_emitor_frame_with_id(|| backend.alloc_emitor_id())
+    }
+    /// The same constructor with the driver's `next_emitor_id++` supplied by
+    /// its owner (`DriverSceneOwner::create_emitor_frame`).
+    pub(crate) fn create_emitor_frame_with_id(
+        &mut self,
+        alloc_emitor_id: impl FnOnce() -> u16,
+    ) -> Result<FrameKey, ModelError> {
         let state = I3dFrameState::model();
         debug_assert!(state.kind == FrameKind::Model);
         let key = self.insert(state, None, Vec::new(), Vec::new(), None)?;
         let index = self.frame_index(key)?;
         let mut emitor = I3dEmitorState::reset_defaults();
         emitor.elements.reserve(0x20);
-        emitor.id = backend.alloc_emitor_id();
+        emitor.id = alloc_emitor_id();
         self.frames[index].emitor = Some(emitor);
         Ok(key)
     }
@@ -1253,6 +1297,77 @@ impl ModelArena {
             self.emitor_set_on(key, true)?;
         }
         Ok(code)
+    }
+
+    /// SetParam (RVA 0x3dff0) whose RandFloat (LS3DF 0x2cda0) draws from this
+    /// arena's own CRT `rand` stream, `light_random`: LS3DF.dll links its CRT
+    /// statically (it imports no rand/srand), so the light constructor and
+    /// the emitter share LS3DF's stream, not Game.exe's srand-seeded one.
+    /// A value is drawn only when the reached arm calls RandFloat. `color`
+    /// resolves the caller's colour words at the moment the arm reads them.
+    /// The arms that re-enter Tick (PP_PRE_TICK) or allocate ids have no
+    /// owner here: reaching one is an explicit error after the native store.
+    pub(crate) fn emitor_set_param_with_crt_random(
+        &mut self,
+        key: FrameKey,
+        param: ParticleParam,
+        value: u32,
+        color: &dyn Fn(u32) -> Option<[f32; 3]>,
+    ) -> Result<u32, ModelError> {
+        self.emitor_state_ref(key)?;
+        let index = self.frame_index(key)?;
+        let mut backend = CrtRandomParams {
+            random: &mut self.light_random,
+            color,
+            failure: None,
+        };
+        let code = emitor_set_param(
+            self.frames[index].emitor.as_mut().unwrap(),
+            key,
+            param as u32,
+            value,
+            &mut backend,
+        );
+        if let Some(failure) = backend.failure {
+            return Err(failure);
+        }
+        if code == EMITOR_OK && param == ParticleParam::MaxParticles {
+            self.emitor_set_on(key, true)?;
+        }
+        Ok(code)
+    }
+
+    /// Whether `GetType()` reads FRAME_VISUAL, over the same native type
+    /// classification Duplicate uses: object visuals (OBJ_/LMAP/SNGM/...,
+    /// BBRD), lensflares, projectors and mirrors are visuals; an emitter is
+    /// FRAME_EMITOR and a shadow FRAME_SHADOW. A Model carrier with object
+    /// resources has no evidenced type word here and is refused.
+    pub(crate) fn frame_is_native_visual(&self, key: FrameKey) -> Result<bool, ModelError> {
+        let frame = self.frame(key)?;
+        if frame.emitor.is_some() {
+            return Ok(false);
+        }
+        Ok(match self.state(key)?.kind {
+            FrameKind::Mesh
+            | FrameKind::Singlemesh
+            | FrameKind::Lensflare
+            | FrameKind::Projector => true,
+            FrameKind::Model if frame.mirror.is_some() => true,
+            FrameKind::Model if frame.object_resources.is_some() => {
+                return Err(ModelError::EmitorDuplicateSourceUnavailable(key))
+            }
+            FrameKind::Model
+            | FrameKind::Camera
+            | FrameKind::Occluder
+            | FrameKind::Scene
+            | FrameKind::Sector
+            | FrameKind::Light
+            | FrameKind::Sound
+            | FrameKind::Dummy
+            | FrameKind::Area
+            | FrameKind::Joint
+            | FrameKind::Target => false,
+        })
     }
 
     /// GetParam wiring (RVA 0x3e660, contract). Colors cross as opaque
@@ -1515,7 +1630,7 @@ impl ModelArena {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     struct LogBackend {
         samples: Vec<f32>,
@@ -2323,6 +2438,49 @@ mod tests {
         assert!(arena.scene_tick_frames(older).unwrap().is_empty());
     }
 
+    /// One textureless quad frame named `emitor_src` with visual type
+    /// `visual` (0 = OBJ_, 4 = BBRD), shared by the visual-source fixtures.
+    pub(crate) fn quad_visual_source(visual: u8) -> std::sync::Arc<lhr_assets::Model> {
+        let mut frame = crate::model_loading::tests::frame(1, None, [0.; 3]);
+        frame.visual = Some(visual);
+        frame.render_flags = 0;
+        frame.name = "emitor_src".into();
+        frame.name_bytes = b"emitor_src".to_vec();
+        let vertex = |position: [f32; 3], uv: [f32; 2]| lhr_assets::Vertex {
+            position,
+            normal: [0., 0., 1.],
+            uv,
+        };
+        frame.lods = vec![lhr_assets::Lod {
+            distance: 16.,
+            uv_only: None,
+            vertices: vec![
+                vertex([-1., -1., 0.], [0., 0.]),
+                vertex([1., -1., 0.], [1., 0.]),
+                vertex([1., 1., 0.], [1., 1.]),
+                vertex([-1., 1., 0.], [0., 1.]),
+            ],
+            groups: vec![lhr_assets::FaceGroup {
+                material: 0,
+                indices: vec![0, 1, 2, 0, 2, 3],
+            }],
+        }];
+        std::sync::Arc::new(lhr_assets::Model {
+            materials: vec![lhr_assets::Material {
+                flags: 1,
+                ambient: [1.; 3],
+                diffuse: [1.; 3],
+                texture: String::new(),
+                emission: [0.; 3],
+                opacity: 1.,
+                alpha_texture: None,
+                reflection: None,
+                environment_texture: None,
+                animation: None,
+            }],
+            frames: vec![frame],
+        })
+    }
     /// One quad visual (`visual` 0 = OBJ_, 4 = BBRD) admitted through the
     /// real model and loaded visual-resource owners from an empty
     /// installation (untextured material).
@@ -2341,45 +2499,7 @@ mod tests {
             ));
             std::fs::create_dir_all(&root).unwrap();
             let installation = lhr_assets::Installation::open(&root).unwrap();
-            let mut frame = crate::model_loading::tests::frame(1, None, [0.; 3]);
-            frame.visual = Some(visual);
-            frame.render_flags = 0;
-            frame.name = "emitor_src".into();
-            frame.name_bytes = b"emitor_src".to_vec();
-            let vertex = |position: [f32; 3], uv: [f32; 2]| lhr_assets::Vertex {
-                position,
-                normal: [0., 0., 1.],
-                uv,
-            };
-            frame.lods = vec![lhr_assets::Lod {
-                distance: 16.,
-                uv_only: None,
-                vertices: vec![
-                    vertex([-1., -1., 0.], [0., 0.]),
-                    vertex([1., -1., 0.], [1., 0.]),
-                    vertex([1., 1., 0.], [1., 1.]),
-                    vertex([-1., 1., 0.], [0., 1.]),
-                ],
-                groups: vec![lhr_assets::FaceGroup {
-                    material: 0,
-                    indices: vec![0, 1, 2, 0, 2, 3],
-                }],
-            }];
-            let source = std::sync::Arc::new(lhr_assets::Model {
-                materials: vec![lhr_assets::Material {
-                    flags: 1,
-                    ambient: [1.; 3],
-                    diffuse: [1.; 3],
-                    texture: String::new(),
-                    emission: [0.; 3],
-                    opacity: 1.,
-                    alpha_texture: None,
-                    reflection: None,
-                    environment_texture: None,
-                    animation: None,
-                }],
-                frames: vec![frame],
-            });
+            let source = quad_visual_source(visual);
             let mut arena = ModelArena::default();
             let model = arena.create_model().unwrap();
             if visual == 4 {

@@ -169,6 +169,121 @@ impl GameDefinitionTables {
         }
         Ok(())
     }
+    /// Borrowed view of particle definition `index` (`gameParticleTable[i]`)
+    /// inside the live particle table. None when the live count does not
+    /// cover it or the buffer is shorter than the counted records.
+    pub fn particle_definition(&self, index: usize) -> Option<ParticleDefinition<'_>> {
+        if index >= self.count(DefinitionKind::Particles) {
+            return None;
+        }
+        let start = index.checked_mul(PARTICLE_DEFINITION_STRIDE)?;
+        let rest = self.table(DefinitionKind::Particles)?.get(start..)?;
+        (rest.len() >= PARTICLE_DEFINITION_STRIDE).then_some(ParticleDefinition { rest })
+    }
+    /// A completed particle intake of `bytes` holding `count` records.
+    #[cfg(test)]
+    pub(crate) fn with_particle_table_for_test(bytes: Vec<u8>, count: usize) -> Self {
+        let mut tables = Self::default();
+        tables.tables[DefinitionKind::Particles.index()] = Some(bytes);
+        tables.counts[DefinitionKind::Particles.index()] = count;
+        tables
+    }
+}
+
+/// `S_particle_def` record size (tables/particles.def).
+pub const PARTICLE_DEFINITION_STRIDE: usize = 0xa4;
+
+/// One live `S_particle_def` record (mafia-re c894500 game/g_material.h:75-103)
+/// read in place when a caller reaches the field. The layout offsets live only
+/// in this file-record adapter. `rest` runs to the end of the table because
+/// the record's name is a C string the original reads without a bound.
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleDefinition<'a> {
+    rest: &'a [u8],
+}
+impl<'a> ParticleDefinition<'a> {
+    fn word(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.rest[offset..offset + 4].try_into().unwrap())
+    }
+    fn float(&self, offset: usize) -> f32 {
+        f32::from_bits(self.word(offset))
+    }
+    fn vector(&self, offset: usize) -> [f32; 3] {
+        std::array::from_fn(|lane| self.float(offset + lane * 4))
+    }
+    /// The model name (`name[0x20]` at 0x0) up to its terminating NUL. None
+    /// when no NUL occurs before the table ends: the original would read past
+    /// its allocation, which no host owner reproduces.
+    pub fn name(&self) -> Option<&'a [u8]> {
+        let end = self.rest.iter().position(|&byte| byte == 0)?;
+        Some(&self.rest[..end])
+    }
+    pub fn emit_time(&self) -> u32 {
+        self.word(0x20)
+    }
+    pub fn emit_time_rnd(&self) -> u32 {
+        self.word(0x24)
+    }
+    pub fn life_time(&self) -> u32 {
+        self.word(0x28)
+    }
+    pub fn life_time_rnd(&self) -> u32 {
+        self.word(0x2c)
+    }
+    pub fn grow_1(&self) -> f32 {
+        self.float(0x30)
+    }
+    pub fn grow_2(&self) -> f32 {
+        self.float(0x34)
+    }
+    pub fn pos_rnd(&self) -> f32 {
+        self.float(0x38)
+    }
+    pub fn dir_rnd(&self) -> f32 {
+        self.float(0x3c)
+    }
+    pub fn dir_time(&self) -> u32 {
+        self.word(0x40)
+    }
+    pub fn dir_time_rnd(&self) -> u32 {
+        self.word(0x44)
+    }
+    pub fn dir_time_stray(&self) -> f32 {
+        self.float(0x48)
+    }
+    pub fn fade_in(&self) -> f32 {
+        self.float(0x4c)
+    }
+    pub fn fade_out(&self) -> f32 {
+        self.float(0x50)
+    }
+    pub fn velocity(&self) -> [f32; 3] {
+        self.vector(0x54)
+    }
+    pub fn velocity_end(&self) -> [f32; 3] {
+        self.vector(0x60)
+    }
+    pub fn flags(&self) -> u32 {
+        self.word(0x6c)
+    }
+    pub fn max_particles(&self) -> i32 {
+        self.word(0x70) as i32
+    }
+    pub fn rot_speed_1(&self) -> f32 {
+        self.float(0x7c)
+    }
+    pub fn rot_speed_2(&self) -> f32 {
+        self.float(0x80)
+    }
+    pub fn scale(&self) -> f32 {
+        self.float(0x84)
+    }
+    pub fn color(&self) -> [f32; 3] {
+        self.vector(0x8c)
+    }
+    pub fn color_end(&self) -> [f32; 3] {
+        self.vector(0x98)
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +352,75 @@ mod tests {
         assert!(DefinitionKind::ORDER
             .iter()
             .all(|&kind| tables.table(kind).is_none() && tables.count(kind) == 0));
+    }
+    #[test]
+    fn particle_definition_view_reads_the_live_record_layout() {
+        let mut record = vec![0u8; 2 * PARTICLE_DEFINITION_STRIDE + 7];
+        let put = |bytes: &mut Vec<u8>, at: usize, word: u32| {
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes())
+        };
+        record[..10].copy_from_slice(b"2stone.i3d");
+        for (offset, word) in [
+            (0x20, 100),
+            (0x24, 60),
+            (0x28, 1000),
+            (0x2c, 200),
+            (0x30, 0.5f32.to_bits()),
+            (0x34, 1.5f32.to_bits()),
+            (0x38, 0.25f32.to_bits()),
+            (0x3c, 1.2f32.to_bits()),
+            (0x40, 7),
+            (0x44, 8),
+            (0x48, 0.125f32.to_bits()),
+            (0x4c, 0.1f32.to_bits()),
+            (0x50, 0.9f32.to_bits()),
+            (0x54, 1f32.to_bits()),
+            (0x58, 2f32.to_bits()),
+            (0x5c, 0x7f80_0001),
+            (0x60, 4f32.to_bits()),
+            (0x64, 5f32.to_bits()),
+            (0x68, 6f32.to_bits()),
+            (0x6c, 0x102),
+            (0x70, u32::MAX),
+            (0x7c, 3f32.to_bits()),
+            (0x80, (-3f32).to_bits()),
+            (0x84, 0.75f32.to_bits()),
+            (0x8c, 0.2f32.to_bits()),
+            (0x94, 1.5f32.to_bits()),
+            (0x98, (-0.5f32).to_bits()),
+            (0xa0, 0.4f32.to_bits()),
+        ] {
+            put(&mut record, offset, word);
+        }
+        // The second record's name runs to the end of the table: no NUL.
+        record[PARTICLE_DEFINITION_STRIDE..].fill(b'x');
+        let mut tables = GameDefinitionTables::default();
+        tables.tables[DefinitionKind::Particles.index()] = Some(record);
+        tables.counts[DefinitionKind::Particles.index()] = 2;
+        let first = tables.particle_definition(0).unwrap();
+        assert_eq!(first.name(), Some(&b"2stone.i3d"[..]));
+        assert_eq!(
+            [first.emit_time(), first.emit_time_rnd(), first.life_time()],
+            [100, 60, 1000]
+        );
+        assert_eq!(first.life_time_rnd(), 200);
+        assert_eq!([first.grow_1(), first.grow_2()], [0.5, 1.5]);
+        assert_eq!([first.pos_rnd(), first.dir_rnd()], [0.25, 1.2]);
+        assert_eq!([first.dir_time(), first.dir_time_rnd()], [7, 8]);
+        assert_eq!(first.dir_time_stray(), 0.125);
+        assert_eq!([first.fade_in(), first.fade_out()], [0.1, 0.9]);
+        assert_eq!(first.velocity()[..2], [1., 2.]);
+        assert_eq!(first.velocity()[2].to_bits(), 0x7f80_0001);
+        assert_eq!(first.velocity_end(), [4., 5., 6.]);
+        assert_eq!((first.flags(), first.max_particles()), (0x102, -1));
+        assert_eq!([first.rot_speed_1(), first.rot_speed_2()], [3., -3.]);
+        assert_eq!(first.scale(), 0.75);
+        assert_eq!(first.color(), [0.2, 0., 1.5]);
+        assert_eq!(first.color_end(), [-0.5, 0., 0.4]);
+        assert_eq!(tables.particle_definition(1).unwrap().name(), None);
+        assert!(tables.particle_definition(2).is_none());
+        tables.counts[DefinitionKind::Particles.index()] = 3;
+        assert!(tables.particle_definition(2).is_none());
     }
     #[test]
     fn missing_later_open_retains_completed_earlier_tables() {

@@ -8,7 +8,7 @@ use crate::{
     car_runtime::CarInitAnimationCatalog,
     frame_transform::FrameKey,
     game_definition_tables::GameDefinitionTables,
-    model_loading::ModelArena,
+    model_loading::{ModelArena, ModelError},
     script_scheduler::{ActorReferenceId, FrameReferenceId},
     vehicle_bodycol::{VehicleBodycolScratch, VehicleBodycolStorage},
     vehicle_frame_backend::{VehicleFrameBackend, VehicleFrameMemory, VehicleMemoryError},
@@ -204,18 +204,178 @@ impl CarActorServices {
                 .map_err(|error| format!("Init LoadMaterials: {error:?}"))
         })
     }
+    /// C_car::LoadParticles (Game.exe GAME 0x41ca80; mafia-re c894500
+    /// game/vehicles/C_car.cpp:417-515) over the shared car tables: build
+    /// the local vector with real emitters (`car_particles`), then
+    /// `SetParticles`. Always true when it returns, like the original.
+    /// Natively the first call runs at process start (mafia-re c894500
+    /// game/Main.cpp:1159), before `mafiaLoadSave.Init` (Main.cpp:1205) reads
+    /// particles.def, so it sees zero records: it builds the one null entry,
+    /// creates no emitter, takes no id and draws no RandFloat. The session
+    /// composes only the Init call; Init closes that null entry as a no-op.
     pub(crate) fn load_particles_for_init(
         &mut self,
         definitions: &GameDefinitionTables,
+        owners: &mut crate::car_particles::CarParticleOwners<'_, '_>,
+    ) -> Result<bool, String> {
+        self.with_precision(|services| services.load_particles_inner(definitions, owners))
+    }
+    fn load_particles_inner(
+        &mut self,
+        definitions: &GameDefinitionTables,
+        owners: &mut crate::car_particles::CarParticleOwners<'_, '_>,
     ) -> Result<bool, String> {
         self.tables
-            .load_particles_from_startup(&mut self.memory, definitions)
-            .map_err(|error| match error {
-                crate::car_actor_tables::VehicleTableError::Load(message) => {
-                    format!("Init LoadParticles: {message}")
+            .begin_particle_load::<()>()
+            .map_err(|error| format!("Init LoadParticles: {error:?}"))?;
+        if definitions.interrupted() || definitions.pending_file().is_some() {
+            return Err("Init LoadParticles: ParticleDefinitionIntakeInterrupted".into());
+        }
+        let entries = crate::car_particles::build_particle_entries(definitions, owners).map_err(
+            |failure| {
+                let frames = failure.retained_frames();
+                self.tables.retain_interrupted_particle_frames(
+                    frames
+                        .iter()
+                        .map(|&frame| owners.arena.lookup_reference(frame)),
+                );
+                format!(
+                    "Init LoadParticles: {}; {} live frame(s) retained",
+                    failure.detail,
+                    frames.len()
+                )
+            },
+        )?;
+        self.set_particles(owners.arena, &entries)
+            .map_err(|error| format!("Init LoadParticles: {error}"))?;
+        self.tables.finish_particle_load();
+        Ok(true)
+    }
+    /// C_Vehicle::SetParticles (GAME 0x4c5cc0; mafia-re c894500
+    /// game/vehicles/C_Vehicle.cpp:2155-2162): CloseParticles, then copy each
+    /// entry into `v_particle`. An emitter's record word is its frame's
+    /// existing arena-to-compatibility address. Entries whose emitter this
+    /// owner could not take stay retained as interrupted frames.
+    pub(crate) fn set_particles(
+        &mut self,
+        arena: &mut ModelArena,
+        entries: &[crate::car_particles::CarParticleEntry],
+    ) -> Result<bool, String> {
+        let owners: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.emitter.map(|frame| arena.lookup_reference(frame)))
+            .collect();
+        let retain = |tables: &mut crate::car_actor_tables::VehicleTableResources, from: usize| {
+            tables.retain_interrupted_particle_frames(owners[from..].iter().flatten().copied());
+        };
+        if let Err(error) = self.close_particles(arena) {
+            retain(&mut self.tables, 0);
+            return Err(error);
+        }
+        let mut records = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let emitter = match entry.emitter {
+                Some(frame) => {
+                    match VehicleFrameBackend::new(arena, &mut self.memory).frame_address(frame) {
+                        Ok(address) => address,
+                        Err(error) => {
+                            retain(&mut self.tables, 0);
+                            return Err(format!("SetParticles emitter {frame:?}: {error:?}"));
+                        }
+                    }
                 }
-                _ => format!("Init LoadParticles: {error:?}"),
-            })
+                None => 0,
+            };
+            records.push(crate::vehicle_engine_state::VehicleParticleEntry {
+                emitter,
+                velocity: entry.velocity,
+                velocity_end: entry.velocity_end,
+            });
+        }
+        self.tables
+            .publish_particles(&mut self.memory, &records, &owners)
+            .map_err(|(index, error)| {
+                retain(&mut self.tables, index);
+                format!("SetParticles record {index}: {error:?}")
+            })?;
+        Ok(true)
+    }
+    /// C_Vehicle::CloseParticles (GAME 0x4c5f80; mafia-re c894500
+    /// game/vehicles/C_Vehicle.cpp:2164-2176): from the last record down,
+    /// a nonnull emitter is unlinked (`LinkTo(NULL, 0)`) and released, then
+    /// the vector is cleared. The arena Release refuses an emitter whose
+    /// destructor-owned mesh is still held, so the destructor's derived part
+    /// (`destroy_emitor_derived`) runs before it (natively inside the Release
+    /// that drops the last reference). An emitter with emitted elements, or
+    /// with a reference count other than 1, stops before any effect: the
+    /// element backlink owner is not composed, and the destructor must not
+    /// run while another holder remains. A record word that is not its typed owner's address stops
+    /// before any release. A stop keeps every entry not yet released.
+    pub(crate) fn close_particles(&mut self, arena: &mut ModelArena) -> Result<(), String> {
+        let Some((begin, count)) = self.tables.particle_records() else {
+            return Ok(());
+        };
+        if self.tables.particle_emitters().len() != count {
+            return Err(format!(
+                "CloseParticles: {count} records but {} emitter owners",
+                self.tables.particle_emitters().len()
+            ));
+        }
+        for index in (0..count).rev() {
+            let record = begin + index as u32 * crate::car_actor_tables::PARTICLE_STRIDE;
+            let word = VehicleInitBackend::read_word(&mut self.memory, record)
+                .map_err(|error| format!("CloseParticles record {index}: {error:?}"))?;
+            let Some(reference) = self.tables.particle_emitters()[index] else {
+                if word != 0 {
+                    return Err(format!(
+                        "CloseParticles record {index}: emitter word {word:#x} names no owned emitter"
+                    ));
+                }
+                continue;
+            };
+            let frame = FrameKey(reference.identity());
+            if arena.lookup_reference(frame) != reference {
+                return Err(format!(
+                    "CloseParticles record {index}: emitter {frame:?} is not in this arena"
+                ));
+            }
+            let address = VehicleFrameBackend::new(arena, &mut self.memory)
+                .frame_address(frame)
+                .map_err(|error| format!("CloseParticles record {index}: {error:?}"))?;
+            if address != word {
+                return Err(format!(
+                    "CloseParticles record {index}: emitter word {word:#x} is not {frame:?} ({address:#x})"
+                ));
+            }
+            let close = |arena: &mut ModelArena| -> Result<(), ModelError> {
+                // The host runs the emitter destructor before Release, which
+                // natively runs it only when Release drops the last
+                // reference: refuse, before any effect, an emitter with
+                // emitted elements or another holder.
+                if !arena.emitor_state(frame)?.elements.is_empty()
+                    || arena.frame(frame)?.references != 1
+                {
+                    return Err(ModelError::EmitorCleanupUnavailable(frame));
+                }
+                arena.link_frame(frame, None, 0)?;
+                arena.destroy_emitor_derived(frame, &mut |_| {})?;
+                arena.release(frame)
+            };
+            close(arena).map_err(|error| {
+                format!("CloseParticles record {index} emitter {frame:?}: {error:?}")
+            })?;
+            self.tables.clear_particle_emitter(index);
+        }
+        self.tables.clear_particles();
+        Ok(())
+    }
+    pub(crate) fn particle_counts(&self) -> Option<(usize, usize)> {
+        let (_, records) = self.tables.particle_records()?;
+        let emitters = self.tables.particle_emitters().iter().flatten().count();
+        Some((records, emitters))
+    }
+    pub(crate) fn interrupted_particle_frames(&self) -> usize {
+        self.tables.interrupted_particle_frames().len()
     }
     pub(crate) fn table_allocations(&self) -> usize {
         self.tables.live_allocation_count()

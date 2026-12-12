@@ -1454,6 +1454,15 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
         car_tables.loader_returns()
     )
     .unwrap();
+    if let Some(world) = session.loader().map(|loader| &loader.content.actors.world) {
+        writeln!(
+            report,
+            "Vehicle particles (v_particle records, live emitters): {:?}; retained interrupted frames: {}",
+            world.car_particle_counts(),
+            world.retained_car_particle_frames()
+        )
+        .unwrap();
+    }
 }
 
 fn append_navigation_report(report: &mut String, session: &MissionLoadSession) {

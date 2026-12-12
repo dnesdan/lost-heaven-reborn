@@ -10417,12 +10417,12 @@
     },
     {
       "binary": "Game.exe",
-      "rva": "0x4cc0",
-      "va": "0x404cc0",
-      "name": "SetParticles",
-      "symbol": "lhr_engine::vehicle_engine_state::vehicle_set_particles",
+      "rva": "0xc5cc0",
+      "va": "0x4c5cc0",
+      "name": "C_Vehicle::SetParticles",
+      "symbol": "lhr_engine::car_actor::CarActorServices::set_particles",
       "tier": "contract",
-      "evidence": "Data-only copy (GAME 0x4cc0). Marker-only contract; tests green on this tree."
+      "evidence": "Re-keyed from the misfiled 0x4cc0 data-only copy. REA ev_ca9eab2847 Ghidra body 0x4c5cc0..0x4c5f74: CALL CloseParticles 0x4c5f80, then push_back of each 0x1c-byte S_VEH_PARTICLE into v_particle (0x63d8a4/a8/ac; grow allocates the new block (0x6106fc), copies, frees the old (0x60fcf6), returns 1); mafia-re c894500 game/vehicles/C_Vehicle.cpp:2155-2162. Emitter words are the frames' compatibility addresses with typed owners beside them. Divergence: the host allocates the exact extent once instead of the 1,2,4.. push_back growth. Tests: car_actor_tables particle publication/replacement/discard pins, car_particle_publication_tests (frame words, re-entry closes first) + MISE01 probe (23 records, 22 emitters)."
     },
     {
       "binary": "Game.exe",
@@ -18091,6 +18091,24 @@
       "symbol": "lhr_engine::game_loadsave_lifecycle::FreerideState::store_b",
       "tier": "contract",
       "evidence": "REA ev_319f9fb5a16ae0a88154ba940daf0c65e1825fde4172b0eeb5998fe54ece6e63, same GAME SHA-256 as GetCarModel: 0x60e960 mov eax,[esp+4], mov [0x6d4548],eax, ret 4. A full u32 location store on the single S_freeride owner; tests preserve car/flags, raw density bits and active. Main-menu StoreA now borrows that actual state instead of detached choices. No GM_FreeRide selection, profile-file decode, Setup completion or original-runtime parity is claimed."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca80",
+      "va": "0x41ca80",
+      "name": "C_car::LoadParticles",
+      "symbol": "lhr_engine::car_actor::CarActorServices::load_particles_for_init",
+      "tier": "contract",
+      "evidence": "REA ev_6b13868b6e Ghidra body 0x41ca80: per particles.def record driver CreateFrame(EMITOR) then (MODEL), model cache Open must return exactly 0, NumChildren/GetChild(0)/GetType==VISUAL, Duplicate, SetName \"Car_particle\" (0x632348), LinkTo(scene primary sector), SetScale/SetDir/Update/Reset, 28 SetParams (dir_rnd via __ftol, floats via FLD/FSTP, bools 1), Update, model Release; failure arms release model then emitter; count<1 publishes one zero entry; then SetParticles. mafia-re c894500 game/vehicles/C_car.cpp:417-515 (95.79%). Emitter loop in car_particles::build_particle_entries over the session driver (next_emitor_id), arena, model cache and C_Vehicle scene. Tests: car_particles branch pins (null/no-child/non-visual/visual final parameter values, host stops retain frames) + MISE01 probe: 23 records, 22 live emitters, Init stops at HydrantsAndWheels with zero owners after disposal. Not composed: the process-start call (Main.cpp:1159), which runs before particles.def is read and so builds only the null entry. Tier contract: lensflare/object-carrier children and a missing Scene are refused, and no original-runtime comparison exists."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc5f80",
+      "va": "0x4c5f80",
+      "name": "C_Vehicle::CloseParticles",
+      "symbol": "lhr_engine::car_actor::CarActorServices::close_particles",
+      "tier": "contract",
+      "evidence": "REA ev_7a0c2d0070 Ghidra body 0x4c5f80..0x4c600f: from the last v_particle record down, nonnull emitter -> vtbl+0x2c LinkTo(NULL,0) then vtbl+0 Release, then erase(begin,end) leaves end=begin; mafia-re c894500 game/vehicles/C_Vehicle.cpp:2164-2176. Release runs the emitter destructor's derived part (destroy_emitor_derived) first; emitted elements, a record word that is not its typed owner's address, or a foreign arena stop with the rest retained. Held at contract: the emitted-elements path the original runs after gameplay ticks is refused here. Tests: car_particle_publication_tests reverse-order stop + re-entry, discard refusal; MISE01 terminal disposal releases the 22 emitters (host cleanup; native caller is CloseSystem Main.cpp:1324)."
     }
   ],
   "vm": {

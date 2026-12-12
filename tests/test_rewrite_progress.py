@@ -151,7 +151,8 @@ class RewriteProgressTests(unittest.TestCase):
         # via mission_load_session re-export; GlobalProgram 0x540520/50
         # deferred: methods have no re-export path).
         # +4 vehicle materials latch (CloseMaterials 0x4c5c80 / GetHeadPos
-        # 0x4cc620 / SetMaterials 0x4c5c10 / SetParticles 0x4cc0).
+        # 0x4cc620 / SetMaterials 0x4c5c10 / SetParticles, misfiled as 0x4cc0
+        # and later re-keyed to 0xc5cc0).
         # +10 housekeeping/mission slice, all contract (cbFindTaxiPoints
         # 0x5b6e0 / LightnessClear 0x5b5780 (remediated from misfiled 0x5b5180)
         # 0x5b9fa0 (remediated from misfiled 0x5f9a0) / InternTempActDel 0x5a79f0
@@ -506,11 +507,16 @@ class RewriteProgressTests(unittest.TestCase):
         # Mission_Start 0x49180 and C_web_path::DeRiciConns 0x14cd20),
         # plus LoadStaticParticles 0x4ad30 contract (creatable effects
         # retain an explicit unported CreateSParticle dependency).
+        # +2 vehicle particle contracts (C_car::LoadParticles 0x1ca80, refused
+        # child/scene arms; reached from the MISE01 composed C_game::Init
+        # CarTables), C_Vehicle::CloseParticles 0xc5f80 contract
+        # (emitted-elements path refused), and the misfiled SetParticles
+        # 0x4cc0 re-keyed to 0xc5cc0 (contract).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 316 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 316)
-        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 316,
+        self.assertEqual(game["ported"], 149 + 1031 + 3 - 2 - 316,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 530 - 2 - 2,
                          "differential-tier stubs no longer count as verified")

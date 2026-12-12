@@ -1885,14 +1885,41 @@ impl ActorWorld {
             .load_materials_for_init(tables)
     }
     /// Run the reached Init particle load on the shared mission car services.
+    /// The services are required before any emitter is created.
     pub(crate) fn load_car_particles_for_init(
         &mut self,
         definitions: &GameDefinitionTables,
+        owners: &mut crate::car_particles::CarParticleOwners<'_, '_>,
     ) -> Result<bool, String> {
         self.car_services
             .as_mut()
             .ok_or("Init LoadParticles: mission car services unavailable")?
-            .load_particles_for_init(definitions)
+            .load_particles_for_init(definitions, owners)
+    }
+    /// Host terminal cleanup: C_Vehicle::CloseParticles (GAME 0x4c5f80) over
+    /// the shared car tables while the Scene and its sectors still live.
+    /// Natively it runs only in `CloseSystem` (mafia-re c894500
+    /// game/Main.cpp:1324) and Init's next LoadParticles; a session owns its
+    /// arena, so its emitters must go before the Scene is released. No
+    /// services means no particle table was ever published.
+    pub fn close_car_particles_host(
+        &mut self,
+        arena: &mut crate::model_loading::ModelArena,
+    ) -> Result<(), String> {
+        match self.car_services.as_mut() {
+            Some(services) => services.close_particles(arena),
+            None => Ok(()),
+        }
+    }
+    /// Diagnostic: published `v_particle` records and the live emitters the
+    /// shared car tables own. None before LoadParticles published a table.
+    pub fn car_particle_counts(&self) -> Option<(usize, usize)> {
+        self.car_services.as_ref()?.particle_counts()
+    }
+    pub fn retained_car_particle_frames(&self) -> usize {
+        self.car_services
+            .as_ref()
+            .map_or(0, CarActorServices::interrupted_particle_frames)
     }
     pub fn live_car_table_allocation_count(&self) -> usize {
         self.car_services

@@ -1,11 +1,11 @@
 //! PC C_Vehicle::SetEngineOn (RVA 0xcb5b0), over the live vehicle owner.
 //! Marker-only latch siblings live here too: SetFuel, IsVehicleUnstable,
-//! GetVehicleSize, GetVehiclePivotPos, LockVehicle, GetHeadPos, the materials
-//! table (Set/CloseVehicleMaterials) and the particle data copy (SetParticles).
-//! The projector-light and sound sector registers (GAME 0x4ce560/0x4ce760),
-//! the tyre tables (GAME 0x4c5820/0x4c5b80, deep surface copies) and
-//! CloseParticles (GAME 0x4c5f80, emitter LinkTo/Release) stay DEFERRED with
-//! their device/sector owners.
+//! GetVehicleSize, GetVehiclePivotPos, LockVehicle, GetHeadPos and the materials
+//! table (Set/CloseVehicleMaterials). The projector-light and sound sector
+//! registers (GAME 0x4ce560/0x4ce760) and the tyre tables (GAME
+//! 0x4c5820/0x4c5b80, deep surface copies) stay DEFERRED with their
+//! device/sector owners. Set/CloseParticles (GAME 0x4c5cc0/0x4c5f80) live in
+//! the car services (`car_actor`), beside the emitters they own.
 use crate::vehicle_init::VehicleInitBackend;
 
 pub trait VehicleEngineStateBackend: VehicleInitBackend {
@@ -265,13 +265,12 @@ impl Default for VehicleMaterialTable {
     }
 }
 
-/// One entry of the vehicles' shared particle table (mafia-re 113b5b6
-/// game/vehicles/C_Vehicle.h:63-70: S_VEH_PARTICLE, 0x1c bytes), data only.
+/// One serialized record of the vehicles' shared particle table (mafia-re
+/// 113b5b6 game/vehicles/C_Vehicle.h:63-70: S_VEH_PARTICLE, 0x1c bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VehicleParticleEntry {
-    /// Opaque emitter identity copied with the entry. Never dereferenced here;
-    /// `LinkTo`/`Release` belong to the device/sector owner, so CloseParticles
-    /// (GAME 0x4c5f80) stays DEFERRED with it.
+    /// The emitter's compatibility address word (0 for none). The emitter
+    /// frame itself is owned by the car tables' typed list.
     pub emitter: u32,
     /// `velocity` (PP_VELOCITY, C_Vehicle.h:68) as raw words.
     pub velocity: [u32; 3],
@@ -304,20 +303,6 @@ pub fn vehicle_set_materials(
 /// clear `v_materials`. The conversion table is left as-is, like the original.
 pub fn vehicle_close_materials(table: &mut VehicleMaterialTable) {
     table.entries.clear();
-}
-
-/// GAME 0x4c5cc0 C_Vehicle::SetParticles (mafia-re 113b5b6
-/// game/vehicles/C_Vehicle.cpp:93-100; contract game/vehicles/C_Vehicle.h:161):
-/// data-only copy of `v_particle`. The original first runs CloseParticles,
-/// whose emitter unlink/release belong to the device owner (DEFERRED); only
-/// the vector clear is performed here. Always returns true.
-pub fn vehicle_set_particles(
-    particles: &mut Vec<VehicleParticleEntry>,
-    source: &[VehicleParticleEntry],
-) -> bool {
-    particles.clear();
-    particles.extend_from_slice(source);
-    true
 }
 
 /// GAME 0x4cc620 C_Vehicle::GetHeadPos (mafia-re 113b5b6
@@ -770,31 +755,6 @@ mod latch_tests {
         backend.put_word(VEHICLE + layout::HEAD_POS + 4, 2);
         backend.put_word(VEHICLE + layout::HEAD_POS + 8, 3);
         assert_eq!(vehicle_get_head_pos(&mut backend, VEHICLE), Ok([1, 2, 3]));
-    }
-
-    #[test]
-    fn set_particles_copies_entries() {
-        // GAME 0x4c5cc0 C_Vehicle::SetParticles: stale contents are replaced by
-        // an equal copy of the source, emitter tokens included.
-        let mut particles = vec![VehicleParticleEntry {
-            emitter: 9,
-            velocity: [7; 3],
-            velocity_end: [8; 3],
-        }];
-        let source = [
-            VehicleParticleEntry {
-                emitter: 1,
-                velocity: [1, 2, 3],
-                velocity_end: [4, 5, 6],
-            },
-            VehicleParticleEntry {
-                emitter: 0,
-                velocity: [0; 3],
-                velocity_end: [0; 3],
-            },
-        ];
-        assert!(vehicle_set_particles(&mut particles, &source));
-        assert_eq!(particles, source);
     }
 
     #[test]

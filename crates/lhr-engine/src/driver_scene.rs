@@ -103,6 +103,10 @@ pub struct DriverSceneOwner {
     growth: u32,
     allocation_incomplete: bool,
     host_sound_backend: Option<crate::frame_sound::HostSoundBackend>,
+    /// `I3D_driver::next_emitor_id` (driver +0x58, ushort; the member name
+    /// is upstream's): each emitter constructor takes it and post-increments
+    /// it (LS3DF 0x3de50). The driver constructor (LS3DF 0x15620) stores 0.
+    next_emitor_id: u16,
 }
 impl Default for DriverSceneOwner {
     fn default() -> Self {
@@ -119,6 +123,7 @@ impl Default for DriverSceneOwner {
             growth: 32,
             allocation_incomplete: false,
             host_sound_backend: None,
+            next_emitor_id: 0,
         }
     }
 }
@@ -348,6 +353,29 @@ impl DriverSceneOwner {
     ) -> Result<crate::model_loading::ModelKey, DriverSceneError<std::convert::Infallible>> {
         self.validate_scene_domain(arena, resources, scene)?;
         arena.create_model().map_err(DriverSceneError::Model)
+    }
+    /// Original CreateFrame FRAME_EMITOR arm (`new I3D_emitor`, LS3DF
+    /// 0x3de50): the constructor's creator reference, its id taken from this
+    /// driver's `next_emitor_id` with a wrapping ushort post-increment.
+    pub fn create_emitor_frame(
+        &mut self,
+        arena: &mut ModelArena,
+        resources: &SceneResources,
+        scene: SceneKey,
+    ) -> Result<crate::frame_transform::FrameKey, DriverSceneError<std::convert::Infallible>> {
+        self.validate_scene_domain(arena, resources, scene)?;
+        let next_emitor_id = &mut self.next_emitor_id;
+        arena
+            .create_emitor_frame_with_id(|| {
+                let id = *next_emitor_id;
+                *next_emitor_id = id.wrapping_add(1);
+                id
+            })
+            .map_err(DriverSceneError::Model)
+    }
+    /// The id the next emitter constructor takes (read only).
+    pub fn next_emitor_id(&self) -> u16 {
+        self.next_emitor_id
     }
     /// Native CreateFrame case 4: create a real sound frame with a derived
     /// host PCM owner and append it to this driver's borrowed sound registry.
@@ -620,11 +648,11 @@ impl DriverSceneOwner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::itexture::TextureImageError;
     use crate::native_precision::Pc24PrecisionState;
-    struct Screen {
+    pub(crate) struct Screen {
         calls: Vec<&'static str>,
         rectangle: [i32; 4],
     }
@@ -645,13 +673,13 @@ mod tests {
             Ok(self.rectangle)
         }
     }
-    struct MissingImages;
+    pub(crate) struct MissingImages;
     impl TextureImageSource for MissingImages {
         fn read_image(&mut self, _: &[u8]) -> Result<Vec<u8>, TextureImageError> {
             Err(TextureImageError::Missing)
         }
     }
-    fn screen() -> Screen {
+    pub(crate) fn screen() -> Screen {
         Screen {
             calls: Vec::new(),
             rectangle: [10, 20, 810, 620],

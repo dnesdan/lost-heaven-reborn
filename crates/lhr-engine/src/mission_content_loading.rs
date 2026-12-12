@@ -393,6 +393,13 @@ impl MissionContentOwner {
             .world
             .discard_empty_source_backings(&mut self.memory)
             .map_err(|e| format!("{e:?}"))?;
+        // Host divergence: the original closes the vehicle particle emitters
+        // only at process exit (CloseSystem) or in the next LoadParticles;
+        // this session's Scene and arena end here, so close them first.
+        self.actors
+            .world
+            .close_car_particles_host(arena)
+            .map_err(|e| format!("car particle host close: {e}"))?;
         self.actors
             .world
             .discard_car_services_host()

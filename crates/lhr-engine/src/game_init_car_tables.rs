@@ -10,18 +10,15 @@
 //! This is an ordered caller contract, not another table owner or a complete
 //! reconstruction of C_game::Init. The material helper composes the established
 //! definition/projection/replacement owners. The tyre helper borrows the same
-//! live car-table resource owner; nonempty particle construction remains an
-//! external required operation. No function or
+//! live car-table resource owner; LoadParticles runs in the car services
+//! (`CarActorServices::load_particles_for_init`). No function or
 //! runtime-parity claim follows from this module.
 #![forbid(unsafe_code)]
 
 use crate::{
     driving_vehicle_tables::{materials, MATERIAL_SOURCE_STRIDE, VEHICLE_MATERIAL_STRIDE},
     game_definition_tables::{DefinitionKind, GameDefinitionTables},
-    vehicle_engine_state::{
-        vehicle_set_materials, vehicle_set_particles, VehicleMaterialEntry, VehicleMaterialTable,
-        VehicleParticleEntry,
-    },
+    vehicle_engine_state::{vehicle_set_materials, VehicleMaterialEntry, VehicleMaterialTable},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +180,6 @@ pub enum CarTableOwnerError {
     MissingMaterialSource { count: usize },
     ShortMaterialSource { required: usize, available: usize },
     MaterialProjection(String),
-    ParticleDefinitionIntakeInterrupted,
-    ParticleEmitterCreationUnavailable { definition_count: usize },
-    ParticleEmitterCleanupUnavailable { entry_index: usize },
 }
 
 /// Compose C_car::LoadMaterials' established projection (RVA 0x1c7f0) with
@@ -240,41 +234,6 @@ pub fn load_materials_from_definitions(
     Ok(vehicle_set_materials(destination, &entries))
 }
 
-pub(crate) fn require_emitter_free_definitions(
-    definitions: &GameDefinitionTables,
-) -> Result<(), CarTableOwnerError> {
-    if definitions.interrupted() || definitions.pending_file().is_some() {
-        return Err(CarTableOwnerError::ParticleDefinitionIntakeInterrupted);
-    }
-    let definition_count = definitions.count(DefinitionKind::Particles);
-    if definition_count != 0 {
-        return Err(CarTableOwnerError::ParticleEmitterCreationUnavailable { definition_count });
-    }
-    Ok(())
-}
-
-/// Bounded LoadParticles composition (RVA 0x1ca80) for the evidenced zero-count
-/// branch only. Nonempty definitions need real driver/model-cache/emitter
-/// owners. A prior nonnull emitter also needs CloseParticles (RVA 0xc5f80),
-/// which the existing data-copy setter deliberately does not implement.
-pub fn load_particles_without_emitters(
-    definitions: &GameDefinitionTables,
-    destination: &mut Vec<VehicleParticleEntry>,
-) -> Result<bool, CarTableOwnerError> {
-    require_emitter_free_definitions(definitions)?;
-    // CloseParticles visits the old entries backwards. Reaching an emitter is
-    // an unsupported unlink boundary, not permission to clear its ownership.
-    for (entry_index, entry) in destination.iter().enumerate().rev() {
-        if entry.emitter != 0 {
-            return Err(CarTableOwnerError::ParticleEmitterCleanupUnavailable { entry_index });
-        }
-    }
-    Ok(vehicle_set_particles(
-        destination,
-        &[VehicleParticleEntry::default()],
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,7 +265,6 @@ mod tests {
         definitions_after_tyres: Option<GameDefinitionTables>,
         definitions: GameDefinitionTables,
         materials: VehicleMaterialTable,
-        particles: Vec<VehicleParticleEntry>,
         compose_existing: bool,
     }
 
@@ -322,7 +280,6 @@ mod tests {
                 definitions_after_tyres: None,
                 definitions: GameDefinitionTables::default(),
                 materials: VehicleMaterialTable::default(),
-                particles: Vec::new(),
                 compose_existing: false,
             }
         }
@@ -375,12 +332,7 @@ mod tests {
         }
         fn load_particles(&mut self) -> Result<bool, Self::Error> {
             self.events.push(CarTablesOperation::LoadParticles);
-            let result = if self.compose_existing {
-                load_particles_without_emitters(&self.definitions, &mut self.particles)
-                    .map_err(TestError::Owner)?
-            } else {
-                self.results[2]
-            };
+            let result = self.results[2];
             self.returned(CarTablesOperation::LoadParticles, result)
         }
     }
@@ -550,12 +502,11 @@ mod tests {
         assert_eq!(host.materials.entries.len(), 1);
         assert_eq!(host.materials.entries[0].payload[5], nan_bits);
         assert_eq!(host.materials.conv[255], 0xa7);
-        assert_eq!(host.particles, [VehicleParticleEntry::default()]);
         assert_eq!(host.events, ORDER);
     }
 
     #[test]
-    fn unsupported_particle_creation_retains_completed_material_replacement() {
+    fn interrupted_particle_load_retains_completed_material_replacement() {
         let old = VehicleMaterialEntry {
             id: 7,
             payload: [0xfeed; 11],
@@ -567,6 +518,7 @@ mod tests {
                 conv: [0x71; 256],
             },
             compose_existing: true,
+            fail_after: Some(CarTablesOperation::LoadParticles),
             ..Host::default()
         };
         let mut span = GameInitCarTables::default();
@@ -574,9 +526,7 @@ mod tests {
             span.run(&mut host),
             Err(GameInitCarTablesError::Owner {
                 operation: CarTablesOperation::LoadParticles,
-                error: TestError::Owner(CarTableOwnerError::ParticleEmitterCreationUnavailable {
-                    definition_count: 1,
-                }),
+                error: TestError::Interrupted,
             })
         );
         assert_eq!(span.loader_returns(), [Some(true), Some(true), None]);
@@ -584,7 +534,6 @@ mod tests {
         assert_eq!(host.materials.entries[0].id, 0);
         assert_eq!(host.materials.entries[0].payload[0], 100.0_f32.to_bits());
         assert_eq!(host.materials.conv[255], 0x71);
-        assert!(host.particles.is_empty());
     }
 
     #[test]
@@ -666,33 +615,5 @@ mod tests {
             );
             assert_eq!(destination, before);
         }
-    }
-
-    #[test]
-    fn particle_cleanup_stops_at_last_live_emitter_without_clearing_ownership() {
-        let source = GameDefinitionTables::default();
-        let mut destination = vec![
-            VehicleParticleEntry {
-                emitter: 3,
-                ..VehicleParticleEntry::default()
-            },
-            VehicleParticleEntry {
-                emitter: 8,
-                ..VehicleParticleEntry::default()
-            },
-            VehicleParticleEntry::default(),
-        ];
-        let before = destination.clone();
-        assert_eq!(
-            load_particles_without_emitters(&source, &mut destination),
-            Err(CarTableOwnerError::ParticleEmitterCleanupUnavailable { entry_index: 1 })
-        );
-        assert_eq!(destination, before);
-        destination.iter_mut().for_each(|entry| entry.emitter = 0);
-        assert_eq!(
-            load_particles_without_emitters(&source, &mut destination),
-            Ok(true)
-        );
-        assert_eq!(destination, [VehicleParticleEntry::default()]);
     }
 }

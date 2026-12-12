@@ -1,6 +1,7 @@
 //! Shared original material, tyre and particle resources for mission cars.
 //! Table records live in the canonical compatibility allocations. Particle
-//! publication requires the explicit Init call.
+//! publication requires the explicit Init call; the particle emitters the
+//! records name are owned by the typed list beside them.
 #![forbid(unsafe_code)]
 use crate::{
     driving_vehicle_tables::{
@@ -8,9 +9,8 @@ use crate::{
         RetainedTyreStream, TyreTableFile, MATERIAL_SOURCE_STRIDE, VEHICLE_MATERIAL_STRIDE,
     },
     game_definition_tables::{DefinitionKind, GameDefinitionTables},
-    game_init_car_tables::{
-        load_materials_from_definitions, require_emitter_free_definitions, CarTableOwnerError,
-    },
+    game_init_car_tables::load_materials_from_definitions,
+    script_scheduler::FrameReferenceId,
     vehicle_engine_state::{VehicleMaterialTable, VehicleParticleEntry},
     vehicle_frame_backend::{VehicleFrameMemory, VehicleMemoryError},
     vehicle_init::VehicleInitBackend,
@@ -21,7 +21,7 @@ use lhr_assets::Installation;
 // here (e.g. UpdateMotorParticles, RVA 0xdd7a0). S_VEH_PARTICLE is 0x1c bytes.
 const PARTICLE_BEGIN: u32 = 0x63d8a4;
 const PARTICLE_END: u32 = 0x63d8a8;
-const PARTICLE_STRIDE: u32 = 0x1c;
+pub(crate) const PARTICLE_STRIDE: u32 = 0x1c;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum VehicleTableError<E> {
@@ -198,6 +198,13 @@ pub(crate) struct VehicleTableResources {
     materials: Option<u32>,
     material_index: Option<[u8; 256]>,
     particles: Option<TableVector>,
+    /// The emitter each published `v_particle` record names, in record order
+    /// over [begin, end). The record words are this list's compatibility
+    /// projection; CloseParticles cross-checks them before any release.
+    particle_emitters: Vec<Option<FrameReferenceId>>,
+    /// Frames an interrupted LoadParticles/SetParticles still holds. They
+    /// are retained, never released by a replay; host disposal refuses them.
+    interrupted_particle_frames: Vec<FrameReferenceId>,
     particle_load_interrupted: bool,
     tyres_begin: Option<u32>,
     tyres_end: Option<u32>,
@@ -218,6 +225,8 @@ impl Default for VehicleTableResources {
             materials: None,
             material_index: None,
             particles: None,
+            particle_emitters: Vec::new(),
+            interrupted_particle_frames: Vec::new(),
             particle_load_interrupted: false,
             tyres_begin: None,
             tyres_end: None,
@@ -247,7 +256,17 @@ impl VehicleTableResources {
         bytes: &[u8],
         kind: TableKind,
     ) -> Result<u32, VehicleTableError<B::Error>> {
-        let size = u32::try_from(bytes.len())
+        let allocation = self.lease(host, bytes.len(), kind)?;
+        Self::write_table_bytes(host, allocation, bytes)?;
+        Ok(allocation)
+    }
+    fn lease<B: VehicleInitBackend>(
+        &mut self,
+        host: &mut B,
+        bytes: usize,
+        kind: TableKind,
+    ) -> Result<u32, VehicleTableError<B::Error>> {
+        let size = u32::try_from(bytes)
             .map_err(|_| VehicleTableError::Load("Vehicle table allocation extent".into()))?;
         let allocation = host.allocate(size).map_err(VehicleTableError::Host)?;
         if allocation == 0 {
@@ -260,7 +279,6 @@ impl VehicleTableResources {
             _kind: kind,
             release_started: false,
         });
-        Self::write_table_bytes(host, allocation, bytes)?;
         Ok(allocation)
     }
     fn write_table_bytes<B: VehicleInitBackend>(
@@ -387,65 +405,138 @@ impl VehicleTableResources {
             )
         })
     }
-    /// C_car::LoadParticles (PC RVA 0x1ca80) and C_Vehicle::SetParticles
-    /// (0xc5cc0), bounded to a fresh vector or this owner's one-record vector.
-    /// The projected header is owner-controlled and each record lives in the
-    /// shared heap. CloseParticles (0xc5f80) visits the live emitter before
-    /// clearing the vector. Clear retains capacity for the subsequent copy.
-    pub(crate) fn load_particles_from_startup<B: VehicleInitBackend>(
-        &mut self,
-        host: &mut B,
-        definitions: &GameDefinitionTables,
-    ) -> Result<bool, VehicleTableError<B::Error>> {
+    /// Admission of one Init LoadParticles call (GAME 0x41ca80). A reached
+    /// call that does not finish keeps this owner interrupted: its emitter,
+    /// release and copy effects are never replayed.
+    pub(crate) fn begin_particle_load<E>(&mut self) -> Result<(), VehicleTableError<E>> {
         if self.discard_started || self.particle_load_interrupted {
             return Err(VehicleTableError::Interrupted);
         }
         self.particle_load_interrupted = true;
-        require_emitter_free_definitions(definitions).map_err(|error| match error {
-            CarTableOwnerError::ParticleEmitterCreationUnavailable { .. } => {
-                VehicleTableError::Load(format!(
-                    "{error:?}. Particle emitter creation requires the driver, model cache and emitter owners"
-                ))
-            }
-            _ => VehicleTableError::Load(format!("{error:?}")),
-        })?;
-
-        // Serialize the existing default entry into the PC record layout.
-        let entry = VehicleParticleEntry::default();
-        let mut record = [0; PARTICLE_STRIDE as usize];
-        let words = std::iter::once(entry.emitter)
-            .chain(entry.velocity)
-            .chain(entry.velocity_end);
-        for (word, bytes) in words.zip(record.as_chunks_mut::<4>().0) {
-            *bytes = word.to_le_bytes();
-        }
-        if let Some(previous) = self.particles.as_mut() {
-            let emitter = host
-                .read_word(previous.begin)
-                .map_err(VehicleTableError::Host)?;
-            if emitter != 0 {
-                let error =
-                    CarTableOwnerError::ParticleEmitterCleanupUnavailable { entry_index: 0 };
-                return Err(VehicleTableError::Load(format!(
-                    "{error:?}. CloseParticles needs LinkTo and Release for live emitter {emitter:#x}"
-                )));
-            }
-            previous.end = previous.begin;
-            Self::write_table_bytes(host, previous.begin, &record)?;
-            previous.end = previous.capacity;
-        } else {
-            let begin = self.own(host, &record, TableKind::Particles)?;
-            let end = begin
-                .checked_add(PARTICLE_STRIDE)
-                .ok_or_else(|| VehicleTableError::Load("Vehicle particle table extent".into()))?;
-            self.particles = Some(TableVector {
-                begin,
-                end,
-                capacity: end,
-            });
-        }
+        Ok(())
+    }
+    pub(crate) fn finish_particle_load(&mut self) {
         self.particle_load_interrupted = false;
-        Ok(true)
+    }
+    /// Keep the live frames of an interrupted call visible to disposal.
+    pub(crate) fn retain_interrupted_particle_frames(
+        &mut self,
+        frames: impl IntoIterator<Item = FrameReferenceId>,
+    ) {
+        self.interrupted_particle_frames.extend(frames);
+    }
+    pub(crate) fn interrupted_particle_frames(&self) -> &[FrameReferenceId] {
+        &self.interrupted_particle_frames
+    }
+    /// `v_particle.begin` and its element count, once published.
+    pub(crate) fn particle_records(&self) -> Option<(u32, usize)> {
+        self.particles.map(|vector| {
+            (
+                vector.begin,
+                ((vector.end - vector.begin) / PARTICLE_STRIDE) as usize,
+            )
+        })
+    }
+    pub(crate) fn particle_emitters(&self) -> &[Option<FrameReferenceId>] {
+        &self.particle_emitters
+    }
+    /// The emitter of record `index` was unlinked and released.
+    pub(crate) fn clear_particle_emitter(&mut self, index: usize) {
+        if let Some(slot) = self.particle_emitters.get_mut(index) {
+            *slot = None;
+        }
+    }
+    /// The `v_particle.clear()` ending CloseParticles (GAME 0x4c5f80): the
+    /// end returns to begin; capacity and the stale record bytes stay.
+    pub(crate) fn clear_particles(&mut self) {
+        if let Some(vector) = self.particles.as_mut() {
+            vector.end = vector.begin;
+        }
+        self.particle_emitters.clear();
+    }
+    /// The copy loop of C_Vehicle::SetParticles (GAME 0x4c5cc0) into the
+    /// vector CloseParticles just emptied: each record is stored, then its
+    /// emitter owner joins the typed list and the end advances. An empty
+    /// vector without room receives a new allocation, then the old one is
+    /// freed (the vector's reallocation order). Native `push_back` grows the
+    /// capacity step by step (1, 2, 4, ...) and keeps the VC6 capacity; this
+    /// host allocates the exact extent once. The capacity word is not part
+    /// of the published compatibility window. On a host error the index of
+    /// the record not yet owned is returned with the error.
+    pub(crate) fn publish_particles<B: VehicleInitBackend>(
+        &mut self,
+        host: &mut B,
+        records: &[VehicleParticleEntry],
+        owners: &[Option<FrameReferenceId>],
+    ) -> Result<(), (usize, VehicleTableError<B::Error>)> {
+        if self.discard_started {
+            return Err((0, VehicleTableError::Interrupted));
+        }
+        if records.len() != owners.len()
+            || self
+                .particles
+                .is_some_and(|vector| vector.end != vector.begin)
+            || !self.particle_emitters.is_empty()
+        {
+            return Err((
+                0,
+                VehicleTableError::Load("SetParticles requires the closed particle vector".into()),
+            ));
+        }
+        let needed = u32::try_from(records.len())
+            .ok()
+            .and_then(|count| count.checked_mul(PARTICLE_STRIDE))
+            .ok_or((
+                0,
+                VehicleTableError::Load("Vehicle particle table extent".into()),
+            ))?;
+        let fits = self
+            .particles
+            .is_some_and(|vector| vector.capacity - vector.begin >= needed);
+        if !fits {
+            let begin = self
+                .lease(host, needed as usize, TableKind::Particles)
+                .map_err(|error| (0, error))?;
+            let capacity = begin.checked_add(needed).ok_or((
+                0,
+                VehicleTableError::Load("Vehicle particle table extent".into()),
+            ))?;
+            let previous = self.particles.replace(TableVector {
+                begin,
+                end: begin,
+                capacity,
+            });
+            if let Some(previous) = previous {
+                self.release_table_allocation(host, previous.begin)
+                    .map_err(|error| {
+                        (
+                            0,
+                            match error {
+                                TableReleaseError::Host(error) => VehicleTableError::Host(error),
+                                TableReleaseError::UnownedAllocation(_)
+                                | TableReleaseError::UncertainRelease(_) => {
+                                    VehicleTableError::Interrupted
+                                }
+                            },
+                        )
+                    })?;
+            }
+        }
+        for (index, (record, owner)) in records.iter().zip(owners).enumerate() {
+            let vector = self.particles.as_mut().unwrap();
+            let at = vector.end;
+            let mut bytes = [0; PARTICLE_STRIDE as usize];
+            let words = std::iter::once(record.emitter)
+                .chain(record.velocity)
+                .chain(record.velocity_end);
+            for (word, chunk) in words.zip(bytes.as_chunks_mut::<4>().0) {
+                *chunk = word.to_le_bytes();
+            }
+            Self::write_table_bytes(host, at, &bytes).map_err(|error| (index, error))?;
+            self.particle_emitters.push(*owner);
+            self.particles.as_mut().unwrap().end = at + PARTICLE_STRIDE;
+        }
+        Ok(())
     }
     #[cfg(test)]
     fn project<B: VehicleInitBackend>(
@@ -1341,12 +1432,22 @@ impl VehicleTableResources {
         }
         self.discard_started = true;
         self.material_phase = MaterialPhase::Interrupted;
-        // Backend aliases can still modify the emitter word in any previously
-        // published allocation, even if an interrupted copy cleared the end.
-        // An unpublished allocation was only ever used to write the zero row.
+        // Live emitters must be closed (CloseParticles) before the records
+        // go: the typed owners, any frames of an interrupted load, and every
+        // nonzero emitter word in the live range, which backend aliases can
+        // also write. Stale words past the end belong to no live element.
+        if self.particle_emitters.iter().any(Option::is_some)
+            || !self.interrupted_particle_frames.is_empty()
+        {
+            return Err(VehicleMemoryError::IntrinsicAdapterRequired);
+        }
         if let Some(vector) = self.particles {
-            if memory.read_word(vector.begin)? != 0 {
-                return Err(VehicleMemoryError::IntrinsicAdapterRequired);
+            let mut record = vector.begin;
+            while record < vector.end {
+                if memory.read_word(record)? != 0 {
+                    return Err(VehicleMemoryError::IntrinsicAdapterRequired);
+                }
+                record += PARTICLE_STRIDE;
             }
         }
         let mut released = 0;
@@ -1364,6 +1465,7 @@ impl VehicleTableResources {
         self.materials = None;
         self.material_index = None;
         self.particles = None;
+        self.particle_emitters.clear();
         self.tyres_begin = None;
         self.tyres_end = None;
         self.tyres_capacity = None;
@@ -1517,25 +1619,29 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_particle_initialization_keeps_the_unpublished_lease_for_disposal() {
+    fn interrupted_particle_publication_keeps_the_lease_and_reached_record_prefix() {
         let mut host = Host {
-            fail_at: Some(8),
+            // The fourth byte of the second record.
+            fail_at: Some(PARTICLE_STRIDE as usize + 4),
             ..Host::default()
         };
         let mut tables = VehicleTableResources::default();
-        let definitions = GameDefinitionTables::default();
         let unrelated = host.allocate(7).unwrap();
-        assert!(matches!(
-            tables.load_particles_from_startup(&mut host, &definitions),
-            Err(VehicleTableError::Host(_))
-        ));
-        assert!(tables.particles.is_none());
+        let records = [VehicleParticleEntry::default(); 2];
+        let error = tables
+            .publish_particles(&mut host, &records, &[None, None])
+            .unwrap_err();
+        assert_eq!(error.0, 1);
+        assert!(matches!(error.1, VehicleTableError::Host(_)));
+        let (begin, count) = tables.particle_records().unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(tables.particle_emitters(), [None]);
         assert_eq!(tables.live_allocation_count(), 1);
-        assert_eq!(
-            tables.load_particles_from_startup(&mut host, &definitions),
-            Err(VehicleTableError::Interrupted)
-        );
-        assert_eq!(host.writes, 8);
+        // The vector is not closed: a second publication is refused.
+        assert!(tables
+            .publish_particles(&mut host, &records, &[None, None])
+            .is_err());
+        assert_eq!(host.read_word(begin).unwrap(), 0);
         assert_eq!(tables.discard_host(&mut host.memory).unwrap(), 1);
         assert_eq!(
             host.memory.allocations().collect::<Vec<_>>(),
@@ -1544,35 +1650,63 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_particle_replacement_keeps_the_cleared_end_and_reached_copy_prefix() {
+    fn particle_replacement_reuses_room_and_grows_by_new_lease_before_release() {
         let mut host = Host::default();
         let mut tables = VehicleTableResources::default();
-        let definitions = GameDefinitionTables::default();
-        assert_eq!(
-            tables.load_particles_from_startup(&mut host, &definitions),
-            Ok(true)
-        );
-        let begin = tables.particles.unwrap().begin;
-        host.write_word(begin + 4, u32::MAX).unwrap();
-        host.write_word(begin + 8, u32::MAX).unwrap();
-        let failure = host.writes + 9;
-        host.fail_at = Some(failure);
-        assert_eq!(
-            tables.load_particles_from_startup(&mut host, &definitions),
-            Err(VehicleTableError::Host(VehicleMemoryError::Address(
-                begin + 8
-            )))
-        );
-        assert_eq!(tables.particles.unwrap().end, begin);
-        assert_eq!(host.read_word(begin + 4).unwrap(), 0);
-        assert_eq!(host.read_word(begin + 8).unwrap(), u32::MAX);
-        assert_eq!(
-            tables.load_particles_from_startup(&mut host, &definitions),
-            Err(VehicleTableError::Interrupted)
-        );
-        assert_eq!(host.writes, failure);
+        let record = VehicleParticleEntry {
+            emitter: 0,
+            velocity: [1, 2, 3],
+            velocity_end: [4, 5, 6],
+        };
+        tables
+            .publish_particles(&mut host, &[record; 2], &[None, None])
+            .unwrap();
+        let (first, count) = tables.particle_records().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(host.read_word(first + PARTICLE_STRIDE + 24).unwrap(), 6);
+        tables.clear_particles();
+        assert_eq!(tables.particle_records(), Some((first, 0)));
+        // The cleared end keeps the stale record bytes.
+        assert_eq!(host.read_word(first + 4).unwrap(), 1);
+        tables
+            .publish_particles(&mut host, &[VehicleParticleEntry::default()], &[None])
+            .unwrap();
+        assert_eq!(tables.particle_records(), Some((first, 1)));
+        assert_eq!(host.read_word(first + 4).unwrap(), 0);
+        assert_eq!(tables.live_allocation_count(), 1);
+        tables.clear_particles();
+        tables
+            .publish_particles(&mut host, &[record; 3], &[None, None, None])
+            .unwrap();
+        let (grown, count) = tables.particle_records().unwrap();
+        assert_eq!(count, 3);
+        assert_ne!(grown, first);
+        assert_eq!(tables.live_allocation_count(), 1);
+        assert_eq!(host.memory.allocations().count(), 1);
         assert_eq!(tables.discard_host(&mut host.memory).unwrap(), 1);
         assert_eq!(host.memory.allocations().count(), 0);
+    }
+
+    #[test]
+    fn discard_refuses_a_live_emitter_word_without_a_typed_owner() {
+        let mut host = Host::default();
+        let mut tables = VehicleTableResources::default();
+        let record = VehicleParticleEntry {
+            emitter: 0x2000_1000,
+            ..VehicleParticleEntry::default()
+        };
+        tables
+            .publish_particles(
+                &mut host,
+                &[VehicleParticleEntry::default(), record],
+                &[None, None],
+            )
+            .unwrap();
+        assert_eq!(
+            tables.discard_host(&mut host.memory),
+            Err(VehicleMemoryError::IntrinsicAdapterRequired)
+        );
+        assert_eq!(host.memory.allocations().count(), 1);
     }
 }
 

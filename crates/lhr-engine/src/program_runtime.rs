@@ -61,6 +61,7 @@ mod quad_parameters;
 #[path = "program_remaining_parameters.rs"]
 mod remaining_parameters;
 use crate::named_script::ResetState;
+use crate::native_transform::ftol_low_word;
 use crate::program_compiler::{self, CompileBackend, CompileDiagnostic, CompileProgress};
 use crate::program_entity_parameters::{
     supports_entity_opcode, EntityParameter, EntityParameterError, EntityParameterSlot,
@@ -5146,22 +5147,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
         advance.apply(state, self.last_pc, self.elapsed, self.command_time, delta);
         Ok(None)
     }
-}
-
-/// The original's `(int)` cast through `__ftol` (GAME 0x6109d0): FISTP to a
-/// qword, then the caller keeps the low word. Outside the i64 range, an
-/// infinity or NaN store the qword indefinite i64::MIN, whose low word is 0;
-/// larger finite values wrap. Rust's `as` saturates instead.
-fn ftol_low_word(value: f32) -> i32 {
-    let value = f64::from(value);
-    let qword = if value.is_finite()
-        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
-    {
-        value.trunc() as i64
-    } else {
-        i64::MIN
-    };
-    qword as i32
 }
 
 impl Advance {

@@ -714,7 +714,7 @@ fn standalone_open_without_a_scene_cannot_return_to_startup_definitions() {
 }
 
 #[test]
-fn car_tables_use_definitions_retained_before_open_and_stop_at_particles() {
+fn car_tables_use_definitions_retained_before_open_and_load_their_particle_count() {
     use crate::game_definition_tables::DefinitionKind;
 
     for missing in [None, Some(DefinitionKind::Voices)] {
@@ -752,14 +752,21 @@ fn car_tables_use_definitions_retained_before_open_and_stop_at_particles() {
             .contains("no replay"));
         open_mise01_for_car_tables(&fixture, &mut session);
         session.segments_load_for_init().unwrap();
-        let error = session.execute(InitStep::CarTables).unwrap_err();
-        assert!(error.0.starts_with("CarTables: LoadParticles:"), "{error}");
-        assert!(error.0.contains("definition_count: 1"), "{error}");
-        let stopped = GameInitCarTablesState::Interrupted(CarTablesOperation::LoadParticles);
-        let returns = [Some(false), Some(true), None];
-        assert_car_tables(&session, stopped, returns);
-        assert_car_table_allocations(&session, 3);
-        assert_car_tables_no_replay(&mut session, stopped, returns);
+        // The retained single record names no model: its cache Open fails,
+        // both frames are released and SetParticles publishes one record
+        // without an emitter.
+        let live = session.owned_counts().unwrap().live_frames;
+        assert_eq!(session.execute(InitStep::CarTables), Ok(()));
+        let state = GameInitCarTablesState::Complete(CarTablesOutcome::Loaded {
+            tyres: false,
+            materials: true,
+            particles: true,
+        });
+        let returns = [Some(false), Some(true), Some(true)];
+        assert_car_tables(&session, state, returns);
+        assert_car_table_allocations(&session, 4);
+        assert_eq!(session.owned_counts().unwrap().live_frames, live);
+        assert_car_tables_no_replay(&mut session, state, returns);
         session.discard_terminal().unwrap();
         assert_eq!(session.owned_counts().unwrap(), Default::default());
     }

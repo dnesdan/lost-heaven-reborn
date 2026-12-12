@@ -627,6 +627,35 @@ pub fn rand_float_sample(rand_result: u32) -> Result<f32, MakeUnavailable> {
     Ok(v)
 }
 
+/// The original's float-to-integer cast through `__ftol` (GAME 0x6109d0):
+/// FISTP to a qword under truncation, then the caller keeps the low dword.
+/// Outside the i64 range, an infinity or NaN stores the qword indefinite
+/// i64::MIN, whose low dword is 0; larger finite values wrap. Rust's `as`
+/// saturates instead. Callers needing `(uint)` reinterpret the same dword.
+pub(crate) fn ftol_low_word(value: f32) -> i32 {
+    let value = f64::from(value);
+    let qword = if value.is_finite()
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value)
+    {
+        value.trunc() as i64
+    } else {
+        i64::MIN
+    };
+    qword as i32
+}
+
+/// The bits a single-precision FLD/FSTP transfer stores under masked x87
+/// exceptions: every non-NaN bit pattern (denormals included) is preserved,
+/// and a signalling NaN gains the quiet bit with its sign and payload kept.
+/// Exception status flags are outside this helper.
+pub(crate) fn fld_fstp_single_bits(bits: u32) -> u32 {
+    if bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 {
+        bits | 0x0040_0000
+    } else {
+        bits
+    }
+}
+
 impl SMatrix {
     fn basis_rotation(cos: f32, sin: f32, a: usize, b: usize, c: usize, d: usize) -> Self {
         let mut m = Self::identity();
@@ -1210,6 +1239,26 @@ pub fn float_bits_copy(value: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ftol_and_single_fld_fstp_match_the_x87_transfers() {
+        assert_eq!(ftol_low_word(2.9), 2);
+        assert_eq!(ftol_low_word(-2.9), -2);
+        assert_eq!(ftol_low_word(f32::NAN), 0);
+        assert_eq!(ftol_low_word(4_294_967_296.0 + 4096.0), 4096);
+        for bits in [
+            0,
+            0x8000_0000,
+            1,
+            0x3f80_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0001,
+        ] {
+            assert_eq!(fld_fstp_single_bits(bits), bits);
+        }
+        assert_eq!(fld_fstp_single_bits(0x7f80_0001), 0x7fc0_0001);
+        assert_eq!(fld_fstp_single_bits(0xffbf_ffff), 0xffff_ffff);
+    }
     #[test]
     fn mise01_near_rotation_boundary_admits_under_owner() {
         // Genuine MISE01 scene matrix (animated joint with f32 composition
