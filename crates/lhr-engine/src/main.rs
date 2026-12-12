@@ -1262,7 +1262,7 @@ impl App {
             );
         } else {
             println!(
-                "Application state: {mode:?}; scene assets loaded; on-foot walk, host cutscene stand-in and objective tracking active in MISE01; mission scripts, traffic and car boarding unsupported"
+                "Application state: {mode:?}; scene assets loaded; host stand-ins active in MISE01 (on-foot walk, intro timer, taxi boarding, 150 m completion); mission scripts and traffic are not executed"
             );
         }
         Ok(())

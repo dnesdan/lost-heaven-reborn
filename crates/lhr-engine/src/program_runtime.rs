@@ -4339,7 +4339,7 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 // loaddifferences (68), compareownerwithex (101),
                 // human_setproperty (102), human_getproperty (103),
                 // human_force_settocar (106), wingman_setindicator (122),
-                // autosavegame (129), policemanager_on/off (135/136),
+                // autosavegame (129), policemanager_on/add (135/136),
                 // stream_create (181), stream_fadevol (187), zatmyse (234).
                 // Their parameters decode, but their owners (car, player,
                 // police, streams) are not reconstructed, so execution stops

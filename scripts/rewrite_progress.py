@@ -40,6 +40,8 @@ BINARY_ROLE = {
     "Setup.exe (supplied configuration)": "Installed game configuration utility",
 }
 RVA_RE = re.compile(r"^0x[0-9a-f]+$")
+# Symbols that declare themselves unimplemented by name.
+STUB_NAME_RE = re.compile(r"_(?:unsupported|unavailable|stub)$")
 
 # rw_data.dll own-function evidence (CRT excluded).
 # Denominator source: mafia-re tools/progress.py Target("rw_data.dll",
@@ -183,9 +185,19 @@ def _function_index(source):
         stream = tuple(token for token, _ in lexer["tokens"](source))
     except lexer["AuditError"] as error:
         raise ValueError(f"cannot inspect function bodies: {error}") from error
+    # Functions inside `#[cfg(test)] mod name { .. }` are test doubles; a
+    # same-named mock must not hide (or stand in for) the production body.
+    excluded = []
+    test_attribute = ("#", "[", "cfg", "(", "test", ")", "]", "mod")
+    for index in range(len(stream) - len(test_attribute)):
+        if stream[index:index + len(test_attribute)] == test_attribute:
+            start = index + len(test_attribute) + 1
+            if start < len(stream) and stream[start] == "{":
+                end = _matching(stream, start, "{", "}")
+                excluded.append((start, len(stream) if end is None else end))
     functions = {}
     for index in range(len(stream) - 1):
-        if stream[index] == "fn":
+        if stream[index] == "fn" and not any(a <= index <= b for a, b in excluded):
             functions.setdefault(stream[index + 1], []).append(index)
     return stream, functions
 
@@ -204,6 +216,9 @@ def stub_function_bodies(source, name):
         if cursor < len(stream) and stream[cursor] == "<":
             depth = 0
             while cursor < len(stream):
+                if stream[cursor] == "-" and stream[cursor + 1:cursor + 2] == (">",):
+                    cursor += 2  # `->` inside a bound such as `F: Fn() -> u8`
+                    continue
                 depth += {"<": 1, ">": -1}.get(stream[cursor], 0)
                 cursor += 1
                 if depth == 0:
@@ -484,9 +499,11 @@ def validate_overlay(overlay, libraries, ledger_ports):
             raise ValueError(f"behavior symbol is not defined code: {entry['symbol']}")
         elif not re.search(r"\b" + re.escape(parts[-1]) + r"\b", body):
             raise ValueError(f"symbol not found: {entry['symbol']}")
-        # A function that only returns Err(..) is a stub, not a port. The flag
-        # must match the body both ways so a later real port clears it.
-        is_stub = bool(stub_function_bodies(body, parts[-1]))
+        # A function that only returns Err(..), or is named as unsupported, is
+        # a stub, not a port. The flag must match both ways so a later real
+        # port clears it.
+        bare_err = bool(stub_function_bodies(body, parts[-1]))
+        is_stub = bare_err or bool(STUB_NAME_RE.search(parts[-1]))
         if bool(entry.get("stub", False)) != is_stub:
             state = "is a bare Err stub" if is_stub else "has a body"
             raise ValueError(

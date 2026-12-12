@@ -1,6 +1,13 @@
 # Reconstruction goals
 
-## Current priority: original Freeride
+## Current priority: one runtime spine
+
+One interactive runtime shared by MISE01 and Freeride: GameLoopSingle, mission
+Open/Tick/Close, game Init/Tick, the script VM and actor ticks running in the
+windowed application over the existing owners. It replaces the headless-only
+probes and the host stand-ins (walk, intro timer, distance completion).
+
+## Required target: original Freeride
 
 The user requires the actual original Freeride mode, not a renamed MISE01 or
 standalone driving sandbox. Acceptance requires the original map and startup

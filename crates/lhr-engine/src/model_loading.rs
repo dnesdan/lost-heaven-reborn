@@ -2187,6 +2187,11 @@ impl ModelArena {
         }
         .map_err(ModelError::LoadedVisual)
     }
+    /// Refuses Release of frames whose derived cleanup has no owner here.
+    /// An emitor that holds a mesh, elements, a scene tick-list slot or work
+    /// handed to an emission backend is retired only after its caller runs
+    /// `destroy_emitor_derived`; the native destructor that does this inside
+    /// Release is not composed, so such frames stay alive until then.
     fn check_frame_destruction(&self, key: FrameKey) -> Result<(), ModelError> {
         let frame = self.frame(key)?;
         if frame.emitor.as_ref().is_some_and(|emitor| {

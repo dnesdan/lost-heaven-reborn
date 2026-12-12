@@ -506,10 +506,11 @@ class RewriteProgressTests(unittest.TestCase):
         # Mission_Start 0x49180 and C_web_path::DeRiciConns 0x14cd20),
         # plus LoadStaticParticles 0x4ad30 contract (creatable effects
         # retain an explicit unported CreateSParticle dependency).
-        # Bare-Err stubs are reported apart from Implemented (216 Game.exe
-        # entries, one of them on the differential tier).
-        self.assertEqual(game["stubs"], 216)
-        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 216,
+        # Stubs (bare Err bodies or *_unsupported/_unavailable/_stub names)
+        # are reported apart from Implemented: 282 Game.exe entries, one of
+        # them on the differential tier.
+        self.assertEqual(game["stubs"], 282)
+        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 282,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 530 - 2 - 1,
                          "the differential-tier stub no longer counts as verified")
@@ -691,8 +692,8 @@ class RewriteProgressTests(unittest.TestCase):
         # +12 IGraph/global contracts (TEV/GetIGraph/drivers/HWND x2/AppName x2/
         # DlgHWND x2/SetTexture STUB + Tick-empty tail; VA-form fixed in docs;
         # 11 working-name uncredited; marker-only, tests green).
-        self.assertEqual(ls3df["stubs"], 29)
-        self.assertEqual(ls3df["ported"], 145 + 887 - 29)
+        self.assertEqual(ls3df["stubs"], 31)
+        self.assertEqual(ls3df["ported"], 145 + 887 - 31)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
@@ -734,6 +735,18 @@ class RewriteProgressTests(unittest.TestCase):
         self.assertFalse(script.stub_function_bodies(source, "e"))
         self.assertIsNone(script.stub_function_bodies(source, "K"))
         self.assertIsNone(script.stub_function_bodies(source, "missing"))
+        # `->` inside a generic bound does not end the parameter list.
+        bound = "fn g<F: Fn() -> u8>(f: F) -> Result<u8, E> { Err(E::X) }"
+        self.assertTrue(script.stub_function_bodies(bound, "g"))
+        # A same-named test double does not hide the production stub.
+        mocked = """
+        pub fn h() -> Result<(), E> { Err(E::X) }
+        #[cfg(test)]
+        mod tests { impl Host for Fake { fn h(&mut self) -> Result<(), E> { Ok(()) } } }
+        """
+        self.assertTrue(script.stub_function_bodies(mocked, "h"))
+        self.assertTrue(script.STUB_NAME_RE.search("pose_validate_unsupported"))
+        self.assertIsNone(script.STUB_NAME_RE.search("unsupported_count"))
 
     def test_overlay_stub_flag_must_match_the_body(self):
         script = load_script()
