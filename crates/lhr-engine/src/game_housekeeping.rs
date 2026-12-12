@@ -836,6 +836,11 @@ pub struct GameInlineState {
     /// `Init`'s `intern_load` gates read the first. Zero at process start.
     intern_load: bool,
     intern_loaded: bool,
+    /// `wheel_anim_time` (+0x2d88) and `wheel_anim_time_formula` (+0x2d8c),
+    /// the steering wheels' animation lengths in ms (mafia-re c894500
+    /// game/mission/game.h:586-588), kept as their f32 bit patterns.
+    wheel_anim_time_bits: u32,
+    wheel_anim_time_formula_bits: u32,
     weather_buffer: i32,
     /// Night-mission switch (`game.h:419`, offset 0x2d44, `GAME_NIGHTMISSION's`).
     /// Written by [`GameInlineState::set_night_mission`].
@@ -1275,6 +1280,35 @@ impl GameInlineState {
         self.anim_preload
     }
 
+    /// The inline `C_game::GetWheelAnimTime` (mafia-re c894500
+    /// game/mission/game.h:1278-1281): `AutoRidicVolant.I3D`'s length.
+    pub fn wheel_anim_time(&self) -> f32 {
+        f32::from_bits(self.wheel_anim_time_bits)
+    }
+
+    /// `wheel_anim_time_formula`: `FormuleVolant.I3D`'s length.
+    pub fn wheel_anim_time_formula(&self) -> f32 {
+        f32::from_bits(self.wheel_anim_time_formula_bits)
+    }
+
+    /// `Init`'s stores `wheel_anim_time = 0.0f; wheel_anim_time_formula =
+    /// 0.0f` (GAME 0x5a0fe2-0x5a0fe8, `mov [esi+0x2d88], ebx` with ebx 0).
+    pub fn reset_wheel_anim_times(&mut self) {
+        self.wheel_anim_time_bits = 0;
+        self.wheel_anim_time_formula_bits = 0;
+    }
+
+    /// `wheel_anim_time = (float)set->GetEndTime()` (GAME 0x5a1081-0x5a1089:
+    /// `fild dword`, `fstp float`): the int milliseconds rounded to binary32.
+    pub fn set_wheel_anim_time(&mut self, end_time_ms: i32) {
+        self.wheel_anim_time_bits = (end_time_ms as f32).to_bits();
+    }
+
+    /// The formula wheel's store (GAME 0x5a12ba-0x5a12c2).
+    pub fn set_wheel_anim_time_formula(&mut self, end_time_ms: i32) {
+        self.wheel_anim_time_formula_bits = (end_time_ms as f32).to_bits();
+    }
+
     /// The inline `C_game::ResetIntern` (game.h:1014-1018, no outline body;
     /// inlined in `C_mission::Open` as the stores at GAME 0x5409f2 and 0x5409f9):
     /// `intern_load = true; intern_loaded = false`.
@@ -1609,25 +1643,43 @@ pub struct HydrantEntry {
 }
 
 /// Native effects/frame sink for [`del_all_hydrants`]: destroying the
-/// particle, then the `SetOn(false)` + `Release` pair for a present frame.
+/// particle (`act_mission->GetEffects()->DestroyParticle`), then the
+/// `SetOn(false)` + `Release` pair for a present frame. A backend refuses,
+/// with an explicit error, an effect whose owner it does not hold.
 pub trait HydrantBackend {
-    fn destroy_particle(&mut self, particle: i32);
-    fn release_frame(&mut self, frame: FrameId);
+    type Error;
+    fn destroy_particle(&mut self, particle: i32) -> Result<(), Self::Error>;
+    fn release_frame(&mut self, frame: FrameId) -> Result<(), Self::Error>;
 }
 
-/// FUNCTION: GAME RVA 0x1b9ef0, VA 0x5b9ef0 (`game.cpp:3941-3954`,
-/// `C_game::DelAllHydrants`). Destroys every hydrant particle from the back,
-/// releases every present frame through the backend, then empties the list.
-/// Verified: `.text` entry reads the `hydrants` vector at `game.h:362`.
-pub fn del_all_hydrants(hydrants: &mut Vec<HydrantEntry>, backend: &mut impl HydrantBackend) {
+/// FUNCTION: GAME RVA 0x1b9ef0, VA 0x5b9ef0 (mafia-re c894500
+/// game/mission/game.cpp:7070-7082, `C_game::DelAllHydrants`). Destroys every
+/// hydrant particle from the back, releases every present frame through the
+/// backend, then empties the list. Verified: `.text` entry reads the
+/// `hydrants` vector (`C_game` +0x2c4). A refused effect stops the walk:
+/// the entries below and the refused one stay listed, the completed ones
+/// above it are dropped. The refused entry keeps no mark of an effect
+/// already applied to it (its particle destroyed before a refused frame
+/// release), so a second walk would repeat it; the caller must not replay
+/// it (the session refuses a second `HydrantsAndWheels`).
+pub fn del_all_hydrants<B: HydrantBackend>(
+    hydrants: &mut Vec<HydrantEntry>,
+    backend: &mut B,
+) -> Result<(), B::Error> {
     for index in (0..hydrants.len()).rev() {
         let entry = hydrants[index];
-        backend.destroy_particle(entry.particle);
-        if let Some(frame) = entry.frame {
-            backend.release_frame(frame);
+        let effects = backend.destroy_particle(entry.particle).and_then(|()| {
+            entry
+                .frame
+                .map_or(Ok(()), |frame| backend.release_frame(frame))
+        });
+        if let Err(error) = effects {
+            hydrants.truncate(index + 1);
+            return Err(error);
         }
     }
     hydrants.clear();
+    Ok(())
 }
 
 /// STUB: GAME RVA 0x1b6d10, VA 0x5b6d10 (`game.cpp:3634-3639`,
@@ -2512,9 +2564,29 @@ pub struct GameInitLists {
     /// `box_placement_temp` (+0x30, `std::vector<S_box_placement_temp>`):
     /// the trivially-destructible records `BoxPlacement_SaveInfo` keeps.
     pub box_placement_temp: Vec<BoxPlacementTemp>,
+    /// `hydrants` (+0x2c4): the hydrants' particles and frames, which
+    /// `DelAllHydrants` destroys and releases. `AddHydrant` is unported, so
+    /// the session holds none.
+    pub hydrants: Vec<HydrantEntry>,
+    /// `driver_men` (+0x2d78, `std::vector<S_driver_man>`), the list
+    /// [`del_driver_man`] walks: borrowed identities; `Init`'s `clear()`
+    /// releases nothing.
+    pub driver_men: Vec<DriverManEntry>,
+    /// `shadow_items` (+0x290) and `car_shadow_items` (+0x2a0), in the
+    /// `S_shadow_item` projection; `Init`'s `clear()` releases nothing.
+    pub shadow_items: Vec<ShadowItem>,
+    pub car_shadow_items: Vec<ShadowItem>,
 }
 
 impl GameInitLists {
+    /// `Init`'s `shadow_items.clear(); car_shadow_items.clear()` (GAME
+    /// 0x5a14e9-0x5a153c, game.cpp:510-511): two erase(begin, end)
+    /// sequences; the frames, models and names the items borrow stay put.
+    pub fn init_shadow_items_clear(&mut self) {
+        self.shadow_items.clear();
+        self.car_shadow_items.clear();
+    }
+
     /// The box-placement clears that open `Init`'s `EffectsStart` span,
     /// GAME 0x5a0cbd-0x5a0d34 (`game.cpp:342-344` at pin fe7e746): three
     /// inline `erase(begin, end)` sequences over `boxes` (+0x2e80, move
@@ -4238,8 +4310,10 @@ pub fn set_human(
 }
 
 /// Marker for one driver model (`game.h:261-268`, `S_driver_man` at pin
-/// fe7e746). Only the compared model, car, animation and formula flag
-/// participate here; animation and leg visibility stay behind the backend.
+/// fe7e746; game.h:280-286 at c894500). Only the compared model, car,
+/// animation and formula flag participate here; animation and leg
+/// visibility stay behind the backend. `S_driver_man` and its member names
+/// are mafia-re working names, not original symbols.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DriverManEntry {
     pub model: FrameId,
@@ -5070,15 +5144,22 @@ mod tests {
     struct HydrantLog {
         destroyed: Vec<i32>,
         released: Vec<FrameId>,
+        refuse_frame: Option<FrameId>,
     }
 
     impl HydrantBackend for HydrantLog {
-        fn destroy_particle(&mut self, particle: i32) {
+        type Error = FrameId;
+        fn destroy_particle(&mut self, particle: i32) -> Result<(), FrameId> {
             self.destroyed.push(particle);
+            Ok(())
         }
 
-        fn release_frame(&mut self, frame: FrameId) {
+        fn release_frame(&mut self, frame: FrameId) -> Result<(), FrameId> {
+            if self.refuse_frame == Some(frame) {
+                return Err(frame);
+            }
             self.released.push(frame);
+            Ok(())
         }
     }
 
@@ -5099,14 +5180,30 @@ mod tests {
                 frame: Some(3),
             },
         ];
+        let original = hydrants.clone();
         let mut backend = HydrantLog {
             destroyed: vec![],
             released: vec![],
+            refuse_frame: None,
         };
-        del_all_hydrants(&mut hydrants, &mut backend);
+        del_all_hydrants(&mut hydrants, &mut backend).unwrap();
         assert!(hydrants.is_empty());
         assert_eq!(backend.destroyed, vec![33, 22, 11]);
         assert_eq!(backend.released, vec![3, 1]);
+        // A refused frame release stops the walk: the completed last entry
+        // is dropped, the refused one and those below stay listed. Entry 11
+        // stays listed with its particle already destroyed: a replay would
+        // destroy it again, so callers never replay.
+        let mut hydrants = original.clone();
+        let mut backend = HydrantLog {
+            destroyed: vec![],
+            released: vec![],
+            refuse_frame: Some(1),
+        };
+        assert_eq!(del_all_hydrants(&mut hydrants, &mut backend), Err(1));
+        assert_eq!(hydrants, original[..1].to_vec());
+        assert_eq!(backend.destroyed, vec![33, 22, 11]);
+        assert_eq!(backend.released, vec![3]);
     }
 
     #[test]

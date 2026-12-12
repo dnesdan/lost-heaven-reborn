@@ -114,7 +114,9 @@ pub enum OpenError {
 // 0x192c0 `I3D_driver::CreateAnimationSet` (mafia-re
 // `ls3df/I3D/I3d_driver.cpp:1412`, evidenced PS2 original name) is
 // operator-new over this ctor: the caller owns the fresh value below (no
-// null check in the factory body; no native handler at runtime).
+// null check in the factory body; no native handler at runtime). Its port is
+// `animation_set_store::AnimationSetArena::create`, which places this value
+// in the driver's keyed animation-set heap.
 impl AnimationSetOwner {
     pub fn new() -> Self {
         Self {
@@ -207,7 +209,9 @@ pub fn open_animation_set<L: DeleteBackend + LoadBackend>(
     if r < 0 {
         return Err(OpenError::Loader(r));
     }
-    let mut data = b.loaded_image().unwrap_or_default();
+    // A successful load without a relocated image is a host adapter fault,
+    // never an empty set (native `data` is the loaded block).
+    let mut data = b.loaded_image().ok_or(OpenError::CorruptImage)?;
     debug_assert!(data.anims.len() == usize::from(data.num_anims));
     for anim in &mut data.anims {
         let flags = flags_of(&anim.keys_words).unwrap_or(0);

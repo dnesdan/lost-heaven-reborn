@@ -19,6 +19,7 @@ pub mod animation_controller;
 pub mod animation_index;
 pub mod animation_pose;
 pub mod animation_set_keys;
+pub mod animation_set_store;
 mod arena_frame_names;
 pub mod billboard_state;
 pub mod box_new_actor;
@@ -121,6 +122,7 @@ pub mod game_loadsave_controls;
 pub mod game_loadsave_lifecycle;
 pub mod game_spatial_sound;
 pub mod glass_subdivision;
+pub mod host_message_pump;
 pub mod host_scene_adapters;
 pub mod human_actor;
 pub mod human_move_coll;
@@ -245,6 +247,7 @@ pub mod startup_asset_backend;
 pub mod traffic_car_actor;
 pub mod traffic_generator;
 pub mod turnout_actor;
+pub mod using_object;
 #[path = "car_runtime_simulation_effects.rs"]
 pub mod vehicle_runtime_effects;
 

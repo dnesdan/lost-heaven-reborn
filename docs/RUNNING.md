@@ -151,6 +151,15 @@ those rows without reopening the file. If intake never returned, Init refuses to
 the materials; if it returned with zero material records, the original loader
 publishes its single default row.
 
+With that segment loader, a December 12, 2026 DX12 window run of the
+selection and layout above passed `SegmentsLoad` (`MissingSource`), completed
+`HydrantsAndWheels` (wheel animations 400 ms each) and stopped at the
+`AddShadowModel` stub in `ShadowModels`: Freeride's `GameInitStart` has no
+`noanimpreload` either. It scheduled the same presents. The one-shot window
+runs the whole attempt inside one redraw and exits afterwards, so each
+`ProcessWinMessages` of `LoadAnimation` is counted as not pumped; events
+queued meanwhile are discarded at exit.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -162,7 +171,13 @@ emitters, then publishes the new table. The session tests complete
 `CarTables` with zero records and with emitter-less entries; live emitters are
 tested at the actor-world level and in the MISE01 load probe with
 `--probe-model-dir Models` (23 records, 22 live emitters), where Init next
-stops at `HydrantsAndWheels` and terminal disposal leaves no owner. With
+completes `HydrantsAndWheels` (both wheel animations open through the anim
+cache over `Anims\`, 400 ms each) and stops at the `AddShadowModel` stub in
+`ShadowModels`: MISE01's `GameInitStart` has no `noanimpreload`, so
+`anim_preload` stays set. Each `LoadAnimation` calls `ProcessWinMessages`
+once; the headless probe creates no window (a host configuration; the
+original always has its IGraph window), so it reports each as an empty
+drain, and no key input is supplied. Terminal disposal leaves no owner. With
 `intern_load` clear,
 Init skips all three loaders. The loader branches are tested with synthetic
 inputs. In the November 26, 2026 DX12 diagnostic on the same installation,
@@ -342,7 +357,8 @@ after the live audio mute. A failed
 or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
 the probe now loads the startup definition tables before Open, so MISE01
-completes `CarTables` and stops at `HydrantsAndWheels`, not completed
+completes `CarTables` and `HydrantsAndWheels` and stops at the
+`AddShadowModel` stub in `ShadowModels`, not completed
 GameInit. Of the 23 particle definitions, 22 get live emitters with
 `--probe-model-dir Models`; the unnamed record keeps none. Without a model
 directory every model open fails and all 23 entries stay without emitters.

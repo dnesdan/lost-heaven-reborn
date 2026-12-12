@@ -512,13 +512,18 @@ class RewriteProgressTests(unittest.TestCase):
         # CarTables), C_Vehicle::CloseParticles 0xc5f80 contract
         # (emitted-elements path refused), and the misfiled SetParticles
         # 0x4cc0 re-keyed to 0xc5cc0 (contract).
+        # +3 C_game::Init HydrantsAndWheels owners: C_using_object
+        # ClearObjects 0x15dfe0 and ClearInvalidItems 0x15e3e0 (differential;
+        # complete REA bodies + pin tests) and the anim cache
+        # C_I3D_cache<I3D_animation_set>::Create 0x104f0 (contract; live
+        # MISE01/Freeride wheel times over the installation Anims dir).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 316 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 316)
-        self.assertEqual(game["ported"], 149 + 1031 + 3 - 2 - 316,
+        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 316,
                          "stubs excluded from Implemented")
-        self.assertEqual(game["verified"], 149 + 530 - 2 - 2,
+        self.assertEqual(game["verified"], 149 + 532 - 2 - 2,
                          "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])

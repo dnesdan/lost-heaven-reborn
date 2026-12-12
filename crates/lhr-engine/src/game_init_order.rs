@@ -1,6 +1,6 @@
 //! Ordered `C_game::Init` dependency driver, not a substitute for the owners.
 //!
-//! Reference: mafia-re `113b5b6`, game/mission/game.cpp, `C_game::Init`
+//! Reference: mafia-re `c894500`, game/mission/game.cpp:259-1030, `C_game::Init`
 //! (PC 0x5a0810, 0x314c bytes). Every reached operation is required;
 //! unavailable dependencies return `Err`. Production wiring over the live
 //! session owners follows below; VM, player, camera and HUD intake stays
@@ -52,9 +52,12 @@ pub enum InitStep {
     SegmentsLoad,
     /// Clear `ActiveNewMission`, then load car tables only if `intern_load` is set.
     CarTables,
-    /// Hydrants, dabing, using-objects, wheel-animation times.
+    /// `DelAllHydrants`, `DabingInit`, using-object clears, `driver_men`
+    /// clear, then the steering wheels' animation times through the anim
+    /// cache (game.cpp:400-420).
     HydrantsAndWheels,
-    /// Shadow-model preload (`intern_load && anim_preload`).
+    /// Shadow-model preload (`intern_load && anim_preload`), shadow-item
+    /// clears, progress 0.1 (game.cpp:421-512).
     ShadowModels,
     /// Player select (last non-cutscene `ACTOR_PLAYER`), radar cars,
     /// camera-behind-player, traffic visibility, door resets.
@@ -265,6 +268,12 @@ where
                     present(PresentedFrame::LoadingScreen(frame))
                 })
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::ShadowModels => self
+                .session
+                .shadow_models_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             _ => self.session.execute(step),
         }
     }
@@ -284,7 +293,15 @@ where
 /// clears, `LoadStaticParticles`, `Mission_Start` and `DeRiciConns` up to
 /// `ff_manager.GameInit`, the borrowed diff-list and crash-counter resets,
 /// the base-cache `IsOpen` read, segment loading and, after its normal return,
-/// the new-mission flag clear and gated load of the shared tyre table. The
+/// the new-mission flag clear and the gated car tyre/material/particle
+/// loads, `DelAllHydrants`, `DabingInit`, the using-object clears, the
+/// `driver_men` clear and both steering-wheel times read through the anim
+/// cache's `Create` over the installation (each `LoadAnimation` pumping
+/// `ProcessWinMessages` once through the session's selected host message
+/// pump), and the `ShadowModels` gate with the shadow-item clears and the 0.1
+/// progress mark (presented like `PlayerNavi`'s). Listed hydrants or using
+/// objects, an unselected pump mode and a set gate (the `AddShadowModel`
+/// owner is unported) stop explicitly. The
 /// `MarkInitialized` step owns its flag write. The driver stops at the first
 /// unowned step, reports its name and preserves earlier effects.
 /// Actor `GameInit` and rendering never run here. This is the owned
@@ -347,10 +364,12 @@ impl InitOperations for crate::mission_load_session::MissionLoadSession {
                 .car_tables_for_init()
                 .map(|_| ())
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
-            InitStep::HydrantsAndWheels => {
-                Err(SessionInitError::unavailable(step, "hydrants/wheels"))
-            }
-            InitStep::ShadowModels => Err(SessionInitError::unavailable(step, "shadow models")),
+            InitStep::HydrantsAndWheels => self
+                .hydrants_and_wheels_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::ShadowModels => self
+                .shadow_models_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             InitStep::PlayerSelect => Err(SessionInitError::unavailable(step, "player")),
             InitStep::ActorsGameInit => Err(SessionInitError::unavailable(step, "actor GameInit")),
             InitStep::ActorLists => Err(SessionInitError::unavailable(step, "actor-list")),

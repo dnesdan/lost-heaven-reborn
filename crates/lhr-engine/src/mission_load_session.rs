@@ -240,6 +240,9 @@ pub struct MissionOwnedCounts {
     pub ai_segment_clusters: usize,
     pub ai_segments: usize,
     pub ai_pending_segments: usize,
+    /// Driver-owned `I3D_animation_set`s not yet deleted by their last
+    /// `Release` (the anim cache's items included).
+    pub animation_sets: usize,
 }
 
 #[derive(Debug)]
@@ -409,6 +412,7 @@ impl MissionOwnedCounts {
             }),
             ai_pending_segments: segments
                 .map_or(0, |owner| usize::from(owner.pending_segment().is_some())),
+            animation_sets: arena.animation_sets().live_count(),
         })
     }
 }
@@ -529,6 +533,32 @@ pub struct MissionLoadSession {
     /// still names the previous mission's frame); here each session starts
     /// zeroed. Init clears both, so nothing reached observes it.
     player_statics: crate::player_actor::PlayerStatics,
+    /// `dabingChanel[16]` (GAME 0x6bdb50) and `G_DabingMorphActive` (GAME
+    /// 0x6bdb40), the dubbing globals `Init`'s `DabingInit` empties. Process
+    /// globals like `player_statics`: they own no mission allocation and
+    /// survive disposal. Known divergence: natively they carry over across
+    /// missions until the next `DabingInit`/`DabingDone`; here each session
+    /// starts empty. Nothing speaks before `Init`, so nothing reached
+    /// observes it. The windowed application (`App::dabing` in `main.rs`,
+    /// the walk/cutscene path) still keeps its own copy of these globals
+    /// until that path moves onto the session.
+    dabing: crate::dabing::DabingOwner,
+    /// `C_game::using_object` (+0x29ec), see [`crate::using_object`].
+    using_object: crate::using_object::UsingObjects,
+    /// LS3DF's `loadingAnim` (`LoadAnimation`'s re-entry flag), a DLL global
+    /// natively; session-scoped here from its process-start `false`.
+    ls3df_loading_anim: bool,
+    /// The host side of `IGraph::ProcessWinMessages`, whose mode the
+    /// presentation hosting this session selects; see
+    /// [`crate::host_message_pump`].
+    host_message_pump: crate::host_message_pump::HostMessagePump,
+    /// `HydrantsAndWheels` was entered. Its owners keep a refused entry
+    /// listed with the effects already applied to it, so a second entry
+    /// after a stop could repeat them: re-entry is refused, never replayed.
+    hydrants_and_wheels_entered: bool,
+    /// The `intern_load && anim_preload` gate `ShadowModels` read, once it
+    /// ran.
+    shadow_models_gate: Option<bool>,
     /// `cbLoadScene`'s globals (`menuProgress` GAME 0x647b20, `last_bit`
     /// GAME 0x647b1c). Process globals natively; session-scoped here like
     /// the loading screen: each session starts from their zero/NULL
@@ -638,6 +668,54 @@ impl crate::game_housekeeping::SectorEnumFrames for SessionSectorFrames<'_> {
         // for the reinterpreted bits. Below a count of 2^31 every index the
         // walk passes is in range either way.
         self.arena.child_at(frame, index as i32)
+    }
+}
+
+/// `DelAllHydrants`' effects: no session owner holds a hydrant's particle
+/// (`C_effects::DestroyParticle` is unported) or frame, so a listed hydrant
+/// stops `Init` instead of being dropped.
+struct UnownedHydrantEffects;
+
+impl crate::game_housekeeping::HydrantBackend for UnownedHydrantEffects {
+    type Error = String;
+    fn destroy_particle(&mut self, particle: i32) -> Result<(), String> {
+        Err(format!(
+            "C_game::DelAllHydrants (GAME 0x5b9ef0): C_effects::DestroyParticle({particle}) has no session owner"
+        ))
+    }
+    fn release_frame(&mut self, frame: crate::game_housekeeping::FrameId) -> Result<(), String> {
+        Err(format!(
+            "C_game::DelAllHydrants (GAME 0x5b9ef0): hydrant frame {frame} SetOn/Release has no session owner"
+        ))
+    }
+}
+
+/// `ClearObjects`' effects: no session owner holds a using object or its
+/// frame (`InvalidateFrame`, `LinkTo`, `Release`, `delete`), so a listed one
+/// stops `Init` instead of being dropped.
+struct UnownedUsingObjectEffects;
+
+impl UnownedUsingObjectEffects {
+    fn refuse(what: &str, id: impl std::fmt::Debug) -> Result<(), String> {
+        Err(format!(
+            "C_using_object::ClearObjects (GAME 0x55dfe0): {what} of {id:?} has no session owner"
+        ))
+    }
+}
+
+impl crate::using_object::UsingObjectClearBackend for UnownedUsingObjectEffects {
+    type Error = String;
+    fn invalidate_frame(&mut self, frame: FrameReferenceId) -> Result<(), String> {
+        Self::refuse("C_game::InvalidateFrame", frame)
+    }
+    fn unlink_frame(&mut self, frame: FrameReferenceId) -> Result<(), String> {
+        Self::refuse("LinkTo(NULL)", frame)
+    }
+    fn release_frame(&mut self, frame: FrameReferenceId) -> Result<(), String> {
+        Self::refuse("Release", frame)
+    }
+    fn delete_object(&mut self, object: crate::using_object::UsingObjectId) -> Result<(), String> {
+        Self::refuse("delete", object)
     }
 }
 
@@ -813,6 +891,12 @@ impl MissionLoadSession {
             force_feedback: crate::force_feedback::ForceFeedbackState::from_process_state(0, 0, 0),
             ai_manager: Default::default(),
             player_statics: Default::default(),
+            dabing: Default::default(),
+            using_object: Default::default(),
+            ls3df_loading_anim: false,
+            host_message_pump: Default::default(),
+            hydrants_and_wheels_entered: false,
+            shadow_models_gate: None,
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
             public_physics_unknown_63d78c: Vec::new(),
@@ -2429,6 +2513,164 @@ impl MissionLoadSession {
         })
     }
 
+    /// `HydrantsAndWheels` in `Init` order (GAME 0x5a0f97-0x5a12cd, mafia-re
+    /// c894500 game/mission/game.cpp:400-420): `DelAllHydrants` (0x5b9ef0),
+    /// `DabingInit` (0x5f4bc0), `using_object.ClearObjects` (0x55dfe0) and
+    /// `ClearInvalidItems` (0x55e3e0), the `driver_men` erase, both wheel
+    /// times stored 0, then the anim cache's inlined `Create` of
+    /// `AutoRidicVolant.I3D` and `FormuleVolant.I3D`: a set found stores
+    /// `(float)GetEndTime()` and is released, the cache keeping its own
+    /// reference; a NULL set (the file in no directory) leaves 0. Hydrant
+    /// particles/frames and using-object frames/objects have no session
+    /// owner: a listed one stops the step with the list kept. The step runs
+    /// once: a stop partway leaves applied effects that a replay would
+    /// repeat, so re-entry is refused. Both wheel `Create`s reach
+    /// `LoadAnimation`'s `ProcessWinMessages`, so a session whose host has
+    /// selected no message-pump mode is refused first, before any effect
+    /// and without consuming the step.
+    pub fn hydrants_and_wheels_for_init(&mut self) -> Result<(), String> {
+        self.game_init_admission()?;
+        if self.host_message_pump.mode().is_none() {
+            return Err(
+                "IGraph::ProcessWinMessages (LS3DF 0x1006ca40): no host message pump mode selected"
+                    .into(),
+            );
+        }
+        if self.hydrants_and_wheels_entered {
+            return Err("HydrantsAndWheels already entered; no replay".into());
+        }
+        self.hydrants_and_wheels_entered = true;
+        crate::game_housekeeping::del_all_hydrants(
+            &mut self.game_lists.hydrants,
+            &mut UnownedHydrantEffects,
+        )?;
+        self.dabing.dabing_init();
+        self.using_object
+            .clear_objects(&mut UnownedUsingObjectEffects)?;
+        self.using_object.clear_invalid_items();
+        self.game_lists.driver_men.clear();
+        self.game_inline.reset_wheel_anim_times();
+        if let Some(ms) = self.wheel_anim_end_time_for_init(b"AutoRidicVolant.I3D")? {
+            self.game_inline.set_wheel_anim_time(ms);
+        }
+        if let Some(ms) = self.wheel_anim_end_time_for_init(b"FormuleVolant.I3D")? {
+            self.game_inline.set_wheel_anim_time_formula(ms);
+        }
+        Ok(())
+    }
+
+    /// One inlined `anim_cache.Create(name, &set, NULL, NULL)`, then, for a
+    /// set, `GetEndTime` (vtable +8) and `Release` (vtable +0).
+    fn wheel_anim_end_time_for_init(&mut self, name: &[u8]) -> Result<Option<i32>, String> {
+        let installation = &self.installation;
+        let loading_anim = &mut self.ls3df_loading_anim;
+        let pump = &mut self.host_message_pump;
+        let created = self
+            .caches
+            .create_animation_set(
+                &mut self.arena,
+                name,
+                &mut self.cache_memory,
+                &mut |set, path| {
+                    let path = std::str::from_utf8(path)
+                        .map_err(|_| "animation path outside the ASCII admission".to_string())?;
+                    crate::animation_set_store::open_animation_set_from_installation(
+                        set,
+                        path,
+                        0,
+                        installation,
+                        loading_anim,
+                        pump,
+                    )
+                },
+            )
+            .map_err(|error| {
+                format!(
+                    "anim_cache.Create({}) (GAME 0x4104f0 inline): {error:?}",
+                    String::from_utf8_lossy(name)
+                )
+            })?;
+        let Some(set) = created.set else {
+            return Ok(None);
+        };
+        let sets = self.arena.animation_sets_mut();
+        let end_time = sets
+            .get(set)
+            .map_err(|error| format!("I3D_animation_set::GetEndTime: {error:?}"))?
+            .end_time_ms();
+        sets.release(set)
+            .map_err(|error| format!("I3D_animation_set::Release: {error:?}"))?;
+        Ok(Some(end_time))
+    }
+
+    /// `ShadowModels` in `Init` order (GAME 0x5a12cd-0x5a1544, game.cpp:
+    /// 422-512): with `intern_load` (+0x363c) and `anim_preload` (+0x2f9c)
+    /// both set, 43 `AddShadowModel` calls, whose owner is unported
+    /// ([`crate::game_housekeeping::add_shadow_model`] stops at the first);
+    /// then `shadow_items`/`car_shadow_items` are emptied and
+    /// `_show_progress_(0.1f)` (`push 0x3dcccccd`, call 0x5a3960) runs. As in
+    /// `PlayerNavi`, without host presentation a live loading screen stops
+    /// at its `Present`, here after the clears.
+    pub fn shadow_models_for_init(&mut self) -> Result<(), String> {
+        self.shadow_models_for_init_presented(&mut |_| {
+            Err("GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation, which the unpresented Init has not".into())
+        })
+    }
+
+    /// [`MissionLoadSession::shadow_models_for_init`] with the host
+    /// presentation receiving the loading screen's `Present`.
+    pub(crate) fn shadow_models_for_init_presented(
+        &mut self,
+        present: &mut dyn FnMut(
+            crate::load_scene_callback::LoadingScreenFrame<'_>,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.game_init_admission()?;
+        let gate = self.game_inline.intern_load() && self.game_inline.anim_preload();
+        self.shadow_models_gate = Some(gate);
+        if gate {
+            crate::game_housekeeping::add_shadow_model("models\\ShadowManHIGH.i3d").map_err(
+                |error| format!("C_game::AddShadowModel(models\\ShadowManHIGH.i3d): {error:?}"),
+            )?;
+        }
+        self.game_lists.init_shadow_items_clear();
+        self.show_progress_for_init(0.1, present)
+    }
+
+    /// Selects what `IGraph::ProcessWinMessages` means for the presentation
+    /// hosting this session (no window, or the one-shot window run).
+    pub fn select_host_message_pump(
+        &mut self,
+        mode: crate::host_message_pump::HostMessagePumpMode,
+    ) -> Result<(), String> {
+        self.host_message_pump.select(mode)
+    }
+
+    pub fn host_message_pump(&self) -> &crate::host_message_pump::HostMessagePump {
+        &self.host_message_pump
+    }
+
+    /// The `intern_load && anim_preload` value `ShadowModels` read, once it
+    /// ran.
+    pub fn shadow_models_gate(&self) -> Option<bool> {
+        self.shadow_models_gate
+    }
+
+    /// Items the anim cache (`anim_cache`, GAME 0x647d80) holds.
+    pub fn anim_cache_len(&self) -> usize {
+        self.caches.len(MissionCacheKind::Animation)
+    }
+
+    /// `C_game::using_object`.
+    pub fn using_object(&self) -> &crate::using_object::UsingObjects {
+        &self.using_object
+    }
+
+    /// The dubbing globals.
+    pub fn dabing(&self) -> &crate::dabing::DabingOwner {
+        &self.dabing
+    }
+
     /// `C_effects::LoadStaticParticles` (GAME 0x44ad30) over the session:
     /// the path from the `CopyMissionName` copy (`act_mission+0x68`), the
     /// file through the installation (absence is `ROpen` failing) and
@@ -2589,6 +2831,33 @@ impl MissionLoadSession {
         &self.game_lists
     }
 
+    /// Mutable test access to the `C_game` vectors while their writers
+    /// (`AddHydrant`, the shadow and driver producers) stay unported.
+    #[cfg(test)]
+    pub(crate) fn game_lists_mut(&mut self) -> &mut crate::game_housekeeping::GameInitLists {
+        &mut self.game_lists
+    }
+
+    /// Mutable test access to the `C_game` scalars (`anim_preload`).
+    #[cfg(test)]
+    pub(crate) fn game_inline_mut(&mut self) -> &mut crate::game_housekeeping::GameInlineState {
+        &mut self.game_inline
+    }
+
+    /// Mutable test access to `C_game::using_object` while `AddObject` has no
+    /// session caller.
+    #[cfg(test)]
+    pub(crate) fn using_object_mut(&mut self) -> &mut crate::using_object::UsingObjects {
+        &mut self.using_object
+    }
+
+    /// Mutable test access to the dubbing globals while no speech producer
+    /// runs before `Init`.
+    #[cfg(test)]
+    pub(crate) fn dabing_mut(&mut self) -> &mut crate::dabing::DabingOwner {
+        &mut self.dabing
+    }
+
     /// The live shadow-name buffer owner.
     pub fn shadow_name_buffers(&self) -> &crate::game_housekeeping::ShadowNameBuffers {
         &self.shadow_name_buffers
@@ -2719,6 +2988,20 @@ impl MissionLoadSession {
                     error,
                 })?;
         }
+        // `InitSystem`'s `anim_cache.AddDir("Anims")` (mafia-re c894500
+        // game/Main.cpp:1155), its only directory: Winstuff.cpp's
+        // `AddCacheDirs` is a linker-dropped stand-in, not a caller.
+        self.caches
+            .add_dir(
+                MissionCacheKind::Animation,
+                b"Anims",
+                &mut self.cache_memory,
+            )
+            .map_err(|error| MissionLoadCause::CacheDirectory {
+                kind: MissionCacheKind::Animation,
+                index: 0,
+                error,
+            })?;
         self.phase = MissionLoadPhase::SoundBackend;
         self.driver
             .bind_host_sound_backend(&mut self.arena, &self.audio)

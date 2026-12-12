@@ -63,36 +63,134 @@ impl MissionCaches {
     pub fn model_open_progress(&self) -> Option<&ModelCacheOpenProgress> {
         self.model_open.as_ref()
     }
+    /// `items.push_back(S_itm())` of the caches' `Open`/`Create`: grow the
+    /// real item array (count + max(count, 1)) when it is full or still
+    /// host-adopted, then append an item whose object word is unpublished and
+    /// whose name is NULL. Returns the new item's name.
+    pub(super) fn push_null_item<B: MissionCacheAllocator>(
+        &mut self,
+        slot: usize,
+        backend: &mut B,
+    ) -> Result<CStrKey, MissionCacheError<B::Error>> {
+        let count =
+            u32::try_from(self.caches[slot].items.len()).map_err(|_| MissionCacheError::Extent)?;
+        let begin = self.header_word(slot, 8);
+        let end = self.header_word(slot, 12);
+        let capacity = self.header_word(slot, 16);
+        // Host-adopted items have no original vector layout. Materialize
+        // every entry into a real owned array before publishing projection.
+        if !self.caches[slot].header_available || capacity.wrapping_sub(end) < 8 {
+            let bytes = count
+                .checked_add(count.max(1))
+                .and_then(|n| n.checked_mul(8))
+                .ok_or(MissionCacheError::Extent)?;
+            let pointer = backend
+                .allocate_cache_array(bytes)
+                .map_err(MissionCacheError::Array)?
+                .ok_or(MissionCacheError::ArrayAllocationUnavailable)?;
+            self.caches[slot].pending_arrays.push((pointer, bytes));
+            if pointer == 0
+                || pointer.checked_add(bytes).is_none()
+                || self.strings.owns_allocation(u64::from(pointer))
+            {
+                return Err(MissionCacheError::InvalidArrayAllocation);
+            }
+            let mut copies = Vec::new();
+            for item in &self.caches[slot].items {
+                let name = self
+                    .strings
+                    .copy_string(item.name)
+                    .map_err(|e| MissionCacheError::Strings(e.into()))?;
+                self.caches[slot].pending_names.push(name);
+                copies.push(CacheItem {
+                    resource: item.resource,
+                    name,
+                });
+            }
+            let key = self
+                .strings
+                .create_null()
+                .map_err(|e| MissionCacheError::Strings(e.into()))?;
+            self.caches[slot].pending_names.push(key);
+            copies.push(CacheItem {
+                resource: None,
+                name: key,
+            });
+            for item in &self.caches[slot].items {
+                self.strings
+                    .destruct_string(item.name, backend)
+                    .map_err(MissionCacheError::Strings)?;
+            }
+            backend
+                .free_cache_array(begin)
+                .map_err(MissionCacheError::Array)?;
+            put(&mut self.caches[slot].header, 16, pointer + bytes);
+            put(&mut self.caches[slot].header, 8, pointer);
+            put(&mut self.caches[slot].header, 12, pointer + (count + 1) * 8);
+            self.caches[slot].items = copies;
+            self.caches[slot]
+                .pending_arrays
+                .retain(|&(base, _)| base != pointer);
+            let names: Vec<_> = self.caches[slot].items.iter().map(|i| i.name).collect();
+            self.caches[slot]
+                .pending_names
+                .retain(|n| !names.contains(n));
+            self.caches[slot].header_available = true;
+        } else {
+            let key = self
+                .strings
+                .create_null()
+                .map_err(|e| MissionCacheError::Strings(e.into()))?;
+            self.caches[slot].items.push(CacheItem {
+                resource: None,
+                name: key,
+            });
+        }
+        // The unpublished object word remains distinct from native NULL.
+        let key = self.caches[slot].items.last().unwrap().name;
+        let begin = self.header_word(slot, 8);
+        let count = self.caches[slot].items.len() as u32;
+        put(&mut self.caches[slot].header, 12, begin + count * 8);
+        Ok(key)
+    }
     /// Forward original S_itm assignment5c2540, then tail destruction409230.
     /// Assignment publishes the object word before retaining/releasing names.
+    pub(super) fn erase_item<B: CStrBackend>(
+        &mut self,
+        slot: usize,
+        index: usize,
+        backend: &mut B,
+    ) -> Result<(), MissionCacheError<B::Error>> {
+        let count = self.caches[slot].items.len();
+        for at in index..count - 1 {
+            let source = self.caches[slot].items[at + 1].name;
+            let destination = self.caches[slot].items[at].name;
+            self.caches[slot].items[at].resource = self.caches[slot].items[at + 1].resource;
+            if let Err(error) = self.strings.alias_into(destination, source, backend) {
+                self.caches[slot].interrupted = true;
+                return Err(MissionCacheError::Strings(error));
+            }
+        }
+        let tail = self.caches[slot].items.last().unwrap().name;
+        if let Err(error) = self.strings.destruct_string(tail, backend) {
+            self.caches[slot].interrupted = true;
+            return Err(MissionCacheError::Strings(error));
+        }
+        self.caches[slot].items.pop();
+        let begin = self.header_word(slot, 8);
+        put(
+            &mut self.caches[slot].header,
+            12,
+            begin + (count as u32 - 1) * 8,
+        );
+        Ok(())
+    }
     fn erase_model_item<B: CStrBackend>(
         &mut self,
         index: usize,
         backend: &mut B,
     ) -> Result<(), MissionCacheError<B::Error>> {
-        let count = self.caches[1].items.len();
-        for at in index..count - 1 {
-            let source = self.caches[1].items[at + 1].name;
-            let destination = self.caches[1].items[at].name;
-            self.caches[1].items[at].resource = self.caches[1].items[at + 1].resource;
-            if let Err(error) = self.strings.alias_into(destination, source, backend) {
-                self.caches[1].interrupted = true;
-                return Err(MissionCacheError::Strings(error));
-            }
-        }
-        let tail = self.caches[1].items.last().unwrap().name;
-        if let Err(error) = self.strings.destruct_string(tail, backend) {
-            self.caches[1].interrupted = true;
-            return Err(MissionCacheError::Strings(error));
-        }
-        self.caches[1].items.pop();
-        let begin = self.header_word(1, 8);
-        put(
-            &mut self.caches[1].header,
-            12,
-            begin + (count as u32 - 1) * 8,
-        );
-        Ok(())
+        self.erase_item(1, index, backend)
     }
     /// Execute actual cache selection and expose its first real directory path.
     /// Caller flags0/no external callback forwards0x10; hits select the existing
@@ -440,83 +538,7 @@ impl MissionCaches {
                 }
             }
 
-            let count =
-                u32::try_from(self.caches[1].items.len()).map_err(|_| MissionCacheError::Extent)?;
-            let begin = self.header_word(1, 8);
-            let end = self.header_word(1, 12);
-            let capacity = self.header_word(1, 16);
-            // Host-adopted items have no original vector layout. Materialize
-            // every entry into a real owned array before publishing projection.
-            if !self.caches[1].header_available || capacity.wrapping_sub(end) < 8 {
-                let bytes = count
-                    .checked_add(count.max(1))
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or(MissionCacheError::Extent)?;
-                let pointer = backend
-                    .allocate_cache_array(bytes)
-                    .map_err(MissionCacheError::Array)?
-                    .ok_or(MissionCacheError::ArrayAllocationUnavailable)?;
-                self.caches[1].pending_arrays.push((pointer, bytes));
-                if pointer == 0
-                    || pointer.checked_add(bytes).is_none()
-                    || self.strings.owns_allocation(u64::from(pointer))
-                {
-                    return Err(MissionCacheError::InvalidArrayAllocation.into());
-                }
-                let mut copies = Vec::new();
-                for item in &self.caches[1].items {
-                    let name = self
-                        .strings
-                        .copy_string(item.name)
-                        .map_err(|e| MissionCacheError::Strings(e.into()))?;
-                    self.caches[1].pending_names.push(name);
-                    copies.push(CacheItem {
-                        resource: item.resource,
-                        name,
-                    });
-                }
-                let key = self
-                    .strings
-                    .create_null()
-                    .map_err(|e| MissionCacheError::Strings(e.into()))?;
-                self.caches[1].pending_names.push(key);
-                copies.push(CacheItem {
-                    resource: None,
-                    name: key,
-                });
-                for item in &self.caches[1].items {
-                    self.strings
-                        .destruct_string(item.name, backend)
-                        .map_err(MissionCacheError::Strings)?;
-                }
-                backend
-                    .free_cache_array(begin)
-                    .map_err(MissionCacheError::Array)?;
-                put(&mut self.caches[1].header, 16, pointer + bytes);
-                put(&mut self.caches[1].header, 8, pointer);
-                put(&mut self.caches[1].header, 12, pointer + (count + 1) * 8);
-                self.caches[1].items = copies;
-                self.caches[1]
-                    .pending_arrays
-                    .retain(|&(base, _)| base != pointer);
-                let names: Vec<_> = self.caches[1].items.iter().map(|i| i.name).collect();
-                self.caches[1].pending_names.retain(|n| !names.contains(n));
-                self.caches[1].header_available = true;
-            } else {
-                let key = self
-                    .strings
-                    .create_null()
-                    .map_err(|e| MissionCacheError::Strings(e.into()))?;
-                self.caches[1].items.push(CacheItem {
-                    resource: None,
-                    name: key,
-                });
-            }
-            // The unpublished object word remains distinct from native NULL.
-            let key = self.caches[1].items.last().unwrap().name;
-            let begin = self.header_word(1, 8);
-            let count = self.caches[1].items.len() as u32;
-            put(&mut self.caches[1].header, 12, begin + count * 8);
+            let key = self.push_null_item(1, backend)?;
             self.strings
                 .assign(key, Some(name), backend)
                 .map_err(MissionCacheError::Strings)?;

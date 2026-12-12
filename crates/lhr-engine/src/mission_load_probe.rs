@@ -6,6 +6,7 @@ use lhr_engine::{
     game_ai_segments::SegmentsLoadState,
     game_camera_projection::GameCameraProjection,
     game_init_order::{InitAttempt, InitRunError, PresentedFrame},
+    host_message_pump::HostMessagePumpMode,
     host_scene_adapters::InspectionScreen,
     mission_content_loading::{
         MissionProgramDiagnostic, NamedGlobalProgramOutcome, ProgramWorldLocales,
@@ -598,6 +599,17 @@ pub(super) fn run_freeride_start(
     if let FreerideProbePresentation::Window { layout, .. } = presentation {
         session.configure_loading_menu_layout(layout)?;
     }
+    // The one-shot window (`freeride_window::run`) runs this probe inside one
+    // `RedrawRequested` and exits afterwards: its queue is not pumped during
+    // the run, and events queued meanwhile are discarded at exit. The
+    // headless and offscreen forms create no window (a host configuration;
+    // natively the IGraph window always exists), so a pump drains an empty
+    // queue.
+    session.select_host_message_pump(if window.is_some() {
+        HostMessagePumpMode::NotPumpedOneShotWindow
+    } else {
+        HostMessagePumpMode::NoWindow
+    })?;
     session
         .read_car_database_for_startup()
         .map_err(|error| format!("Freeride probe car database: {error}"))?;
@@ -869,6 +881,14 @@ pub fn run(
     if let Some((_, layout)) = window {
         session.configure_loading_menu_layout(layout)?;
     }
+    // As in the Freeride probe: the one-shot window is not pumped during the
+    // run (events queued meanwhile are discarded at exit); without a window
+    // (headless or offscreen capture) a pump drains an empty queue.
+    session.select_host_message_pump(if window.is_some() {
+        HostMessagePumpMode::NotPumpedOneShotWindow
+    } else {
+        HostMessagePumpMode::NoWindow
+    })?;
     // The `mafiaIndicators` global exists before any mission natively; the
     // probe constructs it with the host's local wall clock (GetLocalTime's
     // stand-in, daylight saving included) before the first Open.
@@ -1452,6 +1472,25 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
         "Init car tables: {:?}; tyre/material/particle returns: {:?}",
         car_tables.state(),
         car_tables.loader_returns()
+    )
+    .unwrap();
+    writeln!(
+        report,
+        "Init wheel animations (anim_cache.Create over Anims\\): wheel_anim_time={} ms, wheel_anim_time_formula={} ms; anim cache items={}; ShadowModels gate (intern_load && anim_preload)={:?}",
+        session.game_state().wheel_anim_time(),
+        session.game_state().wheel_anim_time_formula(),
+        session.anim_cache_len(),
+        session.shadow_models_gate()
+    )
+    .unwrap();
+    let pump = session.host_message_pump();
+    let counts = pump.counts();
+    writeln!(
+        report,
+        "IGraph::ProcessWinMessages host pumps (mode {:?}): empty drains with no window (host configuration)={}, not pumped during the one-shot window run (events queued meanwhile discarded at exit)={}; no key input supplied",
+        pump.mode(),
+        counts.empty_drains,
+        counts.not_pumped_one_shot_window
     )
     .unwrap();
     if let Some(world) = session.loader().map(|loader| &loader.content.actors.world) {

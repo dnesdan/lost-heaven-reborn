@@ -4,17 +4,21 @@
 //! (RVA0x148330); cache directories and allocated item capacity survive Clear.
 //! Model and sound cache entries retain real frame references in ModelArena.
 //! Sound frames bind a separate host PCM source/voice owner; this is not an
-//! original DirectSound runtime. Animation cache ownership remains separate.
+//! original DirectSound runtime. Animation cache entries hold driver-owned
+//! animation sets (ModelArena's AnimationSetArena) by reference count.
 use crate::c_str::{CStrBackend, CStrKey, CStrings, StringError, StringOperationError};
 use crate::frame_transform::FrameKey;
 use crate::mission_components::{MissionMemoryDomain, MissionMemoryDomainId};
 use crate::model_loading::{ModelArena, ModelError, ModelKey};
 use crate::script_scheduler::FrameReferenceId;
 
+#[path = "mission_anim_cache.rs"]
+mod anim_cache;
 #[path = "mission_model_cache.rs"]
 mod model_cache;
 #[path = "mission_sound_cache.rs"]
 mod sound_cache;
+pub use anim_cache::{AnimCacheCreate, AnimCacheCreateError, AnimationSetOpen};
 pub use model_cache::{
     CacheMemoryError, CpuMissionCacheMemory, ModelCacheOpenError, ModelCacheOpenProgress,
     ModelCachePhase,
@@ -69,6 +73,7 @@ fn constructor_header(kind: MissionCacheKind, seed: MissionCacheSeed) -> [u8; 0x
 pub enum MissionCacheError<E> {
     Strings(StringOperationError<E>),
     Model(ModelError),
+    AnimationSet(crate::animation_set_store::AnimationSetArenaError),
     Interrupted,
     ForeignDomain,
     Destructed,
@@ -87,14 +92,7 @@ pub enum MissionCacheError<E> {
 enum CacheResource {
     Model(ModelKey),
     Sound(FrameKey),
-}
-impl CacheResource {
-    fn frame(self) -> FrameKey {
-        match self {
-            Self::Model(model) => model.root(),
-            Self::Sound(sound) => sound,
-        }
-    }
+    Animation(crate::animation_set_store::AnimationSetKey),
 }
 #[derive(Debug)]
 struct CacheItem {
@@ -306,17 +304,25 @@ impl MissionCaches {
         }
         for item in cache.items.iter().rev() {
             let resource = item.resource.ok_or(MissionCacheError::Interrupted)?;
-            if !matches!(
-                (kind, resource),
-                (MissionCacheKind::Model, CacheResource::Model(_))
-                    | (MissionCacheKind::Sound, CacheResource::Sound(_))
-            ) {
+            let released = match (kind, resource) {
+                (MissionCacheKind::Model, CacheResource::Model(model)) => arena
+                    .release(model.root())
+                    .map(|_| ())
+                    .map_err(MissionCacheError::Model),
+                (MissionCacheKind::Sound, CacheResource::Sound(sound)) => arena
+                    .release(sound)
+                    .map(|_| ())
+                    .map_err(MissionCacheError::Model),
+                (MissionCacheKind::Animation, CacheResource::Animation(set)) => arena
+                    .animation_sets_mut()
+                    .release(set)
+                    .map(|_| ())
+                    .map_err(MissionCacheError::AnimationSet),
+                _ => Err(MissionCacheError::Interrupted),
+            };
+            if let Err(error) = released {
                 cache.interrupted = true;
-                return Err(MissionCacheError::Interrupted);
-            }
-            if let Err(error) = arena.release(resource.frame()) {
-                cache.interrupted = true;
-                return Err(MissionCacheError::Model(error));
+                return Err(error);
             }
         }
         for item in &cache.items {

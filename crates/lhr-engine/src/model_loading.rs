@@ -380,6 +380,9 @@ pub struct ModelArena {
     static_load_profile: Option<StaticModelLoadProfile>,
     pub(crate) loaded_visual_resources:
         Option<crate::loaded_visual_resources::LoadedVisualResources>,
+    /// The driver's `I3D_animation_set` heap (`CreateAnimationSet`, LS3DF
+    /// 0x192c0), whose sets the anim cache holds.
+    animation_sets: crate::animation_set_store::AnimationSetArena,
 }
 /// Borrowed target for explicit host skeletal playback in the actual shared
 /// scene arena. It owns no frames, controller, source mapping or pose copy.
@@ -492,6 +495,13 @@ pub struct LiveDuplicateQueues {
 }
 
 impl ModelArena {
+    /// The driver's animation sets (`I3D_driver::CreateAnimationSet`).
+    pub fn animation_sets(&self) -> &crate::animation_set_store::AnimationSetArena {
+        &self.animation_sets
+    }
+    pub fn animation_sets_mut(&mut self) -> &mut crate::animation_set_store::AnimationSetArena {
+        &mut self.animation_sets
+    }
     pub(crate) fn mark_loaded_model_root(&mut self, key: FrameKey) -> Result<(), ModelError> {
         self.graph.mark_loaded_root_fields(key)?;
         self.update_frame(key)

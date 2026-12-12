@@ -185,8 +185,11 @@ pub fn begin_guarded_load(
 /// `new char[size]` (None→OUTOFMEM + fatal handler note); read; close;
 /// *data=buf; OK. Every exit after open closes the handle, like the source.
 /// Short reads report FileCorrupted (disclosed hardening — native ignores
-/// dtaRead's count); negative size reports FileCorrupted after closing
-/// (disclosed hardening — native `new char[neg]` throws).
+/// dtaRead's count and reads the stale buffer bytes); a production backend
+/// must refuse a short read as a host error, so this HRESULT never stands
+/// in for it (`animation_set_store`'s installation reader does). Negative
+/// size reports FileCorrupted after closing (disclosed hardening —
+/// native `new char[neg]` throws).
 pub fn load_animation_5ds(
     b: &mut dyn LoadFileBackend,
     file: &str,
@@ -273,9 +276,11 @@ pub fn load_animation_5ds(
 }
 
 /// F3 0x60840 LoadAnimation (516B/164insn/30BB). Order: set/null→
-/// INVALIDPARAMS; loadingAnim guard (own flag); ext→.5ds; LoadAnimation5ds;
-/// switch: OK/USERBREAK silent, FILESYSTEM+dtaDelete, else dbg;
-/// loadingAnim=false; return r.
+/// INVALIDPARAMS; loadingAnim guard (own flag); loadingAnim=true, then one
+/// unconditional `ProcessWinMessages` (mafia-re c894500
+/// ls3df/I3D/load/Load.cpp:222-223; LoadHierarchy and LoadShadow have none);
+/// ext→.5ds; LoadAnimation5ds; switch: OK/USERBREAK silent,
+/// FILESYSTEM+dtaDelete, else dbg; loadingAnim=false; return r.
 type LoadAnimation5dsFn = dyn Fn(&mut dyn LoadFileBackend, &str) -> Result<Vec<u8>, LoadStatus>;
 pub fn load_animation(
     b: &mut dyn LoadFileBackend,
@@ -292,6 +297,7 @@ pub fn load_animation(
     if begin_guarded_load(b, busy, file).is_err() {
         return LoadStatus::Generic;
     }
+    b.pump_messages();
     let name = match rewrite_extension(file, ".5ds") {
         Ok(n) => n,
         Err(e) => {
@@ -992,6 +998,47 @@ mod scene_file_load_tests {
         assert!(b.events.iter().any(|e| e.starts_with("delete:")));
     }
     #[test]
+    fn load_animation_pumps_once_after_the_guard_and_before_the_rewrite() {
+        // Load.cpp:222-223: loadingAnim = true, then ProcessWinMessages,
+        // then the extension rewrite, on every non-deadlock path.
+        let mut b = MemBackend::with(&[]);
+        let mut busy = false;
+        assert_eq!(
+            load_animation(
+                &mut b,
+                &mut busy,
+                "ab.4ds",
+                true,
+                &|files, _| {
+                    files.log("load5ds");
+                    Ok(vec![1])
+                },
+                &mut |_| {}
+            ),
+            LoadStatus::Ok
+        );
+        assert_eq!(b.events, ["begin", "pump", "load5ds"]);
+        // A refused rewrite still follows the one pump.
+        let mut b = MemBackend::with(&[]);
+        assert_eq!(
+            load_animation(
+                &mut b,
+                &mut busy,
+                "ab.5ds",
+                true,
+                &|_, _| Ok(vec![]),
+                &mut |_| {}
+            ),
+            LoadStatus::InvalidParams
+        );
+        assert_eq!(b.events, ["begin", "pump"]);
+        assert!(!busy);
+        // Invalid parameters return before the flag and the pump.
+        let mut b = MemBackend::with(&[]);
+        load_animation(&mut b, &mut busy, "", true, &|_, _| Ok(vec![]), &mut |_| {});
+        assert_eq!(b.events, ["invalidparams"]);
+    }
+    #[test]
     fn load_shadow_happy_path_and_guards() {
         let mut b = MemBackend::with(&[]);
         let mut busy = false;
@@ -1007,6 +1054,14 @@ mod scene_file_load_tests {
         );
         assert!(b.events.contains(&"bad-version".to_string()));
         assert!(!busy);
+        // Unlike LoadAnimation, LoadShadow pumps no messages on its normal
+        // path (only the deadlock wait does).
+        let mut b = MemBackend::with(&[]);
+        assert_eq!(
+            load_shadow(&mut b, &mut busy, "sh.4ds", true, &|_, _| LoadStatus::Ok),
+            LoadStatus::Ok
+        );
+        assert!(!b.events.iter().any(|e| e == "pump"), "{:?}", b.events);
     }
     #[test]
     fn load_hierarchy_guard_and_result_switch() {
@@ -1040,6 +1095,9 @@ mod scene_file_load_tests {
             vec![(8, 0.0f32.to_bits(), 0), (8, 1.0f32.to_bits(), 2)]
         );
         assert!(!busy);
+        // Unlike LoadAnimation, LoadHierarchy pumps no messages on its
+        // normal path (only the deadlock wait does).
+        assert!(!b.events.iter().any(|e| e == "pump"), "{:?}", b.events);
         assert_eq!(
             load_hierarchy(
                 &mut b,

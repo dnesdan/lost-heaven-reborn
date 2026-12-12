@@ -826,8 +826,18 @@ fn returned_zero_particle_count_completes_car_tables_without_reopening_definitio
             },
         );
         assert_car_tables_no_replay(&mut session, state, returns);
-        let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
-        assert!(error.0.starts_with("HydrantsAndWheels:"), "{error}");
+        // No wheel animation in the fixture: both Creates return NULL, each
+        // after LoadAnimation's one empty ProcessWinMessages drain.
+        session
+            .select_host_message_pump(crate::host_message_pump::HostMessagePumpMode::NoWindow)
+            .unwrap();
+        assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+        assert_eq!(session.host_message_pump().counts().empty_drains, 2);
+        assert_eq!(session.anim_cache_len(), 0);
+        // PhysicsClear (which stores anim_preload = true) did not run here,
+        // so the gate reads the process-start false: clears and progress.
+        assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
+        assert_eq!(session.shadow_models_gate(), Some(false));
         session.discard_terminal().unwrap();
         assert_eq!(session.owned_counts().unwrap(), Default::default());
     }
@@ -999,6 +1009,259 @@ fn car_tables_skips_with_intern_load_clear_after_segments_returns() {
     assert_car_table_allocations(&session, 0);
     assert_eq!(session.owned_counts().unwrap(), counts);
     assert_car_tables_no_replay(&mut session, state, [None; 3]);
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+fn five_ds(end_time: u16) -> Vec<u8> {
+    // One frame `volant` with an empty rotation track.
+    let mut payload = Vec::new();
+    payload.extend(1u16.to_le_bytes());
+    payload.extend(end_time.to_le_bytes());
+    payload.extend(12u32.to_le_bytes());
+    payload.extend(20u32.to_le_bytes());
+    payload.extend(b"volant\0\0");
+    payload.extend([4, 0, 0, 0, 0, 0, 0, 0]);
+    let mut out = b"5DS\0".to_vec();
+    out.extend(20u16.to_le_bytes());
+    out.extend([0; 8]);
+    out.extend((payload.len() as i32).to_le_bytes());
+    out.extend(payload);
+    out
+}
+
+/// [`session_after_car_tables_without_pump`] hosted without a window: the
+/// headless probe's empty `ProcessWinMessages` drains.
+fn session_after_car_tables(fixture: &Fixture) -> MissionLoadSession {
+    use crate::host_message_pump::HostMessagePumpMode;
+    let mut session = session_after_car_tables_without_pump(fixture);
+    session
+        .select_host_message_pump(HostMessagePumpMode::NoWindow)
+        .unwrap();
+    session
+}
+
+/// A session whose `Init` has returned from `CarTables`, the steps before
+/// it run in order, with no host message-pump mode selected.
+fn session_after_car_tables_without_pump(fixture: &Fixture) -> MissionLoadSession {
+    use crate::game_definition_tables::DefinitionKind;
+    fixture.write("missions/mise01/clusters.seg", &segments_test_header(0));
+    for kind in DefinitionKind::ORDER {
+        // No complete particle record: LoadParticles needs no model.
+        let size = if kind == DefinitionKind::Particles {
+            kind.stride() - 1
+        } else {
+            kind.stride()
+        };
+        fixture.write(kind.path(), &vec![0x55; size]);
+    }
+    let mut session = fixture.session();
+    prepare_startup_indicators(fixture, &mut session);
+    assert_eq!(session.read_definition_tables_for_startup(), Ok(true));
+    open_mise01_for_car_tables(fixture, &mut session);
+    assert_eq!(session.segments_load_for_init(), Ok(true));
+    assert_eq!(session.execute(InitStep::CarTables), Ok(()));
+    // PhysicsClear's `anim_preload = true`, which this shortened order skips.
+    session.game_inline_mut().set_anim_preload(true);
+    session
+}
+
+#[test]
+fn hydrants_and_wheels_reads_both_wheel_times_through_the_anim_cache() {
+    let fixture = Fixture::new();
+    fixture.write("anims/AutoRidicVolant.5ds", &five_ds(10));
+    fixture.write("anims/FormuleVolant.5ds", &five_ds(7));
+    let mut session = session_after_car_tables(&fixture);
+    assert_eq!(session.game_state().wheel_anim_time(), 0.0);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    // (float)GetEndTime(): end_time * 40 ms.
+    assert_eq!(session.game_state().wheel_anim_time(), 400.0);
+    assert_eq!(session.game_state().wheel_anim_time_formula(), 280.0);
+    // Init released its references; the cache keeps both sets.
+    assert_eq!(session.anim_cache_len(), 2);
+    assert_eq!(session.owned_counts().unwrap().animation_sets, 2);
+    // One LoadAnimation per wheel (one Anims\ directory, each a miss), each
+    // with its one ProcessWinMessages: two empty drains without a window.
+    assert_eq!(
+        session.host_message_pump().counts(),
+        crate::host_message_pump::HostMessagePumpCounts {
+            empty_drains: 2,
+            not_pumped_one_shot_window: 0
+        }
+    );
+    assert!(session.game_lists().driver_men.is_empty());
+    assert!(session.using_object().objects().is_empty());
+    let error = session.execute(InitStep::ShadowModels).unwrap_err();
+    assert!(
+        error.0.starts_with("ShadowModels: C_game::AddShadowModel"),
+        "{error}"
+    );
+    assert_eq!(session.shadow_models_gate(), Some(true));
+    // Terminal disposal destructs the anim cache, deleting both sets.
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn hydrants_and_wheels_without_a_pump_mode_refuses_before_any_effect() {
+    use crate::game_housekeeping::HydrantEntry;
+    use crate::host_message_pump::HostMessagePumpMode;
+    let fixture = Fixture::new();
+    fixture.write("anims/AutoRidicVolant.5ds", &five_ds(10));
+    let mut session = session_after_car_tables_without_pump(&fixture);
+    let hydrant = HydrantEntry {
+        particle: 4,
+        frame: None,
+    };
+    session.game_lists_mut().hydrants.push(hydrant);
+    let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("IGraph::ProcessWinMessages (LS3DF 0x1006ca40): no host message pump mode"),
+        "{error}"
+    );
+    // Refused before DelAllHydrants and the anim cache: nothing ran.
+    assert_eq!(session.game_lists().hydrants, vec![hydrant]);
+    assert_eq!(session.anim_cache_len(), 0);
+    assert_eq!(session.host_message_pump().counts(), Default::default());
+    // The step was not consumed: with a mode selected it runs once.
+    session.game_lists_mut().hydrants.clear();
+    session
+        .select_host_message_pump(HostMessagePumpMode::NoWindow)
+        .unwrap();
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    assert_eq!(session.game_state().wheel_anim_time(), 400.0);
+    let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn hydrants_and_wheels_clears_dabing_lists_and_resets_wheel_times() {
+    use crate::game_housekeeping::DriverManEntry;
+    use crate::using_object::UsingObjects;
+    // No wheel animation: both Creates return NULL, so only the reset
+    // stores can bring the seeded times back to 0.
+    let fixture = Fixture::new();
+    let mut session = session_after_car_tables(&fixture);
+    session.dabing_mut().attach_data(3, vec![7, 8]).unwrap();
+    session.game_lists_mut().driver_men.push(DriverManEntry {
+        model: 5,
+        car: 6,
+        anim: 1,
+        formula: true,
+    });
+    *session.using_object_mut() = UsingObjects::with_entries(Vec::new(), vec![2000, 2001]);
+    session.game_inline_mut().set_wheel_anim_time(120);
+    session.game_inline_mut().set_wheel_anim_time_formula(160);
+    assert_eq!(session.game_state().wheel_anim_time(), 120.0);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    // DabingInit.
+    assert_eq!(session.dabing().channel(3).unwrap().data_words, None);
+    // ClearInvalidItems and the driver_men erase.
+    assert!(session.using_object().invalid_items().is_empty());
+    assert!(session.game_lists().driver_men.is_empty());
+    // Both wheel times stored 0 before the Creates.
+    assert_eq!(session.game_state().wheel_anim_time(), 0.0);
+    assert_eq!(session.game_state().wheel_anim_time_formula(), 0.0);
+    assert_eq!(session.anim_cache_len(), 0);
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn shadow_models_with_the_gate_clear_empties_the_shadow_items() {
+    use crate::game_housekeeping::ShadowItem;
+    let fixture = Fixture::new();
+    let mut session = session_after_car_tables(&fixture);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    // NOANIMPRELOAD's store.
+    session.game_inline_mut().set_anim_preload(false);
+    let lists = session.game_lists_mut();
+    lists.shadow_items.push(ShadowItem { dist: 1.0 });
+    lists.car_shadow_items.push(ShadowItem { dist: 2.0 });
+    // No loading screen: `_show_progress_(0.1f)` skips its gate.
+    assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
+    assert_eq!(session.shadow_models_gate(), Some(false));
+    assert!(session.game_lists().shadow_items.is_empty());
+    assert!(session.game_lists().car_shadow_items.is_empty());
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.starts_with("PlayerSelect:"), "{error}");
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn unpresented_shadow_models_with_a_loading_screen_stops_at_present_after_the_clears() {
+    use crate::game_housekeeping::ShadowItem;
+    use crate::game_loadsave_lifecycle::LoadProgressScreen;
+    let fixture = Fixture::new();
+    let mut session = session_after_car_tables(&fixture);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    session.game_inline_mut().set_anim_preload(false);
+    session
+        .game_lists_mut()
+        .shadow_items
+        .push(ShadowItem { dist: 1.0 });
+    session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
+    let error = session.execute(InitStep::ShadowModels).unwrap_err();
+    assert!(
+        error.0.starts_with(
+            "ShadowModels: Init _show_progress_(0.1): GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation"
+        ),
+        "{error}"
+    );
+    // Native order: the clears precede the progress mark.
+    assert!(session.game_lists().shadow_items.is_empty());
+    session.load_save_progress_mut().progress = None;
+    session.discard_terminal().unwrap();
+}
+
+#[test]
+fn listed_hydrants_and_using_objects_stop_init_with_their_lists_kept() {
+    use crate::game_housekeeping::HydrantEntry;
+    use crate::script_scheduler::FrameReferenceId;
+    use crate::using_object::{UsingObjectEntry, UsingObjectId, UsingObjects, USINGF_FRAME};
+    let fixture = Fixture::new();
+    fixture.write("anims/AutoRidicVolant.5ds", &five_ds(10));
+    let mut session = session_after_car_tables(&fixture);
+    let hydrant = HydrantEntry {
+        particle: 4,
+        frame: None,
+    };
+    session.game_lists_mut().hydrants.push(hydrant);
+    let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
+    assert!(
+        error
+            .0
+            .contains("C_effects::DestroyParticle(4) has no session owner"),
+        "{error}"
+    );
+    assert_eq!(session.game_lists().hydrants, vec![hydrant]);
+    assert_eq!(session.anim_cache_len(), 0);
+    session.discard_terminal().unwrap();
+
+    let fixture = Fixture::new();
+    fixture.write("anims/AutoRidicVolant.5ds", &five_ds(10));
+    let mut session = session_after_car_tables(&fixture);
+    let entries = vec![UsingObjectEntry {
+        object: UsingObjectId(1),
+        flags: USINGF_FRAME,
+        frame: Some(FrameReferenceId::from_existing(9)),
+    }];
+    *session.using_object_mut() = UsingObjects::with_entries(entries.clone(), vec![2000]);
+    let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
+    assert!(error.0.contains("C_game::InvalidateFrame"), "{error}");
+    assert_eq!(session.using_object().objects(), &entries[..]);
+    // ClearInvalidItems and the wheel times are not reached.
+    assert_eq!(session.using_object().invalid_items(), &[2000]);
+    assert_eq!(session.anim_cache_len(), 0);
+    // The partial stop is never replayed.
+    let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    assert_eq!(session.using_object().objects(), &entries[..]);
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }
