@@ -48,14 +48,14 @@ See [startup diagnostics](docs/RUNNING.md#original-freeride-startup-diagnostic).
 <img src="docs/rewrite/setup.svg" width="49%">
 </p>
 
-The cards count each binary's own functions, without the C runtime linked into it. *Implemented* is how many of them have reviewed Rust source with tests. *Verified* is how many of those carry original-data or instruction-level differential evidence on top. There is no reccmp score here: byte-exact C++ matching does not apply to behavioral Rust ports. The function counts are exact but for `Game.exe`'s, an estimate until its code has been worked through. `rw_data.dll` additionally reports construction-covered CRT/startup/empty/synthetic helpers (no separate code; covering construction + transparent evidence, contract tier only) apart from behavior ports. Static pseudocode retention, scoped ports, tests and original-runtime comparisons are independent measures and are never combined into one percentage.
+The cards count each binary's own functions, without the C runtime linked into it. *Implemented* is how many of them have reviewed Rust source with tests. *Stubs* are entries whose Rust function only returns an error; they are listed for traceability and excluded from Implemented. *Verified* is how many implemented functions carry original-data or instruction-level differential evidence on top. There is no reccmp score here: byte-exact C++ matching does not apply to behavioral Rust ports. The function counts are exact but for `Game.exe`'s, an estimate until its code has been worked through. `rw_data.dll` additionally reports construction-covered CRT/startup/empty/synthetic helpers (no separate code; covering construction + transparent evidence, contract tier only) apart from behavior ports. Static pseudocode retention, scoped ports, tests and original-runtime comparisons are independent measures and are never combined into one percentage.
 
-| Binary | Implemented | Verified |
-| --- | ---: | ---: |
-| `Game.exe` | 1179/4914* | 677 |
-| `LS3DF.dll` | 1032/1714 | 603 |
-| `rw_data.dll` | 24/62 + 38 covered | 17 |
-| `Setup.exe (supplied configuration)` | 5/172 | 5 |
+| Binary | Implemented | Verified | Stubs (excluded) |
+| --- | ---: | ---: | ---: |
+| `Game.exe` | 963/4914* | 676 | 216 |
+| `LS3DF.dll` | 1003/1714 | 603 | 29 |
+| `rw_data.dll` | 24/62 + 38 covered | 17 | 0 |
+| `Setup.exe (supplied configuration)` | 5/172 | 5 | 0 |
 
 *Estimate: frozen inventory union. PS2 `SLUS_206.71` supplies linker naming evidence only, without function coverage. Installer/bootstrap helpers (`DrvMgt.dll`, `INet.dll`, `IJoy.dll`, codecs) are unmeasured boundaries, not zero ports.
 

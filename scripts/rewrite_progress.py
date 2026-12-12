@@ -146,6 +146,87 @@ def _rust_lexer():
     return runpy.run_path(str(Path(__file__).with_name("rust_boundaries.py")))
 
 
+def _matching(stream, start, open_token, close_token):
+    """Index of the token closing the group opened at `start`, or None."""
+    depth = 0
+    for index in range(start, len(stream)):
+        if stream[index] == open_token:
+            depth += 1
+        elif stream[index] == close_token:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _is_bare_err_body(body):
+    """True when a function body only returns `Err(..)`.
+
+    `let _ = ..;` statements that silence unused parameters may precede it.
+    """
+    index = 0
+    while body[index:index + 3] == ["let", "_", "="]:
+        end = body.index(";", index) if ";" in body[index:] else None
+        if end is None:
+            return False
+        index = end + 1
+    if body[index:index + 2] != ["Err", "("]:
+        return False
+    return _matching(body, index + 1, "(", ")") == len(body) - 1
+
+
+@lru_cache(maxsize=64)
+def _function_index(source):
+    """Token stream of `source` and the positions of each `fn NAME`."""
+    lexer = _rust_lexer()
+    try:
+        stream = tuple(token for token, _ in lexer["tokens"](source))
+    except lexer["AuditError"] as error:
+        raise ValueError(f"cannot inspect function bodies: {error}") from error
+    functions = {}
+    for index in range(len(stream) - 1):
+        if stream[index] == "fn":
+            functions.setdefault(stream[index + 1], []).append(index)
+    return stream, functions
+
+
+def stub_function_bodies(source, name):
+    """Bare-`Err` classification of every `fn name` with a body in `source`.
+
+    Returns None when the file defines no such function with a body (types,
+    constants, trait declarations), else whether all of the bodies are stubs.
+    Comments and literals are ignored by the shared lexer.
+    """
+    stream, functions = _function_index(source)
+    bodies = []
+    for index in functions.get(name, ()):
+        cursor = index + 2
+        if cursor < len(stream) and stream[cursor] == "<":
+            depth = 0
+            while cursor < len(stream):
+                depth += {"<": 1, ">": -1}.get(stream[cursor], 0)
+                cursor += 1
+                if depth == 0:
+                    break
+        if cursor >= len(stream) or stream[cursor] != "(":
+            continue
+        close = _matching(stream, cursor, "(", ")")
+        if close is None:
+            continue
+        cursor = close + 1
+        while cursor < len(stream) and stream[cursor] not in ("{", ";"):
+            cursor += 1
+        if cursor >= len(stream) or stream[cursor] == ";":
+            continue
+        end = _matching(stream, cursor, "{", "}")
+        if end is None:
+            continue
+        bodies.append(list(stream[cursor + 1:end]))
+    if not bodies:
+        return None
+    return all(_is_bare_err_body(body) for body in bodies)
+
+
 def _qualifier_names(source):
     """Necessary lexical names only, not Rust scope/type/method resolution.
 
@@ -403,6 +484,15 @@ def validate_overlay(overlay, libraries, ledger_ports):
             raise ValueError(f"behavior symbol is not defined code: {entry['symbol']}")
         elif not re.search(r"\b" + re.escape(parts[-1]) + r"\b", body):
             raise ValueError(f"symbol not found: {entry['symbol']}")
+        # A function that only returns Err(..) is a stub, not a port. The flag
+        # must match the body both ways so a later real port clears it.
+        is_stub = bool(stub_function_bodies(body, parts[-1]))
+        if bool(entry.get("stub", False)) != is_stub:
+            state = "is a bare Err stub" if is_stub else "has a body"
+            raise ValueError(
+                f"stub flag mismatch ({state}; set \"stub\": {str(is_stub).lower()}): "
+                f"{entry['symbol']}"
+            )
 
 
 def aggregate(libraries, ports, overlay):
@@ -421,8 +511,12 @@ def aggregate(libraries, ports, overlay):
         ]
         ported = dict(base)
         covered = set()
+        stubs = set()
         for entry in extra:
             rva = entry["rva"].lower()
+            if entry.get("stub"):
+                stubs.add(rva)
+                continue
             ported[rva] = entry["tier"] == "differential"
             if entry.get("construction_covered"):
                 covered.add(rva)
@@ -443,6 +537,7 @@ def aggregate(libraries, ports, overlay):
             "total": OWN_TOTAL_BY_SHA.get(sha, lib.get("inventory_total", 0)),
             "ported": len(behavior),
             "covered": len(covered),
+            "stubs": len(stubs),
             "verified": sum(1 for differential in behavior.values() if differential),
             "inventoried": inventoried,
             "estimate": name == "Game.exe",
@@ -458,11 +553,13 @@ def render_svg(card):
     verified_w = 560.0 * card["verified"] / total
     estimate = " (estimate*)" if card["estimate"] else ""
     covered_text = f" + {covered} construction-covered" if covered else ""
+    stubs = card.get("stubs", 0)
+    stub_text = f" · {stubs} stubs excluded" if stubs else ""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="640" height="148" role="img">
 <rect width="640" height="148" rx="8" fill="#f6f8fa"/>
 <text x="24" y="34" font-family="sans-serif" font-size="20" font-weight="bold" fill="#1f2328">{escape(card["name"])}</text>
 <text x="24" y="56" font-family="sans-serif" font-size="13" fill="#59636e">{escape(card["role"])}</text>
-<text x="24" y="82" font-family="sans-serif" font-size="14" fill="#1f2328">Implemented {card["ported"]}/{card['total']}{estimate}{covered_text} · Verified {card['verified']}</text>
+<text x="24" y="82" font-family="sans-serif" font-size="14" fill="#1f2328">Implemented {card["ported"]}/{card['total']}{estimate}{covered_text} · Verified {card['verified']}{stub_text}</text>
 <rect x="24" y="94" width="560" height="18" rx="4" fill="#d1d9e0"/>
 <rect x="24" y="94" width="{ported_w + covered_w:.1f}" height="18" rx="4" fill="#9ecbff"/>
 <rect x="24" y="94" width="{verified_w:.1f}" height="18" rx="4" fill="#0969da"/>
@@ -492,7 +589,9 @@ def render_fragment(cards, overlay):
         "",
         "The cards count each binary's own functions, without the C runtime linked "
         "into it. *Implemented* is how many of them have reviewed Rust source with "
-        "tests. *Verified* is how many of those carry original-data or "
+        "tests. *Stubs* are entries whose Rust function only returns an error; "
+        "they are listed for traceability and excluded from Implemented. "
+        "*Verified* is how many implemented functions carry original-data or "
         "instruction-level differential evidence on top. There is no reccmp score "
         "here: byte-exact C++ matching does not apply to behavioral Rust ports. "
         "The function counts are exact but for `Game.exe`'s, an estimate until its "
@@ -503,8 +602,8 @@ def render_fragment(cards, overlay):
         "tests and original-runtime comparisons are independent measures and are "
         "never combined into one percentage.",
         "",
-        "| Binary | Implemented | Verified |",
-        "| --- | ---: | ---: |",
+        "| Binary | Implemented | Verified | Stubs (excluded) |",
+        "| --- | ---: | ---: | ---: |",
     ]
     for card in cards:
         estimate = "*" if card["estimate"] else ""
@@ -512,7 +611,7 @@ def render_fragment(cards, overlay):
         extra = f" + {covered} covered" if covered else ""
         lines.append(
             f"| `{card['name']}` | {card['ported']}/{card['total']}{estimate}{extra} "
-            f"| {card['verified']} |"
+            f"| {card['verified']} | {card.get('stubs', 0)} |"
         )
     lines += [
         "",

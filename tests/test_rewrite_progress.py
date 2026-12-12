@@ -506,10 +506,13 @@ class RewriteProgressTests(unittest.TestCase):
         # Mission_Start 0x49180 and C_web_path::DeRiciConns 0x14cd20),
         # plus LoadStaticParticles 0x4ad30 contract (creatable effects
         # retain an explicit unported CreateSParticle dependency).
-        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2,
-                         "three Freeride contracts added; two incomplete Indicators entries removed")
-        self.assertEqual(game["verified"], 149 + 530 - 2,
-                         "Indicators Create and Destroy no longer have differential credit")
+        # Bare-Err stubs are reported apart from Implemented (216 Game.exe
+        # entries, one of them on the differential tier).
+        self.assertEqual(game["stubs"], 216)
+        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 216,
+                         "stubs excluded from Implemented")
+        self.assertEqual(game["verified"], 149 + 530 - 2 - 1,
+                         "the differential-tier stub no longer counts as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])
         ls3df = next(card for card in cards if card["name"] == "LS3DF.dll")
@@ -688,7 +691,8 @@ class RewriteProgressTests(unittest.TestCase):
         # +12 IGraph/global contracts (TEV/GetIGraph/drivers/HWND x2/AppName x2/
         # DlgHWND x2/SetTexture STUB + Tick-empty tail; VA-form fixed in docs;
         # 11 working-name uncredited; marker-only, tests green).
-        self.assertEqual(ls3df["ported"], 145 + 887)
+        self.assertEqual(ls3df["stubs"], 29)
+        self.assertEqual(ls3df["ported"], 145 + 887 - 29)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
@@ -708,6 +712,46 @@ class RewriteProgressTests(unittest.TestCase):
         bad["functions"][0]["rva"] = "not-an-rva"
         with self.assertRaises(ValueError):
             script.validate_overlay(bad, libraries, by_sha)
+
+    def test_stub_bodies_are_classified_lexically(self):
+        script = load_script()
+        source = """
+        // fn a() { real() }
+        pub fn a(x: u8) -> Result<(), E> { Err(E::U { entry: 0x10, why: "{x}" }) }
+        fn b<T: Copy>(_v: T) -> Result<(), E> where T: Copy { let _ = _v; Err(E::X) }
+        fn c() -> Result<(), E> { Err(E::X)?; Ok(()) }
+        fn d() -> Result<u8, E> { if f() { return Err(E::X); } Ok(1) }
+        trait T { fn e(&self) -> Result<(), E>; }
+        impl T for S { fn e(&self) -> Result<(), E> { Err(E::X) } }
+        impl T for R { fn e(&self) -> Result<(), E> { Ok(()) } }
+        const K: u32 = 1;
+        """
+        self.assertTrue(script.stub_function_bodies(source, "a"))
+        self.assertTrue(script.stub_function_bodies(source, "b"))
+        self.assertFalse(script.stub_function_bodies(source, "c"))
+        self.assertFalse(script.stub_function_bodies(source, "d"))
+        # Every body must be a stub; a trait declaration has no body.
+        self.assertFalse(script.stub_function_bodies(source, "e"))
+        self.assertIsNone(script.stub_function_bodies(source, "K"))
+        self.assertIsNone(script.stub_function_bodies(source, "missing"))
+
+    def test_overlay_stub_flag_must_match_the_body(self):
+        script = load_script()
+        libraries, ports = script.load_ledger()
+        overlay = script.load_overlay()
+        by_sha = script.ledger_ports_by_binary(ports)
+        stub = next(i for i, e in enumerate(overlay["functions"]) if e.get("stub"))
+        real = next(i for i, e in enumerate(overlay["functions"])
+                    if not e.get("stub") and not e.get("construction_covered"))
+        for index, flag in ((stub, False), (real, True)):
+            bad = json.loads(json.dumps(overlay))
+            bad["functions"] = [bad["functions"][index]]
+            bad["functions"][0]["stub"] = flag
+            with self.assertRaisesRegex(ValueError, "stub flag mismatch"):
+                script.validate_overlay(bad, libraries, by_sha)
+        cards = script.aggregate(libraries, ports, {"functions": [overlay["functions"][stub]]})
+        card = next(c for c in cards if c["name"] == overlay["functions"][stub]["binary"])
+        self.assertEqual(card["stubs"], 1)
 
     def test_rw_data_card_counts_own_functions_without_crt(self):
         script = load_script()
