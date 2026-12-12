@@ -13,8 +13,9 @@ playable; all six first-mission gates remain open.
   (no traffic, no scripts, pedestrians unanimated).
 - **Loads but does not play:** MISE01 intake loads 3,183 scene objects,
   293 actors, 39 scripts, the navigation and road graphs, runs GameInit's
-  prefix and starts the mission scripts until the first command without a
-  reconstructed owner (`human_setproperty`), and disposes every owner. This
+  prefix and runs the first scheduling tick of the mission scripts (5 entity
+  and 32 detector programs) until the first command without a reconstructed
+  owner (`autosavegame`), and disposes every owner. This
   happens only in headless probes; the windowed game does not run it yet.
 - **Host stand-ins, not original gameplay:** the MISE01 walk, the 8 s
   intro timer and "drive 150 m to complete" in the windowed menu path.
@@ -47,7 +48,7 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 *Estimate: frozen inventory union. PS2 `SLUS_206.71` supplies linker naming evidence only, without function coverage. Installer/bootstrap helpers (`DrvMgt.dll`, `INet.dll`, `IJoy.dll`, codecs) are unmeasured boundaries, not zero ports.
 
-Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; in Freeride, GameInitStart completes after SETTRAFFSECTORSND (317) and FREERIDE_TRAFFSETUP (389)).
+Script VM: 398 base + 121 entity opcodes decoded; executing frontier advances with the probe (USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; in Freeride, GameInitStart completes after SETTRAFFSECTORSND (317) and FREERIDE_TRAFFSETUP (389); MISE01's first GameInit scheduling tick runs until AUTOSAVEGAME (129)).
 
 Gap: All 62 own functions address-evidenced and audited: 24 behavior ports with Rust code+tests plus 38 construction-covered (4 XCU thunks proven by the live .CRT$XCU table + raw CALL/JMP decode, 12 further CRT startup, empty/synthetic dtors, placement-delete no-op, 16 STL templates; covering symbols + transparent evidence, contract tier only). Region 0x1000-0x1170 fully mapped contiguous, no gaps; Binja-only gap is zero. Oct 26-Nov 3 non-rw_data intake batches (actor factories, VM families, vehicle owners) remain unaudited and count at zero.
 

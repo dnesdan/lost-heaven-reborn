@@ -5,8 +5,8 @@
 The first mission is not playable; all six gates in [GOALS](GOALS.md) remain
 open. The MISE01 probe loads 3,183 scene objects, 293 actors, 39 scripts, the
 13,857-node navigation graph and the 229-node road network, and disposes every
-tracked owner; its script scheduling stops at the first command without a
-reconstructed owner (`human_setproperty`). The window reaches the original
+tracked owner; its script scheduling runs the first tick and stops at the first
+command without a reconstructed owner (`autosavegame`). The window reaches the original
 menu; its MISE01 path uses host stand-ins and, on the last Windows test, showed
 only the sky backdrop. `--car-driving` drives the taxi through the static city.
 

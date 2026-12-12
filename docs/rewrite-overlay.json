@@ -18097,6 +18097,6 @@
   "vm": {
     "decoded_base": 398,
     "decoded_entity": 121,
-    "executing_frontier": "USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; in Freeride, GameInitStart completes after SETTRAFFSECTORSND (317) and FREERIDE_TRAFFSETUP (389)"
+    "executing_frontier": "USE_LIGHTCACHE (180); GAME_NIGHTMISSION (81) executes; in Freeride, GameInitStart completes after SETTRAFFSECTORSND (317) and FREERIDE_TRAFFSETUP (389); MISE01's first GameInit scheduling tick runs until AUTOSAVEGAME (129)"
   }
 }

@@ -4566,7 +4566,9 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         read.energy
                     };
                     // `!(x < .01)` keeps the original's NaN behaviour.
-                    if !(read.energy < 0.01) && energy_after < 0.01 {
+                    if read.energy.partial_cmp(&0.01) != Some(std::cmp::Ordering::Less)
+                        && energy_after < 0.01
+                    {
                         return Err(RuntimeError::UnsupportedCommand(opcode));
                     }
                     let target = self.actor_register(actor).ok_or(RuntimeError::Domain(
