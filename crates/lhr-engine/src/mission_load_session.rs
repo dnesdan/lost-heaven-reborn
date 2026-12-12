@@ -1614,6 +1614,20 @@ impl MissionLoadSession {
             .then(|| self.definition_tables.count(kind))
     }
 
+    /// The startup prefix before the first mission Open, in the order the
+    /// probes have run it: the menu language, the indicator asset prefix,
+    /// then the definition tables C_game::Init's car tables read. Returns
+    /// whether the tables loaded. A failure names its stage; the caller owns
+    /// terminal disposal.
+    pub fn run_startup_prefix(&mut self) -> Result<bool, String> {
+        self.select_loading_menu_startup_language()
+            .map_err(|error| format!("menu language: {error}"))?;
+        self.create_loading_indicator_assets()
+            .map_err(|error| format!("indicator asset prefix: {error}"))?;
+        self.read_definition_tables_for_startup()
+            .map_err(|error| format!("startup definition intake: {error}"))
+    }
+
     pub fn read_definition_tables_for_startup(&mut self) -> Result<bool, String> {
         self.ensure_fresh_for_source_open(None).map_err(|error| {
             format!("startup definition intake requires a fresh mission session: {error:?}")

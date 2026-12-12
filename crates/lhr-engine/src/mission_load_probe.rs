@@ -618,20 +618,10 @@ pub(super) fn run_freeride_start(
     };
     let clock = crate::host_local_time::local_timer_clock()?;
     session.install_indicators(lhr_engine::indicators::IndicatorsState::constructed(clock))?;
-    session
-        .select_loading_menu_startup_language()
-        .map_err(|error| format!("Freeride probe menu language: {error}"))?;
-    if let Err(error) = session.create_loading_indicator_assets() {
-        let disposal = session.discard_terminal();
-        return Err(format!(
-            "Freeride probe indicator asset prefix: {error}; terminal disposal: {disposal:?}; failure: {:?}",
-            session.discard_failure()
-        ));
-    }
-    let definitions_loaded = session.read_definition_tables_for_startup().map_err(|error| {
+    let definitions_loaded = session.run_startup_prefix().map_err(|error| {
         let disposal = session.discard_terminal();
         format!(
-            "Freeride probe startup definition intake: {error}; terminal disposal: {disposal:?}; failure: {:?}",
+            "Freeride probe startup prefix: {error}; terminal disposal: {disposal:?}; failure: {:?}",
             session.discard_failure()
         )
     })?;
@@ -868,6 +858,17 @@ pub fn run(
     let clock = crate::host_local_time::local_timer_clock()
         .map_err(|error| format!("Mission probe HUD clock: {error}"))?;
     session.install_indicators(lhr_engine::indicators::IndicatorsState::constructed(clock))?;
+    // The shared startup prefix before the first Open (the Freeride probe
+    // runs the same one): menu language, indicator assets, then the
+    // definition tables C_game::Init's car tables read.
+    let definitions_loaded = session.run_startup_prefix().map_err(|error| {
+        let disposal = session.discard_terminal();
+        format!(
+            "Mission probe startup prefix: {error}; terminal disposal: {disposal:?}; failure: {:?}",
+            session.discard_failure()
+        )
+    })?;
+    println!("Startup definition tables loaded={definitions_loaded}");
     // G_LoadSaveClass::Init's profile intake runs before the main menu
     // natively; the probe takes its options from the installation's
     // savegame directory. A refused intake leaves them unset, and Init's
