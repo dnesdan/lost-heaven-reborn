@@ -44,6 +44,8 @@ mod event_parameters;
 mod flow_parameters;
 #[path = "program_getactorsdist_parameters.rs"]
 mod getactorsdist_parameters;
+#[path = "program_human_property_parameters.rs"]
+mod human_property_parameters;
 #[path = "program_human_talk_parameters.rs"]
 mod human_talk_parameters;
 #[path = "program_ifflt_parameters.rs"]
@@ -98,6 +100,11 @@ pub use flow_parameters::{
 pub use getactorsdist_parameters::{
     supports_getactorsdist_opcode, AsciiGetActorsDistParameterBackend, GetActorsDistDecodeError,
     GetActorsDistParameter, GetActorsDistParameterBackend, GetActorsDistParameterSlot,
+};
+pub use human_property_parameters::{
+    human_property_index, supports_human_property_opcode, AsciiHumanPropertyParameterBackend,
+    HumanPropertyDecodeError, HumanPropertyParameter, HumanPropertyParameterBackend,
+    HumanPropertyParameterSlot, HUMAN_PROPERTY_NAMES,
 };
 pub use human_talk_parameters::{
     supports_human_talk_opcode, AsciiHumanTalkParameterBackend, HumanTalkDecodeError,
@@ -482,6 +489,7 @@ pub enum InstructionParameter {
     SetEvent(SetEventParameterSlot),
     DetectorSignal(DetectorSignalParameterSlot),
     GetActorsDist(GetActorsDistParameterSlot),
+    HumanProperty(HumanPropertyParameterSlot),
     HumanTalk(HumanTalkParameterSlot),
     EndOfMission(EndOfMissionParameterSlot),
     ChangeMission(ChangeMissionParameterSlot),
@@ -511,6 +519,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -531,6 +540,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
             Self::Name(slot) => slot.parameter(),
         }
@@ -553,6 +563,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -574,6 +585,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -595,6 +607,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -616,6 +629,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -637,6 +651,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -658,6 +673,7 @@ impl InstructionParameter {
             | Self::ActState(_)
             | Self::Block(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -679,7 +695,14 @@ impl InstructionParameter {
             | Self::ActState(_)
             | Self::Block(_)
             | Self::DetectorSignal(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
+        }
+    }
+    pub fn human_property_parameter(&self) -> Option<&HumanPropertyParameter> {
+        match self {
+            Self::HumanProperty(slot) => slot.parameter(),
+            _ => None,
         }
     }
     pub fn human_talk_parameter(&self) -> Option<&HumanTalkParameter> {
@@ -700,6 +723,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -721,6 +745,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -742,6 +767,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -763,6 +789,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -784,6 +811,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -805,6 +833,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::IfFlt(_) => None,
         }
     }
@@ -826,6 +855,7 @@ impl InstructionParameter {
             | Self::IfFlt(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::Quad(_) => None,
         }
     }
@@ -847,6 +877,7 @@ impl InstructionParameter {
             | Self::IfFlt(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::ActState(_) => None,
         }
     }
@@ -868,6 +899,7 @@ impl InstructionParameter {
             | Self::Block(_)
             | Self::DetectorSignal(_)
             | Self::GetActorsDist(_)
+            | Self::HumanProperty(_)
             | Self::ActState(_) => None,
         }
     }
@@ -940,6 +972,9 @@ pub enum RuntimeEffect {
     AllocateGetActorsDist,
     ConvertGetActorsDist(usize),
     ReleaseGetActorsDist(u32),
+    AllocateHumanProperty,
+    ConvertHumanProperty(usize),
+    ReleaseHumanProperty(u32),
     AllocateHumanTalk,
     ConvertHumanTalk(usize),
     ReleaseHumanTalk(u32),
@@ -1218,6 +1253,16 @@ pub trait RuntimeBackend {
         fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         _published: Option<&GetActorsDistParameter>,
+    ) -> Result<(), String> {
+        self.effect(fields, effect, None)
+    }
+    /// HUMAN_SETPROPERTY/GETPROPERTY parameters have their own payload.
+    /// A default backend still observes the required allocation/conversion/free.
+    fn human_property_parameter_effect(
+        &mut self,
+        fields: RuntimeView<'_>,
+        effect: RuntimeEffect,
+        _published: Option<&HumanPropertyParameter>,
     ) -> Result<(), String> {
         self.effect(fields, effect, None)
     }
@@ -1540,6 +1585,31 @@ impl<B: RuntimeBackend> GetActorsDistParameterBackend for GetActorsDistBoundary<
             )
             .map_err(RuntimeError::Effect)?;
         ascii_integer_prefix(token).map_err(|error| RuntimeError::Parameter(error.to_string()))
+    }
+}
+struct HumanPropertyBoundary<'a, B> {
+    fields: &'a mut RuntimeFields,
+    backend: &'a mut B,
+}
+impl<B: RuntimeBackend> HumanPropertyParameterBackend for HumanPropertyBoundary<'_, B> {
+    type Error = RuntimeError;
+    fn allocate_human_property(&mut self) -> Result<(), RuntimeError> {
+        self.backend
+            .human_property_parameter_effect(
+                self.fields.view(),
+                RuntimeEffect::AllocateHumanProperty,
+                None,
+            )
+            .map_err(RuntimeError::Effect)
+    }
+    fn convert_human_property(&mut self, index: usize) -> Result<(), RuntimeError> {
+        self.backend
+            .human_property_parameter_effect(
+                self.fields.view(),
+                RuntimeEffect::ConvertHumanProperty(index),
+                None,
+            )
+            .map_err(RuntimeError::Effect)
     }
 }
 struct EndOfMissionBoundary<'a, B> {
@@ -1895,6 +1965,10 @@ impl<B: RuntimeBackend> CompileBackend for Compiler<'_, B> {
                 Some(InstructionParameter::GetActorsDist(
                     GetActorsDistParameterSlot::default(),
                 ))
+            } else if supports_human_property_opcode(opcode) {
+                Some(InstructionParameter::HumanProperty(
+                    HumanPropertyParameterSlot::default(),
+                ))
             } else if supports_human_talk_opcode(opcode) {
                 Some(InstructionParameter::HumanTalk(
                     HumanTalkParameterSlot::default(),
@@ -2007,6 +2081,14 @@ impl<B: RuntimeBackend> CompileBackend for Compiler<'_, B> {
                 }
                 InstructionParameter::GetActorsDist(slot) => {
                     let mut boundary = GetActorsDistBoundary {
+                        fields: self.fields,
+                        backend: self.backend,
+                    };
+                    slot.decode(opcode, parameters, &mut boundary)
+                        .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
+                }
+                InstructionParameter::HumanProperty(slot) => {
+                    let mut boundary = HumanPropertyBoundary {
                         fields: self.fields,
                         backend: self.backend,
                     };
@@ -2777,6 +2859,12 @@ impl CProgram {
                             RuntimeEffect::ReleaseGetActorsDist(opcode),
                             slot.parameter(),
                         ),
+                    InstructionParameter::HumanProperty(slot) => backend
+                        .human_property_parameter_effect(
+                            runtime.fields.view(),
+                            RuntimeEffect::ReleaseHumanProperty(opcode),
+                            slot.parameter(),
+                        ),
                     InstructionParameter::HumanTalk(slot) => backend.human_talk_parameter_effect(
                         runtime.fields.view(),
                         RuntimeEffect::ReleaseHumanTalk(opcode),
@@ -2908,6 +2996,34 @@ impl<B: RuntimeBackend> Process<'_, B> {
             RuntimeReferenceSlot::Reference(actor) => Some(*actor),
             _ => None,
         }
+    }
+    /// Current HUMAN_SETPROPERTY/GETPROPERTY payload.
+    fn current_human_property(&self, state: &ResetState) -> Option<&HumanPropertyParameter> {
+        self.instructions
+            .active()
+            .get(state.program_counter as usize)
+            .and_then(|instruction| instruction.parameter.as_ref())
+            .and_then(|parameter| parameter.human_property_parameter())
+    }
+    /// The shared register and type guards of the property commands: None
+    /// for an out-of-range or empty register or a non-human, which the
+    /// original skips; else the live property read.
+    fn human_property_target(
+        &mut self,
+        register: i32,
+        property: usize,
+    ) -> Result<Option<crate::script_lookup::HumanPropertyRead>, RuntimeError> {
+        if register >= *self.actor_count as i32 {
+            return Ok(None);
+        }
+        let Some(actor) = self.actor_register(register) else {
+            return Ok(None);
+        };
+        self.backend
+            .lookup_world()
+            .map_err(RuntimeError::Lookup)?
+            .human_property(actor, property)
+            .map_err(RuntimeError::Lookup)
     }
     /// Current ACT_SETSTATE payload: the actor register (negative selects the
     /// script's own actor) and the decoded state keyword.
@@ -4334,10 +4450,96 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 // arm: the C_detector::Process guard above runs the live
                 // INRANGE scan (GAME RVA 0x33d10) instead.
             }
-            36 | 45 | 68 | 101 | 102 | 103 | 106 | 122 | 129 | 135 | 136 | 181 | 187 | 234 => {
+            103 => {
+                // HUMAN_GETPROPERTY (mafia-re c894500
+                // game/mission/C_program.cpp:4438-4454): a bad actor
+                // register, a non-human or a bad float register advance
+                // without effect. Otherwise the float register gets the
+                // property as a percentage of its maximum (0 for a zero
+                // maximum), and a not-alive human reads 0 energy.
+                let Some(&HumanPropertyParameter::Get {
+                    actor,
+                    float_register,
+                    property,
+                }) = self.current_human_property(state)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current getproperty parameter unavailable",
+                    ));
+                };
+                if let Some(read) = self.human_property_target(actor, property)? {
+                    if float_register >= 0 && float_register < *self.float_count as i32 {
+                        let mut value = if read.max == 0.0 {
+                            0.0
+                        } else {
+                            read.current / read.max * 100.0
+                        };
+                        if property == crate::human_actor::HUMAN_PROPERTY_ENERGY && !read.alive {
+                            value = 0.0;
+                        }
+                        let bank = self.floats.as_mut().ok_or(RuntimeError::Domain(
+                            "float bank unavailable for admitted count",
+                        ))?;
+                        *bank
+                            .get_mut(float_register as usize)
+                            .ok_or(RuntimeError::Domain(
+                                "float destination outside admitted bank",
+                            ))? = value;
+                    }
+                }
+            }
+            102 => {
+                // HUMAN_SETPROPERTY (mafia-re c894500
+                // game/mission/C_program.cpp:4456-4501): a bad actor
+                // register or a non-human advances without effect. The value
+                // is the literal, or the float register when it is in range;
+                // the property becomes that percentage of its maximum. Two
+                // follow-ups have no owner yet, so the command stops before
+                // any store when it would reach them: energy dropping below
+                // 0.01 (the death C_human::Hit) and a human shown on the HUD
+                // (the player's or a wingman's lives indicator).
+                let Some(&HumanPropertyParameter::Set {
+                    actor,
+                    value,
+                    property,
+                }) = self.current_human_property(state)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current setproperty parameter unavailable",
+                    ));
+                };
+                if let Some(read) = self.human_property_target(actor, property)? {
+                    let mut percent = value.value;
+                    if value.register >= 0 && value.register < *self.float_count as i32 {
+                        percent = *self
+                            .floats
+                            .as_ref()
+                            .and_then(|bank| bank.get(value.register as usize))
+                            .ok_or(RuntimeError::Domain("float source outside admitted bank"))?;
+                    }
+                    let stored = percent * 0.01 * read.max;
+                    let energy_after = if property == crate::human_actor::HUMAN_PROPERTY_ENERGY {
+                        stored
+                    } else {
+                        read.energy
+                    };
+                    let dies = read.energy >= 0.01 && energy_after < 0.01;
+                    if dies || read.game_player || read.wingman > -1 {
+                        return Err(RuntimeError::UnsupportedCommand(opcode));
+                    }
+                    let target = self.actor_register(actor).ok_or(RuntimeError::Domain(
+                        "setproperty actor vanished after its read",
+                    ))?;
+                    self.backend
+                        .lookup_world()
+                        .map_err(RuntimeError::Lookup)?
+                        .set_human_property(target, property, stored)
+                        .map_err(RuntimeError::Lookup)?;
+                }
+            }
+            36 | 45 | 68 | 101 | 106 | 122 | 129 | 135 | 136 | 181 | 187 | 234 => {
                 // Remaining MISE01 commands: soundfade (36), recloadfull (45),
                 // loaddifferences (68), compareownerwithex (101),
-                // human_setproperty (102), human_getproperty (103),
                 // human_force_settocar (106), wingman_setindicator (122),
                 // autosavegame (129), policemanager_on/add (135/136),
                 // stream_create (181), stream_fadevol (187), zatmyse (234).

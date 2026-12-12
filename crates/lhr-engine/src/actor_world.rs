@@ -4351,6 +4351,61 @@ impl ActorWorld {
             .ok_or(ActorWorldError::NotHuman)?;
         Ok(Some(human.car()))
     }
+    /// Property read for HUMAN_GETPROPERTY/SETPROPERTY (mafia-re c894500
+    /// game/mission/C_program.cpp:4438-4501). LHR's `properties` bank is the
+    /// native max_properties and `current_properties` the native properties.
+    /// None for a resolved non-human (native type gate). Stale actors
+    /// propagate.
+    pub fn human_property(
+        &self,
+        actor: ActorReferenceId,
+        property: usize,
+    ) -> Result<Option<crate::script_lookup::HumanPropertyRead>, ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Entity | ActorVtable::Player
+        ) {
+            return Ok(None);
+        }
+        let human = self.actors[i]
+            .human
+            .as_ref()
+            .ok_or(ActorWorldError::NotHuman)?;
+        Ok(Some(crate::script_lookup::HumanPropertyRead {
+            current: human.current_properties.float_component(property),
+            max: human.properties.float_component(property),
+            energy: human
+                .current_properties
+                .float_component(crate::human_actor::HUMAN_PROPERTY_ENERGY),
+            alive: self.actors[i].state.alive(),
+            game_player: self.players[0] == Some(actor),
+            wingman: human.wingman(),
+        }))
+    }
+    /// Current-bank store for HUMAN_SETPROPERTY. Non-humans are a host
+    /// defect here: the caller has already passed the type gate.
+    pub fn set_human_property(
+        &mut self,
+        actor: ActorReferenceId,
+        property: usize,
+        value: f32,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Entity | ActorVtable::Player
+        ) {
+            return Err(ActorWorldError::NotHuman);
+        }
+        self.actors[i]
+            .human
+            .as_mut()
+            .ok_or(ActorWorldError::NotHuman)?
+            .current_properties
+            .set_component_bits(property, value.to_bits());
+        Ok(())
+    }
     /// Test/host setter for the human car latch (enter-car AI deferred).
     pub fn set_human_car(
         &mut self,
@@ -10410,6 +10465,32 @@ mod human_owner_tests {
         assert_eq!(w.human_car(pedestrian), Ok(Some(Some(car))));
         w.set_human_car(pedestrian, None).unwrap();
         assert_eq!(w.human_car(pedestrian), Ok(Some(None)));
+    }
+    #[test]
+    fn human_property_reads_max_bank_and_writes_current_bank() {
+        // HUMAN_GETPROPERTY/SETPROPERTY: LHR `properties` is the native
+        // max_properties and `current_properties` the native properties.
+        let mut w = world();
+        let mut heap = Heap::default();
+        w.configure_car_resources(0x1234).unwrap();
+        let car = w.create_actor(4, &mut heap).unwrap().unwrap();
+        let pedestrian = w.create_actor(27, &mut heap).unwrap().unwrap();
+        assert_eq!(w.human_property(car, 1), Ok(None));
+        let before = w.human_property(pedestrian, 1).unwrap().unwrap();
+        // The constructor's maximum energy is 100.0 (0x42c80000).
+        assert_eq!(before.max, 100.0);
+        assert_eq!(before.wingman, -1);
+        assert!(!before.game_player);
+        w.set_human_property(pedestrian, 1, 30.0).unwrap();
+        let after = w.human_property(pedestrian, 1).unwrap().unwrap();
+        assert_eq!(
+            (after.current, after.max, after.energy),
+            (30.0, 100.0, 30.0)
+        );
+        assert_eq!(
+            w.set_human_property(car, 1, 30.0),
+            Err(ActorWorldError::NotHuman)
+        );
     }
     #[test]
     fn car_speed_none_for_non_car_and_zero_latch_for_fresh_car() {

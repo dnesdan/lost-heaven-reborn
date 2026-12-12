@@ -138,6 +138,9 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             | ReleaseDetectorSignal(_)
             | AllocateGetActorsDist
             | ConvertGetActorsDist(_)
+            | AllocateHumanProperty
+            | ConvertHumanProperty(_)
+            | ReleaseHumanProperty(_)
             | ReleaseGetActorsDist(_)
             | AllocateHumanTalk
             | ConvertHumanTalk(_)

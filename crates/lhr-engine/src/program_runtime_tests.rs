@@ -39,6 +39,8 @@ struct FakeEntityWorld {
     human_cars: HashMap<ActorReferenceId, Option<ActorReferenceId>>,
     non_humans: HashSet<ActorReferenceId>,
     fail_human_car: Option<ActorReferenceId>,
+    human_properties: HashMap<(ActorReferenceId, usize), crate::script_lookup::HumanPropertyRead>,
+    property_sets: Vec<(ActorReferenceId, usize, f32)>,
     car_speeds: HashMap<ActorReferenceId, f32>,
     non_cars: HashSet<ActorReferenceId>,
     fail_car: Option<ActorReferenceId>,
@@ -229,6 +231,29 @@ impl LookupWorldBackend for FakeEntityWorld {
             return Ok(Some(*car));
         }
         Err(LookupError::StaleActor(actor))
+    }
+    fn human_property(
+        &self,
+        actor: ActorReferenceId,
+        property: usize,
+    ) -> Result<Option<crate::script_lookup::HumanPropertyRead>, LookupError> {
+        if self.non_humans.contains(&actor) {
+            return Ok(None);
+        }
+        self.human_properties
+            .get(&(actor, property))
+            .copied()
+            .map(Some)
+            .ok_or(LookupError::StaleActor(actor))
+    }
+    fn set_human_property(
+        &mut self,
+        actor: ActorReferenceId,
+        property: usize,
+        value: f32,
+    ) -> Result<(), LookupError> {
+        self.property_sets.push((actor, property, value));
+        Ok(())
     }
     fn car_speed(&self, actor: ActorReferenceId) -> Result<Option<f32>, LookupError> {
         if self.fail_car == Some(actor) {
@@ -3650,6 +3675,222 @@ fn human_getowner_copies_live_car_and_gates_non_humans() {
         .unwrap();
     assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
     p.discard_runtime_host().unwrap();
+}
+
+fn property_program(
+    source: &[u8],
+    memory: &mut Memory,
+    actors: Vec<crate::original_program::RuntimeReferenceSlot<ActorReferenceId>>,
+    floats: Vec<f32>,
+) -> CProgram {
+    let mut p = program(source, memory);
+    let progress = p.init_fresh_runtime(memory).unwrap();
+    assert_eq!((progress.accepted, progress.errors), (1, 0));
+    let fields = &mut p.runtime.as_mut().unwrap().fields;
+    fields.actor_count = actors.len() as u32;
+    fields.actors = Some(actors.into_boxed_slice());
+    fields.float_count = floats.len() as u32;
+    fields.floats = Some(floats.into_boxed_slice());
+    p
+}
+
+fn property_read(current: f32, max: f32) -> crate::script_lookup::HumanPropertyRead {
+    crate::script_lookup::HumanPropertyRead {
+        current,
+        max,
+        energy: current,
+        alive: true,
+        game_player: false,
+        wingman: -1,
+    }
+}
+
+#[test]
+fn human_getproperty_reads_percent_of_maximum() {
+    use crate::original_program::RuntimeReferenceSlot::{Empty, Reference};
+    let human = ActorReferenceId::from_existing(21);
+    let cases: &[(&[u8], crate::script_lookup::HumanPropertyRead, f32)] = &[
+        // 45 of 60 energy is 75 percent.
+        (
+            b"human_getproperty 0,1,Energy",
+            property_read(45.0, 60.0),
+            75.0,
+        ),
+        // A zero maximum reads 0 instead of dividing.
+        (
+            b"human_getproperty 0,1,energy",
+            property_read(5.0, 0.0),
+            0.0,
+        ),
+        // A human that is not alive reads 0 energy.
+        (
+            b"human_getproperty 0,1,Energy",
+            crate::script_lookup::HumanPropertyRead {
+                alive: false,
+                ..property_read(45.0, 60.0)
+            },
+            0.0,
+        ),
+    ];
+    for (source, read, expected) in cases {
+        let mut memory = Memory::default();
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, 1), *read);
+        let mut p = property_program(source, &mut memory, vec![Reference(human)], vec![9.0, 9.0]);
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        let fields = &p.runtime().unwrap().fields;
+        assert_eq!(fields.program_counter(), 1);
+        assert_eq!(fields.floats.as_ref().unwrap()[..], [9.0, *expected]);
+    }
+    // A dead alive latch does not zero other properties.
+    let mut memory = Memory::default();
+    memory.entity_world.human_properties.insert(
+        (human, 7),
+        crate::script_lookup::HumanPropertyRead {
+            alive: false,
+            ..property_read(0.5, 1.0)
+        },
+    );
+    let mut p = property_program(
+        b"human_getproperty 0,0,Speed",
+        &mut memory,
+        vec![Reference(human)],
+        vec![9.0],
+    );
+    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(
+        p.runtime().unwrap().fields.floats.as_ref().unwrap()[0],
+        50.0
+    );
+    // Empty and out-of-range actors, non-humans and a bad float register
+    // advance without a store.
+    for (source, actors) in [
+        (&b"human_getproperty 0,0,Energy"[..], vec![Empty]),
+        (&b"human_getproperty 3,0,Energy"[..], vec![Reference(human)]),
+        (&b"human_getproperty 0,4,Energy"[..], vec![Reference(human)]),
+    ] {
+        let mut memory = Memory::default();
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, 1), property_read(1.0, 1.0));
+        let mut p = property_program(source, &mut memory, actors, vec![9.0]);
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert_eq!(p.runtime().unwrap().fields.floats.as_ref().unwrap()[0], 9.0);
+    }
+    let mut memory = Memory::default();
+    memory.entity_world.non_humans.insert(human);
+    let mut p = property_program(
+        b"human_getproperty 0,0,Energy",
+        &mut memory,
+        vec![Reference(human)],
+        vec![9.0],
+    );
+    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.floats.as_ref().unwrap()[0], 9.0);
+}
+
+#[test]
+fn human_setproperty_stores_percent_of_maximum() {
+    use crate::original_program::RuntimeReferenceSlot::Reference;
+    let human = ActorReferenceId::from_existing(22);
+    // 80 percent of a 200 maximum, in the original single-precision order
+    // (value * .01f * max); the register form reads flt[1].
+    for (source, expected) in [
+        (
+            &b"human_setproperty 0,80,Energy"[..],
+            80.0f32 * 0.01 * 200.0,
+        ),
+        (
+            &b"human_setproperty 0,flt[1],Energy"[..],
+            25.0f32 * 0.01 * 200.0,
+        ),
+        // An out-of-range register keeps the zero literal.
+        (&b"human_setproperty 0,flt[5],Strenght"[..], 0.0),
+    ] {
+        let mut memory = Memory::default();
+        let property = if expected == 0.0 { 0 } else { 1 };
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, property), property_read(100.0, 200.0));
+        let mut p = property_program(source, &mut memory, vec![Reference(human)], vec![0.0, 25.0]);
+        p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+        assert_eq!(
+            memory.entity_world.property_sets,
+            vec![(human, property, expected)]
+        );
+    }
+}
+
+#[test]
+fn human_setproperty_stops_before_unowned_death_and_hud_effects() {
+    use crate::original_program::RuntimeReferenceSlot::Reference;
+    let human = ActorReferenceId::from_existing(23);
+    let cases = [
+        // Energy falling below 0.01 needs the death Hit.
+        (
+            &b"human_setproperty 0,0,Energy"[..],
+            property_read(50.0, 100.0),
+        ),
+        // The player's and a wingman's lives are on the HUD.
+        (
+            &b"human_setproperty 0,90,Energy"[..],
+            crate::script_lookup::HumanPropertyRead {
+                game_player: true,
+                ..property_read(50.0, 100.0)
+            },
+        ),
+        (
+            &b"human_setproperty 0,90,Energy"[..],
+            crate::script_lookup::HumanPropertyRead {
+                wingman: 1,
+                ..property_read(50.0, 100.0)
+            },
+        ),
+    ];
+    for (source, read) in cases {
+        let mut memory = Memory::default();
+        memory
+            .entity_world
+            .human_properties
+            .insert((human, 1), read);
+        let mut p = property_program(source, &mut memory, vec![Reference(human)], vec![]);
+        let result = p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory);
+        assert!(
+            matches!(&result, Err(RuntimeError::Scheduler(m)) if m.contains("UnsupportedCommand(102)")),
+            "{result:?}"
+        );
+        assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
+        assert!(memory.entity_world.property_sets.is_empty());
+    }
+    // An already-dead human can be set to zero again without a Hit.
+    let mut memory = Memory::default();
+    memory.entity_world.human_properties.insert(
+        (human, 1),
+        crate::script_lookup::HumanPropertyRead {
+            energy: 0.0,
+            ..property_read(0.0, 100.0)
+        },
+    );
+    let mut p = property_program(
+        b"human_setproperty 0,0,Energy",
+        &mut memory,
+        vec![Reference(human)],
+        vec![],
+    );
+    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(memory.entity_world.property_sets, vec![(human, 1, 0.0)]);
 }
 
 #[test]

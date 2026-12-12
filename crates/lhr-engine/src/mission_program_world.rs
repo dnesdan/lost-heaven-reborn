@@ -591,6 +591,25 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .human_car(actor)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
+    fn human_property(
+        &self,
+        actor: ActorReferenceId,
+        property: usize,
+    ) -> Result<Option<crate::script_lookup::HumanPropertyRead>, LookupError> {
+        self.world
+            .human_property(actor, property)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
+    fn set_human_property(
+        &mut self,
+        actor: ActorReferenceId,
+        property: usize,
+        value: f32,
+    ) -> Result<(), LookupError> {
+        self.world
+            .set_human_property(actor, property, value)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
     fn car_speed(&self, actor: ActorReferenceId) -> Result<Option<f32>, LookupError> {
         self.world
             .car_speed(actor)

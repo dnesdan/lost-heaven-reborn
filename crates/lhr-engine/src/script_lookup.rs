@@ -53,6 +53,20 @@ pub trait LookupDiagnosticBackend {
 /// explicit diagnostic callback; that callback may change owner or collections,
 /// and subsequent lookup reads observe those changes. Reentrant read callbacks
 /// or concurrent mutation require a separate native-equivalence admission.
+/// What HUMAN_GETPROPERTY and HUMAN_SETPROPERTY read from a human: the
+/// property's current and maximum bank values, the current energy, the
+/// alive latch, whether it is the game's player, and its HUD wingman slot
+/// (-1 for none).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HumanPropertyRead {
+    pub current: f32,
+    pub max: f32,
+    pub energy: f32,
+    pub alive: bool,
+    pub game_player: bool,
+    pub wingman: i32,
+}
+
 pub trait LookupWorldBackend {
     /// Explicit admission for Game.exe's CRT comparator. This locale state is
     /// independent of the LS3DF CRT state used by FrameLookupBackend.
@@ -191,6 +205,29 @@ pub trait LookupWorldBackend {
         actor: ActorReferenceId,
     ) -> Result<Option<Option<ActorReferenceId>>, LookupError> {
         let _ = actor;
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// One property of a PLAYER/ENTITY human for HUMAN_GETPROPERTY and
+    /// HUMAN_SETPROPERTY (mafia-re c894500 game/mission/C_program.cpp
+    /// :4438-4501). None is the native PLAYER/ENTITY type gate; the caller
+    /// advances without effect. The default refuses.
+    fn human_property(
+        &self,
+        actor: ActorReferenceId,
+        property: usize,
+    ) -> Result<Option<HumanPropertyRead>, LookupError> {
+        let _ = (actor, property);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Store into the current property bank of a resolved PLAYER/ENTITY
+    /// human (HUMAN_SETPROPERTY). The default refuses.
+    fn set_human_property(
+        &mut self,
+        actor: ActorReferenceId,
+        property: usize,
+        value: f32,
+    ) -> Result<(), LookupError> {
+        let _ = (actor, property, value);
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// Original C_Vehicle::GetSpeed read (mafia-re 113b5b6
