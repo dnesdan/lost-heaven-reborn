@@ -1,4 +1,5 @@
-//! A one-shot window host for the original-data Freeride startup diagnostic.
+//! A one-shot window host for the original-data startup diagnostics: the
+//! Freeride start and the composed new-game mission start.
 #![forbid(unsafe_code)]
 
 use lhr_engine::{
@@ -63,29 +64,29 @@ pub(super) fn parse_pc24_layout(raw: &str) -> Result<MenuComponentCreateContext,
 }
 
 impl FreerideWindow {
-    fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+    fn new(event_loop: &ActiveEventLoop, title: &str) -> Result<Self, String> {
         let window = Arc::new(
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Freeride startup diagnostic")
+                        .with_title(title)
                         .with_inner_size(PhysicalSize::new(800, 600)),
                 )
-                .map_err(|error| format!("Freeride window: {error}"))?,
+                .map_err(|error| format!("Diagnostic window: {error}"))?,
         );
         let instance = lhr_render::instance();
         let surface = instance
             .create_surface(window.clone())
-            .map_err(|error| format!("Freeride surface: {error}"))?;
+            .map_err(|error| format!("Diagnostic surface: {error}"))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
-        .ok_or("Freeride window has no surface-compatible graphics adapter")?;
+        .ok_or("Diagnostic window has no surface-compatible graphics adapter")?;
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or("Freeride window has no presentation configuration")?;
+            .ok_or("Diagnostic window has no presentation configuration")?;
         let format = config.format.remove_srgb_suffix();
         if !surface.get_capabilities(&adapter).formats.contains(&format) {
             return Err("Canonical Scene requires an unorm presentation target".into());
@@ -156,7 +157,7 @@ impl FreerideWindow {
                 if scheduled {
                     Ok(())
                 } else {
-                    Err("Freeride Init scene frame was not scheduled; no replay".into())
+                    Err("Diagnostic Init scene frame was not scheduled; no replay".into())
                 }
             })
     }
@@ -164,7 +165,7 @@ impl FreerideWindow {
     fn upload_scene(&self, snapshot: &CanonicalSceneSnapshot) -> Result<(), String> {
         let mesh_count = snapshot.scene.meshes.len();
         if snapshot.lighting.len() != mesh_count {
-            return Err("Freeride Init scene has inconsistent mesh lighting".into());
+            return Err("Diagnostic Init scene has inconsistent mesh lighting".into());
         }
         let mut renderer = self.renderer.borrow_mut();
         renderer.replace_meshes(0..self.draw_count.get(), &snapshot.scene.meshes)?;
@@ -180,19 +181,23 @@ impl FreerideWindow {
     }
 }
 
-pub(super) fn run(run: impl FnOnce(&FreerideWindow) -> Result<(), String>) -> Result<(), String> {
-    struct Startup<Run> {
+pub(super) fn run(
+    title: &str,
+    run: impl FnOnce(&FreerideWindow) -> Result<(), String>,
+) -> Result<(), String> {
+    struct Startup<'title, Run> {
+        title: &'title str,
         run: Option<Run>,
         host: Option<FreerideWindow>,
         result: Option<Result<(), String>>,
     }
 
-    impl<Run: FnOnce(&FreerideWindow) -> Result<(), String>> ApplicationHandler for Startup<Run> {
+    impl<Run: FnOnce(&FreerideWindow) -> Result<(), String>> ApplicationHandler for Startup<'_, Run> {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.host.is_some() || self.result.is_some() {
                 return;
             }
-            match FreerideWindow::new(event_loop) {
+            match FreerideWindow::new(event_loop, self.title) {
                 Ok(host) => {
                     host.window.request_redraw();
                     self.host = Some(host);
@@ -235,7 +240,9 @@ pub(super) fn run(run: impl FnOnce(&FreerideWindow) -> Result<(), String>) -> Re
                         None => return,
                     }
                 }
-                WindowEvent::CloseRequested => Err("Freeride window closed before startup".into()),
+                WindowEvent::CloseRequested => {
+                    Err("Diagnostic window closed before startup".into())
+                }
                 _ => return,
             };
             self.result = Some(result);
@@ -243,16 +250,17 @@ pub(super) fn run(run: impl FnOnce(&FreerideWindow) -> Result<(), String>) -> Re
         }
     }
 
-    let event_loop = EventLoop::new().map_err(|error| format!("Freeride event loop: {error}"))?;
+    let event_loop = EventLoop::new().map_err(|error| format!("Diagnostic event loop: {error}"))?;
     let mut startup = Startup {
+        title,
         run: Some(run),
         host: None,
         result: None,
     };
     event_loop
         .run_app(&mut startup)
-        .map_err(|error| format!("Freeride event loop: {error}"))?;
+        .map_err(|error| format!("Diagnostic event loop: {error}"))?;
     startup
         .result
-        .unwrap_or_else(|| Err("Freeride window ended before startup".into()))
+        .unwrap_or_else(|| Err("Diagnostic window ended before startup".into()))
 }

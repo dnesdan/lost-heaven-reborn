@@ -75,7 +75,7 @@ fn menu_navigation(code: KeyCode, shift: bool) -> Option<menu::Navigation> {
 struct Options {
     freeride_start_probe: bool,
     freeride_selection: Option<lhr_engine::game_loadsave_lifecycle::FreerideState>,
-    freeride_window_layout: Option<menu::MenuComponentCreateContext>,
+    probe_window_layout: Option<menu::MenuComponentCreateContext>,
     mission_load_probe: bool,
     probe_model_directories: Vec<String>,
     probe_render_capture: Option<PathBuf>,
@@ -133,7 +133,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     let mut result = Options {
         freeride_start_probe: false,
         freeride_selection: None,
-        freeride_window_layout: None,
+        probe_window_layout: None,
         mission_load_probe: false,
         probe_model_directories: Vec::new(),
         probe_render_capture: None,
@@ -173,11 +173,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 result.freeride_selection = Some(parse_freeride_selection(&args.next().ok_or("Missing Freeride selection")?)?);
             }
             "--probe-window-pc24-layout" => {
-                if result.freeride_window_layout.is_some() {
+                if result.probe_window_layout.is_some() {
                     return Err("--probe-window-pc24-layout may be supplied only once".into());
                 }
                 let layout = args.next().ok_or("Missing window layout")?;
-                result.freeride_window_layout = Some(freeride_window::parse_pc24_layout(&layout)?);
+                result.probe_window_layout = Some(freeride_window::parse_pc24_layout(&layout)?);
             }
             "--mission-load-probe" => result.mission_load_probe = true,
             "--probe-model-dir" => result.probe_model_directories.push(args.next().ok_or("Missing probe model directory")?),
@@ -221,7 +221,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "Usage: lhr-engine [--synthetic | --root DIRECTORY [--model RELATIVE_4DS [--animation RELATIVE_5DS] | --mission NAME]] ",
                 "[--car-driving | --car-inspection [--steer VALUE [--steer-steps N]]] [--textures RELATIVE_DIRECTORY] [--headless --capture PNG [--animation-steps N]] [--frames N] [--linear]. ",
                 "--lab requires --features engine-lab and a native window. It opens scenes/models, environment previews, camera and model tools, presets and actual driving input. F1 panel, F2 pause, F3 16 ms step, F4 reload. --synthetic --lab starts the public gallery; --root may also supply its asset browser. --lab-scene gallery|courtyard|primitives|lights selects a public --synthetic scene, including headless captures. --lab-preset FILE.lhr-lab loads presentation settings for --lab or --headless. --capture omits the Lab overlay. ",
-                "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [--probe-render-capture PNG] [--probe-refuse-loading-present N] runs the shared CPU load-session diagnostic without a window. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
+                "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [[--probe-render-capture PNG] [--probe-refuse-loading-present N] | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] runs the shared load-session diagnostic. The window presents the Open and Init loading frames and the reached Init Scene on one swapchain, then stops at the first unowned step; it is not playable. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
@@ -239,8 +239,14 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     if result.freeride_selection.is_some() && !result.freeride_start_probe {
         return Err("--freeride-selection requires --freeride-start-probe".into());
     }
-    if result.freeride_window_layout.is_some() && !result.freeride_start_probe {
-        return Err("--probe-window-pc24-layout requires --freeride-start-probe".into());
+    if result.probe_window_layout.is_some()
+        && !result.freeride_start_probe
+        && !result.mission_load_probe
+    {
+        return Err(
+            "--probe-window-pc24-layout requires --freeride-start-probe or --mission-load-probe"
+                .into(),
+        );
     }
     if result.freeride_start_probe {
         for option in &provided_options {
@@ -261,7 +267,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         if result.root.is_none() {
             return Err("--freeride-start-probe requires --root".into());
         }
-        if result.freeride_window_layout.is_some() && result.probe_render_capture.is_some() {
+        if result.probe_window_layout.is_some() && result.probe_render_capture.is_some() {
             return Err("--probe-window-pc24-layout excludes --probe-render-capture".into());
         }
         mission_load_probe::validate_inputs("freeride", &result.probe_model_directories)?;
@@ -277,6 +283,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                     | "--probe-model-dir"
                     | "--probe-render-capture"
                     | "--probe-refuse-loading-present"
+                    | "--probe-window-pc24-layout"
             ) {
                 return Err(format!(
                     "{option} is not used by --mission-load-probe; omit it"
@@ -285,6 +292,12 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         }
         if result.root.is_none() || result.mission.is_none() {
             return Err("--mission-load-probe requires --root and --mission".into());
+        }
+        if result.probe_window_layout.is_some()
+            && (result.probe_render_capture.is_some()
+                || result.probe_refuse_loading_present.is_some())
+        {
+            return Err("--probe-window-pc24-layout excludes --probe-render-capture and --probe-refuse-loading-present".into());
         }
         mission_load_probe::validate_inputs(
             result.mission.as_deref().unwrap(),
@@ -2831,8 +2844,8 @@ fn run() -> Result<(), String> {
             .root
             .as_deref()
             .ok_or("Freeride probe needs --root")?;
-        if let Some(layout) = options.freeride_window_layout {
-            return freeride_window::run(|host| {
+        if let Some(layout) = options.probe_window_layout {
+            return freeride_window::run("Freeride startup diagnostic", |host| {
                 mission_load_probe::run_freeride_start(
                     root,
                     &options.probe_model_directories,
@@ -2852,12 +2865,27 @@ fn run() -> Result<(), String> {
         );
     }
     if options.mission_load_probe {
+        let root = options.root.as_deref().unwrap();
+        let mission = options.mission.as_deref().unwrap();
+        if let Some(layout) = options.probe_window_layout {
+            return freeride_window::run("Mission start diagnostic", |host| {
+                mission_load_probe::run(
+                    root,
+                    mission,
+                    &options.probe_model_directories,
+                    None,
+                    None,
+                    Some((host, layout)),
+                )
+            });
+        }
         return mission_load_probe::run(
-            options.root.as_deref().unwrap(),
-            options.mission.as_deref().unwrap(),
+            root,
+            mission,
             &options.probe_model_directories,
             options.probe_render_capture.as_deref(),
             options.probe_refuse_loading_present,
+            None,
         );
     }
     // These optional startup files are read once, before any Scene/source owner.
@@ -3817,16 +3845,16 @@ mod mission_probe_option_tests {
     }
 
     #[test]
-    fn freeride_window_layout_is_explicit_and_excludes_capture() {
+    fn probe_window_layout_is_explicit_and_excludes_capture() {
         let base = [
             "--freeride-start-probe",
             "--root",
             "/synthetic-installation",
         ];
-        assert!(parse(&base).unwrap().freeride_window_layout.is_none());
+        assert!(parse(&base).unwrap().probe_window_layout.is_none());
         let mut valid = base.to_vec();
         valid.extend(["--probe-window-pc24-layout", "1.25,0.75,-2.5"]);
-        let layout = parse(&valid).unwrap().freeride_window_layout.unwrap();
+        let layout = parse(&valid).unwrap().probe_window_layout.unwrap();
         assert_eq!(layout.screen_scale, [1.25, 0.75]);
         assert_eq!(layout.left_margin_x, -2.5);
         assert_eq!(layout.precision, menu::MenuComponentPrecision::Pc24Nearest);
@@ -3846,6 +3874,30 @@ mod mission_probe_option_tests {
             args.extend(additional);
             assert!(parse(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn mission_probe_window_excludes_capture_and_refusal() {
+        let base = [
+            "--mission-load-probe",
+            "--root",
+            "/synthetic-installation",
+            "--mission",
+            "mise01",
+            "--probe-window-pc24-layout",
+            "1,1,0",
+        ];
+        let layout = parse(&base).unwrap().probe_window_layout.unwrap();
+        assert_eq!(layout.screen_scale, [1.0, 1.0]);
+        for additional in [
+            ["--probe-render-capture", "frame.png"],
+            ["--probe-refuse-loading-present", "0"],
+        ] {
+            let mut args = base.to_vec();
+            args.extend(additional);
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["--probe-window-pc24-layout", "1,1,0"]).is_err());
     }
 
     #[test]

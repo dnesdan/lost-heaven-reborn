@@ -845,13 +845,30 @@ pub fn run(
     model_directories: &[String],
     capture: Option<&Path>,
     refuse_loading_present: Option<usize>,
+    window: Option<(
+        &crate::freeride_window::FreerideWindow,
+        lhr_engine::menu::MenuComponentCreateContext,
+    )>,
 ) -> Result<(), String> {
     // Keep this validation at the command boundary even if a future caller
     // bypasses the main option parser. Mission paths cannot escape their root.
     validate_inputs(mission, model_directories)?;
+    if window.is_some() && (capture.is_some() || refuse_loading_present.is_some()) {
+        return Err(
+            "Mission probe window excludes the GPU capture and the loading-present refusal".into(),
+        );
+    }
+    let target = window.map_or(PROBE_RENDER_SIZE, |(host, _)| host.target());
+    let size = match target.map(i32::try_from) {
+        [Ok(width), Ok(height)] => [width, height],
+        _ => return Err("Mission probe presentation extent exceeds the Scene range".into()),
+    };
     let installation = lhr_assets::Installation::open(root).map_err(|error| error.to_string())?;
     let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
         .map_err(|error| format!("Mission probe initialization failed: {error:?}"))?;
+    if let Some((_, layout)) = window {
+        session.configure_loading_menu_layout(layout)?;
+    }
     // The `mafiaIndicators` global exists before any mission natively; the
     // probe constructs it with the host's local wall clock (GetLocalTime's
     // stand-in, daylight saving included) before the first Open.
@@ -896,8 +913,8 @@ pub fn run(
         .map(|path| path.as_bytes())
         .collect();
     let mut screen = InspectionScreen {
-        size: PROBE_SIZE,
-        viewport: [0, 0, PROBE_SIZE[0], PROBE_SIZE[1]],
+        size,
+        viewport: [0, 0, size[0], size[1]],
     };
     // Mission start on a fresh session (Main.cpp:385-396; the intro leg
     // Main.cpp:373-384 is not composed): outer Close, the single ordered
@@ -905,20 +922,56 @@ pub fn run(
     // SaveGameNewGame and game->Init, stopping at the first unavailable owner.
     // A requested GPU capture runs at the composed Init's reached render
     // boundary, after the live audio mute; it is never retried elsewhere.
-    let mut render = ProbeOpenRender {
-        refuse_loading_present,
-        ..ProbeOpenRender::default()
+    let mut render = FreerideOpenDevice {
+        diagnostic: ProbeOpenRender {
+            refuse_loading_present,
+            ..ProbeOpenRender::default()
+        },
+        window: window.map(|(host, _)| host),
     };
     let mut new_mission = NewMissionAttempt::default();
     let mut init_capture = None;
     let mut init_loading_presents: Vec<f32> = Vec::new();
+    let mut init_scene_presents = 0;
+    let mut window_present_error = None;
     let mut sequence = lhr_engine::scene_render::SceneSnapshotSequence::default();
     let request = NewMissionRequest {
         mission,
         model_directories: &directories,
         projection: PROBE_PROJECTION,
     };
-    let new_mission_result = if let Some(path) = capture {
+    let new_mission_result = if let Some((host, _)) = window {
+        // The window presents the reached Init scene and every later
+        // loading frame on the swapchain Open's loading screen used.
+        session.start_new_game_mission_presented(
+            &mut new_mission,
+            request,
+            &mut screen,
+            &mut render,
+            target,
+            &mut sequence,
+            |frame| {
+                let bar = match &frame {
+                    PresentedFrame::Scene(_) => None,
+                    PresentedFrame::LoadingScreen(frame) => {
+                        Some(frame.raw_progress().inspect_err(|error| {
+                            window_present_error = Some(error.clone());
+                        })?)
+                    }
+                };
+                // Count only presents the host scheduled; a failed present
+                // is reported and stops the start without replay.
+                host.present_init(frame).inspect_err(|error| {
+                    window_present_error = Some(error.clone());
+                })?;
+                match bar {
+                    None => init_scene_presents += 1,
+                    Some(bar) => init_loading_presents.push(bar),
+                }
+                Ok(())
+            },
+        )
+    } else if let Some(path) = capture {
         session.start_new_game_mission_presented(
             &mut new_mission,
             request,
@@ -960,7 +1013,7 @@ pub fn run(
         "World input: {world_input}; scene2 input: {scene2_path}"
     )
     .unwrap();
-    writeln!(report, "Host profile: 800x600, full viewport; projection mode=0, screen flag=false; requested headless Rust PCM backend; initial PC24 precision=false").unwrap();
+    writeln!(report, "Host profile: {}x{}, full viewport; projection mode=0, screen flag=false; requested headless Rust PCM backend; initial PC24 precision=false", size[0], size[1]).unwrap();
     writeln!(
         report,
         "Sound cache AddDir input: Sounds (stored as Sounds\\); model cache AddDir inputs in order: {model_directories:?}"
@@ -977,7 +1030,7 @@ pub fn run(
         new_mission.open_result(),
         new_mission.open().last(),
         new_mission.open().reached().len(),
-        render.calls,
+        render.diagnostic.calls,
         session.open_cache_progress(),
         session.open_restore_volume(),
         session.open_mission_opened()
@@ -986,10 +1039,10 @@ pub fn run(
     let loading_screen = session.load_save_progress().progress.as_ref();
     writeln!(
         report,
-        "Loading screen (cbLoadScene 0x5bcc10 over scene->Open): Open presents={} STEP SetState calls={} last Open bar={:?}; callback last_bit={} own screen={}; mafiaLoadSave.progress components={:?} bar={:?} mission picture={:?}; Init presents bars={:?} (headless: counted, not drawn)",
-        render.loading_presents,
-        render.alpha_blend_states,
-        render.last_loading_bar,
+        "Loading screen (cbLoadScene 0x5bcc10 over scene->Open): Open presents={} STEP SetState calls={} last Open bar={:?}; callback last_bit={} own screen={}; mafiaLoadSave.progress components={:?} bar={:?} mission picture={:?}; Init presents bars={:?} ({})",
+        render.diagnostic.loading_presents,
+        render.diagnostic.alpha_blend_states,
+        render.diagnostic.last_loading_bar,
         session.load_scene_callback().last_bit(),
         session.load_scene_callback().menu_progress().is_some(),
         loading_screen.map(|screen| screen.component_count()),
@@ -997,20 +1050,28 @@ pub fn run(
         loading_screen.map(|screen| screen.staged_mission_picture().map(|staged| {
             staged.map(|picture| picture.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
         })),
-        init_loading_presents
+        init_loading_presents,
+        if window.is_some() {
+            "drawn in the window; the window does not record the Open bar"
+        } else {
+            "headless: counted, not drawn"
+        }
     )
     .unwrap();
-    if let Some(index) = render.refuse_loading_present {
+    if let Some(index) = render.diagnostic.refuse_loading_present {
         writeln!(
             report,
             "Diagnostic loading-present refusal: requested index {index}, {}",
-            if render.refused_loading_present {
+            if render.diagnostic.refused_loading_present {
                 "reached"
             } else {
                 "not reached (normal load)"
             }
         )
         .unwrap();
+    }
+    if let Some((_, layout)) = window {
+        writeln!(report, "Window diagnostic layout: {layout:?}; no active menu cursor. Windowed presents: Open loading={}; Init scene={init_scene_presents}; Init loading={}. Open's camera-less 3D Render stays diagnostic; no displayed-frame or native numeric parity claimed.", render.diagnostic.loading_presents, init_loading_presents.len()).unwrap();
     }
     let new_mission_status = match &new_mission_result {
         Ok(result) => format!("{result:?}"),
@@ -1279,7 +1340,7 @@ pub fn run(
     // Requested GPU work already ran at the reached Init render boundary; do
     // not retry a failed presentation or bypass an earlier Init failure here.
     if load.is_ok() {
-        match session.snapshot_loaded_scene(PROBE_RENDER_SIZE, &mut sequence) {
+        match session.snapshot_loaded_scene(target, &mut sequence) {
             Ok(snapshot) => {
                 writeln!(
                     report,
@@ -1311,6 +1372,14 @@ pub fn run(
                     .into(),
             )
         })
+    } else if window.is_some() {
+        match window_present_error {
+            Some(error) => Err(format!("windowed presentation stopped: {error}")),
+            None if init_scene_presents == 0 => {
+                Err("the windowed start did not reach the Init scene; see its first failure".into())
+            }
+            None => Ok(()),
+        }
     } else {
         Ok(())
     };

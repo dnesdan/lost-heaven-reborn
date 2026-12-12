@@ -245,7 +245,8 @@ original-input parity or controller/aim-assist claim.
 The optional Engine Lab needs the `engine-lab` feature and a window;
 F1 toggles its panel, F2 pauses,
 F3 steps and F4 reloads. It is disabled in the default build. The CPU
-`--mission-load-probe` runs before the window/audio device path and does not
+`--mission-load-probe` runs before the window/audio device path (unless
+`--probe-window-pc24-layout` opens its own diagnostic window) and does not
 execute gameplay. Pass `--probe-model-dir Models` explicitly for model intake;
 its intentional default is an empty directory list, so a run without that
 argument proves no model geometry.
@@ -331,8 +332,15 @@ the start reaches it, otherwise of the independent ordered Init inspection,
 after the live audio mute. A failed
 or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
-the fresh-profile keyboard/mouse path described above reaches `BloodAndFramePools`,
-not completed GameInit. Store captures outside the source tree;
+the probe now loads the startup definition tables before Open, so MISE01
+passes `LoadMaterials` and stops at `CarTables` `LoadParticles` (23 particle
+definitions, emitter creation not connected), not completed GameInit.
+`--probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN` instead hosts the
+same composed start in the one-shot diagnostic window described for Freeride;
+it excludes the capture and the loading-present refusal and is not playable.
+The windowed probe exits with an error when a present fails or the start never
+presents the Init scene; the separate ordered Init inspection stays headless.
+Store captures outside the source tree;
 the source textures and original game data are not redistributable.
 
 Historically at engine `041eed8`, INTRO's CPU probe completed source loading and
