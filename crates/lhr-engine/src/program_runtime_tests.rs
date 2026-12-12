@@ -1947,6 +1947,20 @@ fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
     }
 }
 #[test]
+fn policemanager_add_hands_the_decision_to_the_game_owner() {
+    let mut memory = Memory::default();
+    let mut p = program(b"policemanager_add \"Paulie\"", &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!((progress.accepted, progress.errors), (1, 0));
+    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert!(memory
+        .events
+        .iter()
+        .any(|event| event.0 == RuntimeEffect::PoliceManagerAdd));
+}
+#[test]
 fn unimplemented_mission_flow_refuses_execution_without_advancing() {
     let cases: &[(&[u8], u32)] = &[
         (b"endofmission 1,2", 37),

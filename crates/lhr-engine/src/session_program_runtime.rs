@@ -16,6 +16,7 @@ use crate::program_parameters::ScalarParameter;
 pub struct SessionProgramEffects<'a> {
     game: &'a mut GameInlineState,
     lights: crate::mission_effects::SessionLightGraph,
+    police: &'a crate::police_state::PoliceGameInitState,
 }
 
 /// Snapshot one scene's light-relevant words for a program-effects owner.
@@ -101,6 +102,15 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             MissionObjectivesClear => self.game.mission_objectives_clear(),
             IntroSubtitleAdd(first, second) => self.game.mission_intro_subtitle_add(first, second),
             SubtitleAdd(id) => self.game.mission_subtitle_add(id),
+            PoliceManagerAdd => {
+                // AddPerson and DriveCar return at once on an inactive
+                // manager, so the name lookup has nothing to hand over.
+                if self.police.active() {
+                    return Err(
+                        "active police manager: POLICEMANAGER_ADD person registry not wired".into(),
+                    );
+                }
+            }
             // Exhaustive storage-only list: adding another gameplay effect
             // requires an explicit owner decision here at compile time.
             AllocateWorkingSource(_)
@@ -432,6 +442,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
+                    police: &session.police_init,
                 };
                 operation(
                     &mut session.loader.as_mut().unwrap().content.actors.world,
@@ -479,6 +490,7 @@ impl MissionLoadSession {
                     .global_program_game_init(&mut SessionProgramEffects {
                         game: &mut session.game_inline,
                         lights,
+                        police: &session.police_init,
                     })
             },
         )
@@ -515,6 +527,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
+                    police: &session.police_init,
                 };
                 session
                     .loader
@@ -574,6 +587,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
+                    police: &session.police_init,
                 };
                 session
                     .loader

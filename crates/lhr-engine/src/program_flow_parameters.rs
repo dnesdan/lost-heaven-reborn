@@ -1,4 +1,5 @@
-//! Owned flow and quoted-name parameter payloads (opcodes 0, 1, 2, 4, 8, 9, 35, 317).
+//! Owned flow and quoted-name parameter payloads (opcodes 0, 1, 2, 4, 8, 9, 35,
+//! 317, and the other quoted-name commands 44, 45, 48, 67, 68, 136, 137).
 //!
 //! Reference: Marvisak/mafia-re d0fbd6d, game/mission/C_program.cpp,
 //! DecodeParams CMD_LABEL/GOTO/GOSUB/WAIT/LET/IF arms with the DecodeOperand,
@@ -122,6 +123,11 @@ pub enum FlowParameter {
     Label(Box<[u8]>),
     CallSubroutine(Option<Box<[u8]>>),
     TrafficSectorSound(Option<Box<[u8]>>),
+    /// The other members of the same DecodeParams arm (mafia-re c894500
+    /// game/mission/C_program.cpp:1357-1371): RECLOAD 44, RECLOADFULL 45,
+    /// LOADCOLLTREE 48, PRELOADMODEL 67, LOADDIFFERENCES 68,
+    /// POLICEMANAGER_ADD 136 and POLICEMANAGER_DEL 137.
+    QuotedName(Option<Box<[u8]>>),
     Goto(GotoParameter),
     Wait(FlowOperand),
     Let(LetParameter),
@@ -352,7 +358,7 @@ impl FlowParameterSlot {
                 )));
                 Ok(true)
             }
-            35 | 317 => {
+            35 | 317 | 44 | 45 | 48 | 67 | 68 | 136 | 137 => {
                 if parameters.count != 1 {
                     return Ok(false);
                 }
@@ -362,10 +368,10 @@ impl FlowParameterSlot {
                 {
                     return Err(FlowDecodeError::NullAllocation);
                 }
-                let quoted_name = if opcode == 35 {
-                    FlowParameter::CallSubroutine
-                } else {
-                    FlowParameter::TrafficSectorSound
+                let quoted_name = match opcode {
+                    35 => FlowParameter::CallSubroutine,
+                    317 => FlowParameter::TrafficSectorSound,
+                    _ => FlowParameter::QuotedName,
                 };
                 let parameter = self.parameter.insert(Box::new(quoted_name(None)));
                 let (start, end) = token_range(source, &parameters, 0);
@@ -549,7 +555,10 @@ impl FlowParameterSlot {
 /// Parameter-layout admission only; these opcodes do not become executable by
 /// decoding. Opcode 10 (RND) already decodes through the pair arm.
 pub fn supports_flow_opcode(opcode: u32) -> bool {
-    matches!(opcode, 0 | 1 | 2 | 4 | 8 | 9 | 35 | 317)
+    matches!(
+        opcode,
+        0 | 1 | 2 | 4 | 8 | 9 | 35 | 44 | 45 | 48 | 67 | 68 | 136 | 137 | 317
+    )
 }
 
 #[cfg(test)]
@@ -598,9 +607,33 @@ mod tests {
             }
             assert!(owners <= 1, "opcode {opcode} claimed twice");
         }
-        for opcode in [0u32, 1, 2, 4, 8, 9, 35, 317] {
+        for opcode in [0u32, 1, 2, 4, 8, 9, 35, 44, 45, 48, 67, 68, 136, 137, 317] {
             assert!(supports_flow_opcode(opcode));
             assert!(!crate::original_program::supports_remaining_opcode(opcode));
+        }
+    }
+
+    #[test]
+    fn shared_quoted_name_arm_decodes_police_and_record_names() {
+        for opcode in [44u32, 45, 48, 67, 68, 136, 137] {
+            let mut source = b" \"TommyTAXIDRIVER\" \0".to_vec();
+            let mut slot = FlowParameterSlot::default();
+            assert_eq!(
+                slot.decode(opcode, &mut source, &mut AsciiFlowParameterBackend),
+                Ok(true)
+            );
+            assert_eq!(
+                slot.parameter(),
+                Some(&FlowParameter::QuotedName(Some(
+                    b"TommyTAXIDRIVER"[..].into()
+                )))
+            );
+            let mut source = b"a,b\0".to_vec();
+            let mut slot = FlowParameterSlot::default();
+            assert_eq!(
+                slot.decode(opcode, &mut source, &mut AsciiFlowParameterBackend),
+                Ok(false)
+            );
         }
     }
 

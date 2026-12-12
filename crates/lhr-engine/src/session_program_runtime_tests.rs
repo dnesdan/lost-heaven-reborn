@@ -139,6 +139,31 @@ fn owned_program_updates_live_game_flags_and_resolves_the_retained_actor() {
 }
 
 #[test]
+fn policemanager_add_follows_the_live_manager_activity() {
+    let source =
+        b"commandblock 1\npolicemanager_add \"nobody\"\ngame_nightmission 1\ncommandblock 0";
+    // Inactive: AddPerson and DriveCar return at once, the script goes on.
+    let owner = fixture(source);
+    let mut session = owner.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    assert!(!session.police_init().active());
+    run(&mut session).unwrap();
+    assert!(session.game_state().night_mission());
+    finish(&mut session);
+    // Active: the person registry is not wired, so the script stops there.
+    let owner = fixture(source);
+    let mut session = owner.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    assert!(session.police_init.apply_set_active(true, 0, false));
+    let error = run(&mut session).unwrap_err();
+    assert!(format!("{error:?}").contains("POLICEMANAGER_ADD person registry not wired"));
+    assert!(!session.game_state().night_mission());
+    finish(&mut session);
+}
+
+#[test]
 fn missing_game_owners_stop_at_the_reached_effect_and_keep_the_prefix() {
     let (unsupported, detail) = (
         "setcitytrafficvisible 1",

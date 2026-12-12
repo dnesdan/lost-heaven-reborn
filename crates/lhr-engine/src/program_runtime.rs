@@ -972,6 +972,8 @@ pub enum RuntimeEffect {
     AllocateGetActorsDist,
     ConvertGetActorsDist(usize),
     ReleaseGetActorsDist(u32),
+    /// POLICEMANAGER_ADD: the game's police manager takes the named human.
+    PoliceManagerAdd,
     AllocateHumanProperty,
     ConvertHumanProperty(usize),
     ReleaseHumanProperty(u32),
@@ -4537,11 +4539,27 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .map_err(RuntimeError::Lookup)?;
                 }
             }
-            36 | 45 | 68 | 101 | 106 | 122 | 129 | 135 | 136 | 181 | 187 | 234 => {
+            136 => {
+                // POLICEMANAGER_ADD (mafia-re c894500
+                // game/mission/C_program.cpp:5060-5078): find the mission
+                // human by frame name, then C_shvestky::AddPerson (GAME
+                // 0x49c7e0) and DriveCar (0x49cbb0), which both return at
+                // once while the manager is inactive. The game owner decides.
+                if !matches!(
+                    self.flow_payload(state)?,
+                    FlowParameter::QuotedName(Some(_))
+                ) {
+                    return Err(RuntimeError::Domain(
+                        "current policemanager_add name unavailable",
+                    ));
+                }
+                self.effect(state, RuntimeEffect::PoliceManagerAdd)?;
+            }
+            36 | 45 | 68 | 101 | 106 | 122 | 129 | 135 | 181 | 187 | 234 => {
                 // Remaining MISE01 commands: soundfade (36), recloadfull (45),
                 // loaddifferences (68), compareownerwithex (101),
                 // human_force_settocar (106), wingman_setindicator (122),
-                // autosavegame (129), policemanager_on/add (135/136),
+                // autosavegame (129), policemanager_on (135),
                 // stream_create (181), stream_fadevol (187), zatmyse (234).
                 // Their parameters decode, but their owners (car, player,
                 // police, streams) are not reconstructed, so execution stops
