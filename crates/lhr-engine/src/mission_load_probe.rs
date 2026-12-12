@@ -12,7 +12,7 @@ use lhr_engine::{
     },
     mission_load_session::{DetectorScheduleFrontier, MissionLoadCause, MissionLoadSession},
     mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionRunError},
-    mission_open_order::{OpenAttempt, OpenResult},
+    mission_open_order::OpenResult,
     mission_world_completeness,
     model_loading::{ModelArena, ModelError},
     native_precision::Pc24PrecisionState,
@@ -412,78 +412,6 @@ pub fn mission_text_lines(
         lines.push("Mission text: no staged objectives or subtitles".into());
     }
     lines
-}
-
-/// Run the real mission script preamble (load, GameInit prefix, GameInitStart
-/// plus bounded scheduling) and return the staged mission objectives and
-/// subtitles the scripts actually produced, with a one-line scheduling note.
-/// Scheduling may stop at the known STUB frontiers (recorded in the note);
-/// that never masks the staged content, which is read regardless. The
-/// session is terminally disposed before returning, so no owners leak to
-/// the caller. Used to gate playable-slice completion on actual script
-/// output instead of geometry alone.
-pub fn staged_script_content(
-    root: &Path,
-    mission: &str,
-) -> Result<
-    (
-        Vec<u32>,
-        Vec<lhr_engine::game_housekeeping::StagedSubtitle>,
-        String,
-    ),
-    String,
-> {
-    validate_inputs(mission, &[])?;
-    let installation = lhr_assets::Installation::open(root).map_err(|error| error.to_string())?;
-    let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
-        .map_err(|error| format!("Mission probe initialization failed: {error:?}"))?;
-    // Open's loading screen reads mafiaIndicators.GetLanguage (GM_Menu::
-    // CreateCompsByDef), so the global exists before Open as natively.
-    let clock = crate::host_local_time::local_timer_clock()
-        .map_err(|error| format!("Mission probe HUD clock: {error}"))?;
-    session.install_indicators(lhr_engine::indicators::IndicatorsState::constructed(clock))?;
-    let mut screen = InspectionScreen {
-        size: PROBE_SIZE,
-        viewport: [0, 0, PROBE_SIZE[0], PROBE_SIZE[1]],
-    };
-    let opened = session
-        .open_source_in_order(
-            &mut OpenAttempt::default(),
-            mission,
-            // Script staging never runs the ordered Init driver (its
-            // `_show_progress_`), so no loading screen; Main.cpp:387 passes
-            // true once that driver is wired here.
-            false,
-            &[],
-            PROBE_PROJECTION,
-            &mut screen,
-            &mut ProbeOpenRender::default(),
-        )
-        .map_err(|error| format!("{error:?}"))?;
-    if opened != OpenResult::Opened {
-        return Err(format!("C_mission::Open returned {opened:?}"));
-    }
-    session
-        .run_game_init_prefix()
-        .map_err(|error| format!("{error:?}"))?;
-    let scripts = run_game_init_scripts(&mut session)?;
-    let schedule = &scripts.schedule;
-    let note = match &schedule.error {
-        None => format!(
-            "ticks={} entity_ticks={} detector_ticks={}",
-            schedule.ticks_run, schedule.entity_ticks, schedule.detector_ticks
-        ),
-        Some(detail) => format!("stopped: {detail} after ticks={}", schedule.ticks_run),
-    };
-    let objectives = session.game_state().objectives().to_vec();
-    let subtitles = session.game_state().subtitles().to_vec();
-    session
-        .discard_terminal()
-        .map_err(|error| format!("terminal disposal: {error:?}"))?;
-    if let Some(failure) = session.discard_failure() {
-        return Err(format!("terminal disposal: {failure:?}"));
-    }
-    Ok((objectives, subtitles, note))
 }
 
 /// What `ProfileLoad` (GAME 0x6057f0) would find: it opens the relative
@@ -1757,14 +1685,6 @@ mod probe_text_tests {
         let flat = flat_probe_text(&long);
         assert!(flat.len() < long.len());
         assert!(flat.ends_with("[truncated]"));
-    }
-    #[test]
-    fn staged_script_content_rejects_bad_mission_without_touching_data() {
-        assert!(staged_script_content(Path::new("nonexistent-probe-root"), "../bad").is_err());
-    }
-    #[test]
-    fn staged_script_content_reports_missing_root() {
-        assert!(staged_script_content(Path::new("nonexistent-probe-root"), "mise01").is_err());
     }
     #[test]
     fn profile_intake_finds_only_numbered_profile_files() {

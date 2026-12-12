@@ -5,38 +5,25 @@ An independent Rust reimplementation of *Mafia: The City of Lost Heaven*
 first mission from the original menu through completion. The campaign is not
 playable; all six first-mission gates remain open.
 
-Current state: MISE01 intake loads 3,183 scene objects, 293 actors, 39
-scripts, the 13,857-node navigation graph and the 229-node road network
-with zero retained owners after disposal. Mission execution, GameInit and
-playable control remain open. See [coverage](COVERAGE.md),
-[goals](docs/GOALS.md) and [progress](docs/PROGRESS.md); history lives in
-`git log` on `rust-engine`. Watch the current state in motion (60 s, with
-in-game audio): [menu, intro, on-foot walk and driving](docs/mise01-current-state.mp4).
+## Status
 
-Current priority is the **actual original Freeride** map and lifecycle.
-`--freeride-start-probe` follows its own startup order, not the campaign or
-standalone driving harness. A headless run on the original installation completes
-source Open and collision loading, creates the actual player/car actors and named
-model roots. Startup now reads the actual car/player index tables. Without an
-explicit selection it stops before GetCarModel; a diagnostic StoreA/StoreB input
-can exercise the real database lookup and car cache Open, not a replacement car.
-The native Freeride menu is not reconstructed. Setup now uses the actual Scene
-lookup, literal `emeth_1` fallback, placement and scene model ownership, followed
-by the existing car/player initialization, Tommy cache and AddActor owners.
-Synthetic fixtures and original assets with diagnostic selection `1,0,1,1,1,1`
-complete Setup and enter common Init. The actual car and Tommy cache Opens and
-both actor Init calls succeed on that original-data run. LS3DF's initial-C-locale
-byte-name comparison now admits high bytes without decoding or renaming assets;
-embedded NUL and unsupported locale paths remain errors. The default headless
-Init stops at its unavailable Scene render; optional `--probe-render-capture`
-uses the existing GPU presentation bridge at that reached call. On the original
-installation this now renders the retained Scene and stops at PlayerNavi's
-loading-menu Draw/Present, which is not synthesized. Roof-off still stops explicitly.
-Terminal disposal releases the represented mission owners in these successful
-intake runs; interrupted cache teardown can stop explicitly after a released prefix.
-This is not playable Freeride or original-runtime parity;
-player/car coupling, GameInit, city dynamics and the game loop remain open.
-See [startup diagnostics](docs/RUNNING.md#original-freeride-startup-diagnostic).
+- **Runs today:** the original main menu (New Game and Exit only), static
+  scene inspection of any mission, and `--car-driving`, which drives a car
+  with the reconstructed vehicle physics through the static MISE01 city
+  (no traffic, no scripts, pedestrians unanimated).
+- **Loads but does not play:** MISE01 intake loads 3,183 scene objects,
+  293 actors, 39 scripts, the navigation and road graphs, runs GameInit's
+  prefix and the GameInitStart scripts, and disposes every owner. This
+  happens only in headless probes; the windowed game does not run it yet.
+- **Host stand-ins, not original gameplay:** the MISE01 walk, the 8 s
+  intro timer and "drive 150 m to complete" in the windowed menu path.
+- **Freeride:** `--freeride-start-probe` reaches the original Setup and
+  common Init with an explicit diagnostic car selection, then stops; it is
+  not playable.
+- **Next:** one interactive runtime spine (GameLoopSingle, mission
+  Open/Tick/Close, game Init/Tick, script VM and actor ticks) shared by
+  MISE01 and Freeride. See [goals](docs/GOALS.md), [coverage](COVERAGE.md)
+  and [running](docs/RUNNING.md); history lives in `git log`.
 
 <!-- rewrite-progress:start -->
 ## Rewrite progress
@@ -79,12 +66,13 @@ obtained original PC installation as the asset root.
 ```
 
 Driving: W/S accelerate/brake, A/D steer, Space handbrake, R reload.
-Inspection: arrows and W/S move the camera. Menu New Game and `--mission mise01`
-open the MISE01 scene with on-foot walking (WASD, Shift runs, arrows orbit,
-R/F zoom, C plays the intro cutscene stand-in, Enter skips it, E boards the
-staged taxi and drives it 150 m to complete the mission); standalone car
-driving stays available via `--car-driving`. Full mission scripts, traffic,
-scene collision and recorded-actor playback remain open.
+Inspection: arrows and W/S move the camera; `--mission mise01` opens the
+scene for static inspection. In the menu, New Game opens the static INTRO
+scene and Esc then loads MISE01 with host stand-ins: on-foot walking (WASD,
+Shift runs, arrows orbit, R/F zoom), an intro timer (C, Enter skips) and
+boarding the staged taxi (E), where 150 m of driving counts as completion.
+Mission scripts, traffic, scene collision and recorded-actor playback do not
+run in the window.
 [Setup and run commands](docs/RUNNING.md).
 
 ## Engine Lab
