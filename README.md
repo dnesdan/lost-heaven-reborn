@@ -36,12 +36,12 @@ playable; all six first-mission gates remain open.
 <img src="docs/rewrite/setup.svg" width="49%">
 </p>
 
-The cards count each binary's own functions, without the C runtime linked into it. *Implemented* is how many of them have reviewed Rust source with tests. *Stubs* are entries whose Rust function only returns an error; they are listed for traceability and excluded from Implemented. *Verified* is how many implemented functions carry original-data or instruction-level differential evidence on top. There is no reccmp score here: byte-exact C++ matching does not apply to behavioral Rust ports. The function counts are exact but for `Game.exe`'s, an estimate until its code has been worked through. `rw_data.dll` additionally reports construction-covered CRT/startup/empty/synthetic helpers (no separate code; covering construction + transparent evidence, contract tier only) apart from behavior ports. Static pseudocode retention, scoped ports, tests and original-runtime comparisons are independent measures and are never combined into one percentage.
+The cards count each binary's own functions, without the C runtime linked into it. *Implemented* is how many of them have reviewed Rust source with tests. *Stubs* are placeholders: functions that only return an error, are named `*_unsupported`/`*_unavailable`/`*_stub`, or whose evidence marks them STUB; they are listed for traceability and excluded from Implemented. *Verified* is how many implemented functions carry original-data or instruction-level differential evidence on top. There is no reccmp score here: byte-exact C++ matching does not apply to behavioral Rust ports. The function counts are exact but for `Game.exe`'s, an estimate until its code has been worked through. `rw_data.dll` additionally reports construction-covered CRT/startup/empty/synthetic helpers (no separate code; covering construction + transparent evidence, contract tier only) apart from behavior ports. Static pseudocode retention, scoped ports, tests and original-runtime comparisons are independent measures and are never combined into one percentage.
 
 | Binary | Implemented | Verified | Stubs (excluded) |
 | --- | ---: | ---: | ---: |
-| `Game.exe` | 897/4914* | 676 | 282 |
-| `LS3DF.dll` | 1001/1714 | 603 | 31 |
+| `Game.exe` | 861/4914* | 675 | 318 |
+| `LS3DF.dll` | 999/1714 | 603 | 33 |
 | `rw_data.dll` | 24/62 + 38 covered | 17 | 0 |
 | `Setup.exe (supplied configuration)` | 5/172 | 5 | 0 |
 
@@ -72,6 +72,7 @@ scene for static inspection. In the menu, New Game opens the static INTRO
 scene and Esc then loads MISE01 with host stand-ins: on-foot walking (WASD,
 Shift runs, arrows orbit, R/F zoom), an intro timer (C, Enter skips) and
 boarding the staged taxi (E), where 150 m of driving counts as completion.
+On the last Windows test this path showed only the sky backdrop.
 Mission scripts, traffic, scene collision and recorded-actor playback do not
 run in the window.
 [Setup and run commands](docs/RUNNING.md).

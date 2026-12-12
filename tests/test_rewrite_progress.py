@@ -506,14 +506,14 @@ class RewriteProgressTests(unittest.TestCase):
         # Mission_Start 0x49180 and C_web_path::DeRiciConns 0x14cd20),
         # plus LoadStaticParticles 0x4ad30 contract (creatable effects
         # retain an explicit unported CreateSParticle dependency).
-        # Stubs (bare Err bodies or *_unsupported/_unavailable/_stub names)
-        # are reported apart from Implemented: 282 Game.exe entries, one of
-        # them on the differential tier.
-        self.assertEqual(game["stubs"], 282)
-        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 282,
+        # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
+        # STUB evidence) are reported apart from Implemented: 318 Game.exe
+        # entries, two of them on the differential tier.
+        self.assertEqual(game["stubs"], 318)
+        self.assertEqual(game["ported"], 149 + 1029 + 3 - 2 - 318,
                          "stubs excluded from Implemented")
-        self.assertEqual(game["verified"], 149 + 530 - 2 - 1,
-                         "the differential-tier stub no longer counts as verified")
+        self.assertEqual(game["verified"], 149 + 530 - 2 - 2,
+                         "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])
         ls3df = next(card for card in cards if card["name"] == "LS3DF.dll")
@@ -692,8 +692,8 @@ class RewriteProgressTests(unittest.TestCase):
         # +12 IGraph/global contracts (TEV/GetIGraph/drivers/HWND x2/AppName x2/
         # DlgHWND x2/SetTexture STUB + Tick-empty tail; VA-form fixed in docs;
         # 11 working-name uncredited; marker-only, tests green).
-        self.assertEqual(ls3df["stubs"], 31)
-        self.assertEqual(ls3df["ported"], 145 + 887 - 31)
+        self.assertEqual(ls3df["stubs"], 33)
+        self.assertEqual(ls3df["ported"], 145 + 887 - 33)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
@@ -753,9 +753,14 @@ class RewriteProgressTests(unittest.TestCase):
         libraries, ports = script.load_ledger()
         overlay = script.load_overlay()
         by_sha = script.ledger_ports_by_binary(ports)
-        stub = next(i for i, e in enumerate(overlay["functions"]) if e.get("stub"))
+        # A required flag (bare Err body) without STUB evidence, and a real
+        # body without STUB evidence: neither flag may be flipped.
+        stub = next(i for i, e in enumerate(overlay["functions"])
+                    if e.get("stub") and "STUB" not in e["evidence"]
+                    and not script.STUB_NAME_RE.search(e["symbol"]))
         real = next(i for i, e in enumerate(overlay["functions"])
-                    if not e.get("stub") and not e.get("construction_covered"))
+                    if not e.get("stub") and not e.get("construction_covered")
+                    and "STUB" not in e["evidence"])
         for index, flag in ((stub, False), (real, True)):
             bad = json.loads(json.dumps(overlay))
             bad["functions"] = [bad["functions"][index]]

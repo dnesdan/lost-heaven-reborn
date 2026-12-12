@@ -8321,7 +8321,8 @@
       "name": "C_racecam::LoadData",
       "symbol": "lhr_engine::actor_world::ActorWorld::load_racecam_data",
       "tier": "contract",
-      "evidence": "mafia-re 113b5b6 game/camera/c_racecam.cpp:46-50 (STUB GAME 0x5962e0 delegates to C_actor::LoadData) + vtable game/camera/c_racecam.h:7; Game.exe SHA256 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27; contract tier: zero-payload delegate, native success, chunk reader skips by declared extent; existing port actor_world.rs:3031 load_racecam_data with pinning test actor_world.rs:8139-8155 plus racecam.rs storage and mission_actor_stream.rs:698-704 call site (not executed here, cargo unavailable); no code change in this unit; executed green: racecam 4 passed (base 2f7a92e + uncommitted)"
+      "evidence": "mafia-re 113b5b6 game/camera/c_racecam.cpp:46-50 (STUB GAME 0x5962e0 delegates to C_actor::LoadData) + vtable game/camera/c_racecam.h:7; Game.exe SHA256 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27; contract tier: zero-payload delegate, native success, chunk reader skips by declared extent; existing port actor_world.rs:3031 load_racecam_data with pinning test actor_world.rs:8139-8155 plus racecam.rs storage and mission_actor_stream.rs:698-704 call site (not executed here, cargo unavailable); no code change in this unit; executed green: racecam 4 passed (base 2f7a92e + uncommitted)",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -8366,7 +8367,8 @@
       "name": "C_driver::Tick (leading prefix)",
       "symbol": "lhr_engine::ai_driver_tick::ai_driver_tick_prefix",
       "tier": "contract",
-      "evidence": "REA analyze_function 0x43c4f0 parent ev_92c7676ef333da2b6eae2222ed0c273f42851e5f5f1cdb0d10fdbde4a73d8f73 + summary ev_378af46a02176159807f7927628b161012345e7f6924a9138eab7deb3d31bec0 (FUN_0043c4f0 non-thunk, body 0x43c4f0-0x43f043 contiguous 11092B, 2881 asm/339 BB/43 callees/4 callers/1 param) + entry read_bytes 160B ev_7215919d2bc144d2664ec3bb20f553e46df8ae8d96c85ebc4594fdfc66fcaaeb (capstone-decoded 0x43c4f0-0x43c58f: subject+0xAC clear, /112 path-size snapshot to +0x64, empty/cursor/null guards, +0x21C wrapping time add, halt at CALL 0x4cb710) + mafia-re 113b5b6 game/ai/C_driver.h:45-68 (state fields incl path/next_node/unknown_220) and game/ai/C_driver.cpp:16 (Tick is a STUB, no semantics) + Rust tests; contract tier: leading-slice prefix only, tail convergence at 0x43f035 unverified; authored tests; executed green by orchestrator: `cargo test -p lhr-engine --lib ai_driver_tick` 7 passed (base 5466b31 + uncommitted)"
+      "evidence": "REA analyze_function 0x43c4f0 parent ev_92c7676ef333da2b6eae2222ed0c273f42851e5f5f1cdb0d10fdbde4a73d8f73 + summary ev_378af46a02176159807f7927628b161012345e7f6924a9138eab7deb3d31bec0 (FUN_0043c4f0 non-thunk, body 0x43c4f0-0x43f043 contiguous 11092B, 2881 asm/339 BB/43 callees/4 callers/1 param) + entry read_bytes 160B ev_7215919d2bc144d2664ec3bb20f553e46df8ae8d96c85ebc4594fdfc66fcaaeb (capstone-decoded 0x43c4f0-0x43c58f: subject+0xAC clear, /112 path-size snapshot to +0x64, empty/cursor/null guards, +0x21C wrapping time add, halt at CALL 0x4cb710) + mafia-re 113b5b6 game/ai/C_driver.h:45-68 (state fields incl path/next_node/unknown_220) and game/ai/C_driver.cpp:16 (Tick is a STUB, no semantics) + Rust tests; contract tier: leading-slice prefix only, tail convergence at 0x43f035 unverified; authored tests; executed green by orchestrator: `cargo test -p lhr-engine --lib ai_driver_tick` 7 passed (base 5466b31 + uncommitted)",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -8789,7 +8791,8 @@
       "name": "C_car_ex::LoadData (STUB skip)",
       "symbol": "lhr_engine::actor_world::ActorWorld::load_car_data",
       "tier": "contract",
-      "evidence": "Zero-consumption native STUB (GAME 0x42f110). Marker-only contract; tests green on this tree."
+      "evidence": "Zero-consumption native STUB (GAME 0x42f110). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -8933,7 +8936,8 @@
       "name": "C_rail_generator::LoadData (STUB)",
       "symbol": "lhr_engine::actor_world::ActorWorld::load_rail_generator_data",
       "tier": "contract",
-      "evidence": "Zero-consumption STUB (GAME 0x596710). Marker-only contract; tests green on this tree."
+      "evidence": "Zero-consumption STUB (GAME 0x596710). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -8960,7 +8964,8 @@
       "name": "C_game::SetTrafficVisible (STUB state)",
       "symbol": "lhr_engine::traffic_generator::CityTrafficVisibleState",
       "tier": "differential",
-      "evidence": "REA ev_c4f38f21ef + Ghidra body 11 insns, STUB bool store p[0]!=0; pin test city_traffic_visible_starts_visible_and_stores_bool"
+      "evidence": "REA ev_c4f38f21ef + Ghidra body 11 insns, STUB bool store p[0]!=0; pin test city_traffic_visible_starts_visible_and_stores_bool",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -12560,7 +12565,8 @@
       "name": "C_game::IsValidTaxiPassenger",
       "symbol": "lhr_engine::game_housekeeping::is_valid_taxi_passenger",
       "tier": "contract",
-      "evidence": "STUB: unwritten upstream (GAME 0x5b6d10). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: unwritten upstream (GAME 0x5b6d10). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -13358,7 +13364,8 @@
       "name": "I3D_sound::SetOn",
       "symbol": "lhr_engine::frame_sound::ModelArena::sound_set_on_single_arg",
       "tier": "contract",
-      "evidence": "STUB: voice backend deferred (LS3DF 0x10059420). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: voice backend deferred (LS3DF 0x10059420). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "LS3DF.dll",
@@ -13428,7 +13435,7 @@
       "rva": "0x4e9a0",
       "va": "0x1004e9a0",
       "name": "I3D_scene::LinkTo",
-      "symbol": "lhr_engine::scene_ownership::ModelArena::scene_link_to_unsupported",
+      "symbol": "lhr_engine::scene_ownership::ModelArena::scene_link_to",
       "tier": "contract",
       "evidence": "STUB: link owner deferred (LS3DF 0x1004e9a0). Marker-only contract; tests green on this tree.",
       "stub": true
@@ -13528,7 +13535,8 @@
       "name": "C_game::DelCreatedFrameToVector",
       "symbol": "lhr_engine::game_housekeeping::del_created_frame_to_vector",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Created-frame del (GAME 0x5b9040). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Created-frame del (GAME 0x5b9040). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -14591,7 +14599,8 @@
       "name": "I3D_area::LoadImage",
       "symbol": "lhr_engine::frame_area::ModelArena::area_load_image",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (D3D device owners deferred; folded with sound-LoadImage). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: explicit Unsupported (D3D device owners deferred; folded with sound-LoadImage). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -14698,7 +14707,8 @@
       "name": "C_game::GetActorFromGuid",
       "symbol": "lhr_engine::game_housekeeping::get_actor_from_guid",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -15227,7 +15237,8 @@
       "name": "C_Vehicle::SetSoundVolume",
       "symbol": "lhr_engine::vehicle_small_accessors::vehicle_set_sound_volume",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB unless noted clean."
+      "evidence": "Marker-only contract; tests green on this tree. STUB unless noted clean.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -15990,7 +16001,8 @@
       "name": "C_car::GetInvModelMatrix",
       "symbol": "lhr_engine::vehicle_small_accessors::car_get_inv_model_matrix",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
+      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -16901,7 +16913,8 @@
       "name": "C_door::~C_door",
       "symbol": "lhr_engine::door_actor::door_destructor_empty",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17089,7 +17102,8 @@
       "name": "GM_Menu::Destroy",
       "symbol": "lhr_engine::menu::MenuStack::destroy",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17410,7 +17424,8 @@
       "name": "C_airplane::IsDestroyed",
       "symbol": "lhr_engine::airplane_actor::airplane_is_destroyed",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17419,7 +17434,8 @@
       "name": "C_airplane::SaveGameGetSize",
       "symbol": "lhr_engine::airplane_actor::airplane_save_game_size",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17428,7 +17444,8 @@
       "name": "C_airplane::GetMaterialID",
       "symbol": "lhr_engine::airplane_actor::airplane_material_id",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17527,7 +17544,8 @@
       "name": "C_turnout::~C_turnout",
       "symbol": "lhr_engine::turnout_actor::turnout_destroy",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17546,7 +17564,8 @@
       "name": "ai_logs::Clear",
       "symbol": "lhr_engine::ai_driver_tick::AiLogsState::clear",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17555,7 +17574,8 @@
       "name": "C_entity::GetVisLogs",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::get_vis_logs",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17564,7 +17584,8 @@
       "name": "C_entity::GetSensors",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::get_sensors",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17573,7 +17594,8 @@
       "name": "C_entity::GetLogs",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::get_logs",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17582,7 +17604,8 @@
       "name": "C_entity::GetAIState",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::get_ai_state",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17591,7 +17614,8 @@
       "name": "C_entity::ReturnFromPanic",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::return_from_panic",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17600,7 +17624,8 @@
       "name": "C_entity::SetNoStateSwitch",
       "symbol": "lhr_engine::ai_driver_tick::EntityAiState::set_no_state_switch",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17619,7 +17644,8 @@
       "name": "ai_groups::AddFreeActor",
       "symbol": "lhr_engine::ai_driver_tick::AiFreeActorStore::add_free_actor",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17628,7 +17654,8 @@
       "name": "ai_action_manager::GetBaseJob",
       "symbol": "lhr_engine::ai_driver_tick::AiActionManager::get_base_job",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17637,7 +17664,8 @@
       "name": "ai_group::GetCarFactor",
       "symbol": "lhr_engine::ai_driver_tick::AiGroupCars::get_car_factor",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17696,7 +17724,8 @@
       "name": "C_sledovacka::SaveGameGetSize",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_get_size",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17705,7 +17734,8 @@
       "name": "C_sledovacka::SaveGameSave",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_save",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17714,7 +17744,8 @@
       "name": "C_sledovacka::SaveGameLoad",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_load",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17723,7 +17754,8 @@
       "name": "GM_Component::GM_Component",
       "symbol": "lhr_engine::menu::MenuComponent::from_design_row",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17732,7 +17764,8 @@
       "name": "GM_Component::GM_Component",
       "symbol": "lhr_engine::menu::MenuComponent::duplicated",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17741,7 +17774,8 @@
       "name": "GM_Component::InsertComponent",
       "symbol": "lhr_engine::menu::MenuComponent::insert_child",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17750,7 +17784,8 @@
       "name": "GM_Component::InsertComponentAfter",
       "symbol": "lhr_engine::menu::MenuComponent::insert_child_after",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17759,7 +17794,8 @@
       "name": "GM_Menu::GM_Menu",
       "symbol": "lhr_engine::menu::MenuInstanceCount::acquire",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17768,7 +17804,8 @@
       "name": "GM_Menu::~GM_Menu",
       "symbol": "lhr_engine::menu::MenuInstanceCount::release",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",
@@ -17847,7 +17884,8 @@
       "name": "C_Vehicle::GetRotations",
       "symbol": "lhr_engine::vehicle_engine_state::vehicle_get_rotations",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746."
+      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
+      "stub": true
     },
     {
       "binary": "Game.exe",

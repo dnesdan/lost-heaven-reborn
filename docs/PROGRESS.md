@@ -5,9 +5,10 @@
 The first mission is not playable; all six gates in [GOALS](GOALS.md) remain
 open. The MISE01 probe loads 3,183 scene objects, 293 actors, 39 scripts, the
 13,857-node navigation graph and the 229-node road network, and disposes every
-tracked owner. The application reaches the original menu, plays an intro
-stand-in, walks Tommy on foot and drives the staged taxi; mission scripts run
-only within their decoded frontier (see the README rewrite card).
+tracked owner; its script scheduling stops at the first command without a
+reconstructed owner (`human_setproperty`). The window reaches the original
+menu; its MISE01 path uses host stand-ins and, on the last Windows test, showed
+only the sky backdrop. `--car-driving` drives the taxi through the static city.
 
 Open work in dependency order: MissionOpen/Close in native order, GameInit and
 Game scheduling over the live owners, player/taxi/camera coupled to scene

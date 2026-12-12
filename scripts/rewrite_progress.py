@@ -502,13 +502,23 @@ def validate_overlay(overlay, libraries, ledger_ports):
         # A function that only returns Err(..), or is named as unsupported, is
         # a stub, not a port. The flag must match both ways so a later real
         # port clears it.
+        # Placeholders with other shapes (constant returns, empty bodies) may
+        # be flagged when their evidence says STUB; they never must be.
         bare_err = bool(stub_function_bodies(body, parts[-1]))
-        is_stub = bare_err or bool(STUB_NAME_RE.search(parts[-1]))
-        if bool(entry.get("stub", False)) != is_stub:
-            state = "is a bare Err stub" if is_stub else "has a body"
+        named = bool(STUB_NAME_RE.search(parts[-1]))
+        required = bare_err or named
+        allowed = required or "STUB" in entry["evidence"]
+        flagged = bool(entry.get("stub", False))
+        if required and not flagged:
+            reason = "only returns Err(..)" if bare_err else "is named as unsupported"
             raise ValueError(
-                f"stub flag mismatch ({state}; set \"stub\": {str(is_stub).lower()}): "
+                f"stub flag mismatch (the function {reason}; set \"stub\": true): "
                 f"{entry['symbol']}"
+            )
+        if flagged and not allowed:
+            raise ValueError(
+                f"stub flag mismatch (the function has a body and the evidence "
+                f"does not say STUB; remove \"stub\"): {entry['symbol']}"
             )
 
 
@@ -606,8 +616,10 @@ def render_fragment(cards, overlay):
         "",
         "The cards count each binary's own functions, without the C runtime linked "
         "into it. *Implemented* is how many of them have reviewed Rust source with "
-        "tests. *Stubs* are entries whose Rust function only returns an error; "
-        "they are listed for traceability and excluded from Implemented. "
+        "tests. *Stubs* are placeholders: functions that only return an error, "
+        "are named `*_unsupported`/`*_unavailable`/`*_stub`, or whose evidence "
+        "marks them STUB; they are listed for traceability and excluded from "
+        "Implemented. "
         "*Verified* is how many implemented functions carry original-data or "
         "instruction-level differential evidence on top. There is no reccmp score "
         "here: byte-exact C++ matching does not apply to behavioral Rust ports. "

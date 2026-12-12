@@ -1595,7 +1595,7 @@ impl ModelArena {
     /// ls3df/I3D/I3D.h:1782), evidenced original symbol. Parent and flags are
     /// never inspected and no hierarchy fields move; the result word is
     /// always I3DERR_UNSUPPORTED (0x8000000e).
-    pub fn scene_link_to_unsupported(
+    pub fn scene_link_to(
         &self,
         scene: SceneKey,
         _frame: Option<FrameKey>,
@@ -4017,17 +4017,12 @@ mod scene_group_bits_and_trivial_rva_tests {
     }
 
     #[test]
-    fn scene_link_to_unsupported_rva_0x4e9a0_always_returns_code() {
+    fn scene_link_to_rva_0x4e9a0_always_returns_code() {
         let mut arena = ModelArena::default();
         let scene = arena.construct_scene_owner_prefix().unwrap();
+        assert_eq!(arena.scene_link_to(scene, None, 0).unwrap(), 0x8000_000e);
         assert_eq!(
-            arena.scene_link_to_unsupported(scene, None, 0).unwrap(),
-            0x8000_000e
-        );
-        assert_eq!(
-            arena
-                .scene_link_to_unsupported(scene, Some(scene.root()), 7)
-                .unwrap(),
+            arena.scene_link_to(scene, Some(scene.root()), 7).unwrap(),
             0x8000_000e
         );
     }
