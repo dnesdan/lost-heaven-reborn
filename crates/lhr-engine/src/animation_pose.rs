@@ -131,9 +131,9 @@ impl I3dPose {
     /// `ls3df/I3D/I3d_driver.cpp:1419`, evidenced PS2 original class name):
     /// operator-new over this ctor; the caller owns the fresh pose (no null
     /// check in the factory body; no native handler at runtime).
-    /// `unit_vector` is a backend-contract input: the datum copied from the
-    /// engine's static unit vector (@0x101c5188/8c/90; value not observed —
-    /// never invented here).
+    /// `unit_vector` is the datum copied from the engine's static unit
+    /// vector (@0x101c5188/8c/90); its static initializer stores (1, 1, 1),
+    /// see `POSE_UNIT_VECTOR` and `PoseRegistry::create_pose`.
     pub fn new_in(unit_vector: [f32; 3]) -> Self {
         Self {
             refcount: POSE_INITIAL_REFCOUNT,
@@ -414,6 +414,127 @@ impl I3dPoseSet {
     }
 }
 
+/// Datum copied by the `I3D_pose` ctor (0x45930) into the scale words: the
+/// LS3DF static unit vector at VA 0x101c5188/8c/90. It lives in .bss; the
+/// static initializer at RVA 0x6bca0 (registered through the .data
+/// initializer table at VA 0x100a6160) stores `0x3f800000` into all three
+/// words before any driver exists, so every driver-created pose starts with
+/// scale (1, 1, 1).
+pub const POSE_UNIT_VECTOR: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Why a registry operation could not address a live pose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoseRegistryError {
+    /// The id was never issued by this registry or its pose was destroyed.
+    UnknownPose(crate::animation_controller::PoseId),
+    /// The registry issued every nonzero id; ids are never reused.
+    IdsExhausted,
+}
+
+/// Arena-scoped owner of driver-created `I3D_pose` objects. A `PoseId` is
+/// the native pose pointer's identity: issued once, never reused, removed
+/// when the authoritative refcount reaches zero (native `delete this` in
+/// Release 0x45980). Retain/release traffic from `I3D_interpolator::SetPose`
+/// (0x1e230) and the interpolator destructor reaches this owner through
+/// `PoseBackend`; an unknown id there is recorded as a fault, never ignored
+/// silently. A pose word found on a controller with no pose owner (see
+/// [`crate::animation_controller::OwnerlessPoseWords`]) is recorded here as
+/// well, and [`Self::fault_count`] counts both.
+#[derive(Debug, Default)]
+pub struct PoseRegistry {
+    poses: std::collections::BTreeMap<u32, I3dPose>,
+    last_id: u32,
+    faults: Vec<crate::animation_controller::PoseId>,
+    ownerless: Vec<crate::animation_controller::PoseId>,
+    log: Vec<PoseEffect>,
+}
+
+impl PoseRegistry {
+    /// LS3DF RVA 0x19320 `I3D_driver::CreatePose` (already credited to
+    /// `I3dPose::new_in`): a fresh pose with refcount 1 owned by the caller.
+    pub fn create_pose(
+        &mut self,
+    ) -> Result<crate::animation_controller::PoseId, PoseRegistryError> {
+        let id = self
+            .last_id
+            .checked_add(1)
+            .ok_or(PoseRegistryError::IdsExhausted)?;
+        self.last_id = id;
+        self.poses.insert(id, I3dPose::new_in(POSE_UNIT_VECTOR));
+        Ok(crate::animation_controller::PoseId(id))
+    }
+    pub fn pose(&self, id: crate::animation_controller::PoseId) -> Option<&I3dPose> {
+        self.poses.get(&id.0)
+    }
+    /// Inline `AddRef` (`++ref`); helper, no credit.
+    pub fn retain(
+        &mut self,
+        id: crate::animation_controller::PoseId,
+    ) -> Result<i32, PoseRegistryError> {
+        let pose = self
+            .poses
+            .get_mut(&id.0)
+            .ok_or(PoseRegistryError::UnknownPose(id))?;
+        pose.refcount = pose.refcount.wrapping_add(1);
+        Ok(pose.refcount)
+    }
+    /// `I3dPose::release` (0x45980); the zero path destroys the pose.
+    pub fn release(
+        &mut self,
+        id: crate::animation_controller::PoseId,
+    ) -> Result<i32, PoseRegistryError> {
+        let pose = self
+            .poses
+            .get_mut(&id.0)
+            .ok_or(PoseRegistryError::UnknownPose(id))?;
+        let remaining = pose.release(&mut self.log);
+        if pose.refcount <= 0 {
+            self.poses.remove(&id.0);
+        }
+        Ok(remaining)
+    }
+    pub fn live_count(&self) -> usize {
+        self.poses.len()
+    }
+    /// Ids that reached `PoseBackend` without a live pose.
+    pub fn faults(&self) -> &[crate::animation_controller::PoseId] {
+        &self.faults
+    }
+    /// Pose words a controller without a pose owner held when it was
+    /// cleared or closed: no reference was taken for them through this
+    /// registry, so none is released; each is kept as a fault.
+    pub fn ownerless_words(&self) -> &[crate::animation_controller::PoseId] {
+        &self.ownerless
+    }
+    pub fn record_ownerless_words(
+        &mut self,
+        words: crate::animation_controller::OwnerlessPoseWords,
+    ) {
+        self.ownerless.extend(words.into_words());
+    }
+    /// Every recorded fault: unknown ids and ownerless words.
+    pub fn fault_count(&self) -> usize {
+        self.faults.len() + self.ownerless.len()
+    }
+    /// Release diagnostics (`RefUnderflow`) recorded by the zero/negative path.
+    pub fn log(&self) -> &[PoseEffect] {
+        &self.log
+    }
+}
+
+impl crate::animation_controller::PoseBackend for PoseRegistry {
+    fn retain_pose(&mut self, pose: crate::animation_controller::PoseId) {
+        if self.retain(pose).is_err() {
+            self.faults.push(pose);
+        }
+    }
+    fn release_pose(&mut self, pose: crate::animation_controller::PoseId) {
+        if self.release(pose).is_err() {
+            self.faults.push(pose);
+        }
+    }
+}
+
 impl Drop for I3dPoseSet {
     /// Non-logging teardown. The evidenced logging path is `destroy`; `Drop`
     /// cannot carry a log sink, so underflow diagnostics inside implicit
@@ -429,6 +550,36 @@ impl Drop for I3dPoseSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_creates_unit_scale_poses_with_unique_ids_and_destroys_at_zero() {
+        use crate::animation_controller::{PoseBackend, PoseId};
+        let mut registry = PoseRegistry::default();
+        let a = registry.create_pose().unwrap();
+        let b = registry.create_pose().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a.0, 0);
+        let pose = registry.pose(a).unwrap();
+        assert_eq!(pose.refcount(), 1);
+        assert_eq!(pose.scale().map(f32::to_bits), [0x3f80_0000; 3]);
+        assert_eq!(pose.rot()[0].to_bits(), 0x3f80_0000);
+        assert_eq!(registry.retain(a).unwrap(), 2);
+        assert_eq!(registry.release(a).unwrap(), 1);
+        assert_eq!(registry.release(a).unwrap(), 0);
+        assert!(registry.pose(a).is_none());
+        assert_eq!(registry.live_count(), 1);
+        // A destroyed id is never reissued and is an explicit error.
+        assert_eq!(registry.release(a), Err(PoseRegistryError::UnknownPose(a)));
+        let c = registry.create_pose().unwrap();
+        assert!(c.0 > b.0);
+        // Backend traffic for an unknown id is recorded, not ignored.
+        registry.retain_pose(PoseId(99));
+        registry.release_pose(a);
+        assert_eq!(registry.faults(), &[PoseId(99), a]);
+        registry.release_pose(b);
+        registry.release_pose(c);
+        assert_eq!(registry.live_count(), 0);
+    }
 
     struct CallLogBackend {
         calls: RefCell<Vec<([f32; 3], u32)>>,

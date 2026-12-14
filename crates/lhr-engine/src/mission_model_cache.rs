@@ -335,6 +335,118 @@ impl MissionCaches {
     }
 }
 
+/// What `model_cache.Open(frame, name, 0, ...)` would do for one name, read
+/// with no effect (see [`MissionCaches::predict_model_open`]). `T` is what
+/// the caller read from the model Open would give.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelOpenPrediction<T> {
+    /// A cached item's name matches: Open duplicates that pristine model.
+    Cached(T),
+    /// The first directory path whose load gives 0.
+    Loaded { path: Vec<u8>, model: T },
+    /// Open's native nonzero result, with each path tried and its word.
+    Failed {
+        result: i32,
+        tried: Vec<(Vec<u8>, i32)>,
+    },
+}
+
+impl MissionCaches {
+    /// The model cache `Open` (GAME 0x4087e0) of `name` predicted with no
+    /// effect, by the same policy [`Self::open_static_model`] follows: a
+    /// cached item whose name matches (the original wildcard compare) is
+    /// duplicated; else each model directory in order, joined with the name,
+    /// is loaded through the original cache-model loader, here into a
+    /// scratch arena; a negative native word tries the next directory,
+    /// except out-of-memory (0x80000002) and 0x8000000a, which Open returns
+    /// at once; with no directory left Open returns the last word, or
+    /// 0x80000001 when none was tried. `read` sees the cached model in
+    /// `arena`, or the loaded one in the scratch arena. A host error (a
+    /// loader fault that is not a native word, an interrupted or destructed
+    /// cache, a name outside ASCII) is an `Err`.
+    pub fn predict_model_open<T>(
+        &self,
+        arena: &ModelArena,
+        installation: &lhr_assets::Installation,
+        name: &[u8],
+        mut read: impl FnMut(&ModelArena, ModelKey) -> Result<T, String>,
+    ) -> Result<ModelOpenPrediction<T>, String> {
+        let slot = MissionCacheKind::Model.slot();
+        let cache = &self.caches[slot];
+        if cache.destructed || cache.interrupted {
+            return Err("the model cache is destructed or interrupted".into());
+        }
+        let name = &name[..name.iter().position(|&x| x == 0).unwrap_or(name.len())];
+        if !name.is_ascii() {
+            return Err("model name outside the original ASCII admission".into());
+        }
+        let bytes_of = |key| -> Result<Vec<u8>, String> {
+            let rep = self
+                .strings
+                .string(key)
+                .map_err(|error| format!("{error:?}"))?
+                .rep;
+            Ok(match rep {
+                Some(rep) => self
+                    .strings
+                    .rep(rep)
+                    .map_err(|error| format!("{error:?}"))?
+                    .bytes
+                    .clone(),
+                None => Vec::new(),
+            })
+        };
+        for item in &cache.items {
+            let cached = bytes_of(item.name)?;
+            if matches_name(&cached, name) {
+                let model = item
+                    .model()
+                    .ok_or("a cached model item is unpublished (interrupted)")?;
+                return Ok(ModelOpenPrediction::Cached(read(arena, model)?));
+            }
+        }
+        let mut tried = Vec::new();
+        for &directory in &cache.dirs {
+            let mut path = bytes_of(directory)?;
+            path.extend_from_slice(name);
+            let path_str = String::from_utf8(path.clone())
+                .map_err(|_| "model path outside the original ASCII admission".to_string())?;
+            let mut scratch = ModelArena::default();
+            let model = scratch
+                .create_model()
+                .map_err(|error| format!("scratch model: {error:?}"))?;
+            match scratch.open_original_cache_model(model, installation, &path_str) {
+                Ok(_) => {
+                    let model = read(&scratch, model)?;
+                    return Ok(ModelOpenPrediction::Loaded { path, model });
+                }
+                Err(failure) => match failure.error {
+                    ModelError::NativeModelOpenResult(word) => {
+                        let word = word as i32;
+                        tried.push((path, word));
+                        if word >= 0 {
+                            return Err(format!(
+                                "{path_str}: a nonnegative failure word {word:#010x}"
+                            ));
+                        }
+                        if [0x8000_0002u32 as i32, 0x8000_000au32 as i32].contains(&word) {
+                            return Ok(ModelOpenPrediction::Failed {
+                                result: word,
+                                tried,
+                            });
+                        }
+                    }
+                    error => return Err(format!("{path_str}: host loader error {error:?}")),
+                },
+            }
+        }
+        let result = tried
+            .last()
+            .map_or(0x8000_0001u32 as i32, |(_, word)| *word);
+        Ok(ModelOpenPrediction::Failed { result, tried })
+    }
+}
+
 /// Concrete CPU heap for canonical cache strings/arrays. Identity arithmetic
 /// uses reserved, disjoint byte ranges; buffers remain owned until explicit free.
 pub struct CpuMissionCacheMemory {

@@ -260,6 +260,87 @@ are deleted, where the original would run `C_door::GameDone` from
 this data it had nothing to release, and terminal disposal leaves no
 owner.
 
+A fifth December 14, 2026 rerun, after `C_traffic_generator::GameInit` and
+the `C_traffic_element::CreateModel` it calls were ported, lists
+`C_traffic_generator` (5, from actor 103) as owned beside the doors,
+detectors and boxes: 368 of the 419 actors. The check names `C_bridge`
+(first at actor 2) and 6 unowned classes in all, and still refuses the step
+before any effect, so no pedestrian was made on this data: what follows
+about the body comes from the session tests, not from this run. The ported
+body sets the active limit from the generator's `ratio_all`, shuffles the
+order of the pedestrian slots with the game's C runtime `rand` (ten swaps
+per slot), and makes each listed model with `CreateModel`:
+the frame is reused from the frame-actor buffer or opened through the model
+cache, named, hidden and kept out of shadows, gets a pose set on its
+frame named "neck" through the model arena's pose registry, takes a scale and a three-letter
+kind from its `back1` property, and gets a collision box and a "talk"
+using object that is not listed with `C_using_object`. The body then counts
+the police pedestrians and sets the generators' statics. A census before
+the disposal is a prediction, because `ActorsGameInit` was not entered:
+by the data alone the 5 generators would make 125 pedestrians (27, 8, 29,
+24 and 37), and each of the 48 distinct model names counted opens from
+`Models\` in a scratch arena, with a "base" child and a frame named
+"neck". `pol01.I3D` and
+`pol03.I3D` read `back1` "ABB100", a police kind. `civil05.i3d`, counted
+twice by actor 175, reads `back1` as "ACA097" followed by two CR LF pairs.
+That is 10 characters, so `CreateModel` leaves the model's kind bytes
+unwritten. The original then reads whatever the allocation held, because
+the element constructor never writes those bytes. The build of that rerun
+stopped that generator's `GameInit` with an explicit error at that read;
+the seventh rerun below reads the bytes through a host policy instead. A
+host step, not the original's, releases each generator's pedestrian frames, actor slots and poses before the actors are deleted.
+The original would hand them back in `C_traffic_generator::GameDone`, from
+`C_game::Done`, which returns at once after an interrupted `Init`. On this
+data that step had nothing to release. Terminal disposal leaves no owner,
+and the owner counts now include traffic elements, poses and frame-actor
+buffer entries.
+A sixth December 14, 2026 rerun moves that refusal into the preflight. For
+each traffic generator it predicts every counted model without effect:
+first the frame-actor buffer as `GameInit` would consume it, then the model
+cache's `Open` policy, loading each model directory into a scratch arena,
+then the `back1` read. In that build it refused a generator whose model
+does not load, has no `back1` child, or has a `back1` property that is not
+6 characters (64 or more would overrun `CreateModel`'s 64-byte copy
+buffer), with the mid-loop error kept as a backstop. The step is still refused for
+`C_bridge` and the other unowned classes first, and the message then adds
+"owned actors that would refuse too: mission actor 107:
+C_traffic_generator::GameInit of generator actor 175 would read an
+unwritten model_type[2] (no effect made): models[11] "civil05.i3d" x2:
+Models\civil05.i3d: back1 property "ACA097\r\n\r\n" is 10 characters,
+not 6". The census therefore admitted 88 pedestrians: actor 175's 37 were
+refused. `C_game::Init` calls `srand(time(NULL))`; its only call site is
+GAME 0x5a0e78. The rewrite seeds that stream from the host clock, which
+cannot be fixed, so runs are not reproducible; the probe prints the seed.
+The other native `rand` consumers (cars, bridges, railways, humans and
+others) are not bound to this stream yet. So even with an equal seed, the
+draws would not come in the original's order. Terminal disposal leaves no
+owner, with zero traffic elements, poses, pose faults and frame-actor
+buffer entries.
+A seventh December 14, 2026 rerun applies a host policy to those bytes.
+This is a choice made for an undefined native read, not the original's
+behaviour. Natively, `model_type` bytes that `CreateModel` never wrote are
+leftover heap memory: the element constructor (GAME 0x4513a0) never writes
+them, and `operator new` (GAME 0x6106fc, through `_nh_malloc` and
+`_heap_alloc` to a CRT small-block allocator or `HeapAlloc(_crtheap, 0)`)
+does not zero the block: the `HeapAlloc` call passes no zeroing flag, and
+the CRT's small-block allocators do not zero by design. The rewrite reads them as 0, the value fresh zeroed Windows
+pages give. With 0 the pedestrian is a civilian and is not counted as
+police. The policy applies when `Open` fails with a native result word,
+when there is no `back1` child, and when the `back1` property is not 6
+characters. The preflight still refuses, with no effect, for a host loader
+error (such as a missing file), a `back1` property of 64 or more
+characters, and an unreadable "base" child. On this data the stop names
+only the unowned classes ("unowned GameInit for C_bridge (first at actor
+2); ... owned C_door×2@0, C_detector×75@45, C_traffic_generator×5@103,
+C_box_new×286@131"), and the census admits all 125 pedestrians. The probe
+lists the policy: "model_type unwritten → host policy 0 ...: 2 elements
+(civil05.i3d ×2 [generator 175: Models\civil05.i3d: back1 property
+"ACA097\r\n\r\n" is 10 characters, not 6])". The same rerun records a
+pose word found on a controller without a pose owner as a pose fault, where
+the earlier build panicked. A fault shows in `pose_faults`, and terminal
+disposal refuses while any is recorded. On this data there are none.
+Terminal disposal leaves no owner.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -316,6 +397,33 @@ closed, not in the omni sector, `open_away` 1, `reverse` 0, `max_angle`
 `d_woodop.wav`/`d_woodcl.wav`/`d_woodlo.wav`, admitted.
 Terminal disposal leaves no owner, with zero grid objects and zero using
 objects.
+A fifth December 14, 2026 rerun, after `C_traffic_generator::GameInit` was
+ported, lists `C_traffic_generator` (3 from actor 69) as owned: 252 of the
+293 actors. The 7 classes still unowned, from `C_railway` (first at
+actor 0), refuse the step before any effect, so no pedestrian was made. The
+census, a prediction from the data as loaded, admitted 84 pedestrians (20,
+28 and 36) before the model prediction was added to the preflight. Each of
+the 40 distinct model names counted opens from `Models\` with a "base"
+child and a frame named "neck". No counted model is a
+police kind: `pol01.I3D` is listed by actor 118 with a count of 0. Actor
+120 counts `civil05.i3d` twice, whose `back1` property is not 6
+characters, so at that rerun its `GameInit` would have stopped with an
+explicit error at the police read, as described for Freeride. Terminal disposal leaves no owner,
+with zero traffic elements, poses and frame-actor buffer entries.
+The sixth rerun, with the model prediction in the preflight, adds to the
+unowned-class refusal "owned actors that would refuse too: mission
+actor 71: C_traffic_generator::GameInit of generator actor 120 would read
+an unwritten model_type[2] (no effect made): models[11] "civil05.i3d" x2:
+Models\civil05.i3d: back1 property "ACA097\r\n\r\n" is 10 characters,
+not 6". The census then admitted 48 pedestrians (20 and 28). Terminal
+disposal leaves no owner, with zero pose faults.
+The seventh rerun, with the host policy described for Freeride, stops only
+at the unowned classes ("unowned GameInit for C_railway (first at actor 0);
+... owned C_detector×32@35, C_traffic_generator×3@69, C_door×1@72,
+C_box_new×216@77"). The census admits all 84 pedestrians and lists
+"model_type unwritten → host policy 0 ...: 2 elements (civil05.i3d ×2
+[generator 120: ...])". Terminal disposal leaves no owner, with zero pose
+faults.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

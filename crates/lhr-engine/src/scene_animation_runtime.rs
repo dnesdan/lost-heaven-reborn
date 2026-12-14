@@ -56,13 +56,17 @@ impl SceneControllerAllocation {
             fail_evaluator_after: None,
         }
     }
-    fn close(&mut self) {
-        self.controller.close(&mut ReleaseSceneResources);
+    fn close(&mut self) -> crate::animation_controller::OwnerlessPoseWords {
+        self.controller.close(&mut ReleaseSceneResources)
     }
 }
 impl Drop for SceneControllerAllocation {
+    /// The arena closes an allocation it takes out (recording any pose word
+    /// found as a fault); a second close finds nothing. Reaching here with
+    /// an open controller means the arena itself is dropping, and its pose
+    /// registry, the only place a fault could be recorded, drops with it.
     fn drop(&mut self) {
-        self.close();
+        let _dropped_with_the_registry = self.close();
     }
 }
 
@@ -261,7 +265,10 @@ impl ModelArena {
             Some(OriginalSceneController::External(_)) => {
                 return Err(SceneOwnerError::UnsupportedActiveSceneController(scene).into());
             }
-            Some(OriginalSceneController::Owned(allocation)) => allocation.close(),
+            Some(OriginalSceneController::Owned(allocation)) => {
+                let words = allocation.close();
+                self.poses.record_ownerless_words(words);
+            }
         }
         self.scenes[si].scene_animation = None;
         Ok(())
@@ -270,7 +277,8 @@ impl ModelArena {
     /// zeroes slots; storage/capacity/dirty kept per Clear semantics.
     pub fn clear_original_scene_animation(&mut self, scene: SceneKey) -> Result<(), ModelError> {
         if let Some(controller) = self.original_scene_controller_mut(scene)? {
-            controller.clear(&mut ReleaseSceneResources);
+            let words = controller.clear(&mut ReleaseSceneResources);
+            self.poses.record_ownerless_words(words);
         }
         Ok(())
     }
@@ -914,5 +922,60 @@ mod tests {
             .unwrap();
         assert_eq!(evaluator.destination, keys[0]);
         assert_eq!(arena.original_scene_animation_set(scene, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pose_word_on_a_scene_controller_is_recorded_as_a_pose_fault() {
+        use crate::animation_controller::{OwnerlessPoseWords, PoseId};
+        // Allocates evaluators and storage for a direct SetPose; the scene
+        // runtime itself never gives its controller a pose word.
+        struct Allocate(u32);
+        impl ControllerResourceBackend for Allocate {
+            type Error = Infallible;
+            fn allocate_evaluator(&mut self) -> Result<EvaluatorId, Self::Error> {
+                self.0 += 1;
+                Ok(EvaluatorId(self.0))
+            }
+            fn free_evaluator(&mut self, _: EvaluatorId) {}
+            fn allocate_storage(&mut self, _: usize) -> Result<AllocationId, Self::Error> {
+                self.0 += 1;
+                Ok(AllocationId(self.0))
+            }
+            fn free_storage(&mut self, _: AllocationId) {}
+            fn retain_animation(&mut self, _: AnimSetId) {}
+            fn release_animation(&mut self, _: AnimSetId) {}
+            fn mark_animated(&mut self, _: FrameKey) {}
+        }
+        let mut arena = ModelArena::default();
+        let (scene, keys) = scene_with_frames(&mut arena, &[b"a", b"b"]);
+        let mut factory = Factory::default();
+        arena
+            .set_original_scene_animation(scene, None, 0, 1., 0, &mut factory)
+            .unwrap();
+        let mut backend = Allocate(1000);
+        let mut no_owner = OwnerlessPoseWords::default();
+        arena
+            .original_scene_controller_mut(scene)
+            .unwrap()
+            .unwrap()
+            .set_pose_frame(&mut backend, &mut no_owner, keys[0], PoseId(5))
+            .unwrap();
+        assert_eq!(arena.poses.fault_count(), 0);
+        // Clear collects the word and the arena records it; nothing is
+        // released into the registry.
+        arena.clear_original_scene_animation(scene).unwrap();
+        assert_eq!(arena.poses.ownerless_words(), &[PoseId(5)]);
+        arena
+            .original_scene_controller_mut(scene)
+            .unwrap()
+            .unwrap()
+            .set_pose_frame(&mut backend, &mut no_owner, keys[1], PoseId(6))
+            .unwrap();
+        arena.close_original_scene_controller(scene).unwrap();
+        assert!(arena.original_scene_controller(scene).unwrap().is_none());
+        assert_eq!(arena.poses.ownerless_words(), &[PoseId(5), PoseId(6)]);
+        assert!(arena.poses.faults().is_empty());
+        assert_eq!(arena.poses.fault_count(), 2);
+        assert_eq!(arena.poses.live_count(), 0);
     }
 }

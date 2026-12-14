@@ -36,6 +36,13 @@ pub enum UsingObjectId {
     Allocated(u32),
     /// The object a door embeds (`C_door::using_object`, +0x180).
     Door(ActorReferenceId),
+    /// The object a traffic generator's pedestrian embeds
+    /// (`C_traffic_element::using_object`, +0x1bc), by the generator and the
+    /// element's index in its `elements` array.
+    TrafficElement {
+        generator: ActorReferenceId,
+        element: u32,
+    },
 }
 
 /// What `S_using_object::matrix` (+0x10) points at: a matrix its owner keeps
@@ -68,6 +75,9 @@ pub const GAMEITEM_SPECIAL_ACTION: u16 = 1;
 /// c894500 game/tools.h:51-52, names mafia-re's).
 pub const USING_ACTION_OPEN_DOOR: i32 = 2000;
 pub const USING_ACTION_CLOSE_DOOR: i32 = 2001;
+/// The special action a pedestrian offers (mafia-re c894500 game/tools.h:63,
+/// name mafia-re's; GAME 0x456e8e stores 0x7de).
+pub const USING_ACTION_TALK: i32 = 2014;
 
 /// `S_using_object` (mafia-re c894500 game/tools.h:77-95; member names
 /// mafia-re's) as its owner embeds it. Floats compare bit for bit.
@@ -278,6 +288,7 @@ mod tests {
                 match object {
                     UsingObjectId::Allocated(id) => id,
                     UsingObjectId::Door(actor) => actor.identity(),
+                    UsingObjectId::TrafficElement { element, .. } => element,
                 },
             )
         }

@@ -21,7 +21,7 @@ mod sound_cache;
 pub use anim_cache::{AnimCacheCreate, AnimCacheCreateError, AnimationSetOpen};
 pub use model_cache::{
     CacheMemoryError, CpuMissionCacheMemory, ModelCacheOpenError, ModelCacheOpenProgress,
-    ModelCachePhase,
+    ModelCachePhase, ModelOpenPrediction,
 };
 pub use sound_cache::{SoundCacheOpenError, SoundCacheOpenProgress, SoundCachePhase};
 
@@ -231,6 +231,19 @@ impl MissionCaches {
     }
     pub fn strings(&self) -> &CStrings {
         &self.strings
+    }
+    /// The directory strings of a cache, in search order, as `Open` joins
+    /// them with a name (read only; a NULL rep reads as empty).
+    pub fn directory_bytes(&self, kind: MissionCacheKind) -> Result<Vec<Vec<u8>>, StringError> {
+        let mut out = Vec::new();
+        for &key in self.directories(kind) {
+            let bytes = match self.strings.string(key)?.rep {
+                Some(rep) => self.strings.rep(rep)?.bytes.clone(),
+                None => Vec::new(),
+            };
+            out.push(bytes);
+        }
+        Ok(out)
     }
     pub fn pending_arrays(&self, kind: MissionCacheKind) -> &[(u32, u32)] {
         &self.caches[kind.slot()].pending_arrays

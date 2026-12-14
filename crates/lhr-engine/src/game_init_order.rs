@@ -72,14 +72,32 @@ pub enum InitStep {
     /// active or its class `GameInit`, `CalmVehicle(20)` for cars, and
     /// `_show_progress_(i * step + 0.1)` every `every` actors. A host check
     /// with no effect runs first (native Init has none): it refuses unless
-    /// every actor's class `GameInit` is owned, and refuses an `ACTOR_CAR`
-    /// while `CalmVehicle` is not. Owned: `C_actor`'s, `C_detector`'s,
+    /// every actor's class `GameInit` is owned, refuses an `ACTOR_CAR` while
+    /// `CalmVehicle` is not, and runs each owned actor's admission check;
+    /// for a traffic generator that check predicts every counted model
+    /// (the frame-actor buffer as `GameInit` would consume it, then
+    /// `model_cache.Open`'s policy loaded into a scratch arena, then the
+    /// `back1` read) and refuses a generator whose `CreateModel` would hit a
+    /// host stop (a host loader error such as a missing file, a `back1`
+    /// property of 64 or more characters, an unreadable "base" child).
+    /// Unowned classes are named first, followed by the owned actors that
+    /// would refuse too. Owned: `C_actor`'s, `C_detector`'s,
     /// `C_box_new`'s (InitBox or InitWheel, then `C_PhThing::GameInit`'s
     /// grid insert into the session's `gifCollision` and its sound frame
     /// from the session driver) and `C_door`'s (the linked door first, the
     /// frame relinked into the primary or omni sector, its grid box and
     /// `C_using_object::AddObject` entry, `SetState` for an open door, the
-    /// turn; no sound plays because `initialized` is still false here).
+    /// turn; no sound plays because `initialized` is still false here) and
+    /// `C_traffic_generator`'s (the active limit, the pedestrian order
+    /// shuffled on the game's CRT `rand` stream, one
+    /// `C_traffic_element::CreateModel` per listed model through the
+    /// frame-actor buffer or the model cache and the arena's pose registry,
+    /// the police count and the generators' statics). HOST POLICY, not
+    /// native behaviour: kind bytes `CreateModel` leaves unwritten (a
+    /// native `Open` failure word, no `back1` child, a `back1` property that
+    /// is not 6 characters) read as 0, a non-police civilian, where natively
+    /// they are leftover heap bytes (see
+    /// `actor_world::unwritten_model_type_host_policy`).
     ActorsGameInit,
     /// Active/inactive/dead list rebuild + `ChangeActState`.
     ActorLists,
@@ -330,11 +348,16 @@ where
 /// statics' `SetVisible(true)` and `ClearElements` and each door's
 /// `ResetLinks`, then `ActorsGameInit` once its no-effect preflight finds
 /// every mission actor's class `GameInit` owned (`C_actor`'s,
-/// `C_detector`'s, `C_box_new`'s and `C_door`'s are; the
-/// `C_traffic_generator`'s is not):
+/// `C_detector`'s, `C_box_new`'s, `C_door`'s and `C_traffic_generator`'s
+/// are) and every owned actor admitted (each class's own admission check;
+/// for a traffic generator, the prediction of each counted model through
+/// the frame-actor buffer, `model_cache.Open`'s policy in a scratch arena
+/// and the `back1` read):
 /// the `intern_load` holes/scratches clears, each actor's `GameInit` in list
 /// order and the progress marks (presented like `PlayerNavi`'s); an unowned
-/// class refuses the whole step before any effect, naming every class.
+/// class refuses the whole step before any effect, naming every class and
+/// then the owned actors that would refuse too; with every class owned the
+/// first refused actor is named.
 /// Listed hydrants or using objects and an unselected pump
 /// mode stop explicitly. The
 /// `MarkInitialized` step owns its flag write. The driver stops at the first

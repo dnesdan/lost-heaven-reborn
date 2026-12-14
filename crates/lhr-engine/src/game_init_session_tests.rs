@@ -606,6 +606,15 @@ impl crate::load_scene_callback::LoadingScreenDevice for CarTablesTestDevice {
 }
 
 fn open_mise01_for_car_tables(fixture: &Fixture, session: &mut MissionLoadSession) {
+    open_mise01_for_car_tables_in(fixture, session, &[]);
+}
+
+/// [`open_mise01_for_car_tables`] with model cache directories.
+fn open_mise01_for_car_tables_in(
+    fixture: &Fixture,
+    session: &mut MissionLoadSession,
+    model_directories: &[&[u8]],
+) {
     use crate::game_camera_projection::GameCameraProjection;
     use crate::host_scene_adapters::InspectionScreen;
     use crate::mission_open_order::{OpenAttempt, OpenResult};
@@ -623,7 +632,7 @@ fn open_mise01_for_car_tables(fixture: &Fixture, session: &mut MissionLoadSessio
             &mut OpenAttempt::default(),
             "mise01",
             false,
-            &[],
+            model_directories,
             GameCameraProjection {
                 global_mode: 0,
                 screen_flag_46f4: false,
@@ -1034,8 +1043,16 @@ fn five_ds(end_time: u16) -> Vec<u8> {
 /// [`session_after_car_tables_without_pump`] hosted without a window: the
 /// headless probe's empty `ProcessWinMessages` drains.
 fn session_after_car_tables(fixture: &Fixture) -> MissionLoadSession {
+    session_after_car_tables_in(fixture, &[])
+}
+
+/// [`session_after_car_tables`] with model cache directories.
+fn session_after_car_tables_in(
+    fixture: &Fixture,
+    model_directories: &[&[u8]],
+) -> MissionLoadSession {
     use crate::host_message_pump::HostMessagePumpMode;
-    let mut session = session_after_car_tables_without_pump(fixture);
+    let mut session = session_after_car_tables_without_pump_in(fixture, model_directories);
     session
         .select_host_message_pump(HostMessagePumpMode::NoWindow)
         .unwrap();
@@ -1045,6 +1062,13 @@ fn session_after_car_tables(fixture: &Fixture) -> MissionLoadSession {
 /// A session whose `Init` has returned from `CarTables`, the steps before
 /// it run in order, with no host message-pump mode selected.
 fn session_after_car_tables_without_pump(fixture: &Fixture) -> MissionLoadSession {
+    session_after_car_tables_without_pump_in(fixture, &[])
+}
+
+fn session_after_car_tables_without_pump_in(
+    fixture: &Fixture,
+    model_directories: &[&[u8]],
+) -> MissionLoadSession {
     use crate::game_definition_tables::DefinitionKind;
     fixture.write("missions/mise01/clusters.seg", &segments_test_header(0));
     for kind in DefinitionKind::ORDER {
@@ -1059,7 +1083,7 @@ fn session_after_car_tables_without_pump(fixture: &Fixture) -> MissionLoadSessio
     let mut session = fixture.session();
     prepare_startup_indicators(fixture, &mut session);
     assert_eq!(session.read_definition_tables_for_startup(), Ok(true));
-    open_mise01_for_car_tables(fixture, &mut session);
+    open_mise01_for_car_tables_in(fixture, &mut session, model_directories);
     assert_eq!(session.segments_load_for_init(), Ok(true));
     assert_eq!(session.execute(InitStep::CarTables), Ok(()));
     // PhysicsClear's `anim_preload = true`, which this shortened order skips.
@@ -1360,7 +1384,14 @@ fn listed_hydrants_and_using_objects_stop_init_with_their_lists_kept() {
 
 /// A session whose `Init` has returned from `ShadowModels`.
 fn session_after_shadow_models(fixture: &Fixture) -> MissionLoadSession {
-    let mut session = session_after_car_tables(fixture);
+    session_after_shadow_models_in(fixture, &[])
+}
+
+fn session_after_shadow_models_in(
+    fixture: &Fixture,
+    model_directories: &[&[u8]],
+) -> MissionLoadSession {
+    let mut session = session_after_car_tables_in(fixture, model_directories);
     assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
     assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
     session
@@ -1851,7 +1882,9 @@ fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable(
     content.actors.world.base_state_mut_for_test(last).state_1c = 1;
     let detector_state = content.actors.world.state(detector).unwrap().act_state();
     session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
-    let expected = "unowned GameInit for C_car (first at actor 2); unowned C_car\u{d7}1@2; owned C_detector\u{d7}2@0, C_door\u{d7}2@1";
+    // The unowned class is named first; the owned actors the preflight
+    // would refuse too (these doors have no frame) follow.
+    let expected = "unowned GameInit for C_car (first at actor 2); unowned C_car\u{d7}1@2; owned C_detector\u{d7}2@0, C_door\u{d7}2@1; owned actors that would refuse too: mission actor 1: C_door: no frame (natively dereferenced) | mission actor 3: C_door: no frame (natively dereferenced)";
     let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
     assert_eq!(error.0, format!("ActorsGameInit: {expected}"));
     // No effect: the intern_load clears, the act states, the flag, the
@@ -3864,4 +3897,903 @@ fn discard_with_program_runtimes_or_plain(session: &mut MissionLoadSession) {
         }
         Err(error) => panic!("{error:?}: {:?}", session.discard_failure()),
     }
+}
+
+/// A pedestrian model: dummies "neck", "back1" (with `back1` as its
+/// property) and "base" under the model root.
+fn pedestrian_4ds(back1: &[u8]) -> Vec<u8> {
+    fn dummy(name: &[u8], property: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![6u8];
+        bytes.extend(0u16.to_le_bytes());
+        for value in [0f32, 0., 0., 1., 1., 1., 1., 0., 0., 0.] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend(name);
+        bytes.push(u8::try_from(property.len()).unwrap());
+        bytes.extend(property);
+        bytes.extend([0; 24]);
+        bytes
+    }
+    let mut bytes = b"4DS\0".to_vec();
+    bytes.extend(29u16.to_le_bytes());
+    bytes.extend([0; 8]);
+    bytes.extend(0u16.to_le_bytes());
+    bytes.extend(3u16.to_le_bytes());
+    bytes.extend(dummy(b"neck", b""));
+    bytes.extend(dummy(b"back1", back1));
+    bytes.extend(dummy(b"base", b""));
+    bytes.push(0);
+    bytes
+}
+
+/// `C_traffic_generator::LoadData` version 1: `max_dist` 100, then the
+/// models with their counts.
+fn traffic_generator_data(max_active: u32, models: &[(&[u8], u32)]) -> Vec<u8> {
+    let mut bytes = 1u32.to_le_bytes().to_vec();
+    bytes.push(1);
+    for bits in [
+        0x42c8_0000u32,
+        0x42c8_0000,
+        0x4248_0000,
+        0x42b4_0000,
+        0x4248_0000,
+    ] {
+        bytes.extend(bits.to_le_bytes());
+    }
+    bytes.extend(max_active.to_le_bytes());
+    bytes.extend((models.len() as u32).to_le_bytes());
+    for (name, _) in models {
+        let mut record = [0xa5u8; 17];
+        record[..name.len()].copy_from_slice(name);
+        if name.len() < 17 {
+            record[name.len()] = 0;
+        }
+        bytes.extend(record);
+    }
+    for (_, count) in models {
+        bytes.extend(count.to_le_bytes());
+    }
+    bytes
+}
+
+/// The MSVC LCG of the game's CRT stream, written out independently.
+fn msvc_rand(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(214_013).wrapping_add(2_531_011);
+    (*state >> 16) & 0x7fff
+}
+
+#[test]
+fn actors_game_init_runs_traffic_generators_and_disposal_releases_their_pedestrians() {
+    use crate::actor_world::ActorVtable;
+    use crate::animation_controller::PoseId;
+    use crate::game_collision::{DynamicCollisionMatrix, DYNCOLLF_HUMAN, DYNCOLL_OBB};
+    use crate::using_object::{UsingObjectId, UsingObjectMatrix, USING_ACTION_TALK};
+    let fixture = Fixture::new();
+    fixture.write("models/walker.4ds", &pedestrian_4ds(b"baa095"));
+    fixture.write("models/cop.4ds", &pedestrian_4ds(b"aaB100"));
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let plain = content.create_mission_actor_for_test(1);
+    let crowd = content.create_mission_actor_for_test(18);
+    let empty = content.create_mission_actor_for_test(18);
+    // A zero-count model's name is never read: no NUL within its record.
+    let unterminated = [b'x'; 17];
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(
+            5,
+            &[(b"walker.i3d", 2), (&unterminated, 0), (b"cop.i3d", 1)],
+        ),
+    );
+    content.load_traffic_generator_for_test(empty, &traffic_generator_data(10, &[]));
+    assert_eq!(
+        content.actors.world.state(crowd).unwrap().vtable,
+        ActorVtable::TrafficGenerator
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    // The stream as `srand` left it is a host input; fix it for the test.
+    session.game_inline_mut().seed_random(12345);
+    let lives_before = session.arena().live_frame_count();
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    let report = session.actors_game_init().unwrap().clone();
+    assert_eq!(
+        report
+            .census
+            .iter()
+            .map(|entry| (entry.class.as_str(), entry.count, entry.owned))
+            .collect::<Vec<_>>(),
+        [("C_actor", 1, true), ("C_traffic_generator", 2, true)]
+    );
+    assert_eq!(
+        report
+            .game_inits
+            .iter()
+            .map(|(actor, _)| *actor)
+            .collect::<Vec<_>>(),
+        [plain, crowd, empty]
+    );
+    // The order: 30 swaps of an (a, b) pair drawn a first, from the seed.
+    let mut stream = 12345u32;
+    let mut expected_order = vec![0, 1, 2];
+    for _ in 0..30 {
+        let a = (msvc_rand(&mut stream) % 3) as usize;
+        let b = (msvc_rand(&mut stream) % 3) as usize;
+        expected_order.swap(a, b);
+    }
+    // A scratch replay of the LCG gives the same order.
+    assert_eq!(expected_order, [2, 1, 0]);
+    assert_eq!(session.game_state().random_state(), stream);
+    // Pairing each b with the next a would leave the stream at the same
+    // place with a different order for this seed.
+    let mut wrong = 12345u32;
+    let mut draws: Vec<u32> = (0..60).map(|_| msvc_rand(&mut wrong)).collect();
+    draws.rotate_left(1);
+    let mut misordered = vec![0, 1, 2];
+    for pair in draws.chunks(2) {
+        misordered.swap((pair[0] % 3) as usize, (pair[1] % 3) as usize);
+    }
+    assert_ne!(misordered, expected_order);
+    let [crowd_init, empty_init] = &report.traffic_inits[..] else {
+        panic!("{:?}", report.traffic_inits)
+    };
+    assert_eq!(crowd_init.order, expected_order);
+    let slots: Vec<u32> = crowd_init
+        .create_models
+        .iter()
+        .map(|call| call.element)
+        .collect();
+    assert_eq!(
+        slots,
+        expected_order.iter().map(|&i| i as u32).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        crowd_init
+            .create_models
+            .iter()
+            .map(|call| (
+                call.name.as_slice(),
+                call.open_result,
+                call.set_pose_result,
+                call.created
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (&b"walker.i3d"[..], Some(0), Some(0), true),
+            (&b"walker.i3d"[..], Some(0), Some(0), true),
+            (&b"cop.i3d"[..], Some(0), Some(0), true),
+        ]
+    );
+    let cop = expected_order[2];
+    assert_eq!(
+        (
+            crowd_init.max_active_loaded,
+            crowd_init.max_active,
+            crowd_init.police_counted,
+            crowd_init.police_scaled,
+            crowd_init.police_last,
+            crowd_init.next_try
+        ),
+        (5, 3, 1, 1, cop, 2)
+    );
+    assert_eq!(
+        (
+            empty_init.order.len(),
+            empty_init.max_active,
+            empty_init.police_last,
+            empty_init.next_try
+        ),
+        (0, 0, -1, -1)
+    );
+    let don_ocas = session.game_state().don_ocas();
+    let tick = session.traffic_generator().tick();
+    assert_eq!(
+        (
+            tick.t_scream(),
+            tick.first_frame(),
+            tick.try_do_rici(),
+            tick.all_visible(),
+            tick.taxi_timer(),
+            tick.t_horn()
+        ),
+        (0, true, 2123, true, 0, 0)
+    );
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &content.actors.world;
+    let generator = world.traffic_generator(crowd).unwrap();
+    assert_eq!(generator.total_bits(), Some(3));
+    let game_init = generator.game_init();
+    assert_eq!(
+        (
+            game_init.active,
+            game_init.max_active_orig,
+            game_init.num_active,
+            game_init.num_elements,
+            game_init.next_try,
+            game_init.police_last
+        ),
+        (Some(false), Some(5), Some(0), Some(3), Some(2), Some(cop))
+    );
+    assert!(world.traffic_generator(empty).unwrap().elements().is_none());
+    let elements = generator.elements().unwrap();
+    assert_eq!(elements.len(), 3);
+    let mut necks = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let is_cop = index as i32 == cop;
+        let model = element.frame().unwrap();
+        let root = model.root();
+        let reference = arena.lookup_reference(root);
+        assert_eq!(element.generator(), Some(crowd));
+        assert!(!element.active());
+        assert_eq!(element.made_human(), Some(false));
+        assert_eq!(element.max_dist(), Some(0x42c8_0000));
+        // "baa095": 95 * 0.01f; "aaB100" upper-cased: kind 1, police.
+        let (scale_bits, model_type) = if is_cop {
+            (0x3f80_0000, [0, 0, 1])
+        } else {
+            (0x3f73_3333, [1, 0, 0])
+        };
+        assert_eq!(element.scale().map(f32::to_bits), Some(scale_bits));
+        assert_eq!(element.model_type().stored(), Some(model_type));
+        let state = arena.state(root).unwrap();
+        assert_eq!(state.scale.map(f32::to_bits), [scale_bits; 3]);
+        // FFTREE | WMAT_VALID | MAT_VALID | QUAT_VALID | ROT_VALID; ON,
+        // UPDATE and the bound-volume bits clear (see the buffered test).
+        assert_eq!(state.flags, 0x2000_003c, "{:#010x}", state.flags);
+        assert_eq!(arena.frame_name_or_empty(root).unwrap(), b"p_traff_elem");
+        let slot = crate::actor_world::get_frame_actor(arena, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(arena.actor_data_record(slot).unwrap(), Some(crowd));
+        // "base" is a dummy, not a SNGM/SMMR visual.
+        assert_eq!(element.base(), Some(None));
+        let neck = element.neck().unwrap();
+        // CreatePose's reference and the neck interpolator's.
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        assert_eq!(
+            arena.poses.pose(neck).unwrap().scale().map(f32::to_bits),
+            [0x3f80_0000; 3]
+        );
+        necks.push(neck);
+        let coll = element.coll();
+        assert_eq!(coll.kind, DYNCOLL_OBB);
+        assert_eq!(coll.flags, DYNCOLLF_HUMAN);
+        assert_eq!(coll.frame, Some(reference));
+        assert_eq!(coll.owner, don_ocas);
+        assert!(!coll.in_cell());
+        assert_eq!(coll.sphere_pos.map(f32::to_bits), [0, 0.9f32.to_bits(), 0]);
+        assert_eq!(
+            coll.sphere_radius.to_bits(),
+            (f32::from_bits(scale_bits) * 1.15f32).to_bits()
+        );
+        assert_eq!(
+            coll.bbox.map(|v| v.map(f32::to_bits)),
+            [
+                [(-0.5f32).to_bits(), 0, (-0.5f32).to_bits()],
+                [0.5f32.to_bits(), 0x3fe6_6666, 0.5f32.to_bits()]
+            ]
+        );
+        assert_eq!(
+            coll.matrix,
+            Some(DynamicCollisionMatrix::FrameWorld(reference))
+        );
+        assert_eq!(
+            coll.inv_matrix,
+            Some(DynamicCollisionMatrix::TrafficElementInvMatrix {
+                generator: crowd,
+                element: index as u32
+            })
+        );
+        let inverse = element.inv_matrix().unwrap().elements;
+        let reciprocal = (1.0f32 / f32::from_bits(scale_bits)).to_bits();
+        assert_eq!(
+            [inverse[0], inverse[5], inverse[10]].map(f32::to_bits),
+            [reciprocal; 3]
+        );
+        let using = element.using_object().unwrap();
+        assert_eq!(using.pos, [0.0, 1.0, 0.0]);
+        assert_eq!(using.radius_sq.to_bits(), 0x3f33_3333);
+        assert_eq!(using.matrix, Some(UsingObjectMatrix::FrameWorld(reference)));
+        assert_eq!(
+            (using.flags, using.frame, using.actor),
+            (0, Some(reference), don_ocas)
+        );
+        assert_eq!(
+            (using.item.id, using.item.ammo_loaded),
+            (1, USING_ACTION_TALK)
+        );
+        assert_eq!(
+            using.item.using_object,
+            Some(UsingObjectId::TrafficElement {
+                generator: crowd,
+                element: index as u32
+            })
+        );
+    }
+    assert_eq!(arena.poses.live_count(), 3);
+    assert!(necks.iter().all(|neck| neck.0 != 0));
+    assert!(necks.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_ne!(necks[0], PoseId(0));
+    // Three pedestrian models, and two pristine cache copies.
+    assert!(arena.live_frame_count() > lives_before);
+    // The using objects are not listed, the collisions not inserted.
+    assert!(session.owned_counts().unwrap().using_objects == 0);
+    let counts = session.owned_counts().unwrap();
+    assert_eq!((counts.traffic_elements, counts.poses), (3, 3));
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn unwritten_model_types_read_as_host_policy_zero_and_are_not_counted_as_police() {
+    use crate::actor_world::{is_police_kind, unwritten_model_type_host_policy, ElementModelType};
+    let fixture = Fixture::new();
+    fixture.write("models/walker.4ds", &pedestrian_4ds(b"baa095"));
+    fixture.write("models/short.4ds", &pedestrian_4ds(b"ab100"));
+    fixture.write("models/cop.4ds", &pedestrian_4ds(b"aab100"));
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(4, &[(b"walker.i3d", 1), (b"short.i3d", 2), (b"cop.i3d", 1)]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    session.game_inline_mut().seed_random(7);
+    // Admitted: an unwritten model_type is not a refusal.
+    let census = session.traffic_generator_census().unwrap();
+    assert_eq!(census[0].admission, Some(Ok(4)));
+    assert_eq!(census[0].model_type_policy.len(), 1);
+    let (name, count, why) = &census[0].model_type_policy[0];
+    assert_eq!((name.as_slice(), *count), (&b"short.i3d"[..], 2));
+    assert!(why.contains("\"ab100\" is 5 characters, not 6"), "{why}");
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    let report = session.actors_game_init().unwrap().clone();
+    let init = &report.traffic_inits[0];
+    let slots_of = |name: &[u8]| -> Vec<u32> {
+        init.create_models
+            .iter()
+            .filter(|call| call.name == name)
+            .map(|call| call.element)
+            .collect()
+    };
+    let (short, cop) = (slots_of(b"short.i3d"), slots_of(b"cop.i3d")[0]);
+    assert_eq!(
+        init.model_type_policy,
+        short
+            .iter()
+            .map(|&slot| (slot, b"short.i3d".to_vec()))
+            .collect::<Vec<_>>()
+    );
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let generator = content.actors.world.traffic_generator(crowd).unwrap();
+    let elements = generator.elements().unwrap();
+    for &slot in &short {
+        let element = &elements[slot as usize];
+        // The model loaded; only its kind bytes stay unwritten (scale 1.0).
+        assert!(element.frame().is_some());
+        assert_eq!(element.model_type(), ElementModelType::Unwritten);
+        assert_eq!(element.model_type().read(), [0, 0, 0]);
+        assert_eq!(element.scale().map(f32::to_bits), Some(0x3f80_0000));
+    }
+    assert_eq!(unwritten_model_type_host_policy(), [0, 0, 0]);
+    assert!(!is_police_kind(unwritten_model_type_host_policy()[2]));
+    // Policy 0 counts the one cop; a policy value of 1 or 3 would count
+    // three, and the scan from 0 would stop at the lowest of those slots.
+    assert_eq!((init.police_counted, init.police_scaled), (1, 1));
+    assert_eq!(init.police_last, cop as i32);
+    for value in [1u8, 3] {
+        assert!(is_police_kind(value));
+        let counted = elements
+            .iter()
+            .filter(|element| {
+                is_police_kind(element.model_type().stored().unwrap_or([0, 0, value])[2])
+            })
+            .count();
+        assert_eq!(counted, 3);
+    }
+    // With this seed an unwritten element sits below the cop, so a police
+    // policy value would have moved `police_last` there.
+    assert!(short.iter().any(|&slot| slot < cop), "{short:?} {cop}");
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn a_missing_pedestrian_model_refuses_traffic_game_init_before_the_cache_open() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content
+        .load_traffic_generator_for_test(crowd, &traffic_generator_data(2, &[(b"missing.i3d", 1)]));
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    let random = session.game_state().random_state();
+    let frames = session.arena().live_frame_count();
+    let (result, presents) = presented_actors_game_init(&mut session);
+    let error = result.unwrap_err();
+    // The host loader has no native NOFILE word for an absent file: the
+    // prediction stops, and the generator refuses before any effect.
+    assert!(error.contains("models[0] \"missing.i3d\""), "{error}");
+    assert!(
+        error.contains("host stop in the Open prediction"),
+        "{error}"
+    );
+    assert_eq!(presents, 0);
+    assert!(session.actors_game_init().is_none());
+    assert_eq!(session.game_state().random_state(), random);
+    assert_eq!(session.arena().live_frame_count(), frames);
+    assert!(!session
+        .caches()
+        .is_interrupted(crate::mission_resources::MissionCacheKind::Model));
+    assert!(session
+        .content_and_arena_mut_for_test()
+        .0
+        .actors
+        .world
+        .traffic_generator(crowd)
+        .unwrap()
+        .elements()
+        .is_none());
+    // The cache was never entered, so terminal disposal completes.
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert!(session.discard_failure().is_none());
+    assert_eq!(
+        session.discard_progress().phase,
+        crate::mission_load_session::MissionDiscardPhase::Complete
+    );
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn a_pedestrian_model_without_a_back1_child_reads_host_policy_zero() {
+    use crate::actor_world::ElementModelType;
+    let fixture = Fixture::new();
+    // The same model with its "back1" dummy named "back2": CreateModel
+    // finds no back1 child and stores only the 1.0 scale.
+    let mut unmarked = pedestrian_4ds(b"aab100");
+    let at = unmarked
+        .windows(6)
+        .position(|window| window == b"\x05back1")
+        .unwrap();
+    unmarked[at + 5] = b'2';
+    fixture.write("models/unmarked.4ds", &unmarked);
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(2, &[(b"unmarked.i3d", 2)]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    let census = session.traffic_generator_census().unwrap();
+    assert_eq!(census[0].admission, Some(Ok(2)));
+    let (_, count, why) = &census[0].model_type_policy[0];
+    assert_eq!(*count, 2);
+    assert!(why.contains("no \"back1\" child"), "{why}");
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    let report = session.actors_game_init().unwrap().clone();
+    let init = &report.traffic_inits[0];
+    assert_eq!(init.model_type_policy.len(), 2);
+    // The property would have been a police kind; without the child the
+    // bytes are unwritten and read as 0: no police.
+    assert_eq!((init.police_counted, init.police_last), (0, -1));
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let generator = content.actors.world.traffic_generator(crowd).unwrap();
+    for element in generator.elements().unwrap() {
+        assert_eq!(element.model_type(), ElementModelType::Unwritten);
+        assert_eq!(element.scale().map(f32::to_bits), Some(0x3f80_0000));
+    }
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn a_native_open_failure_leaves_the_element_without_a_model_and_reads_host_policy_zero() {
+    use crate::actor_world::ElementModelType;
+    let fixture = Fixture::new();
+    fixture.write("models/walker.4ds", &pedestrian_4ds(b"baa095"));
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    // A name without an extension dot: the model loader answers with the
+    // native word 0x80000007 in every directory, so Open fails natively.
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(2, &[(b"walker.i3d", 1), (b"nodot", 1)]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    let frames = session.arena().live_frame_count();
+    let census = session.traffic_generator_census().unwrap();
+    assert_eq!(census[0].admission, Some(Ok(2)));
+    let (name, count, why) = &census[0].model_type_policy[0];
+    assert_eq!((name.as_slice(), *count), (&b"nodot"[..], 1));
+    assert!(why.contains("native word 0x80000007"), "{why}");
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    let report = session.actors_game_init().unwrap().clone();
+    let init = &report.traffic_inits[0];
+    let call = init
+        .create_models
+        .iter()
+        .find(|call| call.name == b"nodot")
+        .unwrap();
+    assert_eq!(call.open_result, Some(0x8000_0007u32 as i32));
+    assert!(!call.created);
+    assert_eq!(
+        init.model_type_policy,
+        vec![(call.element, b"nodot".to_vec())]
+    );
+    assert_eq!((init.police_counted, init.police_last), (0, -1));
+    // The walker's model was made; the failed Open's frame was released.
+    assert!(session.arena().live_frame_count() > frames);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let generator = content.actors.world.traffic_generator(crowd).unwrap();
+    let element = &generator.elements().unwrap()[call.element as usize];
+    assert_eq!(element.frame(), None);
+    assert_eq!(element.model_type(), ElementModelType::Unwritten);
+    assert_eq!(element.scale(), None);
+    assert_eq!(element.neck(), None);
+    assert_eq!(element.max_dist(), Some(0x42c8_0000));
+    assert_eq!(element.made_human(), Some(false));
+    assert!(!session
+        .caches()
+        .is_interrupted(crate::mission_resources::MissionCacheKind::Model));
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn a_back1_property_that_overruns_the_copy_buffer_refuses_traffic_game_init_before_any_effect() {
+    let fixture = Fixture::new();
+    fixture.write("models/walker.4ds", &pedestrian_4ds(b"baa095"));
+    fixture.write("models/long.4ds", &pedestrian_4ds(&[b'a'; 64]));
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(2, &[(b"walker.i3d", 1), (b"long.i3d", 1)]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    session.game_inline_mut().seed_random(7);
+    let frames = session.arena().live_frame_count();
+    let (result, presents) = presented_actors_game_init(&mut session);
+    let error = result.unwrap_err();
+    assert!(error.contains("would stop in CreateModel"), "{error}");
+    assert!(error.contains("models[1] \"long.i3d\""), "{error}");
+    assert!(
+        error.contains("overruns CreateModel's 0x40-byte strcpy buffer"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("generator actor {}", crowd.identity())),
+        "{error}"
+    );
+    assert_eq!(presents, 0);
+    assert!(session.actors_game_init().is_none());
+    assert_eq!(session.game_state().random_state(), 7);
+    assert_eq!(session.arena().live_frame_count(), frames);
+    assert_eq!(session.arena().poses.live_count(), 0);
+    assert!(session
+        .content_and_arena_mut_for_test()
+        .0
+        .actors
+        .world
+        .traffic_generator(crowd)
+        .unwrap()
+        .elements()
+        .is_none());
+    // Still refused, still with no effect.
+    assert!(presented_actors_game_init(&mut session).0.is_err());
+    assert!(session.actors_game_init().is_none());
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn traffic_game_init_scales_by_its_ratios_and_keeps_the_police_it_scans_first() {
+    let fixture = Fixture::new();
+    fixture.write("models/walker.4ds", &pedestrian_4ds(b"baa095"));
+    fixture.write("models/cop.4ds", &pedestrian_4ds(b"aab100"));
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(5, &[(b"walker.i3d", 1), (b"cop.i3d", 4)]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    // ratio_all 0.5: (int)(5 * .5f + .5f) = 3, below the 5 elements;
+    // ratio_police 0.4f: (int)(4 * .4f + .5f) = 2 of the 4 police.
+    *session.traffic_ratios_mut_for_test() = crate::traffic_generator::TrafficGeneratorRatios {
+        all_bits: 0.5f32.to_bits(),
+        police_bits: 0.4f32.to_bits(),
+    };
+    session.game_inline_mut().seed_random(424_242);
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    // The order, replayed independently: 50 (a, b) swaps, a first.
+    let mut stream = 424_242u32;
+    let mut order = vec![0, 1, 2, 3, 4];
+    for _ in 0..50 {
+        let a = (msvc_rand(&mut stream) % 5) as usize;
+        let b = (msvc_rand(&mut stream) % 5) as usize;
+        order.swap(a, b);
+    }
+    // The walker takes elements[order[0]], the four police the rest.
+    let mut police: Vec<i32> = order[1..].to_vec();
+    police.sort_unstable();
+    // Scanning up and keeping two stops at the second police element;
+    // scanning down would stop at the third, never decrementing at the
+    // fourth.
+    let (up, down, undecremented) = (police[1], police[2], police[3]);
+    assert_ne!(up, down);
+    let report = session.actors_game_init().unwrap().clone();
+    let init = &report.traffic_inits[0];
+    assert_eq!(init.order, order);
+    assert_eq!(
+        (
+            init.max_active_loaded,
+            init.max_active,
+            init.police_counted,
+            init.police_scaled,
+            init.police_last,
+            init.next_try
+        ),
+        (5, 3, 4, 2, up, 3)
+    );
+    assert_ne!(init.police_last, undecremented);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let generator = content.actors.world.traffic_generator(crowd).unwrap();
+    assert_eq!(generator.total_bits(), Some(3));
+    let game_init = generator.game_init();
+    assert_eq!(
+        (
+            game_init.max_active_orig,
+            game_init.num_elements,
+            game_init.next_try,
+            game_init.police_last
+        ),
+        (Some(5), Some(5), Some(3), Some(up))
+    );
+    let kinds: Vec<u8> = generator
+        .elements()
+        .unwrap()
+        .iter()
+        .map(|element| element.model_type().read()[2])
+        .collect();
+    for (index, kind) in kinds.iter().enumerate() {
+        assert_eq!(*kind == 1, police.contains(&(index as i32)), "{kinds:?}");
+    }
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+/// A pedestrian model as parsed data: a skinned singlemesh "base" (an SNGM
+/// visual), its two joints, a dummy "neck" and a dummy "back1" with
+/// `back1` as its property.
+fn singlemesh_pedestrian(back1: &[u8]) -> std::sync::Arc<lhr_assets::Model> {
+    let mut source = (*crate::model_loading::tests::skinned_source()).clone();
+    source.frames[0].name = "base".into();
+    source.frames[0].name_bytes = b"base".to_vec();
+    for (name, property) in [(&b"neck"[..], &b""[..]), (b"back1", back1)] {
+        let mut dummy = crate::model_loading::tests::frame(6, None, [0.0; 3]);
+        dummy.name = String::from_utf8(name.to_vec()).unwrap();
+        dummy.name_bytes = name.to_vec();
+        dummy.properties = property.to_vec();
+        source.frames.push(dummy);
+    }
+    std::sync::Arc::new(source)
+}
+
+#[test]
+fn a_buffered_pedestrian_model_is_reused_where_it_stands() {
+    use crate::mission_scene_loading::FrameActorBufferEntry;
+    use crate::native_transform::SQuat;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    content.load_traffic_generator_for_test(
+        crowd,
+        &traffic_generator_data(1, &[(b"Buffered.I3D", 1)]),
+    );
+    // A model kept from an earlier mission, standing turned and away from
+    // the origin; no file backs it.
+    let model = arena.create_model().unwrap();
+    arena
+        .load_parsed_into_model(model, singlemesh_pedestrian(b"ddb080"))
+        .unwrap();
+    let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+    arena
+        .load_plain_visual_resources(model, &installation)
+        .unwrap();
+    let root = model.root();
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    arena
+        .graph
+        .assign_rotation(
+            root,
+            SQuat {
+                wxyz: [half, 0.0, half, 0.0],
+            },
+        )
+        .unwrap();
+    arena
+        .graph
+        .assign_position(root, [10.0, 2.0, -4.0])
+        .unwrap();
+    let base_frame = arena
+        .model(model)
+        .unwrap()
+        .frames
+        .iter()
+        .copied()
+        .find(|&frame| arena.frame_name_or_empty(frame).unwrap() == b"base")
+        .unwrap();
+    session
+        .frame_actor_buffer_mut_for_test()
+        .push(FrameActorBufferEntry {
+            actor: None,
+            frame: root,
+            name: b"buffered.i3d".to_vec(),
+            release_frame: false,
+        });
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()), "{:?}", session.actors_game_init());
+    let report = session.actors_game_init().unwrap().clone();
+    let call = &report.traffic_inits[0].create_models[0];
+    assert!(call.from_buffer);
+    assert_eq!(call.open_result, None);
+    assert!(call.created);
+    assert_eq!(session.owned_counts().unwrap().frame_actor_buffer, 0);
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let generator = content.actors.world.traffic_generator(crowd).unwrap();
+    let element = &generator.elements().unwrap()[0];
+    assert_eq!(element.frame(), Some(model));
+    // The "base" child is a SNGM visual: stored.
+    assert_eq!(
+        element.base(),
+        Some(Some(arena.lookup_reference(base_frame)))
+    );
+    // "DDB080": scale 80 * 0.01f (0x3f4ccccc; 80 / 100 would round to
+    // 0x3f4ccccd), kind [3, 3, 1] (police).
+    let scale = f32::from_bits(0x3f4c_cccc);
+    assert_eq!(element.scale().map(f32::to_bits), Some(scale.to_bits()));
+    assert_eq!(element.model_type().stored(), Some([3, 3, 1]));
+    assert_eq!(report.traffic_inits[0].police_last, 0);
+    // The full frame flags after SetName, SetOn(false), SetScale, Update
+    // and GetWorldPos (mafia-re c894500 ls3df/I3D/I3d_common.h:265-294):
+    // FFTREE 0x20000000 (named into the driver's fast-find tree), WMAT_VALID
+    // 0x20, MAT_VALID 0x10, QUAT_VALID 0x8 (SetScale), ROT_VALID 0x4; ON
+    // (SetOn(false)), UPDATE (Update) and the bound-volume bits clear.
+    let flags = arena.state(root).unwrap().flags;
+    assert_eq!(flags, 0x2000_003c, "{flags:#010x}");
+    // The sphere stands 0.9 above the world position.
+    let coll = element.coll();
+    assert_eq!(
+        coll.sphere_pos.map(f32::to_bits),
+        [10.0f32, 2.0 + 0.9, -4.0].map(f32::to_bits)
+    );
+    assert_eq!(coll.sphere_radius.to_bits(), (scale * 1.15f32).to_bits());
+    // The stored inverse undoes the world matrix, all sixteen entries.
+    let world = arena.world_matrix(root).unwrap().elements;
+    let inverse = element.inv_matrix().unwrap().elements;
+    for row in 0..4 {
+        for column in 0..4 {
+            let product: f32 = (0..4)
+                .map(|k| world[row * 4 + k] * inverse[k * 4 + column])
+                .sum();
+            let identity = if row == column { 1.0 } else { 0.0 };
+            assert!(
+                (product - identity).abs() < 1e-5,
+                "({row}, {column}): {product} in {world:?} x {inverse:?}"
+            );
+        }
+    }
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(
+        session.owned_counts().unwrap(),
+        crate::mission_load_session::MissionOwnedCounts::default()
+    );
+}
+
+#[test]
+fn traffic_game_init_admission_refuses_unreadable_generators_with_no_effect() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let crowd = content.create_mission_actor_for_test(18);
+    // A counted model whose name has no NUL within its record.
+    content.load_traffic_generator_for_test(crowd, &traffic_generator_data(2, &[(&[b'y'; 17], 1)]));
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    let random = session.game_state().random_state();
+    let frames = session.arena().live_frame_count();
+    let (result, presents) = presented_actors_game_init(&mut session);
+    let error = result.unwrap_err();
+    assert!(error.contains("no NUL within its 17 bytes"), "{error}");
+    assert_eq!(presents, 0);
+    assert!(session.actors_game_init().is_none());
+    assert_eq!(session.game_state().random_state(), random);
+    assert_eq!(session.arena().live_frame_count(), frames);
+    assert_eq!(session.arena().poses.live_count(), 0);
+    discard_with_program_runtimes_or_plain(&mut session);
+}
+
+#[test]
+fn a_recorded_pose_fault_shows_in_the_owner_counts_and_refuses_terminal_disposal() {
+    use crate::animation_controller::{OwnerlessPoseWords, PoseBackend, PoseId};
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    assert_eq!(session.owned_counts().unwrap().pose_faults, 0);
+    // A pose word found on a controller with no pose owner.
+    let mut words = OwnerlessPoseWords::default();
+    words.release_pose(PoseId(5));
+    session
+        .content_and_arena_mut_for_test()
+        .1
+        .poses
+        .record_ownerless_words(words);
+    assert_eq!(session.owned_counts().unwrap().pose_faults, 1);
+    let result = match session.discard_terminal() {
+        Err(crate::mission_load_session::MissionDiscardCallError::ProgramRuntimeRetained) => {
+            session
+                .discard_terminal_after_interrupted_init_host()
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+        }
+        other => other.map_err(|error| format!("{error:?}")),
+    };
+    assert!(result.is_err());
+    let failure = session.discard_failure().expect("a recorded refusal");
+    assert!(
+        matches!(
+            failure.cause,
+            crate::mission_load_session::MissionDiscardCause::PoseFaults {
+                unknown: 0,
+                ownerless: 1
+            }
+        ),
+        "{failure:?}"
+    );
+    assert_ne!(
+        session.discard_progress().phase,
+        crate::mission_load_session::MissionDiscardPhase::Complete
+    );
 }

@@ -68,8 +68,11 @@ impl ModelControllerAllocation {
             test_callback: None,
         }
     }
-    fn close(&mut self) {
-        self.controller.close(&mut ReleaseResources);
+    /// The controller's close with the interpolator destructor's pose
+    /// release into `poses`.
+    fn close_with_poses<P: crate::animation_controller::PoseBackend>(&mut self, poses: &mut P) {
+        self.controller
+            .close_with_poses(&mut ReleaseResources, poses);
     }
     pub(crate) fn storage_bytes(&self) -> Option<usize> {
         self.controller.storage_bytes()
@@ -77,8 +80,20 @@ impl ModelControllerAllocation {
 }
 impl Drop for ModelControllerAllocation {
     fn drop(&mut self) {
-        self.close();
+        // Reached with words held only when the arena itself is dropped (an
+        // explicit close releases them first); its pose registry drops with
+        // it, so the words are discarded rather than released.
+        self.close_with_poses(&mut DroppedPoseRegistry);
     }
+}
+
+/// The pose words of a controller dropped together with its arena: the
+/// registry they name is dropped as well.
+struct DroppedPoseRegistry;
+
+impl crate::animation_controller::PoseBackend for DroppedPoseRegistry {
+    fn retain_pose(&mut self, _pose: crate::animation_controller::PoseId) {}
+    fn release_pose(&mut self, _pose: crate::animation_controller::PoseId) {}
 }
 
 #[derive(Debug)]
@@ -275,34 +290,48 @@ impl LiveControllerResourceBackend for LiveResources<'_> {
     }
 }
 
+/// Concrete source-host allocation policy for the original loader/cache
+/// callers. The Box/IPolSet is the actual controller allocation. Its unwritten
+/// dirty byte uses an explicit host false seed; SetAnimation and SetPose set it
+/// before use. This is not a native heap observation or recoverable native OOM.
+struct HostControllerFactory;
+impl ModelControllerFactory for HostControllerFactory {
+    type Error = Infallible;
+    fn allocate(
+        &mut self,
+        owner: ModelAnimationDestination,
+    ) -> Result<Option<ModelControllerAllocation>, Self::Error> {
+        Ok(Some(ModelControllerAllocation::new(owner, false)))
+    }
+    fn allocation_failed(
+        &mut self,
+        _: ModelControllerAllocationFailure,
+    ) -> Result<(), Self::Error> {
+        unreachable!("host Box allocation does not return a native null")
+    }
+}
+
 impl ModelArena {
-    /// Concrete source-host allocation policy for the original loader/cache
-    /// caller. The Box/IPolSet is the actual controller allocation. Its unwritten
-    /// dirty byte uses an explicit host false seed; SetAnimation sets it before
-    /// use. This is not a native heap observation or recoverable native OOM.
+    /// See [`HostControllerFactory`].
     pub(crate) fn bind_loaded_model_animation(
         &mut self,
         model: ModelKey,
         resource: Option<&LiveAnimationResource>,
     ) -> Result<u32, ModelError> {
-        struct HostControllerFactory;
-        impl ModelControllerFactory for HostControllerFactory {
-            type Error = Infallible;
-            fn allocate(
-                &mut self,
-                owner: ModelAnimationDestination,
-            ) -> Result<Option<ModelControllerAllocation>, Self::Error> {
-                Ok(Some(ModelControllerAllocation::new(owner, false)))
-            }
-            fn allocation_failed(
-                &mut self,
-                _: ModelControllerAllocationFailure,
-            ) -> Result<(), Self::Error> {
-                unreachable!("host Box allocation does not return a native null")
-            }
-        }
         self.set_original_model_animation(model, resource, 0, 1., 0, &mut HostControllerFactory)
             .map_err(|error| ModelError::AnimationBinding(format!("{error:?}")))
+    }
+    /// `I3D_model::SetPose(name, pose)` (RVA 0x34210) for a game caller,
+    /// with the host controller allocation of [`HostControllerFactory`]:
+    /// returns the native result word (0 hit, 0x80000006 miss).
+    pub(crate) fn set_model_pose_named_host(
+        &mut self,
+        model: ModelKey,
+        frame_name: &[u8],
+        pose: crate::animation_controller::PoseId,
+    ) -> Result<u32, ModelError> {
+        self.set_original_model_pose_named(model, frame_name, pose, &mut HostControllerFactory)
+            .map_err(|error| ModelError::AnimationBinding(format!("SetPose: {error:?}")))
     }
     pub(crate) fn admit_cache_animation_source(&self, model: ModelKey) -> Result<(), ModelError> {
         match &self.model(model)?.original_ipol_set {
@@ -541,6 +570,7 @@ impl ModelArena {
                 #[cfg(test)]
                 test_callback: &mut allocation.test_callback,
             },
+            &mut self.poses,
             entries,
         );
         match result {
@@ -586,6 +616,7 @@ impl ModelArena {
                 #[cfg(test)]
                 test_callback: &mut allocation.test_callback,
             },
+            &mut self.poses,
             destination,
             pose,
         );
@@ -633,6 +664,7 @@ impl ModelArena {
                 #[cfg(test)]
                 test_callback: &mut allocation.test_callback,
             },
+            &mut self.poses,
             frame_name,
             pose,
         );
@@ -778,15 +810,24 @@ impl ModelArena {
             Some(OriginalModelController::External(_)) => {
                 return Err(ModelError::UnsupportedActiveModelController(model))
             }
-            Some(OriginalModelController::Owned(allocation)) => allocation.close(),
+            Some(OriginalModelController::Owned(allocation)) => {
+                allocation.close_with_poses(&mut self.poses)
+            }
         }
         // Destruction completed while the owner remained published.
         self.models[mi].original_ipol_set = None;
         Ok(())
     }
     pub fn clear_original_model_animation(&mut self, model: ModelKey) -> Result<(), ModelError> {
-        if let Some(controller) = self.original_model_controller_mut(model)? {
-            controller.clear(&mut ReleaseResources);
+        let mi = self.model_index(model)?;
+        match &mut self.models[mi].original_ipol_set {
+            None => {}
+            Some(OriginalModelController::Owned(allocation)) => allocation
+                .controller
+                .clear_with_poses(&mut ReleaseResources, &mut self.poses),
+            Some(OriginalModelController::External(_)) => {
+                return Err(ModelError::UnsupportedActiveModelController(model))
+            }
         }
         Ok(())
     }
@@ -1319,11 +1360,17 @@ impl ModelArena {
         if self.models[mi].closing {
             return Err(ModelError::CloseIncomplete(model));
         }
-        let Some(controller) = self.original_model_controller_mut(model)? else {
-            return Ok(false);
-        };
-        controller.reset_all_poses();
-        Ok(true)
+        match &mut self.models[mi].original_ipol_set {
+            None => Ok(false),
+            Some(OriginalModelController::Owned(allocation)) => {
+                // Each word goes through SetPose(NULL): released, not dropped.
+                allocation.controller.reset_all_poses_seam(&mut self.poses);
+                Ok(true)
+            }
+            Some(OriginalModelController::External(_)) => {
+                Err(ModelError::UnsupportedActiveModelController(model))
+            }
+        }
     }
 }
 
@@ -2488,29 +2535,72 @@ mod tests {
         assert_eq!(declining.failures.len(), failures_before);
         arena.close(fresh).unwrap();
         arena.release(fresh.root()).unwrap();
-        // Frame-identity targeting on a member frame.
+        // Frame-identity targeting on a member frame: 0x1e230 retains.
         let members = arena.model(model).unwrap().frames.clone();
+        let framed = arena.poses.create_pose().unwrap();
         assert_eq!(
             arena
-                .set_original_model_pose_frame(model, members[0], PoseId(2), &mut factory)
+                .set_original_model_pose_frame(model, members[0], framed, &mut factory)
                 .unwrap(),
             0
         );
         assert_eq!(arena.original_model_num_interpolators(model).unwrap(), 1);
-        // Name targeting hits and misses.
+        assert_eq!(arena.poses.pose(framed).unwrap().refcount(), 2);
+        // Name targeting hits and misses with a driver-created pose: the hit
+        // releases the word it replaces and retains the new one (0x1e230),
+        // the miss moves nothing.
+        let neck = arena.poses.create_pose().unwrap();
         assert_eq!(
             arena
-                .set_original_model_pose_named(model, b"A", PoseId(3), &mut factory)
+                .set_original_model_pose_named(model, b"A", neck, &mut factory)
                 .unwrap(),
             0
         );
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        assert_eq!(arena.poses.pose(framed).unwrap().refcount(), 1);
+        assert_eq!(arena.poses.faults(), &[] as &[PoseId]);
+        // Same word again: no retain, no release.
         assert_eq!(
             arena
-                .set_original_model_pose_named(model, b"missing", PoseId(3), &mut factory)
+                .set_original_model_pose_named(model, b"A", neck, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        assert_eq!(
+            arena
+                .set_original_model_pose_named(model, b"missing", neck, &mut factory)
                 .unwrap(),
             0x8000_0006
         );
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        // ResetAllPoses goes through SetPose(NULL): the word is released.
+        assert!(arena.reset_all_model_poses(model).unwrap());
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 1);
+        assert_eq!(
+            arena
+                .set_original_model_pose_named(model, b"A", neck, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        // Clear frees the active interpolators, each releasing its word.
+        arena.clear_original_model_animation(model).unwrap();
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 1);
+        assert_eq!(
+            arena
+                .set_original_model_pose_named(model, b"A", neck, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 2);
+        // Closing the controller runs the interpolator destructor release.
         arena.close(model).unwrap();
+        assert_eq!(arena.poses.pose(neck).unwrap().refcount(), 1);
+        assert_eq!(arena.poses.release(neck).unwrap(), 0);
+        assert_eq!(arena.poses.release(framed).unwrap(), 0);
+        assert_eq!(arena.poses.live_count(), 0);
+        assert!(arena.poses.faults().is_empty());
         arena.release(model.root()).unwrap();
         assert_eq!(arena.live_frame_count(), 0);
     }

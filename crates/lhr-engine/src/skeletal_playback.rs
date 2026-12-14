@@ -438,7 +438,10 @@ impl Drop for SkeletalPlayback {
     fn drop(&mut self) {
         // Close has no destination writes; release owned evaluators/resources
         // in recovered order before Rust drops the remaining host fields.
-        self.controller.close(&mut Resources {
+        // This adapter has no pose owner and lends its controller only as
+        // `&IPolSet`, so no pose word can be stored on it: the close finds
+        // none.
+        let _no_pose_words = self.controller.close(&mut Resources {
             model: None,
             next: 0,
         });

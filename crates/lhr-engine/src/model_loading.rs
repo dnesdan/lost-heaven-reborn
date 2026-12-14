@@ -392,6 +392,9 @@ pub struct ModelArena {
     /// The driver's `I3D_animation_set` heap (`CreateAnimationSet`, LS3DF
     /// 0x192c0), whose sets the anim cache holds.
     animation_sets: crate::animation_set_store::AnimationSetArena,
+    /// Driver-created `I3D_pose` objects (`CreatePose`, LS3DF 0x19320) and
+    /// their refcounts, shared by the models' interpolators.
+    pub(crate) poses: crate::animation_pose::PoseRegistry,
 }
 /// Borrowed target for explicit host skeletal playback in the actual shared
 /// scene arena. It owns no frames, controller, source mapping or pose copy.

@@ -1,7 +1,16 @@
-//! One retained random stream for script programs. Other native rand()
+//! One retained random stream for script programs and
+//! `C_traffic_generator::GameInit`'s element shuffle. Other native rand()
 //! consumers (lights, glass, vehicle audio) still keep private sequences.
 //! Reuses the VM's MSVC sequence; ownership wiring, not new function credit.
 //! Reference: mafia-re fe7e7464, C_actor.cpp rnd overloads (RVA 0x8450/0x8470).
+//!
+//! Porting note: Game.exe has one CRT `holdrand` (GAME 0x63a200) behind
+//! `rand()` (GAME 0x610791). The car, bridge, railway, human, pumper,
+//! traffic car and entity `GameInit`s, `CalmVehicle` and the other rand()
+//! callers all draw from it in call order, so a port of any of them must
+//! draw from this stream ([`GameRandomSource`]), never from a private
+//! sequence: a private stream shifts every later draw, the traffic order
+//! included.
 #![forbid(unsafe_code)]
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};

@@ -1181,8 +1181,9 @@ impl GameInlineState {
         self.game_time.reader()
     }
 
-    /// Shared by script programs; other native rand() consumers are not yet
-    /// bound to this stream.
+    /// Shared by script programs and `C_traffic_generator::GameInit`'s
+    /// element shuffle; the other native rand() consumers are not yet bound
+    /// to this stream (see the `game_random` module notes).
     pub fn random_source(&self) -> GameRandomSource {
         self.random.source()
     }
@@ -1191,6 +1192,12 @@ impl GameInlineState {
     /// Never seed at program Init or at each Tick.
     pub fn seed_random(&mut self, seed: u32) {
         self.random.seed(seed);
+    }
+
+    /// The CRT stream's `holdrand` word (GAME 0x63a200), read only
+    /// (diagnostics and tests).
+    pub fn random_state(&self) -> u32 {
+        self.random.state()
     }
 
     /// FUNCTION: GAME 0x47b570 (RVA 0x7b570, VA 0x47b570; `game.h:874-878`,
@@ -3938,47 +3945,6 @@ pub fn traffic_car_game_done() -> Result<(), UnwrittenGameEntry> {
     })
 }
 
-/// STUB: GAME RVA 0x4d410, VA 0x44d410 (`game/ai/C_person_traffic.cpp:62-66`
-/// at pin 113b5b6, `C_traffic_generator::C_traffic_generator`): unwritten
-/// upstream (`StubLog` only). Pedestrian-generator construction stays with
-/// the actor owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/ai/C_person_traffic.cpp` belongs to Game.exe
-/// (PC range `0x44c520-0x459e8c` per `docs/game-files.md`) and the marker is
-/// `// STUB: GAME 0x44d410` (code, not a data offset and not another
-/// binary). RVA `0x4d410` = `0x44d410 - 0x400000`; VA
-/// `0x400000 + 0x4d410` = `0x44d410`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
-pub const TRAFFIC_GENERATOR_CTOR_ENTRY: u32 = 0x44d410;
-
-/// Original `C_traffic_generator::C_traffic_generator` stub: always reports
-/// the boundary instead of inventing generator ownership.
-pub fn traffic_generator_ctor() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TRAFFIC_GENERATOR_CTOR_ENTRY,
-    })
-}
-
-/// STUB: GAME RVA 0x4d4a0, VA 0x44d4a0 (`game/ai/C_person_traffic.cpp:352-356`
-/// at pin 113b5b6, `C_traffic_generator::~C_traffic_generator`): unwritten
-/// upstream (`StubLog` only). Pedestrian-generator destruction stays with
-/// the actor owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/ai/C_person_traffic.cpp` belongs to Game.exe
-/// and the marker is `// STUB: GAME 0x44d4a0` (code, not a data offset and
-/// not another binary). RVA `0x4d4a0` = `0x44d4a0 - 0x400000`; VA
-/// `0x400000 + 0x4d4a0` = `0x44d4a0`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
-pub const TRAFFIC_GENERATOR_DTOR_ENTRY: u32 = 0x44d4a0;
-
-/// Original `C_traffic_generator::~C_traffic_generator` stub: always reports
-/// the boundary instead of inventing generator ownership.
-pub fn traffic_generator_dtor() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TRAFFIC_GENERATOR_DTOR_ENTRY,
-    })
-}
-
 /// STUB: GAME RVA 0x4d510, VA 0x44d510 (`game/ai/C_person_traffic.cpp:366-371`
 /// at pin 113b5b6, `C_traffic_generator::DuplicateFrom`): unwritten upstream
 /// (`StubLog` only, then the `C_actor::DuplicateFrom` base call). The actor
@@ -4017,27 +3983,6 @@ pub const TRAFFIC_GENERATOR_SAVE_DATA_ENTRY: u32 = 0x44d670;
 pub fn traffic_generator_save_data(_chunk: u32) -> Result<bool, UnwrittenGameEntry> {
     Err(UnwrittenGameEntry::Unsupported {
         entry: TRAFFIC_GENERATOR_SAVE_DATA_ENTRY,
-    })
-}
-
-/// STUB: GAME RVA 0x4d820, VA 0x44d820 (`game/ai/C_person_traffic.cpp:380-385`
-/// at pin 113b5b6, `C_traffic_generator::LoadData`): unwritten upstream
-/// (`StubLog` only, then the `C_actor::LoadData` base call). The chunk and
-/// actor owners stay with their owners (DEFERRED). Explicit unsupported
-/// boundary.
-///
-/// Verified in reference: `game/ai/C_person_traffic.cpp` belongs to Game.exe
-/// and the marker is `// STUB: GAME 0x44d820` (code, not a data offset and
-/// not another binary). RVA `0x4d820` = `0x44d820 - 0x400000`; VA
-/// `0x400000 + 0x4d820` = `0x44d820`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
-pub const TRAFFIC_GENERATOR_LOAD_DATA_ENTRY: u32 = 0x44d820;
-
-/// Original `C_traffic_generator::LoadData` stub: always reports the boundary
-/// instead of inventing chunk/actor ownership.
-pub fn traffic_generator_load_data(_chunk: u32) -> Result<bool, UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TRAFFIC_GENERATOR_LOAD_DATA_ENTRY,
     })
 }
 
@@ -4100,26 +4045,6 @@ pub const TRAFFIC_GENERATOR_SAVE_GAME_LOAD_ENTRY: u32 = 0x44e120;
 pub fn traffic_generator_save_game_load() -> Result<bool, UnwrittenGameEntry> {
     Err(UnwrittenGameEntry::Unsupported {
         entry: TRAFFIC_GENERATOR_SAVE_GAME_LOAD_ENTRY,
-    })
-}
-
-/// STUB: GAME RVA 0x4e500, VA 0x44e500 (`game/ai/C_person_traffic.cpp:408-413`
-/// at pin 113b5b6, `C_traffic_generator::GameInit`): unwritten upstream
-/// (`StubLog` only, then the `C_actor::GameInit` base call). The actor owner
-/// stays with its owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/ai/C_person_traffic.cpp` belongs to Game.exe
-/// and the marker is `// STUB: GAME 0x44e500` (code, not a data offset and
-/// not another binary). RVA `0x4e500` = `0x44e500 - 0x400000`; VA
-/// `0x400000 + 0x4e500` = `0x44e500`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
-pub const TRAFFIC_GENERATOR_GAME_INIT_ENTRY: u32 = 0x44e500;
-
-/// Original `C_traffic_generator::GameInit` stub: always reports the boundary
-/// instead of inventing actor ownership.
-pub fn traffic_generator_game_init() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TRAFFIC_GENERATOR_GAME_INIT_ENTRY,
     })
 }
 
@@ -7031,26 +6956,6 @@ mod tests {
     }
 
     #[test]
-    fn rva_4d410_traffic_generator_ctor_reports_unsupported() {
-        // C_traffic_generator::C_traffic_generator GAME RVA 0x4d410 (VA 0x44d410): STUB.
-        assert_eq!(TRAFFIC_GENERATOR_CTOR_ENTRY, 0x44d410);
-        assert_eq!(
-            traffic_generator_ctor(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x44d410 })
-        );
-    }
-
-    #[test]
-    fn rva_4d4a0_traffic_generator_dtor_reports_unsupported() {
-        // C_traffic_generator::~C_traffic_generator GAME RVA 0x4d4a0 (VA 0x44d4a0): STUB.
-        assert_eq!(TRAFFIC_GENERATOR_DTOR_ENTRY, 0x44d4a0);
-        assert_eq!(
-            traffic_generator_dtor(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x44d4a0 })
-        );
-    }
-
-    #[test]
     fn rva_4d510_traffic_generator_duplicate_from_reports_unsupported() {
         // C_traffic_generator::DuplicateFrom GAME RVA 0x4d510 (VA 0x44d510): STUB.
         assert_eq!(TRAFFIC_GENERATOR_DUPLICATE_FROM_ENTRY, 0x44d510);
@@ -7067,16 +6972,6 @@ mod tests {
         assert_eq!(
             traffic_generator_save_data(3),
             Err(UnwrittenGameEntry::Unsupported { entry: 0x44d670 })
-        );
-    }
-
-    #[test]
-    fn rva_4d820_traffic_generator_load_data_reports_unsupported() {
-        // C_traffic_generator::LoadData GAME RVA 0x4d820 (VA 0x44d820): STUB.
-        assert_eq!(TRAFFIC_GENERATOR_LOAD_DATA_ENTRY, 0x44d820);
-        assert_eq!(
-            traffic_generator_load_data(3),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x44d820 })
         );
     }
 
@@ -7107,16 +7002,6 @@ mod tests {
         assert_eq!(
             traffic_generator_save_game_load(),
             Err(UnwrittenGameEntry::Unsupported { entry: 0x44e120 })
-        );
-    }
-
-    #[test]
-    fn rva_4e500_traffic_generator_game_init_reports_unsupported() {
-        // C_traffic_generator::GameInit GAME RVA 0x4e500 (VA 0x44e500): STUB.
-        assert_eq!(TRAFFIC_GENERATOR_GAME_INIT_ENTRY, 0x44e500);
-        assert_eq!(
-            traffic_generator_game_init(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x44e500 })
         );
     }
 

@@ -556,11 +556,18 @@ class RewriteProgressTests(unittest.TestCase):
         # SetOpenAngle 0x3b810, ChangeState 0x3bcc0 and EnableUsingObject
         # 0x3add0 were credited (differential) to DoorControlState field
         # setters that are not those bodies; the credits are dropped.
+        # C_traffic_generator::GameInit 0x4e500 stub replaced by the port
+        # (contract; run by Init's ActorsGameInit; one stub fewer) and +1
+        # C_traffic_element::CreateModel 0x56a40 (contract; the body it
+        # calls per pedestrian, read on the binary). None was credited before.
+        # C_traffic_generator ctor 0x4d410, dtor 0x4d4a0 and LoadData
+        # 0x4d820 stubs re-pointed to the ActorWorld ports (contract; same
+        # overlay count, three stubs fewer).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 309 Game.exe
+        # STUB evidence) are reported apart from Implemented: 305 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 309)
-        self.assertEqual(game["ported"], 149 + 1034 + 12 + 3 + 2 - 3 - 2 - 309,
+        self.assertEqual(game["stubs"], 305)
+        self.assertEqual(game["ported"], 149 + 1035 + 12 + 3 + 2 - 3 - 2 - 305,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

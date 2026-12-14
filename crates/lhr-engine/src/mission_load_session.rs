@@ -139,6 +139,7 @@ pub enum MissionDiscardPhase {
     LoadingMenus,
     PhThingRelease,
     DoorRelease,
+    TrafficGeneratorRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -258,6 +259,19 @@ pub struct MissionOwnedCounts {
     /// Shadow visuals (`I3D_shadow_visual`) not yet released by their
     /// shadow's destructor.
     pub shadow_visuals: usize,
+    /// Pedestrians held by the traffic generators' `GameInit` arrays.
+    pub traffic_elements: usize,
+    /// Driver-created `I3D_pose` objects not yet deleted by their last
+    /// `Release`.
+    pub poses: usize,
+    /// Pose registry faults: a retain or release of an id the registry
+    /// does not hold (an over-release or a word stored without its pose),
+    /// and pose words found on a controller with no pose owner. Never
+    /// silent: any fault keeps the counts from reading as clean, and
+    /// terminal disposal refuses with `MissionDiscardCause::PoseFaults`.
+    pub pose_faults: usize,
+    /// `C_mission::frame_actor_buffer` entries.
+    pub frame_actor_buffer: usize,
 }
 
 #[derive(Debug)]
@@ -289,6 +303,13 @@ pub enum MissionDiscardCause {
     /// Native Done calls `ClearDiffData` (GAME 0x5af860) at 0x5a408a,
     /// after `Mission_Done` at 0x5a4083 (REA ev_8310cf2e7dab5297cc3853ba876598295188c280b4e7285985e9c0d2005b7985).
     /// Nonempty lists require the unported actor/frame deletion continuation.
+    /// The arena's pose registry recorded faults (an id with no live pose,
+    /// or a pose word found on a controller with no pose owner). A fault is
+    /// never cleared, so disposal refuses rather than report a clean end.
+    PoseFaults {
+        unknown: usize,
+        ownerless: usize,
+    },
     ClearDiffData {
         frames: usize,
         actors: usize,
@@ -303,6 +324,9 @@ pub enum MissionDiscardCause {
     /// The host release of the doors' `GameInit` state (the using object,
     /// the grid entry) stopped.
     DoorRelease(String),
+    /// The host release of the traffic generators' `GameInit` state (the
+    /// pedestrians' models, actor slots and neck poses) stopped.
+    TrafficGeneratorRelease(String),
 }
 
 #[derive(Debug)]
@@ -441,6 +465,12 @@ impl MissionOwnedCounts {
             animation_sets: arena.animation_sets().live_count(),
             shadow_models: game_lists.map_or(0, |lists| lists.shadow_temp.len()),
             shadow_visuals: driver.shadow_visual_count(),
+            traffic_elements: loader.map_or(0, |loader| {
+                loader.content.actors.world.traffic_element_count()
+            }),
+            poses: arena.poses.live_count(),
+            pose_faults: arena.poses.fault_count(),
+            frame_actor_buffer: 0,
         })
     }
 }
@@ -633,17 +663,31 @@ pub struct MissionLoadSession {
     /// `C_mission::active_actors` (+0xbc), the actors kept active between
     /// missions; empty on a fresh session.
     kept_active_actors: MissionKeptActiveActors,
+    /// `C_mission::frame_actor_buffer` (+0xac, mafia-re c894500
+    /// game/mission/Mission.h:165), the models and actors kept between
+    /// missions. Natively `FrmActBuff_StoreModel` (GAME 0x546010) fills it
+    /// from `C_traffic_element::DestroyModel` (mafia-re c894500
+    /// game/ai/C_person_traffic.cpp:3121), `C_railway` and
+    /// `C_rail_generator`, and the actor stores from `C_shvestky` and
+    /// `C_game::Done`. None of those callers is ported, so a fresh session
+    /// finds it empty; `FrmActBuff_GetModel` reads it.
+    frame_actor_buffer: Vec<crate::mission_scene_loading::FrameActorBufferEntry>,
+    /// The last seed the game's CRT stream took: `C_game::Init`'s
+    /// `srand(time(NULL))` (the host time input of `DriverAndConsoles`), or
+    /// a later host reseed through `seed_owned_game_random`.
+    init_random_seed: Option<u32>,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
-    /// statics `t_horn`, `try_do_rici` and `taxi_timer`, `array`, `anims`;
-    /// GAME 0x63d730, 0x63d738, 0x63d734, 0x63d72c and the vectors).
-    /// Process statics natively; session-scoped here from their
-    /// process-start state. Host divergence: natively all of them outlive
-    /// the mission (mafia-re c894500 game/ai/C_person_traffic.cpp:47-76),
-    /// so a later mission's `Init` can find `all_visible` already set and
-    /// the timers where the last mission left them, until the generators'
-    /// `GameInit` (GAME 0x44e500, unported, :588-655) rewrites them; a new
-    /// session always starts from the process-start values. Once that
-    /// `GameInit` is ported it must write this owner.
+    /// statics `t_horn`, `try_do_rici`, `taxi_timer`, `t_scream` and
+    /// `first_frame`, `array`, `anims`; GAME 0x63d730, 0x63d738, 0x63d734,
+    /// 0x63d72c, 0x63d73c, 0x63d74c and the vectors). Process statics
+    /// natively; session-scoped here from their process-start state. Host
+    /// divergence: natively all of them outlive the mission (mafia-re
+    /// c894500 game/ai/C_person_traffic.cpp:47-76), so a later mission's
+    /// `Init` can find `all_visible` already set and the timers where the
+    /// last mission left them until the generators' `GameInit` (GAME
+    /// 0x44e500, :585-653) rewrites them; a new session always starts from
+    /// the process-start values. The generators' `GameInit` writes this
+    /// owner.
     traffic_generator: crate::traffic_generator::TrafficGeneratorStatics,
     /// `cbLoadScene`'s globals (`menuProgress` GAME 0x647b20, `last_bit`
     /// GAME 0x647b1c). Process globals natively; session-scoped here like
@@ -959,7 +1003,10 @@ mod actors_game_init;
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
 mod player_select;
-pub use actors_game_init::{ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors};
+pub use actors_game_init::{
+    ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, TrafficModelCensusEntry,
+    TrafficModelOpen,
+};
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
     SessionActorProgramError, SessionGameDiffPrograms, SessionProgramEffects,
@@ -1059,6 +1106,8 @@ impl MissionLoadSession {
             actors_game_init_entered: false,
             actors_game_init: None,
             kept_active_actors: Default::default(),
+            frame_actor_buffer: Vec::new(),
+            init_random_seed: None,
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
@@ -2612,6 +2661,7 @@ impl MissionLoadSession {
         let mut host = SessionConsoleHost {
             arena: &mut self.arena,
             game: &mut self.game_inline,
+            seed: &mut self.init_random_seed,
             time,
         };
         match self.game_init_consoles.driver_and_consoles(&mut host) {
@@ -3083,6 +3133,24 @@ impl MissionLoadSession {
         &mut self.game_inline
     }
 
+    /// Mutable test access to the density ratios GameInit reads (the
+    /// Freeride selection or a mission sets them natively).
+    #[cfg(test)]
+    pub(crate) fn traffic_ratios_mut_for_test(
+        &mut self,
+    ) -> &mut crate::traffic_generator::TrafficGeneratorRatios {
+        &mut self.traffic_ratios
+    }
+
+    /// Mutable test access to `C_mission::frame_actor_buffer`, to stage
+    /// models no ported caller stores.
+    #[cfg(test)]
+    pub(crate) fn frame_actor_buffer_mut_for_test(
+        &mut self,
+    ) -> &mut Vec<crate::mission_scene_loading::FrameActorBufferEntry> {
+        &mut self.frame_actor_buffer
+    }
+
     /// Mutable test access to `C_game::using_object`, to stage entries no
     /// session producer makes (the session's `AddObject` caller is
     /// `C_door::GameInit`).
@@ -3196,6 +3264,7 @@ impl MissionLoadSession {
             Some(&self.ai_manager.segments),
         )?;
         counts.using_objects = self.using_object.objects().len();
+        counts.frame_actor_buffer = self.frame_actor_buffer.len();
         Ok(counts)
     }
 
@@ -3497,6 +3566,13 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::DoorRelease;
         self.release_doors_for_disposal()
             .map_err(MissionDiscardCause::DoorRelease)?;
+        // Host release, not native: the pedestrians `C_traffic_generator::
+        // GameInit` made. Natively its `GameDone` (GAME 0x44e7f0) keeps
+        // each model in the frame-actor buffer for the next mission, from
+        // `C_game::Done`, which returns at once after an interrupted `Init`.
+        self.discard.phase = MissionDiscardPhase::TrafficGeneratorRelease;
+        self.release_traffic_generators_for_disposal()
+            .map_err(MissionDiscardCause::TrafficGeneratorRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3668,6 +3744,12 @@ impl MissionLoadSession {
                 .retire_actor_data_records_host_after_frames()
                 .map_err(MissionDiscardCause::VisualBuffers)?;
         }
+        if self.arena.poses.fault_count() != 0 {
+            return Err(MissionDiscardCause::PoseFaults {
+                unknown: self.arena.poses.faults().len(),
+                ownerless: self.arena.poses.ownerless_words().len(),
+            });
+        }
         let remaining = self
             .owned_counts()
             .map_err(MissionDiscardCause::Diagnostics)?;
@@ -3706,6 +3788,20 @@ impl MissionLoadSession {
         let world = &mut loader.content.actors.world;
         for actor in world.doors_holding_game_init_state() {
             world.release_door_game_init(&mut self.collision, &mut self.using_object, actor)?;
+        }
+        Ok(())
+    }
+
+    /// Each generator holding a `GameInit` element array, in actor storage
+    /// order (see
+    /// [`crate::actor_world::ActorWorld::release_traffic_generator_game_init`]).
+    fn release_traffic_generators_for_disposal(&mut self) -> Result<(), String> {
+        let Some(loader) = self.loader.as_mut() else {
+            return Ok(());
+        };
+        let world = &mut loader.content.actors.world;
+        for actor in world.traffic_generators_holding_game_init_state() {
+            world.release_traffic_generator_game_init(&mut self.arena, actor)?;
         }
         Ok(())
     }
@@ -3921,6 +4017,7 @@ impl GameInitCarTablesHost for SessionCarTablesHost<'_> {
 struct SessionConsoleHost<'a> {
     arena: &'a mut ModelArena,
     game: &'a mut crate::game_housekeeping::GameInlineState,
+    seed: &'a mut Option<u32>,
     time: &'a mut dyn FnMut() -> Result<u32, String>,
 }
 
@@ -3941,6 +4038,7 @@ impl crate::game_init_consoles::DriverAndConsolesHost for SessionConsoleHost<'_>
 
     fn seed_game_random(&mut self, seed: u32) {
         self.game.seed_random(seed);
+        *self.seed = Some(seed);
     }
 }
 

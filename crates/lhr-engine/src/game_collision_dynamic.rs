@@ -52,6 +52,10 @@ pub const DYNCOLLF_PHTHING: u32 = 0x800;
 /// game/collision/g_colls.h:96), which `C_door::GameInit` gives its
 /// collision (GAME 0x43a2bb stores 0x1000).
 pub const DYNCOLLF_BOX: u32 = 0x1000;
+/// `tDynamicCollObject::flags` `DYNCOLLF_HUMAN` (mafia-re c894500
+/// game/collision/g_colls.h:84); `C_traffic_element::CreateModel` stores it
+/// (GAME 0x456e1a `mov dword [ebp+0xcc], 0x100`).
+pub const DYNCOLLF_HUMAN: u32 = 0x100;
 
 /// The identity the cells list an object by: the owner whose storage embeds
 /// it and which of its objects it is (natively the object's address, so an
@@ -81,6 +85,12 @@ pub enum DynamicCollisionMatrix {
     FrameWorld(FrameReferenceId),
     /// `C_door::inv_matrix` (+0xc0) of the actor.
     DoorInvMatrix(ActorReferenceId),
+    /// `C_traffic_element::inv_matrix` (+0x10c) of a generator's pedestrian,
+    /// by the generator and the element's index in its `elements` array.
+    TrafficElementInvMatrix {
+        generator: ActorReferenceId,
+        element: u32,
+    },
 }
 
 /// `tDynamicCollObject` (0x48 bytes, mafia-re c894500

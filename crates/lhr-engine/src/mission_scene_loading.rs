@@ -278,13 +278,15 @@ pub fn frm_act_buff_get_model(
     buffer: &mut Vec<FrameActorBufferEntry>,
     name: &[u8],
 ) -> Option<FrameKey> {
-    for index in (0..buffer.len()).rev() {
-        let entry = &buffer[index];
-        if entry.actor.is_none() && entry.name.eq_ignore_ascii_case(name) {
-            return Some(buffer.swap_remove(index).frame);
-        }
-    }
-    None
+    frm_act_buff_find_model(buffer, name).map(|index| buffer.swap_remove(index).frame)
+}
+
+/// The entry [`frm_act_buff_get_model`] would take for `name`, with no
+/// effect: the last model-only entry whose name matches case-insensitively.
+pub fn frm_act_buff_find_model(buffer: &[FrameActorBufferEntry], name: &[u8]) -> Option<usize> {
+    (0..buffer.len()).rev().find(|&index| {
+        buffer[index].actor.is_none() && buffer[index].name.eq_ignore_ascii_case(name)
+    })
 }
 
 /// Actor-kind dispatch shared by the `FrmActBuff` store/take-back ports

@@ -4567,7 +4567,7 @@
       "name": "I3D_IPolSet::SetPose frame overload (upstream working name)",
       "symbol": "lhr_engine::animation_controller::IPolSet::set_pose_frame",
       "tier": "contract",
-      "evidence": "REA ghidra body 47B/19insn/3BB (resolve-before-mutate, miss 0x80000006, dirty footer) + mafia-re I3d_interpolator.cpp:565-575; word stores ported, per-entry retain traffic unwired: partial coverage, tier contract per the review rule"
+      "evidence": "REA ghidra body 47B/19insn/3BB (resolve-before-mutate, miss 0x80000006, dirty footer) + mafia-re c894500 ls3df/I3D/anim/I3d_interpolator.cpp:565-575; the resolved interpolator applies SetPose (0x1e230, set_interpolator_pose: changed first, release the old word, retain the new one) through the arena's PoseRegistry; pinned by pose_count_storage_blend_bit_exactness_and_targeting_matrix and pose_lazy_owner_failure_words_and_no_alloc_on_blend_read (registry refcounts, no faults); no session caller; tier contract per the review rule"
     },
     {
       "binary": "LS3DF.dll",
@@ -4576,7 +4576,7 @@
       "name": "I3D_IPolSet::SetPose name overload (upstream working name)",
       "symbol": "lhr_engine::animation_controller::IPolSet::set_pose_named",
       "tier": "contract",
-      "evidence": "REA ghidra body 47B/19insn/3BB (same shape via name resolution) + mafia-re I3d_interpolator.cpp:577-587; word stores ported, retain traffic unwired: partial coverage, tier contract per the review rule"
+      "evidence": "REA ghidra body 47B/19insn/3BB (same shape via name resolution) + mafia-re c894500 ls3df/I3D/anim/I3d_interpolator.cpp:577-587; the resolved interpolator applies SetPose (0x1e230) through the arena's PoseRegistry (retain new, release old, same word no-op); the interpolator destructor release (I3d_interpolator.cpp:24-28) runs at controller clear and close; run by C_traffic_element::CreateModel's SetPose(neck); tier contract per the review rule"
     },
     {
       "binary": "LS3DF.dll",
@@ -4585,7 +4585,7 @@
       "name": "I3D_IPolSet::SetPose set overload (upstream working name)",
       "symbol": "lhr_engine::animation_controller::IPolSet::set_pose_set",
       "tier": "contract",
-      "evidence": "REA ghidra body 85B/39insn/7BB (entry-order resolve+apply, trailing dirty, null-name rule) + mafia-re I3d_interpolator.cpp:589-603; interleaved applies ported, retain traffic unwired: partial coverage, tier contract per the review rule"
+      "evidence": "REA ghidra body 85B/39insn/7BB (entry-order resolve+apply, trailing dirty, null-name rule) + mafia-re c894500 ls3df/I3D/anim/I3d_interpolator.cpp:589-603; each entry's interpolator applies SetPose (0x1e230) through the arena's PoseRegistry, which sets changed before a later miss returns OBJECTNOTFOUND (pinned by multi_entry_prefix_applies_before_miss_without_rollback); no session caller; tier contract per the review rule"
     },
     {
       "binary": "LS3DF.dll",
@@ -13720,20 +13720,18 @@
       "rva": "0x4d410",
       "va": "0x44d410",
       "name": "C_traffic_generator::C_traffic_generator",
-      "symbol": "lhr_engine::game_housekeeping::traffic_generator_ctor",
+      "symbol": "lhr_engine::actor_world::ActorWorld::construct_traffic_generator",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator ctor (GAME 0x44d410). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/ai/C_person_traffic.cpp:277-292 (100%): the base C_actor constructor, then type ACTOR_TRAFFIC_GENERATOR (18), elements NULL, activate_min 50, activate_max 90, max_dist 100, unknown_94 50, range 100, no_range true, models NULL, num_models 0, model_counts NULL, max_active 10 (construct_traffic_generator with TrafficGeneratorState::construct). Pinned by traffic_generator_tests native_constructor_and_unknown_version_retain_exact_scalar_and_owner_state and false_base_init_and_null_derived_factory_do_not_publish_a_successful_actor; every mission load constructs the MISE01 (3) and Freeride (5) generators through it. Host boundaries: the identity overflow check (identity + 0xb7 must fit 32 bits) before the base constructor and the actor collection backend's registration. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x4d4a0",
       "va": "0x44d4a0",
       "name": "C_traffic_generator::~C_traffic_generator",
-      "symbol": "lhr_engine::game_housekeeping::traffic_generator_dtor",
+      "symbol": "lhr_engine::actor_world::ActorWorld::destroy_traffic_generator",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator dtor (GAME 0x44d4a0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/ai/C_person_traffic.cpp:295-304 (100%): delete[] each models[i] from the last, delete[] models (NULL), delete[] model_counts (NULL), then the base C_actor destructor (traffic_free_old_records, traffic_free_weights, destroy_base_inner). Host boundaries: a record count above 65,536 refuses; every delete goes through the actor heap backend as a lease checked for kind, owner domain and generation; a free error or unwind latches DestructionInterrupted with no replay. Pinned by traffic_generator_tests native_version_zero_and_one_replace_reverse_free_and_destruct_without_resetting_count, each_derived_destructor_free_error_and_unwind_prevents_replay and inherited_destructor_unwind_retains_count_and_static_prefix_without_derived_free_replay; mission disposal reaches it through delete_traffic_generator (the deleting destructor, argument 1) on the MISE01 and Freeride generators. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13760,10 +13758,9 @@
       "rva": "0x4d820",
       "va": "0x44d820",
       "name": "C_traffic_generator::LoadData",
-      "symbol": "lhr_engine::game_housekeeping::traffic_generator_load_data",
+      "symbol": "lhr_engine::actor_world::ActorWorld::load_traffic_generator_data",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator LoadData (GAME 0x44d820). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/ai/C_person_traffic.cpp:367-436 (100%): the version word; above 1 returns true with nothing more read; versions 0 and 1 read no_range, range, max_dist, activate_min, activate_max and unknown_94, version 1 max_active (version 0 stores 0 and sums the counts afterwards), free the old names from the last and their array, read num_models, new the pointer array and each 17-byte name, then free and read model_counts. Host boundaries: a count above 65,536 refuses at the record and weight stores and in the record loop, after the native allocation; the chunk reader is bounded; every new/delete is an actor heap backend lease checked for kind, owner domain and generation; a stop latches LoadingInterrupted with no replay. Pinned by traffic_generator_tests (native_version_zero_and_one_replace_reverse_free_and_destruct_without_resetting_count, native_bounded_records_skip_then_weights_read_at_same_cursor, count_bounds_and_count_backing_mismatch_stop_only_at_reached_allocation_or_slot, actual_heap_rejects_foreign_kind_owner_domain_and_stale_generation); the MISE01 (3) and Freeride (5) generators load through it in the load probes. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13800,10 +13797,18 @@
       "rva": "0x4e500",
       "va": "0x44e500",
       "name": "C_traffic_generator::GameInit",
-      "symbol": "lhr_engine::game_housekeeping::traffic_generator_game_init",
+      "symbol": "lhr_engine::actor_world::ActorWorld::traffic_generator_game_init",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator GameInit (GAME 0x44e500). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Order read on Game.exe 0x44e500-0x44e7eb with llvm-objdump + mafia-re c894500 game/ai/C_person_traffic.cpp:585-653 (100%): C_actor::GameInit, max_active=ftol(fild*ratio_all+0.5f) with the >0.05f floor of 1, order[] shuffled by n*10 rnd(n) swaps (a then b) on the game CRT rand stream, CreateModel per model and count into elements[order[k]], max_dist, made_human=0, police counted from model_type[2] in {1,3}, the police placement scan from 0, max_active capped and next_try, then the t_scream/first_frame/try_do_rici 0x84b/all_visible statics. Unit tests pin the swap sequence for a seed. Session tests run ActorsGameInit on synthetic fixture models and generators (not MISE01 data): the order and stream state, ratios 0.5/0.4 with max_active below num_elements and four police scaled to two, a frame-actor-buffer model with a SNGM base, turned and away from the origin (full inverse and frame flags), elements, poses, collision, using object, statics and disposal to zero; unwritten model_type read as host policy 0 (a 5-character back1 and a cop, where a policy value of 1 or 3 would count three police and move police_last, checked by a recount; a model with no back1 child; a native Open failure word 0x80000007 for a name without an extension, leaving the element without a model); and the preflight refusals with no effect for a missing model file and a 64-character back1. HOST POLICY, not native behaviour: natively the element array comes from operator new 0x6106fc (_nh_malloc 0x612d88, _heap_alloc 0x612db4: by the heap mode at 0x6d9ca4 one of the CRT small-block allocators 0x617e5c or 0x6188ff, else HeapAlloc(_crtheap 0x6d9ca0, 0, size) through the import slot 0x6230d8, flags 0 so no HEAP_ZERO_MEMORY; that the small-block allocators do not zero is the CRT's design, not read through) and the constructor 0x4513a0 never writes +0x158..+0x15a, so when CreateModel does not store model_type (Open fails with a native word, no back1 child, a back1 property not 6 characters) the police test reads leftover heap bytes; the rewrite holds those bytes as ElementModelType::Unwritten and reads them through unwritten_model_type_host_policy, which returns 0 (the value of fresh zeroed pages; kind 0 is a non-police civilian), and lists each such element in TrafficGameInitReport::model_type_policy and the census. The ActorsGameInit preflight predicts every counted model (frame-actor buffer, then the model cache's Open policy into a scratch arena) and refuses with no effect only for host stops: a host loader error such as a missing file, a back1 of 64 or more characters (the 0x40-byte strcpy buffer would overrun), an unreadable base. On real data civil05.i3d (back1 \"ACA097\\r\\n\\r\\n\", 10 characters) takes the policy for 2 elements on each mission (MISE01 generator 120, Freeride 175); the preflight still refuses other classes first, so GameInit has not run on real data. The pedestrian frames, actor slots and poses are released by host cleanup at mission disposal because GameDone 0x44e7f0 is unowned. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x56a40",
+      "va": "0x456a40",
+      "name": "C_traffic_element::CreateModel",
+      "symbol": "lhr_engine::actor_world::ActorWorld::traffic_element_create_model",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x456a40-0x456e9d with llvm-objdump (mafia-re c894500 game/ai/C_person_traffic.cpp:3016-3092 scores 95.57%): frame-actor-buffer reuse or CreateFrame(9) + model cache Open (nonzero result releases the frame and returns false), name p_traff_elem, SetOn(0), Debustize, NoShadow, SetFrameActor, SNGM/SMMR base child, CreatePose + SetPose(neck) through the pose registry, back1 property: strcpy into a 0x40-byte buffer, 6 characters, strupr, scale = fild atoi(&prop[3]) * 0.01f (fmul 0x62348c, not a division), SetScale + Update, then model_type bytes; with no back1 child or another length nothing but scale 1.0 is stored, and model_type stays ElementModelType::Unwritten (HOST POLICY, not native behaviour: GameInit's police test reads it through unwritten_model_type_host_policy as 0, where natively it is leftover heap memory; a failed Open leaves it unwritten too); OBB collision (DYNCOLLF_HUMAN 0x100, radius scale*1.15f, inverse matrix, owner don_ocas) and the talk using object (ammo 2014, not registered). Covered by the GameInit session tests (cache-opened models with dummy bases; a frame-actor-buffer model with a SNGM base; a short back1, no back1 child and a native Open failure read as host policy 0; the preflight refusals for a 64-character back1 and a missing file) and the back1 unit tests (6 characters, the 64-character overrun bound, the fmul scale). On a fresh session the frame-actor buffer is empty: FrmActBuff_StoreModel (rva 0x146010) is credited (frm_act_buff_store_model) but has no session caller. A host refusal leaves a buffered model in the buffer and retires an unstored actor slot. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",

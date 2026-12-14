@@ -151,6 +151,22 @@ impl MissionContentOwner {
         actor
     }
 
+    /// Test `C_traffic_generator::LoadData` of `payload` through the
+    /// content's heap, as the scene2 load would.
+    #[cfg(test)]
+    pub(crate) fn load_traffic_generator_for_test(
+        &mut self,
+        actor: ActorReferenceId,
+        payload: &[u8],
+    ) {
+        let mut reader = crate::traffic_generator::TrafficChunkReader::new(payload);
+        assert!(self
+            .actors
+            .world
+            .load_traffic_generator_data(actor, &mut reader, &mut self.memory)
+            .unwrap());
+    }
+
     /// Test source text for a detector's embedded program, allocated from
     /// the content's program storage as the scene2 load would.
     #[cfg(test)]

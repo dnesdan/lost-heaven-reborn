@@ -164,6 +164,39 @@ pub trait PoseBackend {
     fn release_pose(&mut self, pose: PoseId);
 }
 
+/// The pose backend of a controller with no pose owner (the scene and
+/// skeletal controllers): such a controller is never given a pose word, so
+/// `clear` and `close` normally find none. A word found there had no owner
+/// to release it into; it is collected, not released, and handed back to
+/// the caller, which records it as a fault (see
+/// [`crate::animation_pose::PoseRegistry::record_ownerless_words`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+#[must_use = "ownerless pose words are faults the caller must record"]
+pub struct OwnerlessPoseWords {
+    words: Vec<PoseId>,
+}
+
+impl OwnerlessPoseWords {
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+    pub fn words(&self) -> &[PoseId] {
+        &self.words
+    }
+    pub fn into_words(self) -> Vec<PoseId> {
+        self.words
+    }
+}
+
+impl PoseBackend for OwnerlessPoseWords {
+    fn retain_pose(&mut self, pose: PoseId) {
+        self.words.push(pose);
+    }
+    fn release_pose(&mut self, pose: PoseId) {
+        self.words.push(pose);
+    }
+}
+
 /// Calls outside the recovered controller bodies. IDs must be nonzero, unique
 /// over the backend lifetime and stable until released. Allocation failure is
 /// explicit; resource retain/release and destination flag writes are infallible.
@@ -1032,8 +1065,29 @@ impl IPolSet {
     /// Original Clear releases active evaluators in forward order, then all
     /// slot references, and zeroes slots. Storage/capacity and dirty are kept.
     /// Detached allocations remain owned until close; they cannot be evaluated.
-    pub fn clear<B: ControllerResourceBackend>(&mut self, backend: &mut B) {
+    /// For a controller with no pose owner; returns the pose words it found
+    /// (see [`OwnerlessPoseWords`]). The model controllers use
+    /// [`Self::clear_with_poses`].
+    pub fn clear<B: ControllerResourceBackend>(&mut self, backend: &mut B) -> OwnerlessPoseWords {
+        let mut words = OwnerlessPoseWords::default();
+        self.clear_with_poses(backend, &mut words);
+        words
+    }
+    /// `clear` with the interpolator destructor's pose release (mafia-re
+    /// c894500 ls3df/I3D/anim/I3d_interpolator.cpp:24-28): each active
+    /// evaluator releases the pose word it holds into `poses` before it is
+    /// freed, in forward order.
+    pub fn clear_with_poses<B: ControllerResourceBackend, P: PoseBackend>(
+        &mut self,
+        backend: &mut B,
+        poses: &mut P,
+    ) {
         for id in self.active_evaluators().to_vec() {
+            if let Some(evaluator) = self.owned.iter_mut().find(|e| e.id == id) {
+                if let Some(old) = evaluator.pose.take() {
+                    poses.release_pose(old);
+                }
+            }
             backend.free_evaluator(id);
             self.owned.retain(|e| e.id != id);
         }
@@ -1048,11 +1102,27 @@ impl IPolSet {
     }
     /// Original destructor clears then releases pointer storage. Reclaiming any
     /// detached native allocations is an explicit additional host safety step.
-    pub fn close<B: ControllerResourceBackend>(&mut self, backend: &mut B) {
+    /// For a controller with no pose owner; returns the pose words it found
+    /// (see [`OwnerlessPoseWords`]). The model controllers use
+    /// [`Self::close_with_poses`].
+    pub fn close<B: ControllerResourceBackend>(&mut self, backend: &mut B) -> OwnerlessPoseWords {
+        let mut words = OwnerlessPoseWords::default();
+        self.close_with_poses(backend, &mut words);
+        words
+    }
+    /// `close` with the interpolator destructor's pose release: the active
+    /// evaluators release theirs in `clear_with_poses`, then the detached
+    /// ones in owned order before they are freed.
+    pub fn close_with_poses<B: ControllerResourceBackend, P: PoseBackend>(
+        &mut self,
+        backend: &mut B,
+        poses: &mut P,
+    ) {
         if self.closed {
             return;
         }
-        self.clear(backend);
+        self.clear_with_poses(backend, poses);
+        self.release_pose_words(poses);
         for evaluator in self.owned.drain(..) {
             backend.free_evaluator(evaluator.id);
         }
@@ -1223,57 +1293,60 @@ impl IPolSet {
         }
         Ok(out)
     }
-    /// RVA 0x340d0 helper (SetPose(set) application; overlay 0x1e860 is
-    /// contract — word stores ported, retain traffic unwired): apply pose
-    /// ids in entry order, dirty only on full success. Miss ->
-    /// OBJECTNOTFOUND with prior applies kept and dirty untouched.
+    /// RVA 0x340d0 helper (SetPose(set) application): apply pose ids in
+    /// entry order through 0x1e230 (`set_interpolator_pose`: release the old
+    /// word, retain the new one, same word no-op), dirty on full success.
+    /// Miss -> OBJECTNOTFOUND with prior applies kept.
     /// Upstream working name, not an evidenced original symbol.
-    pub fn set_pose_set<B: LiveControllerResourceBackend>(
+    pub fn set_pose_set<B: LiveControllerResourceBackend, P: PoseBackend>(
         &mut self,
         backend: &mut B,
+        poses: &mut P,
         entries: &[PoseSetEntry],
     ) -> Result<(), ControllerError<B::Error>> {
         self.pose_common_guard()?;
         // Native interleaved order (0x1e860): per entry, resolve THEN apply
-        // (virtual slot +4: same-word no-op, else retain traffic + store);
-        // a miss returns OBJECTNOTFOUND with prior applies and allocations
-        // kept — no rollback. Retain traffic has no seam on this backend
-        // (disclosed); the word stores below are the credited behavior.
+        // (virtual slot +4); a miss returns OBJECTNOTFOUND with prior
+        // applies and allocations kept — no rollback.
         for entry in entries {
             let ids = self.resolve_pose_entries(backend, std::slice::from_ref(entry))?;
             let id = ids.into_iter().next().unwrap();
             if let Some(ev) = self.owned.iter_mut().find(|ev| ev.id == id) {
-                ev.pose = Some(entry.pose);
+                ev.set_interpolator_pose(poses, Some(entry.pose), &mut self.state.dirty);
             }
         }
         self.state.dirty = true;
         Ok(())
     }
     /// RVA 0x34170 helper (SetPose(frame) application): exact-identity
+    /// destination targeting; the resolved evaluator applies 0x1e230
+    /// through `set_interpolator_pose` (release old, retain new).
     /// Upstream working name, not an evidenced original symbol.
-    /// destination targeting. Body-backed entry; helper phase, no credit.
-    pub fn set_pose_frame<B: ControllerResourceBackend>(
+    pub fn set_pose_frame<B: ControllerResourceBackend, P: PoseBackend>(
         &mut self,
         backend: &mut B,
+        poses: &mut P,
         destination: FrameKey,
         pose: PoseId,
     ) -> Result<(), ControllerError<B::Error>> {
         self.pose_common_guard()?;
         let id = self.get_frame_interpolator(backend, destination)?;
-        // 0x1e230 apply order on the resolved evaluator (retain traffic has
-        // no seam on this backend — disclosed; the word store is credited).
         if let Some(e) = self.owned.iter_mut().find(|e| e.id == id) {
-            e.pose = Some(pose);
+            e.set_interpolator_pose(poses, Some(pose), &mut self.state.dirty);
         }
         self.state.dirty = true;
         Ok(())
     }
-    /// RVA 0x34210 helper (SetPose(name) application): name-resolved
+    /// RVA 0x34210 helper (SetPose(name) application; credited through
+    /// overlay LS3DF 0x1e810): name-resolved targeting.
     /// Upstream working name, not an evidenced original symbol.
-    /// targeting. Body-backed entry; helper phase, no credit.
-    pub fn set_pose_named<B: LiveControllerResourceBackend>(
+    /// The resolved evaluator applies 0x1e230 through `set_interpolator_pose`,
+    /// so the pose refcount moves through `poses` (retain new, release old,
+    /// same-word no-op).
+    pub fn set_pose_named<B: LiveControllerResourceBackend, P: PoseBackend>(
         &mut self,
         backend: &mut B,
+        poses: &mut P,
         frame_name: &[u8],
         pose: PoseId,
     ) -> Result<(), ControllerError<B::Error>> {
@@ -1289,10 +1362,22 @@ impl IPolSet {
         };
         let id = self.get_frame_interpolator(backend, key)?;
         if let Some(e) = self.owned.iter_mut().find(|e| e.id == id) {
-            e.pose = Some(pose);
+            e.set_interpolator_pose(poses, Some(pose), &mut self.state.dirty);
         }
         self.state.dirty = true;
         Ok(())
+    }
+    /// Destructor-side pose release of every owned evaluator (mafia-re
+    /// c894500 ls3df/I3D/anim/I3d_interpolator.cpp:24-28: the interpolator
+    /// destructor releases a held pose), in owned order; `close_with_poses`
+    /// runs it before it frees the evaluators. The words become NULL so a
+    /// later close cannot release twice.
+    pub fn release_pose_words<P: PoseBackend>(&mut self, poses: &mut P) {
+        for evaluator in &mut self.owned {
+            if let Some(old) = evaluator.pose.take() {
+                poses.release_pose(old);
+            }
+        }
     }
     /// RVA 0x342b0 application (via the native per-interpolator loop):
     /// Upstream working name, not an evidenced original symbol.
@@ -1366,9 +1451,9 @@ impl IPolSet {
     /// LS3DF RVA 0x1e9a0 `I3D_IPolSet::ResetAllPoses` (differential: 25 asm /
     /// 7 BB). Per-entry pose word != 0 → clear pose; unconditional trailing
     /// dirty. Clocks/weights/modes/bindings and `pose_blend` words are
-    /// untouched. Release traffic needs a `PoseBackend` — use
-    /// `reset_all_poses_seam` when one is available; this word-only form
-    /// documents the gap instead of inventing retain/release calls.
+    /// untouched. This word-only form releases nothing: it is for a
+    /// controller with no pose owner; the model controllers use
+    /// `reset_all_poses_seam`, which releases each word.
     /// Upstream name, not an evidenced original symbol.
     pub fn reset_all_poses(&mut self) {
         // Native iterates the ACTIVE list (0x1e9a0); see blend-all note.
@@ -1417,6 +1502,17 @@ impl IPolSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Records the pose words a clear or close releases.
+    #[derive(Default)]
+    struct Released(Vec<PoseId>);
+    impl PoseBackend for Released {
+        fn retain_pose(&mut self, pose: PoseId) {
+            panic!("unexpected retain of {pose:?}");
+        }
+        fn release_pose(&mut self, pose: PoseId) {
+            self.0.push(pose);
+        }
+    }
     #[derive(Debug, Default)]
     struct Resources {
         next: u32,
@@ -1560,7 +1656,7 @@ mod tests {
         assert_eq!(c.active_evaluators(), &[]);
         assert_eq!(&b.events[b.events.len() - 3..], &[(6, 2), (2, 2), (2, 1)]);
         assert!(c.state.dirty);
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(b.events.last(), Some(&(4, 32)));
     }
     #[test]
@@ -1593,7 +1689,7 @@ mod tests {
         assert_eq!(c.anim_blend(0), 1.);
         c.set_anim_blend(0, -2.).unwrap();
         assert_eq!(c.anim_blend(0), 0.);
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(Arc::strong_count(&a.source), 1);
         assert_eq!(b.events.iter().filter(|x| x.0 == 6).count(), 2);
     }
@@ -1610,12 +1706,12 @@ mod tests {
         assert_eq!(&b.events[b.events.len() - 2..], &[(2, 2), (2, 1)]);
         let new = c.get_frame_interpolator(&mut b, FrameKey(13)).unwrap();
         assert_eq!(new, EvaluatorId(4));
-        c.clear(&mut b);
+        assert!(c.clear(&mut b).is_empty());
         assert_eq!(c.owned_evaluator_count(), 1);
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(&b.events[b.events.len() - 3..], &[(2, 4), (2, 3), (4, 32)]);
         let before = b.events.len();
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(b.events.len(), before);
     }
     #[test]
@@ -1638,7 +1734,7 @@ mod tests {
         assert!(!c.state.dirty);
         assert_eq!(c.state.slots[0].previous, -40);
         assert_eq!(Arc::strong_count(&a.source), 2);
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(Arc::strong_count(&a.source), 1);
     }
     #[test]
@@ -1657,11 +1753,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(3, 32), (3, 64)]
         );
-        c.clear(&mut b);
+        assert!(c.clear(&mut b).is_empty());
         assert!(c.state.dirty);
         assert_eq!(c.evaluator_capacity(), 64);
         assert_eq!(c.state.evaluators.allocation, AllocationId(64));
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
     }
     #[test]
     fn corrupted_tick_view_is_rejected_and_unreadable_native_storage_failure_is_poisoned() {
@@ -1674,7 +1770,7 @@ mod tests {
             c.get_frame_interpolator(&mut b, FrameKey(12)),
             Err(ControllerError::InvalidView)
         );
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(&b.events[b.events.len() - 2..], &[(2, 1), (4, 32)]);
         let (mut c, mut b) = (
             IPolSet::new(FrameKey(1), false),
@@ -1693,7 +1789,7 @@ mod tests {
             c.get_frame_interpolator(&mut b, FrameKey(11)),
             Err(ControllerError::Poisoned)
         );
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
         assert_eq!(&b.events[b.events.len() - 2..], &[(2, 1), (4, 0)]);
     }
     #[test]
@@ -1731,7 +1827,7 @@ mod tests {
         );
         assert_eq!(c.state().slots[0].weight.to_bits(), before);
         assert_eq!(c.anim_blend(8).to_bits(), 0);
-        c.close(&mut b);
+        assert!(c.close(&mut b).is_empty());
     }
 
     #[test]
@@ -1823,7 +1919,7 @@ mod tests {
             .unwrap();
         assert_eq!(controller.animation_id(0), Some(independent.id()));
         assert_eq!(controller.anim_options(0), 99);
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
     }
     #[test]
     fn pose_count_storage_blend_bit_exactness_and_targeting_matrix() {
@@ -1856,14 +1952,16 @@ mod tests {
             controller.set_pose_blend_all(bits).unwrap();
             assert_eq!(controller.pose_blend(), bits, "bits {bits:#x}");
             assert!(controller.state().dirty);
-            controller.clear(&mut backend);
+            let mut released = Released::default();
+            controller.clear_with_poses(&mut backend, &mut released);
+            assert_eq!(released.0, [PoseId(77)]);
         }
         // Width admission: hostile views saturate, never wrap the word.
         controller.state_mut().evaluators.count = usize::MAX;
         assert_eq!(controller.num_interpolators(), u32::MAX);
         controller.state_mut().evaluators.count = 0;
         // Closed views read as absent (native NULL analog).
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
         assert_eq!(controller.interpolator_storage(), None);
         assert_eq!(controller.num_interpolators(), 0);
         assert_eq!(controller.pose_blend(), 0x0000_0000);
@@ -1902,27 +2000,43 @@ mod tests {
                 Ok((name == b"A").then_some((0, FrameKey(11))))
             }
         }
+        #[derive(Default)]
+        struct Poses(Vec<(&'static str, PoseId)>);
+        impl PoseBackend for Poses {
+            fn retain_pose(&mut self, pose: PoseId) {
+                self.0.push(("retain", pose));
+            }
+            fn release_pose(&mut self, pose: PoseId) {
+                self.0.push(("release", pose));
+            }
+        }
         let mut controller = IPolSet::new(FrameKey(1), false);
         let mut backend = Named(Resources::default());
+        let mut poses = Poses::default();
         // Hit via set/frame/named paths alike.
         controller
-            .set_pose_named(&mut backend, b"A", PoseId(1))
+            .set_pose_named(&mut backend, &mut poses, b"A", PoseId(1))
             .unwrap();
         assert_eq!(controller.num_interpolators(), 1);
         assert_eq!(controller.interpolator_storage().unwrap().len(), 1);
+        // The named hit applies 0x1e230: retain the new pose, nothing to release.
+        assert_eq!(poses.0, [("retain", PoseId(1))]);
         // Miss -> InvalidResourceIdentity (0x80000006 word); prefix kept.
         assert_eq!(
-            controller.set_pose_named(&mut backend, b"missing", PoseId(1)),
+            controller.set_pose_named(&mut backend, &mut poses, b"missing", PoseId(1)),
             Err(ControllerError::InvalidResourceIdentity)
         );
         assert_eq!(controller.num_interpolators(), 1);
         controller
-            .set_pose_frame(&mut backend, FrameKey(12), PoseId(2))
+            .set_pose_frame(&mut backend, &mut poses, FrameKey(12), PoseId(2))
             .unwrap();
         assert_eq!(controller.num_interpolators(), 2);
+        // The frame path applies 0x1e230 as well: retain, nothing held.
+        assert_eq!(poses.0[1..], [("retain", PoseId(2))]);
         controller
             .set_pose_set(
                 &mut backend,
+                &mut poses,
                 &[PoseSetEntry {
                     frame_name: b"A".to_vec(),
                     pose: PoseId(3),
@@ -1947,14 +2061,23 @@ mod tests {
         // Failure prefix: embedded NUL rejected before any effect.
         let before = (controller.num_interpolators(), controller.state().dirty);
         assert_eq!(
-            controller.set_pose_named(&mut backend, b"A ", PoseId(1)),
+            controller.set_pose_named(&mut backend, &mut poses, b"A ", PoseId(1)),
             Err(ControllerError::EmbeddedNameTerminator)
         );
         assert_eq!(
             (controller.num_interpolators(), controller.state().dirty),
             before
         );
-        controller.close(&mut backend);
+        // The set path on "A" releases the word it replaces and retains the
+        // new one: every held word was retained once.
+        assert_eq!(
+            poses.0[2..],
+            [("release", PoseId(1)), ("retain", PoseId(3))]
+        );
+        // Destructor-side release of every held word, in owned order.
+        poses.0.clear();
+        controller.close_with_poses(&mut backend, &mut poses);
+        assert_eq!(poses.0, [("release", PoseId(3)), ("release", PoseId(2))]);
     }
     #[test]
     fn reset_all_poses_clears_pose_words_and_dirties_keeping_rest() {
@@ -1981,7 +2104,7 @@ mod tests {
         );
         assert_eq!(controller.state().slots[0].current, 42);
         assert!(controller.state().dirty);
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
     }
     #[test]
     fn interpolator_pose_word_store_and_same_ptr_noop() {
@@ -2069,7 +2192,9 @@ mod tests {
         assert_eq!(controller.pose_blend(), 0x0000_0000);
         controller.owned[0].pose = Some(PoseId(3));
         assert_eq!(controller.pose_blend(), 0.5f32.to_bits());
-        controller.close(&mut backend);
+        let mut released = Released::default();
+        controller.close_with_poses(&mut backend, &mut released);
+        assert_eq!(released.0, [PoseId(3)]);
     }
     #[test]
     fn reset_all_poses_seam_dirties_first_then_releases_in_order() {
@@ -2103,7 +2228,7 @@ mod tests {
         assert!(controller.owned.iter().all(|e| e.pose.is_none()));
         assert_eq!(controller.owned[0].pose_blend, 0.25);
         assert!(controller.state().dirty);
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
     }
     #[test]
     fn named_getter_miss_has_no_effects_and_scan_hits_by_identity() {
@@ -2149,13 +2274,14 @@ mod tests {
         );
         assert!(!controller.state().dirty);
         assert_eq!(controller.num_interpolators(), 0);
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
     }
     #[test]
     fn multi_entry_prefix_applies_before_miss_without_rollback() {
         // 0x1e860/0x1e900 interleave: [hit, miss] applies entry0 (pose word
         // + blend-set dirty header) then returns OBJECTNOTFOUND with the
-        // prefix kept; set_pose_set leaves dirty untouched.
+        // prefix kept; set_pose_set's apply is the interpolator SetPose
+        // (0x1e230), which sets the set's changed byte before the miss.
         struct TwoHit(Resources);
         impl ControllerResourceBackend for TwoHit {
             type Error = ();
@@ -2198,10 +2324,21 @@ mod tests {
         ];
         let mut controller = IPolSet::new(FrameKey(1), false);
         let mut backend = TwoHit(Resources::default());
+        struct Retains(Vec<PoseId>);
+        impl PoseBackend for Retains {
+            fn retain_pose(&mut self, pose: PoseId) {
+                self.0.push(pose);
+            }
+            fn release_pose(&mut self, pose: PoseId) {
+                panic!("nothing held to release: {pose:?}");
+            }
+        }
+        let mut retains = Retains(Vec::new());
         assert_eq!(
-            controller.set_pose_set(&mut backend, &entries),
+            controller.set_pose_set(&mut backend, &mut retains, &entries),
             Err(ControllerError::InvalidResourceIdentity)
         );
+        assert_eq!(retains.0, [PoseId(21)]);
         let id = controller
             .active_evaluators()
             .iter()
@@ -2209,7 +2346,7 @@ mod tests {
             .find(|id| controller.evaluator(*id).unwrap().destination == FrameKey(11))
             .unwrap();
         assert_eq!(controller.evaluator(id).unwrap().pose, Some(PoseId(21)));
-        assert!(!controller.state().dirty);
+        assert!(controller.state().dirty);
         let mut controller = IPolSet::new(FrameKey(1), false);
         let mut backend = TwoHit(Resources::default());
         assert_eq!(
@@ -2227,7 +2364,7 @@ mod tests {
             0x3f80_0000
         );
         assert!(controller.state().dirty);
-        controller.close(&mut backend);
+        assert!(controller.close(&mut backend).is_empty());
     }
     #[test]
     fn sweeper_keeps_pose_holding_evaluators() {
@@ -2242,7 +2379,9 @@ mod tests {
         controller.release_unused_interpolators(&mut backend);
         assert_eq!(controller.num_interpolators(), 1);
         assert_eq!(controller.evaluator(id).unwrap().pose, Some(PoseId(77)));
-        controller.close(&mut backend);
+        let mut released = Released::default();
+        controller.close_with_poses(&mut backend, &mut released);
+        assert_eq!(released.0, [PoseId(77)]);
     }
     #[test]
     fn detached_evaluators_are_skipped_by_blend_and_reset() {
@@ -2282,7 +2421,38 @@ mod tests {
         assert_eq!(detached.pose_blend.to_bits(), 0.5f32.to_bits());
         assert!(pb.ops.is_empty());
         assert_eq!(controller.num_interpolators(), 1);
-        controller.close(&mut backend);
+        // Destroying the controller destroys every owned evaluator, the
+        // detached one too, and each releases its pose word.
+        controller.close_with_poses(&mut backend, &mut pb);
+        assert_eq!(pb.ops, [77]);
+    }
+
+    #[test]
+    fn pose_words_on_a_controller_without_a_pose_owner_come_back_as_faults() {
+        let mut controller = IPolSet::new(FrameKey(1), false);
+        let mut backend = Resources::default();
+        controller
+            .get_frame_interpolator(&mut backend, FrameKey(11))
+            .unwrap();
+        // A word no pose owner gave it: clear collects it, releases nothing.
+        controller.owned[0].pose = Some(PoseId(5));
+        let words = controller.clear(&mut backend);
+        assert_eq!(words.words(), &[PoseId(5)]);
+        controller.owned.push(ControllerEvaluator {
+            id: EvaluatorId(999),
+            destination: FrameKey(12),
+            bindings: [ControllerBinding::default(); 8],
+            pose_blend: 0.5,
+            pose: Some(PoseId(77)),
+        });
+        let closed = controller.close(&mut backend);
+        assert_eq!(closed.words(), &[PoseId(77)]);
+        let mut registry = crate::animation_pose::PoseRegistry::default();
+        registry.record_ownerless_words(words);
+        registry.record_ownerless_words(closed);
+        assert_eq!(registry.ownerless_words(), &[PoseId(5), PoseId(77)]);
+        assert!(registry.faults().is_empty());
+        assert_eq!(registry.fault_count(), 2);
     }
 }
 

@@ -214,10 +214,12 @@ pub struct DetectorScheduleFrontier {
 
 impl MissionLoadSession {
     /// Explicit host seed boundary. Not automatic native GameInit scheduling.
+    /// The recorded seed ([`Self::init_random_seed`]) follows the reseed.
     pub fn seed_owned_game_random(&mut self, seed: u32) -> Result<(), SessionActorProgramError> {
         self.global_program_source_admission()
             .map_err(SessionActorProgramError::SourceUnavailable)?;
         self.game_inline.seed_random(seed);
+        self.init_random_seed = Some(seed);
         Ok(())
     }
 

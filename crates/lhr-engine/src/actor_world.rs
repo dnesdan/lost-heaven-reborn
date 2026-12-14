@@ -851,12 +851,23 @@ mod game_init;
 mod ph_thing_game_init;
 #[path = "actor_program_dispatch.rs"]
 mod program_dispatch;
+#[path = "traffic_generator_game_init.rs"]
+mod traffic_game_init;
 pub use door_game_init::{DoorCensusEntry, DoorGameInitCall, DoorGameInitOwners, DoorGameInitPath};
 pub use game_init::{
     debustize_frame, get_frame_actor, no_shadow_frame, set_frame_actor, SavedFramePlacement,
     ACTOR_ACTOR, ACTOR_ACTOR_SHOT, ACTOR_CAR,
 };
 pub use ph_thing_game_init::{BoxNewCensus, BoxNewGameInitReport, PhThingSoundCreator};
+pub(crate) use traffic_game_init::{
+    created_model_type, inspect_pedestrian_model, TRY_DO_RICI_GAME_INIT,
+};
+pub use traffic_game_init::{
+    is_police_kind, unwritten_model_type_host_policy, Back1Property, CreatedModelType,
+    ElementModelType, TrafficCreateModelCall, TrafficElement, TrafficGameInitOwners,
+    TrafficGameInitRelease, TrafficGameInitReport, TrafficGeneratorCensusEntry,
+    TrafficGeneratorGameInit, TrafficModelShape,
+};
 /// Untouched native detector storage, including the embedded program seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectorSeed {

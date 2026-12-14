@@ -650,6 +650,169 @@ fn box_census_line(session: &mut MissionLoadSession) -> String {
     }
 }
 
+/// The mission's traffic generators and their pedestrian models (host
+/// diagnostics; see `lhr_engine::actor_world::TrafficGeneratorCensusEntry`
+/// and `MissionLoadSession::traffic_model_census`), labelled from how far
+/// `ActorsGameInit` got, then the game CRT stream's seed and state.
+fn traffic_census_lines(session: &MissionLoadSession) -> String {
+    let moment = match session.actors_game_init() {
+        None => "as loaded, ActorsGameInit not entered".to_string(),
+        Some(report) => format!(
+            "after ActorsGameInit {} with {} C_traffic_generator::GameInit",
+            if report.completed {
+                "completed"
+            } else {
+                "stopped"
+            },
+            report.traffic_inits.len()
+        ),
+    };
+    let Some(census) = session.traffic_generator_census() else {
+        return "C_traffic_generator census: no mission actors".into();
+    };
+    let to_make: i64 = census
+        .iter()
+        .filter_map(|entry| entry.admission.as_ref()?.as_ref().ok())
+        .map(|&count| i64::from(count))
+        .sum();
+    let mut line = format!(
+        "C_traffic_generator census ({moment}): {} generators, {to_make} elements admitted to make (the admission includes the preflight's model prediction)",
+        census.len()
+    );
+    for entry in &census {
+        let models: Vec<String> = entry
+            .models
+            .iter()
+            .map(|(name, count)| {
+                let name = match name {
+                    Ok(name) => format!("{:?}", String::from_utf8_lossy(name)),
+                    Err(error) => format!("<{error}>"),
+                };
+                match count {
+                    Some(count) => format!("{name}x{count}"),
+                    None => format!("{name}x?"),
+                }
+            })
+            .collect();
+        line.push_str(&format!(
+            "; actor {}: num_models={:?} max_active={:?} models=[{}]",
+            entry.actor.identity(),
+            entry.num_models,
+            entry.max_active,
+            models.join(", ")
+        ));
+        match (&entry.admission, entry.elements) {
+            (Some(Ok(count)), _) => line.push_str(&format!(" gameinit=admitted({count})")),
+            (Some(Err(error)), _) => line.push_str(&format!(" gameinit=refused({error})")),
+            (None, Some((made, with_model))) => {
+                line.push_str(&format!(" elements={made} with_model={with_model}"))
+            }
+            (None, None) if entry.game_init_ran => line.push_str(" gameinit=ran (no elements)"),
+            (None, None) => {}
+        }
+    }
+    let policy: Vec<String> = census
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .model_type_policy
+                .iter()
+                .map(move |(name, count, why)| {
+                    format!(
+                        "{} \u{d7}{count} [generator {}: {why}]",
+                        String::from_utf8_lossy(name),
+                        entry.actor.identity()
+                    )
+                })
+        })
+        .collect();
+    let policy_elements: i32 = census
+        .iter()
+        .flat_map(|entry| entry.model_type_policy.iter().map(|(_, count, _)| *count))
+        .sum();
+    line.push_str(&format!(
+        "\nmodel_type unwritten \u{2192} host policy 0 (a host choice for an undefined native read, not native behaviour; predicted for the admitted generators): {policy_elements} elements ({})",
+        policy.join("; ")
+    ));
+    if let Some(report) = session.actors_game_init() {
+        let taken: Vec<String> = report
+            .traffic_inits
+            .iter()
+            .flat_map(|init| {
+                init.model_type_policy.iter().map(|(slot, name)| {
+                    format!("elements[{slot}] {}", String::from_utf8_lossy(name))
+                })
+            })
+            .collect();
+        line.push_str(&format!(
+            "\nmodel_type unwritten \u{2192} host policy 0 taken by GameInit: {} elements ({})",
+            taken.len(),
+            taken.join("; ")
+        ));
+    }
+    let models = session.traffic_model_census().unwrap_or_default();
+    let loaded = models
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.outcome,
+                Ok(lhr_engine::mission_load_session::TrafficModelOpen::Loaded { .. })
+            )
+        })
+        .count();
+    line.push_str(&format!(
+        "\nC_traffic_generator models (host check: each distinct counted name predicted through model_cache.Open's policy, a cached item or else each model directory loaded into a scratch arena; no session effect): {} names, {loaded} load",
+        models.len()
+    ));
+    for entry in &models {
+        let name = String::from_utf8_lossy(&entry.name);
+        match &entry.outcome {
+            Ok(lhr_engine::mission_load_session::TrafficModelOpen::Loaded {
+                source: path,
+                shape,
+            }) => {
+                let back1 = match (&shape.back1_property, &shape.back1) {
+                    (None, _) => {
+                        "no back1 (model_type unwritten, read as host policy 0)".to_string()
+                    }
+                    (Some(property), Ok(Some(parsed))) => format!(
+                        "back1={:?} kind={:?} police={}",
+                        String::from_utf8_lossy(property),
+                        parsed.model_type,
+                        lhr_engine::actor_world::is_police_kind(parsed.model_type[2])
+                    ),
+                    (Some(property), Ok(None)) => format!(
+                        "back1={:?} (not 6 characters: model_type unwritten, read as host policy 0)",
+                        String::from_utf8_lossy(property)
+                    ),
+                    (Some(_), Err(error)) => format!("back1 refused: {error}"),
+                };
+                let base = match &shape.base {
+                    None => "none".to_string(),
+                    Some(Ok(single)) => (if *single { "SNGM/SMMR" } else { "other" }).to_string(),
+                    Some(Err(error)) => format!("<{error}>"),
+                };
+                line.push_str(&format!(
+                    "; {name:?} <- {path:?} {back1} scale={:#010x} base={base} neck={}",
+                    shape.scale_bits, shape.neck
+                ));
+            }
+            Ok(lhr_engine::mission_load_session::TrafficModelOpen::OpenFails {
+                detail, ..
+            }) => line.push_str(&format!(
+                "; {name:?} Open fails: {detail} (model_type unwritten, read as host policy 0)"
+            )),
+            Err(error) => line.push_str(&format!("; {name:?} not loaded (host stop): {error}")),
+        }
+    }
+    line.push_str(&format!(
+        "\nGame CRT stream: srand seed {:?} (C_game::Init's srand(time(NULL)), its only call site at GAME 0x5a0e78, from the host clock: not fixed, so runs are not reproducible), holdrand now {:#010x}",
+        session.init_random_seed(),
+        session.game_state().random_state()
+    ));
+    line
+}
+
 /// The mission's doors (host diagnostics; see
 /// `lhr_engine::actor_world::DoorCensusEntry`). Before `ActorsGameInit`
 /// the master and linked door come from the frame tree, labelled as the
@@ -982,6 +1145,7 @@ pub(super) fn run_freeride_start(
     }
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
+    writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",
@@ -1591,6 +1755,7 @@ pub fn run(
     };
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
+    writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",

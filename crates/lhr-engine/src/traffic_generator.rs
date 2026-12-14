@@ -212,7 +212,13 @@ pub struct TrafficGeneratorState {
     pub(crate) base_destruction_entered: bool,
     heap_domain: Option<u64>,
     untouched: TrafficGeneratorSeed,
+    /// The constructor's NULL `elements` (+0x7c); `elements` below holds
+    /// the array GameInit allocates in its place.
     constructor_zero: u32,
+    /// `elements` (+0x7c) once `GameInit` allocated it.
+    pub(crate) elements: Option<Vec<crate::actor_world::TrafficElement>>,
+    /// The members `GameInit` stored.
+    pub(crate) game_init: crate::actor_world::TrafficGeneratorGameInit,
 }
 impl TrafficGeneratorState {
     pub(crate) fn construct(untouched: TrafficGeneratorSeed) -> Self {
@@ -229,6 +235,8 @@ impl TrafficGeneratorState {
             heap_domain: None,
             untouched,
             constructor_zero: 0,
+            elements: None,
+            game_init: Default::default(),
         }
     }
     pub fn enabled_byte(&self) -> Option<u8> {
@@ -236,6 +244,11 @@ impl TrafficGeneratorState {
     }
     pub fn scalar_bits(&self) -> &[TrafficWord; 5] {
         &self.scalar_bits
+    }
+    /// `max_dist` (+0x88, mafia-re c894500 game/ai/C_person_traffic.h:661),
+    /// the second scalar: its pedestrians' `max_dist`.
+    pub fn max_dist_bits(&self) -> Option<u32> {
+        self.scalar_bits[1].bits()
     }
     pub fn count_bits(&self) -> Option<u32> {
         self.count.bits()
@@ -254,6 +267,13 @@ impl TrafficGeneratorState {
     }
     pub fn constructor_zero(&self) -> u32 {
         self.constructor_zero
+    }
+    /// The GameInit element array, when allocated.
+    pub fn elements(&self) -> Option<&[crate::actor_world::TrafficElement]> {
+        self.elements.as_deref()
+    }
+    pub fn game_init(&self) -> &crate::actor_world::TrafficGeneratorGameInit {
+        &self.game_init
     }
     /// Bind to the actual heap and reject an alias of another live owned lease.
     pub(crate) fn admit_allocation(&mut self, id: TrafficAllocationId) -> bool {
@@ -509,14 +529,17 @@ pub trait TrafficElementBackend {
 }
 
 /// Shared generator tick state: native zero-initialized statics
-/// (mafia-re game/ai/C_person_traffic.cpp:42-48: `all_visible`, `t_horn`,
-/// `try_do_rici`, `taxi_timer` start cleared).
+/// (mafia-re c894500 game/ai/C_person_traffic.cpp:65-72: `all_visible`,
+/// `t_horn`, `try_do_rici`, `taxi_timer` start cleared; :73-76: `t_scream`
+/// at GAME 0x63d73c and `first_frame` at 0x63d74c, also zero-initialized).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrafficTickState {
     all_visible: bool,
     t_horn: i32,
     try_do_rici: i32,
     taxi_timer: i32,
+    t_scream: i32,
+    first_frame: bool,
 }
 
 impl TrafficTickState {
@@ -531,6 +554,12 @@ impl TrafficTickState {
     }
     pub fn taxi_timer(self) -> i32 {
         self.taxi_timer
+    }
+    pub fn t_scream(self) -> i32 {
+        self.t_scream
+    }
+    pub fn first_frame(self) -> bool {
+        self.first_frame
     }
 
     /// `C_traffic_generator::SetVisible`, GAME RVA 0x44e960
@@ -617,9 +646,10 @@ impl TrafficTickState {
 /// The pedestrian generator's process statics `C_game::Init` reaches
 /// (mafia-re c894500 game/ai/C_person_traffic.cpp:47-76 and
 /// C_person_traffic.h:685-689): `all_visible` with the other tick statics,
-/// the pedestrian `array` and the animation `anims`. Only the traffic
-/// generators' own `GameInit`/`Tick` (unported) add pedestrians, so a fresh
-/// session holds both vectors empty, as a fresh process does.
+/// the pedestrian `array` and the animation `anims`. `GameInit` (ported)
+/// fills each generator's own `elements` and never adds to `array`, and no
+/// ported body adds to either vector, so a fresh session holds both empty,
+/// as a fresh process does.
 #[derive(Debug, Default)]
 pub struct TrafficGeneratorStatics {
     tick: TrafficTickState,
@@ -641,6 +671,26 @@ impl TrafficGeneratorStatics {
     }
     pub fn anim_count(&self) -> usize {
         self.anims.len()
+    }
+
+    /// `C_traffic_generator::GameInit`'s first store (GAME 0x44e51f):
+    /// `taxi_timer = 0`.
+    pub(crate) fn store_game_init_taxi_timer(&mut self) {
+        self.tick.taxi_timer = 0;
+    }
+
+    /// GameInit's `t_horn = 0` (GAME 0x44e587).
+    pub(crate) fn store_game_init_t_horn(&mut self) {
+        self.tick.t_horn = 0;
+    }
+
+    /// GameInit's last stores (GAME 0x44e7c0-0x44e7d8): `t_scream = 0`,
+    /// `first_frame = true`, `try_do_rici = 2123`, `all_visible = true`.
+    pub(crate) fn store_game_init_end(&mut self) {
+        self.tick.t_scream = 0;
+        self.tick.first_frame = true;
+        self.tick.try_do_rici = crate::actor_world::TRY_DO_RICI_GAME_INIT;
+        self.tick.all_visible = true;
     }
 
     /// `C_traffic_generator::SetVisible` over the statics; a pedestrian
@@ -1265,6 +1315,7 @@ mod tests {
             t_horn: 50,
             try_do_rici: 30,
             taxi_timer: 400,
+            ..TrafficTickState::default()
         };
         let mut elems = [
             element(true, false, false, false, true, None, 1.0, 0.0),

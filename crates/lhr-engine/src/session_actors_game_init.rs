@@ -26,7 +26,7 @@
 use super::MissionLoadSession;
 use crate::actor_world::{
     ActorSource, ActorVtable, BoxNewGameInitReport, DoorGameInitCall, DoorGameInitOwners,
-    ACTSTATE_ACTIVE,
+    TrafficGameInitOwners, TrafficGameInitReport, ACTSTATE_ACTIVE,
 };
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::script_scheduler::ActorReferenceId;
@@ -74,6 +74,75 @@ impl MissionKeptActiveActors {
     }
 }
 
+/// One distinct pedestrian model in the census (host diagnostics): where
+/// the model cache's `Open` would take it from (a cached item or a
+/// directory path) and what CreateModel would read from it, or the native
+/// word `Open` would fail with, or (`Err`) why the prediction stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficModelCensusEntry {
+    pub name: Vec<u8>,
+    pub outcome: Result<TrafficModelOpen, String>,
+}
+
+/// A predicted `model_cache.Open` of one pedestrian model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrafficModelOpen {
+    /// It loads: from a cached item or a directory path, with what
+    /// CreateModel would read from it.
+    Loaded {
+        source: String,
+        shape: crate::actor_world::TrafficModelShape,
+    },
+    /// It fails with a native result word: CreateModel releases the frame
+    /// and returns false before its back1 read, so `model_type` stays
+    /// unwritten.
+    OpenFails { result: i32, detail: String },
+}
+
+impl TrafficModelOpen {
+    /// What CreateModel leaves in `model_type` (`Err`: a host stop in
+    /// CreateModel, see [`crate::actor_world::created_model_type`]).
+    fn created_model_type(&self) -> Result<crate::actor_world::CreatedModelType, String> {
+        match self {
+            Self::Loaded { source, shape } => crate::actor_world::created_model_type(shape)
+                .map(|created| match created {
+                    crate::actor_world::CreatedModelType::Unwritten(why) => {
+                        crate::actor_world::CreatedModelType::Unwritten(format!("{source}: {why}"))
+                    }
+                    stored => stored,
+                })
+                .map_err(|reason| format!("{source}: {reason}")),
+            Self::OpenFails { detail, .. } => Ok(crate::actor_world::CreatedModelType::Unwritten(
+                detail.clone(),
+            )),
+        }
+    }
+}
+
+/// The traffic generators' model prediction shared across one preflight: a
+/// copy of the frame-actor buffer the generators' CreateModel calls take
+/// from in list order, and each name's cache-`Open` outcome once predicted.
+struct TrafficModelPrediction {
+    buffer: Vec<crate::mission_scene_loading::FrameActorBufferEntry>,
+    models: Vec<(
+        Vec<u8>,
+        Result<crate::actor_world::CreatedModelType, String>,
+    )>,
+}
+
+/// The elements of one generator whose `model_type` the prediction finds
+/// unwritten: the model name, the element count and why.
+type TrafficModelTypePolicy = Vec<(Vec<u8>, i32, String)>;
+
+impl TrafficModelPrediction {
+    fn new(buffer: &[crate::mission_scene_loading::FrameActorBufferEntry]) -> Self {
+        Self {
+            buffer: buffer.to_vec(),
+            models: Vec::new(),
+        }
+    }
+}
+
 /// Which class `GameInit` an actor's virtual call reaches, by its vtable,
 /// with mafia-re's class names (the original names for these classes).
 fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
@@ -97,7 +166,12 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::ActorShot => "C_actor_shot",
         ActorVtable::RailGenerator => "C_rail_generator",
         ActorVtable::Racecam => "C_racecam",
-        ActorVtable::TrafficGenerator => "C_traffic_generator",
+        ActorVtable::TrafficGenerator => {
+            return (
+                "C_traffic_generator".into(),
+                Some(ClassGameInit::TrafficGenerator),
+            )
+        }
         ActorVtable::DonOcas => "C_don_ocas",
         ActorVtable::Opaque(tag) => return (format!("vtable {tag:#x}"), None),
     };
@@ -115,6 +189,8 @@ enum ClassGameInit {
     BoxNew,
     /// GAME 0x439eb0 `C_door::GameInit`.
     Door,
+    /// GAME 0x44e500 `C_traffic_generator::GameInit`.
+    TrafficGenerator,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -145,6 +221,8 @@ pub struct ActorsGameInitReport {
     /// Every `C_door::GameInit` call, a master's recursion included, in
     /// call order.
     pub door_inits: Vec<DoorGameInitCall>,
+    /// What each `C_traffic_generator::GameInit` did, in call order.
+    pub traffic_inits: Vec<TrafficGameInitReport>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -178,7 +256,11 @@ impl MissionLoadSession {
     /// [`crate::actor_world::ActorWorld::detector_game_init_admission`] and
     /// [`crate::actor_world::ActorWorld::box_new_game_init_admission`]; a box
     /// also needs the bound host sound backend its `CreateFrame(FRAME_SOUND)`
-    /// creates through and the Scene's primary sector).
+    /// creates through and the Scene's primary sector; a traffic generator
+    /// needs every counted model predicted without a host stop, see
+    /// [`Self::traffic_generator_model_admission`]). An unowned class
+    /// refuses first; its error also names the owned actors that would
+    /// refuse.
     /// These checks are the host's; native `Init` has none.
     /// Once the preflight passes the step is entered and runs once; a later
     /// stop (an arena fault, a compile failure, an unpresented `Present`)
@@ -257,6 +339,24 @@ impl MissionLoadSession {
                 owned_actors.push((index, actor, owner, actor_type));
             }
         }
+        // Every owned actor's admission, in list order, before any refusal
+        // is reported: an unowned class still refuses first, and names the
+        // owned actors that would refuse as well.
+        let mut traffic = TrafficModelPrediction::new(&self.frame_actor_buffer);
+        let mut refusals = Vec::new();
+        for &(index, actor, owner, actor_type) in &owned_actors {
+            if let Err(error) = self.owned_actor_admission(
+                scene,
+                world,
+                index,
+                actor,
+                owner,
+                actor_type,
+                &mut traffic,
+            ) {
+                refusals.push(error);
+            }
+        }
         let unowned: Vec<&ActorClassCensus> = census.iter().filter(|entry| !entry.owned).collect();
         if let Some(first) = unowned.first() {
             let list = |entries: Vec<&ActorClassCensus>| {
@@ -270,15 +370,41 @@ impl MissionLoadSession {
                     .join(", ")
             };
             let owned = census.iter().filter(|entry| entry.owned).collect();
-            return Err(format!(
+            let mut error = format!(
                 "unowned GameInit for {} (first at actor {}); unowned {}; owned {}",
                 first.class,
                 first.first,
                 list(unowned.clone()),
                 list(owned)
-            ));
+            );
+            if !refusals.is_empty() {
+                error.push_str(&format!(
+                    "; owned actors that would refuse too: {}",
+                    refusals.join(" | ")
+                ));
+            }
+            return Err(error);
         }
-        for (index, actor, owner, actor_type) in owned_actors {
+        if let Some(first) = refusals.into_iter().next() {
+            return Err(first);
+        }
+        Ok(ActorsGameInitPlan { census })
+    }
+
+    /// One owned actor's admission, with no effect (see
+    /// [`Self::actors_game_init_for_init_presented`]).
+    #[allow(clippy::too_many_arguments)]
+    fn owned_actor_admission(
+        &self,
+        scene: crate::scene_ownership::SceneKey,
+        world: &crate::actor_world::ActorWorld,
+        index: usize,
+        actor: ActorReferenceId,
+        owner: ClassGameInit,
+        actor_type: u32,
+        traffic: &mut TrafficModelPrediction,
+    ) -> Result<(), String> {
+        {
             // The loop calls CalmVehicle(20) after each ACTOR_CAR's GameInit
             // (0x5a1beb-0x5a1bf6); with no owner for it, such an actor would
             // stop the loop after effects, so it refuses here first.
@@ -320,9 +446,107 @@ impl MissionLoadSession {
                         format!("mission actor {index}: C_door::GameInit omni_sector: {error:?}")
                     })?;
                 }
+                ClassGameInit::TrafficGenerator => {
+                    world
+                        .traffic_generator_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.traffic_generator_model_admission(world, actor, traffic)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    // Unwritten `model_type` bytes are admitted: GameInit
+                    // reads them through the host policy (listed in the
+                    // census and the report).
+                }
             }
         }
-        Ok(ActorsGameInitPlan { census })
+        Ok(())
+    }
+
+    /// The models a generator's GameInit will make, predicted with no
+    /// effect in loop order: each counted name is taken from the (simulated)
+    /// frame-actor buffer while it holds one, else predicted through the
+    /// model cache's `Open` policy
+    /// ([`crate::mission_resources::MissionCaches::predict_model_open`]).
+    /// A host stop CreateModel would reach refuses the generator, naming
+    /// the model and the reason: a host loader error (such as a missing
+    /// file, which the native cache would answer with a result word the
+    /// host loader cannot give), a back1 property that would overrun
+    /// CreateModel's 0x40-byte copy buffer (a native stack overrun), or a
+    /// "base" child whose visual type cannot be read. A model whose
+    /// `model_type` stays unwritten (a native `Open` failure word, no
+    /// "back1" child, a property that is not six characters) is admitted:
+    /// GameInit reads it through the host policy
+    /// ([`crate::actor_world::unwritten_model_type_host_policy`]); those
+    /// elements are returned.
+    fn traffic_generator_model_admission(
+        &self,
+        world: &crate::actor_world::ActorWorld,
+        actor: ActorReferenceId,
+        traffic: &mut TrafficModelPrediction,
+    ) -> Result<TrafficModelTypePolicy, String> {
+        use crate::actor_world::CreatedModelType;
+        let mut policy = TrafficModelTypePolicy::new();
+        for (model, name, count) in world.traffic_generator_counted_models(actor)? {
+            let refuse = |reason: String| {
+                format!(
+                    "C_traffic_generator::GameInit of generator actor {} would stop in CreateModel (no effect made): models[{model}] {:?} x{count}: {reason}",
+                    actor.identity(),
+                    String::from_utf8_lossy(&name)
+                )
+            };
+            let mut unwritten = |elements: i32, why: String| match policy
+                .iter_mut()
+                .find(|(known, _, known_why)| *known == name && *known_why == why)
+            {
+                Some((_, total, _)) => *total += elements,
+                None => policy.push((name.clone(), elements, why)),
+            };
+            let mut from_buffer = 0;
+            while from_buffer < count {
+                let Some(index) =
+                    crate::mission_scene_loading::frm_act_buff_find_model(&traffic.buffer, &name)
+                else {
+                    break;
+                };
+                from_buffer += 1;
+                let frame = traffic.buffer.swap_remove(index).frame;
+                let shape = self
+                    .arena
+                    .model_by_root(frame)
+                    .map_err(|error| format!("{error:?}"))
+                    .and_then(|model| {
+                        crate::actor_world::inspect_pedestrian_model(&self.arena, model)
+                    })
+                    .map_err(|error| refuse(format!("frame-actor buffer model: {error}")))?;
+                if let CreatedModelType::Unwritten(why) =
+                    crate::actor_world::created_model_type(&shape)
+                        .map_err(|reason| refuse(format!("frame-actor buffer model: {reason}")))?
+                {
+                    unwritten(1, format!("frame-actor buffer model: {why}"));
+                }
+            }
+            if from_buffer == count {
+                continue;
+            }
+            let known = traffic
+                .models
+                .iter()
+                .find(|(known, _)| known.eq_ignore_ascii_case(&name))
+                .map(|(_, outcome)| outcome.clone());
+            let outcome = match known {
+                Some(outcome) => outcome,
+                None => {
+                    let outcome = self
+                        .predict_traffic_model(&name)
+                        .and_then(|open| open.created_model_type());
+                    traffic.models.push((name.clone(), outcome.clone()));
+                    outcome
+                }
+            };
+            if let CreatedModelType::Unwritten(why) = outcome.map_err(refuse)? {
+                unwritten(count - from_buffer, why);
+            }
+        }
+        Ok(policy)
     }
 
     fn actors_game_init_effects(
@@ -401,6 +625,12 @@ impl MissionLoadSession {
                     Some(ClassGameInit::Door) => self
                         .door_game_init_in_session(scene, actor, &mut report.door_inits)
                         .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::TrafficGenerator) => {
+                        let done = self
+                            .traffic_generator_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.traffic_inits.push(done);
+                    }
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -502,6 +732,158 @@ impl MissionLoadSession {
             .actors
             .world
             .door_game_init(&mut owners, actor, calls)
+    }
+
+    /// `C_traffic_generator::GameInit` (GAME 0x44e500) over this session's
+    /// actors, arena (frames, actor slots, poses), driver (`CreateFrame`),
+    /// model cache (`model_cache.Open`), frame-actor buffer, the game's
+    /// CRT stream (seeded by `DriverAndConsoles`; the sequence depends on
+    /// that seed and every draw before this one), the density ratios,
+    /// the generators' statics and `don_ocas`.
+    fn traffic_generator_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<TrafficGameInitReport, String> {
+        let driver = &mut self.driver;
+        let resources = &self.resources;
+        let mut create_model = |arena: &mut crate::model_loading::ModelArena| {
+            driver
+                .create_model_frame(arena, resources, scene)
+                .map_err(|error| format!("{error:?}"))
+        };
+        let caches = &mut self.caches;
+        let installation = &self.installation;
+        let cache_memory = &mut self.cache_memory;
+        // Divergence: a model file the host loader cannot read is a host
+        // error here, not the native NOFILE word, and it interrupts the
+        // model cache. The preflight's prediction refuses such a model with
+        // no effect, so this stop needs the files to change after it.
+        let mut open_model = |arena: &mut crate::model_loading::ModelArena,
+                              target: crate::model_loading::ModelKey,
+                              name: &[u8]| {
+            caches
+                .open_static_model(arena, installation, target, name, cache_memory)
+                .map_err(|error| format!("{error:?}"))
+        };
+        let mut random = self.game_inline.random_source();
+        let mut rand = || {
+            random
+                .next_raw()
+                .ok_or_else(|| "the game's CRT random stream is gone".to_string())
+        };
+        let mut owners = TrafficGameInitOwners {
+            arena: &mut self.arena,
+            scene,
+            frame_actor_buffer: &mut self.frame_actor_buffer,
+            create_model: &mut create_model,
+            open_model: &mut open_model,
+            rand: &mut rand,
+            ratios: &self.traffic_ratios,
+            statics: &mut self.traffic_generator,
+            don_ocas: self.game_inline.don_ocas(),
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors vanished during ActorsGameInit")?
+            .content
+            .actors
+            .world
+            .traffic_generator_game_init(&mut owners, actor)
+    }
+
+    /// The mission's traffic generators (host diagnostics; see
+    /// [`crate::actor_world::TrafficGeneratorCensusEntry`]), or `None`
+    /// without mission actors. A generator's admission includes the
+    /// preflight's model prediction (see
+    /// [`Self::actors_game_init_for_init_presented`]), run over the
+    /// generators in census order with no effect.
+    pub fn traffic_generator_census(
+        &self,
+    ) -> Option<Vec<crate::actor_world::TrafficGeneratorCensusEntry>> {
+        let world = &self.loader.as_ref()?.content.actors.world;
+        let mut census = world.traffic_generator_census(&self.arena);
+        let mut traffic = TrafficModelPrediction::new(&self.frame_actor_buffer);
+        for entry in &mut census {
+            if let Some(Ok(_)) = entry.admission {
+                match self.traffic_generator_model_admission(world, entry.actor, &mut traffic) {
+                    Ok(policy) => entry.model_type_policy = policy,
+                    Err(error) => entry.admission = Some(Err(error)),
+                }
+            }
+        }
+        Some(census)
+    }
+
+    /// Each distinct model name a generator counts (count above zero),
+    /// predicted through the model cache's `Open` policy
+    /// ([`crate::mission_resources::MissionCaches::predict_model_open`]):
+    /// host diagnostics, no session frame, cache item, pose or CRT draw.
+    pub fn traffic_model_census(&self) -> Option<Vec<TrafficModelCensusEntry>> {
+        let world = &self.loader.as_ref()?.content.actors.world;
+        let census = world.traffic_generator_census(&self.arena);
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for entry in &census {
+            for (name, count) in &entry.models {
+                if let (Ok(name), Some(count)) = (name, count) {
+                    if *count > 0 && !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        Some(
+            names
+                .into_iter()
+                .map(|name| {
+                    let outcome = self.predict_traffic_model(&name);
+                    TrafficModelCensusEntry { name, outcome }
+                })
+                .collect(),
+        )
+    }
+
+    /// One pedestrian model's cache `Open`, predicted with no effect, and
+    /// what CreateModel would read from it: where it comes from, or why
+    /// `Open` fails (a native word: CreateModel then returns false) or the
+    /// prediction stopped (a host error).
+    fn predict_traffic_model(&self, name: &[u8]) -> Result<TrafficModelOpen, String> {
+        use crate::mission_resources::ModelOpenPrediction;
+        match self.caches.predict_model_open(
+            &self.arena,
+            &self.installation,
+            name,
+            crate::actor_world::inspect_pedestrian_model,
+        ) {
+            Ok(ModelOpenPrediction::Cached(shape)) => Ok(TrafficModelOpen::Loaded {
+                source: "cached item".into(),
+                shape,
+            }),
+            Ok(ModelOpenPrediction::Loaded { path, model }) => Ok(TrafficModelOpen::Loaded {
+                source: String::from_utf8_lossy(&path).into_owned(),
+                shape: model,
+            }),
+            Ok(ModelOpenPrediction::Failed { result, tried }) => {
+                let tried: Vec<String> = tried
+                    .iter()
+                    .map(|(path, word)| format!("{}: {word:#010x}", String::from_utf8_lossy(path)))
+                    .collect();
+                Ok(TrafficModelOpen::OpenFails {
+                    result,
+                    detail: format!(
+                        "model_cache.Open returns the native word {result:#010x}, so CreateModel returns false before its back1 read (tried [{}])",
+                        tried.join("; ")
+                    ),
+                })
+            }
+            Err(error) => Err(format!("host stop in the Open prediction: {error}")),
+        }
+    }
+
+    /// The last seed the game's CRT stream took: `DriverAndConsoles`' host
+    /// time, or a later host reseed (`seed_owned_game_random`).
+    pub fn init_random_seed(&self) -> Option<u32> {
+        self.init_random_seed
     }
 
     /// One `C_door::GameInit` call outside the step, over the session's
