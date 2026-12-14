@@ -1860,10 +1860,9 @@ fn pumper_kind_loads_fields_and_advances_cursor() {
     assert_eq!(world.state(actor).unwrap().vtable, ActorVtable::Pumper);
     assert_eq!(world.state(actor).unwrap().word_10, 25);
     let pumper = world.pumper(actor).unwrap();
-    assert_eq!(pumper.counter_a(), 670);
-    assert_eq!(pumper.counter_b(), 669);
-    assert_eq!(pumper.mode_word(), 2);
-    assert_eq!(pumper.price_word(), 300748);
+    assert_eq!((pumper.home_node_id, pumper.pump_node_id), (670, 669));
+    assert_eq!((pumper.id, pumper.dabing_id), (2, 300748));
+    assert_eq!(pumper.sound_ids, [30, 0x79, 0x7a, 0x7b, 0x7c, 0x7d]);
     assert_eq!(loader.cursor, bytes.len());
     discard(&mut session);
 }

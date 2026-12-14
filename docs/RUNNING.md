@@ -340,6 +340,29 @@ pose word found on a controller without a pose owner as a pose fault, where
 the earlier build panicked. A fault shows in `pose_faults`, and terminal
 disposal refuses while any is recorded. On this data there are none.
 Terminal disposal leaves no owner.
+An eighth December 14, 2026 rerun adds typed `C_pumper` state (constructor
+and `LoadData`), `C_animations_machine_de_luxe::LoadTrack`, `C_web_path::FindNodeID`,
+and a read-only `C_pumper` census; `C_pumper::GameInit` remains unowned
+because five session dependencies have no owner yet (`GetAnimIndex` over
+`_anim_index_`, hose `SetAnimation`/`Tick(0)` from `anim_cache`,
+`C_animations_machine_de_luxe::SetAnim`, `InitSounds`/`ConstructSound` over
+the sound table, and `C_pumper::ground` over `TestLineV`). The `ActorsGameInit`
+stop message now annotates `C_pumper×3@42 [first unowned: GetAnimIndex GAME
+0x408760 (no session _anim_index_)]` alongside the other 5 unowned classes
+(still 368 of 419 actors owned). On Freeride the census reads the 3
+attendants (`pumpar2`/`pumpar1`/`pumpar`, ids 2/1/0, `home` 670/668/666 at
+web nodes 13498/6006/4379 with 1 connection each, `pump` 671/669/667 at
+nodes 13523/5981/4348, `dabing` 301004, `sounds` `[30, 121..125]`), finds
+all 4 bone children (`r_hand`, `neck`, `l_hand`, `notify`) and no scene
+cigarettes, predicts both cigarette models (`FMVcigareta2.I3D`,
+`FMVcigara.i3d`) loading from `Models\`, and predicts `turn1.tck` (version
+4, 59 position and 59 direction keys) while `Nuda01.tck` and `Nuda02.tck`
+are absent (`-1`). However, the four scene/primary-sector lookups per
+attendant (`_pumpa_hadice*`, `_pumpa*`, `_pumpa_camera*`, `_pumpa_pumpa*`)
+refuse with `FrameLookupError::UnsupportedName` because `enum_subtree`
+currently rejects high-byte (non-ASCII) frame names present in Freeride's
+primary sector. Terminal disposal leaves no owner, with the same 25 Open
+loading presents, 1 Init scene present and 2 Init loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -424,6 +447,20 @@ C_box_new×216@77"). The census admits all 84 pedestrians and lists
 "model_type unwritten → host policy 0 ...: 2 elements (civil05.i3d ×2
 [generator 120: ...])". Terminal disposal leaves no owner, with zero pose
 faults.
+An eighth December 14, 2026 rerun adds the `C_pumper` survey and census
+described for Freeride (`C_pumper::GameInit` stays unowned, annotated in
+the `ActorsGameInit` stop as `C_pumper×3@41 [first unowned: GetAnimIndex
+GAME 0x408760 (no session _anim_index_)]`; still 252 of 293 actors owned).
+On MISE01 the census reads the 3 attendants (`pumpar2`/`pumpar1`/`pumpar`,
+ids 2/1/0, `home` 670/668/666 at web nodes 12112/4870/3806 with 1
+connection each, `pump` 671/669/667 at nodes 12134/4846/3775, `dabing`
+301004, `sounds` `[30, 121..125]`), finds all 4 bones (`r_hand`, `neck`,
+`l_hand`, `notify`), no scene cigarettes, a parented `FRAME_MODEL` hose
+(`_pumpa_hadice*`) and all three `_pumpa*`, `_pumpa_camera*`,
+`_pumpa_pumpa*` frames with no lookup refusal, and predicts both cigarette
+models loading from `Models\` and `turn1.tck` (59 position and 59 direction
+keys; `Nuda01.tck` and `Nuda02.tck` absent, `-1`). Terminal disposal leaves
+no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

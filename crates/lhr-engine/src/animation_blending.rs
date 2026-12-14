@@ -348,15 +348,168 @@ pub fn set_anim_stub(_name: &str) -> Result<(), AnimationUnsupported> {
     Err(AnimationUnsupported::ModelDeviceMissing)
 }
 
-/// FUNCTION: GAME 0x40e020, RVA 0x00e020 (`C_animations.cpp:45-91`,
-/// `LoadTrack`).
-///
-/// Explicit unsupported stub: the miss path decodes a `.tck` chunk file
-/// (`anims\<name>`, version `TCK_VERSION`) through `C_chunk`, which has no
-/// owner here. Hits are covered by the pure `actor_animation::get_track`
-/// search; this stub never fabricates a track index.
-pub fn load_track_stub(_name: &str) -> Result<i32, AnimationUnsupported> {
-    Err(AnimationUnsupported::TrackDeviceMissing)
+/// `C_animations_machine_de_luxe::tracks` (GAME 0x63d2d8, mafia-re c894500
+/// game/actors/C_animations.h:204-205), the tracks every actor shares.
+/// A process static natively; the owner holding it decides its lifetime.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnimationTracks {
+    tracks: Vec<AnimTrack>,
+}
+
+/// What [`AnimationTracks::load_track`] would return for a name, predicted
+/// with no effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackLoadPrediction {
+    /// A loaded track of that name (the last one), its index.
+    Loaded(i32),
+    /// The file reads as version 4: the track would be appended at this
+    /// index, with its key counts.
+    Appended {
+        index: i32,
+        positions: usize,
+        directions: usize,
+    },
+    /// `-1`: no file, or another version.
+    Fails { why: &'static str },
+}
+
+/// Callback opening an installation path such as `"anims\\turn1.tck"` for
+/// [`AnimationTracks::load_track`].
+pub type TrackFileOpen<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a;
+
+impl AnimationTracks {
+    pub fn tracks(&self) -> &[AnimTrack] {
+        &self.tracks
+    }
+
+    /// The search `LoadTrack` and `GetTrack` (GAME 0x40e4a0) share: from the
+    /// last track, `_strcmpi` of the names (the "C" locale's ASCII folding).
+    fn find(&self, name: &[u8]) -> Option<i32> {
+        (0..self.tracks.len())
+            .rev()
+            .find(|&index| {
+                self.tracks[index]
+                    .name
+                    .as_bytes()
+                    .eq_ignore_ascii_case(name)
+            })
+            .map(|index| index as i32)
+    }
+
+    /// FUNCTION: GAME 0x40e020 `C_animations_machine_de_luxe::LoadTrack`
+    /// (mafia-re c894500 game/actors/C_animations.cpp:44-91, 100%; read
+    /// with llvm-objdump 0x40e020-0x40e462): a loaded track of the name
+    /// (searched from the last) returns its index; else
+    /// `sprintf("anims\\%s")` and `C_chunk::OpenFile` (`dtaOpen`, here
+    /// `open`, `None` for no file: -1), the version dword (not 4: -1), then
+    /// `strcpy` of the name into the track, the start and end positions,
+    /// the length and key time, the positions' count and keys, the
+    /// directions' count and keys, `has_directions = count > 0`, the push
+    /// and `tracks.size() - 1`.
+    ///
+    /// Host refusals, before any effect: a name that would overrun the
+    /// 128-byte path or the 32-byte track name (native stack and record
+    /// overruns), and a file shorter than what is read (natively the
+    /// unread members keep uninitialized stack bytes); the layout is the
+    /// one [`crate::car_effects::CarTrack::decode`] reads.
+    pub fn load_track(&mut self, name: &[u8], open: &mut TrackFileOpen<'_>) -> Result<i32, String> {
+        match self.predict_load_track_with(name, open)? {
+            (TrackLoadPrediction::Loaded(index), _) => Ok(index),
+            (TrackLoadPrediction::Fails { .. }, _) => Ok(-1),
+            (TrackLoadPrediction::Appended { index, .. }, Some(track)) => {
+                self.tracks.push(track);
+                Ok(index)
+            }
+            (TrackLoadPrediction::Appended { .. }, None) => unreachable!("decoded track"),
+        }
+    }
+
+    /// [`Self::load_track`]'s outcome with no effect (host diagnostics).
+    pub fn predict_load_track(
+        &self,
+        name: &[u8],
+        open: &mut TrackFileOpen<'_>,
+    ) -> Result<TrackLoadPrediction, String> {
+        self.predict_load_track_with(name, open)
+            .map(|(prediction, _)| prediction)
+    }
+
+    /// Runs [`Self::load_track`] once and returns its [`TrackLoadPrediction`]
+    /// so scratch census loops do not read the same `.tck` file twice.
+    pub(crate) fn load_track_and_report(
+        &mut self,
+        name: &[u8],
+        open: &mut TrackFileOpen<'_>,
+    ) -> Result<TrackLoadPrediction, String> {
+        let (prediction, track) = self.predict_load_track_with(name, open)?;
+        if let Some(track) = track {
+            self.tracks.push(track);
+        }
+        Ok(prediction)
+    }
+
+    fn predict_load_track_with(
+        &self,
+        name: &[u8],
+        open: &mut TrackFileOpen<'_>,
+    ) -> Result<(TrackLoadPrediction, Option<AnimTrack>), String> {
+        if let Some(index) = self.find(name) {
+            return Ok((TrackLoadPrediction::Loaded(index), None));
+        }
+        let shown = String::from_utf8_lossy(name);
+        if name.len() + 7 > 128 || !name.is_ascii() || name.contains(&0) {
+            return Err(format!(
+                "LoadTrack({shown}): the name overruns the 128-byte path (or leaves the ASCII admission)"
+            ));
+        }
+        let text = std::str::from_utf8(name).expect("ASCII");
+        let path = format!("anims\\{text}");
+        let Some(bytes) = open(&path)? else {
+            return Ok((TrackLoadPrediction::Fails { why: "no file" }, None));
+        };
+        let decoded = crate::car_effects::CarTrack::decode(&bytes)
+            .map_err(|error| format!("LoadTrack({shown}): {path}: {error:?}"))?;
+        let Some(decoded) = decoded else {
+            return Ok((
+                TrackLoadPrediction::Fails {
+                    why: "version is not 4",
+                },
+                None,
+            ));
+        };
+        if name.len() >= 32 {
+            return Err(format!(
+                "LoadTrack({shown}): strcpy would overrun the 32-byte track name"
+            ));
+        }
+        let vector = |bits: [u32; 3]| bits.map(f32::from_bits);
+        let track = AnimTrack {
+            name: text.to_string(),
+            length: decoded.field20 as i32,
+            key_time: decoded.field24 as i32,
+            start_pos: vector(decoded.initial_vector),
+            end_pos: vector(decoded.final_vector),
+            has_directions: !decoded.rotations.is_empty(),
+            positions: decoded.positions.iter().copied().map(vector).collect(),
+            directions: decoded.rotations.iter().copied().map(vector).collect(),
+        };
+        let index = i32::try_from(self.tracks.len())
+            .map_err(|_| "LoadTrack: the track count leaves int".to_string())?;
+        Ok((
+            TrackLoadPrediction::Appended {
+                index,
+                positions: track.positions.len(),
+                directions: track.directions.len(),
+            },
+            Some(track),
+        ))
+    }
+
+    /// Host release, not native: every track goes, as `ClearTracks` at
+    /// process end (mafia-re c894500 game/Main.cpp:1330).
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+    }
 }
 
 /// FUNCTION: GAME 0x40f170, RVA 0x00f170 (`C_animations.cpp:459-462`,
@@ -597,12 +750,139 @@ mod tests {
         ]
     }
 
+    fn tck(version: u32, positions: &[[f32; 3]], directions: &[[f32; 3]]) -> Vec<u8> {
+        let mut bytes = version.to_le_bytes().to_vec();
+        for value in [1.0f32, 2.0, 3.0, -4.0, 5.5, f32::from_bits(0x8000_0000)] {
+            bytes.extend(value.to_bits().to_le_bytes());
+        }
+        bytes.extend(1300u32.to_le_bytes());
+        bytes.extend(25u32.to_le_bytes());
+        for keys in [positions, directions] {
+            bytes.extend((keys.len() as u32).to_le_bytes());
+            for key in keys {
+                for value in key {
+                    bytes.extend(value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        bytes
+    }
+
     #[test]
-    fn rva_00e020_load_track_stub_needs_device() {
-        // RVA 0x00e020: miss path needs the chunk-file device.
+    fn rva_00e020_load_track_reads_the_tck_layout_and_appends() {
+        // GAME 0x40e020, mafia-re c894500 game/actors/C_animations.cpp:44-91.
+        let file = tck(
+            4,
+            &[[0.25, 0.0, -1.0], [0.5, 0.0, -2.0]],
+            &[[0.0, 0.0, 1.0]],
+        );
+        let mut paths = Vec::new();
+        let mut open = |path: &str| {
+            paths.push(path.to_string());
+            Ok(match path {
+                "anims\\turn1.tck" => Some(file.clone()),
+                "anims\\old.tck" => Some(tck(3, &[], &[])),
+                _ => None,
+            })
+        };
+        let mut tracks = AnimationTracks::default();
+        assert_eq!(tracks.load_track(b"turn1.tck", &mut open), Ok(0));
+        let track = &tracks.tracks()[0];
+        assert_eq!(track.name, "turn1.tck");
+        assert_eq!((track.length, track.key_time), (1300, 25));
+        assert_eq!(track.start_pos, [1.0, 2.0, 3.0]);
+        // The bits are kept, -0.0 included.
+        assert_eq!(track.end_pos[2].to_bits(), 0x8000_0000);
+        assert_eq!(track.positions, vec![[0.25, 0.0, -1.0], [0.5, 0.0, -2.0]]);
+        assert_eq!(track.directions, vec![[0.0, 0.0, 1.0]]);
+        assert!(track.has_directions);
+        // A loaded name, in any case, returns its index without a file.
+        assert_eq!(tracks.load_track(b"TURN1.TCK", &mut open), Ok(0));
+        // Duplicate names in the vector resolve from the last index (reverse scan).
+        tracks.tracks.push(AnimTrack {
+            name: "TURN1.tck".into(),
+            ..tracks.tracks[0].clone()
+        });
+        assert_eq!(tracks.load_track(b"turn1.tck", &mut open), Ok(1));
+        tracks.tracks.pop();
+        // No file and another version: -1 with nothing appended.
+        assert_eq!(tracks.load_track(b"Nuda01.tck", &mut open), Ok(-1));
+        assert_eq!(tracks.load_track(b"old.tck", &mut open), Ok(-1));
+        assert_eq!(tracks.tracks().len(), 1);
         assert_eq!(
-            load_track_stub("walk.tck"),
-            Err(AnimationUnsupported::TrackDeviceMissing)
+            paths,
+            ["anims\\turn1.tck", "anims\\Nuda01.tck", "anims\\old.tck"]
+        );
+    }
+
+    #[test]
+    fn rva_00e020_load_track_refuses_short_files_and_overruns_with_no_effect() {
+        let file = tck(4, &[[1.0; 3]], &[]);
+        let opened_paths = std::cell::RefCell::new(Vec::new());
+        let mut open = |path: &str| {
+            opened_paths.borrow_mut().push(path.to_string());
+            Ok(match path {
+                "anims\\short.tck" => Some(file[..file.len() - 2].to_vec()),
+                "anims\\empty.tck" => Some(Vec::new()),
+                "anims\\tiny.tck" => Some(vec![4, 0, 0]),
+                "anims\\negcount.tck" => {
+                    let mut bad = tck(4, &[], &[]);
+                    let pos_count_offset = 4 + 24 + 8;
+                    bad[pos_count_offset..pos_count_offset + 4]
+                        .copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+                    Some(bad)
+                }
+                "anims\\nodirs.tck" => Some(file.clone()),
+                p if p.ends_with(".miss") => None,
+                p if p.ends_with(".v3") => Some(tck(3, &[], &[])),
+                _ => Some(file.clone()),
+            })
+        };
+        let mut tracks = AnimationTracks::default();
+        assert!(tracks.load_track(b"short.tck", &mut open).is_err());
+        assert!(tracks.load_track(b"empty.tck", &mut open).is_err());
+        assert!(tracks.load_track(b"tiny.tck", &mut open).is_err());
+        assert!(tracks.load_track(b"negcount.tck", &mut open).is_err());
+        // Embedded NUL and non-ASCII are refused before opening.
+        let calls_before = opened_paths.borrow().len();
+        assert!(tracks.load_track(b"a\0b.tck", &mut open).is_err());
+        assert!(tracks.load_track(&[0x80, b'a'], &mut open).is_err());
+        // 122 bytes + 7 ("anims\\" + NUL) = 129 > 128: refused before open.
+        let path_over = [b'x'; 122];
+        assert!(tracks.load_track(&path_over, &mut open).is_err());
+        assert_eq!(opened_paths.borrow().len(), calls_before);
+        // 121 bytes + 7 = 128 fits path[128]: reaches open, returns -1 on miss or version != 4.
+        let mut path_fit_miss = vec![b'm'; 116];
+        path_fit_miss.extend_from_slice(b".miss");
+        assert_eq!(path_fit_miss.len(), 121);
+        assert_eq!(tracks.load_track(&path_fit_miss, &mut open), Ok(-1));
+        assert_eq!(opened_paths.borrow().len(), calls_before + 1);
+        let mut name_32_v3 = vec![b'v'; 29];
+        name_32_v3.extend_from_slice(b".v3");
+        assert_eq!(name_32_v3.len(), 32);
+        assert_eq!(tracks.load_track(&name_32_v3, &mut open), Ok(-1));
+        // 32-byte name with version 4 overruns char name[32] strcpy.
+        let long = [b'a'; 32];
+        assert!(tracks.load_track(&long, &mut open).is_err());
+        assert!(tracks.tracks().is_empty());
+        // 31-byte name fits char name[32] (with NUL terminator).
+        let exact_31 = [b'b'; 31];
+        assert_eq!(tracks.load_track(&exact_31, &mut open), Ok(0));
+        assert_eq!(tracks.tracks()[0].name.len(), 31);
+        assert_eq!(
+            tracks.predict_load_track(b"nodirs.tck", &mut open),
+            Ok(TrackLoadPrediction::Appended {
+                index: 1,
+                positions: 1,
+                directions: 0
+            })
+        );
+        assert_eq!(tracks.tracks().len(), 1, "the prediction has no effect");
+        assert_eq!(tracks.load_track(b"nodirs.tck", &mut open), Ok(1));
+        assert!(!tracks.tracks()[1].has_directions);
+        assert_eq!(
+            tracks.predict_load_track(b"NODIRS.tck", &mut open),
+            Ok(TrackLoadPrediction::Loaded(1))
         );
     }
 

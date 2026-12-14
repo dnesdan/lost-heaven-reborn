@@ -563,11 +563,19 @@ class RewriteProgressTests(unittest.TestCase):
         # C_traffic_generator ctor 0x4d410, dtor 0x4d4a0 and LoadData
         # 0x4d820 stubs re-pointed to the ActorWorld ports (contract; same
         # overlay count, three stubs fewer).
+        # C_animations_machine_de_luxe::LoadTrack 0x00e020 stub re-pointed
+        # to AnimationTracks::load_track (contract; no session caller, as
+        # C_pumper::GameInit 0x47caa0 is not owned; one stub fewer) and +1
+        # C_pumper::LoadData 0x7c860 (contract; the typed PumperState). The
+        # constructor 0x7c540 stays uncredited (its GetAnimIndex is not
+        # performed) and C_web_path::FindNodeID 0x14af60, ported on
+        # WebPathView, is not entered: the symbol check cannot resolve a
+        # method on a type defined in a #[path] sibling.
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 305 Game.exe
+        # STUB evidence) are reported apart from Implemented: 304 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 305)
-        self.assertEqual(game["ported"], 149 + 1035 + 12 + 3 + 2 - 3 - 2 - 305,
+        self.assertEqual(game["stubs"], 304)
+        self.assertEqual(game["ported"], 149 + 1036 + 12 + 3 + 2 - 3 - 2 - 304,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

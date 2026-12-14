@@ -244,6 +244,42 @@ fn populated_load_owns_actual_arrays_and_destroys_reverse_cookie_capacity() {
 }
 
 #[test]
+fn find_node_id_rva_14af60_takes_the_first_matching_id_or_minus_one() {
+    // GAME 0x54af60, mafia-re c894500 game/ai/pathweb.cpp:319-328: the
+    // first node from index 0 whose 16-bit id (+0xe) matches.
+    let (mut path, mut memory, events) = setup();
+    let mut empty_input = Input::new(fixture(&[], &[]), &events);
+    path.load_web_nodes(&mut memory, &mut empty_input).unwrap();
+    assert_eq!(path.web_path().unwrap().find_node_id(666), Ok(-1));
+    let mut nodes = [node(0, 0x31), node(0, 0x42), node(0, 0x53)];
+    for (bytes, (id, pos)) in nodes.iter_mut().zip([
+        (666u16, [1.5f32, -0.25, 4.0]),
+        (667, [-2.0, f32::from_bits(0x8000_0000), 9.5]),
+        (667, [3.25, 0.0, -1.0]),
+    ]) {
+        bytes[0xe..0x10].copy_from_slice(&id.to_le_bytes());
+        for (slot, value) in pos.into_iter().enumerate() {
+            bytes[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+    }
+    let mut input = Input::new(fixture(&nodes, &[]), &events);
+    path.load_web_nodes(&mut memory, &mut input).unwrap();
+    let view = path.web_path().unwrap();
+    assert_eq!(view.find_node_id(666), Ok(0));
+    assert_eq!(view.find_node_id(667), Ok(1), "first of two equal ids");
+    assert_eq!(view.find_node_id(668), Ok(-1));
+    // An int member truncated to 16 bits: 0x1029a finds 666.
+    assert_eq!(view.find_node_id(0x1029au32 as u16), Ok(0));
+    assert_eq!(view.node(2).unwrap().id(), 667);
+    let pos = view.node(1).unwrap().pos();
+    assert_eq!(
+        pos.map(f32::to_bits),
+        [(-2.0f32).to_bits(), 0x8000_0000, 9.5f32.to_bits()]
+    );
+    path.destroy(&mut memory).unwrap();
+}
+
+#[test]
 fn reload_disposes_old_graph_before_bad_signature_and_retains_other_path_fields() {
     let (mut path, mut memory, events) = setup();
     path.load_web_nodes(

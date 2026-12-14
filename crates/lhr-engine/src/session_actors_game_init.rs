@@ -178,6 +178,16 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
     (name.into(), None)
 }
 
+/// The first dependency with no session owner of an unowned class
+/// `GameInit` this session has surveyed: `C_pumper::GameInit` (GAME
+/// 0x47caa0, see [`crate::actor_world::PumperGameInitBlocker`]).
+fn unowned_game_init_dependency(vtable: ActorVtable) -> Option<&'static str> {
+    match vtable {
+        ActorVtable::Pumper => Some(crate::actor_world::PUMPER_FIRST_BLOCKER.label()),
+        _ => None,
+    }
+}
+
 /// The class `GameInit` bodies this session owns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClassGameInit {
@@ -200,6 +210,24 @@ pub struct ActorClassCensus {
     pub count: usize,
     pub first: usize,
     pub owned: bool,
+    /// For an unowned class whose `GameInit` is surveyed, the first
+    /// dependency it would reach with no session owner.
+    pub blocked_on: Option<&'static str>,
+}
+
+/// The mission's attendants and the models and tracks their
+/// `C_pumper::GameInit` would open (see
+/// [`MissionLoadSession::pumper_census`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PumperCensus {
+    pub entries: Vec<crate::actor_world::PumperCensusEntry>,
+    /// Each distinct model name with its `model_cache.Open` prediction.
+    pub models: Vec<(&'static [u8], Result<String, String>)>,
+    /// Each track with its `LoadTrack` prediction, in call order.
+    pub tracks: Vec<(
+        &'static [u8],
+        Result<crate::animation_blending::TrackLoadPrediction, String>,
+    )>,
 }
 
 /// What `ActorsGameInit` did, for diagnostics.
@@ -333,6 +361,7 @@ impl MissionLoadSession {
                     count: 1,
                     first: index,
                     owned: owner.is_some(),
+                    blocked_on: unowned_game_init_dependency(vtable),
                 }),
             }
             if let Some(owner) = owner {
@@ -365,7 +394,14 @@ impl MissionLoadSession {
                 }
                 entries
                     .iter()
-                    .map(|entry| format!("{}\u{d7}{}@{}", entry.class, entry.count, entry.first))
+                    .map(|entry| {
+                        let mut label =
+                            format!("{}\u{d7}{}@{}", entry.class, entry.count, entry.first);
+                        if let Some(blocked_on) = entry.blocked_on {
+                            label.push_str(&format!(" [first unowned: {blocked_on}]"));
+                        }
+                        label
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -943,6 +979,68 @@ impl MissionLoadSession {
                 .world
                 .door_census(&self.arena, self.game_inline.get_player()),
         )
+    }
+
+    /// The mission's attendants as `C_pumper::GameInit` would find them
+    /// (host diagnostics; see [`crate::actor_world::PumperCensusEntry`]),
+    /// with what its `model_cache.Open` of
+    /// [`crate::actor_world::PUMPER_CIGARETTE_MODELS`] and its `LoadTrack`
+    /// of [`crate::actor_world::PUMPER_TRACKS`] would give for the first
+    /// attendant: the models through
+    /// [`crate::mission_resources::MissionCaches::predict_model_open`], the
+    /// tracks over a scratch [`crate::animation_blending::AnimationTracks`]
+    /// (the process vector GAME 0x63d2d8, which no step this session owns
+    /// fills), so a later attendant finds `turn1.tck` loaded. `None`
+    /// without mission actors. No session frame, cache item, track or CRT
+    /// draw is made.
+    pub fn pumper_census(&self) -> Option<PumperCensus> {
+        let world = &self.loader.as_ref()?.content.actors.world;
+        let scene = self.scene().map_err(|error| format!("{error:?}"));
+        let entries = world.pumper_census(&self.arena, scene, self.navigation.web_path());
+        if entries.is_empty() {
+            return Some(PumperCensus::default());
+        }
+        let mut models: Vec<(&'static [u8], Result<String, String>)> = Vec::new();
+        for name in crate::actor_world::PUMPER_CIGARETTE_MODELS {
+            if models.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            use crate::mission_resources::ModelOpenPrediction;
+            let prediction = self
+                .caches
+                .predict_model_open(&self.arena, &self.installation, name, |_, _| Ok(()))
+                .map(|prediction| match prediction {
+                    ModelOpenPrediction::Cached(()) => "cached".to_string(),
+                    ModelOpenPrediction::Loaded { path, .. } => {
+                        format!("loads {:?}", String::from_utf8_lossy(&path))
+                    }
+                    ModelOpenPrediction::Failed { result, tried } => format!(
+                        "fails {result:#010x} after {:?}",
+                        tried
+                            .iter()
+                            .map(|(path, _)| String::from_utf8_lossy(path).into_owned())
+                            .collect::<Vec<_>>()
+                    ),
+                });
+            models.push((name, prediction));
+        }
+        let installation = &self.installation;
+        let mut open = |path: &str| {
+            installation
+                .read_optional_original_path(path)
+                .map_err(|error| format!("{path}: {error:?}"))
+        };
+        let mut scratch = crate::animation_blending::AnimationTracks::default();
+        let mut tracks = Vec::new();
+        for name in crate::actor_world::PUMPER_TRACKS {
+            let prediction = scratch.load_track_and_report(name, &mut open);
+            tracks.push((name, prediction));
+        }
+        Some(PumperCensus {
+            entries,
+            models,
+            tracks,
+        })
     }
 
     fn primary_actor_count(&self) -> Result<usize, String> {

@@ -851,6 +851,8 @@ mod game_init;
 mod ph_thing_game_init;
 #[path = "actor_program_dispatch.rs"]
 mod program_dispatch;
+#[path = "pumper_game_init.rs"]
+mod pumper_game_init;
 #[path = "traffic_generator_game_init.rs"]
 mod traffic_game_init;
 pub use door_game_init::{DoorCensusEntry, DoorGameInitCall, DoorGameInitOwners, DoorGameInitPath};
@@ -859,6 +861,10 @@ pub use game_init::{
     ACTOR_ACTOR, ACTOR_ACTOR_SHOT, ACTOR_CAR,
 };
 pub use ph_thing_game_init::{BoxNewCensus, BoxNewGameInitReport, PhThingSoundCreator};
+pub use pumper_game_init::{
+    PumperCensusEntry, PumperGameInitBlocker, PumperHomeNode, PumperHose, PUMPER_BONES,
+    PUMPER_CIGARETTE_MODELS, PUMPER_FIRST_BLOCKER, PUMPER_TRACKS,
+};
 pub(crate) use traffic_game_init::{
     created_model_type, inspect_pedestrian_model, TRY_DO_RICI_GAME_INIT,
 };
@@ -3216,10 +3222,11 @@ impl ActorWorld {
         }
         Ok(())
     }
-    /// Genuine C_pumper construction: the caller's base owner plus the exact
-    /// derived constructor bytes for kind 25 (0x2ac bytes, vtable 0x624990).
-    /// The two lookup words stay opaque zeros until their effect owner
-    /// exists; no admitted reader exists yet.
+    /// Genuine C_pumper construction (GAME 0x47c540): the caller's base
+    /// owner plus the typed derived state for kind 25 (0x2ac bytes, vtable
+    /// 0x624990, see [`PumperState::construct`]). The constructor's
+    /// `GetAnimIndex(ANIM_BREATH01A)` result stays unresolved: no session
+    /// owns `_anim_index_` (see [`crate::pumper_actor`]).
     pub fn construct_pumper<B: ActorCollectionBackend + ?Sized>(
         &mut self,
         identity: u32,
@@ -3233,9 +3240,7 @@ impl ActorWorld {
         })?;
         let actor = self.construct_base(identity, base, backend)?;
         let i = self.index(actor).expect("constructed pumper owner");
-        let mut state = PumperState::allocation(seed);
-        state.complete_constructor();
-        self.actors[i].pumper = Some(state);
+        self.actors[i].pumper = Some(PumperState::construct(seed));
         self.actors[i].state.vtable = ActorVtable::Pumper;
         self.actors[i].state.word_10 = 25;
         Ok(actor)
@@ -3253,11 +3258,11 @@ impl ActorWorld {
             .pumper
             .as_ref()
     }
-    /// Original C_pumper::LoadData over the scene2 payload: one consumed and
-    /// ignored flag byte, then the counter/mode/price words at +0x78/+0x7c/
-    /// +0x84/+0x80, then the 0x18-byte indexed-slot block. Each read is
-    /// individually guarded. Returns consumed payload bytes; every path
-    /// reports native success.
+    /// GAME 0x47c860 `C_pumper::LoadData` over the scene2 payload (see
+    /// [`PumperState::load_data`]): the version byte, `home_node_id`,
+    /// `pump_node_id`, `dabing_id`, `id` and the six sound ids, each read
+    /// on its own. Returns consumed payload bytes; every path reports
+    /// native success.
     pub fn load_pumper_data(
         &mut self,
         actor: ActorReferenceId,
@@ -3268,19 +3273,11 @@ impl ActorWorld {
             return Err(ActorWorldError::NotPumper);
         }
         let start = reader.position();
-        let mut flag = [0u8; 1];
-        reader.read_bounded(&mut flag);
-        let pumper = self.actors[i].pumper.as_mut().expect("admitted pumper");
-        let mut word = [0u8; 4];
-        for offset in [0x78, 0x7c, 0x84, 0x80] {
-            if reader.read_bounded(&mut word) {
-                pumper.put_load_word(offset, u32::from_le_bytes(word));
-            }
-        }
-        let mut slots = [0u8; 0x18];
-        if reader.read_bounded(&mut slots) {
-            pumper.put_load_slots(&slots);
-        }
+        self.actors[i]
+            .pumper
+            .as_mut()
+            .expect("admitted pumper")
+            .load_data(reader);
         self.actors[i].phase = ActorPhase::Ready;
         Ok(reader.position() - start)
     }
@@ -8783,6 +8780,10 @@ mod pumper_tests {
     fn actor(world: &mut ActorWorld, heap: &mut Heap) -> ActorReferenceId {
         world.create_actor(25, heap).unwrap().unwrap()
     }
+    fn slot_ids() -> [i32; 6] {
+        let bytes: Vec<u8> = (0x10u8..0x28u8).collect();
+        std::array::from_fn(|i| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
     fn full_payload() -> Vec<u8> {
         let mut payload = vec![0x7fu8];
         payload.extend(0x11111111u32.to_le_bytes());
@@ -8803,11 +8804,9 @@ mod pumper_tests {
         assert_eq!(world.state(actor).unwrap().word_10, 25);
         assert_eq!(world.state(actor).unwrap().vtable, ActorVtable::Pumper);
         let pumper = world.pumper(actor).unwrap();
-        assert_eq!(pumper.counter_a(), 0x29a);
-        assert_eq!(pumper.counter_b(), 0x29b);
-        assert_eq!(pumper.mode_word(), 0);
-        assert_eq!(pumper.price_word(), 0x497cc);
-        assert_eq!(pumper.bytes()[0x88..0x8c], [0x1e, 0, 0, 0]);
+        assert_eq!((pumper.home_node_id, pumper.pump_node_id), (0x29a, 0x29b));
+        assert_eq!((pumper.id, pumper.dabing_id), (0, 0x497cc));
+        assert_eq!(pumper.sound_ids[0], 0x1e);
         assert!(world.inspect_pumper(actor).is_some());
         let mut empty = pumper_world(8);
         let mut null = Heap {
@@ -8831,14 +8830,11 @@ mod pumper_tests {
         assert_eq!(world.load_pumper_data(actor, &mut reader), Ok(41));
         assert_eq!(reader.position(), 41);
         let pumper = world.pumper(actor).unwrap();
-        assert_eq!(pumper.counter_a(), 0x11111111);
-        assert_eq!(pumper.counter_b(), 0x22222222);
-        assert_eq!(pumper.price_word(), 0x33333333);
-        assert_eq!(pumper.mode_word(), 0x44444444);
-        assert_eq!(
-            pumper.bytes()[0x88..0xa0],
-            (0x10u8..0x28u8).collect::<Vec<_>>()[..]
-        );
+        assert_eq!(pumper.home_node_id, 0x11111111);
+        assert_eq!(pumper.pump_node_id, 0x22222222);
+        assert_eq!(pumper.dabing_id, 0x33333333);
+        assert_eq!(pumper.id, 0x44444444);
+        assert_eq!(pumper.sound_ids, slot_ids());
         assert_eq!(world.phase(actor), Ok(ActorPhase::Ready));
         // An empty payload consumes nothing and still succeeds.
         let mut reader = ActorDataReader::new(&[]);
@@ -8847,16 +8843,13 @@ mod pumper_tests {
         let mut reader = ActorDataReader::new(&[0x7fu8]);
         assert_eq!(world.load_pumper_data(actor, &mut reader), Ok(1));
         let pumper = world.pumper(actor).unwrap();
-        assert_eq!(pumper.counter_a(), 0x11111111);
+        assert_eq!(pumper.home_node_id, 0x11111111);
         // A short slot block keeps the loaded slots.
         let mut reader = ActorDataReader::new(&payload[..20]);
         assert_eq!(world.load_pumper_data(actor, &mut reader), Ok(17));
         let pumper = world.pumper(actor).unwrap();
-        assert_eq!(pumper.mode_word(), 0x44444444);
-        assert_eq!(
-            pumper.bytes()[0x88..0xa0],
-            (0x10u8..0x28u8).collect::<Vec<_>>()[..]
-        );
+        assert_eq!(pumper.id, 0x44444444);
+        assert_eq!(pumper.sound_ids, slot_ids());
         let i = world.index(actor).unwrap();
         world.actors[i].pumper = None;
         let mut reader = ActorDataReader::new(&payload);

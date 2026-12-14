@@ -10854,10 +10854,9 @@
       "rva": "0x00e020",
       "va": "0x40e020",
       "name": "C_animations::LoadTrack",
-      "symbol": "lhr_engine::animation_blending::load_track_stub",
+      "symbol": "lhr_engine::animation_blending::AnimationTracks::load_track",
       "tier": "contract",
-      "evidence": "STUB: chunk-device LoadTrack (GAME 0x40e020). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Read on Game.exe 0x40e020-0x40e462 with llvm-objdump + mafia-re c894500 game/actors/C_animations.cpp:44 (100%, C_animations_machine_de_luxe::LoadTrack): the static track vector (GAME 0x63d2d8) searched from its last element with a case-insensitive name compare (a hit returns its index), sprintf \"anims\\\\%s\" (STRING GAME 0x632280), dtaOpen, the version word compared with 4 (another version or no file returns -1), start and end positions, length, key_time, then the position keys and direction keys (when count != 0), has_directions = count > 0 (signed setg), appended as a new track whose index is returned. Host boundaries: a name of 32 bytes or more, a path past the 128-byte buffer or outside ASCII, and a short file (natively plain dtaRead into stack bytes left unread) refuse with no effect. Pinned by rva_00e020_load_track_reads_the_tck_layout_and_appends and rva_00e020_load_track_refuses_short_files_and_overruns_with_no_effect. No session caller: its caller C_pumper::GameInit (0x47caa0) is not owned; the C_pumper census predicts it on real data (anims\\\\turn1.tck, version 4, 59 position and 59 direction keys; Nuda01.tck and Nuda02.tck are absent, so -1). Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17617,6 +17616,15 @@
       "tier": "contract",
       "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
       "stub": true
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c860",
+      "va": "0x47c860",
+      "name": "C_pumper::LoadData",
+      "symbol": "lhr_engine::pumper_actor::PumperState::load_data",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_pumper.cpp:105-115 (100%): a version byte read and left alone, then home_node_id, pump_node_id, dabing_id and id, then the 0x18 bytes of sound_ids, each through the bounded actor data reader (a short tail keeps the members not reached). Typed PumperState members, no raw-offset plumbing. Pinned by load_data_rva_7c860_reads_each_member_in_order_and_keeps_short_tails, pumper_load_data_reads_guarded_fields_and_slot_block and pumper_kind_loads_fields_and_advances_cursor; the three MISE01 and three Freeride attendants load through it in the load probes (home 670/668/666, pump 671/669/667, id 2/1/0, dabing 301004, sounds [30, 121..125]). The constructor GAME 0x47c540 is not credited: its GetAnimIndex(ANIM_BREATH01A) (0x408760) is not performed, as the session holds no _anim_index_. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",

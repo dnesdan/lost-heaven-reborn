@@ -1,0 +1,424 @@
+//! `C_pumper::GameInit` is not owned: this module names the dependencies
+//! that refuse it and reads, with no effect, what the attendants' GameInit
+//! would find in the live session (host diagnostics).
+//!
+//! Game.exe 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27:
+//! `C_pumper::GameInit` GAME 0x47caa0 (mafia-re c894500
+//! game/actors/C_pumper.cpp:134-372, 92.13%; read on the binary with
+//! llvm-objdump 0x47caa0-0x47e6e0). In the binary's call order it:
+//! 1. turns off the four `_pumpa_cigaro%i`, `_pumpa_cigaro_box%i`,
+//!    `_pumpa_xcigaro%i` and `_pumpa_xcigaro_box%i` children of the actor
+//!    frame (`FindChildFrame`, `ENUMF_ALL`);
+//! 2. creates four `FRAME_MODEL` frames and opens `FMVcigareta2.I3D`,
+//!    `FMVcigara.i3d`, `FMVcigareta2.I3D` and `FMVcigara.i3d` through the
+//!    inlined `model_cache.Open`, linked to `r_hand`, `r_hand`, `neck` and
+//!    `l_hand` with their `SetPos`, `SetRot` and `Update`;
+//! 3. takes the scene's `_pumpa_hadice%i` when it is a `FRAME_MODEL`
+//!    (`cmpl $9` on the frame type): relinks it to the primary sector,
+//!    inlined `SetFrameSector` (`GetWorldPos` + `SetFrameSectorPos`,
+//!    scene vtable +0xbc), `DebustizeFrame` (0x407cd0),
+//!    `NoShadowFrame` (0x407d10), then `GetAnimIndex(ANIM_PUMPAR_HADICE)`
+//!    (0x408760, `ecx = 0x154`), `anim_cache.Create`, `SetAnimation` and
+//!    `Tick(0)`;
+//! 4. `C_actor::GameInit` (0x405fa0), `state = PUMPER_STATE_IDLE`,
+//!    `anims.Init` (0x40e660), `GetAnimIndex(ANIM_BREATH01A)` and
+//!    `C_pumper::SetAnim` (0x47f8e0), which reaches
+//!    `C_animations_machine_de_luxe::SetAnim` (0x40e950);
+//! 5. the primary sector's `_pumpa%i` and `_pumpa_camera%i`;
+//! 6. `GetAnimIndex(ANIM_PUMPAR)` and the `notify` note keys 0x2a and 0x2b
+//!    of `pumpar.i3d` for `pump_time` (an unsigned compare: below 1000 it
+//!    is 1000);
+//! 7. `C_web_path::FindNodeID(home_node_id)` (0x54af60) and the node it
+//!    indexes, `nodes[-1]` on a miss;
+//! 8. the two dynamic collisions and their `DynInsert` (0x5c36c0);
+//! 9. `rnd(100)` (0x408450) for `ground_timer`;
+//! 10. `notify`'s `SetCallback` (0x4809c0, `LS3D_CALLBACK_NOTE`);
+//! 11. `InitSounds` (0x480e20, each `InitSound` 0x480e40), whose
+//!     `ConstructSound` (0x55f820) draws `rnd(100)` and `rnd(num_params)`
+//!     for each sound it makes, then `rnd(2000)` for `wait_timer`;
+//! 12. `LoadTrack` (0x40e020) of `turn1.tck`, `Nuda01.tck` and `Nuda02.tck`;
+//! 13. the scene's `_pumpa_pumpa%i`, `DebustizeFrame` and `NoShadowFrame`
+//!     of the actor frame, the particles -1, and `ground` (0x47f830).
+//!
+//! So the Game CRT stream (the session's `GameRandom`) is drawn
+//! `rnd(100)`, then the sounds' draws, then `rnd(2000)` per attendant, and
+//! `ground` reaches the session collision query. The dependencies with no
+//! session owner are [`PumperGameInitBlocker`], in that order.
+#![forbid(unsafe_code)]
+use super::game_init::live_frame_key;
+use super::*;
+use crate::frame_lookup::{find_child_frame, MAX_LOOKUP_VISITS};
+use crate::frame_transform::{FrameKey, FrameKind};
+use crate::mission_components::WebPathView;
+use crate::model_loading::ModelArena;
+use crate::scene_ownership::SceneKey;
+
+/// `ENUMF_ALL`, the mask each lookup of GameInit passes.
+const ENUMF_ALL: u32 = 0xffff;
+
+/// The child names GameInit formats with the attendant's `id`, in its
+/// order (`push` of GAME 0x6344f4, 0x6344e0, 0x6344cc and 0x6344b4 at
+/// 0x47caca-0x47cb8f).
+fn scene_cigarette_names(id: i32) -> [Vec<u8>; 4] {
+    [
+        format!("_pumpa_cigaro{id}"),
+        format!("_pumpa_cigaro_box{id}"),
+        format!("_pumpa_xcigaro{id}"),
+        format!("_pumpa_xcigaro_box{id}"),
+    ]
+    .map(String::into_bytes)
+}
+
+/// The bones the four cigarette models link to, then the frame whose
+/// callback GameInit sets.
+pub const PUMPER_BONES: [&[u8]; 4] = [b"r_hand", b"neck", b"l_hand", b"notify"];
+
+/// The four models GameInit opens through `model_cache.Open`, in its order
+/// (STRING GAME 0x6344a0 and 0x634490).
+pub const PUMPER_CIGARETTE_MODELS: [&[u8]; 4] = [
+    b"FMVcigareta2.I3D",
+    b"FMVcigara.i3d",
+    b"FMVcigareta2.I3D",
+    b"FMVcigara.i3d",
+];
+
+/// The tracks GameInit loads, in its order (STRING GAME 0x634450,
+/// 0x634444, 0x634438).
+pub const PUMPER_TRACKS: [&[u8]; 3] = [b"turn1.tck", b"Nuda01.tck", b"Nuda02.tck"];
+
+/// A dependency of `C_pumper::GameInit` with no session owner, in the
+/// binary's call order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumperGameInitBlocker {
+    /// `GetAnimIndex` GAME 0x408760 (ported as
+    /// [`crate::player_control::AnimationIndexTable::get_anim_index`]),
+    /// reached for the hose, for `next_anim` and for `pumpar.i3d`: the
+    /// session holds no `_anim_index_`, which `InitAnimIndex` (GAME
+    /// 0x4086b0) builds at process start (mafia-re c894500
+    /// game/Main.cpp:1168).
+    AnimIndex,
+    /// A hose `FRAME_MODEL`'s `SetAnimation` (LS3DF 0x337b0) and `Tick(0)`
+    /// with the set `anim_cache.Create` gave: the cache's set is a native
+    /// word image the model arena's animation path does not take.
+    HoseAnimation,
+    /// `C_animations_machine_de_luxe::SetAnim` GAME 0x40e950, reached from
+    /// `C_pumper::SetAnim` (0x47f8e0): a stub.
+    MachineSetAnim,
+    /// `InitSounds` GAME 0x480e20: `FrmActBuff_GetActorSound`, then
+    /// `ConstructSound` (0x55f820) over the session's sound table, which
+    /// the session does not hold; its rand draws would come between the
+    /// two timers'.
+    Sounds,
+    /// `C_pumper::ground` GAME 0x47f830: `DynSetNextCollOwnerMult`
+    /// (0x5c3d60), `TestLineV` (0x5d5910, `_TestLineV` 0x5c6b10 with the
+    /// mask 0xffdffffe, so `LineInDynamics` then the level tree) and
+    /// `DynSetNextCollOwner` (0x5c3d10): the session has no collision line
+    /// query.
+    Ground,
+}
+
+impl PumperGameInitBlocker {
+    /// A short label with the GAME address.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnimIndex => "GetAnimIndex GAME 0x408760 (no session _anim_index_)",
+            Self::HoseAnimation => {
+                "hose SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)"
+            }
+            Self::MachineSetAnim => "C_animations_machine_de_luxe::SetAnim GAME 0x40e950 (stub)",
+            Self::Sounds => {
+                "InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)"
+            }
+            Self::Ground => "C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)",
+        }
+    }
+}
+
+/// The first dependency of every `C_pumper::GameInit` with no owner: its
+/// `GetAnimIndex(ANIM_BREATH01A)` is unconditional.
+pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::AnimIndex;
+
+/// What `_pumpa_hadice%i` is in the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumperHose {
+    /// No frame of that name: GameInit skips the hose.
+    Absent,
+    /// A frame of another type: skipped as well.
+    NotModel(FrameKind),
+    /// A model, with or without a parent (GameInit relinks it only with
+    /// one).
+    Model { parented: bool },
+}
+
+/// `FindNodeID(home_node_id)` and what GameInit indexes with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PumperHomeNode {
+    /// The node index (`last_node`).
+    pub index: i32,
+    /// Its position, bit-preserved.
+    pub pos: [f32; 3],
+    /// Its connection count.
+    pub conns: u8,
+    /// Connection 0's node (`node`), with its position; `None` with no
+    /// connection (`node` stays the constructor's NULL).
+    pub next: Option<(u16, [f32; 3])>,
+}
+
+/// One attendant as GameInit would find it (host diagnostics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PumperCensusEntry {
+    pub actor: ActorReferenceId,
+    pub frame_name: Vec<u8>,
+    pub id: i32,
+    pub home_node_id: i32,
+    pub pump_node_id: i32,
+    pub dabing_id: i32,
+    pub sound_ids: [i32; crate::pumper_actor::PUMPER_NUM_SOUNDS],
+    /// The four `_pumpa_*cigaro*%i` children found under the actor frame.
+    pub scene_cigarettes: [bool; 4],
+    /// [`PUMPER_BONES`] found under the actor frame.
+    pub bones: [bool; 4],
+    pub hose: Option<PumperHose>,
+    /// The primary sector's `_pumpa%i` and `_pumpa_camera%i`, and the
+    /// scene's `_pumpa_pumpa%i`.
+    pub pump_frame: bool,
+    pub camera_frame: bool,
+    pub pumpa_pumpa: bool,
+    /// `FindNodeID(home_node_id)` (`Err` for a miss or no web).
+    pub home_node: Result<PumperHomeNode, String>,
+    /// `FindNodeID(pump_node_id)` as a host diagnostic (`ChooseNextAction`
+    /// compares `node->GetId()` against `pump_node_id`; neither `GameInit`
+    /// nor `Start` calls `FindNodeID(pump_node_id)`).
+    pub pump_node: Option<i32>,
+    /// The dependencies this attendant's GameInit would reach with no
+    /// owner, in call order.
+    pub blockers: Vec<PumperGameInitBlocker>,
+    /// Why GameInit could not run here even with every dependency owned
+    /// (a NULL or dead frame, a lookup fault, a `FindNodeID` miss).
+    pub refusal: Option<String>,
+}
+
+fn lookup<T>(
+    result: Result<T, crate::frame_lookup::FrameLookupError>,
+    what: &str,
+) -> Result<T, String> {
+    result.map_err(|error| format!("{what}: {error:?}"))
+}
+
+impl ActorWorld {
+    /// Every attendant in storage order as `C_pumper::GameInit` would find
+    /// it over `arena`, the mission `scene` and the loaded `web` (see
+    /// [`PumperCensusEntry`]). Reads only.
+    pub fn pumper_census(
+        &self,
+        arena: &ModelArena,
+        scene: Result<Option<SceneKey>, String>,
+        web: Option<WebPathView<'_>>,
+    ) -> Vec<PumperCensusEntry> {
+        let mut entries = Vec::new();
+        for entry in &self.actors {
+            let Some(pumper) = entry.pumper.as_ref() else {
+                continue;
+            };
+            let id = pumper.id;
+            let mut census = PumperCensusEntry {
+                actor: entry.lifetime.reference(),
+                frame_name: Vec::new(),
+                id,
+                home_node_id: pumper.home_node_id,
+                pump_node_id: pumper.pump_node_id,
+                dabing_id: pumper.dabing_id,
+                sound_ids: pumper.sound_ids,
+                scene_cigarettes: [false; 4],
+                bones: [false; 4],
+                hose: None,
+                pump_frame: false,
+                camera_frame: false,
+                pumpa_pumpa: false,
+                home_node: Err("not read".into()),
+                pump_node: None,
+                blockers: Vec::new(),
+                refusal: None,
+            };
+            let mut refusals = Vec::new();
+            let frame = entry
+                .state
+                .frame
+                .ok_or_else(|| "C_pumper: no frame (natively dereferenced)".to_string())
+                .and_then(|frame| live_frame_key(arena, frame));
+            match frame {
+                Ok(frame) => {
+                    census.frame_name = arena
+                        .frame_name_or_empty(frame)
+                        .map(<[u8]>::to_vec)
+                        .unwrap_or_default();
+                    let find = |name: &[u8]| {
+                        lookup(
+                            find_child_frame(
+                                arena,
+                                frame,
+                                Some(name),
+                                ENUMF_ALL,
+                                MAX_LOOKUP_VISITS,
+                            ),
+                            "FindChildFrame",
+                        )
+                        .map(|found| found.is_some())
+                    };
+                    for (slot, name) in scene_cigarette_names(id).iter().enumerate() {
+                        match find(name) {
+                            Ok(found) => census.scene_cigarettes[slot] = found,
+                            Err(error) => refusals.push(error),
+                        }
+                    }
+                    for (slot, name) in PUMPER_BONES.iter().enumerate() {
+                        match find(name) {
+                            Ok(found) => census.bones[slot] = found,
+                            Err(error) => refusals.push(error),
+                        }
+                    }
+                }
+                Err(error) => refusals.push(error),
+            }
+            match &scene {
+                Ok(Some(scene)) => {
+                    self.pumper_scene_frames(arena, *scene, id, &mut census, &mut refusals);
+                }
+                Ok(None) => refusals.push("no mission Scene (act_mission->GetScene())".into()),
+                Err(error) => refusals.push(format!("mission Scene owner: {error}")),
+            }
+            census.home_node = pumper_home_node(web.as_ref(), pumper.home_node_id);
+            if let Err(error) = &census.home_node {
+                refusals.push(error.clone());
+            }
+            census.pump_node = web
+                .as_ref()
+                .and_then(|web| web.find_node_id(pumper.pump_node_id as u16).ok());
+            census.blockers.push(PumperGameInitBlocker::AnimIndex);
+            if matches!(census.hose, Some(PumperHose::Model { .. })) {
+                census.blockers.push(PumperGameInitBlocker::HoseAnimation);
+            }
+            census.blockers.extend([
+                PumperGameInitBlocker::MachineSetAnim,
+                PumperGameInitBlocker::Sounds,
+                PumperGameInitBlocker::Ground,
+            ]);
+            if !refusals.is_empty() {
+                census.refusal = Some(refusals.join("; "));
+            }
+            entries.push(census);
+        }
+        entries
+    }
+
+    /// The scene lookups of GameInit, each read on its own: a host stop in
+    /// one (named with the frame looked for) leaves the others reported.
+    fn pumper_scene_frames(
+        &self,
+        arena: &ModelArena,
+        scene: SceneKey,
+        id: i32,
+        census: &mut PumperCensusEntry,
+        refusals: &mut Vec<String>,
+    ) {
+        let scene_find = |name: &str| {
+            lookup(
+                arena.scene_find_frame(scene, Some(name.as_bytes()), ENUMF_ALL, MAX_LOOKUP_VISITS),
+                &format!("I3D_scene::FindFrame({name})"),
+            )
+        };
+        let hose_name = format!("_pumpa_hadice{id}");
+        census.hose = scene_find(&hose_name)
+            .and_then(|hose| {
+                let Some(hose) = hose else {
+                    return Ok(PumperHose::Absent);
+                };
+                let kind = arena
+                    .state(hose)
+                    .map_err(|error| format!("hose GetType: {error:?}"))?
+                    .kind;
+                if kind != FrameKind::Model {
+                    return Ok(PumperHose::NotModel(kind));
+                }
+                let parented = arena
+                    .links(hose)
+                    .map_err(|error| format!("hose GetParent: {error:?}"))?
+                    .parent
+                    .is_some();
+                Ok(PumperHose::Model { parented })
+            })
+            .map_err(|error| refusals.push(error))
+            .ok();
+        match arena.scene_primary_sector(scene) {
+            Ok(primary) => {
+                let primary: FrameKey = primary.frame();
+                let mut sector_find = |name: String| {
+                    lookup(
+                        find_child_frame(
+                            arena,
+                            primary,
+                            Some(name.as_bytes()),
+                            ENUMF_ALL,
+                            MAX_LOOKUP_VISITS,
+                        ),
+                        &format!("primary sector FindChildFrame({name})"),
+                    )
+                    .map(|found| found.is_some())
+                    .unwrap_or_else(|error| {
+                        refusals.push(error);
+                        false
+                    })
+                };
+                census.pump_frame = sector_find(format!("_pumpa{id}"));
+                census.camera_frame = sector_find(format!("_pumpa_camera{id}"));
+            }
+            Err(error) => refusals.push(format!("GetPrimarySector: {error:?}")),
+        }
+        census.pumpa_pumpa = match scene_find(&format!("_pumpa_pumpa{id}")) {
+            Ok(found) => found.is_some(),
+            Err(error) => {
+                refusals.push(error);
+                false
+            }
+        };
+    }
+}
+
+/// `last_node = &nodes[FindNodeID(home_node_id)]` and its connection 0,
+/// refused where the native read leaves the array (`nodes[-1]` on a miss,
+/// a NULL array with no web).
+fn pumper_home_node(
+    web: Option<&WebPathView<'_>>,
+    home_node_id: i32,
+) -> Result<PumperHomeNode, String> {
+    let web = web.ok_or("no loaded web (act_mission->GetWebPath() nodes NULL; nodes[-1] read)")?;
+    let index = web.find_node_id(home_node_id as u16)?;
+    if index < 0 {
+        return Err(format!(
+            "FindNodeID({home_node_id}) misses (GAME 0x54af60 gives -1; GameInit reads nodes[-1])"
+        ));
+    }
+    let node = web
+        .node(index as usize)
+        .ok_or_else(|| format!("web node {index} is not live"))?;
+    let next = if node.connection_count() > 0 {
+        let connection = node
+            .connection(0)
+            .ok_or_else(|| format!("web node {index}: connection 0 is not live"))?;
+        let next_node = web.node(usize::from(connection.node_index)).ok_or_else(|| {
+            format!(
+                "web node {index}: connection 0 targets node {} outside web (GameInit dereferences node->pos)",
+                connection.node_index
+            )
+        })?;
+        Some((connection.node_index, next_node.pos()))
+    } else {
+        None
+    };
+    Ok(PumperHomeNode {
+        index,
+        pos: node.pos(),
+        conns: node.connection_count(),
+        next,
+    })
+}

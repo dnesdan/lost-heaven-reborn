@@ -896,6 +896,90 @@ fn door_census_line(session: &MissionLoadSession) -> String {
     line
 }
 
+/// The mission's petrol pump attendants as `C_pumper::GameInit` (GAME
+/// 0x47caa0, not owned) would find them (host diagnostics; see
+/// `lhr_engine::actor_world::PumperCensusEntry` and
+/// `MissionLoadSession::pumper_census`): each one's ids, the scene and
+/// bone frames found, its home web node, the dependencies with no owner,
+/// then the models and tracks GameInit would open.
+fn pumper_census_line(session: &MissionLoadSession) -> String {
+    let Some(census) = session.pumper_census() else {
+        return "C_pumper census: no mission actors".into();
+    };
+    let found = |found: bool| if found { "y" } else { "n" };
+    let mut line = format!(
+        "C_pumper census (GameInit GAME 0x47caa0 not owned): {} attendants",
+        census.entries.len()
+    );
+    for entry in &census.entries {
+        let home = match &entry.home_node {
+            Ok(node) => format!(
+                "node {} at {:?} conns={} next={}",
+                node.index,
+                node.pos,
+                node.conns,
+                match node.next {
+                    Some((index, pos)) => format!("{index} at {pos:?}"),
+                    None => "none".into(),
+                }
+            ),
+            Err(error) => format!("<{error}>"),
+        };
+        line.push_str(&format!(
+            "; {:?} id={} home={} ({home}) pump={} (node {:?}) dabing={} sounds={:?} scene_cigarettes={} bones r_hand/neck/l_hand/notify={} hose={:?} _pumpa={} _pumpa_camera={} _pumpa_pumpa={} blocked_on=[{}]{}",
+            String::from_utf8_lossy(&entry.frame_name),
+            entry.id,
+            entry.home_node_id,
+            entry.pump_node_id,
+            entry.pump_node,
+            entry.dabing_id,
+            entry.sound_ids,
+            entry.scene_cigarettes.map(found).concat(),
+            entry.bones.map(found).concat(),
+            entry.hose,
+            found(entry.pump_frame),
+            found(entry.camera_frame),
+            found(entry.pumpa_pumpa),
+            entry
+                .blockers
+                .iter()
+                .map(|blocker| blocker.label())
+                .collect::<Vec<_>>()
+                .join(", "),
+            entry
+                .refusal
+                .as_ref()
+                .map_or_else(String::new, |refusal| format!(" refused: {refusal}")),
+        ));
+    }
+    if !census.entries.is_empty() {
+        let models: Vec<String> = census
+            .models
+            .iter()
+            .map(|(name, prediction)| {
+                format!(
+                    "{:?} {}",
+                    String::from_utf8_lossy(name),
+                    prediction
+                        .as_ref()
+                        .map_or_else(|error| format!("<{error}>"), Clone::clone)
+                )
+            })
+            .collect();
+        let tracks: Vec<String> = census
+            .tracks
+            .iter()
+            .map(|(name, prediction)| format!("{:?} {prediction:?}", String::from_utf8_lossy(name)))
+            .collect();
+        line.push_str(&format!(
+            "; models [{}]; tracks (first attendant) [{}]",
+            models.join(", "),
+            tracks.join(", ")
+        ));
+    }
+    line
+}
+
 fn runtime_release_line(
     release: &Result<lhr_engine::mission_load_session::InterruptedInitRuntimeRelease, String>,
 ) -> String {
@@ -1145,6 +1229,7 @@ pub(super) fn run_freeride_start(
     }
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
+    writeln!(report, "{}", pumper_census_line(&session)).unwrap();
     writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,
@@ -1755,6 +1840,7 @@ pub fn run(
     };
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
+    writeln!(report, "{}", pumper_census_line(&session)).unwrap();
     writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,

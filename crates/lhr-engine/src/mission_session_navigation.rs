@@ -219,6 +219,12 @@ impl SessionNavigation {
             .map_or(0, |view| view.node_count())
     }
 
+    /// The loaded web (`act_mission->GetWebPath()`), read live; `None`
+    /// without a loaded graph.
+    pub fn web_path(&self) -> Option<crate::mission_components::WebPathView<'_>> {
+        self.component.as_ref()?.web_path()
+    }
+
     /// The live 16-bit flags word of one loaded node (`+0xc`), read through
     /// the existing graph view; `None` without that node.
     pub fn node_flags(&self, index: usize) -> Option<u16> {

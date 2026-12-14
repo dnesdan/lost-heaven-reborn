@@ -548,6 +548,25 @@ impl<'a> WebPathView<'a> {
     pub fn memory_domain(&self) -> MissionMemoryDomainId {
         self.domain
     }
+    /// GAME 0x54af60 `C_web_path::FindNodeID` (mafia-re c894500
+    /// game/ai/pathweb.cpp:319-328, 100%; read with llvm-objdump
+    /// 0x54af60-0x54af8f): the first node from index 0 whose `id` (+0xe)
+    /// equals the 16-bit `id`, compared over the live `num_nodes` (+0xc,
+    /// unsigned `jb`), else -1. Callers pass an `int` the binary truncates
+    /// to 16 bits (`movw` of the member, `cmpw`). The view reads the live
+    /// node array; a node the array no longer holds ends the search with an
+    /// `Err`, where the native loop would read freed memory.
+    pub fn find_node_id(&self, id: u16) -> Result<i32, String> {
+        for index in 0..self.node_count() {
+            let node = self
+                .node(index as usize)
+                .ok_or_else(|| format!("web node {index} of {} is not live", self.node_count()))?;
+            if node.id() == id {
+                return Ok(index as i32);
+            }
+        }
+        Ok(-1)
+    }
     pub fn node(&self, index: usize) -> Option<WebPathNodeView<'a>> {
         if index >= self.node_count() as usize {
             return None;
@@ -569,6 +588,15 @@ pub struct WebPathNodeView<'a> {
 impl WebPathNodeView<'_> {
     pub fn raw_bytes(&self) -> &[u8] {
         self.bytes
+    }
+    /// `pos` (+0x0, mafia-re c894500 game/ai/pathweb.h:116), bit-preserved.
+    pub fn pos(&self) -> [f32; 3] {
+        [0, 4, 8].map(|at| f32::from_bits(word(self.bytes, at)))
+    }
+    /// `id` (+0xe, mafia-re c894500 game/ai/pathweb.h:119), the word
+    /// `FindNodeID` compares.
+    pub fn id(&self) -> u16 {
+        u16::from_le_bytes(self.bytes[0xe..0x10].try_into().unwrap())
     }
     /// Packed navigation flags, without assigning meanings to unknown bits.
     pub fn flags(&self) -> u16 {

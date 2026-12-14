@@ -1004,8 +1004,8 @@ mod owned_program_runtime;
 #[path = "session_player_select.rs"]
 mod player_select;
 pub use actors_game_init::{
-    ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, TrafficModelCensusEntry,
-    TrafficModelOpen,
+    ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
+    TrafficModelCensusEntry, TrafficModelOpen,
 };
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,

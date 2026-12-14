@@ -1,132 +1,260 @@
-//! C_pumper derived storage for the original PC actor lifecycle (kind 25).
+//! `C_pumper` (the petrol pump attendants, kind 25, 0x2ac bytes; mafia-re
+//! c894500 game/actors/C_pumper.h:140-253 names the members) as typed
+//! state, with its constructor and `LoadData`.
 //!
-//! Game.exe SHA25608398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27;
-//! constructor VA0x47c540, Init0x47c760, LoadData0x47c860,
-//! vtable VA0x624990, 0x2ac bytes (PS2's 0x2e0). Actual PS2 SLUS_206.71
-//! SHA256 adf4944c5cdac23fcc4e9af9ef3ec1ba6234497e57cec2af2ff1a7a15c62a46f
-//! corroborates the class name only, not the PC member layout. Offsets below
-//! are byte offsets into the derived object; the base C_actor occupies 0x70.
-//! Member names are descriptive PC projections; no PS2 member layout is assumed.
+//! Game.exe 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27,
+//! vtable GAME 0x624990:
+//! - `C_pumper::C_pumper` GAME 0x47c540 (mafia-re c894500
+//!   game/actors/C_pumper.cpp:28-73, 100%; read with llvm-objdump
+//!   0x47c540-0x47c6d9): the base constructor (0x405d20), `particle_timer`
+//!   {0, 200}, the animation machine's constructor (0x40e010: its actor and
+//!   model NULL), `ground_timer` and `wait_timer` {0, 200}, then the stores
+//!   below in the binary's order, `GetAnimIndex(ANIM_BREATH01A)` (0x408760,
+//!   `ecx = 1`) into `next_anim` then `anim`, the six sound ids
+//!   `0x78 + i` with their sounds NULL, `sound_ids[0] = 30`, and
+//!   `wait_timer.Reset(0)`;
+//! - `C_pumper::LoadData` GAME 0x47c860 (mafia-re c894500
+//!   game/actors/C_pumper.cpp:105-115, 100%): a version byte read and left
+//!   alone, `home_node_id`, `pump_node_id`, `dabing_id`, `id`, then the
+//!   0x18 bytes of `sound_ids`, each read on its own.
+//!
+//! The actual PS2 SLUS_206.71 SHA256
+//! adf4944c5cdac23fcc4e9af9ef3ec1ba6234497e57cec2af2ff1a7a15c62a46f
+//! corroborates the class name only, not the PC member layout.
+//!
+//! The constructor's `GetAnimIndex(ANIM_BREATH01A)` reads `_anim_index_`,
+//! which `InitAnimIndex` (GAME 0x4086b0) builds at process start (mafia-re
+//! c894500 game/Main.cpp:1168); no session owns that table, so the result
+//! is held as [`PumperAnim::BreathIndexUnresolved`], never a guessed index.
+//! Nothing reads `anim` or `next_anim` before `GameInit` (which is not
+//! ported, see `pumper_game_init.rs`) rewrites both.
+//!
+//! Members no constructor store and no ported function reaches (`state`
+//! +0xd0, `camera_frame` +0x21c, `inv_matrix` +0x268 and the animation
+//! machine's other members) are not represented; the allocation bytes are
+//! not read.
+#![forbid(unsafe_code)]
 
-/// Actual untouched allocation bytes of one 0x2ac-byte pumper object.
-/// Pointer words overwritten by construction are not promoted into owners.
+use crate::animation_set_store::AnimationSetKey;
+use crate::frame_sound::SoundKey;
+use crate::frame_transform::FrameKey;
+use crate::game_collision::DynamicCollisionKey;
+use crate::police_state::PoliceTimer as STimer;
+use crate::script_scheduler::ActorReferenceId;
+
+/// `PUMPER_NUM_SOUNDS` (mafia-re c894500 game/actors/C_pumper.h:92).
+pub const PUMPER_NUM_SOUNDS: usize = 6;
+/// `PUMPER_SOUND_FIRST` and `PUMPER_SOUND_FIRST_ID` (mafia-re c894500
+/// game/actors/C_pumper.h:89-90): the constructor's `0x78 + i`, then 30
+/// for the first.
+pub const PUMPER_SOUND_FIRST: i32 = 0x78;
+pub const PUMPER_SOUND_FIRST_ID: i32 = 30;
+/// `ANIM_BREATH01A`, the code the constructor and `GameInit` look up.
+pub const ANIM_BREATH01A: u32 = 0x0001;
+/// `ANIM_PUMPAR` and `ANIM_PUMPAR_HADICE` (the `_anim_info_` codes of
+/// "pumpar.i3d" and "pumpar hadice.i3d"), which `GameInit` looks up.
+pub const ANIM_PUMPAR: u32 = 0x0153;
+pub const ANIM_PUMPAR_HADICE: u32 = 0x0154;
+/// The pumping animation's notes `GameInit` takes `pump_time` from
+/// (`PUMPER_NOTE_START_FUEL`/`END_FUEL`, mafia-re c894500
+/// game/actors/C_pumper.h:65-66).
+pub const PUMPER_NOTE_START_FUEL: i16 = 0x2a;
+pub const PUMPER_NOTE_END_FUEL: i16 = 0x2b;
+
+/// Allocation bytes of one 0x2ac-byte pumper object, as the factory gets
+/// them. The constructor stores every represented member, so no byte is
+/// read (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PumperSeed {
     pub bytes_00_2ab: [u8; 0x2ac],
 }
 
-/// Owned pumper bytes after construction. Words the constructor stores are
-/// observable state, not interpreted native pointers: their only admitted
-/// readers are the documented Init/LoadData offsets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `anim` and `next_anim` (+0xd4, +0xd8): `_anim_info_` indices or the
+/// attendant's own `PUMPER_ANIM_*` ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumperAnim {
+    /// The constructor's `GetAnimIndex(ANIM_BREATH01A)` result, which no
+    /// session `_anim_index_` can give (see the module docs).
+    BreathIndexUnresolved,
+    /// A stored id (`-1`, an `_anim_info_` index or a `PUMPER_ANIM_*` id).
+    Id(u32),
+}
+
+/// The members the constructor (0x40e010) gives the embedded
+/// `C_animations_machine_de_luxe anims` (+0xe0): its actor and model,
+/// NULL. `Init(C_actor *)` (0x40e660) runs only from `GameInit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PumperAnimationMachine {
+    pub actor: Option<ActorReferenceId>,
+    pub model: Option<FrameKey>,
+}
+
+/// The attendant's members (mafia-re c894500 game/actors/C_pumper.h:202-253
+/// names and offsets).
+#[derive(Clone, Debug, PartialEq)]
 pub struct PumperState {
-    bytes: [u8; 0x2ac],
+    /// +0x70 and +0x74: 2.0f and 0.5f from the constructor.
+    pub walk_speed: f32,
+    pub unknown_74: f32,
+    /// +0x78 and +0x7c: the ids (`C_web_node::id`) of the node the
+    /// attendant waits at and of the pump's node; 666 and 667.
+    pub home_node_id: i32,
+    pub pump_node_id: i32,
+    /// +0x80, the script's and the frames' `%i`; 0.
+    pub id: i32,
+    /// +0x84, his words when he is done; 301004.
+    pub dabing_id: i32,
+    /// +0x88, the sound table's ids `InitSound` constructs from.
+    pub sound_ids: [i32; PUMPER_NUM_SOUNDS],
+    /// +0xa0 .. +0xa8: `cigaro_particle`, `breath_particle`,
+    /// `xcigaro_particle`, -1 for none.
+    pub particles: [i32; 3],
+    /// +0xac.
+    pub particle_timer: STimer,
+    /// +0xb4, `InitSound`'s frames; NULL.
+    pub sounds: [Option<SoundKey>; PUMPER_NUM_SOUNDS],
+    /// +0xcc, saved and loaded only; 0.
+    pub unknown_cc: f32,
+    /// +0xd4, +0xd8.
+    pub anim: PumperAnim,
+    pub next_anim: PumperAnim,
+    /// +0xdc, +0xdd: `SetAnim`'s once (true) and use_track (false).
+    pub anim_once: bool,
+    pub anim_use_track: bool,
+    /// +0xe0.
+    pub anims: PumperAnimationMachine,
+    /// +0x208, the hose's animation set; NULL.
+    pub hadice_anim: Option<AnimationSetKey>,
+    /// +0x20c, +0x210, +0x214: web nodes, by index into the web's nodes;
+    /// NULL.
+    pub node: Option<u32>,
+    pub last_node: Option<u32>,
+    pub unknown_214: Option<u32>,
+    /// +0x218, "_pumpa%i"; NULL.
+    pub pump_frame: Option<FrameKey>,
+    /// +0x220, +0x224: the lower and upper collisions; NULL.
+    pub colls: [Option<DynamicCollisionKey>; 2],
+    /// +0x228.
+    pub ground_timer: STimer,
+    /// +0x230; 0.
+    pub dabing_channel: i32,
+    /// +0x234, the hose; +0x238 .. +0x244 the cigarettes' models
+    /// (`cigaro`, `cigaro_box`, `xcigaro`, `xcigaro_box`); +0x248
+    /// "_pumpa_pumpa%i"; all NULL.
+    pub hadice: Option<FrameKey>,
+    pub cigarettes: [Option<FrameKey>; 4],
+    pub pumpa_pumpa: Option<FrameKey>,
+    /// +0x24c, the car refuelled; NULL.
+    pub car: Option<ActorReferenceId>,
+    /// +0x250, +0x254, +0x258: 0, 0.0f, false.
+    pub pump_time: u32,
+    pub fuel_rate: f32,
+    pub pumping: bool,
+    /// +0x25c, after `Reset(0)`.
+    pub wait_timer: STimer,
+    /// +0x264; 0.
+    pub repeats: u8,
+    /// +0x2a8, the hose's parent; NULL.
+    pub hadice_parent: Option<FrameKey>,
 }
 
 impl PumperState {
-    pub(crate) fn allocation(seed: PumperSeed) -> Self {
+    /// GAME 0x47c540 `C_pumper::C_pumper` after the base constructor (see
+    /// the module docs). The allocation is consumed, not read.
+    pub(crate) fn construct(_allocation: PumperSeed) -> Self {
+        let mut sound_ids = [0; PUMPER_NUM_SOUNDS];
+        for (index, id) in sound_ids.iter_mut().enumerate() {
+            *id = PUMPER_SOUND_FIRST + index as i32;
+        }
+        sound_ids[0] = PUMPER_SOUND_FIRST_ID;
+        let mut wait_timer = STimer::new();
+        wait_timer.reset(0);
         Self {
-            bytes: seed.bytes_00_2ab,
+            walk_speed: f32::from_bits(0x4000_0000),
+            unknown_74: f32::from_bits(0x3f00_0000),
+            home_node_id: 0x29a,
+            pump_node_id: 0x29b,
+            id: 0,
+            dabing_id: 0x497cc,
+            sound_ids,
+            particles: [-1; 3],
+            particle_timer: STimer::new(),
+            sounds: [None; PUMPER_NUM_SOUNDS],
+            unknown_cc: 0.0,
+            anim: PumperAnim::BreathIndexUnresolved,
+            next_anim: PumperAnim::BreathIndexUnresolved,
+            anim_once: true,
+            anim_use_track: false,
+            anims: PumperAnimationMachine {
+                actor: None,
+                model: None,
+            },
+            hadice_anim: None,
+            node: None,
+            last_node: None,
+            unknown_214: None,
+            pump_frame: None,
+            colls: [None; 2],
+            ground_timer: STimer::new(),
+            dabing_channel: 0,
+            hadice: None,
+            cigarettes: [None; 4],
+            pumpa_pumpa: None,
+            car: None,
+            pump_time: 0,
+            fuel_rate: 0.0,
+            pumping: false,
+            wait_timer,
+            repeats: 0,
+            hadice_parent: None,
         }
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn put_word(&mut self, offset: usize, value: u32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_byte(&mut self, offset: usize, value: u8) {
-        self.bytes[offset] = value;
-    }
-
-    fn word(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(
-            self.bytes[offset..offset + 4]
-                .try_into()
-                .expect("pumper word"),
-        )
-    }
-
-    /// Original constructor body in dependency order: base C_actor
-    /// construction runs first (owned by the caller through construct_base;
-    /// the native intermediate base call has no separately observable state),
-    /// then the zeroed words, the count/float words, the six indexed slots
-    /// and the marker words. The two lookup words at +0xd4/+0xd8 come from an
-    /// unreconstructed table search; they are retained as opaque zeros until
-    /// their effect owner exists (no admitted reader exists yet).
-    pub(crate) fn complete_constructor(&mut self) {
-        self.put_word(0xac, 0);
-        self.put_word(0xb0, 200);
-        self.put_word(0x228, 0);
-        self.put_word(0x22c, 200);
-        self.put_word(0x25c, 0);
-        self.put_word(0x260, 200);
-        self.put_word(0x70, 0x40000000);
-        self.put_word(0x74, 0x3f000000);
-        self.put_word(0xcc, 0);
-        for offset in [0x20c, 0x210, 0x214] {
-            self.put_word(offset, 0);
+    /// GAME 0x47c860 `C_pumper::LoadData` over one bounded reader: each
+    /// `C_chunk::Read` that the chunk cannot satisfy leaves its member as
+    /// it was. Returns nothing: the native result is always true.
+    pub(crate) fn load_data(&mut self, reader: &mut crate::human_actor::ActorDataReader<'_>) {
+        let mut version = [0u8; 1];
+        reader.read_bounded(&mut version);
+        for member in [
+            &mut self.home_node_id,
+            &mut self.pump_node_id,
+            &mut self.dabing_id,
+            &mut self.id,
+        ] {
+            let mut word = [0u8; 4];
+            if reader.read_bounded(&mut word) {
+                *member = i32::from_le_bytes(word);
+            }
         }
-        self.put_word(0xd4, 0);
-        self.put_word(0xd8, 0);
-        self.put_byte(0xdc, 1);
-        self.put_byte(0xdd, 0);
-        self.put_word(0x78, 0x29a);
-        self.put_word(0x7c, 0x29b);
-        self.put_word(0x84, 0x497cc);
-        self.put_word(0x80, 0);
-        for offset in [0x218, 0x230, 0x208, 0x234, 0x24c, 0x2a8, 0x250, 0x254] {
-            self.put_word(offset, 0);
-        }
-        self.put_byte(0x258, 0);
-        for (index, value) in [0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d].iter().enumerate() {
-            self.put_word(0xb4 + index * 4, 0);
-            self.put_word(0x88 + index * 4, *value);
-        }
-        self.put_word(0x88, 0x1e);
-        self.put_byte(0x264, 0);
-        self.put_word(0x25c, 0);
-        self.put_word(0x260, 0);
-        for offset in [0xa0, 0xa4, 0xa8] {
-            self.bytes[offset..offset + 4].copy_from_slice(&0xffffffffu32.to_le_bytes());
-        }
-        for offset in [0x238, 0x23c, 0x240, 0x244, 0x248, 0x220, 0x224] {
-            self.put_word(offset, 0);
+        let mut block = [0u8; 4 * PUMPER_NUM_SOUNDS];
+        if reader.read_bounded(&mut block) {
+            let (chunks, _) = block.as_chunks::<4>();
+            for (id, bytes) in self.sound_ids.iter_mut().zip(chunks) {
+                *id = i32::from_le_bytes(*bytes);
+            }
         }
     }
 
-    pub(crate) fn put_load_word(&mut self, offset: usize, value: u32) {
-        self.put_word(offset, value);
-    }
-
-    /// Indexed-slot block at +0x88 read by LoadData over the constructor
-    /// values. Short payloads keep the constructor block, like the native
-    /// bounded read.
-    pub(crate) fn put_load_slots(&mut self, slots: &[u8; 0x18]) {
-        self.bytes[0x88..0xa0].copy_from_slice(slots);
-    }
-
-    /// Counter word at +0x78 overwritten by every LoadData call.
-    pub fn counter_a(&self) -> u32 {
-        self.word(0x78)
-    }
-
-    /// Counter word at +0x7c overwritten by every LoadData call.
-    pub fn counter_b(&self) -> u32 {
-        self.word(0x7c)
-    }
-
-    /// Mode word at +0x80 overwritten by every LoadData call.
-    pub fn mode_word(&self) -> u32 {
-        self.word(0x80)
-    }
-
-    /// Price word at +0x84 overwritten by every LoadData call.
-    pub fn price_word(&self) -> u32 {
-        self.word(0x84)
+    /// Whether any member a `GameInit` stores holds a live owner: the frames,
+    /// sounds, collisions, set or nodes it would make or find. The
+    /// constructor and `LoadData` leave none.
+    pub fn holds_game_init_state(&self) -> bool {
+        self.sounds.iter().any(Option::is_some)
+            || self.colls.iter().any(Option::is_some)
+            || self.cigarettes.iter().any(Option::is_some)
+            || self.hadice.is_some()
+            || self.hadice_anim.is_some()
+            || self.hadice_parent.is_some()
+            || self.pump_frame.is_some()
+            || self.pumpa_pumpa.is_some()
+            || self.node.is_some()
+            || self.last_node.is_some()
+            || self.anims
+                != PumperAnimationMachine {
+                    actor: None,
+                    model: None,
+                }
     }
 }
 
@@ -180,65 +308,103 @@ pub fn pumper_savegame_load_unsupported() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::human_actor::ActorDataReader;
 
     fn constructed() -> PumperState {
-        let mut state = PumperState::allocation(PumperSeed {
+        PumperState::construct(PumperSeed {
             bytes_00_2ab: [0xaa; 0x2ac],
-        });
-        state.complete_constructor();
-        state
+        })
     }
 
     #[test]
-    fn constructor_stores_exact_words_slots_and_markers() {
+    fn constructor_rva_7c540_stores_the_binary_values() {
         let state = constructed();
-        assert_eq!(state.word(0xac), 0);
-        assert_eq!(state.word(0xb0), 200);
-        assert_eq!(state.word(0x228), 0);
-        assert_eq!(state.word(0x22c), 200);
-        assert_eq!(state.word(0x70), 0x40000000);
-        assert_eq!(state.word(0x74), 0x3f000000);
-        assert_eq!(state.word(0xcc), 0);
-        assert_eq!(state.word(0xd4), 0);
-        assert_eq!(state.word(0xd8), 0);
-        assert_eq!(state.bytes[0xdc], 1);
-        assert_eq!(state.bytes[0xdd], 0);
-        assert_eq!(state.word(0x78), 0x29a);
-        assert_eq!(state.word(0x7c), 0x29b);
-        assert_eq!(state.word(0x84), 0x497cc);
-        assert_eq!(state.word(0x80), 0);
-        assert_eq!(state.word(0x88), 0x1e);
-        for (index, value) in [0x79u32, 0x7a, 0x7b, 0x7c, 0x7d].iter().enumerate() {
-            assert_eq!(state.word(0x8c + index * 4), *value);
-        }
-        for offset in (0xb4..0xcc).step_by(4) {
-            assert_eq!(state.word(offset), 0, "{offset:#x}");
-        }
-        assert_eq!(state.bytes[0x264], 0);
-        assert_eq!(state.word(0x25c), 0);
-        assert_eq!(state.word(0x260), 0);
-        for offset in [0xa0, 0xa4, 0xa8] {
-            assert_eq!(state.word(offset), 0xffffffff, "{offset:#x}");
-        }
-        for offset in [0x238, 0x23c, 0x240, 0x244, 0x248, 0x220, 0x224] {
-            assert_eq!(state.word(offset), 0, "{offset:#x}");
-        }
-        assert_eq!(state.bytes[0x258], 0);
-        // Untouched allocation survives outside the constructor writes.
-        assert_eq!(state.bytes[0x00], 0xaa);
+        assert_eq!(state.walk_speed.to_bits(), 0x4000_0000);
+        assert_eq!(state.unknown_74.to_bits(), 0x3f00_0000);
+        assert_eq!(
+            (
+                state.home_node_id,
+                state.pump_node_id,
+                state.id,
+                state.dabing_id
+            ),
+            (666, 667, 0, 301004)
+        );
+        assert_eq!(state.sound_ids, [30, 0x79, 0x7a, 0x7b, 0x7c, 0x7d]);
+        assert_eq!(state.particles, [-1; 3]);
+        assert_eq!(
+            (
+                state.particle_timer.time_ms(),
+                state.particle_timer.period_ms()
+            ),
+            (0, 200)
+        );
+        assert_eq!(
+            (state.ground_timer.time_ms(), state.ground_timer.period_ms()),
+            (0, 200)
+        );
+        // Reset(0) after the {0, 200} construction.
+        assert_eq!(
+            (state.wait_timer.time_ms(), state.wait_timer.period_ms()),
+            (0, 0)
+        );
+        assert_eq!(state.unknown_cc.to_bits(), 0);
+        assert_eq!(state.anim, PumperAnim::BreathIndexUnresolved);
+        assert_eq!(state.next_anim, PumperAnim::BreathIndexUnresolved);
+        assert!(state.anim_once && !state.anim_use_track);
+        assert_eq!((state.pump_time, state.fuel_rate.to_bits()), (0, 0));
+        assert!(!state.pumping);
+        assert_eq!((state.dabing_channel, state.repeats), (0, 0));
+        assert!(!state.holds_game_init_state());
     }
 
     #[test]
-    fn load_accessors_round_trip_stored_words() {
+    fn holds_game_init_state_reports_each_owned_game_init_member() {
+        let mut with_node = constructed();
+        with_node.last_node = Some(7);
+        assert!(with_node.holds_game_init_state());
+
+        let mut with_machine = constructed();
+        with_machine.anims.actor =
+            Some(crate::script_lookup::ActorLifetime::for_existing(1).reference());
+        assert!(with_machine.holds_game_init_state());
+    }
+
+    #[test]
+    fn load_data_rva_7c860_reads_each_member_in_order_and_keeps_short_tails() {
+        let mut payload = vec![0x7fu8];
+        for word in [670i32, 669, 300748, 2] {
+            payload.extend(word.to_le_bytes());
+        }
+        for id in [30i32, 0x79, 0x7a, 0x7b, 0x7c, 0x7d] {
+            payload.extend((id + 1).to_le_bytes());
+        }
         let mut state = constructed();
-        state.put_load_word(0x78, 670);
-        state.put_load_word(0x7c, 669);
-        state.put_load_word(0x80, 2);
-        state.put_load_word(0x84, 300748);
-        assert_eq!(state.counter_a(), 670);
-        assert_eq!(state.counter_b(), 669);
-        assert_eq!(state.mode_word(), 2);
-        assert_eq!(state.price_word(), 300748);
+        let mut reader = ActorDataReader::new(&payload);
+        state.load_data(&mut reader);
+        assert_eq!(reader.position(), 41);
+        assert_eq!(
+            (
+                state.home_node_id,
+                state.pump_node_id,
+                state.dabing_id,
+                state.id
+            ),
+            (670, 669, 300748, 2)
+        );
+        assert_eq!(state.sound_ids, [31, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e]);
+        // A payload ending inside the sound block keeps the old ids, and a
+        // word cut short keeps that member.
+        let mut fresh = constructed();
+        let mut reader = ActorDataReader::new(&payload[..20]);
+        fresh.load_data(&mut reader);
+        assert_eq!(reader.position(), 17);
+        assert_eq!(fresh.id, 2);
+        assert_eq!(fresh.sound_ids, constructed().sound_ids);
+        let mut cut = constructed();
+        let mut reader = ActorDataReader::new(&payload[..7]);
+        cut.load_data(&mut reader);
+        assert_eq!((cut.home_node_id, cut.pump_node_id), (670, 667));
     }
 
     #[test]

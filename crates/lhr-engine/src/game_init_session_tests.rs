@@ -2087,6 +2087,7 @@ fn actors_game_init_runs_a_detector_only_list_in_native_order() {
             count: 25,
             first: 0,
             owned: true,
+            blocked_on: None,
         }]
     );
     assert_eq!(
@@ -2653,6 +2654,7 @@ fn actors_game_init_runs_boxes_and_detectors_and_disposal_empties_the_grid() {
         count,
         first,
         owned: true,
+        blocked_on: None,
     };
     assert_eq!(
         report.census,
@@ -4796,4 +4798,244 @@ fn a_recorded_pose_fault_shows_in_the_owner_counts_and_refuses_terminal_disposal
         session.discard_progress().phase,
         crate::mission_load_session::MissionDiscardPhase::Complete
     );
+}
+
+#[test]
+fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_no_effect() {
+    use crate::actor_world::{PumperGameInitBlocker, PumperHose};
+    use crate::animation_blending::TrackLoadPrediction;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let scene = session.scene().unwrap().unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let pumper = content.create_mission_actor_for_test(25);
+    let detector = content.create_mission_actor_for_test(5);
+    let frame = give_actor_frame(&mut session, pumper, [1.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+    give_actor_frame(&mut session, detector, [3.0, 0.0, 4.0], [0.0, 0.0, 1.0]);
+    // A bone under the attendant and a hose of the wrong type in the scene.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let hand = arena.create_dummy_frame().unwrap();
+    arena.set_frame_name(hand, Some(b"r_hand")).unwrap();
+    arena.graph.link_to(hand, Some(frame)).unwrap();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let hose = arena.create_dummy_frame().unwrap();
+    arena.set_frame_name(hose, Some(b"_pumpa_hadice0")).unwrap();
+    arena.graph.link_to(hose, Some(primary)).unwrap();
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    session.game_inline_mut().seed_random(4242);
+    let random = session.game_state().random_state();
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: GetAnimIndex GAME 0x408760 (no session _anim_index_)]; owned C_detector\u{d7}1@1";
+    let counts = session.owned_counts().unwrap();
+    for _ in 0..2 {
+        let (result, presents) = presented_actors_game_init(&mut session);
+        assert_eq!(result, Err(expected.to_string()));
+        assert_eq!(presents, 0);
+        // No CRT draw, no dynamic collision, no frame, not entered.
+        assert_eq!(session.game_state().random_state(), random);
+        assert_eq!(session.owned_counts().unwrap(), counts);
+        assert!(track_slots_staged(&session));
+        assert!(!detector_runtime_started(&session, detector));
+        let world = &session.loader().unwrap().content.actors.world;
+        assert!(!world.pumper(pumper).unwrap().holds_game_init_state());
+        assert_eq!(session.actors_game_init(), None);
+    }
+    let census = session.pumper_census().unwrap();
+    assert_eq!(census.entries.len(), 1);
+    let entry = &census.entries[0];
+    assert_eq!(entry.actor, pumper);
+    assert_eq!(
+        (entry.id, entry.home_node_id, entry.pump_node_id),
+        (0, 666, 667)
+    );
+    assert_eq!(entry.dabing_id, 0x497cc);
+    assert_eq!(entry.sound_ids, [30, 0x79, 0x7a, 0x7b, 0x7c, 0x7d]);
+    assert_eq!(entry.scene_cigarettes, [false; 4]);
+    assert_eq!(entry.bones, [true, false, false, false]);
+    assert_eq!(
+        entry.hose,
+        Some(PumperHose::NotModel(
+            crate::frame_transform::FrameKind::Dummy
+        ))
+    );
+    assert!(!entry.pump_frame && !entry.camera_frame && !entry.pumpa_pumpa);
+    // A hose that is not a model is skipped, so its animation is not reached.
+    assert_eq!(
+        entry.blockers,
+        [
+            PumperGameInitBlocker::AnimIndex,
+            PumperGameInitBlocker::MachineSetAnim,
+            PumperGameInitBlocker::Sounds,
+            PumperGameInitBlocker::Ground,
+        ]
+    );
+    // The fixture loads no web: GameInit would read nodes[-1].
+    assert!(entry.home_node.is_err());
+    assert!(entry.refusal.as_deref().unwrap().contains("nodes[-1]"));
+    assert_eq!(census.tracks.len(), 3);
+    for (_, prediction) in &census.tracks {
+        assert!(matches!(
+            prediction,
+            Ok(TrackLoadPrediction::Fails { why: "no file" })
+        ));
+    }
+    assert_eq!(census.models.len(), 2);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    for key in [hand, hose] {
+        arena.graph.link_to(key, None).unwrap();
+        arena.release(key).unwrap();
+    }
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusals() {
+    use crate::actor_world::{PumperGameInitBlocker, PumperHomeNode, PumperHose};
+    let make_node = |id: u16, pos: [f32; 3], conns: u8| {
+        let mut bytes = [0u8; 30];
+        for (slot, value) in pos.into_iter().enumerate() {
+            bytes[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        bytes[0xe..0x10].copy_from_slice(&id.to_le_bytes());
+        bytes[0x1d] = conns;
+        bytes
+    };
+    let make_conn = |target: u16| {
+        let mut bytes = [0u8; 8];
+        bytes[0..2].copy_from_slice(&target.to_le_bytes());
+        bytes
+    };
+    // Node 0: id 670 -> conn 0 to node 1; Node 1: id 671, 0 conns; Node 2: id 672 -> OOB conn 99.
+    let mut check_bin = 0x01ab_cedfu32.to_le_bytes().to_vec();
+    check_bin.extend_from_slice(&3u32.to_le_bytes());
+    check_bin.extend_from_slice(&make_node(670, [1.0, 2.0, 3.0], 1));
+    check_bin.extend_from_slice(&make_node(671, [4.0, 5.0, 6.0], 0));
+    check_bin.extend_from_slice(&make_node(672, [7.0, 8.0, 9.0], 1));
+    check_bin.extend_from_slice(&make_conn(1));
+    check_bin.extend_from_slice(&make_conn(99));
+
+    let fixture = Fixture::new();
+    fixture.write("missions/mise01/check.bin", &check_bin);
+    let mut session = session_after_shadow_models(&fixture);
+    let scene = session.scene().unwrap().unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let p_model_hose = content.create_mission_actor_for_test(25);
+    let p_zero_conns = content.create_mission_actor_for_test(25);
+    let p_oob_conn = content.create_mission_actor_for_test(25);
+    let p_miss_and_frameless = content.create_mission_actor_for_test(25);
+    let load_pumper = |world: &mut crate::actor_world::ActorWorld,
+                       actor: crate::script_scheduler::ActorReferenceId,
+                       home_id: i32,
+                       pump_id: i32,
+                       id: i32| {
+        let mut payload = vec![1u8];
+        for word in [home_id, pump_id, 301004, id] {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut reader = crate::human_actor::ActorDataReader::new(&payload);
+        world.load_pumper_data(actor, &mut reader).unwrap();
+    };
+    // 0x1_029e truncates to u16 670 (native movw).
+    load_pumper(&mut content.actors.world, p_model_hose, 0x1_029e, 671, 2);
+    load_pumper(&mut content.actors.world, p_zero_conns, 671, 670, 3);
+    load_pumper(&mut content.actors.world, p_oob_conn, 672, 670, 4);
+    load_pumper(&mut content.actors.world, p_miss_and_frameless, 999, 670, 5);
+
+    let frame2 = give_actor_frame(&mut session, p_model_hose, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let _frame3 = give_actor_frame(&mut session, p_zero_conns, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let _frame4 = give_actor_frame(&mut session, p_oob_conn, [3.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let mut owned_frames = Vec::new();
+    for name in [
+        b"_pumpa_cigaro2".as_slice(),
+        b"_pumpa_cigaro_box2",
+        b"_pumpa_xcigaro2",
+        b"_pumpa_xcigaro_box2",
+    ] {
+        let child = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(child, Some(name)).unwrap();
+        arena.graph.link_to(child, Some(frame2)).unwrap();
+        owned_frames.push(child);
+    }
+    let hose_model = arena.create_model().unwrap().0;
+    arena
+        .set_frame_name(hose_model, Some(b"_pumpa_hadice2"))
+        .unwrap();
+    arena.graph.link_to(hose_model, Some(primary)).unwrap();
+    owned_frames.push(hose_model);
+    for name in [b"_pumpa2".as_slice(), b"_pumpa_camera2", b"_pumpa_pumpa2"] {
+        let frame = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(frame, Some(name)).unwrap();
+        arena.graph.link_to(frame, Some(primary)).unwrap();
+        owned_frames.push(frame);
+    }
+
+    let census = session.pumper_census().unwrap();
+    assert_eq!(census.entries.len(), 4);
+
+    // 1. Non-zero id=2, FRAME_MODEL hose (includes HoseAnimation blocker), valid home+next via u16 truncation.
+    let e0 = &census.entries[0];
+    assert_eq!(e0.id, 2);
+    assert_eq!(e0.scene_cigarettes, [true; 4]);
+    assert_eq!(e0.hose, Some(PumperHose::Model { parented: true }));
+    assert!(e0.pump_frame && e0.camera_frame && e0.pumpa_pumpa);
+    assert_eq!(
+        e0.home_node,
+        Ok(PumperHomeNode {
+            index: 0,
+            pos: [1.0, 2.0, 3.0],
+            conns: 1,
+            next: Some((1, [4.0, 5.0, 6.0])),
+        })
+    );
+    assert_eq!(e0.pump_node, Some(1));
+    assert_eq!(
+        e0.blockers,
+        [
+            PumperGameInitBlocker::AnimIndex,
+            PumperGameInitBlocker::HoseAnimation,
+            PumperGameInitBlocker::MachineSetAnim,
+            PumperGameInitBlocker::Sounds,
+            PumperGameInitBlocker::Ground,
+        ]
+    );
+    assert_eq!(e0.refusal, None);
+
+    // 2. Absent hose (no HoseAnimation blocker), 0 connections (next == None), no refusal.
+    let e1 = &census.entries[1];
+    assert_eq!(e1.hose, Some(PumperHose::Absent));
+    assert!(!e1.blockers.contains(&PumperGameInitBlocker::HoseAnimation));
+    assert_eq!(
+        e1.home_node,
+        Ok(PumperHomeNode {
+            index: 1,
+            pos: [4.0, 5.0, 6.0],
+            conns: 0,
+            next: None,
+        })
+    );
+    assert_eq!(e1.refusal, None);
+
+    // 3. Out-of-bounds connection target is flagged as a refusal.
+    let e2 = &census.entries[2];
+    assert!(e2.home_node.is_err());
+    assert!(e2.refusal.as_deref().unwrap().contains("outside web"));
+
+    // 4. Frameless pumper + missing home_node_id reports both refusals.
+    let e3 = &census.entries[3];
+    assert!(e3.home_node.is_err());
+    let refusal = e3.refusal.as_deref().unwrap();
+    assert!(refusal.contains("no frame"), "{refusal}");
+    assert!(refusal.contains("nodes[-1]"), "{refusal}");
+
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    for key in owned_frames {
+        arena.graph.link_to(key, None).unwrap();
+        arena.release(key).unwrap();
+    }
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
 }
