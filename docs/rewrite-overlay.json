@@ -17912,7 +17912,7 @@
       "name": "g_collision::DeleteCollsLevel",
       "symbol": "lhr_engine::game_collision::GameCollision::delete_colls_level",
       "tier": "contract",
-      "evidence": "mafia-re fe7e746 game/collision/g_c_glob.cpp:23-41 (PS2 name); typed session owner frees level and dyn grid, keeps level_size/step_actor/LoadedLevel; pin tests game_collision 12 pass"
+      "evidence": "mafia-re fe7e746 game/collision/g_c_glob.cpp:23-41 (PS2 name); typed session owner frees level and dyn grid, keeps level_size/step_actor/LoadedLevel. Returns Result<(), DynamicCollisionError>: a host refusal (ObjectsRemain(n)), with no effect, while the dynamic grid still lists objects; natively the slot array is freed but the listed cells are not (they leak until DynWipeOut, mafia-re c894500 game/collision/g_c_glob.cpp:470-519). Pin tests game_collision (12) and listed_dynamic_objects_refuse_load_delete_and_game_done_with_no_effect."
     },
     {
       "binary": "Game.exe",
@@ -17921,7 +17921,7 @@
       "name": "g_collision::LoadCollision",
       "symbol": "lhr_engine::game_collision::GameCollision::load_collision",
       "tier": "contract",
-      "evidence": "REA ev_f037ca6372 complete 0x5c2b70..0x5c3561 walk (step_actor clear, DeleteCollsLevel call, magic JNZ 0x5c2bc8, level_size store 0x5c2c4e before links, vtable+0x84 FindFrameFast, +0x110 type gate, vtable+0x50 SetSpace(1) 0x5c2d04, LoadedLevel 0x5c2d0f, LOD0 GetLOD(0)/LockVertices(1) 0x5c2f34/0x5c2f3c, disable 0x20 0x5c322a, ftol dyn grid + unsigned raise 0x5c343e, GrantCoherence 0x5c3554) + mafia-re g_c_glob.cpp:123-317; per-phase source reads (no up-front audit parse), level published right after LoadedLevel (g_c_glob.cpp:164) and kept with its completed phases on a later stop, LOD0 locks kept as the live shared buffer; synthetic KLZ pin tests (call order, early returns, SetSpace/LOD-lock/coherence/cell-table stops, live-buffer mutation between locks, shared link records, inputs the audit reader rejects, dyn grid); live MISE01 installs the level over the session owners (5999 links, 1632 resolved, 613 SetSpace bakes, LOD0 locks as live vertex views, dyn grid)"
+      "evidence": "REA ev_f037ca6372 complete 0x5c2b70..0x5c3561 walk (step_actor clear, DeleteCollsLevel call, magic JNZ 0x5c2bc8, level_size store 0x5c2c4e before links, vtable+0x84 FindFrameFast, +0x110 type gate, vtable+0x50 SetSpace(1) 0x5c2d04, LoadedLevel 0x5c2d0f, LOD0 GetLOD(0)/LockVertices(1) 0x5c2f34/0x5c2f3c, disable 0x20 0x5c322a, ftol dyn grid + unsigned raise 0x5c343e, GrantCoherence 0x5c3554) + mafia-re c894500 game/collision/g_c_glob.cpp:125-318; per-phase source reads (no up-front audit parse), level published right after LoadedLevel (g_c_glob.cpp:164) and kept with its completed phases on a later stop, LOD0 locks kept as the live shared buffer; synthetic KLZ pin tests (call order, early returns, SetSpace/LOD-lock/coherence/cell-table stops, live-buffer mutation between locks, shared link records, inputs the audit reader rejects, dyn grid); live MISE01 installs the level over the session owners (5999 links, 1632 resolved, 613 SetSpace bakes, LOD0 locks as live vertex views, dyn grid); host refusal first, with no effect: LoadCollisionError::DynamicObjectsPresent(n) while the dynamic grid still lists objects (the native DeleteCollsLevel call would leak their cells); test game_collision_tests listed_dynamic_objects_refuse_load_delete_and_game_done_with_no_effect"
     },
     {
       "binary": "Game.exe",
@@ -18129,6 +18129,114 @@
       "symbol": "lhr_engine::mission_resources::MissionCaches::create_animation_set",
       "tier": "contract",
       "evidence": "REA ev_87277de289749d693f22d694e0d2edf04757663ab8030f4e1ee2a0061868f908 Ghidra body 0x4104f0..0x41090e (and the two copies C_game::Init inlines, ev_3a6fb96e40166ef2ba3140edecbbe9ce3ffdcd221e7d448a532b9ff13116bba7 0x5a0fee..0x5a12cd, both before the ShadowModels gate; the FormuleVolant copy's miss path sits out of line at 0x5a1593): *obj=NULL; per item a request C_str temporary and C_str::Match (request as mask; either size 0 compares l1==l2, so NULL and empty match), hit -> ref++ and return 0; miss -> CreateNew (vtbl+0xc, NULL returns 0), per dir Open(dir+name, cb?4:0) (vtbl+4): NOFILE and other negatives continue, OUTOFMEM/FILECORRUPTED Release and return, success -> evict first item with ref==1 when size>=cache_size (+0x24), push item, obj, name, ref++; else Release and return the last result. mafia-re c894500 game/I3D_cache.h:285-340 scores 87.06%; behaviour confirmed against the body. Over the anim_cache slot of the MissionCaches owner (items/dirs/C_str/array storage shared with Clear/UnInit/destruct) with ModelArena-owned I3D_animation_set keys; host Open faults interrupt the cache. Open runs LS3DF LoadAnimation with its unconditional ProcessWinMessages (Load.cpp:222-223) through the session's explicit host message pump (no window, a host configuration: counted empty drain; one-shot window run: counted as not pumped, events queued meanwhile discarded at exit; unselected: HydrantsAndWheels refuses before any effect); a short dtaRead is a host fault, not FILECORRUPTED. Callback reporting is not composed (Init passes none). Tests: mission_anim_cache hit/miss/dir order/eviction/failure codes/no-dir NOFILE/host fault/item-push error release/Match sizes; session pump count and unselected-pump refusal; MISE01 probe reads AutoRidicVolant.I3D and FormuleVolant.I3D (400 ms each). Held at contract: the cb/context message path is unexercised."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c36c0",
+      "va": "0x5c36c0",
+      "name": "g_collision::DynInsert",
+      "symbol": "lhr_engine::game_collision::GameCollision::dyn_insert",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/collision/g_c_glob.cpp:340-371 (100.00%); grid index (pos - min) / cell_size per axis as binary32 fsub/fdiv, __ftol (0x6109d0) low dword, unsigned jb clamp to the last column/row (llvm-objdump); no grid or an object already in a cell returns; the slot's cell, else the last free cell (+0x290), else a new one. The free-cell arm is unreachable in production until DynOptimizeTick (GAME 0x5c3610, mafia-re c894500 game/collision/g_c_glob.cpp:324-337), the only native filler of free_cells, is ported; a test-only seed covers it. Typed session owner: cells list DynamicCollisionKey identities; MissionOwnedCounts.collision_dynamic_objects. Tests: game_collision::dynamic::tests insert_joins_the_slot_cell_or_a_new_one_and_erase_queues_emptied_cells, insert_and_update_take_free_cells_from_the_back (seeded, both DynInsert and DynUpdate), erase_and_update_keep_the_order_of_the_objects_left_in_a_cell; game_init_session_tests actors_game_init_runs_boxes_and_detectors_and_disposal_empties_the_grid."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c38b0",
+      "va": "0x5c38b0",
+      "name": "g_collision::DynErase",
+      "symbol": "lhr_engine::game_collision::GameCollision::dyn_erase",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/collision/g_c_glob.cpp:374-391 (100.00%); with a grid and a cell the object leaves the cell's list (first occurrence, the others keep their order), an emptied cell is pushed on dyn_queue (+0x2a0), cell cleared. A cell of a deleted grid refuses (ForeignCell). Run by the session's host release of C_PhThing GameInit state before terminal disposal (C_PhThing::GameDone 0x45a630 itself is not ported). Tests: game_collision::dynamic::tests insert_joins_the_slot_cell_or_a_new_one_and_erase_queues_emptied_cells, erase_and_update_keep_the_order_of_the_objects_left_in_a_cell (three in one cell, the middle erased: [first, third]), a_cell_of_a_deleted_grid_is_refused_and_remaining_objects_keep_the_grid; game_init_session_tests a_box_listed_in_a_foreign_grid_stops_disposal_at_the_ph_thing_release."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c3ac0",
+      "va": "0x5c3ac0",
+      "name": "g_collision::DynUpdate",
+      "symbol": "lhr_engine::game_collision::GameCollision::dyn_update",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/collision/g_c_glob.cpp:394-439 (90.54%), body read on the binary (REA ev_27c22a39c37a6cc33431ff460a315c8346fe15f00fdcfcd26625648505de8638 + llvm-objdump): returns when the slot's cell equals obj->cell (both NULL included), else removal from the old cell without clearing the word first, empty slot gets the last free or a new cell, push, cell stored. Test: game_collision::dynamic::tests update_moves_between_cells_and_skips_an_empty_slot_for_an_unplaced_object, insert_and_update_take_free_cells_from_the_back (a seeded free cell popped from the back), erase_and_update_keep_the_order_of_the_objects_left_in_a_cell (a move out of a shared cell keeps the others' order)."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x59e90",
+      "va": "0x459e90",
+      "name": "C_PhThing::C_PhThing",
+      "symbol": "lhr_engine::ph_thing_state::PhThingState::construct",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_PhThings.cpp:20-37 (100.00%); stores read with llvm-objdump: coll (+0xb8, 0x12 dwords) zeroed, thing_type 0, width/radius 0, gravity 10.0, max_step 0x3ce56042, velocity/rot_velocity 0, contact_normal (0,1,0), has_center_offset 0, center_offset 0, hit_sound/material -1, hit_sound_restart 1; other members keep the allocation bytes (typed seed decode). Run by C_box_new's constructor (ActorWorld::construct_box_new). Tests: ph_thing_state constructor_stores_its_defaults_and_keeps_the_rest_of_the_allocation, box_new_actor constructor_runs_the_phthing_defaults_and_keeps_box_members."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x59fd0",
+      "va": "0x459fd0",
+      "name": "C_PhThing::Init",
+      "symbol": "lhr_engine::actor_world::ActorWorld::ph_thing_init",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_PhThings.cpp:44-63 (100.00%); after the base C_actor::Init: pos = GetWorldPos, matrix = world matrix, inv_matrix its S_matrix::Inverse (identity when singular), rot/inv_rot without translation, dir_x/dir_y/dir rows 0-2, DebustizeFrame(frm). Run by the scene2 C_box_new Init tail (mission_actor_stream link_box_actor). Tests: actor_world box_new_tests ph_thing_init_takes_the_world_matrix_and_debustizes_the_frame (nested rotated frame: world pos, rows, inverse, DebustizeFrame on a mesh child), ph_thing_state world_matrix_rows_and_inverse_fill_the_four_matrices (hand-exact inverse, singular identity)."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5a120",
+      "va": "0x45a120",
+      "name": "C_PhThing::GameInit",
+      "symbol": "lhr_engine::actor_world::ActorWorld::ph_thing_game_init",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_PhThings.cpp:65-129 (96.70%), order read on the binary (REA ev_d6d140303c298e502d2d07b1a4d31ff8676f88649ca5a27587c7c171d3044c5b + llvm-objdump): C_actor::GameInit, matrices from the world matrix, dir row 2, pos row 3, HR bbox sphere radius (IsMrgZeroLess bits < 0x322bcc77 -> 0, |sq-1| < 1e-8 double -> 1, else fsqrt; sq = (y*y+z*z)+x*x of the larger corner), coll memset and set (DYNCOLL_OBB, DYNCOLLF_PHTHING, live matrix references), DynInsert then DynUpdate, center, rest fields, rest_limit .6, CreateFrame(FRAME_SOUND) through the session driver, LinkTo(primary sector, 0), SetPos(0) unless flag 0x80, hit fields, time_scale 1, wake_resets_rest, SetActState(INACTIVE) when velocity square < .01. Deliberate host stop: natively a NULL CreateFrame result is stored and GameInit continues past the if (sound) LinkTo/SetPos (mafia-re c894500 game/actors/C_PhThings.cpp:115-120); the port stops before sound or any later member is written, and the host release takes back the grid entry. Tests: game_init_session_tests actors_game_init_runs_boxes_and_detectors_and_disposal_empties_the_grid (a rotated asymmetric box: matrices, non-symmetric inverse, centre, the coll sphere radius, frame and matrix references, the per-box sphere arm, the cells; it fails under a mutation moving DynInsert to just after the coll memset (each object is first listed at the zeroed sphere position, DynUpdate then moves it and queues the emptied cell: dynamic_cell_lists (0,3) instead of (0,0)) and under one moving the tail SetActState before the base GameInit (the wheel stays ACTIVE)), a_box_stopped_at_its_sound_frame_keeps_its_grid_entry_until_the_host_release (seeded non-zero members stay unwritten)."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5ed30",
+      "va": "0x45ed30",
+      "name": "C_PhThing::InitWheel",
+      "symbol": "lhr_engine::ph_thing_state::PhThingState::init_wheel",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_PhThings.cpp:787-805 (100.00%); binary32 per op: inv_inertia 1/(((r*r)*w)*.5) all axes, SetActState(INACTIVE) when velocity square < 1e-5, gravity_force ((w*0)*g, (w*-1)*g, (w*0)*g), contact_reach .03, bounce 1.05, thing_type 1, stiffness (g*w)*37.03704. Test: ph_thing_state init_wheel_stores_in_binary_order_and_sets_inactive_when_still (bits from an independent float32 script)."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5ee90",
+      "va": "0x45ee90",
+      "name": "C_PhThing::InitBox",
+      "symbol": "lhr_engine::ph_thing_state::PhThingState::init_box",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_PhThings.cpp:807-879 (96.08%), arithmetic read on the binary (REA ev_6079ee90f34c2549a77aa805dad492cfa45a43ac8faf80bc6614e7e93e5c6ddb + llvm-objdump): SetActState before GetHRBoundVolume; ratios a*(1/b), a/c, c*(1/b) (one reciprocal of b, unlike the source), divisions by 3 as products with 0x3eaaaaab; cubic unless a ratio is >2 or <.5 (ordered); longest-edge arms; 14 box points; bounce 1.01, contact_reach .04, thing_type 2, stiffness (g*w)*12.5, +0x258 w*4. Tests: ph_thing_state box_inertia_follows_the_binary_reciprocal_and_third_products (inputs where the source spelling differs in bits or arm), init_box_sets_inactive_before_reading_the_bound_box, init_box_builds_points_centre_and_constants."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167650",
+      "va": "0x567650",
+      "name": "C_box_new::GameInit",
+      "symbol": "lhr_engine::actor_world::ActorWorld::box_new_game_init",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_box_new.cpp:42-74 (100.00%): gravity_force (0,-1,0), is_box ? InitBox(weight, 0 velocity, friction) : InitWheel(radius, width, weight, 0 velocity, friction, rolling), C_PhThing::GameInit, hit = 0. Admission with no effect (frame present, coll in no cell, no held sound frame, host sound backend and primary sector). Run by C_game::Init's ActorsGameInit (session box_new_game_init_in_session). Tests: game_init_session_tests actors_game_init_runs_boxes_and_detectors_and_disposal_empties_the_grid, actors_game_init_refuses_a_frameless_box_with_no_effect."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1674f0",
+      "va": "0x5674f0",
+      "name": "C_box_new::C_box_new",
+      "symbol": "lhr_engine::actor_world::ActorWorld::construct_box_new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_box_new.cpp:8-13 (100.00%): C_PhThing::C_PhThing (0x459e90 defaults via BoxNewState::construct), vtable 0x6254f0; box members keep allocation bytes until Init. Test: actor_world box_new_tests box_factory_constructs_kind_marker_and_phthing_defaults."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167540",
+      "va": "0x567540",
+      "name": "C_box_new::Init",
+      "symbol": "lhr_engine::mission_actor_stream::MissionActorLoader::link_box_actor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_box_new.cpp:22-40 (100.00%), whole body after the caller's base C_actor::Init: C_PhThing::Init's tail (0x459fd0), the six defaults (is_box 1, radius 1, width 1, weight 10, friction .5, rolling .01), GetHRBoundVolume (0x40-flag refresh), volume (sz*sy)*sx in that order as on the binary (GAME 0x5675cf-0x5675d1, llvm-objdump: fsubs x, y, z then fmul st(1), fmul st(2)), weight = volume*50 when .01 < volume < 1000. Disclosed differences: the six defaults are stored only after the bounds read succeeds (natively before it), and an unresolvable bound volume is a fail-closed host refusal (native GetHRBoundVolume has no failure). The GetWorldScale product feeds no member and has no call here. Tests: box_new_actor init_tail_selects_weight_by_volume, init_volume_multiplies_z_then_y_then_x (inputs where the orders differ, bit-exact 0x416c98c1); actor_world box_new_tests box_init_volume_selects_density, ph_thing_init_takes_the_world_matrix_and_debustizes_the_frame."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167730",
+      "va": "0x567730",
+      "name": "C_box_new::LoadData",
+      "symbol": "lhr_engine::actor_world::ActorWorld::load_box_new_data",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_box_new.cpp:85-126 (100.00%), whole body: the version byte, versions 0/1/2 read is_box and the five floats, 1 adds hit_sound, 2 adds hit_sound and its restart byte and material, other versions read nothing more; the weight clamp to [.01, 100000] runs on every path (a NaN passes), including an exhausted chunk with no version byte, where every native read stores nothing; returns true. Each read of an exhausted payload stores nothing, as C_chunk::Read. Tests: actor_world box_new_tests box_load_data_dispatches_flags_and_clamps (every variant, short payloads, the missing version byte); box_new_actor weight_clamp_pins_both_sides_and_passes_nan, load_flag_decodes_known_and_other_values."
     }
   ],
   "vm": {

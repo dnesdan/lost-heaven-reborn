@@ -149,25 +149,30 @@ impl MissionActorLoader {
             .init_bridge_linked(actor, sibling, starts_with_l)
             .map_err(|e| format!("{e:?}"))
     }
-    /// Original C_box_new::Init tail for kind 35 after the base init: refresh
-    /// the frame hierarchy volume (the native 0x40-flag UpdateHRBoundVol plus
-    /// error propagation, mirrored by the shared helper) and record the six
-    /// volume-selected words. Unresolvable bounds fail closed like the native
-    /// refused init. The UpdateWMatrix/GetScale refreshes feed no stored word
-    /// and have no equivalent call here.
+    /// Original C_box_new::Init (GAME 0x567540) for kind 35 after the base
+    /// init: `C_PhThing::Init`'s tail (GAME 0x459fd0: the position, the
+    /// matrices and the direction from the world matrix, then
+    /// `DebustizeFrame`), then the box defaults and the weight from the
+    /// refreshed frame hierarchy volume (the native 0x40-flag
+    /// UpdateHRBoundVol plus error propagation, mirrored by the shared
+    /// helper). Unresolvable bounds fail closed (a host refusal: native
+    /// GetHRBoundVolume has no failure), and the six defaults are stored
+    /// only once the bounds are read, where native code stores them first.
+    /// The GetScale refresh feeds no stored member and has no equivalent
+    /// call here.
     fn link_box_actor(
         &mut self,
         actor: ActorReferenceId,
         frame: FrameReferenceId,
         arena: &mut ModelArena,
     ) -> Result<bool, String> {
+        self.world.ph_thing_init(arena, actor)?;
         let key = FrameKey(frame.identity());
         let bounds = arena
             .hr_bound_volume(key)
             .map_err(|e| format!("{e:?}"))?
             .bbox;
-        let extent = |axis: usize| bounds[1][axis] - bounds[0][axis];
-        let volume = (extent(0) * extent(1)) * extent(2);
+        let volume = crate::box_new_actor::box_init_volume(bounds);
         self.world
             .init_box_volume(actor, volume)
             .map_err(|e| format!("{e:?}"))
@@ -425,9 +430,11 @@ impl MissionActorLoader {
                         }
                         if admitted && kind == 35 {
                             // Original C_box_new::Init tail after the base
-                            // init: the six words from the frame hierarchy
-                            // volume. Unresolvable bounds fail closed like a
-                            // refused base init.
+                            // init: C_PhThing::Init's matrices and
+                            // DebustizeFrame, then the box defaults and the
+                            // weight from the frame hierarchy volume.
+                            // Unresolvable bounds fail closed like a refused
+                            // base init.
                             admitted = self.link_box_actor(actor, frame, arena)?;
                         }
                         if admitted && kind == 34 {

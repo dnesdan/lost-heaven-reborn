@@ -537,11 +537,20 @@ class RewriteProgressTests(unittest.TestCase):
         # the base GameInit, program Init and collision nulling) and
         # retiered from differential to contract (bodies read and pinned,
         # not differentially compared): two verified fewer.
+        # +10 moving objects and boxes, all contract: g_collision DynInsert
+        # 0x1c36c0, DynErase 0x1c38b0 and DynUpdate 0x1c3ac0 over the
+        # session's gifCollision grid; C_PhThing's constructor 0x59e90, Init
+        # 0x59fd0, GameInit 0x5a120, InitWheel 0x5ed30 and InitBox 0x5ee90
+        # as typed state; C_box_new's constructor 0x1674f0 and GameInit
+        # 0x167650 (run by Init's ActorsGameInit). None was credited before.
+        # +2 C_box_new Init 0x167540 and LoadData 0x167730, contract: both
+        # run their whole bodies (Init's defaults-after-bounds order and its
+        # fail-closed bounds refusal are disclosed in the evidence).
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 309 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 309)
-        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 309,
+        self.assertEqual(game["ported"], 149 + 1034 + 12 + 3 - 2 - 309,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2,
                          "differential-tier stubs no longer count as verified")

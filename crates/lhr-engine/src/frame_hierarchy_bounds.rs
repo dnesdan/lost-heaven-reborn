@@ -59,6 +59,15 @@ fn sphere(volume: &mut MeshBoundVolume) -> Result<(), ModelError> {
     Ok(())
 }
 impl ModelArena {
+    /// Test access: the frame's hierarchy box, marked valid (flag 0x40) so
+    /// `GetHRBoundVolume` reads it as stored.
+    #[cfg(test)]
+    pub(crate) fn set_hr_bounds_for_test(&mut self, key: FrameKey, bbox: [[f32; 3]; 2]) {
+        let index = self.frame_index(key).unwrap();
+        self.frames[index].hr_bounds.bbox = bbox;
+        self.frames[index].hr_bounds_error = None;
+        self.graph.projected_state_mut(key).unwrap().flags |= 0x40;
+    }
     /// Raw stored projection, including an interrupted prefix. This is suitable
     /// for native memory diagnostics; call the getter below for usable bounds.
     pub fn hierarchy_bounds_snapshot(&self, key: FrameKey) -> Result<MeshBoundVolume, ModelError> {

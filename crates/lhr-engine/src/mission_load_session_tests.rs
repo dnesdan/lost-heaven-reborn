@@ -1831,8 +1831,8 @@ fn box_kind_consumes_flag_payload_and_advances_cursor() {
     assert_eq!(world.state(actor).unwrap().word_10, 35);
     // LoadData overwrote the Init 0x38c byte with the payload value; the
     // payload density survives the trailing clamp.
-    assert_eq!(world.box_new(actor).unwrap().bytes()[0x38c], 0x11);
-    assert_eq!(world.box_new(actor).unwrap().density_word(), 40.0);
+    assert_eq!(world.box_new(actor).unwrap().is_box, 0x11);
+    assert_eq!(world.box_new(actor).unwrap().weight, 40.0);
     discard(&mut session);
 }
 #[test]

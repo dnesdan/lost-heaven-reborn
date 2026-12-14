@@ -204,6 +204,31 @@ nothing: the holes and scratches are not cleared, no `GameInit` runs and no
 progress is presented. The presents and the terminal disposal are as in the
 previous run.
 
+A third December 14, 2026 rerun, after `C_box_new::GameInit` was ported,
+stops at the same check with `C_box_new` (286, the first at actor 131) now
+listed as owned beside the 75 detectors: 361 of the 419 actors. The 8
+classes still unowned refuse the step before any effect, so no box
+`GameInit` ran on this data. The ported body (`InitBox` or `InitWheel`,
+then `C_PhThing::GameInit`) puts the thing's collision into the session's
+moving-object grid (`DynInsert`, `DynUpdate`) and creates its sound frame
+through the session driver, linked to the primary sector; the session tests
+run it for boxes and detectors together. A census before the disposal,
+labelled as a prediction because `ActorsGameInit` was not entered, reads
+the boxes as loaded through the same validated hierarchy box `GameInit`
+reads: all 286 would be boxes (no wheels), all read `LoadData` variant 2,
+282 name a hit sound and 282 a material, InitBox would take the cubic
+inertia arm for 165, the longest-y arm for 35 and the longest-z arm for 86,
+every sphere radius would be a square root, and the positions would fall
+in 144 grid cells with none clamped at an edge. No box lacks a frame or
+has a dead one, no bounds read fails, and one cached hierarchy box was
+stale (its validity flag clear) and was refreshed by the read. Since this
+port `C_box_new::Init` also runs `C_PhThing::Init` (the matrices and
+`DebustizeFrame`) at load. Terminal disposal leaves no owner; the owner
+counts now include the grid's objects. A host step that releases a box's
+sound frame and erases its grid entry before the actors are deleted stands
+in for `C_PhThing::GameDone`, which native `Done` never reaches after an
+interrupted `Init`; on this data it had nothing to release.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -235,12 +260,22 @@ effect, as for Freeride: MISE01's 32 detectors are owned, its other 10
 classes are not (`C_railway` 27 from actor 0, `C_entity` 5, `C_player` 1,
 `C_car` 2, `C_bridge` 2, `C_pumper` 3, `C_traffic_car` 1,
 `C_traffic_generator` 3, `C_door` 1, `C_box_new` 216). When the whole list
-is owned, as in the session tests with detectors only, the step clears the
+is owned, as in the session tests with boxes and detectors, the step clears the
 holes and scratches (with `intern_load` set), runs each actor's `GameInit`
 and presents `_show_progress_(i * step + 0.1)` every `every` actors, where
 `step` is `0.6 / size` and `every` is `size / 20` above 20 actors, else
 the size: one present for up to 20 actors, one per actor from 21 to 39,
-and 20 to 29 above that.
+and 20 to 29 above that. A third December 14, 2026 rerun, after
+`C_box_new::GameInit` was ported, lists `C_box_new` (216 from actor 77) as
+owned with the 32 detectors, 248 of the 293 actors; the other 9 classes
+still refuse the step before any effect, so no box `GameInit` ran. Its box
+census is a prediction from the data as loaded: 216 boxes and no wheels,
+all `LoadData` variant 2, all 216 with a hit sound and a material,
+predicted inertia arms cubic 136, longest-y 5 and longest-z 75,
+square-root sphere radii only, 102 grid cells and no clamped position; no
+frameless box, dead frame, failed or stale bounds read. Terminal disposal
+leaves no owner, with zero grid objects; the host `PhThingRelease` step had
+nothing to release.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

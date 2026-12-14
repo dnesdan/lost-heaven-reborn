@@ -73,7 +73,10 @@ pub enum InitStep {
     /// `_show_progress_(i * step + 0.1)` every `every` actors. A host check
     /// with no effect runs first (native Init has none): it refuses unless
     /// every actor's class `GameInit` is owned, and refuses an `ACTOR_CAR`
-    /// while `CalmVehicle` is not.
+    /// while `CalmVehicle` is not. Owned: `C_actor`'s, `C_detector`'s and
+    /// `C_box_new`'s (InitBox or InitWheel, then `C_PhThing::GameInit`'s
+    /// grid insert into the session's `gifCollision` and its sound frame
+    /// from the session driver).
     ActorsGameInit,
     /// Active/inactive/dead list rebuild + `ChangeActState`.
     ActorLists,
@@ -323,7 +326,8 @@ where
 /// player, `camera_human`, the game's `C_don_ocas`, the pedestrian
 /// statics' `SetVisible(true)` and `ClearElements` and each door's
 /// `ResetLinks`, then `ActorsGameInit` once its no-effect preflight finds
-/// every mission actor's class `GameInit` owned (only `C_detector`'s is):
+/// every mission actor's class `GameInit` owned (`C_actor`'s,
+/// `C_detector`'s and `C_box_new`'s are):
 /// the `intern_load` holes/scratches clears, each actor's `GameInit` in list
 /// order and the progress marks (presented like `PlayerNavi`'s); an unowned
 /// class refuses the whole step before any effect, naming every class.

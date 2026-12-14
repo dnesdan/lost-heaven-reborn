@@ -27,11 +27,16 @@
 //! suppressed by a defect further on. The structural audit reader
 //! (`lhr_assets::klz`) is a separate host intake and is not consulted here.
 //!
-//! Dynamic objects are not inserted into this owner: `DynInsert`/`DynErase`
-//! run over the vehicle-memory backend in `dynamic_collision_manager`. The
-//! free and pending cell lists of this owner are therefore always empty and
-//! their native clears are vacuous here. No query is connected yet.
+//! The moving objects' cells, the free cells and the cells to check are the
+//! [`dynamic`] part of this owner (`DynInsert`, `DynErase`, `DynUpdate`).
+//! The byte-address copies in `dynamic_collision_manager` run over the
+//! vehicle-memory backend and are a separate owner. No query is connected
+//! yet.
 #![forbid(unsafe_code)]
+
+#[path = "game_collision_dynamic.rs"]
+pub mod dynamic;
+pub use dynamic::*;
 
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
 
@@ -325,6 +330,9 @@ pub enum LoadCollisionError<E> {
     },
     /// The moving objects' grid dimensions are outside the host domain.
     DynamicGrid,
+    /// A load over a grid whose cells still list objects (host refusal, no
+    /// effect; see [`GameCollision::delete_colls_level`]).
+    DynamicObjectsPresent(usize),
 }
 
 /// The grid header of the level (tCollisionLevel +0x0..+0x24), read from the
@@ -562,8 +570,9 @@ impl CollisionLevel {
     }
 }
 
-/// The moving objects' grid (S_dyn_grid, g_colls.h:131-140). Every cell is
-/// null at load; this owner admits no dynamic objects.
+/// The moving objects' grid (S_dyn_grid, mafia-re c894500
+/// game/collision/g_colls.h:186-193). Every cell is
+/// null at load; the cells are [`dynamic`]'s.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicCollisionGrid {
     pub min_x: f32,
@@ -579,6 +588,8 @@ pub struct DynamicCollisionGrid {
 pub struct GameCollisionCounts {
     pub levels: usize,
     pub dynamic_grids: usize,
+    /// Objects listed in the grid's cells.
+    pub dynamic_objects: usize,
 }
 
 /// Visible progress of the last `LoadCollision`, for diagnostics.
@@ -703,6 +714,8 @@ pub struct GameCollision {
     level: Option<CollisionLevel>,
     level_size: u32,
     dyn_grid: Option<DynamicCollisionGrid>,
+    /// The grid's cells and cell lists; present exactly with `dyn_grid`.
+    dyn_cells: Option<DynamicCells>,
     loaded_level: bool,
     progress: LoadCollisionProgress,
 }
@@ -738,6 +751,7 @@ impl GameCollision {
         GameCollisionCounts {
             levels: usize::from(self.level.is_some()),
             dynamic_grids: usize::from(self.dyn_grid.is_some()),
+            dynamic_objects: self.dynamic_entry_count(),
         }
     }
 
@@ -745,17 +759,33 @@ impl GameCollision {
     /// table freed, then the dynamic grid with its cells, and only in that
     /// arm the free and pending lists emptied. `level_size`, `step_actor` and
     /// `LoadedLevel` are left as they are.
-    pub fn delete_colls_level(&mut self) {
+    ///
+    /// Refused with no effect while a cell lists an object (a host refusal;
+    /// native code has none): natively this frees the slot array but not
+    /// the cells, which leak here and are freed only by `DynWipeOut`, so
+    /// the object's cell word would name a cell no grid holds (and, after
+    /// `GameDone`'s `DynWipeOut`, a freed one). Without objects the cells
+    /// are dropped with the grid.
+    pub fn delete_colls_level(&mut self) -> Result<(), DynamicCollisionError> {
+        let objects = self.dynamic_entry_count();
+        if objects != 0 {
+            return Err(DynamicCollisionError::ObjectsRemain(objects));
+        }
         self.level = None;
-        // The free/pending clears of the native arm are vacuous here.
         self.dyn_grid = None;
+        self.dyn_cells = None;
+        Ok(())
     }
 
-    /// `C_game::Done`'s `gifCollision.GameDone()` (game.cpp:1379; GAME
-    /// 0x5d5900 is `DynWipeOut` then `DeleteCollsLevel`). `DynWipeOut` has
-    /// nothing to wipe on this owner, which never holds dynamic objects.
-    pub fn game_done(&mut self) {
-        self.delete_colls_level();
+    /// `C_game::Done`'s `gifCollision.GameDone()` (mafia-re c894500
+    /// game/mission/game.cpp:1379; GAME 0x5d5900 is `DynWipeOut` then
+    /// `DeleteCollsLevel`). `DynWipeOut` (0x5c3da0, mafia-re c894500
+    /// game/collision/g_c_glob.cpp:470-519, 86.37%) is not ported: with no
+    /// object listed it frees only
+    /// the cells, which the grid's deletion drops here; with objects listed
+    /// this refuses with no effect (their owners must erase them first).
+    pub fn game_done(&mut self) -> Result<(), DynamicCollisionError> {
+        self.delete_colls_level()
     }
 
     /// `g_collision::LoadCollision(name, dyn)`, GAME 0x5c2b70, in native
@@ -773,8 +803,15 @@ impl GameCollision {
         dynamic: bool,
         scene: &mut S,
     ) -> Result<LoadCollisionOutcome, LoadCollisionError<S::Error>> {
+        // Host refusal before any effect: the native deletion would leave
+        // listed objects naming freed cells.
+        let objects = self.dynamic_entry_count();
+        if objects != 0 {
+            return Err(LoadCollisionError::DynamicObjectsPresent(objects));
+        }
         self.step_actor = None;
-        self.delete_colls_level();
+        self.delete_colls_level()
+            .expect("no listed object, checked above");
         self.progress = LoadCollisionProgress::default();
         let fail = |stage| move |error| LoadCollisionError::Scene { stage, error };
         let Some(mut bytes) = scene
@@ -1031,7 +1068,9 @@ impl GameCollision {
 
         // 0x5c33d3..0x5c3548, only with `dyn`.
         if dynamic {
-            self.dyn_grid = Some(dynamic_grid(&grid).ok_or(LoadCollisionError::DynamicGrid)?);
+            let dynamic = dynamic_grid(&grid).ok_or(LoadCollisionError::DynamicGrid)?;
+            self.dyn_cells = Some(DynamicCells::new(&dynamic));
+            self.dyn_grid = Some(dynamic);
         }
         // 0x5c3554: GrantCoherence (GAME 0x5c2980), the classifier over each
         // cell's references in row-major order.

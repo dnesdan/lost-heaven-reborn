@@ -627,6 +627,29 @@ fn discard_interrupted_probe(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// The census of the mission's boxes (host diagnostics; see
+/// `lhr_engine::actor_world::BoxNewCensus`), labelled from how far
+/// `ActorsGameInit` got: before it the census predicts `GameInit` from the
+/// data as loaded.
+fn box_census_line(session: &mut MissionLoadSession) -> String {
+    let moment = match session.actors_game_init() {
+        None => "prediction from the data as loaded, ActorsGameInit not entered".to_string(),
+        Some(report) => format!(
+            "after ActorsGameInit {} with {} C_box_new::GameInit",
+            if report.completed {
+                "completed"
+            } else {
+                "stopped"
+            },
+            report.box_inits.len()
+        ),
+    };
+    match session.box_new_census() {
+        Some(census) => format!("C_box_new census ({moment}): {census:?}"),
+        None => "C_box_new census: no mission actors".into(),
+    }
+}
+
 fn runtime_release_line(
     release: &Result<lhr_engine::mission_load_session::InterruptedInitRuntimeRelease, String>,
 ) -> String {
@@ -874,6 +897,7 @@ pub(super) fn run_freeride_start(
             }
         }
     }
+    writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",
@@ -1481,6 +1505,7 @@ pub fn run(
     } else {
         Ok(())
     };
+    writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",

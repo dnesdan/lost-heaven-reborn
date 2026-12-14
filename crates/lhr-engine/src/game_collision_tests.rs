@@ -290,7 +290,8 @@ fn load_collision_installs_in_native_call_order() {
         owner.counts(),
         GameCollisionCounts {
             levels: 1,
-            dynamic_grids: 1
+            dynamic_grids: 1,
+            dynamic_objects: 0
         }
     );
     assert_eq!(
@@ -480,7 +481,8 @@ fn lod_lock_stop_keeps_the_published_level_and_bound_volumes() {
         owner.counts(),
         GameCollisionCounts {
             levels: 1,
-            dynamic_grids: 0
+            dynamic_grids: 0,
+            dynamic_objects: 0
         }
     );
     let level = owner.level().unwrap();
@@ -514,7 +516,8 @@ fn coherence_stop_keeps_the_dynamic_grid_and_earlier_classifications() {
         owner.counts(),
         GameCollisionCounts {
             levels: 1,
-            dynamic_grids: 1
+            dynamic_grids: 1,
+            dynamic_objects: 0
         }
     );
 }
@@ -677,18 +680,54 @@ fn dynamic_grid_truncates_raises_zero_to_one_and_rejects_negative_counts() {
 #[test]
 fn delete_and_game_done_free_level_and_grid_only() {
     let mut owner = GameCollision::default();
-    owner.delete_colls_level();
+    owner.delete_colls_level().unwrap();
     assert_eq!(owner.counts(), GameCollisionCounts::default());
     owner
         .load_collision("x", true, &mut Scene::with(fixture(2.0)))
         .unwrap();
     let level_size = owner.level_size();
     owner.set_step_actor(Some(ActorReferenceId::from_existing(2)));
-    owner.game_done();
+    owner.game_done().unwrap();
     assert_eq!(owner.counts(), GameCollisionCounts::default());
     assert_eq!(owner.level_size(), level_size);
     assert_eq!(owner.step_actor(), Some(ActorReferenceId::from_existing(2)));
     assert!(owner.loaded_level());
-    owner.delete_colls_level();
+    owner.delete_colls_level().unwrap();
     assert_eq!(owner.counts(), GameCollisionCounts::default());
+}
+
+#[test]
+fn listed_dynamic_objects_refuse_load_delete_and_game_done_with_no_effect() {
+    let mut owner = GameCollision::default();
+    let mut scene = Scene::with(fixture(2.0));
+    owner.load_collision("a", true, &mut scene).unwrap();
+    let mut object = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
+        actor: ActorReferenceId::from_existing(9),
+        slot: 0,
+    });
+    object.sphere_pos = [1.0, 0.0, 1.0];
+    owner.dyn_insert(&mut object).unwrap();
+    owner.set_step_actor(Some(ActorReferenceId::from_existing(3)));
+    let calls = scene.calls.len();
+    let counts = owner.counts();
+    assert_eq!(counts.dynamic_objects, 1);
+    assert_eq!(
+        owner.load_collision("b", true, &mut scene),
+        Err(LoadCollisionError::DynamicObjectsPresent(1))
+    );
+    assert_eq!(
+        owner.delete_colls_level(),
+        Err(DynamicCollisionError::ObjectsRemain(1))
+    );
+    assert_eq!(
+        owner.game_done(),
+        Err(DynamicCollisionError::ObjectsRemain(1))
+    );
+    // No effect: the level, the grid, its object, step_actor and the scene.
+    assert_eq!(owner.counts(), counts);
+    assert_eq!(owner.step_actor(), Some(ActorReferenceId::from_existing(3)));
+    assert_eq!(scene.calls.len(), calls);
+    owner.dyn_erase(&mut object).unwrap();
+    owner.load_collision("b", true, &mut scene).unwrap();
+    assert_eq!(owner.counts().dynamic_objects, 0);
 }

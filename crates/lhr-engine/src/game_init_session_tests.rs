@@ -1,7 +1,7 @@
 //! Production `Init` prefix over live session owners with fake backends.
 //! Pins native order, unavailable-dependency prefixes and the preserved
-//! scalar prefix; actor `GameInit` runs only over detector-only lists, and
-//! scripts and rendering never run.
+//! scalar prefix; actor `GameInit` runs over lists of detectors and boxes
+//! only, and scripts and rendering never run.
 use super::*;
 use crate::game_init_car_tables::{CarTablesOperation, CarTablesOutcome, GameInitCarTablesState};
 use crate::mission_load_session::MissionLoadSession;
@@ -2490,6 +2490,595 @@ fn base_game_init_follows_the_actor_type_arms() {
     arena.release(stand).unwrap();
     arena.release(child).unwrap();
     release_test_sector(arena, second, &[parked_frame, high_frame]);
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// `C_box_new::Init`'s tail and `LoadData` (variant 0) as the scene2 load
+/// runs them, over a dummy frame at `pos` looking along `dir` under `parent`
+/// whose hierarchy box is `bbox`, owned by the box (its destructor releases
+/// it).
+fn give_box_frame(
+    session: &mut MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+    parent: crate::frame_transform::FrameKey,
+    (pos, dir): ([f32; 3], [f32; 3]),
+    bbox: [[f32; 3]; 2],
+    data: (u8, [f32; 5]),
+) -> crate::frame_transform::FrameKey {
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let key = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(key, pos).unwrap();
+    arena.set_frame_direction(key, dir, 0.0).unwrap();
+    arena.graph.link_to(key, Some(parent)).unwrap();
+    arena.set_hr_bounds_for_test(key, bbox);
+    let world = &mut content.actors.world;
+    let state = world.base_state_mut_for_test(actor);
+    state.frame = Some(arena.lookup_reference(key));
+    state.release_frame = 1;
+    world.ph_thing_init(arena, actor).unwrap();
+    world
+        .init_box_volume(actor, crate::box_new_actor::box_init_volume(bbox))
+        .unwrap();
+    let mut payload = vec![0u8, data.0];
+    for value in data.1 {
+        payload.extend(value.to_le_bytes());
+    }
+    let mut reader = crate::human_actor::ActorDataReader::new(&payload);
+    assert_eq!(world.load_box_new_data(actor, &mut reader), Ok(22));
+    key
+}
+
+fn box_test_grid() -> crate::game_collision::DynamicCollisionGrid {
+    crate::game_collision::DynamicCollisionGrid {
+        min_x: -100.0,
+        min_z: -100.0,
+        cell_size_x: 10.0,
+        cell_size_z: 10.0,
+        width: 20,
+        height: 20,
+    }
+}
+
+#[test]
+fn actors_game_init_runs_boxes_and_detectors_and_disposal_empties_the_grid() {
+    use crate::actor_world::{ACTSTATE_INACTIVE, ACTSTATE_NONE};
+    use crate::game_collision::DynamicCollisionMatrix;
+    use crate::ph_thing_state::{
+        BoxInertiaArm, PhThingSound, SphereRadiusArm, PHTHING_BOX, PHTHING_WHEEL,
+    };
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let first = content.create_mission_actor_for_test(35);
+    let detector = content.create_mission_actor_for_test(5);
+    let wheel = content.create_mission_actor_for_test(35);
+    let carrier = content.create_mission_actor_for_test(5);
+    let nested = content.create_mission_actor_for_test(35);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+    let bbox = [[-0.5, 0.0, -0.25], [0.5, 0.8, 0.25]];
+    // The first box looks along +x (its x axis turns to -z) and its box is
+    // off its origin on every axis with all six corner coordinates
+    // distinct, so its centre goes through the rotation and its points tell
+    // the axes apart.
+    let first_bbox = [[0.0, -0.25, -0.5], [1.0, 0.75, 0.25]];
+    let first_frame = give_box_frame(
+        &mut session,
+        first,
+        primary,
+        ([10.0, 1.0, 20.0], [1.0, 0.0, 0.0]),
+        first_bbox,
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    give_box_frame(
+        &mut session,
+        wheel,
+        primary,
+        ([-35.0, 0.0, 45.0], [0.0, 0.0, 1.0]),
+        bbox,
+        (0, [0.4, 0.2, 15.0, 0.5, 0.01]),
+    );
+    // The nested box's frame is under the carrier detector's frame, so its
+    // local position (5, 0, 5) is not its world one (55, 0, -25).
+    let carrier_frame =
+        give_actor_frame(&mut session, carrier, [50.0, 0.0, -30.0], [0.0, 0.0, 1.0]);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.link_to(carrier_frame, Some(primary)).unwrap();
+    give_box_frame(
+        &mut session,
+        nested,
+        carrier_frame,
+        ([5.0, 0.0, 5.0], [0.0, 0.0, 1.0]),
+        bbox,
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    // The wheel starts in ACTSTATE_NONE: InitWheel's SetActState leaves it,
+    // C_actor::GameInit stores ACTIVE, the tail's SetActState stores
+    // INACTIVE. A tail run before the base would leave it ACTIVE.
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    world.base_state_mut_for_test(wheel).state_1c = ACTSTATE_NONE;
+    world.base_state_mut_for_test(nested).state_1c = ACTSTATE_INACTIVE;
+    assert_eq!(session.collision().dynamic_entry_count(), 0);
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()));
+    let report = session.actors_game_init().unwrap().clone();
+    let matrix = {
+        let (_, arena) = session.content_and_arena_mut_for_test();
+        arena.world_matrix(first_frame).unwrap()
+    };
+    let census = |class: &str, count, first| crate::mission_load_session::ActorClassCensus {
+        class: class.into(),
+        count,
+        first,
+        owned: true,
+    };
+    assert_eq!(
+        report.census,
+        vec![census("C_box_new", 3, 0), census("C_detector", 2, 1)]
+    );
+    assert_eq!(
+        report
+            .game_inits
+            .iter()
+            .map(|(actor, _)| *actor)
+            .collect::<Vec<_>>(),
+        vec![first, detector, wheel, carrier, nested]
+    );
+    let arms: Vec<_> = report
+        .box_inits
+        .iter()
+        .map(|(actor, chosen)| (*actor, chosen.inertia, chosen.sphere))
+        .collect();
+    assert_eq!(
+        arms,
+        vec![
+            (first, Some(BoxInertiaArm::Cubic), SphereRadiusArm::Sqrt),
+            (wheel, None, SphereRadiusArm::Sqrt),
+            (nested, Some(BoxInertiaArm::Cubic), SphereRadiusArm::Sqrt)
+        ]
+    );
+    // The boxes' SetActState raised the game flag.
+    assert!(session.game_state().act_state_changed());
+    let collision = session.collision();
+    assert_eq!(collision.dynamic_entry_count(), 3);
+    let arena = session.arena();
+    let world = &session.loader().unwrap().content.actors.world;
+    let cell_of = |actor| {
+        let cell = collision
+            .dynamic_cell(&world.box_new(actor).unwrap().thing.coll)
+            .unwrap();
+        (cell.x, cell.y)
+    };
+    assert_eq!(cell_of(first), (11, 12));
+    assert_eq!(cell_of(wheel), (6, 14));
+    // The world position places the nested box, not the local one, which
+    // C_actor::GameInit's GetPos left in `pos` before the matrices.
+    assert_eq!(cell_of(nested), (15, 7));
+    // Every object went into its own new cell: none was freed or queued.
+    assert_eq!(collision.dynamic_cell_lists(), (0, 0));
+    // The sphere radii from the larger corner: sqrt(1.625) for the first
+    // box's (1, .75, .25), sqrt(.9525) for the others' (.5, .8, .25).
+    for (actor, pos, thing_type, bbox, radius) in [
+        (
+            first,
+            [10.0, 1.0, 20.0],
+            PHTHING_BOX,
+            first_bbox,
+            0x3fa3_2b2b,
+        ),
+        (wheel, [-35.0, 0.0, 45.0], PHTHING_WHEEL, bbox, 0x3f79_d896),
+        (nested, [55.0, 0.0, -25.0], PHTHING_BOX, bbox, 0x3f79_d896),
+    ] {
+        let state = world.state(actor).unwrap();
+        assert_eq!(state.act_state(), ACTSTATE_INACTIVE, "{actor:?}");
+        assert_eq!(state.pos(), pos);
+        let bx = world.box_new(actor).unwrap();
+        let thing = &bx.thing;
+        assert_eq!(thing.thing_type, thing_type);
+        assert_eq!(bx.hit, 0);
+        assert_eq!(thing.gravity_force[1], -bx.weight * 10.0);
+        assert_eq!(thing.coll.sphere_pos, pos);
+        assert_eq!(thing.coll.bbox, bbox);
+        assert_eq!(thing.coll.sphere_radius.to_bits(), radius, "{actor:?}");
+        let frame = world.state(actor).unwrap().frame;
+        assert!(frame.is_some());
+        assert_eq!(thing.coll.frame, frame);
+        assert_eq!(
+            thing.coll.matrix,
+            Some(DynamicCollisionMatrix::PhThingMatrix(actor))
+        );
+        assert_eq!(
+            thing.coll.inv_matrix,
+            Some(DynamicCollisionMatrix::PhThingInvMatrix(actor))
+        );
+        assert_eq!(thing.coll.owner, Some(actor));
+        assert_eq!(thing.coll.kind, crate::game_collision::DYNCOLL_OBB);
+        assert_eq!(thing.coll.flags, crate::game_collision::DYNCOLLF_PHTHING);
+        assert_eq!(thing.rest_pos, pos);
+        assert_eq!(thing.rest_limit.to_bits(), 0x3f19_999a);
+        assert_eq!((thing.time_scale, thing.wake_resets_rest), (1.0, 1));
+        let PhThingSound::Frame(sound) = thing.sound else {
+            panic!("GameInit creates the hit sound's frame");
+        };
+        let sound = crate::frame_transform::FrameKey(sound.identity());
+        assert_eq!(arena.links(sound).unwrap().parent, Some(primary));
+        assert_eq!(arena.frame_local_position(sound).unwrap(), [0.0; 3]);
+    }
+    // The rotated box: its matrices are the frame's world matrix, its
+    // inverse and both without the translation, its axes the rows, and its
+    // centre its box's middle (0.5, 0.25, -0.125) through the matrix.
+    let thing = &world.box_new(first).unwrap().thing;
+    let row = |r: usize| -> [f32; 3] { matrix.elements[4 * r..4 * r + 3].try_into().unwrap() };
+    assert_eq!(
+        thing.matrix.elements.map(f32::to_bits),
+        matrix.elements.map(f32::to_bits)
+    );
+    assert_eq!(
+        thing.inv_matrix.elements.map(f32::to_bits),
+        matrix.inverse().unwrap().0.elements.map(f32::to_bits)
+    );
+    assert_eq!(thing.rot_matrix.elements[12..15], [0.0; 3]);
+    assert_eq!(thing.inv_rot_matrix.elements[12..15], [0.0; 3]);
+    assert_eq!(thing.dir_x.map(f32::to_bits), row(0).map(f32::to_bits));
+    assert_eq!(thing.dir_y.map(f32::to_bits), row(1).map(f32::to_bits));
+    assert_eq!(
+        world.state(first).unwrap().dir().map(f32::to_bits),
+        row(2).map(f32::to_bits)
+    );
+    assert!((row(0)[2] + 1.0).abs() < 1e-6 && (row(2)[0] - 1.0).abs() < 1e-6);
+    // The matrix is a rotation, not symmetric: the inverse is its
+    // transpose, so the stored inverse differs from the matrix.
+    assert_ne!(
+        thing.matrix.elements.map(f32::to_bits),
+        thing.inv_matrix.elements.map(f32::to_bits)
+    );
+    assert_eq!(thing.center_offset, [0.5, 0.25, -0.125]);
+    assert_eq!(
+        thing.center.map(f32::to_bits),
+        matrix
+            .transform_point([0.5, 0.25, -0.125])
+            .map(f32::to_bits)
+    );
+    // The fourteen points: the eight corners, then the six face centres
+    // (the z faces, the y faces, the x faces).
+    let ([x0, y0, z0], [x1, y1, z1]) = (first_bbox[0], first_bbox[1]);
+    let (mx, my, mz) = (0.5, 0.25, -0.125);
+    assert_eq!(
+        thing.box_points,
+        [
+            [x0, y0, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y0, z0],
+            [x1, y1, z1],
+            [x0, y1, z0],
+            [x0, y1, z1],
+            [x1, y1, z0],
+            [mx, my, z0],
+            [mx, my, z1],
+            [mx, y0, mz],
+            [mx, y1, mz],
+            [x0, my, mz],
+            [x1, my, mz],
+        ]
+    );
+    for (axis, expected) in [9.875f32, 1.25, 19.5].into_iter().enumerate() {
+        assert!(
+            (thing.center[axis] - expected).abs() < 1e-5,
+            "{:?}",
+            thing.center
+        );
+    }
+    assert_eq!(thing.inv_inertia.map(f32::to_bits), [0x3e24_6032; 3]);
+    assert_eq!(
+        world
+            .box_new(wheel)
+            .unwrap()
+            .thing
+            .inv_inertia
+            .map(f32::to_bits),
+        [0x3f55_5555; 3]
+    );
+    let counts = session.owned_counts().unwrap();
+    assert_eq!(counts.collision_dynamic_objects, 3);
+    assert_eq!(counts.driver_sound_frames, 3);
+    discard_with_program_runtimes(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn actors_game_init_refuses_a_frameless_box_with_no_effect() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let detector = content.create_mission_actor_for_test(5);
+    let frameless = content.create_mission_actor_for_test(35);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    let before = session
+        .loader()
+        .unwrap()
+        .content
+        .actors
+        .world
+        .box_new(frameless)
+        .unwrap()
+        .clone();
+    let expected = "mission actor 1: C_PhThing: no frame (natively dereferenced)";
+    for _ in 0..2 {
+        let (result, presents) = presented_actors_game_init(&mut session);
+        assert_eq!(result, Err(expected.to_string()));
+        assert_eq!(presents, 0);
+        assert!(!session.game_state().act_state_changed());
+        assert!(!detector_runtime_started(&session, detector));
+        let world = &session.loader().unwrap().content.actors.world;
+        assert_eq!(world.box_new(frameless).unwrap(), &before);
+        assert_eq!(session.collision().dynamic_entry_count(), 0);
+        assert_eq!(session.actors_game_init(), None);
+    }
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn a_box_stopped_at_its_sound_frame_keeps_its_grid_entry_until_the_host_release() {
+    use crate::ph_thing_state::PhThingSound;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let actor = content.create_mission_actor_for_test(35);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+    give_box_frame(
+        &mut session,
+        actor,
+        primary,
+        ([10.0, 1.0, 20.0], [0.0, 0.0, 1.0]),
+        [[-0.5, 0.0, -0.25], [0.5, 0.8, 0.25]],
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    let mut collision = crate::game_collision::GameCollision::default();
+    collision.install_dynamic_grid_for_test(box_test_grid());
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    world.base_state_mut_for_test(actor).state_1c = crate::actor_world::ACTSTATE_ACTIVE;
+    // Non-zero bytes in every member the stop must not reach, so an
+    // unwritten member is told apart from one GameInit cleared or set.
+    {
+        let thing = &mut world.box_new_mut_for_test(actor).thing;
+        thing.sound = PhThingSound::Unwritten(0xa5a5_a5a5);
+        thing.contact_materials = [0x5a; crate::ph_thing_state::PHTHING_BOX_POINTS];
+        thing.hit_index = 7;
+        thing.hit_impulse = 3.5;
+        thing.hit_sound_time = 9;
+        thing.time_scale = 0.25;
+        thing.wake_resets_rest = 0xa5;
+        world.box_new_mut_for_test(actor).hit = 0x5a;
+    }
+    let seeded = world.box_new(actor).unwrap().thing.clone();
+    let mut changed = false;
+    let error = world
+        .box_new_game_init(
+            arena,
+            scene,
+            actor,
+            &mut collision,
+            &mut |_| Err("sound driver refused".into()),
+            &mut changed,
+        )
+        .unwrap_err();
+    assert!(error.contains("CreateFrame(FRAME_SOUND)"), "{error}");
+    // The effects before the stop stay: InitBox's SetActState, the grid
+    // entry; no sound frame and no tail SetActState.
+    assert!(changed);
+    assert_eq!(collision.dynamic_entry_count(), 1);
+    let bx = world.box_new(actor).unwrap();
+    assert!(bx.thing.coll.in_cell());
+    // C_box_new::GameInit's `hit = 0` after C_PhThing::GameInit is not
+    // reached either.
+    assert_eq!(bx.hit, 0x5a);
+    let thing = &bx.thing;
+    assert_eq!(thing.sound, PhThingSound::Unwritten(0xa5a5_a5a5));
+    assert_eq!(thing.contact_materials, seeded.contact_materials);
+    assert_eq!(
+        (
+            thing.hit_index,
+            thing.hit_impulse,
+            thing.hit_sound_time,
+            thing.time_scale,
+            thing.wake_resets_rest
+        ),
+        (
+            seeded.hit_index,
+            seeded.hit_impulse,
+            seeded.hit_sound_time,
+            seeded.time_scale,
+            seeded.wake_resets_rest
+        )
+    );
+    assert_eq!(
+        world.state(actor).unwrap().act_state(),
+        crate::actor_world::ACTSTATE_ACTIVE
+    );
+    // A second GameInit over it is refused with no effect.
+    assert!(world.box_new_game_init_admission(arena, actor).is_err());
+    assert_eq!(world.ph_things_holding_game_init_state(), vec![actor]);
+    assert_eq!(
+        world.release_ph_thing_game_init(arena, &mut collision, actor),
+        Ok(true)
+    );
+    assert_eq!(collision.dynamic_entry_count(), 0);
+    collision.game_done().unwrap();
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn a_box_listed_in_a_foreign_grid_stops_disposal_at_the_ph_thing_release() {
+    use crate::mission_load_session::{
+        MissionDiscardCallError, MissionDiscardCause, MissionDiscardFailure, MissionDiscardPhase,
+    };
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let actor = content.create_mission_actor_for_test(35);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+    give_box_frame(
+        &mut session,
+        actor,
+        primary,
+        ([10.0, 1.0, 20.0], [0.0, 0.0, 1.0]),
+        [[-0.5, 0.0, -0.25], [0.5, 0.8, 0.25]],
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    // The box's GameInit runs over another grid owner and stops at its
+    // sound frame, so its object is listed in a grid the session does not
+    // own.
+    let mut foreign = crate::game_collision::GameCollision::default();
+    foreign.install_dynamic_grid_for_test(box_test_grid());
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    let mut changed = false;
+    world
+        .box_new_game_init(
+            arena,
+            scene,
+            actor,
+            &mut foreign,
+            &mut |_| Err("sound driver refused".into()),
+            &mut changed,
+        )
+        .unwrap_err();
+    assert_eq!(
+        session.discard_terminal(),
+        Err(MissionDiscardCallError::Stopped)
+    );
+    let Some(MissionDiscardFailure {
+        phase: MissionDiscardPhase::PhThingRelease,
+        cause: MissionDiscardCause::PhThingRelease(error),
+    }) = session.discard_failure()
+    else {
+        panic!("{:?}", session.discard_failure());
+    };
+    assert!(error.starts_with("DynErase: ForeignCell"), "{error}");
+    // The box and its foreign entry stay.
+    assert_eq!(foreign.dynamic_entry_count(), 1);
+    let world = &session.loader().unwrap().content.actors.world;
+    assert_eq!(world.ph_things_holding_game_init_state(), vec![actor]);
+}
+
+#[test]
+fn an_object_no_box_owns_stops_disposal_at_the_collision_game_done() {
+    use crate::game_collision::{
+        DynamicCollisionError, DynamicCollisionKey, DynamicCollisionObject,
+    };
+    use crate::mission_load_session::{
+        MissionDiscardCallError, MissionDiscardCause, MissionDiscardFailure, MissionDiscardPhase,
+    };
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let actor = content.create_mission_actor_for_test(5);
+    let collision = session.collision_mut_for_test();
+    collision.install_dynamic_grid_for_test(box_test_grid());
+    let mut stray = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 });
+    collision.dyn_insert(&mut stray).unwrap();
+    assert_eq!(
+        session.discard_terminal(),
+        Err(MissionDiscardCallError::Stopped)
+    );
+    assert!(matches!(
+        session.discard_failure(),
+        Some(MissionDiscardFailure {
+            phase: MissionDiscardPhase::Collision,
+            cause: MissionDiscardCause::Collision(DynamicCollisionError::ObjectsRemain(1)),
+        })
+    ));
+    assert_eq!(session.collision().dynamic_entry_count(), 1);
+    assert!(session.collision().dynamic_grid().is_some());
+}
+
+#[test]
+fn the_box_census_reads_the_validated_bounds_and_counts_frameless_and_stale_boxes() {
+    use crate::ph_thing_state::{BoxInertiaArm, SphereRadiusArm};
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let near = content.create_mission_actor_for_test(35);
+    let far = content.create_mission_actor_for_test(35);
+    content.create_mission_actor_for_test(35);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+    let bbox = [[-0.5, 0.0, -0.25], [0.5, 0.8, 0.25]];
+    give_box_frame(
+        &mut session,
+        near,
+        primary,
+        ([10.0, 1.0, 20.0], [0.0, 0.0, 1.0]),
+        bbox,
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    // Past the grid's last column: the unsigned clamp moves it there. Its
+    // cached box is marked stale, so the census refreshes it from the
+    // (empty) hierarchy, which keeps the constructor's inverted box.
+    let far_frame = give_box_frame(
+        &mut session,
+        far,
+        primary,
+        ([500.0, 0.0, 20.0], [0.0, 0.0, 1.0]),
+        bbox,
+        (1, [1.0, 1.0, 20.0, 0.5, 0.01]),
+    );
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.projected_state_mut(far_frame).unwrap().flags &= !0x40;
+    assert_eq!(session.actors_game_init(), None);
+    let census = session.box_new_census().unwrap();
+    // The frameless one has no LoadData, so its `is_box` stays 0 (a wheel).
+    assert_eq!(
+        (census.boxes, census.wheels, census.is_box_not_one),
+        (2, 1, 0)
+    );
+    assert_eq!(
+        (census.frameless, census.dead_frame, census.bounds_error),
+        (1, 0, 0)
+    );
+    assert_eq!(census.stale_bounds, 1);
+    assert_eq!((census.grid_cells, census.clamped_to_last_cell), (3, 1));
+    assert_eq!(census.holding_game_init_state, 0);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let refreshed = arena.hierarchy_bounds_snapshot(far_frame).unwrap().bbox;
+    assert_ne!(refreshed, bbox);
+    assert_eq!(
+        census.inverted_bbox,
+        usize::from(refreshed[0][0] > refreshed[1][0])
+    );
+    assert_eq!(census.inertia.iter().map(|(_, n)| n).sum::<usize>(), 2);
+    assert!(census
+        .inertia
+        .iter()
+        .any(|&(arm, n)| arm == BoxInertiaArm::Cubic && n >= 1));
+    assert_eq!(census.sphere.iter().map(|(_, n)| n).sum::<usize>(), 2);
+    assert!(census
+        .sphere
+        .iter()
+        .any(|&(arm, n)| arm == SphereRadiusArm::Sqrt && n >= 1));
+    // A second census finds the refreshed box valid.
+    assert_eq!(session.box_new_census().unwrap().stale_bounds, 0);
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }

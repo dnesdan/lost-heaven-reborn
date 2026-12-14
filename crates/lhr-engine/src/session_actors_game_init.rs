@@ -24,7 +24,7 @@
 //! partial or reordered run would not be the native one; an unowned
 //! dependency refuses the whole step, which stays re-runnable.
 use super::MissionLoadSession;
-use crate::actor_world::{ActorSource, ActorVtable, ACTSTATE_ACTIVE};
+use crate::actor_world::{ActorSource, ActorVtable, BoxNewGameInitReport, ACTSTATE_ACTIVE};
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::script_scheduler::ActorReferenceId;
 
@@ -84,7 +84,7 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::Door => "C_door",
         ActorVtable::TrafficCar => "C_traffic_car",
         ActorVtable::Pumper => "C_pumper",
-        ActorVtable::BoxNew => "C_box_new",
+        ActorVtable::BoxNew => return ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
         ActorVtable::Human => "C_human",
         ActorVtable::Player => "C_player",
         ActorVtable::Entity => "C_entity",
@@ -108,6 +108,8 @@ enum ClassGameInit {
     Actor,
     /// GAME 0x432a00 `C_detector::GameInit`.
     Detector,
+    /// GAME 0x567650 `C_box_new::GameInit`.
+    BoxNew,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -133,6 +135,8 @@ pub struct ActorsGameInitReport {
     pub track_slots_cleared: bool,
     /// The actors in `GameInit` call order with their class.
     pub game_inits: Vec<(ActorReferenceId, String)>,
+    /// What each `C_box_new::GameInit` chose, in call order.
+    pub box_inits: Vec<(ActorReferenceId, BoxNewGameInitReport)>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -162,8 +166,11 @@ impl MissionLoadSession {
     /// not own (the error names the first and lists every class), an
     /// `ACTOR_CAR` (its `CalmVehicle` is unowned), and an owned actor its
     /// `GameInit` could not take (see
-    /// [`crate::actor_world::ActorWorld::base_game_init_admission`] and
-    /// [`crate::actor_world::ActorWorld::detector_game_init_admission`]).
+    /// [`crate::actor_world::ActorWorld::base_game_init_admission`],
+    /// [`crate::actor_world::ActorWorld::detector_game_init_admission`] and
+    /// [`crate::actor_world::ActorWorld::box_new_game_init_admission`]; a box
+    /// also needs the bound host sound backend its `CreateFrame(FRAME_SOUND)`
+    /// creates through and the Scene's primary sector).
     /// These checks are the host's; native `Init` has none.
     /// Once the preflight passes the step is entered and runs once; a later
     /// stop (an arena fault, a compile failure, an unpresented `Present`)
@@ -185,7 +192,7 @@ impl MissionLoadSession {
             .scene()
             .map_err(|error| format!("mission Scene owner: {error:?}"))?
             .ok_or("no mission Scene (act_mission->GetScene())")?;
-        let plan = self.actors_game_init_plan()?;
+        let plan = self.actors_game_init_plan(scene)?;
         self.actors_game_init_entered = true;
         let mut report = ActorsGameInitReport {
             census: plan.census,
@@ -202,7 +209,10 @@ impl MissionLoadSession {
     }
 
     /// The census and every owned actor's admission, with no effect.
-    fn actors_game_init_plan(&self) -> Result<ActorsGameInitPlan, String> {
+    fn actors_game_init_plan(
+        &self,
+        scene: crate::scene_ownership::SceneKey,
+    ) -> Result<ActorsGameInitPlan, String> {
         let content = &self
             .loader
             .as_ref()
@@ -278,6 +288,17 @@ impl MissionLoadSession {
                         .detector_game_init_admission(&self.arena, actor)
                         .map_err(|error| format!("mission actor {index}: {error}"))?
                 }
+                ClassGameInit::BoxNew => {
+                    world
+                        .box_new_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.host_sound_backend().map_err(|error| {
+                        format!("mission actor {index}: C_box_new::GameInit CreateFrame(FRAME_SOUND) needs the host sound backend: {error:?}")
+                    })?;
+                    self.arena.scene_primary_sector(scene).map_err(|error| {
+                        format!("mission actor {index}: C_PhThing::GameInit GetPrimarySector: {error:?}")
+                    })?;
+                }
             }
         }
         Ok(ActorsGameInitPlan { census })
@@ -350,6 +371,12 @@ impl MissionLoadSession {
                     Some(ClassGameInit::Detector) => self
                         .detector_game_init_in_session(scene, actor)
                         .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
+                    Some(ClassGameInit::BoxNew) => {
+                        let chosen = self
+                            .box_new_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.box_inits.push((actor, chosen));
+                    }
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -379,6 +406,46 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    /// `C_box_new::GameInit` (GAME 0x567650) over this session's actors,
+    /// arena, collision owner (`gifCollision`), driver (`CreateFrame`) and
+    /// `C_game` act-state flag. A sound-frame creation that fails after
+    /// making its frame releases that frame before the error returns.
+    fn box_new_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<BoxNewGameInitReport, String> {
+        let driver = &mut self.driver;
+        let resources = &self.resources;
+        let mut create_sound = |arena: &mut crate::model_loading::ModelArena| {
+            driver
+                .create_sound_frame(arena, resources, scene)
+                .map_err(|failure| {
+                    let mut detail = format!("{:?}", failure.error);
+                    if let Some(frame) = failure.frame {
+                        if let Err(error) = arena.release(frame.frame()) {
+                            detail.push_str(&format!("; releasing its frame: {error:?}"));
+                        }
+                    }
+                    detail
+                })
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors vanished during ActorsGameInit")?
+            .content
+            .actors
+            .world
+            .box_new_game_init(
+                &mut self.arena,
+                scene,
+                actor,
+                &mut self.collision,
+                &mut create_sound,
+                self.game_inline.act_state_changed_mut(),
+            )
+    }
+
     fn primary_actor_count(&self) -> Result<usize, String> {
         Ok(self
             .loader
@@ -396,9 +463,30 @@ impl MissionLoadSession {
         self.actors_game_init.as_ref()
     }
 
+    /// The census of the mission's boxes over the session's arena and
+    /// dynamic grid (host diagnostics; see
+    /// [`crate::actor_world::BoxNewCensus`]), or `None` without mission
+    /// actors. The hierarchy boxes are read through `GetHRBoundVolume`, which
+    /// refreshes a stale cached box in the arena as `GameInit` would.
+    pub fn box_new_census(&mut self) -> Option<crate::actor_world::BoxNewCensus> {
+        let loader = self.loader.as_ref()?;
+        Some(
+            loader
+                .content
+                .actors
+                .world
+                .box_new_census(&mut self.arena, self.collision.dynamic_grid()),
+        )
+    }
+
     /// The `C_mission` kept-active list.
     pub fn kept_active_actors(&self) -> &MissionKeptActiveActors {
         &self.kept_active_actors
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collision_mut_for_test(&mut self) -> &mut crate::game_collision::GameCollision {
+        &mut self.collision
     }
 
     #[cfg(test)]

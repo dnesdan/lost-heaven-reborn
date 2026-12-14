@@ -137,6 +137,7 @@ pub enum MissionLoadCallError {
 pub enum MissionDiscardPhase {
     NotStarted,
     LoadingMenus,
+    PhThingRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -230,6 +231,9 @@ pub struct MissionOwnedCounts {
     /// Session-owned `gifCollision`: installed level and dynamic grid.
     pub collision_levels: usize,
     pub collision_dynamic_grids: usize,
+    /// Objects listed in the dynamic grid's cells (`DynInsert`ed, not yet
+    /// `DynErase`d).
+    pub collision_dynamic_objects: usize,
     /// Session `C_effects`: emitters in use, static emitters and free pool
     /// entries (`Mission_Done`'s); the loaded table is not a mission owner.
     pub effects_mission_entries: usize,
@@ -287,6 +291,10 @@ pub enum MissionDiscardCause {
     RemainingOwners(Box<MissionOwnedCounts>),
     /// `DoneIntern`'s `shadow_temp` release stopped on a host fault.
     ShadowModels(String),
+    /// `gifCollision.GameDone()` refused: the grid still lists objects.
+    Collision(crate::game_collision::DynamicCollisionError),
+    /// The host release of the physical things' `GameInit` state stopped.
+    PhThingRelease(String),
 }
 
 #[derive(Debug)]
@@ -404,6 +412,7 @@ impl MissionOwnedCounts {
             base_model_sets: base_cache.map_or(0, |cache| cache.model_sets().len()),
             collision_levels: collision_counts.levels,
             collision_dynamic_grids: collision_counts.dynamic_grids,
+            collision_dynamic_objects: collision_counts.dynamic_objects,
             effects_mission_entries: effects.map_or(0, |owner| owner.live_mission_entries()),
             box_placements: game_lists.map_or(0, |lists| lists.boxes.len()),
             box_destinations: game_lists.map_or(0, |lists| lists.box_dests.len()),
@@ -3464,6 +3473,13 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::LoadingMenus;
         self.discard_loading_menus()
             .map_err(MissionDiscardCause::LoadingMenus)?;
+        // Host release, not native: what `C_PhThing::GameInit` made (the
+        // sound frame, the grid cell) goes before the actors are deleted.
+        // Natively `C_PhThing::GameDone` releases them from `C_game::Done`,
+        // which returns at once after an interrupted `Init`.
+        self.discard.phase = MissionDiscardPhase::PhThingRelease;
+        self.release_ph_things_for_disposal()
+            .map_err(MissionDiscardCause::PhThingRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3512,7 +3528,9 @@ impl MissionLoadSession {
         // `gifCollision.GameDone()` (mafia-re game/mission/game.cpp:1379)
         // before the scene closes; the level names that Scene's frames.
         self.discard.phase = MissionDiscardPhase::Collision;
-        self.collision.game_done();
+        self.collision
+            .game_done()
+            .map_err(MissionDiscardCause::Collision)?;
         // Native `C_game::Done` clears `v_sound_sector` (game.cpp:1404) and
         // `DoneIntern` (GAME 0x5a4d20) `v_light_sector` (game.cpp:1446)
         // while the scene is still open; their keys name its sectors.
@@ -3643,6 +3661,20 @@ impl MissionLoadSession {
         self.startup_patches
             .unload_after_sources()
             .map_err(MissionDiscardCause::StartupPatches)?;
+        Ok(())
+    }
+
+    /// Each box holding `GameInit` state, in actor storage order: its sound
+    /// frame released, then its collision object erased from the grid (see
+    /// [`crate::actor_world::ActorWorld::release_ph_thing_game_init`]).
+    fn release_ph_things_for_disposal(&mut self) -> Result<(), String> {
+        let Some(loader) = self.loader.as_mut() else {
+            return Ok(());
+        };
+        let world = &mut loader.content.actors.world;
+        for actor in world.ph_things_holding_game_init_state() {
+            world.release_ph_thing_game_init(&mut self.arena, &mut self.collision, actor)?;
+        }
         Ok(())
     }
 

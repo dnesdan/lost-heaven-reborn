@@ -188,6 +188,7 @@ pub mod original_windows;
 pub mod particle_emitor_elements;
 pub mod ph_thing_ai;
 pub mod ph_thing_response;
+pub mod ph_thing_state;
 pub mod ph_thing_update;
 pub mod player_actor;
 pub mod player_control;
