@@ -783,6 +783,75 @@ pub fn rnd_unit(random: u32) -> f32 {
     random as f32 * (1.0f32 / 32767.0f32)
 }
 
+/// `MAX_HOLES` (mafia-re c894500 game/mission/game.h:529, `holes[MAX_HOLES]`,
+/// cleared as 0x64 dwords at GAME 0x5a1b8a).
+pub const MAX_HOLES: usize = 100;
+/// `MAX_SCRATCHES` (mafia-re c894500 game/mission/game.h:654,
+/// `scratches[MAX_SCRATCHES]`, four dwords each, cleared as
+/// 0x190 dwords at GAME 0x5a1b99).
+pub const MAX_SCRATCHES: usize = 100;
+
+/// One `S_scratch` (mafia-re c894500 game/mission/game.h:404-411; the
+/// members' names are mafia-re's): the projector, the car whose scratches
+/// it marks, the car frame it projects on, and the hits counted since it
+/// was taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameScratchSlot {
+    pub frame: Option<crate::script_scheduler::FrameReferenceId>,
+    pub car: Option<crate::script_scheduler::ActorReferenceId>,
+    pub car_frame: Option<crate::script_scheduler::FrameReferenceId>,
+    pub hits: i32,
+}
+
+/// `C_game::holes` (+0x5b8, copies of the holes' models) and
+/// `C_game::scratches` (+0x2fd8), NULL at process start. No ported writer
+/// fills them yet (the track resources `Init` loads later and the hole and
+/// scratch producers are unported); `num_holes` (+0x748) and
+/// `hole_models` (+0x74c) are not part of this owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameTrackSlots {
+    holes: [Option<crate::script_scheduler::FrameReferenceId>; MAX_HOLES],
+    scratches: [GameScratchSlot; MAX_SCRATCHES],
+}
+
+impl Default for GameTrackSlots {
+    fn default() -> Self {
+        Self {
+            holes: [None; MAX_HOLES],
+            scratches: [GameScratchSlot::default(); MAX_SCRATCHES],
+        }
+    }
+}
+
+impl GameTrackSlots {
+    pub fn holes(&self) -> &[Option<crate::script_scheduler::FrameReferenceId>; MAX_HOLES] {
+        &self.holes
+    }
+
+    pub fn scratches(&self) -> &[GameScratchSlot; MAX_SCRATCHES] {
+        &self.scratches
+    }
+
+    /// `memset(holes, 0, sizeof(holes)); memset(scratches, 0,
+    /// sizeof(scratches))` in `C_game::Init` (GAME 0x5a1b8a-0x5a1ba4,
+    /// mafia-re c894500 game/mission/game.cpp:570-574): every slot NULL,
+    /// nothing released (the frames are not owned through these slots).
+    pub fn clear_for_init(&mut self) {
+        self.holes = [None; MAX_HOLES];
+        self.scratches = [GameScratchSlot::default(); MAX_SCRATCHES];
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_for_test(
+        &mut self,
+        hole: crate::script_scheduler::FrameReferenceId,
+        scratch: GameScratchSlot,
+    ) {
+        self.holes[MAX_HOLES - 1] = Some(hole);
+        self.scratches[0] = scratch;
+    }
+}
+
 /// `RACE6_STATE_*` values (`game.h:47-52` at pin 113b5b6; the enumerator
 /// names are mafia-re working guesses, the values are evidenced).
 pub const RACE6_STATE_NONE: i32 = 0;
@@ -857,6 +926,9 @@ pub struct GameInlineState {
     /// `Init`'s `intern_load` gates read the first. Zero at process start.
     intern_load: bool,
     intern_loaded: bool,
+    /// `holes` (+0x5b8) and `scratches` (+0x2fd8), cleared by `Init` when
+    /// `intern_load` is set.
+    track_slots: GameTrackSlots,
     /// `wheel_anim_time` (+0x2d88) and `wheel_anim_time_formula` (+0x2d8c),
     /// the steering wheels' animation lengths in ms (mafia-re c894500
     /// game/mission/game.h:586-588), kept as their f32 bit patterns.
@@ -1035,6 +1107,20 @@ impl GameInlineState {
 
     pub fn set_act_state_changed(&mut self, changed: bool) {
         self.act_state_changed = changed;
+    }
+    /// `holes` and `scratches` (see [`GameTrackSlots`]).
+    pub fn track_slots(&self) -> &GameTrackSlots {
+        &self.track_slots
+    }
+
+    pub fn track_slots_mut(&mut self) -> &mut GameTrackSlots {
+        &mut self.track_slots
+    }
+
+    /// The flag lent to `C_actor::SetActState` (GAME 0x406da0), which
+    /// raises it before storing a changed state.
+    pub fn act_state_changed_mut(&mut self) -> &mut bool {
+        &mut self.act_state_changed
     }
 
     /// FUNCTION: GAME 0x47b540 (RVA 0x7b540, VA 0x47b540; `game.h:857-862`,

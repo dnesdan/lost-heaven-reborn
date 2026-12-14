@@ -51,6 +51,9 @@ pub enum SessionActorProgramError {
     SourceUnavailable(String),
     Entity(EntityTickError),
     Detector(DetectorTickError),
+    /// `Init`'s `ActorsGameInit` was entered: `C_detector::GameInit` owns
+    /// the detector programs' `C_program::Init`.
+    OwnedByActorsGameInit,
 }
 
 /// Empty pedestrian set for the timer wave-cancel: no pedestrian traffic
@@ -62,6 +65,9 @@ struct NoPedestrians;
 impl crate::traffic_generator::TrafficElementBackend for NoPedestrians {}
 
 impl RuntimeBackend for SessionProgramEffects<'_> {
+    fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+        Some(self.game.act_state_changed_mut())
+    }
     fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
         Some(self.game.random_source())
     }
@@ -296,12 +302,19 @@ impl MissionLoadSession {
 
     /// Compile fresh embedded detector programs with the same owner and
     /// admission contract as [`Self::initialize_owned_entity_programs`].
-    /// Detector GameInit and collision/use-object dependencies remain separate.
+    /// A host diagnostic for a session whose `Init` stopped before
+    /// `ActorsGameInit`: once that step was entered, `C_detector::GameInit`
+    /// (GAME 0x432a00) owns each detector's `C_program::Init` and this pass
+    /// refuses with no effect, so it never compiles a program twice or, out
+    /// of native order, one a stopped loop did not reach.
     pub fn initialize_owned_detector_programs<D: MissionProgramDiagnostic>(
         &mut self,
         diagnostic: &mut D,
         locales: ProgramWorldLocales,
     ) -> Result<usize, SessionActorProgramError> {
+        if self.actors_game_init_entered {
+            return Err(SessionActorProgramError::OwnedByActorsGameInit);
+        }
         self.with_owned_actor_programs(diagnostic, locales, |world, context| {
             context
                 .init_detector_programs(world)
@@ -430,6 +443,31 @@ impl MissionLoadSession {
                 .map_err(|error| format!("{error:?}"))
             },
         )
+    }
+
+    /// `C_detector::GameInit` (GAME 0x432a00) over this session's actors,
+    /// arena and program effects owner (its `C_program::Init` compiles
+    /// through them). The caller runs it in `Init` order under the session's
+    /// precision scope.
+    pub(super) fn detector_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: crate::script_scheduler::ActorReferenceId,
+    ) -> Result<(), String> {
+        let lights = session_light_snapshot(self, |detail| detail)?;
+        let mut effects = SessionProgramEffects {
+            game: &mut self.game_inline,
+            lights,
+            police: &self.police_init,
+            indicators: self.indicators.as_mut(),
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors unavailable")?
+            .content
+            .actors
+            .world
+            .detector_game_init(&mut self.arena, scene, actor, &mut effects)
     }
 
     fn with_owned_actor_programs<D: MissionProgramDiagnostic, R>(

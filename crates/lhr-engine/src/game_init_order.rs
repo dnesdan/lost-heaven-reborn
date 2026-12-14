@@ -66,8 +66,14 @@ pub enum InitStep {
     /// clear, door `ResetLinks` (mafia-re c894500
     /// game/mission/game.cpp:515-562, GAME 0x5a1549-0x5a1b14).
     PlayerSelect,
-    /// Per-actor `SetActState(0)` or `GameInit` + `CalmVehicle(20)`,
-    /// progress 0.1 to 0.7.
+    /// The actors' loop (mafia-re c894500 game/mission/game.cpp:564-588,
+    /// GAME 0x5a1b16-0x5a1c2b): `step`/`every`, the `intern_load` clears of
+    /// `holes` and `scratches`, then per actor `SetActState(0)` when kept
+    /// active or its class `GameInit`, `CalmVehicle(20)` for cars, and
+    /// `_show_progress_(i * step + 0.1)` every `every` actors. A host check
+    /// with no effect runs first (native Init has none): it refuses unless
+    /// every actor's class `GameInit` is owned, and refuses an `ACTOR_CAR`
+    /// while `CalmVehicle` is not.
     ActorsGameInit,
     /// Active/inactive/dead list rebuild + `ChangeActState`.
     ActorLists,
@@ -278,6 +284,12 @@ where
                     present(PresentedFrame::LoadingScreen(frame))
                 })
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::ActorsGameInit => self
+                .session
+                .actors_game_init_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             _ => self.session.execute(step),
         }
     }
@@ -310,12 +322,17 @@ where
 /// player, the radar cars, `player_pos`, the scene camera put behind the
 /// player, `camera_human`, the game's `C_don_ocas`, the pedestrian
 /// statics' `SetVisible(true)` and `ClearElements` and each door's
-/// `ResetLinks`. Listed hydrants or using objects and an unselected pump
+/// `ResetLinks`, then `ActorsGameInit` once its no-effect preflight finds
+/// every mission actor's class `GameInit` owned (only `C_detector`'s is):
+/// the `intern_load` holes/scratches clears, each actor's `GameInit` in list
+/// order and the progress marks (presented like `PlayerNavi`'s); an unowned
+/// class refuses the whole step before any effect, naming every class.
+/// Listed hydrants or using objects and an unselected pump
 /// mode stop explicitly. The
 /// `MarkInitialized` step owns its flag write. The driver stops at the first
 /// unowned step, reports its name and preserves earlier effects.
-/// Actor `GameInit` and rendering never run here. This is the owned
-/// `Init` prefix without claiming gameplay.
+/// Rendering never runs here. This is the owned `Init` prefix without
+/// claiming gameplay.
 impl InitOperations for crate::mission_load_session::MissionLoadSession {
     type Error = SessionInitError;
 
@@ -383,7 +400,9 @@ impl InitOperations for crate::mission_load_session::MissionLoadSession {
             InitStep::PlayerSelect => self
                 .player_select_for_init()
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
-            InitStep::ActorsGameInit => Err(SessionInitError::unavailable(step, "actor GameInit")),
+            InitStep::ActorsGameInit => self
+                .actors_game_init_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             InitStep::ActorLists => Err(SessionInitError::unavailable(step, "actor-list")),
             InitStep::InterCityAndTraffic => {
                 Err(SessionInitError::unavailable(step, "inter-city traffic"))

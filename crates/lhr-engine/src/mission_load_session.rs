@@ -440,6 +440,24 @@ pub enum MissionDiscardCallError {
     Stopped,
 }
 
+/// The program runtimes the host released before terminal disposal of an
+/// interrupted `Init` (see
+/// [`MissionLoadSession::discard_terminal_after_interrupted_init_host`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct InterruptedInitRuntimeRelease {
+    pub actor_runtimes: Vec<crate::actor_world::ActorProgramDiscard>,
+    pub global_runtimes: Vec<crate::mission_content_loading::GlobalProgramDiscard>,
+}
+
+/// Where [`MissionLoadSession::discard_terminal_after_interrupted_init_host`]
+/// stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InterruptedInitDiscardError {
+    ActorRuntimes(String),
+    GlobalRuntimes(crate::mission_content_loading::MissionGlobalProgramError),
+    Terminal(MissionDiscardCallError),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegmentsLoadCall {
     NotEntered,
@@ -589,6 +607,14 @@ pub struct MissionLoadSession {
     player_select_entered: bool,
     /// What `PlayerSelect` did, once it completed.
     player_select: Option<PlayerSelectReport>,
+    /// `ActorsGameInit` passed its preflight and was entered: a stop partway
+    /// keeps the effects already applied, so re-entry is refused.
+    actors_game_init_entered: bool,
+    /// What `ActorsGameInit` did, once entered.
+    actors_game_init: Option<ActorsGameInitReport>,
+    /// `C_mission::active_actors` (+0xbc), the actors kept active between
+    /// missions; empty on a fresh session.
+    kept_active_actors: MissionKeptActiveActors,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
     /// statics `t_horn`, `try_do_rici` and `taxi_timer`, `array`, `anims`;
     /// GAME 0x63d730, 0x63d738, 0x63d734, 0x63d72c and the vectors).
@@ -909,10 +935,13 @@ pub use owned_source_open::MissionSourceOpenError;
 /// The unowned native step after `EffectsStart`'s box clears.
 pub const EFFECTS_START_STOP: &str = "ff_manager.GameInit (GAME 0x4446b0, called at 0x5a0d63): process input has not been adopted from profile startup";
 
+#[path = "session_actors_game_init.rs"]
+mod actors_game_init;
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
 mod player_select;
+pub use actors_game_init::{ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors};
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
     SessionActorProgramError, SessionGameDiffPrograms, SessionProgramEffects,
@@ -1009,6 +1038,9 @@ impl MissionLoadSession {
             shadow_models_in_flight: Vec::new(),
             player_select_entered: false,
             player_select: None,
+            actors_game_init_entered: false,
+            actors_game_init: None,
+            kept_active_actors: Default::default(),
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
@@ -1242,6 +1274,36 @@ impl MissionLoadSession {
             .world
             .discard_embedded_program_runtimes_host()
             .map_err(|error| format!("actor program host discard: {error:?}"))
+    }
+
+    /// Terminal disposal of a session whose `Init` stopped with program
+    /// runtimes still retained (actor `GameInit` compiles, `GameInitStart`,
+    /// host diagnostics). This is host cleanup, not `GameDone`: native
+    /// `C_game::Done` returns at once while `initialized` is false, so an
+    /// interrupted `Init` releases nothing natively. When a runtime is
+    /// retained the actor runtimes, then the global runtimes, are retired
+    /// (reported), then [`Self::discard_terminal`] runs; with none retained
+    /// it is [`Self::discard_terminal`] alone. [`Self::discard_terminal`]
+    /// itself keeps refusing retained runtimes.
+    pub fn discard_terminal_after_interrupted_init_host(
+        &mut self,
+    ) -> Result<InterruptedInitRuntimeRelease, InterruptedInitDiscardError> {
+        let mut release = InterruptedInitRuntimeRelease::default();
+        if self
+            .loader
+            .as_ref()
+            .is_some_and(|loader| loader.content.has_retained_program_runtime())
+        {
+            release.actor_runtimes = self
+                .discard_actor_program_runtimes_host()
+                .map_err(InterruptedInitDiscardError::ActorRuntimes)?;
+            release.global_runtimes = self
+                .discard_global_program_runtimes_host()
+                .map_err(InterruptedInitDiscardError::GlobalRuntimes)?;
+        }
+        self.discard_terminal()
+            .map_err(InterruptedInitDiscardError::Terminal)?;
+        Ok(release)
     }
     pub fn phase(&self) -> MissionLoadPhase {
         self.phase

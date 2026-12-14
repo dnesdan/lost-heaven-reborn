@@ -1154,6 +1154,37 @@ pub trait RuntimeBackend {
         effect: RuntimeEffect,
         published: Option<&ScalarParameter>,
     ) -> Result<(), String>;
+    /// The game's `act_state_changed` (C_game +0x10c, mafia-re c894500
+    /// game/mission/game.h:458), which `C_actor::SetActState` (GAME
+    /// 0x406da0) raises. Backends without a game owner lend none; a reached
+    /// store then refuses instead of dropping the notification. A backend
+    /// that owns the flag overrides this and both methods below (the
+    /// defaults cannot borrow the flag and the lookup world at once).
+    fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+        None
+    }
+    /// `C_actor::SetActState` (GAME 0x406da0) on a resolved actor through the
+    /// lookup world. The default lends no game flag, so a store that would
+    /// run refuses; see [`Self::game_act_state_changed`].
+    fn set_actor_act_state(
+        &mut self,
+        actor: ActorReferenceId,
+        state: u32,
+    ) -> Result<(), crate::script_lookup::LookupError> {
+        self.lookup_world()?.set_actor_act_state(actor, state, None)
+    }
+    /// `C_program::SetEvent` (GAME 0x46cd90) on a resolved actor's program
+    /// through the lookup world. The default lends no game flag, so it
+    /// refuses whenever the closing `SetActState` could store; see
+    /// [`Self::game_act_state_changed`].
+    fn set_program_event(
+        &mut self,
+        actor: ActorReferenceId,
+        event_id: i32,
+    ) -> Result<bool, crate::script_lookup::LookupError> {
+        self.lookup_world()?
+            .set_program_event(actor, event_id, None)
+    }
     /// Required lookup world; allocation-only backends explicitly refuse lookup.
     fn lookup_world(
         &mut self,
@@ -2308,12 +2339,17 @@ impl CProgram {
         };
         runtime.fields.command_time = 0;
         // The native SetActState(ACTSTATE_0) on the program's actor is
-        // handled by the world after this call (the program owns no actor
-        // state directly).
+        // handled by `ActorWorld::program_set_event` after this call, with
+        // the game's act_state_changed (the program owns no actor state).
         Ok(SetEventOutcome::Started)
     }
     pub fn runtime(&self) -> Option<&ProgramRuntime> {
         self.runtime.as_ref()
+    }
+    /// Whether [`Self::init_fresh_runtime`] admits this program: a source
+    /// program that never had a runtime. Read with no effect.
+    pub fn fresh_init_admitted(&self) -> bool {
+        self.runtime.is_none() && !self.runtime_started && self.phase == ProgramPhase::Source
     }
     /// First Init only. Allocation seedword40 is deliberately overwritten, not
     /// interpreted as an existing saved-code chain. Existing source stays immutable.
@@ -3375,8 +3411,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 // branch runs here, staying on the command.
                 let owner = self.detector_owner()?;
                 self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
                     .set_actor_act_state(owner, 2)
                     .map_err(RuntimeError::Lookup)?;
                 Ok(Advance::Stay)
@@ -3512,12 +3546,13 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         .set_detector_collision_flags(owner, flags)
                         .map_err(RuntimeError::Lookup)?;
                     // ACTSTATE_INACTIVE (C_actor.h:61-63).
-                    world
+                    self.backend
                         .set_actor_act_state(owner, 1)
                         .map_err(RuntimeError::Lookup)?;
                     // Both collision calls await the dynamic-collision owner
                     // (CreateColls itself is a STUB, GAME 0x4330b0) and refuse
                     // loudly below; never a silent no-op.
+                    let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
                     world
                         .detector_erase_colls(owner)
                         .map_err(RuntimeError::Lookup)?;
@@ -4337,8 +4372,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         ActState::Inactive => 1,
                     };
                     self.backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
                         .set_actor_act_state(actor, native)
                         .map_err(RuntimeError::Lookup)?;
                 }
@@ -4380,8 +4413,6 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 if let Some(actor) = target_actor {
                     let ok = self
                         .backend
-                        .lookup_world()
-                        .map_err(RuntimeError::Lookup)?
                         .set_program_event(actor, event_id)
                         .map_err(RuntimeError::Lookup)?;
                     if ok {

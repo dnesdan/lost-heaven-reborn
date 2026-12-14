@@ -528,13 +528,22 @@ class RewriteProgressTests(unittest.TestCase):
         # C_traffic_generator::ClearElements 0x4fd50 retiered from
         # differential to contract (its animation machines are not deleted):
         # one verified fewer.
+        # C_actor::SetFrameActor 0x147130, GetFrameActor 0x204d90,
+        # DebustizeFrame 0x7cd0 and NoShadowFrame 0x7d10 stubs replaced by
+        # ports (contract; same overlay count, four stubs fewer; run by
+        # C_actor::GameInit in Init's ActorsGameInit).
+        # C_actor::SetActState 0x6da0 and C_detector::GameInit 0x32a00
+        # reworked to the native bodies (the game's act_state_changed flag;
+        # the base GameInit, program Init and collision nulling) and
+        # retiered from differential to contract (bodies read and pinned,
+        # not differentially compared): two verified fewer.
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 313 Game.exe
+        # STUB evidence) are reported apart from Implemented: 309 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 313)
-        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 313,
+        self.assertEqual(game["stubs"], 309)
+        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 309,
                          "stubs excluded from Implemented")
-        self.assertEqual(game["verified"], 149 + 531 - 2 - 2,
+        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2,
                          "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])

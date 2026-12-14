@@ -80,6 +80,25 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
         self.effects
             .name_parameter_effect(fields, effect, published)
     }
+    fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+        self.effects.game_act_state_changed()
+    }
+    fn set_actor_act_state(
+        &mut self,
+        actor: ActorReferenceId,
+        state: u32,
+    ) -> Result<(), LookupError> {
+        let game = self.effects.game_act_state_changed();
+        self.world.set_actor_act_state(actor, state, game)
+    }
+    fn set_program_event(
+        &mut self,
+        actor: ActorReferenceId,
+        event_id: i32,
+    ) -> Result<bool, LookupError> {
+        let game = self.effects.game_act_state_changed();
+        self.world.set_program_event(actor, event_id, game)
+    }
     fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
         Ok(self.world)
     }

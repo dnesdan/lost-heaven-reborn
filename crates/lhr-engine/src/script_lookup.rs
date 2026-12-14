@@ -99,28 +99,35 @@ pub trait LookupWorldBackend {
         let _ = state;
         Err(LookupError::UnsupportedWorldBackend)
     }
-    /// Original C_actor::SetActState word store for the resolved actor. The
-    /// default refuses; the mission world serves the live actor.
+    /// Original C_actor::SetActState (GAME 0x406da0) for the resolved actor,
+    /// raising the lent `C_game::act_state_changed` when the store runs (see
+    /// `ActorWorld::set_actor_act_state`). The default refuses; the mission
+    /// world serves the live actor.
     fn set_actor_act_state(
         &mut self,
         actor: ActorReferenceId,
         state: u32,
+        game_act_state_changed: Option<&mut bool>,
     ) -> Result<(), LookupError> {
         let _ = actor;
         let _ = state;
+        let _ = game_act_state_changed;
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// Original C_program::SetEvent for a target actor's program (EVENT
     /// 73/SETEVENT 74). Returns true if the caller should advance (no event or
     /// event started), false if the caller should jump to its label (already
-    /// inside an event on the target). The default refuses.
+    /// inside an event on the target). A started event's SetActState raises
+    /// the lent game flag. The default refuses.
     fn set_program_event(
         &mut self,
         actor: ActorReferenceId,
         event_id: i32,
+        game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, LookupError> {
         let _ = actor;
         let _ = event_id;
+        let _ = game_act_state_changed;
         Err(LookupError::UnsupportedWorldBackend)
     }
     /// Original CMD_HUMAN_ADDWEAPON inventory push for a resolved human. The

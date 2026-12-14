@@ -114,6 +114,7 @@ impl LookupWorldBackend for FakeEntityWorld {
         &mut self,
         actor: ActorReferenceId,
         state: u32,
+        _game_act_state_changed: Option<&mut bool>,
     ) -> Result<(), LookupError> {
         if self.fail_writes {
             return Err(LookupError::Backend("injected write failure".into()));
@@ -138,6 +139,7 @@ impl LookupWorldBackend for FakeEntityWorld {
         &mut self,
         actor: ActorReferenceId,
         event_id: i32,
+        _game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, LookupError> {
         if let Some(fail_actor) = self.set_event_fail {
             if fail_actor == actor {

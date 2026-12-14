@@ -8537,8 +8537,8 @@
       "va": "0x406da0",
       "name": "C_actor::SetActState",
       "symbol": "lhr_engine::actor_world::ActorWorld::set_actor_act_state",
-      "tier": "differential",
-      "evidence": "REA ev_deecf2f5e0 + Ghidra body 11 insns, write-through byte; pin test act_state_and_weapon_write_through_authoritative_owners"
+      "tier": "contract",
+      "evidence": "REA ev_deecf2f5e0 + Ghidra body 11 insns; mafia-re c894500 game/actors/C_actor.cpp:1364-1372 (100.00%). Body read with llvm-objdump: act_state (+0x1c) == ACTSTATE_NONE (2) or == the argument returns; otherwise C_game act_state_changed ([[0x63788c]+0x24]+0x10c) = 1, then the store. Contract tier: the body was read and pinned, not differentially compared, and the refusal when no game flag is lent is a host arm. ActorWorld::set_actor_act_state takes the game's flag from its caller (program SetEvent and the detector/ACT_STATE commands through RuntimeBackend::game_act_state_changed; C_game::Init's kept-active arm passes it too, but that arm is unreached: the session's kept-active list is always empty and a non-empty one refuses the step before any effect); without it a store that would run refuses before any effect. Tests: actor_world set_act_state_applies_guards_none_and_identity, set_actor_act_state_raises_the_game_flag_only_when_it_stores (including ACTIVE to NONE), mission_program_world_tests program_set_event_via_world_sets_jump_and_act_state, tick_detector_programs_steps_owned_live_state_through_context (PROGRAM_STORAGE), act_setstate_through_the_lookup_backend_raises_the_game_flag (ACT_SETSTATE through LookupRuntimeBackend)."
     },
     {
       "binary": "Game.exe",
@@ -9810,16 +9810,16 @@
       "name": "C_game::Init (player-HUD step)",
       "symbol": "lhr_engine::indicators::IndicatorsState::apply_player_hud",
       "tier": "contract",
-      "evidence": "Flags=PLAYER + clamped lives/accuracy (GAME 0x5a0810). Marker-only player-HUD contract. Additional bounded Init fragment, no extra function credit: REA ev_67ab357fe5f281740e780f4e3b413abe2cfe2da884f45c533a229c3b1ea9f020 assembly 0x5a0d82..0x5a0de4 clears borrowed diff_frames (+0x2adc) then diff_actors (+0x2aec), stores clear_diff_data byte (+0x2ad9)=0 and C_crash_obj::count dword (0x63d6d4)=0 before blood_manager.GameInit (0x412020). MissionLoadSession::diff_clear_for_init uses the actual lists/flag/counter with open/disposal admission; tests cover dirty nonempty lists, retained live pointees, earlier-stop preservation and refused nonempty ClearDiffData teardown. No completed Init, crash lifecycle or original-runtime parity claimed. Additional bounded Init fragment (PlayerSelect, GAME 0x5a1549-0x5a1b14), no extra function credit: MissionLoadSession::player_select_for_init (session_player_select.rs) over the mission actors, mafiaIndicators, the scene camera, the session's C_traffic_generator statics and the door owners; tests game_init_session_tests player_select_*."
+      "evidence": "Flags=PLAYER + clamped lives/accuracy (GAME 0x5a0810). Marker-only player-HUD contract. Additional bounded Init fragment, no extra function credit: REA ev_67ab357fe5f281740e780f4e3b413abe2cfe2da884f45c533a229c3b1ea9f020 assembly 0x5a0d82..0x5a0de4 clears borrowed diff_frames (+0x2adc) then diff_actors (+0x2aec), stores clear_diff_data byte (+0x2ad9)=0 and C_crash_obj::count dword (0x63d6d4)=0 before blood_manager.GameInit (0x412020). MissionLoadSession::diff_clear_for_init uses the actual lists/flag/counter with open/disposal admission; tests cover dirty nonempty lists, retained live pointees, earlier-stop preservation and refused nonempty ClearDiffData teardown. No completed Init, crash lifecycle or original-runtime parity claimed. Additional bounded Init fragment (PlayerSelect, GAME 0x5a1549-0x5a1b14), no extra function credit: MissionLoadSession::player_select_for_init (session_player_select.rs) over the mission actors, mafiaIndicators, the scene camera, the session's C_traffic_generator statics and the door owners; tests game_init_session_tests player_select_*. Additional bounded Init fragment (ActorsGameInit, GAME 0x5a1b16-0x5a1c2b, read with llvm-objdump and confirmed by REA ev_3a6fb96e40166ef2ba3140edecbbe9ce3ffdcd221e7d448a532b9ff13116bba7; mafia-re c894500 game/mission/game.cpp:564-588, Init 76.81%), no extra function credit: MissionLoadSession::actors_game_init_for_init_presented (session_actors_game_init.rs) computes step = 0.6f / size (fild, fdivr 0x623774) and every = size > 20 ? size / 20 : size, clears holes (+0x5b8, 0x64 dwords) and scratches (+0x2fd8, 0x190 dwords) when intern_load (+0x363c) is set, then per actor (bounds and actor reread) FrmActBuff_IsActiveActor, the virtual GameInit (vtable +0x64) or SetActState(0), CalmVehicle(20) for type 4, and _show_progress_(i * step + 0.1f) when ++count >= every. A host check with no effect (native Init has none) first refuses the whole step while any class GameInit is unowned (C_detector and the plain C_actor are owned; neither mission has a plain C_actor) or any actor is an ACTOR_CAR while CalmVehicle is unowned; MISE01 and Freeride stop there. The base C_actor::GameInit (0x405fa0) runs on the typed owners as ActorWorld::base_game_init (actor_game_init.rs); its body read by REA ev_afb72445421eb97329c2d53bcd97d8a63d6ddcd459ace5cb7b4d10f343deab95 (a car with no parent skips the LinkTo arm); its ledger credit stays with vehicle_init::actor_game_init. Tests: game_init_session_tests actors_game_init_*, base_game_init_follows_the_actor_type_arms, a_later_init_stop_after_actors_game_init_still_disposes_to_zero_owners."
     },
     {
       "binary": "Game.exe",
       "rva": "0x32a00",
       "va": "0x432a00",
-      "name": "C_detector::GameInit (latch-nulling scope)",
-      "symbol": "lhr_engine::actor_world::ActorWorld::game_init_detector",
-      "tier": "differential",
-      "evidence": "REA ev_b2c9f2e98b + complete walk (base CALL 0x405fa0 + self +0xb4 + CALL 0x461580 + latch nulling +0x65/+0xdc-0xdf/+0x118-0x124 + CALL 0x407cd0 + RET); owned slice nulls signal/wait_for_hit/dyn_colls, base calls + coll-pointer nulling disclosed deferred; pin test detector_game_init 1 pass"
+      "name": "C_detector::GameInit",
+      "symbol": "lhr_engine::actor_world::ActorWorld::detector_game_init",
+      "tier": "contract",
+      "evidence": "REA ev_b2c9f2e98b + complete walk; mafia-re c894500 game/actors/C_detector.cpp:56-73 (100.00%); order confirmed with llvm-objdump (0x432a00-0x432a71): C_actor::GameInit (0x405fa0, ActorWorld::base_game_init), program actor (+0xb4 -> program +0x44) = this, C_program::Init (0x461580) as the fresh compile, not_saved (+0x65) = 1 when the program has no instruction, DebustizeFrame(frame) (0x407cd0), bytes +0xdc..+0xdf (signal, wait_for_use, wait_for_hit, dyn_colls) = 0, dwords +0x118..+0x124 (colls, coll_matrices, coll_inv_matrices, num_colls) = 0 without freeing. A program that already has a runtime refuses (re-Init not ported). Run by C_game::Init's ActorsGameInit (session detector_game_init_in_session); the host diagnostic pass initialize_owned_detector_programs refuses once that step was entered. Tests: game_init_session_tests actors_game_init_runs_a_detector_only_list_in_native_order, unpresented_actors_game_init_stops_at_its_first_present_and_keeps_its_effects."
     },
     {
       "binary": "Game.exe",
@@ -11056,7 +11056,7 @@
       "name": "C_game::ShowProgress gate",
       "symbol": "lhr_engine::mission_actor_lists::show_progress_gate",
       "tier": "differential",
-      "evidence": "REA ev_4861970308 + Ghidra body 9 insns/3 bbs, ShowProgress gate; pin tests show_progress 7 pass"
+      "evidence": "REA ev_4861970308 + Ghidra body 9 insns/3 bbs, ShowProgress gate; pin tests show_progress 7 pass. C_game::Init's ActorsGameInit calls it every `every` actors with i * step + 0.1f (MissionLoadSession::show_progress_for_init, presented through PresentedSessionInit); cadence pinned in game_init_session_tests actors_game_init_progress_cadence_follows_the_list_size."
     },
     {
       "binary": "Game.exe",
@@ -14333,7 +14333,7 @@
       "name": "C_mission::FrmActBuff_IsActiveActor",
       "symbol": "lhr_engine::mission_scene_loading::frm_act_buff_is_active_actor",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. IsActiveActor (GAME 0x546770)."
+      "evidence": "Marker-only contract; tests green on this tree. IsActiveActor (GAME 0x546770). C_game::Init's ActorsGameInit asks MissionKeptActiveActors::is_active_actor (session_actors_game_init.rs) over the session's typed kept-active list (C_mission +0xbc): empty answers false with no effect (a fresh start; only FrmActBuff_StoreActiveActor from C_game::Done fills it); a non-empty list refuses because Rebirth and the car Reset/SetFuel have no owner. No extra credit."
     },
     {
       "binary": "Game.exe",
@@ -14815,20 +14815,18 @@
       "rva": "0x147130",
       "va": "0x547130",
       "name": "C_actor::SetFrameActor",
-      "symbol": "lhr_engine::actor_world::set_frame_actor_unsupported",
+      "symbol": "lhr_engine::actor_world::set_frame_actor",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: frame user-data owner deferred (GAME 0x547130).",
-      "stub": true
+      "evidence": "mafia-re c894500 game/actors/C_actor.h:547-559 (100.00%); Game.exe body 0x547130 read with llvm-objdump: the old user data slot is freed when it differs from the new one, a slot holding no actor is freed and replaced by NULL, then SetData. Slots are arena actor data records (freeing is their retirement); user data that is not an actor slot refuses. Called by ActorWorld::base_game_init. Test: actor_world::game_init set_frame_actor_frees_the_replaced_slot_and_an_empty_one."
     },
     {
       "binary": "Game.exe",
       "rva": "0x204d90",
       "va": "0x604d90",
       "name": "C_actor::GetFrameActor",
-      "symbol": "lhr_engine::actor_world::get_frame_actor_unsupported",
+      "symbol": "lhr_engine::actor_world::get_frame_actor",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: frame user-data owner deferred (GAME 0x604d90).",
-      "stub": true
+      "evidence": "mafia-re c894500 game/actors/C_actor.h:540-545 (100.00%): frm->GetData(); the out-of-line copy at 0x604d90 is a folded one-load body. NULL user data is None, an actor slot its record; other user data (external or opaque) would be dereferenced natively and refuses. Test: actor_world::game_init set_frame_actor_frees_the_replaced_slot_and_an_empty_one."
     },
     {
       "binary": "Game.exe",
@@ -14898,20 +14896,18 @@
       "rva": "0x7cd0",
       "va": "0x407cd0",
       "name": "C_actor::DebustizeFrame",
-      "symbol": "lhr_engine::actor_world::debustize_frame_unsupported",
+      "symbol": "lhr_engine::actor_world::debustize_frame",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: frame owner deferred (GAME 0x407cd0).",
-      "stub": true
+      "evidence": "mafia-re c894500 game/actors/C_actor.cpp:1621-1632 (100.00%); body read with llvm-objdump: NULL returns; a FRAME_VISUAL frame gets SetProjectorMode(SHADOW_MODE_0); then GetChild(i) for i from NumChildren() - 1 down to 0, recursively. Visual kinds Mesh, Singlemesh, Projector, Lensflare. Test: actor_world::game_init frame_walks_visit_visuals_last_child_first."
     },
     {
       "binary": "Game.exe",
       "rva": "0x7d10",
       "va": "0x407d10",
       "name": "C_actor::NoShadowFrame",
-      "symbol": "lhr_engine::actor_world::no_shadow_frame_unsupported",
+      "symbol": "lhr_engine::actor_world::no_shadow_frame",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: frame owner deferred (GAME 0x407d10).",
-      "stub": true
+      "evidence": "mafia-re c894500 game/actors/C_actor.cpp:1634-1645 (100.00%); same walk as DebustizeFrame with SetShadowMode(SHADOW_MODE_0) on each visual. Called by ActorWorld::base_game_init for ACTOR_ACTOR with a frame. Test: actor_world::game_init frame_walks_visit_visuals_last_child_first."
     },
     {
       "binary": "Game.exe",
@@ -16269,7 +16265,7 @@
       "name": "C_Vehicle::CalmVehicle",
       "symbol": "lhr_engine::vehicle_small_accessors::vehicle_calm_vehicle_unsupported",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree.",
+      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. C_game::Init's ActorsGameInit would reach it for each ACTOR_CAR (call at 0x5a1bf6, this = actor + 0x70); it is unreached while car GameInit is unowned, and the step's host check refuses any ACTOR_CAR before an effect.",
       "stub": true
     },
     {

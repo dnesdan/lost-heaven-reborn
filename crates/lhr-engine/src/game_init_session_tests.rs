@@ -1,6 +1,7 @@
 //! Production `Init` prefix over live session owners with fake backends.
 //! Pins native order, unavailable-dependency prefixes and the preserved
-//! scalar prefix; never runs actor `GameInit`, scripts or rendering.
+//! scalar prefix; actor `GameInit` runs only over detector-only lists, and
+//! scripts and rendering never run.
 use super::*;
 use crate::game_init_car_tables::{CarTablesOperation, CarTablesOutcome, GameInitCarTablesState};
 use crate::mission_load_session::MissionLoadSession;
@@ -1768,4 +1769,727 @@ fn player_select_stopped_partway_keeps_its_effects_and_disposal_clears_them() {
     assert_eq!(session.game_state().get_player(), None);
     assert_eq!(session.game_state().camera_human(), None);
     assert_eq!(session.indicators().unwrap().radar_car_count(), 0);
+}
+
+fn stage_track_slots(session: &mut MissionLoadSession) {
+    use crate::game_housekeeping::GameScratchSlot;
+    use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
+    session.game_inline_mut().track_slots_mut().stage_for_test(
+        FrameReferenceId::from_existing(3),
+        GameScratchSlot {
+            frame: Some(FrameReferenceId::from_existing(4)),
+            car: Some(ActorReferenceId::from_existing(5)),
+            car_frame: None,
+            hits: 2,
+        },
+    );
+}
+
+fn track_slots_staged(session: &MissionLoadSession) -> bool {
+    let slots = session.game_state().track_slots();
+    slots.holes()[99].is_some() && slots.scratches()[0].hits == 2
+}
+
+fn track_slots_clear(session: &MissionLoadSession) -> bool {
+    let slots = session.game_state().track_slots();
+    slots.holes().iter().all(Option::is_none)
+        && slots
+            .scratches()
+            .iter()
+            .all(|slot| *slot == crate::game_housekeeping::GameScratchSlot::default())
+}
+
+fn detector_runtime_started(
+    session: &MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+) -> bool {
+    let world = &session.loader().unwrap().content.actors.world;
+    world
+        .detector(actor)
+        .unwrap()
+        .program()
+        .unwrap()
+        .runtime()
+        .is_some()
+}
+
+/// The actors' `GameInit` with `present` counting the `Present`s.
+fn presented_actors_game_init(session: &mut MissionLoadSession) -> (Result<(), String>, usize) {
+    let mut presents = 0;
+    let result = session.actors_game_init_for_init_presented(&mut |_| {
+        presents += 1;
+        Ok(())
+    });
+    (result, presents)
+}
+
+#[test]
+fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable() {
+    use crate::game_loadsave_lifecycle::LoadProgressScreen;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let detector = content.create_mission_actor_for_test(5);
+    content.create_mission_actor_for_test(6);
+    content.create_mission_actor_for_test(4);
+    content.create_mission_actor_for_test(6);
+    let last = content.create_mission_actor_for_test(5);
+    let frame = give_actor_frame(&mut session, detector, [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+    // Before PlayerSelect the step refuses first.
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert_eq!(
+        error.0,
+        "ActorsGameInit: ActorsGameInit requires the completed PlayerSelect span"
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    assert!(session.game_state().intern_load());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    content.actors.world.base_state_mut_for_test(last).state_1c = 1;
+    let detector_state = content.actors.world.state(detector).unwrap().act_state();
+    session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
+    let expected = "unowned GameInit for C_door (first at actor 1); unowned C_door\u{d7}2@1, C_car\u{d7}1@2; owned C_detector\u{d7}2@0";
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert_eq!(error.0, format!("ActorsGameInit: {expected}"));
+    // No effect: the intern_load clears, the act states, the flag, the
+    // programs, the frame's actor slot and the presents are untouched, and
+    // the step can run again with the identical answer.
+    for _ in 0..2 {
+        let (result, presents) = presented_actors_game_init(&mut session);
+        assert_eq!(result, Err(expected.to_string()));
+        assert_eq!(presents, 0);
+        assert!(track_slots_staged(&session));
+        assert!(!session.game_state().act_state_changed());
+        let world = &session.loader().unwrap().content.actors.world;
+        assert_eq!(world.state(detector).unwrap().act_state(), detector_state);
+        assert_eq!(world.state(last).unwrap().act_state(), 1);
+        assert_eq!(world.state(detector).unwrap().saved_placement, None);
+        assert!(!detector_runtime_started(&session, detector));
+        assert!(!detector_runtime_started(&session, last));
+        assert_eq!(
+            session.arena().user_data(frame).unwrap(),
+            crate::actor_frames::FrameUserData::Null
+        );
+        assert_eq!(session.actors_game_init(), None);
+    }
+    session.load_save_progress_mut().progress = None;
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn actors_game_init_refuses_an_owned_actor_car_with_no_effect() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let first = content.create_mission_actor_for_test(5);
+    let car = content.create_mission_actor_for_test(5);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    stage_track_slots(&mut session);
+    // An owned class whose type word is ACTOR_CAR would reach
+    // CalmVehicle after its GameInit; the host check refuses first.
+    let (content, _) = session.content_and_arena_mut_for_test();
+    content.actors.world.base_state_mut_for_test(car).word_10 = 4;
+    let first_state = content.actors.world.state(first).unwrap().act_state();
+    let expected =
+        "mission actor 1 is an ACTOR_CAR: C_Vehicle::CalmVehicle (GAME 0x4ce960) is not owned";
+    for _ in 0..2 {
+        let (result, presents) = presented_actors_game_init(&mut session);
+        assert_eq!(result, Err(expected.to_string()));
+        assert_eq!(presents, 0);
+        assert!(track_slots_staged(&session));
+        assert!(!session.game_state().act_state_changed());
+        let world = &session.loader().unwrap().content.actors.world;
+        assert_eq!(world.state(first).unwrap().act_state(), first_state);
+        assert_eq!(world.state(first).unwrap().saved_placement, None);
+        assert!(!detector_runtime_started(&session, first));
+        assert_eq!(session.actors_game_init(), None);
+    }
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn actors_game_init_refuses_a_kept_active_list_it_cannot_take_back() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let detector = content.create_mission_actor_for_test(5);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    // An empty list answers false with no effect.
+    assert_eq!(
+        session.kept_active_actors().is_active_actor(detector),
+        Ok(false)
+    );
+    session
+        .kept_active_actors_mut_for_test()
+        .push_for_test(detector);
+    stage_track_slots(&mut session);
+    let expected = "ActorsGameInit: C_mission kept-active list (+0xbc) holds 1 actors; FrmActBuff_IsActiveActor's take-back (Rebirth, car Reset/SetFuel) is not ported";
+    for _ in 0..2 {
+        let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+        assert_eq!(error.0, expected);
+        assert!(track_slots_staged(&session));
+        assert!(!detector_runtime_started(&session, detector));
+        assert_eq!(session.actors_game_init(), None);
+    }
+    assert!(session
+        .kept_active_actors()
+        .is_active_actor(detector)
+        .is_err());
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// A session after `PlayerSelect` whose mission actors are `count`
+/// detectors, the first with a frame and a one-instruction program, the
+/// latches of every detector staged.
+fn session_with_detectors(
+    fixture: &Fixture,
+    count: usize,
+) -> (
+    MissionLoadSession,
+    Vec<crate::script_scheduler::ActorReferenceId>,
+    crate::frame_transform::FrameKey,
+) {
+    let mut session = session_after_shadow_models(fixture);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let detectors: Vec<_> = (0..count)
+        .map(|_| content.create_mission_actor_for_test(5))
+        .collect();
+    content.set_detector_source_for_test(detectors[0], b"detector_setsignal -1, 1");
+    let frame = give_actor_frame(
+        &mut session,
+        detectors[0],
+        [0.25, -1.0, 0.25],
+        [-1063.0 / 1024.0, -2392.0 / 1024.0, -3807.0 / 1024.0],
+    );
+    // Under the primary sector, as a scene2 detector frame is.
+    let scene = session.scene().unwrap().unwrap();
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    arena.graph.link_to(frame, Some(primary)).unwrap();
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    for &detector in &detectors {
+        world.base_state_mut_for_test(detector).state_1c = 1;
+        world.base_state_mut_for_test(detector).dead = true;
+        let state = world.detector_mut_for_test(detector);
+        state.signal = true;
+        state.wait_for_use = true;
+        state.wait_for_hit = true;
+        state.dyn_colls = true;
+        state.collisions.colls = 0x1000;
+        state.collisions.num_colls = 3;
+    }
+    stage_track_slots(&mut session);
+    (session, detectors, frame)
+}
+
+/// `_show_progress_` fractions in binary32 outside `native_precision`:
+/// `fild i; fmul step; fadd .1f` each rounded under PC24.
+fn expected_progress(count: usize) -> (f32, usize, Vec<f32>) {
+    let step = 0.6f32 / count as f32;
+    let every = if count > 20 { count / 20 } else { count };
+    let fractions = (0..count)
+        .filter(|index| (index + 1) % every == 0)
+        .map(|index| index as f32 * step + 0.1f32)
+        .collect();
+    (step, every, fractions)
+}
+
+/// Terminal disposal after the detectors' compiled runtimes, which the
+/// mission discard refuses to drop implicitly, are discarded by the host.
+fn discard_with_program_runtimes(session: &mut MissionLoadSession) {
+    assert_eq!(
+        session.discard_terminal(),
+        Err(crate::mission_load_session::MissionDiscardCallError::ProgramRuntimeRetained)
+    );
+    session
+        .discard_terminal_after_interrupted_init_host()
+        .unwrap();
+}
+
+#[test]
+fn actors_game_init_runs_a_detector_only_list_in_native_order() {
+    use crate::game_loadsave_lifecycle::LoadProgressScreen;
+    let fixture = Fixture::new();
+    let (mut session, detectors, frame) = session_with_detectors(&fixture, 25);
+    assert!(session.game_state().intern_load());
+    session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
+    let (result, presents) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()));
+    // 25 actors: `every` is 25 / 20 = 1, so every actor presents (no cap
+    // at 20 presents).
+    assert_eq!(presents, 25);
+    let report = session.actors_game_init().unwrap().clone();
+    let (step, every, fractions) = expected_progress(25);
+    assert_eq!((report.actors, report.every), (25, every));
+    assert_eq!(every, 1);
+    assert_eq!(report.step.to_bits(), step.to_bits());
+    assert_eq!(report.step.to_bits(), 1019517862);
+    assert_eq!(
+        report
+            .progress
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        fractions
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.progress[0].to_bits(), 1036831949);
+    assert_eq!(report.progress[24].to_bits(), 1059917398);
+    assert!(report.track_slots_cleared);
+    assert!(track_slots_clear(&session));
+    assert_eq!(
+        report.census,
+        vec![crate::mission_load_session::ActorClassCensus {
+            class: "C_detector".into(),
+            count: 25,
+            first: 0,
+            owned: true,
+        }]
+    );
+    assert_eq!(
+        report.game_inits,
+        detectors
+            .iter()
+            .map(|&actor| (actor, "C_detector".to_string()))
+            .collect::<Vec<_>>()
+    );
+    // GameInit stores act_state directly: no game flag.
+    assert!(!session.game_state().act_state_changed());
+    let arena = session.arena();
+    let world = &session.loader().unwrap().content.actors.world;
+    for (index, &detector) in detectors.iter().enumerate() {
+        let state = world.state(detector).unwrap();
+        assert_eq!(state.act_state(), crate::actor_world::ACTSTATE_ACTIVE);
+        assert!(!state.dead && state.alive && !state.rendered);
+        let latches = world.detector(detector).unwrap();
+        assert!(!latches.signal && !latches.wait_for_use);
+        assert!(!latches.wait_for_hit && !latches.dyn_colls);
+        assert_eq!(latches.collisions, Default::default());
+        let program = latches.program().unwrap();
+        assert!(program.runtime().is_some());
+        assert_eq!(program.owner(), Some(detector));
+        // not_saved: only the sourceless programs have no instruction.
+        assert_eq!(state.is_unknown65(), index != 0, "detector {index}");
+        if index != 0 {
+            assert_eq!(state.pos(), [0.0, 0.0, 0.0]);
+            assert_eq!(state.dir(), [0.0, 0.0, 1.0]);
+            assert_eq!(state.saved_placement, None);
+        }
+    }
+    // The framed detector: its frame's new actor slot, the saved
+    // placement, GetPos and the inlined GetDir.
+    let state = world.state(detectors[0]).unwrap();
+    assert!(state.frame_actor_set());
+    let crate::actor_frames::FrameUserData::ActorRecord(record) = arena.user_data(frame).unwrap()
+    else {
+        panic!("GameInit gives the frame an actor slot");
+    };
+    assert_eq!(arena.actor_data_record(record), Ok(Some(detectors[0])));
+    let frame_state = *arena.state(frame).unwrap();
+    let saved = state.saved_placement.unwrap();
+    assert_eq!(saved.on, frame_state.flags & 1 != 0);
+    assert_eq!(
+        saved.pos.map(f32::to_bits),
+        [0.25f32, -1.0, 0.25].map(f32::to_bits)
+    );
+    let scene = session.scene().unwrap().unwrap();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    assert_eq!(saved.parent, Some(arena.lookup_reference(primary)));
+    assert_eq!(state.pos().map(f32::to_bits), saved.pos.map(f32::to_bits));
+    assert_eq!(
+        saved.rot.wxyz.map(f32::to_bits),
+        [0x3e05_de11, 0xbd15_68fa, 0x3f74_4ca3, 0xbe88_54f2]
+    );
+    // SetDir left row 2 within 1e-8 of unit length (summed z*z + x*x then
+    // y*y, stored as binary32), so the inlined GetDir keeps it bit for bit.
+    let row: [f32; 3] = frame_state.local.elements[8..11].try_into().unwrap();
+    let pinned = [0xbe6b_9b21, 0xbf04_8ad0, 0xbf52_f2c2];
+    assert_eq!(row.map(f32::to_bits), pinned);
+    assert_eq!(state.dir().map(f32::to_bits), pinned);
+    // The step runs once.
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    session.load_save_progress_mut().progress = None;
+    discard_with_program_runtimes(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn actors_game_init_progress_cadence_follows_the_list_size() {
+    use crate::game_loadsave_lifecycle::LoadProgressScreen;
+    for (count, step_bits, presents, first, last) in [
+        // Up to 20 actors `every` is the size: one present, at the last.
+        (20, None, 1, None, None),
+        // 45 actors: every second actor (count reset at 2).
+        (45, Some(1012560910), 22, Some(1038621519), Some(1059872659)),
+    ] {
+        let fixture = Fixture::new();
+        let (mut session, _, _) = session_with_detectors(&fixture, count);
+        session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
+        let (result, presented) = presented_actors_game_init(&mut session);
+        assert_eq!(result, Ok(()));
+        assert_eq!(presented, presents);
+        let report = session.actors_game_init().unwrap();
+        let (step, every, fractions) = expected_progress(count);
+        assert_eq!(report.every, every);
+        assert_eq!(report.step.to_bits(), step.to_bits());
+        assert_eq!(
+            report
+                .progress
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            fractions
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(report.progress.len(), presents);
+        if let Some(bits) = step_bits {
+            assert_eq!(report.step.to_bits(), bits);
+        }
+        if let (Some(first), Some(last)) = (first, last) {
+            assert_eq!(report.progress[0].to_bits(), first);
+            assert_eq!(report.progress[presents - 1].to_bits(), last);
+        }
+        session.load_save_progress_mut().progress = None;
+        discard_with_program_runtimes(&mut session);
+        assert_eq!(session.owned_counts().unwrap(), Default::default());
+    }
+}
+
+#[test]
+fn unpresented_actors_game_init_stops_at_its_first_present_and_keeps_its_effects() {
+    use crate::game_loadsave_lifecycle::LoadProgressScreen;
+    let fixture = Fixture::new();
+    let (mut session, detectors, _) = session_with_detectors(&fixture, 25);
+    session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert!(
+        error.0.starts_with(
+            "ActorsGameInit: Init _show_progress_(0.1): GM_LoadProgress::Present (GAME 0x5e3d40) needs host presentation"
+        ),
+        "{error}"
+    );
+    // The clears and the first actor's GameInit stay; the second is not
+    // reached.
+    assert!(track_slots_clear(&session));
+    let report = session.actors_game_init().unwrap();
+    assert_eq!(report.game_inits.len(), 1);
+    assert_eq!(report.progress.len(), 1);
+    assert!(detector_runtime_started(&session, detectors[0]));
+    assert!(!detector_runtime_started(&session, detectors[1]));
+    // The host detector-program pass leaves the unreached programs to
+    // C_detector::GameInit.
+    struct NoBeep;
+    impl crate::mission_content_loading::MissionProgramDiagnostic for NoBeep {
+        fn message_beep(
+            &mut self,
+            _: &mut crate::actor_world::ActorWorld,
+            _: &mut crate::model_loading::ModelArena,
+            _: crate::original_program::RuntimeView<'_>,
+            _: &mut Option<crate::script_scheduler::ActorReferenceId>,
+            _: &mut crate::script_scheduler::FrameReferenceId,
+            _: i32,
+        ) -> Result<(), crate::script_lookup::LookupError> {
+            unreachable!("no program runs")
+        }
+    }
+    let locales = crate::mission_content_loading::ProgramWorldLocales {
+        game_default_c_locale: true,
+        ls3df_default_c_locale: true,
+    };
+    assert_eq!(
+        session.initialize_owned_detector_programs(&mut NoBeep, locales),
+        Err(crate::mission_load_session::SessionActorProgramError::OwnedByActorsGameInit)
+    );
+    assert!(!detector_runtime_started(&session, detectors[1]));
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    session.load_save_progress_mut().progress = None;
+    discard_with_program_runtimes(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn a_later_init_stop_after_actors_game_init_still_disposes_to_zero_owners() {
+    let fixture = Fixture::new();
+    let (mut session, detectors, _) = session_with_detectors(&fixture, 3);
+    assert_eq!(session.execute(InitStep::ActorsGameInit), Ok(()));
+    assert!(session.actors_game_init().unwrap().completed);
+    // The next step has no owner: Init stops with compiled detector
+    // runtimes retained.
+    assert!(session.execute(InitStep::ActorLists).is_err());
+    assert_eq!(
+        session.discard_terminal(),
+        Err(crate::mission_load_session::MissionDiscardCallError::ProgramRuntimeRetained)
+    );
+    let release = session
+        .discard_terminal_after_interrupted_init_host()
+        .unwrap();
+    let mut released = release
+        .actor_runtimes
+        .iter()
+        .map(|discard| discard.actor)
+        .collect::<Vec<_>>();
+    released.reverse();
+    assert_eq!(released, detectors);
+    assert!(release.global_runtimes.is_empty());
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// A frame made by `create` at `pos`, owned by `actor`. A projector stands
+/// for a visual: the arena can release it without loaded resources.
+fn give_actor_frame_of(
+    session: &mut MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+    create: impl FnOnce(&mut crate::model_loading::ModelArena) -> crate::frame_transform::FrameKey,
+    pos: [f32; 3],
+) -> crate::frame_transform::FrameKey {
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let key = create(arena);
+    arena.set_frame_position(key, pos).unwrap();
+    let state = content.actors.world.base_state_mut_for_test(actor);
+    state.frame = Some(arena.lookup_reference(key));
+    state.release_frame = 1;
+    key
+}
+
+/// Takes a test-made sector out of the scene ring and releases it, after
+/// unlinking the actor frames placed in it; mission disposal releases only
+/// the sectors the scene load made.
+fn release_test_sector(
+    arena: &mut crate::model_loading::ModelArena,
+    sector: crate::scene_ownership::SectorKey,
+    children: &[crate::frame_transform::FrameKey],
+) {
+    for &child in children {
+        arena.graph.link_to(child, None).unwrap();
+    }
+    arena.sector_add_to_scene_ring(sector, None).unwrap();
+    arena.release(sector.frame()).unwrap();
+}
+
+#[test]
+fn actors_game_init_places_detector_frames_as_scene2_ones() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let scene = session.scene().unwrap().unwrap();
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let second = crate::scene_lightness::loaded_sector_fixture(arena, scene, [10.0, 0.0, 0.0]);
+    let moved = content.create_mission_actor_for_test(5);
+    let model = content.create_mission_actor_for_test(5);
+    let mesh = content.create_mission_actor_for_test(5);
+    // In the primary sector, at a position inside the second one.
+    let moved_frame = give_actor_frame(&mut session, moved, [10.25, 0.5, -0.25], [0.0, 0.0, 1.0]);
+    // A model under a dummy under the primary sector.
+    let model_frame = give_actor_frame_of(
+        &mut session,
+        model,
+        |arena| arena.create_model().unwrap().root(),
+        [0.5, 0.0, 0.0],
+    );
+    // A visual with projector and shadow bits set.
+    let mesh_frame = give_actor_frame_of(
+        &mut session,
+        mesh,
+        |arena| arena.create_projector().unwrap(),
+        [0.0, 0.0, 0.0],
+    );
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let holder = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(holder, [1.0, 2.0, 3.0]).unwrap();
+    arena.graph.link_to(holder, Some(primary)).unwrap();
+    arena.graph.link_to(model_frame, Some(holder)).unwrap();
+    arena.graph.link_to(moved_frame, Some(primary)).unwrap();
+    arena.graph.link_to(mesh_frame, Some(primary)).unwrap();
+    arena
+        .graph
+        .set_visual_projector_mode(mesh_frame, 2)
+        .unwrap();
+    arena.graph.set_visual_shadow_mode(mesh_frame, 2).unwrap();
+    let model_world = arena.frame_world_position(model_frame).unwrap();
+    assert_eq!(model_world, [1.5, 2.0, 3.0]);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    assert_eq!(session.execute(InitStep::ActorsGameInit), Ok(()));
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &content.actors.world;
+    // SetFrameSectorPos at the world position relinks into the second
+    // sector; the saved parent is the one before.
+    assert_eq!(
+        arena.links(moved_frame).unwrap().parent,
+        Some(second.frame())
+    );
+    assert_eq!(
+        world.state(moved).unwrap().saved_placement.unwrap().parent,
+        Some(arena.lookup_reference(primary))
+    );
+    // The model joins the first sector above it, keeping its world
+    // position; GetPos then reads the relinked local position.
+    assert_eq!(arena.links(model_frame).unwrap().parent, Some(primary));
+    assert_eq!(
+        arena.frame_world_position(model_frame).unwrap(),
+        model_world
+    );
+    assert_eq!(world.state(model).unwrap().pos(), model_world);
+    assert_eq!(
+        world.state(model).unwrap().saved_placement.unwrap().parent,
+        Some(arena.lookup_reference(holder))
+    );
+    // DebustizeFrame clears the projector bits; detectors get no
+    // NoShadowFrame.
+    assert_eq!(
+        arena.state(mesh_frame).unwrap().visual_flags & 0x6600,
+        0x0600
+    );
+    arena.release(holder).unwrap();
+    release_test_sector(arena, second, &[moved_frame]);
+    discard_with_program_runtimes(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn base_game_init_follows_the_actor_type_arms() {
+    use crate::actor_frames::FrameUserData;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let scene = session.scene().unwrap().unwrap();
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let second = crate::scene_lightness::loaded_sector_fixture(arena, scene, [10.0, 0.0, 0.0]);
+    let parked = content.create_mission_actor_for_test(4);
+    let sunk = content.create_mission_actor_for_test(4);
+    let low = content.create_mission_actor_for_test(4);
+    let high = content.create_mission_actor_for_test(4);
+    let loose = content.create_mission_actor_for_test(4);
+    let plain = content.create_mission_actor_for_test(1);
+    let shot = content.create_mission_actor_for_test(1);
+    let held = content.create_mission_actor_for_test(1);
+    let other = content.create_mission_actor_for_test(1);
+    content.actors.world.base_state_mut_for_test(shot).word_10 = 0x21;
+    content.actors.world.base_state_mut_for_test(held).word_10 = 6;
+    assert_eq!(content.actors.world.state(plain).unwrap().actor_type(), 1);
+    // A car under a non-sector parent; a car with no parent.
+    let parked_frame = give_actor_frame(&mut session, parked, [10.0, 0.1, 0.0], [0.0, 0.0, 1.0]);
+    let sunk_frame = give_actor_frame(&mut session, sunk, [10.0, -1.5, 0.0], [0.0, 0.0, 1.0]);
+    let low_frame = give_actor_frame(&mut session, low, [10.0, -2.24, 0.0], [0.0, 0.0, 1.0]);
+    let high_frame = give_actor_frame(&mut session, high, [10.0, -0.26, 0.0], [0.0, 0.0, 1.0]);
+    let loose_frame = give_actor_frame(&mut session, loose, [10.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // A plain actor's visual with a visual child, all bits set.
+    let plain_frame = give_actor_frame_of(
+        &mut session,
+        plain,
+        |arena| arena.create_projector().unwrap(),
+        [0.0; 3],
+    );
+    // A shot in the primary sector at a position inside the second.
+    let shot_frame = give_actor_frame(&mut session, shot, [10.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // A frame whose slot already holds another actor.
+    let held_frame = give_actor_frame(&mut session, held, [0.0; 3], [1.0, 0.0, 0.0]);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let stand = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(stand, [0.0, 0.25, 0.0]).unwrap();
+    arena.graph.link_to(parked_frame, Some(stand)).unwrap();
+    arena.graph.link_to(sunk_frame, Some(stand)).unwrap();
+    arena.graph.link_to(low_frame, Some(stand)).unwrap();
+    arena.graph.link_to(high_frame, Some(stand)).unwrap();
+    let child = arena.create_projector().unwrap();
+    arena.graph.link_to(child, Some(plain_frame)).unwrap();
+    for key in [plain_frame, child] {
+        arena.graph.set_visual_projector_mode(key, 2).unwrap();
+        arena.graph.set_visual_shadow_mode(key, 2).unwrap();
+    }
+    arena.graph.link_to(shot_frame, Some(primary)).unwrap();
+    let slot = arena.create_actor_data_record(Some(other)).unwrap();
+    arena
+        .set_user_data(held_frame, FrameUserData::ActorRecord(slot))
+        .unwrap();
+    let rotation = arena.graph.frame_rotation(held_frame).unwrap();
+
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    for actor in [parked, sunk, low, high, loose, plain, shot, held] {
+        world.base_game_init(arena, scene, actor).unwrap();
+    }
+    // The car arm: LinkTo(primary sector, I3DLINK_UPDMATRIX) keeping the
+    // world position (the stand lifts both by 0.25), then
+    // SetFrameSectorPos at y + 1.0f; the saved parent is read after it.
+    // The second sector's hull spans y -1..1: y = 0.35 raised to 1.35 stays
+    // in the primary sector, y = -1.25 raised to -0.25 enters the second
+    // one. The placed arm then runs at the unraised position and moves both
+    // again.
+    assert_eq!(
+        world.state(parked).unwrap().saved_placement.unwrap().parent,
+        Some(arena.lookup_reference(primary))
+    );
+    assert_eq!(
+        arena.links(parked_frame).unwrap().parent,
+        Some(second.frame())
+    );
+    assert_eq!(
+        world.state(sunk).unwrap().saved_placement.unwrap().parent,
+        Some(arena.lookup_reference(second.frame()))
+    );
+    assert_eq!(arena.links(sunk_frame).unwrap().parent, Some(primary));
+    // The raise is 1.0 within 0.01: world y = -1.99 enters the second
+    // sector only with a raise of at least 0.99, y = -0.01 only with one of
+    // at most 1.01.
+    for (car, frame, after) in [
+        (low, low_frame, primary),
+        (high, high_frame, second.frame()),
+    ] {
+        assert_eq!(
+            world.state(car).unwrap().saved_placement.unwrap().parent,
+            Some(arena.lookup_reference(second.frame()))
+        );
+        assert_eq!(arena.links(frame).unwrap().parent, Some(after));
+    }
+    // SetFrameSectorPos only picks the sector: the saved local position is
+    // the unraised world one in the second sector's space.
+    assert_eq!(
+        world.state(sunk).unwrap().saved_placement.unwrap().pos,
+        [0.0, -1.25, 0.0]
+    );
+    // No parent: the car arm and the sector arm are skipped.
+    assert_eq!(arena.links(loose_frame).unwrap().parent, None);
+    assert_eq!(
+        world.state(loose).unwrap().saved_placement.unwrap().parent,
+        None
+    );
+    // ACTOR_ACTOR: not_saved, DebustizeFrame and NoShadowFrame over the
+    // subtree, no sector placement.
+    assert!(world.state(plain).unwrap().is_unknown65());
+    for key in [plain_frame, child] {
+        assert_eq!(arena.state(key).unwrap().visual_flags & 0x6600, 0);
+    }
+    // ACTOR_ACTOR_SHOT: no SetFrameSectorPos, no not_saved.
+    assert_eq!(arena.links(shot_frame).unwrap().parent, Some(primary));
+    assert!(!world.state(shot).unwrap().is_unknown65());
+    // A slot already holding an actor: frame_actor_set stays false and the
+    // slot keeps its actor.
+    assert!(!world.state(held).unwrap().frame_actor_set());
+    assert_eq!(
+        arena.user_data(held_frame).unwrap(),
+        FrameUserData::ActorRecord(slot)
+    );
+    assert_eq!(arena.actor_data_record(slot), Ok(Some(other)));
+    let saved = world.state(held).unwrap().saved_placement.unwrap();
+    assert_eq!(
+        saved.rot.wxyz.map(f32::to_bits),
+        rotation.wxyz.map(f32::to_bits)
+    );
+    assert!(saved.on);
+    arena.release(stand).unwrap();
+    arena.release(child).unwrap();
+    release_test_sector(arena, second, &[parked_frame, high_frame]);
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
 }

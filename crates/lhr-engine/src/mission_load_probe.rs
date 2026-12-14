@@ -140,6 +140,12 @@ struct ScriptRunReport {
 struct ScheduleReport {
     entity_init: usize,
     detector_init: usize,
+    /// The detector programs were compiled by Init's completed
+    /// `ActorsGameInit`, not by the host pass.
+    detectors_by_game_init: bool,
+    /// The host detector pass was skipped because no Init had been
+    /// attempted yet.
+    detectors_before_init: bool,
     entity_ticks: usize,
     detector_ticks: usize,
     ticks_run: usize,
@@ -151,6 +157,7 @@ struct ScheduleReport {
 
 fn run_schedule_ticks(
     session: &mut MissionLoadSession,
+    init_attempted: bool,
     budget: &mut DispatchBudget,
     diagnostic: &mut ProbeDiagnostic,
     locales: ProgramWorldLocales,
@@ -163,11 +170,25 @@ fn run_schedule_ticks(
             return report;
         }
     }
-    match session.initialize_owned_detector_programs(diagnostic, locales) {
-        Ok(stepped) => report.detector_init = stepped,
-        Err(error) => {
-            report.error = Some(format!("detector init: {error:?}"));
-            return report;
+    // C_detector::GameInit owns each detector's C_program::Init. Once Init's
+    // ActorsGameInit loop completed, it compiled every detector program; the
+    // host pass is only for an Init that already stopped before that loop
+    // (and refuses after a partial loop). Before any Init attempt the pass
+    // is skipped: its compile and host discard would leave the programs
+    // without fresh-Init admission, and the later ordered Init's
+    // ActorsGameInit would refuse them.
+    let detectors_by_game_init = session
+        .actors_game_init()
+        .is_some_and(|actors| actors.completed);
+    report.detectors_by_game_init = detectors_by_game_init;
+    report.detectors_before_init = !init_attempted;
+    if !detectors_by_game_init && init_attempted {
+        match session.initialize_owned_detector_programs(diagnostic, locales) {
+            Ok(stepped) => report.detector_init = stepped,
+            Err(error) => {
+                report.error = Some(format!("detector init: {error:?}"));
+                return report;
+            }
         }
     }
     for _ in 0..5 {
@@ -178,11 +199,15 @@ fn run_schedule_ticks(
                 break;
             }
         }
-        match session.tick_owned_detector_programs(16, budget, diagnostic, locales) {
-            Ok(stepped) => report.detector_ticks += stepped,
-            Err(error) => {
-                report.error = Some(format!("detector tick: {error:?}"));
-                break;
+        // Uncompiled detector programs (the pass skipped before Init) are
+        // not ticked.
+        if !report.detectors_before_init {
+            match session.tick_owned_detector_programs(16, budget, diagnostic, locales) {
+                Ok(stepped) => report.detector_ticks += stepped,
+                Err(error) => {
+                    report.error = Some(format!("detector tick: {error:?}"));
+                    break;
+                }
             }
         }
         match session.tick_owned_light_cache(16) {
@@ -203,15 +228,34 @@ fn run_schedule_ticks(
     report
 }
 
+/// Host retirement of the actor and global program runtimes the script
+/// diagnostic (or an Init before it) left, so terminal disposal sees none.
+fn discard_script_runtimes(session: &mut MissionLoadSession) -> Result<(), String> {
+    session.discard_actor_program_runtimes_host()?;
+    session
+        .discard_global_program_runtimes_host()
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
 /// Owned program init plus the single `GameInitStart` run over the live
 /// session owners as a separate dependency diagnostic. When the ordered
 /// `Init` already reached `GlobalProgramStart`, that step is the single
 /// owner of both: its recorded outcome and remaining dispatch guard are
 /// reused and nothing is initialized or run again. This does not bypass
-/// earlier missing Init owners in a playable startup path. Runtimes
-/// are discarded host-side afterwards so terminal disposal sees no retained
+/// earlier missing Init owners in a playable startup path. It runs before
+/// the probe's independent ordered `Init` when the composed start did not
+/// enter `Init` (`init_attempted` false); the host detector-program pass
+/// then is skipped, so the later `ActorsGameInit` still finds fresh
+/// programs. After an `Init` attempt it is skipped when `ActorsGameInit`
+/// completed and refuses when that loop stopped partway (see
+/// `initialize_owned_detector_programs`). Runtimes are discarded host-side
+/// afterwards, on every return, so terminal disposal sees no retained
 /// program state; this is Init, not Done.
-fn run_game_init_scripts(session: &mut MissionLoadSession) -> Result<ScriptRunReport, String> {
+fn run_game_init_scripts(
+    session: &mut MissionLoadSession,
+    init_attempted: bool,
+) -> Result<ScriptRunReport, String> {
     let mut diagnostic = ProbeDiagnostic::default();
     let record = session.game_init_programs().clone();
     let budget = DispatchBudget::new(record.budget_remaining.unwrap_or(PROBE_DISPATCH_BUDGET))
@@ -219,10 +263,10 @@ fn run_game_init_scripts(session: &mut MissionLoadSession) -> Result<ScriptRunRe
     let mut budget = match budget {
         Ok(budget) => budget,
         Err(error) => {
-            let discard = session
-                .discard_global_program_runtimes_host()
-                .map_err(|discard| format!("{error}; runtimes discard: {discard:?}"));
-            return Err(discard.err().unwrap_or(error));
+            return Err(match discard_script_runtimes(session) {
+                Ok(()) => error,
+                Err(discard) => format!("{error}; runtimes discard: {discard}"),
+            });
         }
     };
     // Program runtimes must be discarded before reporting no matter how the
@@ -254,25 +298,37 @@ fn run_game_init_scripts(session: &mut MissionLoadSession) -> Result<ScriptRunRe
         (Ok(()), Some(Ok(_)), Err(error)) => Err(format!("runtimes discard: {error}")),
         (Err(init), _, Err(discard)) => Err(format!("{init}; runtimes discard: {discard}")),
         (Ok(()), None, _) => Err("unreachable GameInitStart admission".into()),
-    }?;
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        // Actor runtimes (an Init's ActorsGameInit compiles) go too.
+        Err(error) => {
+            return Err(match discard_script_runtimes(session) {
+                Ok(()) => error,
+                Err(discard) => format!("{error}; runtimes discard: {discard}"),
+            })
+        }
+    };
     // Scheduler ticks run only after a successful GameInitStart, against
     // the same live owners and the shared never-replenished budget.
     let locales = ProgramWorldLocales {
         game_default_c_locale: true,
         ls3df_default_c_locale: true,
     };
-    let schedule = run_schedule_ticks(session, &mut budget, &mut diagnostic, locales);
+    let schedule = run_schedule_ticks(
+        session,
+        init_attempted,
+        &mut budget,
+        &mut diagnostic,
+        locales,
+    );
     // Capture the refusing arms before the tick runtimes retire below:
     // after discard every program reads Ready again.
     let frontier = session.detector_schedule_frontier();
     // Tick runtimes back out the same way: entity/detector runtimes are
     // retired explicitly so terminal disposal sees no retained VM state.
-    session
-        .discard_actor_program_runtimes_host()
+    discard_script_runtimes(session)
         .map_err(|error| format!("schedule runtimes discard: {error}"))?;
-    session
-        .discard_global_program_runtimes_host()
-        .map_err(|error| format!("schedule runtimes discard: {error:?}"))?;
     Ok(ScriptRunReport {
         outcome,
         beeps: diagnostic.beeps,
@@ -561,19 +617,29 @@ impl lhr_engine::load_scene_callback::LoadingScreenDevice for FreerideOpenDevice
     }
 }
 
-fn discard_freeride_probe(session: &mut MissionLoadSession) -> Result<(), String> {
-    if session
-        .loader()
-        .is_some_and(|loader| loader.content.has_retained_program_runtime())
-    {
-        session.discard_actor_program_runtimes_host()?;
-        session
-            .discard_global_program_runtimes_host()
-            .map_err(|error| format!("global program host discard: {error:?}"))?;
-    }
+/// Terminal disposal after an interrupted start, releasing retained program
+/// runtimes first (host cleanup, not GameDone).
+fn discard_interrupted_probe(
+    session: &mut MissionLoadSession,
+) -> Result<lhr_engine::mission_load_session::InterruptedInitRuntimeRelease, String> {
     session
-        .discard_terminal()
+        .discard_terminal_after_interrupted_init_host()
         .map_err(|error| format!("{error:?}"))
+}
+
+fn runtime_release_line(
+    release: &Result<lhr_engine::mission_load_session::InterruptedInitRuntimeRelease, String>,
+) -> String {
+    match release {
+        Ok(release) => format!(
+            "Program runtimes released by the host before terminal disposal (not GameDone): actor={} global={}",
+            release.actor_runtimes.len(),
+            release.global_runtimes.len()
+        ),
+        Err(error) => format!(
+            "Program runtime release and terminal disposal (host cleanup) stopped: {error}"
+        ),
+    }
 }
 
 pub(super) fn run_freeride_start(
@@ -814,7 +880,9 @@ pub(super) fn run_freeride_start(
         session.owned_counts()
     )
     .unwrap();
-    let disposal = discard_freeride_probe(&mut session);
+    let release = discard_interrupted_probe(&mut session);
+    writeln!(report, "{}", runtime_release_line(&release)).unwrap();
+    let disposal = release.map(|_| ());
     writeln!(
         report,
         "Terminal disposal: {disposal:?}; phase: {:?}; failure: {:?}",
@@ -1178,7 +1246,10 @@ pub fn run(
     // Game effects use represented live owners and stop on unavailable ones.
     // Host runtime discard is not original GameDone or mission completion.
     let scripts = if matches!(game_init, Ok(())) {
-        run_game_init_scripts(&mut session)
+        // Before an ordered Init is attempted the detector host pass is
+        // skipped (see run_schedule_ticks).
+        let init_attempted = new_mission.init().entered();
+        run_game_init_scripts(&mut session, init_attempted)
     } else {
         Err("skipped after stopped GameInit prefix".into())
     };
@@ -1214,12 +1285,19 @@ pub fn run(
             )
             .unwrap();
             let schedule = &script.schedule;
+            let detector_init = if schedule.detectors_by_game_init {
+                "ActorsGameInit".to_string()
+            } else if schedule.detectors_before_init {
+                "skipped before Init".to_string()
+            } else {
+                schedule.detector_init.to_string()
+            };
             match &schedule.error {
                 None => writeln!(
                     report,
                     "GameInit scheduling: entity_init={} detector_init={} ticks={} entity_ticks={} detector_ticks={} light_tick_evals={} lights_on={} lights_off={}",
                     schedule.entity_init,
-                    schedule.detector_init,
+                    detector_init,
                     schedule.ticks_run,
                     schedule.entity_ticks,
                     schedule.detector_ticks,
@@ -1231,7 +1309,7 @@ pub fn run(
                     report,
                     "GameInit scheduling stopped: {detail} after entity_init={} detector_init={} ticks={} entity_ticks={} detector_ticks={} light_tick_evals={} lights_on={} lights_off={}",
                     schedule.entity_init,
-                    schedule.detector_init,
+                    detector_init,
                     schedule.ticks_run,
                     schedule.entity_ticks,
                     schedule.detector_ticks,
@@ -1409,7 +1487,9 @@ pub fn run(
         session.owned_counts()
     )
     .unwrap();
-    let discard = session.discard_terminal();
+    let release = discard_interrupted_probe(&mut session);
+    writeln!(report, "{}", runtime_release_line(&release)).unwrap();
+    let discard = release.map(|_| ());
     writeln!(
         report,
         "Terminal disposal: {:?}",

@@ -43,8 +43,13 @@ impl TextureImageSource for Images {
 struct Effects {
     events: Vec<RuntimeEffect>,
     fail: Option<RuntimeEffect>,
+    /// The fixture game's `act_state_changed`, lent to SetActState.
+    act_state_changed: bool,
 }
 impl RuntimeBackend for Effects {
+    fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+        Some(&mut self.act_state_changed)
+    }
     fn effect(
         &mut self,
         _: RuntimeView<'_>,
@@ -432,6 +437,25 @@ fn traffic_sector_sound_needs_the_vehicle_owner_only_on_a_hit() {
     assert_eq!(runtime.fields.program_counter(), 1);
     assert_eq!(runtime.stage, RuntimeStage::ProcessInterrupted);
     fixture.finish();
+}
+
+#[test]
+fn act_setstate_through_the_lookup_backend_raises_the_game_flag() {
+    let mut f = Fixture::new(&[(
+        b"main",
+        b"commandblock 1\ndim_act 1\nfindactor 0,\"alpha\"\nact_setstate 0,inactive\ncommandblock 0",
+    )]);
+    f.init();
+    let world = &f.loader.content.actors.world;
+    assert_eq!(world.state(f.actors[0]).unwrap().act_state(), 0);
+    assert!(!f.effects.act_state_changed);
+    // CMD_ACT_SETSTATE through LookupRuntimeBackend reaches SetActState
+    // (GAME 0x406da0) with the game's act_state_changed lent.
+    f.process(0, &mut Diagnostic::default()).unwrap();
+    let world = &f.loader.content.actors.world;
+    assert_eq!(world.state(f.actors[0]).unwrap().act_state(), 1);
+    assert!(f.effects.act_state_changed);
+    f.finish();
 }
 
 #[test]
@@ -1605,8 +1629,12 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
     // A detector is not human: the native type-break maps to a silent
     // no-op success, while act-state writes land.
     assert_eq!(lookup.human_add_weapon(detector, 9, 7, 100), Ok(()));
-    lookup.set_actor_act_state(detector, 1).unwrap();
+    let mut changed = false;
+    lookup
+        .set_actor_act_state(detector, 1, Some(&mut changed))
+        .unwrap();
     assert_eq!(lookup.world.state(detector).unwrap().state_1c, 1);
+    assert!(changed);
     // Entity state round-trips through the same live owner.
     let stale = crate::script_scheduler::ActorReferenceId::from_existing(999);
     assert!(lookup.load_entity_process_state(Some(detector)).is_err());
@@ -1621,7 +1649,7 @@ fn lookup_world_maps_type_mismatch_silently_and_propagates_stale() {
         )
         .is_err());
     assert!(matches!(
-        lookup.set_actor_act_state(stale, 0),
+        lookup.set_actor_act_state(stale, 0, Some(&mut changed)),
         Err(crate::script_lookup::LookupError::Backend(_))
     ));
     assert!(matches!(
@@ -1828,22 +1856,36 @@ fn program_set_event_via_world_sets_jump_and_act_state() {
     world.return_entity_program(actor, Some(prog)).unwrap();
     assert_eq!(world.state(actor).unwrap().state_1c, 5);
     // First SetEvent should succeed, jump to EVENT (index 0) and set act_state to 0
-    let ok = world.program_set_event(actor, 60001).unwrap();
+    let mut changed = false;
+    // Without the game's flag the reached SetActState refuses before the
+    // program moves.
+    assert!(world.program_set_event(actor, 60001, None).is_err());
+    assert_eq!(world.state(actor).unwrap().state_1c, 5);
+    let ok = world
+        .program_set_event(actor, 60001, Some(&mut changed))
+        .unwrap();
     assert!(ok);
+    assert!(changed);
     let prog_ref = world.entity(actor).unwrap().program.as_ref().unwrap();
     let rt = prog_ref.runtime().unwrap();
     assert_eq!(rt.fields.program_counter(), 0);
     assert_eq!(rt.fields.gosub_stack, vec![0x8000 | 0x4000]);
     assert_eq!(world.state(actor).unwrap().state_1c, 0);
     // Already inside event -> second call should return false (busy)
-    let busy = world.program_set_event(actor, 60001).unwrap();
+    let busy = world
+        .program_set_event(actor, 60001, Some(&mut changed))
+        .unwrap();
     assert!(!busy);
     // Missing event -> true (no jump, no state change)
-    let missing = world.program_set_event(actor, 99999).unwrap();
+    let missing = world
+        .program_set_event(actor, 99999, Some(&mut changed))
+        .unwrap();
     assert!(missing);
     // Stale actor propagates
     let stale = crate::script_scheduler::ActorReferenceId::from_existing(9999);
-    assert!(world.program_set_event(stale, 60001).is_err());
+    assert!(world
+        .program_set_event(stale, 60001, Some(&mut changed))
+        .is_err());
     // Non-entity actor returns true without effect (native type gate)
     let backing2 = SourceBacking {
         storage: Some(ActorStorageId(1)),
@@ -1865,7 +1907,7 @@ fn program_set_event_via_world_sets_jump_and_act_state() {
     let base_actor = world2
         .construct_base(0x83000000, base2, &mut heap2)
         .unwrap();
-    assert!(world2.program_set_event(base_actor, 60001).unwrap());
+    assert!(world2.program_set_event(base_actor, 60001, None).unwrap());
     assert_eq!(world2.state(base_actor).unwrap().state_1c, 7);
 }
 
@@ -2190,6 +2232,13 @@ fn tick_detector_programs_steps_owned_live_state_through_context() {
         context.tick_detector_programs(&mut world, 3, &mut budget),
         Err(crate::mission_content_loading::program_world::DetectorTickError::Runtime(_))
     ));
+    // PROGRAM_STORAGE's SetActState(2) went through the lookup backend with
+    // the game's flag (GAME 0x406da0 raises it before the store).
+    assert!(effects.act_state_changed);
+    assert_eq!(
+        world.state(detector).unwrap().act_state(),
+        crate::actor_world::ACTSTATE_NONE
+    );
     let stored = world
         .detector(detector)
         .unwrap()

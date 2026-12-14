@@ -94,32 +94,41 @@ pub struct BaseActorState {
     pub release_frame: u8,
     pub bytes_6d_6f: [u8; 3],
     /// Script-visible dead latch for GETACTORSDIST/actor reads (mafia-re
-    /// game/actors/C_actor.h:359 dead at 0x5e, GetDead GAME 0x47afc0).
-    /// Starts clear; GameInit/Tick producers stay open.
+    /// c894500 game/actors/C_actor.h:369 dead at 0x5e, GetDead GAME 0x47afc0).
+    /// Starts clear; `C_actor::GameInit` (GAME 0x405fa0,
+    /// [`ActorWorld::base_game_init`]) clears it; Tick producers stay open.
     /// No overlay entry; rides Process 0x6d3b0.
     pub dead: bool,
-    /// Script-visible alive latch (mafia-re game/actors/C_actor.h:355-357:
+    /// Script-visible alive latch (mafia-re c894500 game/actors/C_actor.h:368:
     /// 0x5d bool alive, true from GameInit till the end; GetAlive GAME
     /// 0x47afd0 reads it). Starts at not alive (working deterministic
     /// default for the pre-GameInit seed; the native C_actor ctor leaves it
-    /// true, the GameInit writer setting it stays DEFERRED).
+    /// true); `C_actor::GameInit` ([`ActorWorld::base_game_init`]) sets it.
     /// No overlay entry of its own; rides the 0x17d2e0 stop entry.
     pub alive: bool,
-    /// Script-visible rendered latch (mafia-re game/actors/C_actor.h:359:
+    /// Script-visible rendered latch (mafia-re c894500
+    /// game/actors/C_actor.h:370:
     /// 0x5f bool rendered, false from GameInit; GetRendered GAME 0x4a9990
     /// reads it; a copy of the body lives in g_sledovacka.cpp). Starts
-    /// clear; the GameInit writer and the scene-last-frame producer stay
-    /// DEFERRED.
+    /// clear; `C_actor::GameInit` ([`ActorWorld::base_game_init`]) clears it;
+    /// the scene-last-frame producer stays DEFERRED.
     /// No overlay entry of its own; rides the 0x17d2e0 stop entry.
     pub rendered: bool,
+    /// The frame placement `C_actor::GameInit` (GAME 0x405fa0) saved
+    /// (`saved_on` +0x5c, `saved_pos` +0x3c, `saved_rot` +0x48,
+    /// `saved_parent` +0x58). `None` until a GameInit with a frame stores
+    /// it; the raw window bytes at those offsets are stale seed, never read
+    /// as placement.
+    pub saved_placement: Option<SavedFramePlacement>,
 }
 /// Original active actor-state value (mafia-re 113b5b6
 /// game/actors/C_actor.h:61 ACTSTATE_ACTIVE 0): the GameInit steady state,
 /// also written by Rebirth.
 pub const ACTSTATE_ACTIVE: u32 = 0;
 /// Original inert actor-state value (mafia-re 113b5b6 game/actors/C_actor.h:63
-/// ACTSTATE_NONE 2): SetActState never enters it and Rebirth is the only
-/// writer that leaves it.
+/// ACTSTATE_NONE 2): SetActState enters it (the detector program commands
+/// push 2, GAME 0x433f0d and 0x46e116) but never leaves it; Rebirth is the
+/// only writer that does.
 pub const ACTSTATE_NONE: u32 = 2;
 impl BaseActorState {
     fn construct(seed: BaseActorSeed) -> Self {
@@ -145,6 +154,7 @@ impl BaseActorState {
             dead: false,
             alive: false,
             rendered: false,
+            saved_placement: None,
         }
     }
     /// Original GetDead read.
@@ -252,6 +262,18 @@ impl BaseActorState {
     /// ActorWorld::set_detector_signal (GAME 0x47b760).
     pub fn set_unknown65(&mut self, on: bool) {
         self.bytes_64_65[1] = u8::from(on);
+    }
+    /// `not_saved` (+0x65, mafia-re c894500 game/actors/C_actor.h:378; the
+    /// name is mafia-re's): the byte [`Self::set_unknown65`] stores, as
+    /// `C_actor::GameInit` and `C_detector::GameInit` write it.
+    pub fn set_not_saved(&mut self, on: bool) {
+        self.set_unknown65(on);
+    }
+    /// The `act_state` word (+0x1c) stored directly, as `C_actor::Init` and
+    /// `C_actor::GameInit` do; [`ActorWorld::set_actor_act_state`] is the
+    /// guarded `SetActState`.
+    pub fn store_act_state(&mut self, state: u32) {
+        self.state_1c = state;
     }
     /// GAME 0x4091d0 (RVA 0x91d0) C_actor::Release (mafia-re 113b5b6
     /// game/actors/C_actor.h:196-203): decrement the 0x0c reference count
@@ -459,8 +481,8 @@ pub fn actor_savegame_size(frame_name: Option<&str>) -> u32 {
 /// (`act_state == ACTSTATE_NONE || act_state == state`). No standalone FUNCTION
 /// copy exists for the guard alone and the parent entry is retained in the
 /// overlay as ActorWorld::set_actor_act_state, so no new RVA is claimed here.
-/// True when the store plus the game-side change notification would run; the
-/// game owner stays DEFERRED and only the verdict is staged.
+/// True when the store plus the game-side change notification would run;
+/// [`ActorWorld::set_actor_act_state`] applies both.
 pub fn set_act_state_applies(current: u32, new_state: u32) -> bool {
     current != ACTSTATE_NONE && current != new_state
 }
@@ -504,17 +526,6 @@ pub fn game_done_frame_actor_release_gate(
 ) -> bool {
     frame_actor_set && slot_present_and_set
 }
-/// GAME 0x547130 (RVA 0x147130) C_actor::SetFrameActor EXPLICIT
-/// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_actor.h:507-519): give
-/// the frame the actor-pointer slot, freeing the previous user data (and a
-/// null-pointed allocation). The frame user-data owner does not exist here,
-/// so no pointer is stored and no allocation is freed.
-pub fn set_frame_actor_unsupported() {}
-/// GAME 0x604d90 (RVA 0x204d90) C_actor::GetFrameActor EXPLICIT
-/// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_actor.h:492-505): read
-/// the frame user data as the actor-pointer slot. The frame owner does not
-/// exist here, so no pointer is returned.
-pub fn get_frame_actor_unsupported() {}
 /// Staged live-frame placement words read by C_actor::InternalPlacementReset
 /// (mafia-re 113b5b6 game/actors/C_actor.h:350-354: 0x3c saved_pos,
 /// 0x48 saved_rot, 0x58 saved_parent). The rotation is x/y/z/s like S_quat
@@ -562,17 +573,6 @@ pub fn load_guid_number_for_version(version: u8, number: i32) -> Option<i32> {
     const ACTOR_SAVEGAME_VERSION: u8 = 3;
     (version == ACTOR_SAVEGAME_VERSION).then_some(number)
 }
-/// GAME 0x407cd0 (RVA 0x7cd0) C_actor::DebustizeFrame EXPLICIT
-/// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_actor.cpp:1613-1624):
-/// clear the projector mode on the frame's visuals, the frame's and its
-/// children's, from the last child. The frame/visual owners do not exist
-/// here, so no mode is cleared.
-pub fn debustize_frame_unsupported() {}
-/// GAME 0x407d10 (RVA 0x7d10) C_actor::NoShadowFrame EXPLICIT
-/// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_actor.cpp:1626-1637):
-/// the same walk for the shadow mode. The frame/visual owners do not exist
-/// here, so no mode is cleared.
-pub fn no_shadow_frame_unsupported() {}
 /// RVA 0x32c10, VA 0x432c10 (`C_detector::SaveGameGetSize`, mafia-re fe7e746
 /// `game/actors/C_detector.cpp:83-88`).
 /// STUB: the upstream body logs and returns 0 without touching a buffer; the
@@ -839,8 +839,14 @@ struct OwnedActor {
 #[path = "actor_program_disposal.rs"]
 mod program_disposal;
 pub use program_disposal::{ActorProgramDiscard, ActorProgramDiscardError, ActorProgramKind};
+#[path = "actor_game_init.rs"]
+mod game_init;
 #[path = "actor_program_dispatch.rs"]
 mod program_dispatch;
+pub use game_init::{
+    debustize_frame, get_frame_actor, no_shadow_frame, set_frame_actor, SavedFramePlacement,
+    ACTOR_ACTOR, ACTOR_ACTOR_SHOT, ACTOR_CAR,
+};
 /// Untouched native detector storage, including the embedded program seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectorSeed {
@@ -860,36 +866,47 @@ pub struct DetectorSeed {
 /// owners below (human_types read, in-range candidate gate, collision-arm
 /// flags, signal). The tick transport itself lives on the mission program
 /// world.
-/// DEFERRED (no credit, untouched here): the C_detector::GameInit body beyond
-/// the latch-nulling slice (C_actor::GameInit call, actor=self assignment,
-/// C_program::Init, unknown_65 handling, DebustizeFrame) and the coll-pointer
-/// nulling (colls/matrices, num), GameDone, and the CreateColls/EraseColls/
-/// CreateUO collision owners.
+/// C_detector::GameInit (GAME 0x432a00) runs whole as
+/// `ActorWorld::detector_game_init` (actor_game_init.rs).
+/// DEFERRED (no credit, untouched here): GameDone and the
+/// CreateColls/EraseColls/CreateUO collision and using-object owners.
 #[derive(Debug)]
 pub struct DetectorState {
     program: Option<CProgram>,
-    /// Detector +0xdc signal bit (mafia-re game/actors/C_detector.h:60-71:
-    /// GetSignal GAME 0x47b750 reads it, SetSignal GAME 0x47b760 stores it;
-    /// natively cleared by GameInit GAME 0x432a00, collapsed to zero here).
+    /// Detector +0xdc signal bit (mafia-re c894500
+    /// game/actors/C_detector.h:60-71: GetSignal GAME 0x47b750 reads it,
+    /// SetSignal GAME 0x47b760 stores it). The ctor leaves it, so it starts
+    /// as the seed's byte; `C_detector::GameInit` (GAME 0x432a00) clears it.
     /// Typed owner for the evidenced bit only; the surrounding +0xd8 raw
     /// bytes stay untouched in bytes_d8_ef, and the actor +0x65 clear that
     /// SetSignal performs first lives on the world owner (see
     /// ActorWorld::set_detector_signal), which alone reaches base storage.
-    /// Note: bytes_d8_ef[4] positionally images +0xdc but is stale seed that
-    /// set_signal never rewrites; all readers use signal, never that byte.
+    /// Note: bytes_d8_ef[4] positionally images +0xdc but is the construction
+    /// seed, never rewritten; all readers use signal, never that byte.
     pub signal: bool,
-    /// DETECTOR_WAITFORHIT latch at +0xde (mafia-re
+    /// DETECTOR_WAITFORHIT latch at +0xde (mafia-re c894500
     /// game/actors/C_detector.h:79-81): set while waiting for a hit with
     /// static collisions; CREATEDYNCOLL and ERASEDYNCOLL do nothing then.
-    /// Natively nulled by GameInit (GAME 0x432a00, C_detector.cpp:44-58);
-    /// collapsed to zero here like signal.
+    /// Starts as the seed's byte like signal; `C_detector::GameInit` (GAME
+    /// 0x432a00, mafia-re c894500 game/actors/C_detector.cpp:56-73) clears
+    /// it.
     pub wait_for_hit: bool,
-    /// DETECTOR_CREATEDYNCOLL latch at +0xdf (mafia-re
+    /// DETECTOR_CREATEDYNCOLL latch at +0xdf (mafia-re c894500
     /// game/actors/C_detector.h:82-84): dynamic collisions following the frame
-    /// (Update) until ERASEDYNCOLL. Natively nulled by GameInit; collapsed to
-    /// zero here. The collision arrays it gates stay with the future
-    /// collision owner.
+    /// (Update) until ERASEDYNCOLL. Starts as the seed's byte; cleared by
+    /// `C_detector::GameInit`. The collision arrays it gates stay with the
+    /// future collision owner.
     pub dyn_colls: bool,
+    /// `wait_for_use` (+0xdd, mafia-re c894500 game/actors/C_detector.h:98:
+    /// set by CreateUO until UseDetector; the name is mafia-re's). Taken
+    /// from the seed byte at construction (no ported writer sets it);
+    /// cleared by GameInit (GAME 0x432a45).
+    pub wait_for_use: bool,
+    /// The collision arrays CreateColls makes (+0x118 `colls`, +0x11c
+    /// `coll_matrices`, +0x120 `coll_inv_matrices`, +0x124 `num_colls`;
+    /// mafia-re's names). CreateColls (GAME 0x4330b0) has no owner here, so
+    /// these stay the seed's opaque words until GameInit nulls them.
+    pub collisions: DetectorCollisionWords,
     pub bytes_d8_ef: [u8; 24],
     pub word_f0: u32,
     pub word_f4: u32,
@@ -897,7 +914,26 @@ pub struct DetectorState {
     pub byte_104: u8,
     pub bytes_105_107: [u8; 3],
     pub words_108_114: [u32; 4],
-    pub bytes_118_127: [u8; 16],
+}
+/// The four collision words of [`DetectorState::collisions`]: opaque native
+/// values carried from the seed, never dereferenced or freed here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetectorCollisionWords {
+    pub colls: u32,
+    pub coll_matrices: u32,
+    pub coll_inv_matrices: u32,
+    pub num_colls: i32,
+}
+impl DetectorCollisionWords {
+    fn from_seed(bytes: [u8; 16]) -> Self {
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        Self {
+            colls: word(0),
+            coll_matrices: word(1),
+            coll_inv_matrices: word(2),
+            num_colls: word(3) as i32,
+        }
+    }
 }
 impl DetectorState {
     pub fn program(&self) -> Option<&CProgram> {
@@ -918,16 +954,17 @@ impl DetectorState {
     pub fn set_signal(&mut self, on: bool) {
         self.signal = on;
     }
-    /// Owned slice of C_detector::GameInit (mafia-re game/actors/
-    /// C_detector.cpp:44-62, GAME 0x432a00): null the signal and the
-    /// wait_for_hit/dyn_colls latches. The C_actor::GameInit call, the
-    /// actor=self assignment, C_program::Init, unknown_65 handling,
-    /// DebustizeFrame and the coll-pointer nulling (colls/matrices, num)
-    /// stay with their future owners.
-    pub fn apply_game_init(&mut self) {
+    /// The stores ending C_detector::GameInit (GAME 0x432a3f-0x432a69,
+    /// mafia-re c894500 game/actors/C_detector.cpp:65-72), in binary order:
+    /// `signal`, `wait_for_use`, `wait_for_hit`, `dyn_colls` false, then
+    /// the collision words NULL and `num_colls` 0, nothing freed. The whole
+    /// GameInit is `ActorWorld::detector_game_init`.
+    pub(crate) fn apply_game_init(&mut self) {
         self.signal = false;
+        self.wait_for_use = false;
         self.wait_for_hit = false;
         self.dyn_colls = false;
+        self.collisions = DetectorCollisionWords::default();
     }
     pub fn data_d8(&self) -> u32 {
         u32::from_le_bytes(self.bytes_d8_ef[..4].try_into().unwrap())
@@ -2338,16 +2375,15 @@ impl ActorWorld {
         let i = self.index(actor).expect("constructor owns actor");
         self.actors[i].detector = Some(DetectorState {
             program: Some(CProgram::construct(seed.program)),
-            // Native clears signal in C_detector::GameInit (GAME 0x432a00,
-            // C_detector.cpp:44-58), not in the ctor (0x432880,
-            // C_detector.cpp:18-22 sets only type); the zero here collapses
-            // that deferred-GameInit effect into construction (safe zero-init,
-            // consistent with the neighboring zeroed fields). The same
-            // collapse covers wait_for_hit (+0xde) and dyn_colls (+0xdf),
-            // nulled by the same GameInit.
-            signal: false,
-            wait_for_hit: false,
-            dyn_colls: false,
+            // The ctor (GAME 0x432880, mafia-re c894500
+            // game/actors/C_detector.cpp:18-22) writes none of +0xdc..+0xdf
+            // or +0x118..+0x124: they keep the allocation's bytes until
+            // C_detector::GameInit (GAME 0x432a00) clears them.
+            signal: seed.bytes_d8_ef[0xdc - 0xd8] != 0,
+            wait_for_use: seed.bytes_d8_ef[0xdd - 0xd8] != 0,
+            wait_for_hit: seed.bytes_d8_ef[0xde - 0xd8] != 0,
+            dyn_colls: seed.bytes_d8_ef[0xdf - 0xd8] != 0,
+            collisions: DetectorCollisionWords::from_seed(seed.bytes_118_127),
             bytes_d8_ef: seed.bytes_d8_ef,
             word_f0: 0,
             word_f4: seed.word_f4,
@@ -2355,7 +2391,6 @@ impl ActorWorld {
             byte_104: 0,
             bytes_105_107: seed.bytes_105_107,
             words_108_114: [0; 4],
-            bytes_118_127: seed.bytes_118_127,
         });
         self.actors[i]
             .detector
@@ -2736,6 +2771,11 @@ impl ActorWorld {
     pub(crate) fn door_mut_for_test(&mut self, actor: ActorReferenceId) -> &mut DoorState {
         let i = self.index(actor).expect("live test actor");
         self.actors[i].door.as_mut().expect("test door")
+    }
+    #[cfg(test)]
+    pub(crate) fn detector_mut_for_test(&mut self, actor: ActorReferenceId) -> &mut DetectorState {
+        let i = self.index(actor).expect("live test actor");
+        self.actors[i].detector.as_mut().expect("test detector")
     }
     /// The inline `C_door::ResetLinks` `C_game::Init` runs on each
     /// `ACTOR_DOOR` (see [`DoorState::reset_links`]).
@@ -4298,21 +4338,6 @@ impl ActorWorld {
             .program = program;
         Ok(())
     }
-    /// Owned slice of C_detector::GameInit (mafia-re game/actors/
-    /// C_detector.cpp:44-62, GAME 0x432a00): null the signal and the
-    /// wait_for_hit/dyn_colls latches. The C_actor::GameInit call, the
-    /// actor=self assignment, C_program::Init, unknown_65 handling,
-    /// DebustizeFrame and the coll-pointer nulling stay with future owners.
-    pub fn game_init_detector(&mut self, actor: ActorReferenceId) -> Result<(), ActorWorldError> {
-        let i = self.ready(actor)?;
-        self.guard_program_dispatch(actor)?;
-        self.actors[i]
-            .detector
-            .as_mut()
-            .ok_or(ActorWorldError::NotDetector)?
-            .apply_game_init();
-        Ok(())
-    }
     /// Owned slice of C_detector::Init (mafia-re game/actors/C_detector.cpp:24-30,
     /// GAME 0x432990): zero the human_types mask (+0xd8). The C_actor::Init
     /// gate and the actor=self assignment stay with the base owner.
@@ -4326,19 +4351,33 @@ impl ActorWorld {
         detector.bytes_d8_ef[..4].copy_from_slice(&[0; 4]);
         Ok(())
     }
-    /// Original C_actor::SetActState: store the ACTSTATE_* word. The +0x1c
-    /// identity follows C_actor.h (act_state at 0x1c, 0 from Init, matching
-    /// the zeroed real seeds); only this writer treats the word as act state.
-    /// The game-side change notification has no Game owner yet and is not
-    /// recorded here.
+    /// GAME 0x406da0 C_actor::SetActState (mafia-re c894500
+    /// game/actors/C_actor.cpp:1364-1372; Game.exe body read with
+    /// llvm-objdump: `mov eax,[ecx+0x1c]; cmp eax,2; je ret; cmp eax,[esp+4];
+    /// je ret; mov eax,[0x63788c]; mov eax,[eax+0x24]; mov byte [eax+0x10c],1;
+    /// mov [ecx+0x1c],edx; ret 4`). An actor in ACTSTATE_NONE keeps it and
+    /// the same state stores nothing; otherwise the game's
+    /// `act_state_changed` (C_game +0x10c) is raised first, then the +0x1c
+    /// word is stored. The caller lends the game's flag; without it a store
+    /// that would run refuses before any effect (no silent drop of the
+    /// notification). Returns whether the store ran.
     pub fn set_actor_act_state(
         &mut self,
         actor: ActorReferenceId,
         state: u32,
-    ) -> Result<(), ActorWorldError> {
+        game_act_state_changed: Option<&mut bool>,
+    ) -> Result<bool, ActorWorldError> {
         let i = self.index(actor)?;
+        if !set_act_state_applies(self.actors[i].state.state_1c, state) {
+            return Ok(false);
+        }
+        let changed = game_act_state_changed.ok_or(ActorWorldError::Effect {
+            stage: "SetActState",
+            detail: "C_game act_state_changed owner unavailable".into(),
+        })?;
+        *changed = true;
         self.actors[i].state.state_1c = state;
-        Ok(())
+        Ok(true)
     }
     /// Original C_program CMD_HUMAN_ADDWEAPON tail: resolve an ENTITY/PLAYER
     /// human and push the weapon record. Slot-placement and capacity rules,
@@ -4668,10 +4707,18 @@ impl ActorWorld {
     /// false if the caller should jump to its label (already inside an event).
     /// Only entity and detector programs are considered; other actors return
     /// true (no jump), matching the native type gate. Stale actors propagate.
+    /// A started event ends with the native `actor->SetActState(ACTSTATE_ACTIVE)`
+    /// (mafia-re c894500 game/mission/C_program.cpp:2821-2822) through
+    /// [`Self::set_actor_act_state`] with the lent game flag. Without a flag
+    /// the call refuses before the program moves whenever that store could
+    /// run; the outcome (no event, busy) is not predicted first, so this
+    /// also refuses calls that would not reach the store. Every ported
+    /// caller with a game owner lends the flag.
     pub fn program_set_event(
         &mut self,
         actor: ActorReferenceId,
         event_id: i32,
+        game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, ActorWorldError> {
         let i = self.index(actor)?;
         self.guard_program_dispatch(actor)?;
@@ -4679,6 +4726,14 @@ impl ActorWorld {
         let is_detector = self.actors[i].detector.is_some();
         if !is_entity && !is_detector {
             return Ok(true);
+        }
+        if game_act_state_changed.is_none()
+            && set_act_state_applies(self.actors[i].state.state_1c, ACTSTATE_ACTIVE)
+        {
+            return Err(ActorWorldError::Effect {
+                stage: "SetEvent SetActState",
+                detail: "C_game act_state_changed owner unavailable".into(),
+            });
         }
         let outcome = {
             let entry = &mut self.actors[i];
@@ -4705,8 +4760,7 @@ impl ActorWorld {
         match outcome {
             crate::original_program::SetEventOutcome::NoEvent => Ok(true),
             crate::original_program::SetEventOutcome::Started => {
-                let j = self.index(actor)?;
-                self.actors[j].state.state_1c = 0;
+                self.set_actor_act_state(actor, ACTSTATE_ACTIVE, game_act_state_changed)?;
                 Ok(true)
             }
             crate::original_program::SetEventOutcome::Busy => Ok(false),
@@ -7104,19 +7158,23 @@ mod tests {
         assert_eq!(w.detector(a).unwrap().program().unwrap().owner(), None);
     }
     #[test]
-    fn detector_signal_defaults_false_and_round_trips_with_actor_byte_clear() {
+    fn detector_signal_starts_as_its_seed_byte_and_round_trips_with_actor_byte_clear() {
         // Hand-derived vectors from the evidenced bodies via mafia-re
         // game/actors/C_detector.h:60-71: GetSignal (GAME 0x47b750) returns the
         // +0xdc bit; SetSignal (GAME 0x47b760) clears C_actor+0x65, then stores
-        // the +0xdc bit. The seed presets both +0x64/+0x65 to 0x65.
+        // the +0xdc bit. The seed presets both +0x64/+0x65 to 0x65 and
+        // +0xdc to 0xa5, which the ctor (GAME 0x432880) leaves.
         let mut w = world();
         let mut e = Effects::default();
         let a = w
             .construct_detector(9, seed(), detector_seed(), &mut e)
             .unwrap();
-        assert!(!w.detector(a).unwrap().signal);
-        assert!(!w.detector(a).unwrap().get_signal());
-        assert_eq!(w.detector_signal(a), Ok(false));
+        assert!(w.detector(a).unwrap().signal);
+        assert!(w.detector(a).unwrap().get_signal());
+        assert_eq!(w.detector_signal(a), Ok(true));
+        w.set_detector_signal(a, false).unwrap();
+        assert_eq!(w.state(a).unwrap().bytes_64_65, [0x65, 0]);
+        w.base_state_mut_for_test(a).bytes_64_65 = [0x65; 2];
         assert_eq!(w.state(a).unwrap().bytes_64_65, [0x65; 2]);
         w.set_detector_signal(a, true).unwrap();
         assert!(w.detector(a).unwrap().signal);
@@ -7128,30 +7186,6 @@ mod tests {
         assert!(!w.detector(a).unwrap().get_signal());
         assert_eq!(w.detector_signal(a), Ok(false));
         assert_eq!(w.state(a).unwrap().bytes_64_65, [0x65, 0]);
-    }
-    #[test]
-    fn detector_game_init_nulls_signal_and_collision_latches() {
-        // Owned slice of C_detector::GameInit (GAME 0x432a00,
-        // C_detector.cpp:44-62): the signal + wait_for_hit/dyn_colls
-        // nulling. Base calls and coll-pointer nulling stay deferred.
-        use crate::script_lookup::DetectorCollisionFlags;
-        let mut w = world();
-        let mut e = Effects::default();
-        let a = w
-            .construct_detector(9, seed(), detector_seed(), &mut e)
-            .unwrap();
-        w.set_detector_signal(a, true).unwrap();
-        w.set_detector_collision_flags(
-            a,
-            DetectorCollisionFlags {
-                wait_for_hit: true,
-                dyn_colls: true,
-            },
-        )
-        .unwrap();
-        w.game_init_detector(a).unwrap();
-        let latched = w.detector(a).unwrap();
-        assert!(!latched.signal && !latched.wait_for_hit && !latched.dyn_colls);
     }
     #[test]
     fn detector_init_zeroes_human_types_mask() {
@@ -7210,22 +7244,32 @@ mod tests {
         use crate::script_lookup::DetectorCollisionFlags;
         // Hand-derived vectors from mafia-re game/actors/C_detector.h:73-84:
         // +0xd8 carries the LoadData human-type mask, +0xde/+0xdf the
-        // collision-arm latches. The fixture seed presets bytes_d8_ef to 0xa5.
+        // collision-arm latches. The fixture seed presets bytes_d8_ef to 0xa5;
+        // the ctor leaves the latches, so they start set.
         let mut w = world();
         let mut e = Effects::default();
         let a = w
             .construct_detector(9, seed(), detector_seed(), &mut e)
             .unwrap();
         assert_eq!(w.detector_human_types(a), Ok(0xa5a5a5a5));
-        assert!(!w.detector(a).unwrap().wait_for_hit);
-        assert!(!w.detector(a).unwrap().dyn_colls);
+        assert!(w.detector(a).unwrap().wait_for_hit);
+        assert!(w.detector(a).unwrap().dyn_colls);
         assert_eq!(
             w.detector_collision_flags(a),
             Ok(DetectorCollisionFlags {
-                wait_for_hit: false,
-                dyn_colls: false,
+                wait_for_hit: true,
+                dyn_colls: true,
             })
         );
+        w.set_detector_collision_flags(
+            a,
+            DetectorCollisionFlags {
+                wait_for_hit: false,
+                dyn_colls: false,
+            },
+        )
+        .unwrap();
+        assert!(!w.detector(a).unwrap().wait_for_hit);
         w.set_detector_collision_flags(
             a,
             DetectorCollisionFlags {
@@ -7483,15 +7527,6 @@ mod tests {
         assert_eq!(actor_savegame_size(Some("frame01")), 16);
     }
     #[test]
-    // GAME 0x547130 (RVA 0x147130) C_actor::SetFrameActor and GAME 0x604d90
-    // (RVA 0x204d90) C_actor::GetFrameActor (mafia-re 113b5b6
-    // game/actors/C_actor.h:492-519): explicit unsupported stubs pin the
-    // addresses while the frame user-data owner stays DEFERRED.
-    fn frame_actor_rva_147130_204d90_stubs_pin_addresses() {
-        set_frame_actor_unsupported();
-        get_frame_actor_unsupported();
-    }
-    #[test]
     // GAME 0x405e60 (RVA 0x5e60) C_actor::InternalPlacementReset (mafia-re
     // 113b5b6 game/actors/C_actor.cpp:960-968): without a frame nothing is
     // kept; a staged frame's pos/rot/parent words pass through as saved.
@@ -7543,15 +7578,6 @@ mod tests {
         assert_eq!(load_guid_number_for_version(2, 41), None);
         assert_eq!(load_guid_number_for_version(4, 41), None);
         assert_eq!(load_guid_number_for_version(0, 0), None);
-    }
-    #[test]
-    // GAME 0x407cd0 (RVA 0x7cd0) C_actor::DebustizeFrame and GAME 0x407d10
-    // (RVA 0x7d10) C_actor::NoShadowFrame (mafia-re 113b5b6
-    // game/actors/C_actor.cpp:1613-1637): explicit unsupported stubs pin the
-    // addresses while the frame/visual owners stay DEFERRED.
-    fn frame_walk_rva_7cd0_7d10_stubs_pin_addresses() {
-        debustize_frame_unsupported();
-        no_shadow_frame_unsupported();
     }
 }
 
@@ -10475,6 +10501,59 @@ mod human_owner_tests {
         assert!(!set_act_state_applies(ACTSTATE_NONE, ACTSTATE_NONE));
     }
     #[test]
+    fn set_actor_act_state_raises_the_game_flag_only_when_it_stores() {
+        // GAME 0x406da0: NONE (2) and the same state return before the game
+        // flag; a store raises C_game +0x10c first. Without the game's flag
+        // a store that would run refuses with no effect.
+        let mut w = world();
+        let mut heap = Heap::default();
+        let actor = w.create_actor(27, &mut heap).unwrap().unwrap();
+        w.base_state_mut_for_test(actor).state_1c = ACTSTATE_ACTIVE;
+        let mut changed = false;
+        assert_eq!(
+            w.set_actor_act_state(actor, ACTSTATE_ACTIVE, Some(&mut changed)),
+            Ok(false)
+        );
+        assert!(!changed);
+        // The guard needs no flag.
+        assert_eq!(
+            w.set_actor_act_state(actor, ACTSTATE_ACTIVE, None),
+            Ok(false)
+        );
+        assert!(matches!(
+            w.set_actor_act_state(actor, 1, None),
+            Err(ActorWorldError::Effect {
+                stage: "SetActState",
+                ..
+            })
+        ));
+        assert_eq!(w.actor_act_state_word(actor), Ok(ACTSTATE_ACTIVE));
+        assert_eq!(
+            w.set_actor_act_state(actor, 1, Some(&mut changed)),
+            Ok(true)
+        );
+        assert!(changed);
+        assert_eq!(w.actor_act_state_word(actor), Ok(1));
+        // Entering NONE is an ordinary store (the detector commands push 2).
+        let mut changed = false;
+        assert_eq!(
+            w.set_actor_act_state(actor, ACTSTATE_NONE, Some(&mut changed)),
+            Ok(true)
+        );
+        assert!(changed);
+        assert_eq!(w.actor_act_state_word(actor), Ok(ACTSTATE_NONE));
+        // NONE is sticky: no store, no flag, any requested state.
+        let mut changed = false;
+        for state in [ACTSTATE_ACTIVE, 1, ACTSTATE_NONE, 7] {
+            assert_eq!(
+                w.set_actor_act_state(actor, state, Some(&mut changed)),
+                Ok(false)
+            );
+        }
+        assert!(!changed);
+        assert_eq!(w.actor_act_state_word(actor), Ok(ACTSTATE_NONE));
+    }
+    #[test]
     fn world_pos_select_prefers_staged_frame() {
         // Working-name select of C_actor::GetWorldPos (mafia-re 113b5b6
         // game/actors/C_actor.cpp:1682-1688, inlined frame gate, no new RVA).
@@ -10542,9 +10621,11 @@ mod human_owner_tests {
         let mut w = world();
         let mut heap = Heap::default();
         let actor = w.create_actor(27, &mut heap).unwrap().unwrap();
-        w.set_actor_act_state(actor, 1).unwrap();
+        let mut changed = false;
+        w.set_actor_act_state(actor, 1, Some(&mut changed)).unwrap();
         assert_eq!(w.actor_act_state_word(actor), Ok(1));
-        w.set_actor_act_state(actor, ACTSTATE_ACTIVE).unwrap();
+        w.set_actor_act_state(actor, ACTSTATE_ACTIVE, Some(&mut changed))
+            .unwrap();
         assert_eq!(w.actor_act_state_word(actor), Ok(ACTSTATE_ACTIVE));
     }
     #[test]
@@ -10786,8 +10867,11 @@ mod human_owner_tests {
         let mut w = world();
         let mut heap = Heap::default();
         let entity = w.create_actor(27, &mut heap).unwrap().unwrap();
-        w.set_actor_act_state(entity, 1).unwrap();
+        let mut changed = false;
+        w.set_actor_act_state(entity, 1, Some(&mut changed))
+            .unwrap();
         assert_eq!(w.state(entity).unwrap().state_1c, 1);
+        assert!(changed);
         w.human_add_weapon(entity, 9, 7, 100).unwrap();
         let items = w.human(entity).unwrap().inventory().items();
         assert_eq!(items.len(), 1);

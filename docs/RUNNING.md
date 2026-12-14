@@ -189,6 +189,21 @@ which returns at once while `initialized` is false, and only the end of
 `Init` sets that flag, so after this interrupted `Init` nothing would
 release it.
 
+A later December 14, 2026 rerun, after `ActorsGameInit` was connected,
+still stops at that step, now before any of its effects. The step first
+runs a host check (native `Init` has none) that this rewrite has a
+`GameInit` for the class of every mission actor, and that no actor is an
+`ACTOR_CAR` while `C_Vehicle::CalmVehicle` is unported. Only `C_detector`'s
+and the plain `C_actor`'s (the base `C_actor::GameInit`, which the detector's
+calls first) are ported; neither mission has a plain `C_actor`. Freeride's
+75 detectors are owned, but 9 classes are not: `C_door` (2,
+the first at actor 0), `C_bridge` (2), `C_railway` (38), `C_pumper` (3),
+`C_traffic_generator` (5), `C_car` (6), `C_traffic_car` (1), `C_box_new`
+(286) and `C_player` (1). The step refuses with that list and changes
+nothing: the holes and scratches are not cleared, no `GameInit` runs and no
+progress is presented. The presents and the terminal disposal are as in the
+previous run.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -214,9 +229,21 @@ once; the headless probe creates no window (a host configuration; the
 original always has its IGraph window), so it reports each as an empty
 drain, and no key input is supplied. Terminal disposal leaves no owner; its
 release of the shadows and its deletion of the `C_don_ocas` actor are host
-cleanup of an interrupted `Init`, as for Freeride. With
-`intern_load` clear,
-Init skips all three loaders. The loader branches are tested with synthetic
+cleanup of an interrupted `Init`, as for Freeride. A December 14, 2026
+rerun with `ActorsGameInit` connected stops in its check, before any
+effect, as for Freeride: MISE01's 32 detectors are owned, its other 10
+classes are not (`C_railway` 27 from actor 0, `C_entity` 5, `C_player` 1,
+`C_car` 2, `C_bridge` 2, `C_pumper` 3, `C_traffic_car` 1,
+`C_traffic_generator` 3, `C_door` 1, `C_box_new` 216). When the whole list
+is owned, as in the session tests with detectors only, the step clears the
+holes and scratches (with `intern_load` set), runs each actor's `GameInit`
+and presents `_show_progress_(i * step + 0.1)` every `every` actors, where
+`step` is `0.6 / size` and `every` is `size / 20` above 20 actors, else
+the size: one present for up to 20 actors, one per actor from 21 to 39,
+and 20 to 29 above that.
+
+With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
+and particles). The loader branches are tested with synthetic
 inputs. In the November 26, 2026 DX12 diagnostic on the same installation,
 made before emitters were connected, Init reported `MissingSource`, then
 loaded tyres and materials. It stopped at `LoadParticles` for 23 complete
@@ -367,13 +394,27 @@ replay. Diagnostics may mutate state and retire other actors, but current-owner
 lifetime/source changes refuse before effects. Replacing the entire borrowed
 `ActorWorld` violates the callback contract and loses restoration; it cannot
 attach the old program to a new world or mask the original panic. These calls
-do not establish GameInit or a native tick order and are not added to the probe.
+do not establish a native tick order. Once `ActorsGameInit` has been entered,
+the detectors' programs belong to their `GameInit`, and
+`initialize_owned_detector_programs` refuses with `OwnedByActorsGameInit`.
+The load probe's `GameInitStart` scheduling diagnostic calls them. It starts
+the detector programs itself only after an `Init` attempt that did not
+enter `ActorsGameInit`. When the composed start did not enter `Init`, the
+diagnostic runs before the probe's ordered `Init`; its line then reads
+`detector_init=skipped before Init` and no detector is ticked, so the host
+pass cannot take the later `ActorsGameInit`'s fresh admission. When
+`ActorsGameInit` completed, the line reads `detector_init=ActorsGameInit`.
 Terminal source disposal also checks embedded actor programs before entering
 any destructor. After an explicitly stopped runtime, dispose its Rust VM
 storage through `discard_actor_program_runtimes_host` (and the existing
 global-program counterpart) before terminal source cleanup. A detached
 program must first return to its actor. This is host cleanup for a fresh
 session, not original GameDone or proof of a playable mission restart.
+`discard_terminal` still refuses while a runtime is retained;
+`discard_terminal_after_interrupted_init_host` runs both host discards and
+then the terminal disposal, and the probes use it after an interrupted Init
+(their `Program runtimes released by the host before terminal disposal`
+line).
 The retained mission also exposes an explicit `SceneRenderBackend` callback
 for that same first `C_game::Init` render effect. When supplied, it delegates
 through `ModelArena::scene_render_with_backend` with the live Scene identity;
@@ -395,7 +436,8 @@ or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
 the probe now loads the startup definition tables before Open, so MISE01
 completes `CarTables`, `HydrantsAndWheels`, `ShadowModels` and
-`PlayerSelect` and stops at `ActorsGameInit`, not completed GameInit. Of the 23 particle definitions, 22 get live emitters with
+`PlayerSelect` and stops at `ActorsGameInit` (in its class check), not
+completed GameInit. Of the 23 particle definitions, 22 get live emitters with
 `--probe-model-dir Models`; the unnamed record keeps none. Without a model
 directory every model open fails and all 23 entries stay without emitters.
 Terminal disposal closes the emitters as host cleanup; the original game

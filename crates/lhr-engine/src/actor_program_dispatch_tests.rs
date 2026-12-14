@@ -229,9 +229,17 @@ impl MissionProgramDiagnostic for MutatingDiagnostic<'_> {
         let references = world.state(actor).unwrap().references;
         let allocations = (self.memory.actors.len(), self.memory.programs.len());
         let busy = Err(ActorWorldError::Busy(actor));
+        if self.kind == ActorProgramKind::Detector {
+            // C_detector::GameInit refuses a borrowed program before any
+            // effect.
+            let error = world
+                .detector_game_init_admission(arena, actor)
+                .unwrap_err();
+            assert!(error.contains("borrowed"), "{error}");
+        }
         let mut frames = ModelActorFrames::borrow(arena, true);
         assert_eq!(world.init(actor, None, &mut frames), busy);
-        assert_eq!(world.program_set_event(actor, 0), busy);
+        assert_eq!(world.program_set_event(actor, 0, None), busy);
         let replacement = CProgram::construct(ProgramSeed {
             address_high_byte: 0,
             padding_0d: [0; 3],
@@ -276,10 +284,6 @@ impl MissionProgramDiagnostic for MutatingDiagnostic<'_> {
                 );
                 assert_eq!(
                     world.init_detector(actor),
-                    Err(ActorWorldError::Busy(actor))
-                );
-                assert_eq!(
-                    world.game_init_detector(actor),
                     Err(ActorWorldError::Busy(actor))
                 );
             }

@@ -151,6 +151,25 @@ impl MissionContentOwner {
         actor
     }
 
+    /// Test source text for a detector's embedded program, allocated from
+    /// the content's program storage as the scene2 load would.
+    #[cfg(test)]
+    pub(crate) fn set_detector_source_for_test(&mut self, actor: ActorReferenceId, source: &[u8]) {
+        let mut program = self
+            .actors
+            .world
+            .take_detector_program(actor)
+            .unwrap()
+            .unwrap();
+        program
+            .set_source_code(Some(source), &mut self.memory)
+            .unwrap();
+        self.actors
+            .world
+            .return_detector_program(actor, Some(program))
+            .unwrap();
+    }
+
     pub(crate) fn init_setup_actor(
         &mut self,
         actor: ActorReferenceId,

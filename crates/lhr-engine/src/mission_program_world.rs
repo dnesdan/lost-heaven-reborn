@@ -425,9 +425,11 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
         &mut self,
         actor: ActorReferenceId,
         state: u32,
+        game_act_state_changed: Option<&mut bool>,
     ) -> Result<(), LookupError> {
         self.world
-            .set_actor_act_state(actor, state)
+            .set_actor_act_state(actor, state, game_act_state_changed)
+            .map(|_| ())
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
     fn human_add_weapon(
@@ -525,9 +527,10 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
         &mut self,
         actor: ActorReferenceId,
         event_id: i32,
+        game_act_state_changed: Option<&mut bool>,
     ) -> Result<bool, LookupError> {
         self.world
-            .program_set_event(actor, event_id)
+            .program_set_event(actor, event_id, game_act_state_changed)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
     fn actor_dead(&self, actor: ActorReferenceId) -> Result<bool, LookupError> {
