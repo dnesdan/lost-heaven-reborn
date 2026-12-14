@@ -288,7 +288,10 @@ fn stage_dirty_init_clears(session: &mut MissionLoadSession) {
         frame: 62,
     });
     session.sound_arena.stage(0xaa, 1, 2);
-    session.indicators.as_mut().unwrap().stage_radar_car(5, 1);
+    session.indicators.as_mut().unwrap().stage_radar_car(
+        crate::script_scheduler::ActorReferenceId::from_existing(5),
+        1,
+    );
 }
 
 /// GAME 0x5a09d6-0x5a0a12 (`VehicleSectors`): both statics erased, the

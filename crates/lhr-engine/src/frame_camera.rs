@@ -463,7 +463,7 @@ impl ModelArena {
         target.constructor_complete = true;
         Ok(key)
     }
-    fn require_camera_ready(&self, key: CameraKey) -> Result<(), ModelError> {
+    pub(crate) fn require_camera_ready(&self, key: CameraKey) -> Result<(), ModelError> {
         if !self.camera(key)?.constructor_complete {
             return Err(CameraError::IncompleteConstruction(key).into());
         }

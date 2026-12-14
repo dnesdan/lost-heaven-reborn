@@ -793,6 +793,8 @@ pub enum ActorVtable {
     RailGenerator,
     Racecam,
     TrafficGenerator,
+    /// `C_don_ocas` (VTABLE GAME 0x623ef8), the game's pedestrian-tail actor.
+    DonOcas,
     Opaque(u32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1380,6 +1382,13 @@ pub struct ActorWorld {
     static_actors: ActorCollection,
     primary: ActorCollection,
     active: ActorCollection,
+    /// Host-side player slots. Not `C_game::player`: the game's `GetPlayer()`
+    /// is `GameInlineState::player`, which `C_game::Init`'s PlayerSelect
+    /// sets. No production path writes these slots yet, so their readers
+    /// ([`ActorWorld::set_player_controls_locked`], the `game_player` bit of
+    /// the human property read) see no player; natively both read
+    /// `GetPlayer()` (mafia-re c894500 game/mission/C_program.cpp:4358,
+    /// :4481). Routing them to the session's `player` is still open.
     pub players: [Option<ActorReferenceId>; 2],
     pub actor_count: u32,
     pub attachment_counter: u32,
@@ -2698,7 +2707,7 @@ impl ActorWorld {
         state.complete_constructor();
         self.actors[i].door = Some(state);
         self.actors[i].state.vtable = ActorVtable::Door;
-        self.actors[i].state.word_10 = 6;
+        self.actors[i].state.word_10 = crate::door_actor::ACTOR_DOOR;
         self.door_sounds = DoorSoundNames::construction_defaults();
         Ok(actor)
     }
@@ -2707,6 +2716,66 @@ impl ActorWorld {
             .door
             .as_ref()
             .ok_or(ActorWorldError::NotDoor)
+    }
+    /// Test staging of any actor's base words (type, flags, frame), also
+    /// for the derived kinds [`ActorWorld::state_mut`] refuses.
+    #[cfg(test)]
+    pub(crate) fn base_state_mut_for_test(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> &mut BaseActorState {
+        let i = self.index(actor).expect("live test actor");
+        &mut self.actors[i].state
+    }
+    #[cfg(test)]
+    pub(crate) fn set_phase_for_test(&mut self, actor: ActorReferenceId, phase: ActorPhase) {
+        let i = self.index(actor).expect("live test actor");
+        self.actors[i].phase = phase;
+    }
+    #[cfg(test)]
+    pub(crate) fn door_mut_for_test(&mut self, actor: ActorReferenceId) -> &mut DoorState {
+        let i = self.index(actor).expect("live test actor");
+        self.actors[i].door.as_mut().expect("test door")
+    }
+    /// The inline `C_door::ResetLinks` `C_game::Init` runs on each
+    /// `ACTOR_DOOR` (see [`DoorState::reset_links`]).
+    pub fn reset_door_links(&mut self, actor: ActorReferenceId) -> Result<(), ActorWorldError> {
+        let i = self.ready(actor)?;
+        self.actors[i]
+            .door
+            .as_mut()
+            .ok_or(ActorWorldError::NotDoor)?
+            .reset_links();
+        Ok(())
+    }
+    /// `new C_don_ocas` as `C_game::Init` runs it (GAME 0x5a1a8b-0x5a1ac6):
+    /// `operator new(0x70)`, and for a non-NULL block the `C_actor` base
+    /// constructor (count and global registration, see
+    /// [`ActorWorld::construct_base`]) then `C_don_ocas::C_don_ocas` (GAME
+    /// 0x44c640, [`crate::traffic_generator::DonOcasKind::new`]) storing
+    /// `ACTOR_DON_OCAS`. A NULL block is the native NULL result. The actor
+    /// joins no mission list.
+    pub fn create_don_ocas<B: ActorAllocationBackend + ActorCollectionBackend + ?Sized>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<Option<ActorReferenceId>, ActorCreationError> {
+        let allocation = backend
+            .allocate_actor(0x70)
+            .map_err(|detail| ActorCreationError {
+                actor: None,
+                source: ActorWorldError::Effect {
+                    stage: "allocate_don_ocas",
+                    detail,
+                },
+            })?;
+        let Some((identity, base)) = allocation else {
+            return Ok(None);
+        };
+        let actor = self.construct_base(identity, base, backend)?;
+        let i = self.index(actor).expect("constructed don_ocas base");
+        self.actors[i].state.vtable = ActorVtable::DonOcas;
+        self.actors[i].state.word_10 = crate::traffic_generator::DonOcasKind::new().actor_type;
+        Ok(Some(actor))
     }
     pub fn inspect_door(&self, actor: ActorReferenceId) -> Option<&DoorState> {
         self.actors
@@ -4406,6 +4475,8 @@ impl ActorWorld {
                 .current_properties
                 .float_component(crate::human_actor::HUMAN_PROPERTY_ENERGY),
             alive: self.actors[i].state.alive(),
+            // Natively `human == GetPlayer()` (C_program.cpp:4481); see the
+            // `players` field: not yet the session's `player`.
             game_player: self.players[0] == Some(actor),
             wingman: human.wingman(),
         }))
@@ -4577,6 +4648,8 @@ impl ActorWorld {
     /// Original C_player::LockControls store (mafia-re game/actors/C_player.h:60
     /// GAME 0x595f00 STUB; C_program.cpp:4172) for PLAYER_LOCKCONTROLS.
     /// Locks the game player (players[0]); no player advances without effect.
+    /// Natively the player is `GetPlayer()` (C_program.cpp:4358); `players[0]`
+    /// is not yet routed to the session's `player` (see the field).
     /// Do_Breath stays DEFERRED. Stale player propagates as a host defect.
     pub fn set_player_controls_locked(&mut self, locked: bool) -> Result<(), ActorWorldError> {
         let Some(player) = self.players[0] else {
@@ -5606,6 +5679,10 @@ impl ActorWorld {
     /// Base virtual Release decrements the native 16-bit field with wrapping;
     /// reaching zero calls the deleting wrapper with argument1. No unknown
     /// derived virtual deleting destructor is supplied by this base-only owner.
+    /// `C_game::Done`'s `don_ocas->Release()` (mafia-re c894500
+    /// game/mission/game.cpp:1279-1283) will need [`ActorVtable::DonOcas`]
+    /// admitted here (its destructor is empty, GAME 0x44c680); until then
+    /// terminal disposal deletes the `C_don_ocas` as host cleanup.
     pub fn release<B: ActorFrameBackend + ActorDeallocationBackend + ?Sized>(
         &mut self,
         actor: ActorReferenceId,

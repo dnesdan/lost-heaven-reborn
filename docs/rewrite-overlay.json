@@ -7816,7 +7816,7 @@
       "name": "S_vector::SetNormalized (working name; mafia-re guess, NOT original)",
       "symbol": "lhr_engine::native_transform::vector_set_normalized",
       "tier": "differential",
-      "evidence": "mafia-re ab67b13 ls3df/I3D/I3d_math.h:80 + pinning tests executed green (lib suite 2705 passed + 1 pre-existing ph_thing_ai); working name disclosed; tier differential (REA formed body 15BB/302B/96insn) [verified-upgrade: census-formed body + prior 2-round fidelity review]"
+      "evidence": "mafia-re ab67b13 ls3df/I3D/I3d_math.h:80 + pinning tests executed green (lib suite 2705 passed + 1 pre-existing ph_thing_ai); working name disclosed; tier differential (REA formed body 15BB/302B/96insn) [verified-upgrade: census-formed body + prior 2-round fidelity review]. Square-sum order corrected to the body's (z*z + y*y) + x*x (fld/fmul/faddp at 0x10014984-0x1001499a, llvm-objdump on LS3DF.dll), not the source's x,y,z; constants 1.0f and MRG_ZERO f32/f64 1e-8 read from the image; each op through native_precision. Pin: native_transform vector_set_normalized_sums_the_squares_in_the_binary_order (row where the source order moves every lane one ulp)."
     },
     {
       "binary": "LS3DF.dll",
@@ -9682,9 +9682,9 @@
       "rva": "0x4fd50",
       "va": "0x44fd50",
       "name": "C_traffic_generator::ClearElements",
-      "symbol": "lhr_engine::traffic_generator::TrafficGameFlags::clear_elements",
-      "tier": "differential",
-      "evidence": "REA ev_329ada96d0 + Ghidra body 47 insns/12 bbs, ClearElements; pin tests traffic_generator"
+      "symbol": "lhr_engine::traffic_generator::clear_elements",
+      "tier": "contract",
+      "evidence": "REA ev_329ada96d0 + Ghidra body 47 insns/12 bbs, ClearElements; pin tests traffic_generator. Retiered from differential to contract: the free function forgets the pedestrians and drops the animation markers, reporting their counts; it does not delete the animation machines (the native body deletes each last-to-first), which have no owner here. TrafficGeneratorStatics::clear_elements (used by C_game::Init's PlayerSelect) refuses a non-empty anims list before any effect."
     },
     {
       "binary": "Game.exe",
@@ -9810,7 +9810,7 @@
       "name": "C_game::Init (player-HUD step)",
       "symbol": "lhr_engine::indicators::IndicatorsState::apply_player_hud",
       "tier": "contract",
-      "evidence": "Flags=PLAYER + clamped lives/accuracy (GAME 0x5a0810). Marker-only player-HUD contract. Additional bounded Init fragment, no extra function credit: REA ev_67ab357fe5f281740e780f4e3b413abe2cfe2da884f45c533a229c3b1ea9f020 assembly 0x5a0d82..0x5a0de4 clears borrowed diff_frames (+0x2adc) then diff_actors (+0x2aec), stores clear_diff_data byte (+0x2ad9)=0 and C_crash_obj::count dword (0x63d6d4)=0 before blood_manager.GameInit (0x412020). MissionLoadSession::diff_clear_for_init uses the actual lists/flag/counter with open/disposal admission; tests cover dirty nonempty lists, retained live pointees, earlier-stop preservation and refused nonempty ClearDiffData teardown. No completed Init, crash lifecycle or original-runtime parity claimed."
+      "evidence": "Flags=PLAYER + clamped lives/accuracy (GAME 0x5a0810). Marker-only player-HUD contract. Additional bounded Init fragment, no extra function credit: REA ev_67ab357fe5f281740e780f4e3b413abe2cfe2da884f45c533a229c3b1ea9f020 assembly 0x5a0d82..0x5a0de4 clears borrowed diff_frames (+0x2adc) then diff_actors (+0x2aec), stores clear_diff_data byte (+0x2ad9)=0 and C_crash_obj::count dword (0x63d6d4)=0 before blood_manager.GameInit (0x412020). MissionLoadSession::diff_clear_for_init uses the actual lists/flag/counter with open/disposal admission; tests cover dirty nonempty lists, retained live pointees, earlier-stop preservation and refused nonempty ClearDiffData teardown. No completed Init, crash lifecycle or original-runtime parity claimed. Additional bounded Init fragment (PlayerSelect, GAME 0x5a1549-0x5a1b14), no extra function credit: MissionLoadSession::player_select_for_init (session_player_select.rs) over the mission actors, mafiaIndicators, the scene camera, the session's C_traffic_generator statics and the door owners; tests game_init_session_tests player_select_*."
     },
     {
       "binary": "Game.exe",
@@ -17860,8 +17860,7 @@
       "name": "G_IndicatorsClass::RadarAddCar",
       "symbol": "lhr_engine::indicators::IndicatorsState::radar_add_car",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/ui/g_indicators.cpp:1627-1645 (scores 100.00%): NULL car returns; color | 0xff000000; the first row holding the car is recoloured in place, else a G_RadarCar row is appended. Rows hold typed ActorReferenceId cars. C_game::Init's call site (GAME 0x5a1727-0x5a1756: last-to-first ACTOR_CAR loop, push -1, ECX=mafiaIndicators 0x6bf980) confirmed on the Game.exe body and run by MissionLoadSession::player_select_for_init on MISE01 and Freeride. Tests: indicators rva_1fa510_radar_add_car_appends_or_recolours, session player_select_runs_the_span_over_the_mission_actors."
     },
     {
       "binary": "Game.exe",
@@ -17870,8 +17869,7 @@
       "name": "G_IndicatorsClass::RadarSetPlayerCar",
       "symbol": "lhr_engine::indicators::IndicatorsState::radar_set_player_car",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "mafia-re c894500 game/ui/g_indicators.cpp:1622-1625 (scores 100.00%): radar_player_car (+0x44a8) = car, NULL included. Game.exe body 0x5fa500: mov eax,[esp+4]; mov [ecx+0x44a8],eax; ret 4 (llvm-objdump). Ported as a typed Option<ActorReferenceId> store; no composed caller yet. Test: indicators rva_1fa500_radar_set_player_car_stores_the_car_as_is."
     },
     {
       "binary": "Game.exe",

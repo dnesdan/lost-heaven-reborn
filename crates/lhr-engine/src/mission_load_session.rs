@@ -584,6 +584,23 @@ pub struct MissionLoadSession {
     /// A shadow frame `AddShadowModel` created but did not list before a
     /// host stop; terminal disposal releases it after `shadow_temp`.
     shadow_models_in_flight: Vec<crate::frame_transform::FrameKey>,
+    /// `PlayerSelect` was entered: a stop partway keeps the effects already
+    /// applied (radar rows, the camera, `don_ocas`), so re-entry is refused.
+    player_select_entered: bool,
+    /// What `PlayerSelect` did, once it completed.
+    player_select: Option<PlayerSelectReport>,
+    /// The `C_traffic_generator` statics (`all_visible` with the tick
+    /// statics `t_horn`, `try_do_rici` and `taxi_timer`, `array`, `anims`;
+    /// GAME 0x63d730, 0x63d738, 0x63d734, 0x63d72c and the vectors).
+    /// Process statics natively; session-scoped here from their
+    /// process-start state. Host divergence: natively all of them outlive
+    /// the mission (mafia-re c894500 game/ai/C_person_traffic.cpp:47-76),
+    /// so a later mission's `Init` can find `all_visible` already set and
+    /// the timers where the last mission left them, until the generators'
+    /// `GameInit` (GAME 0x44e500, unported, :588-655) rewrites them; a new
+    /// session always starts from the process-start values. Once that
+    /// `GameInit` is ported it must write this owner.
+    traffic_generator: crate::traffic_generator::TrafficGeneratorStatics,
     /// `cbLoadScene`'s globals (`menuProgress` GAME 0x647b20, `last_bit`
     /// GAME 0x647b1c). Process globals natively; session-scoped here like
     /// the loading screen: each session starts from their zero/NULL
@@ -894,11 +911,14 @@ pub const EFFECTS_START_STOP: &str = "ff_manager.GameInit (GAME 0x4446b0, called
 
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
+#[path = "session_player_select.rs"]
+mod player_select;
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
     SessionActorProgramError, SessionGameDiffPrograms, SessionProgramEffects,
     GAME_INIT_DISPATCH_BUDGET, GAME_INIT_PROGRAM_LOCALES,
 };
+pub use player_select::PlayerSelectReport;
 
 impl MissionLoadSession {
     pub fn new(
@@ -987,6 +1007,9 @@ impl MissionLoadSession {
             ls3df_loading: false,
             shadow_model_open_results: Vec::new(),
             shadow_models_in_flight: Vec::new(),
+            player_select_entered: false,
+            player_select: None,
+            traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
             public_physics_unknown_63d78c: Vec::new(),
@@ -3522,6 +3545,24 @@ impl MissionLoadSession {
                 .next()
                 .is_none()
         });
+        if actors_dead {
+            // Host cleanup in the place of `C_game::Done`'s stores (mafia-re
+            // c894500 game/mission/game.cpp:1123 `RadarClear`, :1279-1294
+            // `don_ocas` after its Release and `player`). After an
+            // interrupted Init, `Done` is reached but returns at once while
+            // `initialized` is false (:1102-1103; only the end of `Init`
+            // sets it, :988), so natively none of these stores run; here
+            // the slots and radar rows would otherwise name deleted actors.
+            // Native `Done` leaves `camera_human` as is; clearing it here is
+            // a host divergence of the same kind (no session outlives its
+            // actors).
+            self.game_inline.set_don_ocas(None);
+            self.game_inline.set_player(None);
+            self.game_inline.set_camera_human(None);
+            if let Some(indicators) = self.indicators.as_mut() {
+                indicators.radar_clear();
+            }
+        }
         if actors_dead && self.arena.live_frame_count() == 0 {
             // External userdata cells have their own Arena lifetime. This host
             // retirement happens only after every actual actor/frame borrower

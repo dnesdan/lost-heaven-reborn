@@ -355,11 +355,12 @@ pub struct GameInitTexturePlan {
     pub icons_asset: &'static str,
 }
 
-/// One radar row. The car/object pointers (`C_car *`, `tDynamicCollObject *`)
-/// stay with their owners; the host stages opaque ids only.
+/// One radar car row (`G_RadarCar`, 8 bytes: `C_car *car`, `uint color`).
+/// The car is a nonowning reference into the mission's actor world; the car
+/// itself stays with its owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RadarCar {
-    pub car: u32,
+    pub car: crate::script_scheduler::ActorReferenceId,
     pub color: u32,
 }
 
@@ -451,7 +452,7 @@ pub struct IndicatorsState {
     overlay_texture_requested: bool,
     overlay_opaque: bool,
     radar_cars: Vec<RadarCar>,
-    radar_player_car: Option<u32>,
+    radar_player_car: Option<crate::script_scheduler::ActorReferenceId>,
     radar_items: Vec<RadarItem>,
     radar_unknown_44bc: u32,
     radar_scale: f32,
@@ -1179,11 +1180,10 @@ impl IndicatorsState {
         self.radar_items.clear();
     }
 
-    /// `RadarRemoveCar` (GAME 0x5fa720, `g_indicators.cpp:1267-1277`):
-    /// removes the first matching row. `RadarAddCar` (GAME 0x5fa510) and
-    /// `RadarSetPlayerCar` (GAME 0x5fa500) are explicit-Unsupported STUBs
-    /// (`radar_add_car`/`radar_set_player_car`).
-    pub fn radar_remove_car(&mut self, car: u32) -> bool {
+    /// `RadarRemoveCar` (GAME 0x5fa720, mafia-re c894500
+    /// game/ui/g_indicators.cpp:1648-1658):
+    /// removes the first matching row.
+    pub fn radar_remove_car(&mut self, car: crate::script_scheduler::ActorReferenceId) -> bool {
         if let Some(index) = self.radar_cars.iter().position(|row| row.car == car) {
             self.radar_cars.remove(index);
             return true;
@@ -1191,21 +1191,34 @@ impl IndicatorsState {
         false
     }
 
-    /// `RadarAddCar` (GAME RVA 0x1fa510, VA 0x5fa510; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:1268-1272`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// `C_car` owner is missing, so no row stages and the call is rejected.
-    pub fn radar_add_car(&self, _car: u32, _color: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("car owner"))
+    /// `RadarAddCar` (GAME RVA 0x1fa510, VA 0x5fa510; mafia-re c894500
+    /// game/ui/g_indicators.cpp:1628-1645): a NULL car does nothing; else
+    /// the colour gets an opaque alpha (`color | 0xff000000`) and either
+    /// recolours the first row already holding the car (its place kept) or
+    /// is appended as a new row.
+    pub fn radar_add_car(
+        &mut self,
+        car: Option<crate::script_scheduler::ActorReferenceId>,
+        color: u32,
+    ) {
+        let Some(car) = car else {
+            return;
+        };
+        let color = color | 0xff00_0000;
+        if let Some(row) = self.radar_cars.iter_mut().find(|row| row.car == car) {
+            row.color = color;
+            return;
+        }
+        self.radar_cars.push(RadarCar { car, color });
     }
 
-    /// `RadarSetPlayerCar` (GAME RVA 0x1fa500, VA 0x5fa500; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:4124-4128`, cited
-    /// only): explicit-Unsupported STUB. The reference marks the body STUB;
-    /// the `C_car` owner is missing, so the player slot keeps its staged
-    /// value and the call is rejected.
-    pub fn radar_set_player_car(&self, _car: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("car owner"))
+    /// `RadarSetPlayerCar` (GAME RVA 0x1fa500, VA 0x5fa500; mafia-re
+    /// c894500 game/ui/g_indicators.cpp:1622-1625, scoring 100%): the car
+    /// pointer, NULL included, stored as is in `radar_player_car` (+0x44a8;
+    /// `mov [ecx+0x44a8], eax; ret 4` on the Game.exe body). No composed
+    /// caller reaches it yet.
+    pub fn radar_set_player_car(&mut self, car: Option<crate::script_scheduler::ActorReferenceId>) {
+        self.radar_player_car = car;
     }
 
     /// Stages one radar road edge for the future web owner
@@ -1467,10 +1480,19 @@ impl IndicatorsState {
             self.overlay_opaque,
         )
     }
-    /// Test staging of one radar car row while `RadarAddCar` stays a STUB.
+    /// Test staging of one radar car row without the colour's alpha.
     #[cfg(test)]
-    pub(crate) fn stage_radar_car(&mut self, car: u32, color: u32) {
+    pub(crate) fn stage_radar_car(
+        &mut self,
+        car: crate::script_scheduler::ActorReferenceId,
+        color: u32,
+    ) {
         self.radar_cars.push(RadarCar { car, color });
+    }
+
+    /// The radar car rows in order.
+    pub fn radar_cars(&self) -> &[RadarCar] {
+        &self.radar_cars
     }
 
     pub fn radar_car_count(&self) -> usize {
@@ -1479,7 +1501,7 @@ impl IndicatorsState {
     pub fn radar_item_count(&self) -> usize {
         self.radar_items.len()
     }
-    pub fn radar_player_car(&self) -> Option<u32> {
+    pub fn radar_player_car(&self) -> Option<crate::script_scheduler::ActorReferenceId> {
         self.radar_player_car
     }
     pub fn radar_scale(&self) -> f32 {
@@ -2100,11 +2122,13 @@ mod tests {
     #[test]
     fn radar_remove_matches_first_row_only() {
         let mut state = IndicatorsState::constructed(staged_clock());
-        state.radar_cars.push(RadarCar { car: 7, color: 1 });
-        state.radar_cars.push(RadarCar { car: 7, color: 2 });
-        assert!(state.radar_remove_car(7));
+        let car = crate::script_scheduler::ActorReferenceId::from_existing(7);
+        let other = crate::script_scheduler::ActorReferenceId::from_existing(9);
+        state.radar_cars.push(RadarCar { car, color: 1 });
+        state.radar_cars.push(RadarCar { car, color: 2 });
+        assert!(state.radar_remove_car(car));
         assert_eq!(state.radar_car_count(), 1);
-        assert!(!state.radar_remove_car(9));
+        assert!(!state.radar_remove_car(other));
         // RadarClear keeps staged road edges (native only clears cars/items).
         state.stage_radar_edge(RadarEdgeSide::Right, vec![[0.0; 3], [1.0; 3]]);
         state.radar_clear();
@@ -2558,22 +2582,50 @@ mod tests {
     }
 
     #[test]
-    fn rva_1fa510_radar_add_car_is_unsupported() {
-        // GAME VA 0x5fa510 (RVA 0x1fa510): reference STUB; no row stages.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.radar_add_car(7, 1).unwrap_err();
-        assert_eq!(error, IndicatorsStubError::Unsupported("car owner"));
+    fn rva_1fa510_radar_add_car_appends_or_recolours() {
+        // GAME VA 0x5fa510 (RVA 0x1fa510), G_IndicatorsClass::RadarAddCar.
+        use crate::script_scheduler::ActorReferenceId;
+        let mut state = IndicatorsState::constructed(staged_clock());
+        let a = ActorReferenceId::from_existing(7);
+        let b = ActorReferenceId::from_existing(8);
+        state.radar_add_car(None, 0x123456);
         assert_eq!(state.radar_car_count(), 0);
+        state.radar_add_car(Some(a), 0x123456);
+        state.radar_add_car(Some(b), 0xffff_ffff);
+        assert_eq!(
+            state.radar_cars(),
+            &[
+                RadarCar {
+                    car: a,
+                    color: 0xff12_3456
+                },
+                RadarCar {
+                    car: b,
+                    color: 0xffff_ffff
+                }
+            ]
+        );
+        // A car already listed keeps its row and takes the new colour.
+        state.radar_add_car(Some(a), 0x00c0_c0c0);
+        assert_eq!(state.radar_car_count(), 2);
+        assert_eq!(state.radar_cars()[0].car, a);
+        assert_eq!(state.radar_cars()[0].color, 0xffc0_c0c0);
+        assert_eq!(state.radar_cars()[1].car, b);
     }
 
     #[test]
-    fn rva_1fa500_radar_set_player_car_is_unsupported() {
-        // GAME VA 0x5fa500 (RVA 0x1fa500): reference STUB; the player slot
-        // keeps its staged value.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.radar_set_player_car(7).unwrap_err();
-        assert_eq!(error, IndicatorsStubError::Unsupported("car owner"));
+    fn rva_1fa500_radar_set_player_car_stores_the_car_as_is() {
+        // GAME VA 0x5fa500 (RVA 0x1fa500): a plain store, NULL included;
+        // the radar rows are not touched.
+        let mut state = IndicatorsState::constructed(staged_clock());
+        let car = crate::script_scheduler::ActorReferenceId::from_existing(7);
+        state.radar_add_car(Some(car), 0x12_3456);
+        state.radar_set_player_car(Some(car));
+        assert_eq!(state.radar_player_car(), Some(car));
+        assert_eq!(state.radar_car_count(), 1);
+        state.radar_set_player_car(None);
         assert_eq!(state.radar_player_car(), None);
+        assert_eq!(state.radar_car_count(), 1);
     }
 
     #[test]

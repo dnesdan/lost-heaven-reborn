@@ -1193,18 +1193,24 @@ pub fn vector_square(vector: [f32; 3]) -> f32 {
 /// the `|sq - 1| < MRG_ZERO` (1e-8) fast path, the `sq < MRG_ZERO`
 /// axis-fallback (`x`, then `z`, then `y`, preserving the other lanes),
 /// else the `1/sqrt(sq)` scale. Direct `<` keeps the native NaN flow
-/// (NaN takes the scale path). The square sum is written out, not via
-/// `Dot`. Host `sqrt` is the f64-mediated `sqrt` narrowed to f32 (matching
-/// the native `(float)sqrt` promotion) followed by an f32 divide; x87
-/// `FSQRT` bit parity and extended-exponent intermediates are not
-/// established (disclosed). Tier differential (REA formed body 15BB/302B/96insn
-/// + executed pinning tests).
+/// (NaN takes the scale path). The square sum is the binary's association
+/// `(z*z + y*y) + x*x` (LS3DF 0x10014984-0x1001499a), not the source's
+/// `x, y, z` spelling; Game.exe's copies (`GetDir` 0x47a8f0-0x47a911, its
+/// inline copy in `C_game::Init` 0x5a189d-0x5a18be, `GetWorldDir`
+/// 0x47aa64-0x47aa86) add `(y*y + z*z) + x*x`, the same bits. One ulp of
+/// `sq` can flip the fast-path test or change `1/sqrt`. Each operation goes
+/// through `native_precision` (binary32 under PC24, recording the sticky
+/// precision flag inside a precision owner); `sqrt` and `1/root` round
+/// correctly like `FSQRT`/`FDIVR` at PC24. The x87 extended exponent range
+/// is not modeled (disclosed). Tier differential (REA formed body
+/// 15BB/302B/96insn + executed pinning tests).
 pub fn vector_set_normalized(v: [f32; 3]) -> [f32; 3] {
+    use crate::native_precision::{add, div, mul, sqrt, sub};
     // Local copy of MRG_ZERO (ls3df.h:48, 1e-8f) to avoid cross-module
     // coupling with render_clip; same value, same branches.
     const MRG_ZERO: f32 = 1e-8;
-    let sq = (v[0] * v[0] + v[1] * v[1]) + v[2] * v[2];
-    if (sq - 1.0).abs() < MRG_ZERO {
+    let sq = add(add(mul(v[2], v[2]), mul(v[1], v[1])), mul(v[0], v[0]));
+    if sub(sq, 1.0).abs() < MRG_ZERO {
         return v;
     }
     if sq < MRG_ZERO {
@@ -1218,9 +1224,12 @@ pub fn vector_set_normalized(v: [f32; 3]) -> [f32; 3] {
         }
         return out;
     }
-    let root = f64::from(sq).sqrt() as f32;
-    let reciprocal = 1.0 / root;
-    [v[0] * reciprocal, v[1] * reciprocal, v[2] * reciprocal]
+    let reciprocal = div(1.0, sqrt(sq));
+    [
+        mul(reciprocal, v[0]),
+        mul(reciprocal, v[1]),
+        mul(reciprocal, v[2]),
+    ]
 }
 
 /// LS3DF RVA 0x268b0, VA 0x100268b0. `I3DFloatAsInt` out-of-line copy
@@ -2148,6 +2157,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vector_set_normalized_sums_the_squares_in_the_binary_order() {
+        // LS3DF 0x10014984-0x1001499a: (z*z + y*y) + x*x. For this row the
+        // source's (x*x + y*y) + z*z rounds `sq` one ulp apart and every
+        // lane would come out one ulp off
+        // ([1052004605, 3207876860, 1058916061]).
+        let row = [1063347515u32, 3219219770, 1069889683].map(f32::from_bits);
+        assert_eq!(
+            vector_set_normalized(row).map(f32::to_bits),
+            [1052004604, 3207876859, 1058916060]
+        );
+    }
     #[test]
     fn early_vector_set_normalized_keeps_native_branches() {
         assert_eq!(vector_set_normalized([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);

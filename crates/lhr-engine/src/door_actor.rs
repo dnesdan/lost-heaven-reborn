@@ -8,6 +8,10 @@
 //! are byte offsets into the derived object; the base C_actor occupies 0x70.
 //! Member names are descriptive PC projections; no PS2 member layout is assumed.
 
+/// `ACTOR_DOOR` (mafia-re c894500 game/actors/C_actor.h:23), the type word
+/// (+0x10) a constructed `C_door` carries.
+pub const ACTOR_DOOR: u32 = 6;
+
 /// Actual untouched allocation bytes of one 0x1b8-byte door object.
 /// Pointer words overwritten by construction are not promoted into owners.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +117,37 @@ impl DoorState {
     /// Timer word at +0x128 shared by every LoadData version.
     pub fn timer_word(&self) -> u32 {
         self.word(0x128)
+    }
+
+    /// `door_flags` (+0x110, DOORF_*; mafia-re c894500
+    /// game/actors/C_door.h:102, a name mafia-re assigned).
+    pub fn door_flags(&self) -> u32 {
+        self.word(0x110)
+    }
+
+    /// Whether the `linked` (+0x114) and `master` (+0x118) door pointers
+    /// are both NULL.
+    pub fn links_null(&self) -> bool {
+        self.word(0x114) == 0 && self.word(0x118) == 0
+    }
+
+    /// Test staging of `door_flags` and nonzero link words.
+    #[cfg(test)]
+    pub(crate) fn stage_links_for_test(&mut self, flags: u32, linked: u32, master: u32) {
+        self.put_word(0x110, flags);
+        self.put_word(0x114, linked);
+        self.put_word(0x118, master);
+    }
+
+    /// Working name for the inline `C_door::ResetLinks` (mafia-re c894500
+    /// game/actors/C_door.h:87-94; no out-of-line copy, so no RVA): `Init`
+    /// stores NULL to `linked` (+0x114), NULL to `master` (+0x118), then 0
+    /// to `door_flags` (+0x110), in that order (GAME 0x5a1adc-0x5a1b14).
+    /// The door's GameInit finds its links again.
+    pub fn reset_links(&mut self) {
+        self.put_word(0x114, 0);
+        self.put_word(0x118, 0);
+        self.put_word(0x110, 0);
     }
 }
 
@@ -312,6 +347,19 @@ pub fn door_bound_points_2d_unsupported() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_links_clears_both_links_and_the_flags_only() {
+        let mut state = DoorState::allocation(DoorSeed {
+            bytes_00_1b7: [0xaa; 0x1b8],
+        });
+        state.reset_links();
+        assert_eq!(state.door_flags(), 0);
+        assert!(state.links_null());
+        assert_eq!(&state.bytes()[0x110..0x11c], &[0; 12]);
+        assert_eq!(state.bytes()[0x10f], 0xaa);
+        assert_eq!(state.bytes()[0x11c], 0xaa);
+    }
 
     fn constructed() -> DoorState {
         let mut state = DoorState::allocation(DoorSeed {

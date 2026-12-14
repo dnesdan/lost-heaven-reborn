@@ -423,9 +423,18 @@ impl TrafficGameFlags {
 
 /// Game-global city-traffic visibility for SETCITYTRAFFICVISIBLE (mafia-re
 /// 113b5b6 game/mission/C_program.cpp:5677, C_game::SetTrafficVisible GAME
-/// 0x5a8470 STUB). The native body only logs; the Rust flag records
-/// `p[0] != 0` for the future traffic tick. Starts visible; the Init default
-/// is unevidenced and stays open. No overlay entry; rides Process 0x6d3b0.
+/// 0x5a8470 STUB). The Rust flag records `p[0] != 0` for the future traffic
+/// tick. Starts visible; the Init default is unevidenced and stays open. No
+/// overlay entry; rides Process 0x6d3b0.
+///
+/// Known duplication: mafia-re c894500 game/mission/game.cpp:2731-2737
+/// gives `SetTrafficVisible` a body that calls
+/// `C_traffic_generator::SetVisible(visible)` (the `all_visible` that
+/// [`TrafficGeneratorStatics`] owns and `C_game::Init` sets), then
+/// `C_traffic_car::Scipni(!visible)` and `C_railway::salina_v_kine`. This
+/// flag is a second model of that visibility, disconnected from the
+/// session's statics; routing the script command to them (and to the
+/// traffic-car and railway owners) is still open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CityTrafficVisibleState {
     visible: bool,
@@ -602,6 +611,63 @@ impl TrafficTickState {
             }
         }
         Ok(outcome)
+    }
+}
+
+/// The pedestrian generator's process statics `C_game::Init` reaches
+/// (mafia-re c894500 game/ai/C_person_traffic.cpp:47-76 and
+/// C_person_traffic.h:685-689): `all_visible` with the other tick statics,
+/// the pedestrian `array` and the animation `anims`. Only the traffic
+/// generators' own `GameInit`/`Tick` (unported) add pedestrians, so a fresh
+/// session holds both vectors empty, as a fresh process does.
+#[derive(Debug, Default)]
+pub struct TrafficGeneratorStatics {
+    tick: TrafficTickState,
+    elements: Vec<TrafficElementMarker>,
+    anims: Vec<TrafficAnimMarker>,
+}
+
+/// Pedestrian effects without an owner in this tree: every reached effect
+/// reports its boundary (the trait's defaults).
+pub struct UnownedTrafficElementEffects;
+impl TrafficElementBackend for UnownedTrafficElementEffects {}
+
+impl TrafficGeneratorStatics {
+    pub fn tick(&self) -> TrafficTickState {
+        self.tick
+    }
+    pub fn element_count(&self) -> usize {
+        self.elements.len()
+    }
+    pub fn anim_count(&self) -> usize {
+        self.anims.len()
+    }
+
+    /// `C_traffic_generator::SetVisible` over the statics; a pedestrian
+    /// whose frame would be switched has no frame owner here and stops.
+    pub fn set_visible(&mut self, visible: bool) -> Result<bool, String> {
+        self.tick
+            .set_visible(visible, &self.elements, &mut UnownedTrafficElementEffects)
+    }
+
+    /// `C_traffic_generator::ClearElements` over the statics. Forgetting
+    /// the pedestrians is the native effect; deleting an animation machine
+    /// needs its owner, which does not exist here, so a listed machine
+    /// refuses before anything is cleared.
+    pub fn clear_elements(&mut self) -> Result<TrafficClearOutcome, String> {
+        if !self.anims.is_empty() {
+            return Err(format!(
+                "C_traffic_generator::ClearElements (GAME 0x44fd50): {} pedestrian animation machines have no owner to delete them",
+                self.anims.len()
+            ));
+        }
+        Ok(clear_elements(&mut self.elements, &mut self.anims))
+    }
+
+    /// Test staging of listed animation machines.
+    #[cfg(test)]
+    pub(crate) fn stage_anims_for_test(&mut self, count: usize) {
+        self.anims = vec![TrafficAnimMarker; count];
     }
 }
 
@@ -1310,6 +1376,40 @@ mod tests {
         let mut log = Log::default();
         free_dyn_coll_elements(&mixed, &mut log).unwrap();
         assert_eq!(log.calls, [Call::Deactivate(2), Call::Deactivate(0)]);
+    }
+
+    #[test]
+    fn statics_clear_elements_refuses_unowned_animation_machines() {
+        let mut statics = TrafficGeneratorStatics {
+            anims: vec![TrafficAnimMarker],
+            ..Default::default()
+        };
+        assert!(statics.clear_elements().is_err());
+        assert_eq!(statics.anim_count(), 1);
+        statics.anims.clear();
+        let element = TrafficElementMarker {
+            active: false,
+            dead: false,
+            fleeing: false,
+            waving: false,
+            has_frame: true,
+            car: None,
+            pos_x: 0.0,
+            pos_z: 0.0,
+            dist: 0.0,
+        };
+        statics.elements.push(element);
+        assert_eq!(statics.clear_elements().unwrap().dropped_elements, 1);
+        assert_eq!(statics.element_count(), 0);
+        // SetVisible stores first; an active pedestrian with a frame has no
+        // frame owner and stops after the store.
+        statics.elements.push(TrafficElementMarker {
+            active: true,
+            ..element
+        });
+        assert!(statics.set_visible(true).is_err());
+        assert!(statics.tick().all_visible());
+        assert_eq!(statics.set_visible(true), Ok(false));
     }
 
     #[test]

@@ -61,7 +61,10 @@ pub enum InitStep {
     /// (game.cpp:421-512).
     ShadowModels,
     /// Player select (last non-cutscene `ACTOR_PLAYER`), radar cars,
-    /// camera-behind-player, traffic visibility, door resets.
+    /// `player_pos`/`player_speed`, camera behind the player,
+    /// `camera_human`, `new C_don_ocas`, traffic visibility and element
+    /// clear, door `ResetLinks` (mafia-re c894500
+    /// game/mission/game.cpp:515-562, GAME 0x5a1549-0x5a1b14).
     PlayerSelect,
     /// Per-actor `SetActState(0)` or `GameInit` + `CalmVehicle(20)`,
     /// progress 0.1 to 0.7.
@@ -303,7 +306,11 @@ where
 /// shadows created through the session driver and opened from the
 /// installation's `.6ds` files (a missing file keeps an empty shadow), then
 /// the shadow-item clears and the 0.1 progress mark (presented like
-/// `PlayerNavi`'s). Listed hydrants or using objects and an unselected pump
+/// `PlayerNavi`'s), then `PlayerSelect` over the mission's actors: the
+/// player, the radar cars, `player_pos`, the scene camera put behind the
+/// player, `camera_human`, the game's `C_don_ocas`, the pedestrian
+/// statics' `SetVisible(true)` and `ClearElements` and each door's
+/// `ResetLinks`. Listed hydrants or using objects and an unselected pump
 /// mode stop explicitly. The
 /// `MarkInitialized` step owns its flag write. The driver stops at the first
 /// unowned step, reports its name and preserves earlier effects.
@@ -373,7 +380,9 @@ impl InitOperations for crate::mission_load_session::MissionLoadSession {
             InitStep::ShadowModels => self
                 .shadow_models_for_init()
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
-            InitStep::PlayerSelect => Err(SessionInitError::unavailable(step, "player")),
+            InitStep::PlayerSelect => self
+                .player_select_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             InitStep::ActorsGameInit => Err(SessionInitError::unavailable(step, "actor GameInit")),
             InitStep::ActorLists => Err(SessionInitError::unavailable(step, "actor-list")),
             InitStep::InterCityAndTraffic => {

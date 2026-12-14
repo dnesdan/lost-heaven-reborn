@@ -3762,6 +3762,18 @@ impl ModelArena {
         self.frame_index(key)?;
         Ok(self.graph.frame_world_position(key)?)
     }
+    /// The inline `I3D_frame::GetPos` read (see
+    /// [`I3dFrameGraph::frame_local_position`]).
+    pub fn frame_local_position(&self, key: FrameKey) -> Result<[f32; 3], ModelError> {
+        self.frame_index(key)?;
+        Ok(self.graph.frame_local_position(key)?)
+    }
+    /// The inline `I3D_frame::GetDir` read, rebuilding a stale local matrix
+    /// (see [`I3dFrameGraph::frame_local_direction`]).
+    pub fn frame_local_direction(&mut self, key: FrameKey) -> Result<[f32; 3], ModelError> {
+        self.frame_index(key)?;
+        Ok(self.graph.frame_local_direction(key)?)
+    }
     pub fn frame_world_direction(&mut self, key: FrameKey) -> Result<[f32; 3], ModelError> {
         self.frame_index(key)?;
         Ok(self.graph.frame_world_direction(key)?)

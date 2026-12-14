@@ -4840,6 +4840,37 @@ mod tests {
         assert_eq!(graph.frame_local_direction(key).unwrap(), [0., 0., 1.]);
     }
     #[test]
+    fn frame_local_direction_normalizes_a_valid_row_in_the_binary_order() {
+        // GetDir with MAT_VALID set (Game.exe 0x47a8e0-0x47a9e4, and its
+        // inline copy in C_game::Init 0x5a188d-0x5a19bb): row 2 of the
+        // local matrix normalized with the squares summed as
+        // (y*y + z*z) + x*x. The source order (x*x + y*y) + z*z gives
+        // [1052004605, 3207876860, 1058916061] for this scaled, non-axis
+        // row. A rotated parent leaves GetDir local.
+        let mut graph = I3dFrameGraph::default();
+        let parent = graph.insert(I3dFrameState::model()).unwrap();
+        graph.set_direction(parent, [1., 0., 1.], 0.).unwrap();
+        let key = graph.insert(I3dFrameState::model()).unwrap();
+        graph.link_to(key, Some(parent)).unwrap();
+        graph.set_direction(key, [0.5, -1., 0.875], 0.).unwrap();
+        graph.assign_scale(key, [2.5; 3]).unwrap();
+        graph.world_matrix(key).unwrap();
+        let state = graph.state(key).unwrap();
+        assert_eq!(state.flags & 0x10, 0x10);
+        let local = state.local;
+        assert_eq!(
+            [local.elements[8], local.elements[9], local.elements[10]].map(f32::to_bits),
+            [1063347515, 3219219770, 1069889683]
+        );
+        let flags = state.flags;
+        let dir = graph.frame_local_direction(key).unwrap();
+        assert_eq!(dir.map(f32::to_bits), [1052004604, 3207876859, 1058916060]);
+        assert_eq!(graph.state(key).unwrap().flags, flags);
+        assert_eq!(graph.state(key).unwrap().local, local);
+        let world = graph.frame_world_direction(key).unwrap();
+        assert!((world[0] - dir[0]).abs() > 0.1, "{world:?} {dir:?}");
+    }
+    #[test]
     fn frame_world_direction_normalizes_world_row() {
         // Working name for inlined I3D_frame::GetWorldDir (I3D.h:573-581):
         // no LS3DF FUNCTION address exists (only Game.exe 0x47aa40).

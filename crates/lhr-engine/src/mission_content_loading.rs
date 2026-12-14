@@ -106,6 +106,51 @@ impl MissionContentOwner {
             .create_actor(native_kind, &mut self.memory)
     }
 
+    /// Whether game code may still create actors in this content (it is
+    /// neither stopped nor in terminal disposal).
+    pub(crate) fn admits_game_actors(&self) -> bool {
+        !(self.stopped || self.terminal_entered)
+    }
+
+    /// `C_game::Init`'s `new C_don_ocas` over this content's actor world
+    /// and heap (see [`ActorWorld::create_don_ocas`]).
+    pub(crate) fn create_don_ocas(
+        &mut self,
+    ) -> Result<Option<ActorReferenceId>, ActorCreationError> {
+        if self.stopped || self.terminal_entered {
+            return Err(ActorCreationError {
+                actor: None,
+                source: ActorWorldError::Effect {
+                    stage: "create_don_ocas",
+                    detail: "mission content is stopped or terminal".into(),
+                },
+            });
+        }
+        self.actors.world.create_don_ocas(&mut self.memory)
+    }
+
+    /// Test creation of a factory actor of `kind` added to the mission's
+    /// actors, as the scene2 load would.
+    #[cfg(test)]
+    pub(crate) fn set_stopped_for_test(&mut self, stopped: bool) {
+        self.stopped = stopped;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_mission_actor_for_test(&mut self, kind: u32) -> ActorReferenceId {
+        let actor = self
+            .actors
+            .world
+            .create_actor(kind, &mut self.memory)
+            .unwrap()
+            .unwrap();
+        self.actors
+            .world
+            .add_actor(Some(actor), false, &mut self.memory)
+            .unwrap();
+        actor
+    }
+
     pub(crate) fn init_setup_actor(
         &mut self,
         actor: ActorReferenceId,
@@ -377,7 +422,15 @@ impl MissionContentOwner {
                 ActorVtable::Human => world.delete_human(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::Player => world.delete_player(actor, 1, &mut frames, &mut self.memory),
                 ActorVtable::Entity => world.delete_entity(actor, 1, &mut frames, &mut self.memory),
-                ActorVtable::Base => world.delete_base(
+                // Host cleanup, like the shadow models': natively only
+                // `C_game::Done` releases the game's `C_don_ocas` (mafia-re
+                // c894500 game/mission/game.cpp:1279-1283), and `Done` returns
+                // at once while `initialized` is false (:1102-1103), which
+                // only the end of `Init` sets (:988). After an interrupted
+                // `Init`, natively nothing releases it; terminal disposal
+                // deletes it here. Its destructor is empty (GAME 0x44c680), so
+                // the base destructor and the scalar free follow.
+                ActorVtable::DonOcas | ActorVtable::Base => world.delete_base(
                     actor,
                     1,
                     &mut ContentFrames {

@@ -520,13 +520,21 @@ class RewriteProgressTests(unittest.TestCase):
         # C_game::AddShadowModel 0x1acfe0 stub replaced by the port
         # (contract; same overlay count, one stub fewer; composed in Init
         # ShadowModels over the session driver and installation).
+        # G_IndicatorsClass::RadarAddCar 0x1fa510 stub replaced by the port
+        # (contract; same overlay count, one stub fewer; composed in Init
+        # PlayerSelect over the mission's cars).
+        # G_IndicatorsClass::RadarSetPlayerCar 0x1fa500 stub replaced by
+        # the port (contract; same overlay count, one stub fewer).
+        # C_traffic_generator::ClearElements 0x4fd50 retiered from
+        # differential to contract (its animation machines are not deleted):
+        # one verified fewer.
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
-        # STUB evidence) are reported apart from Implemented: 315 Game.exe
+        # STUB evidence) are reported apart from Implemented: 313 Game.exe
         # entries, two of them on the differential tier.
-        self.assertEqual(game["stubs"], 315)
-        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 315,
+        self.assertEqual(game["stubs"], 313)
+        self.assertEqual(game["ported"], 149 + 1034 + 3 - 2 - 313,
                          "stubs excluded from Implemented")
-        self.assertEqual(game["verified"], 149 + 532 - 2 - 2,
+        self.assertEqual(game["verified"], 149 + 531 - 2 - 2,
                          "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])

@@ -174,6 +174,21 @@ runs the whole attempt inside one redraw and exits afterwards, so each
 `ProcessWinMessages` of `LoadAnimation` is counted as not pumped; events
 queued meanwhile are discarded at exit.
 
+A December 14, 2026 rerun of the same DX12 window command, after
+`PlayerSelect` was connected, completes that step. It selects the player
+FreerideSetup created (the only `ACTOR_PLAYER`) and adds the 6 mission cars
+to the radar. It also puts the scene camera behind and above the player
+(his frame's local position minus twice its direction, plus 2 on y),
+creates the game's `C_don_ocas` actor, makes the empty pedestrian list
+visible, clears it and resets the links of the 2 doors. The start then
+stops at `ActorsGameInit`, with the same 25 Open loading presents, one Init
+scene present and two Init loading presents. Terminal disposal leaves no
+owner; besides the shadow frames it deletes the `C_don_ocas` actor. This is
+host cleanup as well: the original releases it only in `C_game::Done`,
+which returns at once while `initialized` is false, and only the end of
+`Init` sets that flag, so after this interrupted `Init` nothing would
+release it.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -189,12 +204,17 @@ completes `HydrantsAndWheels` (both wheel animations open through the anim
 cache over `Anims\`, 400 ms each), completes `ShadowModels` (MISE01's
 `GameInitStart` has no `noanimpreload`, so `anim_preload` stays set and the
 43 shadow models load: 38 opens of 37 distinct files succeed and 5 files
-are missing, as for Freeride) and stops at `PlayerSelect`. Each `LoadAnimation` calls `ProcessWinMessages`
+are missing, as for Freeride) and completes `PlayerSelect`. The one
+`ACTOR_PLAYER` (not a cutscene's) becomes the player at
+(238.61, -0.96, 181.94), 2 cars go to the radar, the camera moves behind
+him, the game's `C_don_ocas` actor is created and the one door's links are
+reset. Init then stops at `ActorsGameInit`. Each `LoadAnimation` calls
+`ProcessWinMessages`
 once; the headless probe creates no window (a host configuration; the
 original always has its IGraph window), so it reports each as an empty
 drain, and no key input is supplied. Terminal disposal leaves no owner; its
-release of the shadows is host cleanup of an interrupted `Init`, as for
-Freeride. With
+release of the shadows and its deletion of the `C_don_ocas` actor are host
+cleanup of an interrupted `Init`, as for Freeride. With
 `intern_load` clear,
 Init skips all three loaders. The loader branches are tested with synthetic
 inputs. In the November 26, 2026 DX12 diagnostic on the same installation,
@@ -374,8 +394,8 @@ after the live audio mute. A failed
 or unreached presentation is not retried outside that order. Successful
 presentation advances through the remaining ordered Init dependencies;
 the probe now loads the startup definition tables before Open, so MISE01
-completes `CarTables`, `HydrantsAndWheels` and `ShadowModels` and stops at
-`PlayerSelect`, not completed GameInit. Of the 23 particle definitions, 22 get live emitters with
+completes `CarTables`, `HydrantsAndWheels`, `ShadowModels` and
+`PlayerSelect` and stops at `ActorsGameInit`, not completed GameInit. Of the 23 particle definitions, 22 get live emitters with
 `--probe-model-dir Models`; the unnamed record keeps none. Without a model
 directory every model open fails and all 23 entries stay without emitters.
 Terminal disposal closes the emitters as host cleanup; the original game

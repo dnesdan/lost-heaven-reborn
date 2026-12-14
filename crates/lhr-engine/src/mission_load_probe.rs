@@ -1515,6 +1515,27 @@ fn append_init_asset_report(report: &mut String, session: &MissionLoadSession, m
         )
         .unwrap();
     }
+    if let Some(select) = session.player_select() {
+        let cutscene = select
+            .player_candidates
+            .iter()
+            .filter(|(_, cutscene)| *cutscene)
+            .count();
+        writeln!(
+            report,
+            "Init PlayerSelect (mission actors, last non-cutscene ACTOR_PLAYER): candidates={} (ACTF_CUTSCENE={cutscene}); player={:?}; player_pos={:?}; RadarAddCar calls={}; camera behind player at {:?}; don_ocas={:?}; traffic SetVisible(true) changed={} ClearElements forgot={}; door ResetLinks={}",
+            select.player_candidates.len(),
+            select.player,
+            select.player_pos,
+            select.radar_cars.len(),
+            select.camera_behind,
+            select.don_ocas,
+            select.traffic_visibility_changed,
+            select.traffic_elements_cleared,
+            select.doors_reset.len()
+        )
+        .unwrap();
+    }
     let pump = session.host_message_pump();
     let counts = pump.counts();
     writeln!(

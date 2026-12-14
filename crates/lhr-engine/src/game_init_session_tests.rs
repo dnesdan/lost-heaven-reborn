@@ -1100,8 +1100,6 @@ fn hydrants_and_wheels_reads_both_wheel_times_through_the_anim_cache() {
     assert!(results.iter().all(|&word| word == 0x8000_0001));
     let counts = session.owned_counts().unwrap();
     assert_eq!((counts.shadow_models, counts.shadow_visuals), (43, 43));
-    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
-    assert!(error.0.starts_with("PlayerSelect:"), "{error}");
     // Terminal disposal destructs the anim cache, deleting both sets, and
     // DoneIntern's release frees every shadow frame and visual.
     session.discard_terminal().unwrap();
@@ -1256,8 +1254,6 @@ fn shadow_models_with_the_gate_clear_empties_the_shadow_items() {
     assert_eq!(session.shadow_models_gate(), Some(false));
     assert!(session.game_lists().shadow_items.is_empty());
     assert!(session.game_lists().car_shadow_items.is_empty());
-    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
-    assert!(error.0.starts_with("PlayerSelect:"), "{error}");
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }
@@ -1356,4 +1352,420 @@ fn listed_hydrants_and_using_objects_stop_init_with_their_lists_kept() {
     assert_eq!(session.using_object().objects(), &entries[..]);
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// A session whose `Init` has returned from `ShadowModels`.
+fn session_after_shadow_models(fixture: &Fixture) -> MissionLoadSession {
+    let mut session = session_after_car_tables(fixture);
+    assert_eq!(session.execute(InitStep::HydrantsAndWheels), Ok(()));
+    assert_eq!(session.execute(InitStep::ShadowModels), Ok(()));
+    session
+}
+
+/// A dummy frame at `pos` looking along `dir`, owned by the actor (its
+/// destructor releases it).
+fn give_actor_frame(
+    session: &mut MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+    pos: [f32; 3],
+    dir: [f32; 3],
+) -> crate::frame_transform::FrameKey {
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let key = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(key, pos).unwrap();
+    arena.set_frame_direction(key, dir, 0.0).unwrap();
+    let state = content.actors.world.base_state_mut_for_test(actor);
+    state.frame = Some(arena.lookup_reference(key));
+    state.release_frame = 1;
+    key
+}
+
+fn active_camera(session: &MissionLoadSession) -> Option<crate::frame_camera::CameraKey> {
+    let scene = session.scene().unwrap().unwrap();
+    session.arena().scene_active_camera(scene).unwrap()
+}
+
+#[test]
+fn player_select_runs_the_span_over_the_mission_actors() {
+    use crate::actor_world::ActorSource;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let camera = active_camera(&session).expect("Open leaves an active camera");
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let first = content.create_mission_actor_for_test(2);
+    let car_a = content.create_mission_actor_for_test(4);
+    let door = content.create_mission_actor_for_test(6);
+    let second = content.create_mission_actor_for_test(2);
+    let car_b = content.create_mission_actor_for_test(4);
+    let cutscene = content.create_mission_actor_for_test(2);
+    content.actors.world.base_state_mut_for_test(cutscene).flags |= 0x10;
+    content
+        .actors
+        .world
+        .door_mut_for_test(door)
+        .stage_links_for_test(0x45, 7, 9);
+    give_actor_frame(&mut session, first, [1.0, 2.0, 3.0], [1.0, 0.0, 0.0]);
+    // A non-axis direction whose row 2 the binary's square order
+    // (y*y + z*z) + x*x normalizes one ulp away from the source order.
+    let frame = give_actor_frame(
+        &mut session,
+        second,
+        [0.25, -1.0, 0.25],
+        [0.75, -0.5, 0.9375],
+    );
+    // A translated, rotated parent tells GetWorldPos (player_pos) from
+    // GetPos, and GetDir from GetWorldDir (the camera block).
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let parent = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(parent, [100.0, 0.0, 0.0]).unwrap();
+    arena
+        .set_frame_direction(parent, [1.0, 0.0, 1.0], 0.0)
+        .unwrap();
+    arena.graph.link_to(frame, Some(parent)).unwrap();
+    give_actor_frame(&mut session, cutscene, [50.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    session.game_inline_mut().set_act_state_changed(true);
+    session.game_inline_mut().set_player_speed(3.5);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    assert_ne!(
+        arena.frame_local_direction(camera.frame()).unwrap(),
+        [1.0, 0.0, 0.0]
+    );
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+
+    // The last player without ACTF_CUTSCENE.
+    let state = session.game_state();
+    assert_eq!(state.get_player(), Some(second));
+    assert_eq!(state.camera_human(), Some(second));
+    assert_eq!(state.player_speed(), 0.0);
+    assert!(!state.act_state_changed());
+    // GetWorldPos through the rotated parent: about [100 + 0.5/sqrt2, -1,
+    // 0].
+    let player_pos = state.player_pos();
+    assert_eq!(
+        player_pos.map(f32::to_bits),
+        [1120449796, 3212836864, 3003121664]
+    );
+    // RadarAddCar from the last car to the first, opaque white.
+    let rows = session.indicators().unwrap().radar_cars();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.car, row.color))
+            .collect::<Vec<_>>(),
+        vec![(car_b, 0xffff_ffff), (car_a, 0xffff_ffff)]
+    );
+    // The camera behind the player: his local pos - (dir + dir), y + 2,
+    // facing his direction.
+    // GetDir normalizes the player's row 2 as (y*y + z*z) + x*x to
+    // [1058251139, 3200571225, 1060669925]; the source order would give
+    // [1058251138, 3200571223, 1060669924] and move x and z of the camera
+    // position ([3211215620, 1071803308, 3214445028]).
+    // `dir + dir` is subtracted from GetPos (not GetWorldPos) and 2.0 added
+    // to y alone.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    assert_eq!(
+        arena
+            .frame_local_position(camera.frame())
+            .unwrap()
+            .map(f32::to_bits),
+        [3211215622, 1071803308, 3214445029]
+    );
+    // SetDir(GetDir, 0): the camera faces the player's local direction (its
+    // own row 2 read back through SetDir's quaternion), not his world
+    // direction (about [0.917, -0.384, 0.102] under the rotated parent).
+    assert_eq!(
+        arena
+            .frame_local_direction(camera.frame())
+            .unwrap()
+            .map(f32::to_bits),
+        [1058251137, 3200571226, 1060669925]
+    );
+    // C_don_ocas: a base actor of type 0x13, globally registered, in no
+    // mission list.
+    let don_ocas = session.game_state().don_ocas().expect("new C_don_ocas");
+    let world = &session.loader().unwrap().content.actors.world;
+    assert_eq!(world.state(don_ocas).unwrap().actor_type(), 0x13);
+    assert!(world.is_global_actor(Some(don_ocas)));
+    assert!(!world.source(ActorSource::Primary).contains(&Some(don_ocas)));
+    // ResetLinks.
+    let door_state = world.door(door).unwrap();
+    assert_eq!(door_state.door_flags(), 0);
+    assert!(door_state.links_null());
+    // The pedestrian statics: visible, nothing to forget.
+    assert!(session.traffic_generator().tick().all_visible());
+    let report = session.player_select().unwrap();
+    assert_eq!(
+        report.player_candidates,
+        vec![(first, false), (second, false), (cutscene, true)]
+    );
+    assert!(report.traffic_visibility_changed);
+    assert_eq!(report.doors_reset, vec![door]);
+    // The step runs once.
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
+    assert!(error.0.starts_with("ActorsGameInit:"), "{error}");
+    // The test's parent frame goes before disposal; the actors' frames
+    // go with their actors.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.link_to(frame, None).unwrap();
+    arena.release(parent).unwrap();
+    // Terminal disposal deletes the don_ocas with the mission actors and
+    // clears the game's slots naming them.
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+    assert_eq!(session.game_state().don_ocas(), None);
+    assert_eq!(session.game_state().get_player(), None);
+    assert_eq!(session.game_state().camera_human(), None);
+    assert_eq!(session.indicators().unwrap().radar_car_count(), 0);
+}
+
+#[test]
+fn player_select_without_a_player_reads_the_camera_position() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let camera = active_camera(&session).expect("Open leaves an active camera");
+    // A translated parent tells the camera's GetWorldPos from its GetPos.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena
+        .set_frame_position(camera.frame(), [5.0, 6.0, 7.0])
+        .unwrap();
+    let home = arena.graph.frame_parent_key(camera.frame()).unwrap();
+    let parent = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(parent, [-40.0, 3.0, 0.5]).unwrap();
+    arena.graph.link_to(camera.frame(), Some(parent)).unwrap();
+    assert_eq!(
+        arena.frame_local_position(camera.frame()).unwrap(),
+        [5.0, 6.0, 7.0]
+    );
+    let before = arena.frame_world_position(camera.frame()).unwrap();
+    assert_eq!(before, [-35.0, 9.0, 7.5]);
+    let (content, _) = session.content_and_arena_mut_for_test();
+    // Only a cutscene's player: no player.
+    let cutscene = content.create_mission_actor_for_test(2);
+    content.actors.world.base_state_mut_for_test(cutscene).flags |= 0x10;
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    let state = session.game_state();
+    assert_eq!(state.get_player(), None);
+    assert_eq!(state.camera_human(), None);
+    assert_eq!(state.player_pos(), before);
+    assert_eq!(session.player_select().unwrap().camera_behind, None);
+    // The test's parent goes before disposal.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.link_to(camera.frame(), home).unwrap();
+    arena.release(parent).unwrap();
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn player_select_refuses_a_frameless_player_before_any_effect() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    assert!(active_camera(&session).is_some());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let player = content.create_mission_actor_for_test(2);
+    content.create_mission_actor_for_test(4);
+    let camera = active_camera(&session).unwrap();
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let camera_pose = (
+        arena.frame_local_position(camera.frame()).unwrap(),
+        arena.frame_local_direction(camera.frame()).unwrap(),
+    );
+    let stale = crate::script_scheduler::ActorReferenceId::from_existing(77);
+    let state = session.game_inline_mut();
+    state.set_player(Some(stale));
+    state.set_player_pos([1.0, 2.0, 3.0]);
+    state.set_player_speed(3.5);
+    state.set_act_state_changed(true);
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.contains("NULL dereference"), "{error}");
+    // Nothing ran: the game's stores, the radar, the camera, don_ocas and
+    // the traffic visibility are as they were.
+    let state = session.game_state();
+    assert_eq!(state.get_player(), Some(stale));
+    assert_eq!(state.player_pos(), [1.0, 2.0, 3.0]);
+    assert_eq!(state.player_speed(), 3.5);
+    assert!(state.act_state_changed());
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    assert_eq!(
+        (
+            arena.frame_local_position(camera.frame()).unwrap(),
+            arena.frame_local_direction(camera.frame()).unwrap(),
+        ),
+        camera_pose
+    );
+    assert_eq!(session.indicators().unwrap().radar_car_count(), 0);
+    assert_eq!(session.game_state().don_ocas(), None);
+    assert!(!session.traffic_generator().tick().all_visible());
+    // The step was not consumed: with the frame owned it runs once.
+    give_actor_frame(&mut session, player, [0.0; 3], [0.0, 0.0, 1.0]);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    assert_eq!(session.game_state().get_player(), Some(player));
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// The observable state `PlayerSelect` writes, to show a refusal left it.
+fn player_select_effects_snapshot(
+    session: &mut MissionLoadSession,
+    camera: crate::frame_camera::CameraKey,
+) -> impl PartialEq + std::fmt::Debug {
+    let state = session.game_state();
+    let game = (
+        state.get_player(),
+        state.camera_human(),
+        state.player_pos(),
+        state.player_speed(),
+        state.act_state_changed(),
+        state.don_ocas(),
+    );
+    let radar = session.indicators().unwrap().radar_car_count();
+    let visible = session.traffic_generator().tick().all_visible();
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let actors = content
+        .actors
+        .world
+        .source(crate::actor_world::ActorSource::Primary)
+        .len();
+    let pose = (
+        arena.frame_local_position(camera.frame()).unwrap(),
+        arena.frame_local_direction(camera.frame()).unwrap(),
+    );
+    (
+        game,
+        radar,
+        visible,
+        actors,
+        pose,
+        session.owned_counts().unwrap(),
+    )
+}
+
+#[test]
+fn player_select_refuses_a_door_not_ready_or_stopped_content_before_any_effect() {
+    use crate::actor_world::ActorPhase;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let camera = active_camera(&session).unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let player = content.create_mission_actor_for_test(2);
+    let car = content.create_mission_actor_for_test(4);
+    let door = content.create_mission_actor_for_test(6);
+    content
+        .actors
+        .world
+        .door_mut_for_test(door)
+        .stage_links_for_test(0x45, 7, 9);
+    give_actor_frame(&mut session, player, [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+    let stale = crate::script_scheduler::ActorReferenceId::from_existing(77);
+    session.game_inline_mut().set_player(Some(stale));
+    session.game_inline_mut().set_player_speed(3.5);
+    session.game_inline_mut().set_act_state_changed(true);
+    let before = player_select_effects_snapshot(&mut session, camera);
+
+    // A door that is not ready (here: mid-load).
+    let (content, _) = session.content_and_arena_mut_for_test();
+    content
+        .actors
+        .world
+        .set_phase_for_test(door, ActorPhase::Loading);
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(
+        error.0.contains("ACTOR_DOOR 2 is not ready (Loading)"),
+        "{error}"
+    );
+    assert_eq!(player_select_effects_snapshot(&mut session, camera), before);
+    let world = &session.loader().unwrap().content.actors.world;
+    assert!(!world.door(door).unwrap().links_null());
+
+    // Content that stopped (no new C_don_ocas).
+    let (content, _) = session.content_and_arena_mut_for_test();
+    content
+        .actors
+        .world
+        .set_phase_for_test(door, ActorPhase::Ready);
+    content.set_stopped_for_test(true);
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(
+        error.0.contains("mission content is stopped or terminal"),
+        "{error}"
+    );
+    assert_eq!(player_select_effects_snapshot(&mut session, camera), before);
+
+    // Neither refusal consumed the step.
+    let (content, _) = session.content_and_arena_mut_for_test();
+    content.set_stopped_for_test(false);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    assert_eq!(session.game_state().get_player(), Some(player));
+    assert_eq!(session.player_select().unwrap().radar_cars, vec![car]);
+    assert_eq!(session.player_select().unwrap().doors_reset, vec![door]);
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn player_select_stopped_partway_keeps_its_effects_and_disposal_clears_them() {
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    let camera = active_camera(&session).unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let player = content.create_mission_actor_for_test(2);
+    let car = content.create_mission_actor_for_test(4);
+    let door = content.create_mission_actor_for_test(6);
+    content
+        .actors
+        .world
+        .door_mut_for_test(door)
+        .stage_links_for_test(0x45, 7, 9);
+    give_actor_frame(&mut session, player, [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+    session.game_inline_mut().set_act_state_changed(true);
+    // A listed pedestrian animation machine: ClearElements has no owner to
+    // delete it and stops, after don_ocas, SetVisible and the
+    // act_state_changed store, before the doors.
+    session
+        .traffic_generator_mut_for_test()
+        .stage_anims_for_test(1);
+    let actors_before = session.owned_counts().unwrap().mission_actors;
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.contains("ClearElements (GAME 0x44fd50)"), "{error}");
+    // The earlier effects stay.
+    let state = session.game_state();
+    assert_eq!(state.get_player(), Some(player));
+    assert_eq!(state.camera_human(), Some(player));
+    assert!(!state.act_state_changed());
+    let don_ocas = state.don_ocas().expect("new C_don_ocas before the stop");
+    assert_eq!(session.indicators().unwrap().radar_cars()[0].car, car);
+    assert!(session.traffic_generator().tick().all_visible());
+    assert_eq!(session.traffic_generator().anim_count(), 1);
+    assert_eq!(
+        session.owned_counts().unwrap().mission_actors,
+        actors_before + 1
+    );
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    assert_eq!(
+        arena.frame_local_position(camera.frame()).unwrap(),
+        [1.0, 4.0, 1.0]
+    );
+    // The doors were not reached; no report for a step that stopped.
+    let world = &session.loader().unwrap().content.actors.world;
+    assert!(!world.door(door).unwrap().links_null());
+    assert!(world.state(don_ocas).is_ok());
+    assert_eq!(session.player_select(), None);
+    // The partial stop is never replayed.
+    let error = session.execute(InitStep::PlayerSelect).unwrap_err();
+    assert!(error.0.contains("already entered; no replay"), "{error}");
+    assert_eq!(session.game_state().don_ocas(), Some(don_ocas));
+    assert_eq!(
+        session.owned_counts().unwrap().mission_actors,
+        actors_before + 1
+    );
+    // Terminal disposal deletes the don_ocas once with the mission actors
+    // (a second delete of the dead actor would fail disposal) and clears
+    // the game's slots and the radar.
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+    assert_eq!(session.game_state().don_ocas(), None);
+    assert_eq!(session.game_state().get_player(), None);
+    assert_eq!(session.game_state().camera_human(), None);
+    assert_eq!(session.indicators().unwrap().radar_car_count(), 0);
 }

@@ -797,7 +797,26 @@ pub const RACE6_STATE_END: i32 = 10;
 /// or write are owned here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GameInlineState {
-    player: Option<ActorId>,
+    /// `player` (+0xe4, mafia-re c894500 game/mission/game.h:448-449; the
+    /// name is mafia-re's, not an original symbol): the mission's last
+    /// non-cutscene `ACTOR_PLAYER`, selected by `Init` over the live mission
+    /// actors.
+    player: Option<crate::script_scheduler::ActorReferenceId>,
+    /// `player_pos` (+0x2a10) and `player_speed` (+0x2a0c; game.h:543-546,
+    /// names mafia-re's), kept as their f32 bit patterns; `Init` stores the
+    /// player's (or the camera's) world position and a zero speed.
+    player_pos_bits: [u32; 3],
+    player_speed_bits: u32,
+    /// `camera_human` (+0xe8; game.h:450-452, name mafia-re's): `Init`
+    /// stores the selected player as is.
+    camera_human: Option<crate::script_scheduler::ActorReferenceId>,
+    /// `don_ocas` (+0x2a1c): the `C_don_ocas` actor `Init` creates for the
+    /// pedestrians' frames and collisions; NULL when `operator new` fails.
+    don_ocas: Option<crate::script_scheduler::ActorReferenceId>,
+    /// `act_state_changed` (+0x10c byte; game.h:458, name mafia-re's):
+    /// `Init` clears it before the
+    /// actors' `GameInit`; `ChangeActState` runs when it is set afterwards.
+    act_state_changed: bool,
     clear_diff_data: bool,
     game_time: GameClock,
     game_frames: i32,
@@ -958,17 +977,64 @@ pub struct StagedTimer {
 }
 
 impl GameInlineState {
-    /// FUNCTION: GAME 0x47b520 (RVA 0x7b520, VA 0x47b520; `game.h:848-851`,
-    /// `C_game::GetPlayer`): reads the player staged by `Init` (the
-    /// mission's last `ACTOR_PLAYER`). `None` is the native NULL.
-    pub fn get_player(&self) -> Option<ActorId> {
+    /// FUNCTION: GAME 0x47b520 (RVA 0x7b520, VA 0x47b520; mafia-re c894500 `game/mission/game.h:1050-1053`,
+    /// `C_game::GetPlayer`): reads the player `Init` selected (the
+    /// mission's last `ACTOR_PLAYER` without `ACTF_CUTSCENE`). `None` is the
+    /// native NULL.
+    pub fn get_player(&self) -> Option<crate::script_scheduler::ActorReferenceId> {
         self.player
     }
 
-    /// Staging for [`GameInlineState::get_player`]; the `Init` selection
-    /// itself stays with the mission owner.
-    pub fn set_player(&mut self, player: Option<ActorId>) {
+    /// Store of [`GameInlineState::get_player`]'s slot; `Init`'s selection
+    /// runs in `MissionLoadSession::player_select_for_init` over the live
+    /// mission actors.
+    pub fn set_player(&mut self, player: Option<crate::script_scheduler::ActorReferenceId>) {
         self.player = player;
+    }
+
+    /// `player_pos` (+0x2a10) as stored by `Init`.
+    pub fn player_pos(&self) -> [f32; 3] {
+        self.player_pos_bits.map(f32::from_bits)
+    }
+
+    pub fn set_player_pos(&mut self, pos: [f32; 3]) {
+        self.player_pos_bits = pos.map(f32::to_bits);
+    }
+
+    /// `player_speed` (+0x2a0c) as stored by `Init`.
+    pub fn player_speed(&self) -> f32 {
+        f32::from_bits(self.player_speed_bits)
+    }
+
+    pub fn set_player_speed(&mut self, speed: f32) {
+        self.player_speed_bits = speed.to_bits();
+    }
+
+    /// `camera_human` (+0xe8).
+    pub fn camera_human(&self) -> Option<crate::script_scheduler::ActorReferenceId> {
+        self.camera_human
+    }
+
+    pub fn set_camera_human(&mut self, human: Option<crate::script_scheduler::ActorReferenceId>) {
+        self.camera_human = human;
+    }
+
+    /// `don_ocas` (+0x2a1c).
+    pub fn don_ocas(&self) -> Option<crate::script_scheduler::ActorReferenceId> {
+        self.don_ocas
+    }
+
+    pub fn set_don_ocas(&mut self, actor: Option<crate::script_scheduler::ActorReferenceId>) {
+        self.don_ocas = actor;
+    }
+
+    /// `act_state_changed` (+0x10c).
+    pub fn act_state_changed(&self) -> bool {
+        self.act_state_changed
+    }
+
+    pub fn set_act_state_changed(&mut self, changed: bool) {
+        self.act_state_changed = changed;
     }
 
     /// FUNCTION: GAME 0x47b540 (RVA 0x7b540, VA 0x47b540; `game.h:857-862`,
@@ -5067,8 +5133,9 @@ mod tests {
         // C_game::GetPlayer GAME RVA 0x7b520 (VA 0x47b520).
         let mut state = GameInlineState::default();
         assert_eq!(state.get_player(), None);
-        state.set_player(Some(9));
-        assert_eq!(state.get_player(), Some(9));
+        let player = crate::script_scheduler::ActorReferenceId::from_existing(9);
+        state.set_player(Some(player));
+        assert_eq!(state.get_player(), Some(player));
         state.set_player(None);
         assert_eq!(state.get_player(), None);
     }
