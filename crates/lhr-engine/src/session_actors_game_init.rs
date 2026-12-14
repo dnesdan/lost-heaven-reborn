@@ -24,7 +24,10 @@
 //! partial or reordered run would not be the native one; an unowned
 //! dependency refuses the whole step, which stays re-runnable.
 use super::MissionLoadSession;
-use crate::actor_world::{ActorSource, ActorVtable, BoxNewGameInitReport, ACTSTATE_ACTIVE};
+use crate::actor_world::{
+    ActorSource, ActorVtable, BoxNewGameInitReport, DoorGameInitCall, DoorGameInitOwners,
+    ACTSTATE_ACTIVE,
+};
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::script_scheduler::ActorReferenceId;
 
@@ -81,7 +84,7 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::Detector => return ("C_detector".into(), Some(ClassGameInit::Detector)),
         ActorVtable::Railway => "C_railway",
         ActorVtable::Bridge => "C_bridge",
-        ActorVtable::Door => "C_door",
+        ActorVtable::Door => return ("C_door".into(), Some(ClassGameInit::Door)),
         ActorVtable::TrafficCar => "C_traffic_car",
         ActorVtable::Pumper => "C_pumper",
         ActorVtable::BoxNew => return ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
@@ -110,6 +113,8 @@ enum ClassGameInit {
     Detector,
     /// GAME 0x567650 `C_box_new::GameInit`.
     BoxNew,
+    /// GAME 0x439eb0 `C_door::GameInit`.
+    Door,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -137,6 +142,9 @@ pub struct ActorsGameInitReport {
     pub game_inits: Vec<(ActorReferenceId, String)>,
     /// What each `C_box_new::GameInit` chose, in call order.
     pub box_inits: Vec<(ActorReferenceId, BoxNewGameInitReport)>,
+    /// Every `C_door::GameInit` call, a master's recursion included, in
+    /// call order.
+    pub door_inits: Vec<DoorGameInitCall>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -299,6 +307,19 @@ impl MissionLoadSession {
                         format!("mission actor {index}: C_PhThing::GameInit GetPrimarySector: {error:?}")
                     })?;
                 }
+                ClassGameInit::Door => {
+                    world
+                        .door_game_init_admission(&self.arena, actor, self.game_inline.get_player())
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.scene_primary_sector(scene).map_err(|error| {
+                        format!(
+                            "mission actor {index}: C_door::GameInit GetPrimarySector: {error:?}"
+                        )
+                    })?;
+                    self.arena.scene_omni_sector(scene).map_err(|error| {
+                        format!("mission actor {index}: C_door::GameInit omni_sector: {error:?}")
+                    })?;
+                }
             }
         }
         Ok(ActorsGameInitPlan { census })
@@ -377,6 +398,9 @@ impl MissionLoadSession {
                             .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
                         report.box_inits.push((actor, chosen));
                     }
+                    Some(ClassGameInit::Door) => self
+                        .door_game_init_in_session(scene, actor, &mut report.door_inits)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -444,6 +468,99 @@ impl MissionLoadSession {
                 &mut create_sound,
                 self.game_inline.act_state_changed_mut(),
             )
+    }
+
+    /// `C_door::GameInit` (GAME 0x439eb0) over this session's actors,
+    /// arena, collision owner (`gifCollision`), `C_using_object`, player and
+    /// `C_game` act-state flag. `IsInitialized()` reads the session's
+    /// `initialized` owner (the `MarkInitialized` step), false here: `C_game::Init`
+    /// stores `initialized` (+0x40) only at 0x5a37b0, after the actors loop
+    /// (0x5a1ba8-0x5a1c28), and returns at once when it is already set
+    /// (0x5a0831; REA
+    /// ev_a5f381011b2a1be9986f38dbd70676bfb36084df0644c691381404df11f20c38),
+    /// so no door sound gate passes.
+    fn door_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+        calls: &mut Vec<DoorGameInitCall>,
+    ) -> Result<(), String> {
+        let player = self.game_inline.get_player();
+        let mut owners = DoorGameInitOwners {
+            arena: &mut self.arena,
+            scene,
+            collision: &mut self.collision,
+            using_object: &mut self.using_object,
+            player,
+            initialized: self.game_initialized,
+            act_state_changed: self.game_inline.act_state_changed_mut(),
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors vanished during ActorsGameInit")?
+            .content
+            .actors
+            .world
+            .door_game_init(&mut owners, actor, calls)
+    }
+
+    /// One `C_door::GameInit` call outside the step, over the session's
+    /// owners (tests only).
+    #[cfg(test)]
+    pub(crate) fn door_game_init_for_test(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<Vec<DoorGameInitCall>, String> {
+        let scene = self.scene().unwrap().unwrap();
+        let mut calls = Vec::new();
+        self.door_game_init_in_session(scene, actor, &mut calls)?;
+        Ok(calls)
+    }
+
+    /// `C_door::SetState(state, notify, true, true)` over the session's
+    /// owners with a chosen `IsInitialized()` (tests only).
+    #[cfg(test)]
+    pub(crate) fn door_set_state_for_test(
+        &mut self,
+        actor: ActorReferenceId,
+        state: crate::door_actor::DoorMotionState,
+        notify: Option<ActorReferenceId>,
+        initialized: bool,
+    ) -> Result<(), String> {
+        let scene = self.scene().unwrap().unwrap();
+        let player = self.game_inline.get_player();
+        let mut owners = DoorGameInitOwners {
+            arena: &mut self.arena,
+            scene,
+            collision: &mut self.collision,
+            using_object: &mut self.using_object,
+            player,
+            initialized,
+            act_state_changed: self.game_inline.act_state_changed_mut(),
+        };
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .door_set_state(&mut owners, actor, state, notify, true, true)
+    }
+
+    /// The mission's doors (host diagnostics; see
+    /// [`crate::actor_world::DoorCensusEntry`]): their loaded settings, the
+    /// frame-tree prediction of their master and linked door (meaningful
+    /// before `ActorsGameInit` only) and their own stored links, motion
+    /// state and angle; `None` without mission actors.
+    pub fn door_census(&self) -> Option<Vec<crate::actor_world::DoorCensusEntry>> {
+        let loader = self.loader.as_ref()?;
+        Some(
+            loader
+                .content
+                .actors
+                .world
+                .door_census(&self.arena, self.game_inline.get_player()),
+        )
     }
 
     fn primary_actor_count(&self) -> Result<usize, String> {

@@ -1923,8 +1923,8 @@ fn door_kind_loads_versioned_fields_and_advances_cursor() {
     assert_eq!(world.state(actor).unwrap().vtable, ActorVtable::Door);
     assert_eq!(world.state(actor).unwrap().word_10, 6);
     let door = world.door(actor).unwrap();
-    assert_eq!(door.lock_flag(), 0x11);
-    assert_eq!(door.timer_word(), 0x9abcdef0);
+    assert_eq!(door.passive, 0x11);
+    assert_eq!(door.open_speed.to_bits(), 0x9abcdef0);
     assert_eq!(loader.cursor, bytes.len());
     discard(&mut session);
 }

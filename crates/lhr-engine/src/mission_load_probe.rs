@@ -650,6 +650,89 @@ fn box_census_line(session: &mut MissionLoadSession) -> String {
     }
 }
 
+/// The mission's doors (host diagnostics; see
+/// `lhr_engine::actor_world::DoorCensusEntry`). Before `ActorsGameInit`
+/// the master and linked door come from the frame tree, labelled as the
+/// prediction of what `GameInit` would find, with each door's admission;
+/// once the step was entered the frame tree no longer tells (a slave's
+/// frame has left its master's), so the line prints each door's stored
+/// links, motion state and angle and whether its `GameInit` completed.
+fn door_census_line(session: &MissionLoadSession) -> String {
+    let report = session.actors_game_init();
+    let moment = match report {
+        None => "as loaded, ActorsGameInit not entered".to_string(),
+        Some(report) => format!(
+            "after ActorsGameInit {} with {} C_door::GameInit calls",
+            if report.completed {
+                "completed"
+            } else {
+                "stopped"
+            },
+            report.door_inits.len()
+        ),
+    };
+    let Some(doors) = session.door_census() else {
+        return "C_door census: no mission actors".into();
+    };
+    let name = |actor: Option<lhr_engine::script_scheduler::ActorReferenceId>| {
+        actor
+            .and_then(|actor| doors.iter().find(|door| door.actor == actor))
+            .map_or_else(
+                || "-".to_string(),
+                |door| format!("{:?}", String::from_utf8_lossy(&door.frame_name)),
+            )
+    };
+    let stored =
+        |link: Result<Option<lhr_engine::script_scheduler::ActorReferenceId>, u32>| match link {
+            Ok(door) => name(door),
+            Err(word) => format!("allocation {word:#010x}"),
+        };
+    let mut line = format!("C_door census ({moment}): {} doors", doors.len());
+    for door in &doors {
+        let links = if report.is_none() {
+            format!(
+                "predicted master={} linked={} gameinit={}",
+                name(door.parent_door),
+                name(door.child_door),
+                door.refusal.as_deref().unwrap_or("admitted"),
+            )
+        } else {
+            format!(
+                "master={} linked={} state={} angle={} gameinit={}",
+                stored(door.master),
+                stored(door.linked),
+                door.motion_state
+                    .map_or_else(|word| format!("word {word}"), |state| format!("{state:?}")),
+                door.angle,
+                if door.game_init_done {
+                    "done".to_string()
+                } else {
+                    format!(
+                        "not run ({})",
+                        door.refusal.as_deref().unwrap_or("admitted")
+                    )
+                },
+            )
+        };
+        line.push_str(&format!(
+            "; {:?} {}{}{}{} open_away={} reverse={} max_angle={} {} sounds={}/{}/{}",
+            String::from_utf8_lossy(&door.frame_name),
+            if door.open { "open" } else { "closed" },
+            if door.locked { " locked" } else { "" },
+            if door.omni { " omni" } else { "" },
+            if door.passive { " passive" } else { "" },
+            u8::from(door.open_away),
+            u8::from(door.reverse),
+            door.max_angle,
+            links,
+            String::from_utf8_lossy(&door.open_sound),
+            String::from_utf8_lossy(&door.close_sound),
+            String::from_utf8_lossy(&door.lock_sound),
+        ));
+    }
+    line
+}
+
 fn runtime_release_line(
     release: &Result<lhr_engine::mission_load_session::InterruptedInitRuntimeRelease, String>,
 ) -> String {
@@ -898,6 +981,7 @@ pub(super) fn run_freeride_start(
         }
     }
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
+    writeln!(report, "{}", door_census_line(&session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",
@@ -1506,6 +1590,7 @@ pub fn run(
         Ok(())
     };
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
+    writeln!(report, "{}", door_census_line(&session)).unwrap();
     writeln!(
         report,
         "Owners before terminal disposal: {:?}",

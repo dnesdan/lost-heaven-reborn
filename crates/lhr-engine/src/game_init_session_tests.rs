@@ -1336,7 +1336,7 @@ fn listed_hydrants_and_using_objects_stop_init_with_their_lists_kept() {
     fixture.write("anims/AutoRidicVolant.5ds", &five_ds(10));
     let mut session = session_after_car_tables(&fixture);
     let entries = vec![UsingObjectEntry {
-        object: UsingObjectId(1),
+        object: UsingObjectId::Allocated(1),
         flags: USINGF_FRAME,
         frame: Some(FrameReferenceId::from_existing(9)),
     }];
@@ -1351,6 +1351,9 @@ fn listed_hydrants_and_using_objects_stop_init_with_their_lists_kept() {
     let error = session.execute(InitStep::HydrantsAndWheels).unwrap_err();
     assert!(error.0.contains("already entered; no replay"), "{error}");
     assert_eq!(session.using_object().objects(), &entries[..]);
+    // A listed object is an owner disposal counts; the staged entry names no
+    // real object or frame, so the test drops it before disposal.
+    *session.using_object_mut() = UsingObjects::default();
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 }
@@ -1848,7 +1851,7 @@ fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable(
     content.actors.world.base_state_mut_for_test(last).state_1c = 1;
     let detector_state = content.actors.world.state(detector).unwrap().act_state();
     session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
-    let expected = "unowned GameInit for C_door (first at actor 1); unowned C_door\u{d7}2@1, C_car\u{d7}1@2; owned C_detector\u{d7}2@0";
+    let expected = "unowned GameInit for C_car (first at actor 2); unowned C_car\u{d7}1@2; owned C_detector\u{d7}2@0, C_door\u{d7}2@1";
     let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
     assert_eq!(error.0, format!("ActorsGameInit: {expected}"));
     // No effect: the intern_load clears, the act states, the flag, the
@@ -3081,4 +3084,784 @@ fn the_box_census_reads_the_validated_bounds_and_counts_frameless_and_stale_boxe
     assert_eq!(session.box_new_census().unwrap().stale_bounds, 0);
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// A door's frame: a dummy at `pos` under `parent` whose hierarchy volume
+/// comes from a child leaf frame holding `bbox` (so `GetHRBoundVolume`
+/// recomputes it natively after the links change), the actor's frame, and
+/// its user data holding the actor as the mission load publishes it.
+fn give_door_frame(
+    session: &mut MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+    parent: crate::frame_transform::FrameKey,
+    pos: [f32; 3],
+    bbox: [[f32; 3]; 2],
+    leaves: &mut Vec<crate::frame_transform::FrameKey>,
+) -> crate::frame_transform::FrameKey {
+    use crate::actor_frames::FrameUserData;
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let key = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(key, pos).unwrap();
+    arena.graph.link_to(key, Some(parent)).unwrap();
+    let leaf = arena.create_dummy_frame().unwrap();
+    arena.graph.link_to(leaf, Some(key)).unwrap();
+    arena.set_hr_bounds_for_test(leaf, bbox);
+    leaves.push(leaf);
+    let record = arena.create_actor_data_record(Some(actor)).unwrap();
+    arena
+        .set_user_data(key, FrameUserData::ActorRecord(record))
+        .unwrap();
+    let state = content.actors.world.base_state_mut_for_test(actor);
+    state.frame = Some(arena.lookup_reference(key));
+    state.release_frame = 1;
+    key
+}
+
+#[test]
+fn actors_game_init_runs_doors_with_their_master_and_disposal_releases_them() {
+    use crate::actor_world::{
+        DoorGameInitCall, DoorGameInitPath, ACTSTATE_ACTIVE, ACTSTATE_INACTIVE, ACTSTATE_NONE,
+    };
+    use crate::door_actor::{
+        DoorLink, DoorMotionState, DOORF_IN_GAMEINIT, DOORF_LOCKED, DOORF_NO_COLL, DOORF_NO_USE,
+        DOORF_SILENT, DOORF_USING,
+    };
+    use crate::game_collision::{DynamicCollisionMatrix, DYNCOLLF_BOX, DYNCOLL_OBB};
+    use crate::using_object::{UsingObjectId, USING_ACTION_CLOSE_DOOR, USING_ACTION_OPEN_DOOR};
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let (content, _) = session.content_and_arena_mut_for_test();
+    // The slave comes first in the list, so its first call finds its master
+    // not in its GameInit and returns after the prefix.
+    let slave = content.create_mission_actor_for_test(6);
+    let master = content.create_mission_actor_for_test(6);
+    let open = content.create_mission_actor_for_test(6);
+    let passive = content.create_mission_actor_for_test(6);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+    // A leaf 0.9 wide along +x from its hinge, 2 high, 0.1 thick.
+    let mut leaves = Vec::new();
+    let leaf = [[-0.05, 0.0, -0.05], [0.9, 2.0, 0.05]];
+    let master_frame = give_door_frame(
+        &mut session,
+        master,
+        primary,
+        [10.0, 0.0, 20.0],
+        leaf,
+        &mut leaves,
+    );
+    let slave_frame = give_door_frame(
+        &mut session,
+        slave,
+        master_frame,
+        [1.8, 0.0, 0.0],
+        leaf,
+        &mut leaves,
+    );
+    let open_frame = give_door_frame(
+        &mut session,
+        open,
+        primary,
+        [-30.0, 0.0, 40.0],
+        leaf,
+        &mut leaves,
+    );
+    give_door_frame(
+        &mut session,
+        passive,
+        primary,
+        [55.0, 0.0, -25.0],
+        leaf,
+        &mut leaves,
+    );
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    world.door_mut_for_test(open).open = 1;
+    world.door_mut_for_test(passive).passive = 1;
+    world.door_mut_for_test(passive).locked = 1;
+    // Init's PlayerSelect runs ResetLinks on every door.
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let world = &mut content.actors.world;
+    for door in [slave, master, open, passive] {
+        world.base_state_mut_for_test(door).state_1c = ACTSTATE_NONE;
+    }
+    // The slave alone: its master is not in its GameInit, so it returns
+    // before C_actor::GameInit, whose stores (ACTIVE, the saved
+    // placement) are absent; only the prefix and the master link remain.
+    assert_eq!(
+        session.door_game_init_for_test(slave),
+        Ok(vec![DoorGameInitCall {
+            door: slave,
+            path: DoorGameInitPath::DeferredToMaster,
+            depth: 0
+        }])
+    );
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        let state = world.state(slave).unwrap();
+        assert_eq!(state.act_state(), ACTSTATE_NONE);
+        assert!(state.saved_placement.is_none());
+        let door = world.door(slave).unwrap();
+        assert_eq!(door.master, DoorLink::Door(Some(master)));
+        assert_eq!(door.lock_sound_time, 0);
+        assert_eq!(door.flags, 0);
+        assert!(!door.coll.in_cell());
+        assert_eq!(session.collision().dynamic_entry_count(), 0);
+    }
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()));
+    let report = session.actors_game_init().unwrap().clone();
+    let matrix = {
+        let (_, arena) = session.content_and_arena_mut_for_test();
+        arena.world_matrix(open_frame).unwrap()
+    };
+    let call = |door, path, depth| DoorGameInitCall { door, path, depth };
+    assert_eq!(
+        report.door_inits,
+        vec![
+            call(slave, DoorGameInitPath::DeferredToMaster, 0),
+            call(slave, DoorGameInitPath::Slave, 1),
+            call(master, DoorGameInitPath::Full, 0),
+            call(open, DoorGameInitPath::Full, 0),
+            call(passive, DoorGameInitPath::Full, 0),
+        ]
+    );
+    assert!(session.game_state().act_state_changed());
+    let arena = session.arena();
+    let world = &session.loader().unwrap().content.actors.world;
+    for door in [slave, master, open, passive] {
+        let state = world.state(door).unwrap();
+        assert_eq!(state.act_state(), ACTSTATE_INACTIVE, "{door:?}");
+        assert!(world.door(door).unwrap().flags & DOORF_IN_GAMEINIT != 0);
+    }
+    // Master and slave: linked both ways; the slave silent with no using
+    // object, relinked from the master's frame to the master frame's parent.
+    let m = world.door(master).unwrap();
+    let s = world.door(slave).unwrap();
+    assert_eq!(m.linked, DoorLink::Door(Some(slave)));
+    assert_eq!(m.master, DoorLink::Door(None));
+    assert_eq!(s.master, DoorLink::Door(Some(master)));
+    assert_eq!(s.flags, DOORF_NO_USE | DOORF_SILENT | DOORF_IN_GAMEINIT);
+    assert_eq!(arena.links(slave_frame).unwrap().parent, Some(primary));
+    assert_eq!(m.flags, DOORF_USING | DOORF_IN_GAMEINIT);
+    // The census after the step: the frame tree no longer shows the pair
+    // (the slave's frame left the master's), the stored links do.
+    {
+        let census = session.door_census().unwrap();
+        let slave_entry = census.iter().find(|entry| entry.actor == slave).unwrap();
+        assert_eq!(slave_entry.parent_door, None);
+        assert_eq!(slave_entry.master, Ok(Some(master)));
+        assert!(slave_entry.game_init_done);
+        let master_entry = census.iter().find(|entry| entry.actor == master).unwrap();
+        assert_eq!(master_entry.child_door, None);
+        assert_eq!(master_entry.linked, Ok(Some(slave)));
+        assert_eq!(master_entry.motion_state, Ok(DoorMotionState::Closed));
+    }
+    let world = &session.loader().unwrap().content.actors.world;
+    // The passive locked door: no collision, no using object.
+    let p = world.door(passive).unwrap();
+    assert_eq!(
+        p.flags,
+        DOORF_NO_COLL | DOORF_NO_USE | DOORF_LOCKED | DOORF_IN_GAMEINIT
+    );
+    assert!(!p.coll.in_cell());
+    // The grid lists the three doors with collision, the using list the
+    // two that offer an action, in GameInit order.
+    assert_eq!(session.collision().dynamic_entry_count(), 3);
+    assert_eq!(
+        session
+            .using_object()
+            .objects()
+            .iter()
+            .map(|entry| entry.object)
+            .collect::<Vec<_>>(),
+        vec![UsingObjectId::Door(master), UsingObjectId::Door(open)]
+    );
+    let volumes: Vec<_> = [slave_frame, master_frame, open_frame]
+        .into_iter()
+        .map(|frame| {
+            let (_, arena) = session.content_and_arena_mut_for_test();
+            let volume = arena.hr_bound_volume(frame).unwrap();
+            let world = arena.world_matrix(frame).unwrap();
+            (volume, world.try_transform_point(volume.center).unwrap())
+        })
+        .collect();
+    let world = &session.loader().unwrap().content.actors.world;
+    let m = world.door(master).unwrap();
+    for (door, (volume, center)) in [slave, master, open].into_iter().zip(volumes) {
+        let d = world.door(door).unwrap();
+        let frame = world.state(door).unwrap().frame.unwrap();
+        assert!(d.coll.in_cell());
+        assert_eq!(d.coll.kind, DYNCOLL_OBB);
+        assert_eq!(d.coll.flags, DYNCOLLF_BOX);
+        assert_eq!(d.coll.owner, Some(door));
+        assert_eq!(d.coll.frame, Some(frame));
+        assert_eq!(d.coll.bbox, leaf);
+        assert_eq!(
+            d.coll.matrix,
+            Some(DynamicCollisionMatrix::FrameWorld(frame))
+        );
+        assert_eq!(
+            d.coll.inv_matrix,
+            Some(DynamicCollisionMatrix::DoorInvMatrix(door))
+        );
+        // Unit scale: the hierarchy sphere's radius, its centre carried by
+        // the world matrix after the turn.
+        assert_eq!(volume.bbox, leaf);
+        assert_eq!(d.coll.sphere_radius, volume.radius);
+        assert_eq!(d.coll.sphere_pos, center);
+        // Wide in x, its min.x nearer the hinge: the normal is +z, and the
+        // leaf's end 0.4 beyond max.x.
+        assert_eq!(d.normal, [0.0, 0.0, 1.0]);
+        assert_eq!(d.leaf_end, [0.9 + f32::from_bits(0x3ecc_cccd), 0.0, 0.0]);
+    }
+    // The closed master at angle 0: no turn, the sphere's centre moved by
+    // the translation only; its using object between both leaves.
+    assert_eq!(m.state, DoorMotionState::Closed as u32);
+    assert_eq!(m.angle, 0.0);
+    assert_eq!(m.coll.sphere_pos, [10.425, 1.0, 20.0]);
+    assert_eq!(m.using_object.pos, [10.9, 0.0, 20.0]);
+    // |edge| + .15 = 1.05 > .75.
+    assert_eq!(
+        m.using_object.radius_sq,
+        crate::native_precision::add(0.9, f32::from_bits(0x3e19_999a))
+    );
+    assert_eq!(m.using_object.actor, Some(master));
+    assert_eq!(m.using_object.item.id, 1);
+    assert_eq!(m.using_object.item.ammo_loaded, USING_ACTION_OPEN_DOOR);
+    assert_eq!(
+        m.using_object.item.using_object,
+        Some(UsingObjectId::Door(master))
+    );
+    // The open door: OPEN at max_angle, turned PI/2 about +y (its x axis
+    // to +z, its z axis to -x), the sphere moved with it, and the close
+    // action offered.
+    let o = world.door(open).unwrap();
+    assert_eq!(o.state, DoorMotionState::Open as u32);
+    assert_eq!(o.angle.to_bits(), 0x3fc9_0fdb);
+    assert_eq!(o.using_object.item.ammo_loaded, USING_ACTION_CLOSE_DOOR);
+    assert!((matrix.elements[2] - 1.0).abs() < 1e-6, "{matrix:?}");
+    assert!((matrix.elements[8] + 1.0).abs() < 1e-6, "{matrix:?}");
+    for (axis, expected) in [-30.0f32, 1.0, 40.425].into_iter().enumerate() {
+        assert!(
+            (o.coll.sphere_pos[axis] - expected).abs() < 1e-5,
+            "{:?}",
+            o.coll.sphere_pos
+        );
+    }
+    // The using object is placed before TurnFrame, through the unturned
+    // matrix: edge * .5 along +x.
+    for (axis, expected) in [-29.55f32, 0.0, 40.0].into_iter().enumerate() {
+        assert!(
+            (o.using_object.pos[axis] - expected).abs() < 1e-5,
+            "{:?}",
+            o.using_object.pos
+        );
+    }
+    assert_eq!(
+        o.inv_matrix.elements.map(f32::to_bits),
+        matrix.inverse().unwrap().0.elements.map(f32::to_bits)
+    );
+    // SetState: a sound refuses once the game is initialized; before it the
+    // gate fails silently. A locked door's OPENING returns with no change.
+    assert!(session
+        .door_set_state_for_test(master, DoorMotionState::Closing, None, true)
+        .unwrap_err()
+        .contains("Play3DSound"));
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        for door in [master, slave] {
+            assert_eq!(
+                world.door(door).unwrap().state,
+                DoorMotionState::Closed as u32
+            );
+            assert_eq!(world.state(door).unwrap().act_state(), ACTSTATE_INACTIVE);
+        }
+        assert_eq!(
+            session.arena().links(master_frame).unwrap().parent,
+            Some(primary)
+        );
+    }
+    assert_eq!(
+        session.door_set_state_for_test(passive, DoorMotionState::Opening, None, false),
+        Ok(())
+    );
+    let world = &session.loader().unwrap().content.actors.world;
+    assert_eq!(
+        world.door(passive).unwrap().state,
+        DoorMotionState::Closed as u32
+    );
+    assert_eq!(world.state(passive).unwrap().act_state(), ACTSTATE_INACTIVE);
+    // OPENING sent to the slave goes to its master, which passes it back to
+    // its linked slave; both are open_away and pick their side from the
+    // notifying actor: the passive door at (55, 0, -25) stands on the side
+    // of the +z normal (AngleTo 45 degrees), the open door at (-30, 0, 40)
+    // behind it (more than PI/2). Both end OPENING and ACTIVE.
+    let reverse_after = |session: &mut MissionLoadSession, notify| {
+        assert_eq!(
+            session.door_set_state_for_test(slave, DoorMotionState::Opening, Some(notify), false),
+            Ok(())
+        );
+        let world = &session.loader().unwrap().content.actors.world;
+        [master, slave].map(|door| {
+            let d = world.door(door).unwrap();
+            assert_eq!(d.state, DoorMotionState::Opening as u32);
+            assert_eq!(world.state(door).unwrap().act_state(), ACTSTATE_ACTIVE);
+            d.reverse
+        })
+    };
+    assert_eq!(reverse_after(&mut session, passive), [0, 0]);
+    assert_eq!(reverse_after(&mut session, open), [1, 1]);
+    assert_eq!(reverse_after(&mut session, passive), [0, 0]);
+    // CLOSING before the game is initialized: no sound, both CLOSING.
+    assert_eq!(
+        session.door_set_state_for_test(master, DoorMotionState::Closing, None, false),
+        Ok(())
+    );
+    let world = &session.loader().unwrap().content.actors.world;
+    for door in [master, slave] {
+        assert_eq!(
+            world.door(door).unwrap().state,
+            DoorMotionState::Closing as u32
+        );
+    }
+    let counts = session.owned_counts().unwrap();
+    assert_eq!(counts.collision_dynamic_objects, 3);
+    assert_eq!(counts.using_objects, 2);
+    // The test-made leaf frames are the test's to release.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    for leaf in leaves {
+        arena.graph.link_to(leaf, None).unwrap();
+        arena.release(leaf).unwrap();
+    }
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// A tilted frame: `give_door_frame` with the local rotation `rot`.
+#[allow(clippy::too_many_arguments)]
+fn give_tilted_door_frame(
+    session: &mut MissionLoadSession,
+    actor: crate::script_scheduler::ActorReferenceId,
+    parent: crate::frame_transform::FrameKey,
+    pos: [f32; 3],
+    rot: crate::native_transform::SQuat,
+    bbox: [[f32; 3]; 2],
+    leaves: &mut Vec<crate::frame_transform::FrameKey>,
+) -> crate::frame_transform::FrameKey {
+    let key = give_door_frame(session, actor, parent, pos, bbox, leaves);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.assign_rotation(key, rot).unwrap();
+    arena.update_frame(key).unwrap();
+    key
+}
+
+/// Doors on tilted frames, across a second sector: a master under a plain
+/// frame (its slave relinked there), an open reversed door in the omni
+/// sector (the turn `rot * q` about the rotated reversed axis, compared in
+/// bits), a door under a plain frame whose parent is a door (its placement
+/// restored, kept off the sectors), a door placed into the second sector
+/// by `SetFrameSectorPos`, and one whose `open_away` side moves it into or
+/// out of that sector; then the sound gates once the game is initialized.
+#[test]
+fn actors_game_init_runs_tilted_doors_across_sectors_omni_and_restore() {
+    use crate::actor_world::{DoorGameInitCall, DoorGameInitPath};
+    use crate::door_actor::{DoorMotionState, DOORF_LOCKED, DOORF_REVERSE};
+    use crate::native_transform::SQuat;
+    let fixture = Fixture::new();
+    let mut session = session_after_shadow_models(&fixture);
+    session
+        .collision_mut_for_test()
+        .install_dynamic_grid_for_test(box_test_grid());
+    let scene = session.scene().unwrap().unwrap();
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let master = content.create_mission_actor_for_test(6);
+    let slave = content.create_mission_actor_for_test(6);
+    let omni_door = content.create_mission_actor_for_test(6);
+    let hinge = content.create_mission_actor_for_test(6);
+    let restored = content.create_mission_actor_for_test(6);
+    let placed = content.create_mission_actor_for_test(6);
+    let swing = content.create_mission_actor_for_test(6);
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let omni = arena.scene_omni_sector(scene).unwrap().frame();
+    // A second sector around (100, 0, 100).
+    let second = arena.create_sector_frame().unwrap();
+    arena
+        .set_frame_bound_volume(second.frame(), [[90.0, -10.0, 90.0], [110.0, 10.0, 110.0]])
+        .unwrap();
+    arena.sector_add_to_scene_ring(second, Some(scene)).unwrap();
+    // A plain frame between the primary sector and the master.
+    let holder = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(holder, [5.0, 0.0, 5.0]).unwrap();
+    arena.graph.link_to(holder, Some(primary)).unwrap();
+    let tilt = |pitch: f32, yaw: f32| {
+        let pitch = SQuat::try_make_axis_angle([1.0, 0.0, 0.0], pitch).unwrap();
+        let yaw = SQuat::try_make_axis_angle([0.0, 1.0, 0.0], yaw).unwrap();
+        let mut q = yaw.compose(pitch);
+        q.try_normalize().unwrap();
+        q
+    };
+    let mut leaves = Vec::new();
+    let leaf = [[-0.05, 0.0, -0.05], [0.9, 2.0, 0.05]];
+    let master_frame = give_tilted_door_frame(
+        &mut session,
+        master,
+        holder,
+        [5.0, 0.0, 15.0],
+        tilt(0.3, 0.5),
+        leaf,
+        &mut leaves,
+    );
+    let slave_frame = give_tilted_door_frame(
+        &mut session,
+        slave,
+        master_frame,
+        [1.8, 0.0, 0.0],
+        tilt(-0.2, 0.0),
+        leaf,
+        &mut leaves,
+    );
+    let omni_frame = give_tilted_door_frame(
+        &mut session,
+        omni_door,
+        primary,
+        [-30.0, 0.0, 40.0],
+        tilt(0.4, -0.7),
+        leaf,
+        &mut leaves,
+    );
+    let hinge_frame = give_door_frame(
+        &mut session,
+        hinge,
+        primary,
+        [55.0, 0.0, -25.0],
+        leaf,
+        &mut leaves,
+    );
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let plain = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(plain, [0.5, 0.0, 0.0]).unwrap();
+    arena.graph.link_to(plain, Some(hinge_frame)).unwrap();
+    let restored_frame = give_tilted_door_frame(
+        &mut session,
+        restored,
+        plain,
+        [0.2, 0.0, 0.3],
+        tilt(0.25, 1.1),
+        leaf,
+        &mut leaves,
+    );
+    let placed_frame = give_door_frame(
+        &mut session,
+        placed,
+        primary,
+        [100.0, 0.0, 100.0],
+        leaf,
+        &mut leaves,
+    );
+    let swing_frame = give_door_frame(
+        &mut session,
+        swing,
+        primary,
+        [100.0, 0.0, 89.5],
+        leaf,
+        &mut leaves,
+    );
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    // The omni door's world matrix as GameInit's LinkTo(omni sector,
+    // I3DLINK_UPDMATRIX) leaves it, from a twin frame given the same link.
+    let twin = arena.create_dummy_frame().unwrap();
+    arena.set_frame_position(twin, [-30.0, 0.0, 40.0]).unwrap();
+    arena.graph.link_to(twin, Some(primary)).unwrap();
+    arena.graph.assign_rotation(twin, tilt(0.4, -0.7)).unwrap();
+    arena.update_frame(twin).unwrap();
+    arena.link_frame(twin, Some(omni), 1).unwrap();
+    let omni_world = arena.world_matrix(twin).unwrap();
+    arena.graph.link_to(twin, None).unwrap();
+    arena.release(twin).unwrap();
+    let restored_local = arena.state(restored_frame).unwrap().local;
+    let master_world = arena.world_matrix(master_frame).unwrap();
+    let world = &mut content.actors.world;
+    {
+        let o = world.door_mut_for_test(omni_door);
+        o.open = 1;
+        o.in_omni_sector = 1;
+        o.reverse = 1;
+    }
+    world.door_mut_for_test(hinge).locked = 1;
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+    let (content, _) = session.content_and_arena_mut_for_test();
+    for door in [master, slave, omni_door, hinge, restored, placed, swing] {
+        content.actors.world.base_state_mut_for_test(door).state_1c =
+            crate::actor_world::ACTSTATE_NONE;
+    }
+    let (result, _) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()));
+    let report = session.actors_game_init().unwrap().clone();
+    let call = |door, path, depth| DoorGameInitCall { door, path, depth };
+    assert_eq!(
+        report.door_inits,
+        vec![
+            call(slave, DoorGameInitPath::Slave, 1),
+            call(master, DoorGameInitPath::Full, 0),
+            call(slave, DoorGameInitPath::AlreadyDone, 0),
+            call(omni_door, DoorGameInitPath::Full, 0),
+            call(hinge, DoorGameInitPath::Full, 0),
+            call(restored, DoorGameInitPath::Full, 0),
+            call(placed, DoorGameInitPath::Full, 0),
+            call(swing, DoorGameInitPath::Full, 0),
+        ]
+    );
+    let (content, arena) = session.content_and_arena_mut_for_test();
+    let world = &content.actors.world;
+    let parent =
+        |arena: &mut crate::model_loading::ModelArena, frame| arena.links(frame).unwrap().parent;
+    // The slave went to the primary sector, then to its master frame's
+    // parent (the plain frame) while the master was still there; the
+    // master then went to the primary sector itself.
+    assert_eq!(parent(arena, slave_frame), Some(holder));
+    assert_eq!(parent(arena, master_frame), Some(primary));
+    // The master's normal: the local +z rotated by its tilted world matrix.
+    let m = world.door(master).unwrap();
+    for lane in 0..3 {
+        assert!(
+            (m.normal[lane] - master_world.elements[8 + lane]).abs() < 1e-6,
+            "{:?} {:?}",
+            m.normal,
+            master_world
+        );
+    }
+    assert!(m.normal[1].abs() > 0.1, "the tilt reaches the normal");
+    // The omni door: in the omni sector, reversed, turned by rot * q about
+    // the reversed axis carried by its tilted world matrix.
+    assert_eq!(parent(arena, omni_frame), Some(omni));
+    let o = world.door(omni_door).unwrap();
+    assert!(o.flags & DOORF_REVERSE != 0);
+    assert_eq!(o.state, DoorMotionState::Open as u32);
+    let axis = [
+        -omni_world.elements[4],
+        -omni_world.elements[5],
+        -omni_world.elements[6],
+    ];
+    assert_eq!(
+        o.rot.wxyz.map(f32::to_bits),
+        SQuat::try_make_from_matrix(&omni_world)
+            .unwrap()
+            .wxyz
+            .map(f32::to_bits)
+    );
+    let q = SQuat::try_make_axis_angle_reduced(axis, o.max_angle).unwrap();
+    let mut expected = o.rot.compose(q);
+    expected.try_normalize().unwrap();
+    let mut swapped = q.compose(o.rot);
+    swapped.try_normalize().unwrap();
+    assert_ne!(
+        expected.wxyz.map(f32::to_bits),
+        swapped.wxyz.map(f32::to_bits),
+        "the tilt makes the order matter"
+    );
+    assert_eq!(
+        arena
+            .graph
+            .frame_rotation(omni_frame)
+            .unwrap()
+            .wxyz
+            .map(f32::to_bits),
+        expected.wxyz.map(f32::to_bits)
+    );
+    // The door under a plain frame whose parent is a door: its saved
+    // placement restored under that frame, not moved to a sector.
+    assert_eq!(parent(arena, restored_frame), Some(plain));
+    assert_eq!(
+        arena.state(restored_frame).unwrap().local.elements[12..15],
+        restored_local.elements[12..15]
+    );
+    // SetFrameSectorPos put the door at (100, 0, 100) into the second
+    // sector, the one at (100, 0, 89.5) stays in the primary one.
+    assert_eq!(parent(arena, placed_frame), Some(second.frame()));
+    assert_eq!(parent(arena, swing_frame), Some(primary));
+    let h = world.door(hinge).unwrap();
+    assert!(h.flags & DOORF_LOCKED != 0);
+    assert_eq!(session.collision().dynamic_entry_count(), 7);
+    assert_eq!(session.using_object().objects().len(), 6);
+    // open_away: the hinge door (at -z) is in front of the swing door's +z
+    // normal, so its OPENING keeps the side and SetFrameSectorPos one
+    // normal ahead (z 90.5) moves it into the second sector; the placed
+    // door (at +z) is behind, so the side flips and z 88.5 moves it back.
+    for (notify, reverse, sector) in [
+        (hinge, 0, second.frame()),
+        (placed, 1, primary),
+        (hinge, 0, second.frame()),
+    ] {
+        assert_eq!(
+            session.door_set_state_for_test(swing, DoorMotionState::Opening, Some(notify), false),
+            Ok(())
+        );
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        assert_eq!(content.actors.world.door(swing).unwrap().reverse, reverse);
+        assert_eq!(parent(arena, swing_frame), Some(sector));
+    }
+    // Once the game is initialized, the open sound and the locked door's
+    // lock sound would play: both refuse with no effect.
+    let before = |session: &MissionLoadSession, door| {
+        let world = &session.loader().unwrap().content.actors.world;
+        (
+            world.door(door).unwrap().state,
+            world.state(door).unwrap().act_state(),
+        )
+    };
+    for door in [swing, hinge] {
+        let kept = before(&session, door);
+        assert!(session
+            .door_set_state_for_test(door, DoorMotionState::Opening, Some(master), true)
+            .unwrap_err()
+            .contains("Play3DSound"));
+        assert_eq!(before(&session, door), kept);
+    }
+    // Before it, the locked door's OPENING returns with no change.
+    let kept = before(&session, hinge);
+    assert_eq!(
+        session.door_set_state_for_test(hinge, DoorMotionState::Opening, None, false),
+        Ok(())
+    );
+    assert_eq!(before(&session, hinge), kept);
+    // The test-made frames are the test's to release: the door frames
+    // below them go back to the primary sector first.
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    for leaf in leaves {
+        arena.graph.link_to(leaf, None).unwrap();
+        arena.release(leaf).unwrap();
+    }
+    for frame in [slave_frame, restored_frame, placed_frame, swing_frame] {
+        arena.graph.link_to(frame, Some(primary)).unwrap();
+    }
+    for frame in [holder, plain, second.frame()] {
+        arena.graph.link_to(frame, None).unwrap();
+        arena.release(frame).unwrap();
+    }
+    discard_with_program_runtimes_or_plain(&mut session);
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+/// An open slave's `SetState(OPENING, player, 1, 1)` goes to its master,
+/// whose `GameInit` has not yet stored its `normal`. Without a player the
+/// master only takes OPENING and ACTIVE, which its own `GameInit` then
+/// overwrites; with one, `open_away` (the constructor default) would read
+/// the master's unwritten `normal` (natively leftover allocation memory,
+/// read and used), so the step's admission refuses before any effect. A
+/// locked master returns before `open_away`, so its slave is admitted.
+#[test]
+fn an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten_normal() {
+    use crate::actor_world::{DoorGameInitCall, DoorGameInitPath, ACTSTATE_INACTIVE};
+    use crate::door_actor::DoorMotionState;
+    for with_player in [false, true] {
+        let fixture = Fixture::new();
+        let mut session = session_after_shadow_models(&fixture);
+        session
+            .collision_mut_for_test()
+            .install_dynamic_grid_for_test(box_test_grid());
+        let (content, _) = session.content_and_arena_mut_for_test();
+        let master = content.create_mission_actor_for_test(6);
+        let slave = content.create_mission_actor_for_test(6);
+        let scene = session.scene().unwrap().unwrap();
+        let primary = session.arena().scene_primary_sector(scene).unwrap().frame();
+        let mut leaves = Vec::new();
+        let leaf = [[-0.05, 0.0, -0.05], [0.9, 2.0, 0.05]];
+        let master_frame = give_door_frame(
+            &mut session,
+            master,
+            primary,
+            [10.0, 0.0, 20.0],
+            leaf,
+            &mut leaves,
+        );
+        give_door_frame(
+            &mut session,
+            slave,
+            master_frame,
+            [1.8, 0.0, 0.0],
+            leaf,
+            &mut leaves,
+        );
+        let (content, _) = session.content_and_arena_mut_for_test();
+        content.actors.world.door_mut_for_test(slave).open = 1;
+        assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+        // Any actor serves: the refusal comes before its frame is read.
+        session
+            .game_inline_mut()
+            .set_player(with_player.then_some(master));
+        if with_player {
+            let (result, _) = presented_actors_game_init(&mut session);
+            assert!(result.unwrap_err().contains("open slave"));
+            assert!(session.actors_game_init().is_none());
+            let world = &session.loader().unwrap().content.actors.world;
+            for door in [master, slave] {
+                let d = world.door(door).unwrap();
+                assert_eq!(d.flags, 0);
+                assert!(!d.coll.in_cell());
+                assert!(!d.normal_known);
+            }
+            assert_eq!(session.collision().dynamic_entry_count(), 0);
+            assert!(session.using_object().objects().is_empty());
+            let census = session.door_census().unwrap();
+            assert!(census[1].refusal.as_deref().unwrap().contains("open slave"));
+            let (content, _) = session.content_and_arena_mut_for_test();
+            content.actors.world.door_mut_for_test(master).locked = 1;
+            assert_eq!(session.door_census().unwrap()[1].refusal, None);
+        }
+        let result = session.door_game_init_for_test(master);
+        let world = &session.loader().unwrap().content.actors.world;
+        if with_player {
+            // The locked master: OPENING returns before open_away.
+            assert!(result.is_ok(), "{result:?}");
+            assert!(world.door(slave).unwrap().coll.in_cell());
+        } else {
+            assert_eq!(
+                result,
+                Ok(vec![
+                    DoorGameInitCall {
+                        door: slave,
+                        path: DoorGameInitPath::Slave,
+                        depth: 1
+                    },
+                    DoorGameInitCall {
+                        door: master,
+                        path: DoorGameInitPath::Full,
+                        depth: 0
+                    },
+                ])
+            );
+            let s = world.door(slave).unwrap();
+            assert_eq!(s.state, DoorMotionState::Open as u32);
+            assert_eq!(s.angle.to_bits(), 0x3fc9_0fdb);
+            let m = world.door(master).unwrap();
+            assert_eq!(m.state, DoorMotionState::Closed as u32);
+            assert_eq!(m.angle, 0.0);
+            assert_eq!(world.state(master).unwrap().act_state(), ACTSTATE_INACTIVE);
+        }
+        let (_, arena) = session.content_and_arena_mut_for_test();
+        for leaf in leaves {
+            arena.graph.link_to(leaf, None).unwrap();
+            arena.release(leaf).unwrap();
+        }
+        discard_with_program_runtimes_or_plain(&mut session);
+        assert_eq!(session.owned_counts().unwrap(), Default::default());
+    }
+}
+
+/// Terminal disposal whether or not a detector left a program runtime.
+fn discard_with_program_runtimes_or_plain(session: &mut MissionLoadSession) {
+    match session.discard_terminal() {
+        Ok(()) => {}
+        Err(crate::mission_load_session::MissionDiscardCallError::ProgramRuntimeRetained) => {
+            session
+                .discard_terminal_after_interrupted_init_host()
+                .unwrap();
+        }
+        Err(error) => panic!("{error:?}: {:?}", session.discard_failure()),
+    }
 }

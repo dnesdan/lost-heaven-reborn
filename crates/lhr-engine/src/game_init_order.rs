@@ -73,10 +73,13 @@ pub enum InitStep {
     /// `_show_progress_(i * step + 0.1)` every `every` actors. A host check
     /// with no effect runs first (native Init has none): it refuses unless
     /// every actor's class `GameInit` is owned, and refuses an `ACTOR_CAR`
-    /// while `CalmVehicle` is not. Owned: `C_actor`'s, `C_detector`'s and
+    /// while `CalmVehicle` is not. Owned: `C_actor`'s, `C_detector`'s,
     /// `C_box_new`'s (InitBox or InitWheel, then `C_PhThing::GameInit`'s
     /// grid insert into the session's `gifCollision` and its sound frame
-    /// from the session driver).
+    /// from the session driver) and `C_door`'s (the linked door first, the
+    /// frame relinked into the primary or omni sector, its grid box and
+    /// `C_using_object::AddObject` entry, `SetState` for an open door, the
+    /// turn; no sound plays because `initialized` is still false here).
     ActorsGameInit,
     /// Active/inactive/dead list rebuild + `ChangeActState`.
     ActorLists,
@@ -327,7 +330,8 @@ where
 /// statics' `SetVisible(true)` and `ClearElements` and each door's
 /// `ResetLinks`, then `ActorsGameInit` once its no-effect preflight finds
 /// every mission actor's class `GameInit` owned (`C_actor`'s,
-/// `C_detector`'s and `C_box_new`'s are):
+/// `C_detector`'s, `C_box_new`'s and `C_door`'s are; the
+/// `C_traffic_generator`'s is not):
 /// the `intern_load` holes/scratches clears, each actor's `GameInit` in list
 /// order and the progress marks (presented like `PlayerNavi`'s); an unowned
 /// class refuses the whole step before any effect, naming every class.

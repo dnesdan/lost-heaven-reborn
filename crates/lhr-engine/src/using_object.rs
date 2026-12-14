@@ -10,9 +10,8 @@
 //! same native member in CPU memory (game at 0x680000, `[[0x63788c]+0x24] +
 //! 0x29ec`), which `C_car::GameInit`'s `AddObject` (GAME 0x55dd60, ported in
 //! `car_game_init_dependencies::using_object_add_object`) fills there. The
-//! two stay separate because the session's composed `C_game::Init` does not
-//! reach actor `GameInit`; once it does, `AddObject` must write this owner.
-//! No session producer exists yet, so the session's list is empty at `Init`.
+//! two stay separate. The session's producer is `C_door::GameInit`
+//! ([`UsingObjects::add_object`] with the door's embedded object).
 //!
 //! `C_using_object`, `ClearObjects` and `ClearInvalidItems` are evidenced
 //! names; `USINGF_DELETE`, `USINGF_FRAME`, `invalid_items` and the
@@ -20,7 +19,7 @@
 //! symbols.
 #![forbid(unsafe_code)]
 
-use crate::script_scheduler::FrameReferenceId;
+use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
 /// `S_using_object::flags` bit: the object was allocated by
 /// `C_using_object`, which deletes it (tools.h:44).
@@ -29,9 +28,78 @@ pub const USINGF_DELETE: u32 = 0x1;
 /// released with the object (tools.h:45).
 pub const USINGF_FRAME: u32 = 0x2;
 
-/// Owner-scoped identity of one `S_using_object`.
+/// Owner-scoped identity of one `S_using_object` (natively its address).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct UsingObjectId(pub u32);
+pub enum UsingObjectId {
+    /// An object `C_using_object` allocated (`USINGF_DELETE`), by its
+    /// owner's serial.
+    Allocated(u32),
+    /// The object a door embeds (`C_door::using_object`, +0x180).
+    Door(ActorReferenceId),
+}
+
+/// What `S_using_object::matrix` (+0x10) points at: a matrix its owner keeps
+/// live, read through that owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsingObjectMatrix {
+    /// The world matrix of a frame.
+    FrameWorld(FrameReferenceId),
+}
+
+/// `S_GameItem` (0x10 bytes, mafia-re c894500 game/actors/g_inventory.h:12-22;
+/// the member names are mafia-re's). The constructor clears it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GameItem {
+    /// +0x0, the `gameItemTable` index.
+    pub id: u16,
+    /// +0x2.
+    pub clip_out: u16,
+    /// +0x4 and +0x8.
+    pub ammo_loaded: i32,
+    pub ammo_spare: i32,
+    /// +0xc, the using object whose item it is.
+    pub using_object: Option<UsingObjectId>,
+}
+
+/// `GAMEITEM_SPECIAL_ACTION` (mafia-re c894500 game/g_material.h:174), the
+/// item id of a using object that offers an action.
+pub const GAMEITEM_SPECIAL_ACTION: u16 = 1;
+/// The special actions a door offers (`S_GameItem::ammo_loaded`; mafia-re
+/// c894500 game/tools.h:51-52, names mafia-re's).
+pub const USING_ACTION_OPEN_DOOR: i32 = 2000;
+pub const USING_ACTION_CLOSE_DOOR: i32 = 2001;
+
+/// `S_using_object` (mafia-re c894500 game/tools.h:77-95; member names
+/// mafia-re's) as its owner embeds it. Floats compare bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub struct UsingObjectRecord {
+    /// +0x0 and +0xc.
+    pub pos: [f32; 3],
+    pub radius_sq: f32,
+    /// +0x10, +0x14 (`USINGF_*`), +0x18, +0x1c, +0x20, +0x24.
+    pub matrix: Option<UsingObjectMatrix>,
+    pub flags: u32,
+    pub frame: Option<FrameReferenceId>,
+    pub actor: Option<ActorReferenceId>,
+    pub sector: Option<FrameReferenceId>,
+    pub scripted: bool,
+    /// +0x28.
+    pub item: GameItem,
+}
+
+impl PartialEq for UsingObjectRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos.map(f32::to_bits) == other.pos.map(f32::to_bits)
+            && self.radius_sq.to_bits() == other.radius_sq.to_bits()
+            && self.matrix == other.matrix
+            && self.flags == other.flags
+            && self.frame == other.frame
+            && self.actor == other.actor
+            && self.sector == other.sector
+            && self.scripted == other.scripted
+            && self.item == other.item
+    }
+}
 
 /// One `objects` entry: the object, its `flags` (+0x14) and its `frame`
 /// (+0x18, `None` is NULL), the members `ClearObjects` reads.
@@ -65,6 +133,49 @@ pub struct UsingObjects {
 impl UsingObjects {
     pub fn objects(&self) -> &[UsingObjectEntry] {
         &self.objects
+    }
+
+    /// FUNCTION: GAME RVA 0x15dd60, VA 0x55dd60 (mafia-re c894500
+    /// game/tools.cpp:269-277, `C_using_object::AddObject`): searched from
+    /// the last entry, an object already listed returns; otherwise it is
+    /// appended. `flags` and `frame` are the object's members as listed
+    /// (the native list holds the pointer; the entry's copy is what
+    /// `ClearObjects` and `DelObject` read).
+    pub fn add_object(&mut self, entry: UsingObjectEntry) {
+        if self
+            .objects
+            .iter()
+            .rev()
+            .any(|listed| listed.object == entry.object)
+        {
+            return;
+        }
+        self.objects.push(entry);
+    }
+
+    /// Partial port of `C_using_object::DelObject` (GAME RVA 0x15df10, VA
+    /// 0x55df10; mafia-re c894500 game/tools.cpp:281-302), not credited as
+    /// that function: only the arm for an object with neither
+    /// `USINGF_FRAME` nor `USINGF_DELETE`: searched from the last entry, the found one is replaced by the last and the last
+    /// popped. Returns whether it was listed. An entry with either flag
+    /// refuses with no effect: its frame and delete effects have no owner on
+    /// this path.
+    pub fn del_object(&mut self, object: UsingObjectId) -> Result<bool, String> {
+        let Some(index) = self
+            .objects
+            .iter()
+            .rposition(|listed| listed.object == object)
+        else {
+            return Ok(false);
+        };
+        if self.objects[index].flags & (USINGF_FRAME | USINGF_DELETE) != 0 {
+            return Err(format!(
+                "DelObject({object:?}): flags {:#x} need the frame/delete owners",
+                self.objects[index].flags
+            ));
+        }
+        self.objects.swap_remove(index);
+        Ok(true)
     }
 
     /// The special actions the player can't use (`AddInvalidItem`'s ids).
@@ -162,7 +273,13 @@ mod tests {
             self.effect("release", frame.identity())
         }
         fn delete_object(&mut self, object: UsingObjectId) -> Result<(), &'static str> {
-            self.effect("delete", object.0)
+            self.effect(
+                "delete",
+                match object {
+                    UsingObjectId::Allocated(id) => id,
+                    UsingObjectId::Door(actor) => actor.identity(),
+                },
+            )
         }
     }
 
@@ -173,17 +290,17 @@ mod tests {
     fn entries() -> Vec<UsingObjectEntry> {
         vec![
             UsingObjectEntry {
-                object: UsingObjectId(10),
+                object: UsingObjectId::Allocated(10),
                 flags: USINGF_DELETE,
                 frame: Some(frame(1)),
             },
             UsingObjectEntry {
-                object: UsingObjectId(20),
+                object: UsingObjectId::Allocated(20),
                 flags: USINGF_FRAME,
                 frame: None,
             },
             UsingObjectEntry {
-                object: UsingObjectId(30),
+                object: UsingObjectId::Allocated(30),
                 flags: USINGF_FRAME | USINGF_DELETE,
                 frame: Some(frame(3)),
             },
@@ -242,5 +359,36 @@ mod tests {
             ..Log::default()
         };
         assert_eq!(empty.clear_objects(&mut refusing), Ok(()));
+    }
+
+    #[test]
+    fn rva_15dd60_add_object_appends_once() {
+        let mut objects = UsingObjects::default();
+        let door = |identity| UsingObjectEntry {
+            object: UsingObjectId::Door(ActorReferenceId::from_existing(identity)),
+            flags: 0,
+            frame: None,
+        };
+        objects.add_object(door(1));
+        objects.add_object(door(2));
+        objects.add_object(door(1));
+        assert_eq!(objects.objects(), &[door(1), door(2)]);
+    }
+
+    #[test]
+    fn rva_15df10_del_object_moves_the_last_into_the_hole() {
+        let door = |identity| UsingObjectEntry {
+            object: UsingObjectId::Door(ActorReferenceId::from_existing(identity)),
+            flags: 0,
+            frame: None,
+        };
+        let mut objects = UsingObjects::with_entries(vec![door(1), door(2), door(3)], Vec::new());
+        assert_eq!(objects.del_object(door(1).object), Ok(true));
+        assert_eq!(objects.objects(), &[door(3), door(2)]);
+        assert_eq!(objects.del_object(door(1).object), Ok(false));
+        // Frame and delete effects have no owner on this path.
+        let mut flagged = UsingObjects::with_entries(entries(), Vec::new());
+        assert!(flagged.del_object(UsingObjectId::Allocated(10)).is_err());
+        assert_eq!(flagged.objects(), &entries()[..]);
     }
 }

@@ -9700,36 +9700,18 @@
       "rva": "0x39610",
       "va": "0x439610",
       "name": "C_door::SetState",
-      "symbol": "lhr_engine::door_actor::DoorControlState::set_state",
-      "tier": "differential",
-      "evidence": "REA ev_b25498139d + Ghidra body 271 insns/44 bbs, door SetState; pin tests door 15 pass"
+      "symbol": "lhr_engine::actor_world::ActorWorld::door_set_state",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_door.cpp:88-146 (100.00%), read on the binary (REA procedure_assembly ev_81aec78afaa2757441d85a78fc2b28b47b832ac5cb012a2096a69fff8297592e, 271 instructions): with a master and to_master the master's SetState; CLOSING: close-sound gate, then SetFrameSectorPos(world pos) unless omni; OPENING: a locked door's lock-sound gate and return, else the open-sound gate and with open_away and an actor reverse = the unspilled x87 normal.AngleTo(pos - actor pos) (LS3DF 0x2e7a0, a tail call of acos) compared above PI/2f (fcomp dword [0x623490] at 0x4398e2) and SetFrameSectorPos(pos + normal * side) unless omni (the frame read only on these two arms); the linked door's SetState(state, actor, 1, 0), state, SetActState(ACTIVE). Re-pointed from the DoorControlState::set_state field setter, which is not this body. Held at contract: a sound gate that would pass (not SILENT, name nonempty, game initialized) refuses, because the game_sounds option, game time and Play3DSound (GAME 0x5aca70) have no owner; with the game not initialized (all of ActorsGameInit, GAME 0x5a37b0 stores +0x40 after the loop, REA ev_a5f381011b2a1be9986f38dbd70676bfb36084df0644c691381404df11f20c38) no sound plays and the body runs whole. Also refused: open_away with an actor on a door whose GameInit has not stored normal (natively the leftover allocation memory is read and used). Tests: game_init_session_tests actors_game_init_runs_doors_with_their_master_and_disposal_releases_them (open door's OPENING from GameInit, slave-to-master redirect and linked recursion, open_away side on both sides of the normal, locked OPENING returns unchanged, CLOSING, the initialized sound refusal with no effect), actors_game_init_runs_tilted_doors_across_sectors_omni_and_restore (open_away moving a door into and out of a second sector, so a flipped side sign fails; open and lock sound refusals with no effect once initialized), door_game_init open_away_side_compares_the_unspilled_angle_with_half_pi (an angle within half an ulp above PI/2f that spills to PI/2f)."
     },
     {
       "binary": "Game.exe",
-      "rva": "0x3b810",
-      "va": "0x43b810",
-      "name": "C_door::SetOpenAngle",
-      "symbol": "lhr_engine::door_actor::DoorControlState::set_open_angle",
-      "tier": "differential",
-      "evidence": "REA ev_9338a7d4c2 + Ghidra body 177 insns/13 bbs, door SetOpenAngle; pin tests door"
-    },
-    {
-      "binary": "Game.exe",
-      "rva": "0x3bcc0",
-      "va": "0x43bcc0",
-      "name": "C_door::ChangeState",
-      "symbol": "lhr_engine::door_actor::DoorControlState::change_state",
-      "tier": "differential",
-      "evidence": "REA ev_421e3c0b05 + complete walk (state==2 + flag check -> sound call + RET); pin tests door"
-    },
-    {
-      "binary": "Game.exe",
-      "rva": "0x3add0",
-      "va": "0x43add0",
-      "name": "C_door::EnableUsingObject",
-      "symbol": "lhr_engine::door_actor::DoorControlState::enable_using_object",
-      "tier": "differential",
-      "evidence": "REA ev_7e41085ca6 + Ghidra body 34 insns/7 bbs, EnableUsingObject; pin tests door"
+      "rva": "0x39eb0",
+      "va": "0x439eb0",
+      "name": "C_door::GameInit",
+      "symbol": "lhr_engine::actor_world::ActorWorld::door_game_init",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_door.cpp:205-388 (85.92%), order and constants read on the binary (llvm-objdump 0x439eb0-0x43ad50 and REA read_bytes ev_324477e1b908af207269eb17bf7059730ffde18d6c36500a9feb2aea70a9cd97; not a Ghidra procedure): IN_GAMEINIT return (before any host admission); lock time 0; DebustizeFrame; passive -> NO_COLL|NO_USE; the child loop from the last child to the first door child (that door's GameInit under IN_GAMEINIT, linked/master set); a parent door not in its GameInit returns before C_actor::GameInit (0x405fa0, called once at 0x439fa4 after the master test at 0x439f82), else NO_USE|SILENT; relink (saved parent or the grandparent door's, omni or primary sector + SetFrameSectorPos; a slave under the master frame's parent; Update); LOCKED/REVERSE flags; rot = world rot; coll (DYNCOLL_OBB, DYNCOLLF_BOX 0x1000, HR bbox, sphere radius strict max lane * world scale) and DynInsert unless NO_COLL; normal from the thinner side times the rotation; open -> SetState(OPENING, player, 1, 1) then OPEN at max_angle, else CLOSED at 0; leaf end .4 beyond the far side; unless NO_USE the using object (with a linked door the midpoint of both frames and radius |edge|+.15, else edge*.5 through the world matrix and |edge|*.5+.15; floored at .75, the inline Magnitude; item id 1, ammo 2000 unless OPEN, else 2001) and C_using_object::AddObject, USING; the inline TurnFrame (0x43aa3d-0x43ad2a: q = Make(axis, angle) through the host's widest Make domain, rot * q as 0x43aae1-0x43abe5 spells it (cross rot.v x q.v, dot 0x407570 with this = rot.v), SetRot, Update, unless NO_COLL Inverse, bsphere centre * matrix, DynUpdate); SetActState(INACTIVE); IN_GAMEINIT. Run by C_game::Init's ActorsGameInit with IsInitialized() false. Host release for terminal disposal (DelObject then DynErase; natively C_door::GameDone 0x43ad60). Tests: door_game_init pure helpers (operator*= order, sphere radius, local normal, leaf edge, inline magnitude, using radius floor, signed turn axis); game_init_session_tests actors_game_init_runs_doors_with_their_master_and_disposal_releases_them (slave first in the list: deferred with no C_actor::GameInit stores, then as the master's slave; call order, flags, links, relink, grid and using entries, coll against the hierarchy volume, the open door's PI/2 turn, inverse, disposal to zero; it fails under a mutation moving C_actor::GameInit above the master test: the deferred slave is ACTIVE instead of NONE), an_open_slave_sets_its_master_opening_and_its_admission_refuses_the_unwritten_normal. Deliberate host stop: an open slave's SetState(OPENING, player, 1, 1) goes to its master before the master's GameInit has stored normal; natively open_away then reads the master's leftover allocation memory as the normal and continues, while the port's admission refuses the whole step before any effect when a player is set and the master is unlocked and open_away. Neither mission's data has a master or slave door. Admission (no effect) also refuses an open door whose max_angle the host Make cannot take. Tests also: actors_game_init_runs_tilted_doors_across_sectors_omni_and_restore (tilted frames: the omni door's turn compared in bits with rot * q, failing under q * rot; the normal from the tilted world matrix; the slave relinked to the plain frame above its master; the omni and second-sector placements; the restore path under a plain frame whose parent is a door), open_angle_admission_takes_the_widest_make_domain."
     },
     {
       "binary": "Game.exe",
@@ -18110,7 +18092,16 @@
       "name": "C_using_object::ClearObjects",
       "symbol": "lhr_engine::using_object::UsingObjects::clear_objects",
       "tier": "differential",
-      "evidence": "REA ev_60bf86a7a36d2002d579856c8f6edf380fb4738fa924cf8ac4c9e66b7aef5102 Ghidra body 0x55dfe0..0x55e071: from the last object, flags&2 with a nonnull frame -> C_game::InvalidateFrame 0x5b0210 (ecx = [[0x63788c]+0x24]), vtbl+0x2c LinkTo(NULL,0), vtbl+0 Release; then flags&1 -> operator delete 0x60fcf6; then erase(begin,end); mafia-re c894500 game/tools.cpp:303-321 (100%). Typed owner of C_game::using_object (+0x29ec) with owner-scoped object/frame identities; a refused effect stops with the refused entry (and any effect already applied to it) and those below kept; the session refuses a second HydrantsAndWheels, so nothing is replayed. Tests: using_object back-to-front order, refusal prefix, empty list without owners; session refusal of a listed frame in game_init_session_tests. The session's list is empty at Init (no AddObject caller); the CarRuntime CPU-memory copy stays separate."
+      "evidence": "REA ev_60bf86a7a36d2002d579856c8f6edf380fb4738fa924cf8ac4c9e66b7aef5102 Ghidra body 0x55dfe0..0x55e071: from the last object, flags&2 with a nonnull frame -> C_game::InvalidateFrame 0x5b0210 (ecx = [[0x63788c]+0x24]), vtbl+0x2c LinkTo(NULL,0), vtbl+0 Release; then flags&1 -> operator delete 0x60fcf6; then erase(begin,end); mafia-re c894500 game/tools.cpp:303-321 (100%). Typed owner of C_game::using_object (+0x29ec) with owner-scoped object/frame identities; a refused effect stops with the refused entry (and any effect already applied to it) and those below kept; the session refuses a second HydrantsAndWheels, so nothing is replayed. Tests: using_object back-to-front order, refusal prefix, empty list without owners; session refusal of a listed frame in game_init_session_tests. The session's list is empty when Init's ClearObjects runs (its AddObject producer, C_door::GameInit, runs later in ActorsGameInit); the CarRuntime CPU-memory copy stays separate."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15dd60",
+      "va": "0x55dd60",
+      "name": "C_using_object::AddObject",
+      "symbol": "lhr_engine::using_object::UsingObjects::add_object",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/tools.cpp:269-277 (100.00%): searched from the last object, an entry already listed returns, else push_back. Producer: C_door::GameInit (door_using_object). Tests: using_object rva_15dd60_add_object_appends_once; game_init_session_tests actors_game_init_runs_doors_with_their_master_and_disposal_releases_them (two doors listed in GameInit order)."
     },
     {
       "binary": "Game.exe",

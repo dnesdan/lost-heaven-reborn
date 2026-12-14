@@ -41,7 +41,7 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 | Binary | Implemented | Verified | Stubs (excluded) |
 | --- | ---: | ---: | ---: |
-| `Game.exe` | 887/4914* | 674 | 309 |
+| `Game.exe` | 886/4914* | 670 | 309 |
 | `LS3DF.dll` | 1000/1714 | 603 | 32 |
 | `rw_data.dll` | 24/62 + 38 covered | 17 | 0 |
 | `Setup.exe (supplied configuration)` | 5/172 | 5 | 0 |

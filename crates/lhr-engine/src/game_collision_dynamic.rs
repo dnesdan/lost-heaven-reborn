@@ -48,6 +48,10 @@ pub const DYNCOLL_OBB: u32 = 0x40;
 /// `tDynamicCollObject::flags` of a physical thing (`DYNCOLLF_PHTHING`,
 /// mafia-re c894500 game/collision/g_colls.h:94).
 pub const DYNCOLLF_PHTHING: u32 = 0x800;
+/// `tDynamicCollObject::flags` `DYNCOLLF_BOX` (mafia-re c894500
+/// game/collision/g_colls.h:96), which `C_door::GameInit` gives its
+/// collision (GAME 0x43a2bb stores 0x1000).
+pub const DYNCOLLF_BOX: u32 = 0x1000;
 
 /// The identity the cells list an object by: the owner whose storage embeds
 /// it and which of its objects it is (natively the object's address, so an
@@ -73,6 +77,10 @@ pub enum DynamicCollisionMatrix {
     PhThingMatrix(ActorReferenceId),
     /// `C_PhThing::inv_matrix` (+0x14c) of the actor.
     PhThingInvMatrix(ActorReferenceId),
+    /// The world matrix of a frame (`&frame->GetMatrix()`).
+    FrameWorld(FrameReferenceId),
+    /// `C_door::inv_matrix` (+0xc0) of the actor.
+    DoorInvMatrix(ActorReferenceId),
 }
 
 /// `tDynamicCollObject` (0x48 bytes, mafia-re c894500

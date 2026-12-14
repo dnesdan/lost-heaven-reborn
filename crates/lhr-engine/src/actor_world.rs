@@ -21,7 +21,7 @@ use crate::clock_actor::{ClockSeed, ClockState};
 use crate::cutscene_records::{
     ActorUserData, CutsceneRecordArena, RecordedActorAssociation, RecordedActorId,
 };
-use crate::door_actor::{DoorLoadVersion, DoorSeed, DoorSoundNames, DoorState};
+use crate::door_actor::{DoorLoadVersion, DoorSeed, DoorState};
 use crate::entity_actor::{EntityProcessState, EntityResourceSlot, EntitySeed, EntityState};
 use crate::frame_lookup::{FrameLookupBackend, SceneRoots};
 use crate::game_definition_tables::GameDefinitionTables;
@@ -843,12 +843,15 @@ struct OwnedActor {
 #[path = "actor_program_disposal.rs"]
 mod program_disposal;
 pub use program_disposal::{ActorProgramDiscard, ActorProgramDiscardError, ActorProgramKind};
+#[path = "door_game_init.rs"]
+mod door_game_init;
 #[path = "actor_game_init.rs"]
 mod game_init;
 #[path = "ph_thing_game_init.rs"]
 mod ph_thing_game_init;
 #[path = "actor_program_dispatch.rs"]
 mod program_dispatch;
+pub use door_game_init::{DoorCensusEntry, DoorGameInitCall, DoorGameInitOwners, DoorGameInitPath};
 pub use game_init::{
     debustize_frame, get_frame_actor, no_shadow_frame, set_frame_actor, SavedFramePlacement,
     ACTOR_ACTOR, ACTOR_ACTOR_SHOT, ACTOR_CAR,
@@ -1441,7 +1444,6 @@ pub struct ActorWorld {
     car_services: Option<CarActorServices>,
     bridge_table: Option<BridgeTable>,
     bridge_sectors: BridgeSectors,
-    door_sounds: DoorSoundNames,
     traffic_tuning: TrafficTuning,
 }
 impl ActorWorld {
@@ -1483,7 +1485,6 @@ impl ActorWorld {
             car_services: None,
             bridge_table: None,
             bridge_sectors: BridgeSectors::default(),
-            door_sounds: DoorSoundNames::default(),
             traffic_tuning: TrafficTuning::default(),
         })
     }
@@ -2728,10 +2729,10 @@ impl ActorWorld {
         }
         Ok(())
     }
-    /// Genuine C_door construction: the caller's base owner plus the exact
-    /// derived constructor bytes for kind 6 (0x1b8 bytes, vtable 0x623b20).
-    /// The three sound names are written to shared world storage, matching
-    /// the native repeated strcpy into static buffers.
+    /// Genuine C_door construction: the caller's base owner plus the
+    /// derived constructor for kind 6 (0x1b8 bytes, vtable 0x623b20; see
+    /// [`DoorState::construct`]), whose default sound names go into the
+    /// door's own members.
     pub fn construct_door<B: ActorCollectionBackend + ?Sized>(
         &mut self,
         identity: u32,
@@ -2745,12 +2746,9 @@ impl ActorWorld {
         })?;
         let actor = self.construct_base(identity, base, backend)?;
         let i = self.index(actor).expect("constructed door owner");
-        let mut state = DoorState::allocation(seed);
-        state.complete_constructor();
-        self.actors[i].door = Some(state);
+        self.actors[i].door = Some(DoorState::construct(&seed, actor));
         self.actors[i].state.vtable = ActorVtable::Door;
         self.actors[i].state.word_10 = crate::door_actor::ACTOR_DOOR;
-        self.door_sounds = DoorSoundNames::construction_defaults();
         Ok(actor)
     }
     pub fn door(&self, actor: ActorReferenceId) -> Result<&DoorState, ActorWorldError> {
@@ -2831,10 +2829,6 @@ impl ActorWorld {
             .door
             .as_ref()
     }
-    /// Shared default sound names written by every door construction.
-    pub fn door_sounds(&self) -> &DoorSoundNames {
-        &self.door_sounds
-    }
     /// Original C_door::LoadData version dispatch over the scene2 payload.
     /// Each field read is individually guarded: a truncated tail keeps the
     /// constructor values for the missing fields, and an absent version word
@@ -2862,17 +2856,17 @@ impl ActorWorld {
         match DoorLoadVersion::decode(u32::from_le_bytes(version)) {
             DoorLoadVersion::V7 => {
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11c, byte[0]);
+                    door.passive = byte[0];
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11d, byte[0]);
+                    door.open_away = byte[0];
                 }
                 Self::load_door_v5_fields(door, reader, &mut byte, &mut word, &mut name);
                 Self::load_door_tail_names(door, reader, &mut name);
             }
             DoorLoadVersion::V6 => {
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11d, byte[0]);
+                    door.open_away = byte[0];
                 }
                 Self::load_door_v5_fields(door, reader, &mut byte, &mut word, &mut name);
                 Self::load_door_tail_names(door, reader, &mut name);
@@ -2883,40 +2877,40 @@ impl ActorWorld {
             }
             DoorLoadVersion::V8 => {
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11c, byte[0]);
+                    door.passive = byte[0];
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11d, byte[0]);
+                    door.open_away = byte[0];
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x11e, byte[0]);
+                    door.reverse = byte[0];
                 }
                 if reader.read_bounded(&mut word) {
-                    door.put_load_word(0x120, u32::from_le_bytes(word));
+                    door.max_angle = f32::from_le_bytes(word);
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x124, byte[0]);
+                    door.open = byte[0];
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x125, byte[0]);
+                    door.locked = byte[0];
                 }
                 if reader.read_bounded(&mut word) {
-                    door.put_load_word(0x128, u32::from_le_bytes(word));
+                    door.open_speed = f32::from_le_bytes(word);
                 }
                 if reader.read_bounded(&mut word) {
-                    door.put_load_word(0x12c, u32::from_le_bytes(word));
+                    door.close_speed = f32::from_le_bytes(word);
                 }
                 if reader.read_bounded(&mut name) {
-                    door.put_load_name(0x130, &name);
+                    door.open_sound = name;
                 }
                 if reader.read_bounded(&mut name) {
-                    door.put_load_name(0x140, &name);
+                    door.close_sound = name;
                 }
                 if reader.read_bounded(&mut name) {
-                    door.put_load_name(0x150, &name);
+                    door.lock_sound = name;
                 }
                 if reader.read_bounded(&mut byte) {
-                    door.put_load_byte(0x164, byte[0]);
+                    door.in_omni_sector = byte[0];
                 }
             }
             DoorLoadVersion::Unknown => {}
@@ -2936,25 +2930,25 @@ impl ActorWorld {
         name: &mut [u8; 16],
     ) {
         if reader.read_bounded(&mut *byte) {
-            door.put_load_byte(0x11e, byte[0]);
+            door.reverse = byte[0];
         }
         if reader.read_bounded(&mut *word) {
-            door.put_load_word(0x120, u32::from_le_bytes(*word));
+            door.max_angle = f32::from_le_bytes(*word);
         }
         if reader.read_bounded(&mut *byte) {
-            door.put_load_byte(0x124, byte[0]);
+            door.open = byte[0];
         }
         if reader.read_bounded(&mut *byte) {
-            door.put_load_byte(0x125, byte[0]);
+            door.locked = byte[0];
         }
         if reader.read_bounded(&mut *word) {
-            door.put_load_word(0x128, u32::from_le_bytes(*word));
+            door.open_speed = f32::from_le_bytes(*word);
         }
         if reader.read_bounded(&mut *word) {
-            door.put_load_word(0x12c, u32::from_le_bytes(*word));
+            door.close_speed = f32::from_le_bytes(*word);
         }
         if reader.read_bounded(&mut *name) {
-            door.put_load_name(0x130, name);
+            door.open_sound = *name;
         }
     }
     /// Tail name slots shared by versions 5-7 after their `break`: the
@@ -2965,10 +2959,10 @@ impl ActorWorld {
         name: &mut [u8; 16],
     ) {
         if reader.read_bounded(&mut *name) {
-            door.put_load_name(0x140, name);
+            door.close_sound = *name;
         }
         if reader.read_bounded(&mut *name) {
-            door.put_load_name(0x150, name);
+            door.lock_sound = *name;
         }
     }
     pub fn release_door<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
@@ -3002,8 +2996,16 @@ impl ActorWorld {
         ) {
             return Err(ActorWorldError::Busy(actor));
         }
-        if self.actors[i].door.is_none() {
+        let Some(door) = self.actors[i].door.as_ref() else {
             return Err(ActorWorldError::NotDoor);
+        };
+        // Host guard: a door still in a grid cell or the using list would
+        // leave them naming freed storage.
+        if door.holds_game_init_state() {
+            return Err(ActorWorldError::Effect {
+                stage: "destroy_door",
+                detail: "C_door GameInit state (grid cell or using object) not released".into(),
+            });
         }
         self.actors[i].phase = ActorPhase::Destroying;
         self.actors[i].state.vtable = ActorVtable::Door;
@@ -8334,13 +8336,15 @@ mod door_tests {
         assert_eq!(world.state(actor).unwrap().word_10, 6);
         assert_eq!(world.state(actor).unwrap().vtable, ActorVtable::Door);
         let door = world.door(actor).unwrap();
-        assert_eq!(door.timer_word(), 0x3b83126f);
-        assert_eq!(door.bytes()[0x11d], 1);
-        assert_eq!(door.bytes()[0x120..0x124], [0xdb, 0x0f, 0xc9, 0x3f]);
+        assert_eq!(door.open_speed.to_bits(), 0x3b83126f);
+        assert_eq!(door.open_away, 1);
+        assert_eq!(door.max_angle.to_bits(), 0x3fc90fdb);
         assert!(world.inspect_door(actor).is_some());
-        assert_eq!(&world.door_sounds().open[..12], b"d_woodop.wav");
-        assert_eq!(&world.door_sounds().close[..12], b"d_woodcl.wav");
-        assert_eq!(&world.door_sounds().locked[..12], b"d_woodlo.wav");
+        // The constructor's default names are the door's own members.
+        let door = world.door(actor).unwrap();
+        assert_eq!(door.open_sound(), b"d_woodop.wav");
+        assert_eq!(door.close_sound(), b"d_woodcl.wav");
+        assert_eq!(door.locked_sound(), b"d_woodlo.wav");
         let mut empty = door_world(8);
         let mut null = Heap {
             null: true,
@@ -8363,14 +8367,14 @@ mod door_tests {
         assert_eq!(world.load_door_data(actor, &mut reader), Ok(70));
         assert_eq!(reader.position(), 70);
         let door = world.door(actor).unwrap();
-        assert_eq!(door.lock_flag(), 0x11);
-        assert_eq!(door.bytes()[0x11d], 0x22);
-        assert_eq!(door.bytes()[0x11e], 0x33);
-        assert_eq!(door.timer_word(), 0x9abcdef0);
+        assert_eq!(door.passive, 0x11);
+        assert_eq!(door.open_away, 0x22);
+        assert_eq!(door.reverse, 0x33);
+        assert_eq!(door.open_speed.to_bits(), 0x9abcdef0);
         assert_eq!(door.open_sound(), b"open.wav");
         assert_eq!(door.close_sound(), b"close.wav");
         assert_eq!(door.locked_sound(), b"locked.wav");
-        assert_eq!(door.bytes()[0x164], 0x66);
+        assert_eq!(door.in_omni_sector, 0x66);
         assert_eq!(world.phase(actor), Ok(ActorPhase::Ready));
         // Unknown versions consume only the version word.
         let mut reader = ActorDataReader::new(&[9u8, 0, 0, 0, 1, 2, 3]);
@@ -8385,12 +8389,12 @@ mod door_tests {
         let mut reader = ActorDataReader::new(&payload[..10]);
         assert_eq!(world.load_door_data(actor, &mut reader), Ok(10));
         let door = world.door(actor).unwrap();
-        assert_eq!(door.bytes()[0x11c], 0x11);
-        assert_eq!(door.bytes()[0x120..0x124], [0x78, 0x56, 0x34, 0x12]);
-        assert_eq!(door.bytes()[0x124], 0x78);
-        assert_eq!(door.bytes()[0x125], 0x56);
-        assert_eq!(door.timer_word(), 0x9abcdef0);
-        assert_eq!(door.bytes()[0x164], 0x34);
+        assert_eq!(door.passive, 0x11);
+        assert_eq!(door.max_angle.to_bits(), 0x12345678);
+        assert_eq!(door.open, 0x78);
+        assert_eq!(door.locked, 0x56);
+        assert_eq!(door.open_speed.to_bits(), 0x9abcdef0);
+        assert_eq!(door.in_omni_sector, 0x34);
         let i = world.index(actor).unwrap();
         world.actors[i].door = None;
         let mut reader = ActorDataReader::new(&payload);
@@ -8420,23 +8424,23 @@ mod door_tests {
         let mut reader = ActorDataReader::new(&payload);
         assert_eq!(world.load_door_data(actor, &mut reader), Ok(67));
         let door = world.door(actor).unwrap();
-        assert_eq!(door.bytes()[0x11d], 1);
-        assert_eq!(door.bytes()[0x11e], 0x31);
+        assert_eq!(door.open_away, 1);
+        assert_eq!(door.reverse, 0x31);
         assert_eq!(door.close_sound(), &[0x88u8; 16][..]);
         // Version 6 adds the 0x11d leading byte.
         let mut payload = vec![6u8, 0, 0, 0, 0x41];
         payload.extend([0u8; 63]);
         let mut reader = ActorDataReader::new(&payload);
         assert_eq!(world.load_door_data(actor, &mut reader), Ok(68));
-        assert_eq!(world.door(actor).unwrap().bytes()[0x11d], 0x41);
+        assert_eq!(world.door(actor).unwrap().open_away, 0x41);
         // Version 7 adds the 0x11c leading byte.
         let mut payload = vec![7u8, 0, 0, 0, 0x51, 0x52];
         payload.extend([0u8; 63]);
         let mut reader = ActorDataReader::new(&payload);
         assert_eq!(world.load_door_data(actor, &mut reader), Ok(69));
         let door = world.door(actor).unwrap();
-        assert_eq!(door.lock_flag(), 0x51);
-        assert_eq!(door.bytes()[0x11d], 0x52);
+        assert_eq!(door.passive, 0x51);
+        assert_eq!(door.open_away, 0x52);
     }
     #[test]
     fn door_release_decrements_and_deletes_at_zero() {

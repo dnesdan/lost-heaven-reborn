@@ -138,6 +138,7 @@ pub enum MissionDiscardPhase {
     NotStarted,
     LoadingMenus,
     PhThingRelease,
+    DoorRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -234,6 +235,10 @@ pub struct MissionOwnedCounts {
     /// Objects listed in the dynamic grid's cells (`DynInsert`ed, not yet
     /// `DynErase`d).
     pub collision_dynamic_objects: usize,
+    /// Objects listed in the session's `C_using_object` (`AddObject`ed by a
+    /// door's `GameInit`, not yet taken out). Zero from owners that have no
+    /// using-object list.
+    pub using_objects: usize,
     /// Session `C_effects`: emitters in use, static emitters and free pool
     /// entries (`Mission_Done`'s); the loaded table is not a mission owner.
     pub effects_mission_entries: usize,
@@ -295,6 +300,9 @@ pub enum MissionDiscardCause {
     Collision(crate::game_collision::DynamicCollisionError),
     /// The host release of the physical things' `GameInit` state stopped.
     PhThingRelease(String),
+    /// The host release of the doors' `GameInit` state (the using object,
+    /// the grid entry) stopped.
+    DoorRelease(String),
 }
 
 #[derive(Debug)]
@@ -413,6 +421,7 @@ impl MissionOwnedCounts {
             collision_levels: collision_counts.levels,
             collision_dynamic_grids: collision_counts.dynamic_grids,
             collision_dynamic_objects: collision_counts.dynamic_objects,
+            using_objects: 0,
             effects_mission_entries: effects.map_or(0, |owner| owner.live_mission_entries()),
             box_placements: game_lists.map_or(0, |lists| lists.boxes.len()),
             box_destinations: game_lists.map_or(0, |lists| lists.box_dests.len()),
@@ -3074,8 +3083,9 @@ impl MissionLoadSession {
         &mut self.game_inline
     }
 
-    /// Mutable test access to `C_game::using_object` while `AddObject` has no
-    /// session caller.
+    /// Mutable test access to `C_game::using_object`, to stage entries no
+    /// session producer makes (the session's `AddObject` caller is
+    /// `C_door::GameInit`).
     #[cfg(test)]
     pub(crate) fn using_object_mut(&mut self) -> &mut crate::using_object::UsingObjects {
         &mut self.using_object
@@ -3168,7 +3178,7 @@ impl MissionLoadSession {
             .menu_draw_resources
             .cpu_texture_context()
             .expect("session retains its canonical CPU texture factory");
-        MissionOwnedCounts::from_owners(
+        let mut counts = MissionOwnedCounts::from_owners(
             &self.arena,
             &self.driver,
             &self.resources,
@@ -3184,7 +3194,9 @@ impl MissionLoadSession {
             Some(&self.effects),
             Some(&self.game_lists),
             Some(&self.ai_manager.segments),
-        )
+        )?;
+        counts.using_objects = self.using_object.objects().len();
+        Ok(counts)
     }
 
     fn bootstrap_source<S: DriverSceneScreen>(
@@ -3474,12 +3486,17 @@ impl MissionLoadSession {
         self.discard_loading_menus()
             .map_err(MissionDiscardCause::LoadingMenus)?;
         // Host release, not native: what `C_PhThing::GameInit` made (the
-        // sound frame, the grid cell) goes before the actors are deleted.
-        // Natively `C_PhThing::GameDone` releases them from `C_game::Done`,
-        // which returns at once after an interrupted `Init`.
+        // sound frame, the grid cell) and what `C_door::GameInit` made (the
+        // using object, the grid cell) goes before the actors are deleted.
+        // Natively `C_PhThing::GameDone` and `C_door::GameDone` release them
+        // from `C_game::Done`, which returns at once after an interrupted
+        // `Init`.
         self.discard.phase = MissionDiscardPhase::PhThingRelease;
         self.release_ph_things_for_disposal()
             .map_err(MissionDiscardCause::PhThingRelease)?;
+        self.discard.phase = MissionDiscardPhase::DoorRelease;
+        self.release_doors_for_disposal()
+            .map_err(MissionDiscardCause::DoorRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3674,6 +3691,21 @@ impl MissionLoadSession {
         let world = &mut loader.content.actors.world;
         for actor in world.ph_things_holding_game_init_state() {
             world.release_ph_thing_game_init(&mut self.arena, &mut self.collision, actor)?;
+        }
+        Ok(())
+    }
+
+    /// Each door holding `GameInit` state, in actor storage order: its using
+    /// object taken out of the game's list, then its collision object
+    /// erased from the grid (see
+    /// [`crate::actor_world::ActorWorld::release_door_game_init`]).
+    fn release_doors_for_disposal(&mut self) -> Result<(), String> {
+        let Some(loader) = self.loader.as_mut() else {
+            return Ok(());
+        };
+        let world = &mut loader.content.actors.world;
+        for actor in world.doors_holding_game_init_state() {
+            world.release_door_game_init(&mut self.collision, &mut self.using_object, actor)?;
         }
         Ok(())
     }

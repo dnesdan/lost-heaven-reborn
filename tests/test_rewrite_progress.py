@@ -546,13 +546,23 @@ class RewriteProgressTests(unittest.TestCase):
         # +2 C_box_new Init 0x167540 and LoadData 0x167730, contract: both
         # run their whole bodies (Init's defaults-after-bounds order and its
         # fail-closed bounds refusal are disclosed in the evidence).
+        # +2 doors, contract: C_door::GameInit 0x39eb0 (run by Init's
+        # ActorsGameInit) and C_using_object::AddObject 0x15dd60 (its using
+        # object producer). C_door::SetState 0x39610 re-pointed from the
+        # DoorControlState field setter to the body port and retiered from
+        # differential to contract (its sound gates refuse once the game is
+        # initialized): one verified fewer, same overlay count. DelObject
+        # 0x15df10 stays uncredited (its flagged arms refuse). -3: C_door
+        # SetOpenAngle 0x3b810, ChangeState 0x3bcc0 and EnableUsingObject
+        # 0x3add0 were credited (differential) to DoorControlState field
+        # setters that are not those bodies; the credits are dropped.
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 309 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 309)
-        self.assertEqual(game["ported"], 149 + 1034 + 12 + 3 - 2 - 309,
+        self.assertEqual(game["ported"], 149 + 1034 + 12 + 3 + 2 - 3 - 2 - 309,
                          "stubs excluded from Implemented")
-        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2,
+        self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])
         self.assertLessEqual(game["ported"], game["total"])

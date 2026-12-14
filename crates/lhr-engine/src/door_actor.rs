@@ -6,7 +6,13 @@
 //! SHA256 adf4944c5cdac23fcc4e9af9ef3ec1ba6234497e57cec2af2ff1a7a15c62a46f
 //! corroborates the class name only, not the PC member layout. Offsets below
 //! are byte offsets into the derived object; the base C_actor occupies 0x70.
-//! Member names are descriptive PC projections; no PS2 member layout is assumed.
+//! Member names are mafia-re's (c894500 game/actors/C_door.h:97-126); no
+//! PS2 member layout is assumed.
+
+use crate::game_collision::{DynamicCollisionKey, DynamicCollisionObject};
+use crate::native_transform::{SMatrix, SQuat};
+use crate::script_scheduler::ActorReferenceId;
+use crate::using_object::{GameItem, UsingObjectRecord};
 
 /// `ACTOR_DOOR` (mafia-re c894500 game/actors/C_actor.h:23), the type word
 /// (+0x10) a constructed `C_door` carries.
@@ -19,124 +25,244 @@ pub struct DoorSeed {
     pub bytes_00_1b7: [u8; 0x1b8],
 }
 
-/// Owned door bytes after construction. Words the constructor stores are
-/// observable state, not interpreted native pointers: their only admitted
-/// readers are the documented Init/LoadData offsets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `door_flags` (+0x110) bits, mafia-re c894500 game/actors/C_door.h:8-14
+/// (`DOORF_*`, names mafia-re's).
+pub const DOORF_IN_GAMEINIT: u32 = 0x1;
+pub const DOORF_NO_COLL: u32 = 0x2;
+pub const DOORF_NO_USE: u32 = 0x4;
+pub const DOORF_SILENT: u32 = 0x8;
+pub const DOORF_REVERSE: u32 = 0x10;
+pub const DOORF_LOCKED: u32 = 0x20;
+pub const DOORF_USING: u32 = 0x40;
+
+/// `linked` (+0x114) or `master` (+0x118): the allocation's word until
+/// `C_game::Init`'s `ResetLinks` stores NULL, then a door or NULL. An
+/// allocation word is never read as a door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorLink {
+    Allocation(u32),
+    Door(Option<ActorReferenceId>),
+}
+
+impl DoorLink {
+    /// The door the word names, refusing an unwritten allocation word.
+    pub fn door(self) -> Result<Option<ActorReferenceId>, String> {
+        match self {
+            Self::Door(door) => Ok(door),
+            Self::Allocation(word) => Err(format!(
+                "door link still holds its allocation word {word:#x} (ResetLinks has not run)"
+            )),
+        }
+    }
+}
+
+/// `C_door` after construction, Init, LoadData and GameInit, member by
+/// member (mafia-re c894500 game/actors/C_door.h:97-126 names them; offsets
+/// are the PC object's). Members the constructor does not store keep their
+/// allocation values, decoded from the seed. Floats compare bit for bit.
+#[derive(Clone, Debug)]
 pub struct DoorState {
-    bytes: [u8; 0x1b8],
+    /// +0x70 `state` (an `E_state` once GameInit stored it).
+    pub state: u32,
+    /// +0x74 `angle`.
+    pub angle: f32,
+    /// +0x78 `coll`, cleared by the constructor.
+    pub coll: DynamicCollisionObject,
+    /// +0xc0 `inv_matrix`.
+    pub inv_matrix: SMatrix,
+    /// +0x100 `rot`, the closed door's world rotation.
+    pub rot: SQuat,
+    /// +0x110 `door_flags` (`DOORF_*`).
+    pub flags: u32,
+    /// +0x114 `linked` and +0x118 `master`.
+    pub linked: DoorLink,
+    pub master: DoorLink,
+    /// +0x11c .. +0x164: the mission settings LoadData reads.
+    pub passive: u8,
+    pub open_away: u8,
+    pub reverse: u8,
+    pub max_angle: f32,
+    pub open: u8,
+    pub locked: u8,
+    pub open_speed: f32,
+    pub close_speed: f32,
+    pub open_sound: [u8; 16],
+    pub close_sound: [u8; 16],
+    pub lock_sound: [u8; 16],
+    /// +0x160 `lock_sound_time`.
+    pub lock_sound_time: u32,
+    /// +0x164 `in_omni_sector`.
+    pub in_omni_sector: u8,
+    /// +0x168 `normal` and +0x174 `leaf_end`.
+    pub normal: [f32; 3],
+    pub leaf_end: [f32; 3],
+    /// +0x180 `using_object`.
+    pub using_object: UsingObjectRecord,
+    /// Host state, not a native member, that gates behaviour: a mirror of
+    /// whether the session's `C_using_object` lists this door's
+    /// `using_object`. GameInit's `AddObject` sets it and the host release's
+    /// `DelObject` clears it; a deletion and a second GameInit refuse while
+    /// it is set. It could drift only if another path took the entry out of
+    /// the list: the session's one `ClearObjects` (`HydrantsAndWheels`,
+    /// which refuses a replay) runs before `ActorsGameInit`, and nothing
+    /// else removes a door's entry.
+    pub using_listed: bool,
+    /// Host state, not a native member, that gates behaviour: whether
+    /// GameInit stored `normal`. Until then the native member holds the
+    /// allocation's leftover memory, which the original reads and uses;
+    /// this port refuses a read of it instead (SetState's `open_away`).
+    /// Only GameInit sets it; nothing else writes `normal`.
+    pub normal_known: bool,
+}
+
+impl PartialEq for DoorState {
+    fn eq(&self, other: &Self) -> bool {
+        let bits3 = |v: [f32; 3]| v.map(f32::to_bits);
+        self.state == other.state
+            && self.angle.to_bits() == other.angle.to_bits()
+            && self.coll == other.coll
+            && self.inv_matrix.elements.map(f32::to_bits)
+                == other.inv_matrix.elements.map(f32::to_bits)
+            && self.rot.wxyz.map(f32::to_bits) == other.rot.wxyz.map(f32::to_bits)
+            && self.flags == other.flags
+            && self.linked == other.linked
+            && self.master == other.master
+            && self.passive == other.passive
+            && self.open_away == other.open_away
+            && self.reverse == other.reverse
+            && self.max_angle.to_bits() == other.max_angle.to_bits()
+            && self.open == other.open
+            && self.locked == other.locked
+            && self.open_speed.to_bits() == other.open_speed.to_bits()
+            && self.close_speed.to_bits() == other.close_speed.to_bits()
+            && self.open_sound == other.open_sound
+            && self.close_sound == other.close_sound
+            && self.lock_sound == other.lock_sound
+            && self.lock_sound_time == other.lock_sound_time
+            && self.in_omni_sector == other.in_omni_sector
+            && bits3(self.normal) == bits3(other.normal)
+            && bits3(self.leaf_end) == bits3(other.leaf_end)
+            && self.using_object == other.using_object
+            && self.using_listed == other.using_listed
+            && self.normal_known == other.normal_known
+    }
+}
+
+fn seed_word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("door word"))
+}
+
+fn seed_float(bytes: &[u8], at: usize) -> f32 {
+    f32::from_bits(seed_word(bytes, at))
+}
+
+fn seed_vector(bytes: &[u8], at: usize) -> [f32; 3] {
+    [0, 4, 8].map(|lane| seed_float(bytes, at + lane))
+}
+
+fn seed_name(bytes: &[u8], at: usize) -> [u8; 16] {
+    bytes[at..at + 16].try_into().expect("door name")
+}
+
+/// The constructor's `strcpy` of a default name into a 16-byte member: the
+/// name and its terminator; the bytes after it keep their allocation values.
+fn copy_default_name(slot: &mut [u8; 16], name: &[u8]) {
+    slot[..name.len()].copy_from_slice(name);
+    slot[name.len()] = 0;
 }
 
 impl DoorState {
-    pub(crate) fn allocation(seed: DoorSeed) -> Self {
-        Self {
-            bytes: seed.bytes_00_1b7,
-        }
+    /// GAME 0x439290 `C_door::C_door` after the base constructor (which the
+    /// caller ran, see `ActorWorld::construct_door`), read on the binary:
+    /// `coll` cleared (dwords +0x78..+0xc0); the open and close speeds
+    /// 0.004f (0x3b83126f); `open_away` 1, `reverse` 0, `max_angle` PI/2f; `open`,
+    /// `locked`, `passive` and `in_omni_sector` 0; the three default sound
+    /// names copied into the object's own members (+0x130, +0x140, +0x150,
+    /// 13 bytes each, the rest keeping the allocation); the using object's
+    /// constructor (`matrix`, `frame`, `actor`, `sector` NULL, `scripted`
+    /// false) and its item cleared (+0x1a8..+0x1b8). Every other member
+    /// keeps its allocation value. `actor` keys the collision object.
+    pub(crate) fn construct(seed: &DoorSeed, actor: ActorReferenceId) -> Self {
+        let b = &seed.bytes_00_1b7;
+        let mut state = Self {
+            state: seed_word(b, 0x70),
+            angle: seed_float(b, 0x74),
+            coll: DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 }),
+            inv_matrix: SMatrix {
+                elements: std::array::from_fn(|i| seed_float(b, 0xc0 + 4 * i)),
+            },
+            rot: SQuat {
+                wxyz: std::array::from_fn(|i| seed_float(b, 0x100 + 4 * i)),
+            },
+            flags: seed_word(b, 0x110),
+            linked: DoorLink::Allocation(seed_word(b, 0x114)),
+            master: DoorLink::Allocation(seed_word(b, 0x118)),
+            passive: 0,
+            open_away: 1,
+            reverse: 0,
+            max_angle: f32::from_bits(0x3fc9_0fdb),
+            open: 0,
+            locked: 0,
+            open_speed: f32::from_bits(0x3b83_126f),
+            close_speed: f32::from_bits(0x3b83_126f),
+            open_sound: seed_name(b, 0x130),
+            close_sound: seed_name(b, 0x140),
+            lock_sound: seed_name(b, 0x150),
+            lock_sound_time: seed_word(b, 0x160),
+            in_omni_sector: 0,
+            normal: seed_vector(b, 0x168),
+            leaf_end: seed_vector(b, 0x174),
+            using_object: UsingObjectRecord {
+                pos: seed_vector(b, 0x180),
+                radius_sq: seed_float(b, 0x18c),
+                matrix: None,
+                flags: seed_word(b, 0x194),
+                frame: None,
+                actor: None,
+                sector: None,
+                scripted: false,
+                item: GameItem::default(),
+            },
+            using_listed: false,
+            normal_known: false,
+        };
+        copy_default_name(&mut state.open_sound, b"d_woodop.wav");
+        copy_default_name(&mut state.close_sound, b"d_woodcl.wav");
+        copy_default_name(&mut state.lock_sound, b"d_woodlo.wav");
+        state
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn put_word(&mut self, offset: usize, value: u32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_byte(&mut self, offset: usize, value: u8) {
-        self.bytes[offset] = value;
-    }
-
-    fn word(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(
-            self.bytes[offset..offset + 4]
-                .try_into()
-                .expect("door word"),
-        )
-    }
-
-    /// Original constructor body in dependency order: base C_actor
-    /// construction runs first (owned by the caller through construct_base),
-    /// then the zeroed ranges, the stored timer words, the vtable-adjacent
-    /// kind marker (on the base owner, see construct_door), the flag bytes
-    /// and the float word. The three sound names are written to shared
-    /// game-global buffers, retained on the world (see [`DoorSoundNames`]).
-    pub(crate) fn complete_constructor(&mut self) {
-        for offset in (0x78..0xc0).step_by(4) {
-            self.put_word(offset, 0);
-        }
-        self.put_word(0x190, 0);
-        for offset in (0x198..0x1b8).step_by(4) {
-            self.put_word(offset, 0);
-        }
-        self.put_word(0x128, 0x3b83126f);
-        self.put_word(0x12c, 0x3b83126f);
-        self.put_byte(0x11d, 1);
-        self.put_byte(0x11e, 0);
-        self.put_word(0x120, 0x3fc90fdb);
-        self.put_byte(0x125, 0);
-        self.put_byte(0x124, 0);
-        self.put_byte(0x11c, 0);
-        self.put_byte(0x164, 0);
-    }
-
-    pub(crate) fn put_load_byte(&mut self, offset: usize, value: u8) {
-        self.put_byte(offset, value);
-    }
-
-    pub(crate) fn put_load_word(&mut self, offset: usize, value: u32) {
-        self.put_word(offset, value);
-    }
-
-    pub(crate) fn put_load_name(&mut self, offset: usize, name: &[u8]) {
-        let slot = &mut self.bytes[offset..offset + 16];
-        slot.fill(0);
-        let length = name.len().min(16);
-        slot[..length].copy_from_slice(&name[..length]);
-    }
-
-    /// Lock-flag byte at +0x11c selected by the version-7/8 LoadData path.
-    pub fn lock_flag(&self) -> u8 {
-        self.bytes[0x11c]
-    }
-
-    /// Open-sound name retained at +0x130 by every LoadData version.
+    /// Open-sound name (+0x130) up to its terminator.
     pub fn open_sound(&self) -> &[u8] {
-        nul_terminated(&self.bytes[0x130..0x140])
+        nul_terminated(&self.open_sound)
     }
 
-    /// Close-sound name retained at +0x140 by the LoadData tail.
+    /// Close-sound name (+0x140) up to its terminator.
     pub fn close_sound(&self) -> &[u8] {
-        nul_terminated(&self.bytes[0x140..0x150])
+        nul_terminated(&self.close_sound)
     }
 
-    /// Locked-sound name retained at +0x150 by the LoadData tail.
+    /// Locked-sound name (+0x150) up to its terminator.
     pub fn locked_sound(&self) -> &[u8] {
-        nul_terminated(&self.bytes[0x150..0x160])
+        nul_terminated(&self.lock_sound)
     }
 
-    /// Timer word at +0x128 shared by every LoadData version.
-    pub fn timer_word(&self) -> u32 {
-        self.word(0x128)
-    }
-
-    /// `door_flags` (+0x110, DOORF_*; mafia-re c894500
-    /// game/actors/C_door.h:102, a name mafia-re assigned).
+    /// `door_flags` (+0x110, `DOORF_*`).
     pub fn door_flags(&self) -> u32 {
-        self.word(0x110)
+        self.flags
     }
 
-    /// Whether the `linked` (+0x114) and `master` (+0x118) door pointers
-    /// are both NULL.
+    /// Whether `linked` (+0x114) and `master` (+0x118) are both NULL.
     pub fn links_null(&self) -> bool {
-        self.word(0x114) == 0 && self.word(0x118) == 0
+        self.linked == DoorLink::Door(None) && self.master == DoorLink::Door(None)
     }
 
     /// Test staging of `door_flags` and nonzero link words.
     #[cfg(test)]
     pub(crate) fn stage_links_for_test(&mut self, flags: u32, linked: u32, master: u32) {
-        self.put_word(0x110, flags);
-        self.put_word(0x114, linked);
-        self.put_word(0x118, master);
+        self.flags = flags;
+        self.linked = DoorLink::Allocation(linked);
+        self.master = DoorLink::Allocation(master);
     }
 
     /// Working name for the inline `C_door::ResetLinks` (mafia-re c894500
@@ -145,9 +271,22 @@ impl DoorState {
     /// to `door_flags` (+0x110), in that order (GAME 0x5a1adc-0x5a1b14).
     /// The door's GameInit finds its links again.
     pub fn reset_links(&mut self) {
-        self.put_word(0x114, 0);
-        self.put_word(0x118, 0);
-        self.put_word(0x110, 0);
+        self.linked = DoorLink::Door(None);
+        self.master = DoorLink::Door(None);
+        self.flags = 0;
+    }
+
+    /// The `E_state` GameInit or SetState stored, `None` while `state`
+    /// still holds another word.
+    pub fn motion_state(&self) -> Option<DoorMotionState> {
+        DoorMotionState::decode(self.state)
+    }
+
+    /// Whether this door holds GameInit state a deletion would leave
+    /// dangling: its collision object in a grid cell or its using object
+    /// listed.
+    pub fn holds_game_init_state(&self) -> bool {
+        self.coll.in_cell() || self.using_listed
     }
 }
 
@@ -157,31 +296,6 @@ fn nul_terminated(slot: &[u8]) -> &[u8] {
         .position(|&byte| byte == 0)
         .unwrap_or(slot.len());
     &slot[..length]
-}
-
-/// Shared default sound names written by every door construction into
-/// game-global buffers. Later constructions overwrite earlier ones, matching
-/// the native repeated strcpy into static storage; door effects (unimplemented)
-/// read these back.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DoorSoundNames {
-    pub open: [u8; 16],
-    pub close: [u8; 16],
-    pub locked: [u8; 16],
-}
-
-impl DoorSoundNames {
-    pub(crate) fn construction_defaults() -> Self {
-        let mut names = Self {
-            open: [0; 16],
-            close: [0; 16],
-            locked: [0; 16],
-        };
-        names.open[..12].copy_from_slice(b"d_woodop.wav");
-        names.close[..12].copy_from_slice(b"d_woodcl.wav");
-        names.locked[..12].copy_from_slice(b"d_woodlo.wav");
-        names
-    }
 }
 
 /// Payload versions admitted by C_door::LoadData. Versions 5-7 populate
@@ -221,14 +335,27 @@ pub enum DoorMotionState {
     Closing = 3,
 }
 
-/// Marker-only door control latch (GAME 0x439610 `SetState`, 0x43b810
-/// `SetOpenAngle`, 0x43bcc0 `ChangeState`, 0x43add0 `EnableUsingObject`;
-/// mafia-re 113b5b6 `game/actors/C_door.cpp:21-37,83-137`).
-/// Stores the requested state enum, the 0..=1 open amount (`C_door.h:47`),
-/// and the using-object flag. The `C_actor*` notify target, the `unknown1/2`
-/// effect flags, and all frame articulation, sound, and sector effects run in
-/// deferred frame/sound/sector owners; `ChangeState`'s base
-/// `C_actor::ChangeState` call is likewise deferred.
+impl DoorMotionState {
+    /// The `E_state` a stored word names, if any.
+    pub fn decode(word: u32) -> Option<Self> {
+        match word {
+            0 => Some(Self::Open),
+            1 => Some(Self::Closed),
+            2 => Some(Self::Opening),
+            3 => Some(Self::Closing),
+            _ => None,
+        }
+    }
+}
+
+/// Host door control latch with no native counterpart: it stores a state
+/// enum, a 0..=1 open amount and a using-object flag. None of its setters
+/// is a native body (mafia-re c894500 game/actors/C_door.cpp): GAME
+/// 0x43b810 `SetOpenAngle` stores `angle = open * max_angle`, `STATE_OPEN`
+/// and turns the frame (:580-586); GAME 0x43bcc0 `ChangeState` erases the
+/// collision from the grid on `ACTSTATE_NONE` (:601-611), not a toggle;
+/// GAME 0x43add0 `EnableUsingObject` adds or deletes the using object
+/// (:404-422). None of them is credited to this latch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DoorControlState {
     state: DoorMotionState,
@@ -248,9 +375,9 @@ impl DoorControlState {
         }
     }
 
-    /// Original `SetState` store (GAME 0x439610; `C_door.cpp:21-25`). The
-    /// actor notify target and both unknown effect flags are deferred with
-    /// the frame/sound owners, so only the enum transition is retained.
+    /// The state enum store alone. This is not `C_door::SetState`
+    /// (GAME 0x439610): that body, over the live actor world, is
+    /// [`crate::actor_world::ActorWorld::door_set_state`].
     pub fn set_state(&mut self, state: DoorMotionState, _unknown1: bool, _unknown2: bool) {
         self.state = state;
     }
@@ -260,24 +387,20 @@ impl DoorControlState {
         self.state
     }
 
-    /// Original `SetOpenAngle` store (GAME 0x43b810; `C_door.cpp:33-37`).
-    /// Stores the value exactly as passed; the valid range is 0..=1 per
-    /// `C_door.h:47`. Native saturation is unrecovered (stub), so no clamp
-    /// is invented here. Frame articulation is deferred.
+    /// Stores the open amount exactly as passed (not `C_door::SetOpenAngle`,
+    /// GAME 0x43b810, see the type's doc).
     pub fn set_open_angle(&mut self, open: f32) {
         self.open_angle = open;
     }
 
-    /// Original open-amount read backing `SetOpenAngle`.
+    /// The stored open amount.
     pub fn open_angle(&self) -> f32 {
         self.open_angle
     }
 
-    /// Original `ChangeState` toggle (GAME 0x43bcc0; `C_door.cpp:132-137`).
-    /// Working toggle used by the script's DOOR_OPEN: open rests shut and
-    /// shut rests open, with the in-between directions mirroring each other.
-    /// Intermediate frame motion and the base `C_actor::ChangeState` call are
-    /// deferred.
+    /// Host toggle: open rests shut and shut rests open, with the in-between
+    /// directions mirroring each other (not `C_door::ChangeState`, GAME
+    /// 0x43bcc0, see the type's doc).
     pub fn change_state(&mut self) {
         self.state = match self.state {
             DoorMotionState::Open => DoorMotionState::Closed,
@@ -287,12 +410,13 @@ impl DoorControlState {
         };
     }
 
-    /// Original `EnableUsingObject` store (GAME 0x43add0; `C_door.cpp:27-31`).
+    /// Stores the flag (not `C_door::EnableUsingObject`, GAME 0x43add0, see
+    /// the type's doc).
     pub fn enable_using_object(&mut self, enable: bool) {
         self.using_enabled = enable;
     }
 
-    /// Read back of the `EnableUsingObject` flag.
+    /// The stored using-object flag.
     pub fn using_enabled(&self) -> bool {
         self.using_enabled
     }
@@ -314,12 +438,12 @@ pub fn door_destructor_empty() {}
 /// Working-name projection of `C_door::ResetUnknown110` (mafia-re fe7e746
 /// `game/actors/C_door.h:49-55`: `unknown_114/118/110 = 0`, invoked by
 /// `C_game::Init`). No standalone GAME entry exists for the three stores, so
-/// no RVA is claimed here. The stores run in place on the derived bytes.
+/// no RVA is claimed here.
 impl DoorState {
     pub fn reset_unknown110(&mut self) {
-        self.put_word(0x110, 0);
-        self.put_word(0x114, 0);
-        self.put_word(0x118, 0);
+        self.flags = 0;
+        self.linked = DoorLink::Door(None);
+        self.master = DoorLink::Door(None);
     }
 
     /// Working-name read of the `locked` byte at +0x125 (mafia-re fe7e746
@@ -327,13 +451,13 @@ impl DoorState {
     /// writes the byte in place and no standalone FUNCTION copy exists, so no
     /// RVA is claimed here.
     pub fn is_locked(&self) -> bool {
-        self.bytes[0x125] != 0
+        self.locked != 0
     }
 
     /// Working-name store of the `locked` byte at +0x125. Same ownership note
     /// as [`DoorState::is_locked`].
     pub fn set_locked(&mut self, locked: bool) {
-        self.put_byte(0x125, u8::from(locked));
+        self.locked = u8::from(locked);
     }
 }
 
@@ -348,65 +472,87 @@ pub fn door_bound_points_2d_unsupported() {}
 mod tests {
     use super::*;
 
-    #[test]
-    fn reset_links_clears_both_links_and_the_flags_only() {
-        let mut state = DoorState::allocation(DoorSeed {
-            bytes_00_1b7: [0xaa; 0x1b8],
-        });
-        state.reset_links();
-        assert_eq!(state.door_flags(), 0);
-        assert!(state.links_null());
-        assert_eq!(&state.bytes()[0x110..0x11c], &[0; 12]);
-        assert_eq!(state.bytes()[0x10f], 0xaa);
-        assert_eq!(state.bytes()[0x11c], 0xaa);
+    fn actor() -> ActorReferenceId {
+        ActorReferenceId::scoped(7, 1)
     }
 
     fn constructed() -> DoorState {
-        let mut state = DoorState::allocation(DoorSeed {
-            bytes_00_1b7: [0xaa; 0x1b8],
-        });
-        state.complete_constructor();
-        state
+        DoorState::construct(
+            &DoorSeed {
+                bytes_00_1b7: [0xaa; 0x1b8],
+            },
+            actor(),
+        )
     }
 
     #[test]
-    fn constructor_stores_exact_zero_ranges_words_and_flags() {
+    fn reset_links_clears_both_links_and_the_flags_only() {
+        let mut state = constructed();
+        assert_eq!(state.linked, DoorLink::Allocation(0xaaaa_aaaa));
+        assert!(state.linked.door().is_err());
+        state.reset_links();
+        assert_eq!(state.door_flags(), 0);
+        assert!(state.links_null());
+        assert_eq!(state.linked.door(), Ok(None));
+        assert_eq!(state.passive, 0);
+    }
+
+    #[test]
+    fn constructor_stores_exact_members_and_keeps_the_allocation_elsewhere() {
+        // GAME 0x439290, read on the binary.
         let state = constructed();
-        for offset in (0x78..0xc0).step_by(4) {
-            assert_eq!(
-                u32::from_le_bytes(state.bytes[offset..offset + 4].try_into().unwrap()),
-                0,
-                "{offset:#x}"
-            );
-        }
-        assert_eq!(state.word(0x190), 0);
-        for offset in (0x198..0x1b8).step_by(4) {
-            assert_eq!(
-                u32::from_le_bytes(state.bytes[offset..offset + 4].try_into().unwrap()),
-                0,
-                "{offset:#x}"
-            );
-        }
-        assert_eq!(state.word(0x128), 0x3b83126f);
-        assert_eq!(state.word(0x12c), 0x3b83126f);
-        assert_eq!(state.bytes[0x11d], 1);
-        assert_eq!(state.bytes[0x11e], 0);
-        assert_eq!(state.word(0x120), 0x3fc90fdb);
-        assert_eq!(state.bytes[0x125], 0);
-        assert_eq!(state.bytes[0x124], 0);
-        assert_eq!(state.bytes[0x11c], 0);
-        assert_eq!(state.bytes[0x164], 0);
+        assert_eq!(
+            state.coll,
+            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor {
+                actor: actor(),
+                slot: 0
+            })
+        );
+        assert_eq!(state.open_speed.to_bits(), 0x3b83126f);
+        assert_eq!(state.close_speed.to_bits(), 0x3b83126f);
+        assert_eq!(state.open_away, 1);
+        assert_eq!(state.reverse, 0);
+        assert_eq!(state.max_angle.to_bits(), 0x3fc90fdb);
+        assert_eq!((state.open, state.locked, state.passive), (0, 0, 0));
+        assert_eq!(state.in_omni_sector, 0);
+        assert_eq!(state.using_object.matrix, None);
+        assert_eq!(state.using_object.frame, None);
+        assert_eq!(state.using_object.actor, None);
+        assert_eq!(state.using_object.sector, None);
+        assert!(!state.using_object.scripted);
+        assert_eq!(state.using_object.item, GameItem::default());
         // Untouched allocation survives outside the constructor writes.
-        assert_eq!(state.bytes[0x00], 0xaa);
-        assert_eq!(state.word(0x130), 0xaaaaaaaa);
+        assert_eq!(state.state, 0xaaaa_aaaa);
+        assert_eq!(state.angle.to_bits(), 0xaaaa_aaaa);
+        assert_eq!(state.flags, 0xaaaa_aaaa);
+        assert_eq!(state.lock_sound_time, 0xaaaa_aaaa);
+        assert_eq!(state.normal.map(f32::to_bits), [0xaaaa_aaaa; 3]);
+        assert_eq!(state.using_object.radius_sq.to_bits(), 0xaaaa_aaaa);
+        assert_eq!(state.using_object.flags, 0xaaaa_aaaa);
+        assert!(!state.holds_game_init_state());
     }
 
     #[test]
-    fn construction_sound_defaults_match_original_strings() {
-        let names = DoorSoundNames::construction_defaults();
-        assert_eq!(&names.open[..12], b"d_woodop.wav");
-        assert_eq!(&names.close[..12], b"d_woodcl.wav");
-        assert_eq!(&names.locked[..12], b"d_woodlo.wav");
+    fn constructor_copies_the_default_names_into_the_object() {
+        // The strcpy writes 12 characters and the terminator; bytes 13..16
+        // of each member keep the allocation.
+        let state = constructed();
+        assert_eq!(state.open_sound(), b"d_woodop.wav");
+        assert_eq!(state.close_sound(), b"d_woodcl.wav");
+        assert_eq!(state.locked_sound(), b"d_woodlo.wav");
+        assert_eq!(state.open_sound[12], 0);
+        assert_eq!(&state.open_sound[13..], &[0xaa; 3]);
+        assert_eq!(&state.lock_sound[13..], &[0xaa; 3]);
+    }
+
+    #[test]
+    fn motion_state_decodes_the_four_states_only() {
+        assert_eq!(DoorMotionState::decode(0), Some(DoorMotionState::Open));
+        assert_eq!(DoorMotionState::decode(1), Some(DoorMotionState::Closed));
+        assert_eq!(DoorMotionState::decode(2), Some(DoorMotionState::Opening));
+        assert_eq!(DoorMotionState::decode(3), Some(DoorMotionState::Closing));
+        assert_eq!(DoorMotionState::decode(4), None);
+        assert_eq!(constructed().motion_state(), None);
     }
 
     #[test]
@@ -421,21 +567,8 @@ mod tests {
     }
 
     #[test]
-    fn name_slots_terminate_and_truncate_like_native_buffers() {
-        let mut state = constructed();
-        state.put_load_name(0x130, b"d_woodop.wav");
-        assert_eq!(state.open_sound(), b"d_woodop.wav");
-        state.put_load_name(0x140, b"0123456789abcdefSURPLUS");
-        assert_eq!(state.close_sound(), b"0123456789abcdef");
-        // Untouched slots carry allocation bytes with no terminator, exactly
-        // like the native buffers before any LoadData write.
-        assert_eq!(state.locked_sound(), &[0xaa; 16]);
-    }
-
-    #[test]
     fn control_state_machine_stores_enum_and_angle() {
-        // Hand-derived: SetState (GAME 0x439610) keeps the E_state enum,
-        // SetOpenAngle (GAME 0x43b810) keeps the 0..=1 amount (C_door.h:47).
+        // Host latch: keeps the E_state enum and the 0..=1 amount.
         let mut control = DoorControlState::new();
         assert_eq!(control.state(), DoorMotionState::Closed);
         assert_eq!(control.open_angle(), 0.0);
@@ -450,8 +583,7 @@ mod tests {
 
     #[test]
     fn control_change_state_toggles_round_trip() {
-        // Hand-derived: ChangeState (GAME 0x43bcc0) backs the script DOOR_OPEN
-        // (C_door.h:11-12), which opens a closed door and closes an open one.
+        // Host toggle: a closed door opens and an open one closes.
         let mut control = DoorControlState::new();
         control.change_state();
         assert_eq!(control.state(), DoorMotionState::Open);
@@ -466,7 +598,7 @@ mod tests {
 
     #[test]
     fn control_using_flag_stores_enable() {
-        // Hand-derived: EnableUsingObject (GAME 0x43add0) latch round-trip.
+        // Host latch round-trip.
         let mut control = DoorControlState::new();
         control.enable_using_object(false);
         assert!(!control.using_enabled());
@@ -488,15 +620,11 @@ mod tests {
         // Working name: C_door::ResetUnknown110 (mafia-re fe7e746
         // game/actors/C_door.h:49-55) has no standalone GAME entry.
         let mut state = constructed();
-        state.put_load_word(0x110, 0x11111111);
-        state.put_load_word(0x114, 0x22222222);
-        state.put_load_word(0x118, 0x33333333);
         state.reset_unknown110();
-        assert_eq!(state.word(0x110), 0);
-        assert_eq!(state.word(0x114), 0);
-        assert_eq!(state.word(0x118), 0);
-        // Neighbouring constructor words survive the reset.
-        assert_eq!(state.word(0x128), 0x3b83126f);
+        assert_eq!(state.flags, 0);
+        assert!(state.links_null());
+        // Neighbouring constructor members survive the reset.
+        assert_eq!(state.open_speed.to_bits(), 0x3b83126f);
     }
 
     #[test]
@@ -507,7 +635,7 @@ mod tests {
         assert!(!state.is_locked());
         state.set_locked(true);
         assert!(state.is_locked());
-        assert_eq!(state.bytes[0x125], 1);
+        assert_eq!(state.locked, 1);
         state.set_locked(false);
         assert!(!state.is_locked());
     }

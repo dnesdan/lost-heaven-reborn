@@ -229,6 +229,37 @@ sound frame and erases its grid entry before the actors are deleted stands
 in for `C_PhThing::GameDone`, which native `Done` never reaches after an
 interrupted `Init`; on this data it had nothing to release.
 
+A fourth December 14, 2026 rerun, after `C_door::GameInit` was ported,
+lists `C_door` (2, from actor 0) as owned beside the detectors and boxes:
+363 of the 419 actors. The check now names `C_bridge` (first at actor 2)
+and 7 unowned classes in all, and still refuses the step before any
+effect, so no door `GameInit` ran on this data either: what follows about
+the body comes from the session tests, not from this run. The ported body runs
+a door's linked child door first, relinks the frame into the primary or
+omni sector, puts its box into the session's moving-object grid, lists its
+"open"/"close" action with the game's `C_using_object` (`AddObject`),
+calls `SetState` for a door loaded open and turns the frame to its angle.
+No door sound plays during `ActorsGameInit` in the original either,
+because the game's `initialized` flag is set only after the actors loop.
+Where the original would play a door sound (later, once the game is
+initialized), this rewrite's `SetState` refuses instead, because the sound
+options, the game time and `Play3DSound` have no owner; that refusal is a
+host stop, not original behaviour. A door census reads the two doors as
+loaded: "mrize dve 08" loaded open, in the omni sector, `open_away` 1,
+`reverse` 1 and `max_angle` 1.5707964, sounds
+`d_spar1op.wav`/`d_spar1cl.wav`/`d_woodlo.wav`; "Box24" closed, in the
+omni sector, `open_away` 0, `max_angle` 1.5707977, sounds
+`g_door1o.wav`/`g_door1c.wav`/`d_woodlo.wav`. Neither frame has a parent
+or child door, and both pass the step's admission. `C_traffic_generator`
+(5) is still unowned: its `GameInit` creates pedestrian models through a
+frame-actor buffer and poses (`CreatePose`, `SetPose("neck")`) that have no
+typed session owner yet. A host step, not the original's, takes a door's
+using object out of the list and erases its grid entry before the actors
+are deleted, where the original would run `C_door::GameDone` from
+`C_game::Done` (which returns at once after an interrupted `Init`); on
+this data it had nothing to release, and terminal disposal leaves no
+owner.
+
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
 emitter. Otherwise each record gets an emitter and a model from the scene
@@ -275,7 +306,16 @@ predicted inertia arms cubic 136, longest-y 5 and longest-z 75,
 square-root sphere radii only, 102 grid cells and no clamped position; no
 frameless box, dead frame, failed or stale bounds read. Terminal disposal
 leaves no owner, with zero grid objects; the host `PhThingRelease` step had
-nothing to release.
+nothing to release. A fourth December 14, 2026 rerun, after
+`C_door::GameInit` was ported, lists `C_door` (1 at actor 72) as owned:
+249 of the 293 actors. The 8 classes still unowned, `C_traffic_generator`
+(3 from actor 69) among them, refuse the step before any effect, so no
+door `GameInit` ran. The door census reads "dvere_frontX" as loaded:
+closed, not in the omni sector, `open_away` 1, `reverse` 0, `max_angle`
+1.5707964, no parent or child door, sounds
+`d_woodop.wav`/`d_woodcl.wav`/`d_woodlo.wav`, admitted.
+Terminal disposal leaves no owner, with zero grid objects and zero using
+objects.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic
