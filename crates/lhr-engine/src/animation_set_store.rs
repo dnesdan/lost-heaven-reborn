@@ -32,6 +32,31 @@ use crate::scene_file_load::{load_animation, load_animation_5ds, LoadFileBackend
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct AnimationSetKey(u32);
 
+/// High-bit tag distinguishing driver-heap [`AnimationSetKey`] identities inside
+/// [`crate::interpolator::AnimSetId`] from host/live `Arc` animation identities.
+pub(crate) const DRIVER_ANIM_SET_TAG: u32 = 0x8000_0000;
+
+impl AnimationSetKey {
+    /// Nonzero [`crate::interpolator::AnimSetId`] encoding this driver set key.
+    pub(crate) fn to_anim_set_id(self) -> Option<crate::interpolator::AnimSetId> {
+        if self.0 >= DRIVER_ANIM_SET_TAG - 1 {
+            return None;
+        }
+        Some(crate::interpolator::AnimSetId(
+            DRIVER_ANIM_SET_TAG | (self.0 + 1),
+        ))
+    }
+
+    /// Decode a driver set key from a tagged [`crate::interpolator::AnimSetId`].
+    pub(crate) fn from_anim_set_id(id: crate::interpolator::AnimSetId) -> Option<Self> {
+        if id.0 & DRIVER_ANIM_SET_TAG == 0 {
+            return None;
+        }
+        let payload = id.0 & !DRIVER_ANIM_SET_TAG;
+        payload.checked_sub(1).map(Self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AnimationSetArenaError {
     /// The key names a set already deleted by its last `Release`.
@@ -591,5 +616,44 @@ mod tests {
         assert_eq!(pump.counts().empty_drains, 5);
         assert!(waiting.data.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn animation_set_key_anim_set_id_roundtrip_and_boundaries() {
+        use crate::interpolator::AnimSetId;
+        assert_eq!(
+            AnimationSetKey(0).to_anim_set_id(),
+            Some(AnimSetId(DRIVER_ANIM_SET_TAG | 1))
+        );
+        assert_eq!(
+            AnimationSetKey::from_anim_set_id(AnimSetId(DRIVER_ANIM_SET_TAG | 1)),
+            Some(AnimationSetKey(0))
+        );
+        let max_valid = DRIVER_ANIM_SET_TAG - 2;
+        assert_eq!(
+            AnimationSetKey(max_valid).to_anim_set_id(),
+            Some(AnimSetId(u32::MAX))
+        );
+        assert_eq!(
+            AnimationSetKey::from_anim_set_id(AnimSetId(u32::MAX)),
+            Some(AnimationSetKey(max_valid))
+        );
+        assert_eq!(
+            AnimationSetKey(DRIVER_ANIM_SET_TAG - 1).to_anim_set_id(),
+            None
+        );
+        assert_eq!(AnimationSetKey(DRIVER_ANIM_SET_TAG).to_anim_set_id(), None);
+        assert_eq!(AnimationSetKey(u32::MAX).to_anim_set_id(), None);
+        // Zero payload or non-tagged IDs never decode as driver keys.
+        assert_eq!(AnimationSetKey::from_anim_set_id(AnimSetId(0)), None);
+        assert_eq!(AnimationSetKey::from_anim_set_id(AnimSetId(1)), None);
+        assert_eq!(
+            AnimationSetKey::from_anim_set_id(AnimSetId(DRIVER_ANIM_SET_TAG - 1)),
+            None
+        );
+        assert_eq!(
+            AnimationSetKey::from_anim_set_id(AnimSetId(DRIVER_ANIM_SET_TAG)),
+            None
+        );
     }
 }

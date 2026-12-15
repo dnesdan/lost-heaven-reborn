@@ -87,17 +87,12 @@ pub const PUMPER_CIGARETTE_MODELS: [&[u8]; 4] = [
 pub const PUMPER_TRACKS: [&[u8]; 3] = [b"turn1.tck", b"Nuda01.tck", b"Nuda02.tck"];
 
 /// A dependency of `C_pumper::GameInit` with no session owner, in the
-/// binary's call order (`GetAnimIndex` GAME `0x408760` over `_anim_index_`
-/// is owned by the session via [`crate::animation_catalog::OriginalAnimationIndex`]).
+/// binary's call order (`GetAnimIndex` GAME `0x408760` over `_anim_index_`,
+/// driver `AnimationSetKey` -> `I3D_model::SetAnimation`/`Tick(0)` LS3DF
+/// `0x337b0`, `C_animations_machine_de_luxe::SetAnim` GAME `0x40e950`, and
+/// `C_pumper::SetAnim`/`GetAnimName` GAME `0x47f8e0`/`0x480f40` are now owned).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PumperGameInitBlocker {
-    /// A hose `FRAME_MODEL`'s `SetAnimation` (LS3DF 0x337b0) and `Tick(0)`
-    /// with the set `anim_cache.Create` gave: the cache's set is a native
-    /// word image the model arena's animation path does not take.
-    HoseAnimation,
-    /// `C_animations_machine_de_luxe::SetAnim` GAME 0x40e950, reached from
-    /// `C_pumper::SetAnim` (0x47f8e0): a stub.
-    MachineSetAnim,
     /// `InitSounds` GAME 0x480e20: `FrmActBuff_GetActorSound`, then
     /// `ConstructSound` (0x55f820) over the session's sound table, which
     /// the session does not hold; its rand draws would come between the
@@ -115,10 +110,6 @@ impl PumperGameInitBlocker {
     /// A short label with the GAME address.
     pub fn label(self) -> &'static str {
         match self {
-            Self::HoseAnimation => {
-                "hose SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)"
-            }
-            Self::MachineSetAnim => "C_animations_machine_de_luxe::SetAnim GAME 0x40e950 (stub)",
             Self::Sounds => {
                 "InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)"
             }
@@ -128,21 +119,65 @@ impl PumperGameInitBlocker {
 }
 
 /// The first unconditional dependency of every `C_pumper::GameInit` with no
-/// owner (attendants with a `FRAME_MODEL` hose reach `HoseAnimation` earlier).
-pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::MachineSetAnim;
+/// owner.
+pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::Sounds;
 
 /// Read-only prediction of `C_pumper::GameInit`'s `GetAnimIndex` +
-/// `anim_cache.Create` lookup for one animation code (`ANIM_PUMPAR_HADICE` or
-/// `ANIM_PUMPAR`), plus the `notify` note-key `pump_time` calculation for
+/// `anim_cache.Create` lookup for one animation code (`ANIM_PUMPAR_HADICE`,
+/// `ANIM_BREATH01A`, or `ANIM_PUMPAR`), plus `t = 0` channel sampling
+/// verification and the `notify` note-key `pump_time` calculation for
 /// `ANIM_PUMPAR`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PumperAnimPrediction {
     pub index: i32,
     pub name: &'static [u8],
     pub end_time_ms: Option<i32>,
+    /// Count of POS/ROT/SCALE channels decoded and sampled cleanly at `t = 0`
+    /// through the driver `AnimationSetOwner` sampling path (when `Open` succeeded).
+    pub t0_channels: Option<Result<usize, String>>,
     /// For `ANIM_PUMPAR`: `(note_start, note_end, pump_time)` from `"notify"`
     /// notes `0x2a`/`0x2b` with the unsigned `< 1000 => 1000` clamp.
     pub pump_notes: Option<(i32, i32, u32)>,
+}
+
+/// Decode and sample every present POS/ROT/SCALE channel in `set` at `t = 0`
+/// using the exact driver word-image path that `OwnedInterpolatorTick` uses.
+/// Pure read-only verification; returns the number of sampled channels or the
+/// first decode/sampling error.
+pub fn predict_anim_t0_channels(
+    set: &crate::animation_set_keys::AnimationSetOwner,
+) -> Result<usize, String> {
+    use crate::animation_set_keys::{ANIMF_POS, ANIMF_ROT, ANIMF_SCALE};
+    let mut sampled = 0usize;
+    for anim in set.anims().unwrap_or(&[]) {
+        let flags = anim.flags();
+        let label = String::from_utf8_lossy(&anim.frame_name);
+        if (flags & ANIMF_POS) != 0 {
+            let (times, values) = anim
+                .position_keys()
+                .ok_or_else(|| format!("{label}: truncated position track"))?;
+            lhr_assets::animation::sample_position_keys(times, &values, 0)
+                .map_err(|error| format!("{label} pos: {error}"))?;
+            sampled += 1;
+        }
+        if (flags & ANIMF_ROT) != 0 {
+            let (times, values) = anim
+                .rotation_keys()
+                .ok_or_else(|| format!("{label}: truncated rotation track"))?;
+            crate::rotation_animation::sample_rotation_keys(times, &values, 0)
+                .map_err(|error| format!("{label} rot: {error:?}"))?;
+            sampled += 1;
+        }
+        if (flags & ANIMF_SCALE) != 0 {
+            let (times, values) = anim
+                .scale_keys()
+                .ok_or_else(|| format!("{label}: truncated scale track"))?;
+            lhr_assets::animation::sample_scale_keys(times, &values, 0)
+                .map_err(|error| format!("{label} scale: {error}"))?;
+            sampled += 1;
+        }
+    }
+    Ok(sampled)
 }
 
 /// Compute `C_pumper::GameInit`'s `(note_start, note_end, pump_time)` from a
@@ -259,35 +294,17 @@ fn lookup<T>(
 }
 
 impl ActorWorld {
-    /// First unowned `C_pumper::GameInit` dependency for `actor` in call order:
-    /// `HoseAnimation` when `_pumpa_hadice{id}` resolves to a `FRAME_MODEL` in
-    /// `scene`, otherwise `MachineSetAnim`. Reads only.
+    /// First unowned `C_pumper::GameInit` dependency for `actor` in call order.
+    /// Now that driver `AnimationSetKey` -> `SetAnimation`/`Tick(0)` and
+    /// `C_animations_machine_de_luxe::SetAnim` / `C_pumper::SetAnim` are owned,
+    /// every attendant reaches `Sounds` first.
     pub fn pumper_first_blocker(
         &self,
-        actor: ActorReferenceId,
-        arena: &ModelArena,
-        scene: SceneKey,
+        _actor: ActorReferenceId,
+        _arena: &ModelArena,
+        _scene: SceneKey,
     ) -> PumperGameInitBlocker {
-        let Ok(pumper) = self.pumper(actor) else {
-            return PUMPER_FIRST_BLOCKER;
-        };
-        let hose_name = format!("_pumpa_hadice{}", pumper.id);
-        let is_model_hose = arena
-            .scene_find_frame(
-                scene,
-                Some(hose_name.as_bytes()),
-                ENUMF_ALL,
-                MAX_LOOKUP_VISITS,
-            )
-            .ok()
-            .flatten()
-            .and_then(|hose| arena.state(hose).ok())
-            .is_some_and(|state| state.kind == FrameKind::Model);
-        if is_model_hose {
-            PumperGameInitBlocker::HoseAnimation
-        } else {
-            PumperGameInitBlocker::MachineSetAnim
-        }
+        PUMPER_FIRST_BLOCKER
     }
 
     /// Every attendant in storage order as `C_pumper::GameInit` would find
@@ -378,14 +395,9 @@ impl ActorWorld {
             census.pump_node = web
                 .as_ref()
                 .and_then(|web| web.find_node_id(pumper.pump_node_id as u16).ok());
-            if matches!(census.hose, Some(PumperHose::Model { .. })) {
-                census.blockers.push(PumperGameInitBlocker::HoseAnimation);
-            }
-            census.blockers.extend([
-                PumperGameInitBlocker::MachineSetAnim,
-                PumperGameInitBlocker::Sounds,
-                PumperGameInitBlocker::Ground,
-            ]);
+            census
+                .blockers
+                .extend([PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground]);
             if !refusals.is_empty() {
                 census.refusal = Some(refusals.join("; "));
             }

@@ -58,7 +58,15 @@ pub struct LiveAnimationResource(Arc<LiveAnimationObject>);
 impl LiveAnimationResource {
     pub fn new(source: Arc<AnimationSet>, default_mode: i32) -> Option<Self> {
         let id = NEXT_LIVE_ANIMATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                // Keep live resource IDs strictly below DRIVER_ANIM_SET_TAG
+                // (0x8000_0000) so driver AnimationSetKey IDs stay disjoint.
+                if id >= crate::animation_set_store::DRIVER_ANIM_SET_TAG {
+                    None
+                } else {
+                    Some(id + 1)
+                }
+            })
             .ok()?;
         Some(Self(Arc::new(LiveAnimationObject {
             id: AnimSetId(id),
@@ -81,45 +89,94 @@ impl LiveAnimationResource {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct DriverAnimationBinding {
+    pub key: crate::animation_set_store::AnimationSetKey,
+    pub id: AnimSetId,
+    pub default_mode: i32,
+    pub tracks: Vec<(Vec<u8>, u16)>,
+}
+
+#[derive(Clone, Debug)]
 enum BoundAnimationResource {
     Host(AnimationResource),
     Live(LiveAnimationResource),
+    Driver {
+        key: crate::animation_set_store::AnimationSetKey,
+        id: AnimSetId,
+    },
 }
 #[derive(Clone, Copy)]
 enum AnimationResourceRef<'a> {
     Host(&'a AnimationResource),
     Live(&'a LiveAnimationResource),
+    Driver(&'a DriverAnimationBinding),
+    DriverBound {
+        key: crate::animation_set_store::AnimationSetKey,
+        id: AnimSetId,
+    },
 }
 impl<'a> AnimationResourceRef<'a> {
     fn id(self) -> AnimSetId {
         match self {
             Self::Host(a) => a.id,
             Self::Live(a) => a.id(),
-        }
-    }
-    fn source(self) -> &'a Arc<AnimationSet> {
-        match self {
-            Self::Host(a) => &a.source,
-            Self::Live(a) => a.source(),
+            Self::Driver(a) => a.id,
+            Self::DriverBound { id, .. } => id,
         }
     }
     fn default_mode(self) -> i32 {
         match self {
             Self::Host(a) => a.default_mode,
             Self::Live(a) => a.default_mode(),
+            Self::Driver(a) => a.default_mode,
+            Self::DriverBound { .. } => unreachable!("bound driver ref never supplies mode"),
         }
     }
     fn retained(self) -> BoundAnimationResource {
         match self {
             Self::Host(a) => BoundAnimationResource::Host(a.clone()),
             Self::Live(a) => BoundAnimationResource::Live(a.clone()),
+            Self::Driver(a) => BoundAnimationResource::Driver {
+                key: a.key,
+                id: a.id,
+            },
+            Self::DriverBound { key, id } => BoundAnimationResource::Driver { key, id },
         }
     }
     fn same(self, other: Self) -> bool {
         match (self, other) {
             (Self::Host(a), Self::Host(b)) => Arc::ptr_eq(&a.source, &b.source),
             (Self::Live(a), Self::Live(b)) => Arc::ptr_eq(&a.0, &b.0),
+            (Self::Driver(a), Self::Driver(b)) => a.key == b.key,
+            (Self::Driver(a), Self::DriverBound { key, .. })
+            | (Self::DriverBound { key, .. }, Self::Driver(a)) => a.key == key,
+            (Self::DriverBound { key: a, .. }, Self::DriverBound { key: b, .. }) => a == b,
             _ => false,
+        }
+    }
+    fn track_count(self) -> usize {
+        match self {
+            Self::Host(a) => a.source.tracks.len(),
+            Self::Live(a) => a.source().tracks.len(),
+            Self::Driver(a) => a.tracks.len(),
+            Self::DriverBound { .. } => unreachable!("bound driver ref never supplies tracks"),
+        }
+    }
+    fn track(self, index: usize) -> (&'a [u8], u16) {
+        match self {
+            Self::Host(a) => {
+                let t = &a.source.tracks[index];
+                (&t.name, t.flags)
+            }
+            Self::Live(a) => {
+                let t = &a.source().tracks[index];
+                (&t.name, t.flags)
+            }
+            Self::Driver(a) => {
+                let (ref name, flags) = a.tracks[index];
+                (name.as_slice(), flags)
+            }
+            Self::DriverBound { .. } => unreachable!("bound driver ref never supplies tracks"),
         }
     }
 }
@@ -128,6 +185,7 @@ impl BoundAnimationResource {
         match self {
             Self::Host(a) => AnimationResourceRef::Host(a),
             Self::Live(a) => AnimationResourceRef::Live(a),
+            Self::Driver { key, id } => AnimationResourceRef::DriverBound { key: *key, id: *id },
         }
     }
     fn id(&self) -> AnimSetId {
@@ -318,7 +376,16 @@ impl ControllerEvaluationView<'_> {
     pub(crate) fn live_animation(&self, slot: usize) -> Option<&LiveAnimationResource> {
         match self.animations.get(slot)?.as_ref()? {
             BoundAnimationResource::Live(resource) => Some(resource),
-            BoundAnimationResource::Host(_) => None,
+            BoundAnimationResource::Host(_) | BoundAnimationResource::Driver { .. } => None,
+        }
+    }
+    pub(crate) fn driver_animation(
+        &self,
+        slot: usize,
+    ) -> Option<crate::animation_set_store::AnimationSetKey> {
+        match self.animations.get(slot)?.as_ref()? {
+            BoundAnimationResource::Driver { key, .. } => Some(*key),
+            BoundAnimationResource::Host(_) | BoundAnimationResource::Live(_) => None,
         }
     }
     pub(crate) fn live_resource(&self, id: AnimSetId) -> Option<&LiveAnimationResource> {
@@ -730,13 +797,22 @@ impl IPolSet {
     pub fn animation(&self, slot: usize) -> Option<&AnimationResource> {
         match self.animations.get(slot)?.as_ref()? {
             BoundAnimationResource::Host(a) => Some(a),
-            BoundAnimationResource::Live(_) => None,
+            BoundAnimationResource::Live(_) | BoundAnimationResource::Driver { .. } => None,
         }
     }
     pub fn live_animation(&self, slot: usize) -> Option<&LiveAnimationResource> {
         match self.animations.get(slot)?.as_ref()? {
             BoundAnimationResource::Live(a) => Some(a),
-            BoundAnimationResource::Host(_) => None,
+            BoundAnimationResource::Host(_) | BoundAnimationResource::Driver { .. } => None,
+        }
+    }
+    pub fn driver_animation(
+        &self,
+        slot: usize,
+    ) -> Option<crate::animation_set_store::AnimationSetKey> {
+        match self.animations.get(slot)?.as_ref()? {
+            BoundAnimationResource::Driver { key, .. } => Some(*key),
+            BoundAnimationResource::Host(_) | BoundAnimationResource::Live(_) => None,
         }
     }
     pub fn animation_id(&self, slot: usize) -> Option<AnimSetId> {
@@ -962,6 +1038,34 @@ impl IPolSet {
             mode,
         )
     }
+    pub(crate) fn set_driver_animation<B: LiveControllerResourceBackend>(
+        &mut self,
+        backend: &mut B,
+        animation: Option<&DriverAnimationBinding>,
+        slot: usize,
+        weight: f32,
+        mode: i32,
+    ) -> Result<(), ControllerError<B::Error>> {
+        if self.closed {
+            return Err(ControllerError::Closed);
+        }
+        if self.poisoned {
+            return Err(ControllerError::Poisoned);
+        }
+        if !self.owns_view() {
+            return Err(ControllerError::InvalidView);
+        }
+        if slot >= 8 {
+            return Err(ControllerError::InvalidSlot);
+        }
+        self.set_animation_resolved(
+            backend,
+            animation.map(AnimationResourceRef::Driver),
+            slot,
+            weight,
+            mode,
+        )
+    }
     fn set_animation_resolved<B: LiveControllerResourceBackend>(
         &mut self,
         backend: &mut B,
@@ -1017,9 +1121,10 @@ impl IPolSet {
         } else {
             mode
         };
-        for (track_index, track) in animation.source().tracks.iter().enumerate() {
+        for track_index in 0..animation.track_count() {
+            let (track_name, track_flags) = animation.track(track_index);
             let Some((frame_index, destination)) = backend
-                .first_frame_named(&track.name)
+                .first_frame_named(track_name)
                 .map_err(ControllerError::Resource)?
             else {
                 continue;
@@ -1029,7 +1134,7 @@ impl IPolSet {
                 ControllerBinding {
                     track_index,
                     frame_index,
-                    flags: track.flags,
+                    flags: track_flags,
                 };
         }
         self.release_unused_interpolators(backend);

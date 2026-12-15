@@ -68,11 +68,15 @@ impl ModelControllerAllocation {
             test_callback: None,
         }
     }
-    /// The controller's close with the interpolator destructor's pose
-    /// release into `poses`.
-    fn close_with_poses<P: crate::animation_controller::PoseBackend>(&mut self, poses: &mut P) {
+    /// The controller's close with the interpolator destructor's pose and
+    /// animation-set releases into `poses` and `animation_sets`.
+    fn close_with_poses_and_sets<P: crate::animation_controller::PoseBackend>(
+        &mut self,
+        poses: &mut P,
+        animation_sets: &mut crate::animation_set_store::AnimationSetArena,
+    ) {
         self.controller
-            .close_with_poses(&mut ReleaseResources, poses);
+            .close_with_poses(&mut ReleaseAnimationResources { animation_sets }, poses);
     }
     pub(crate) fn storage_bytes(&self) -> Option<usize> {
         self.controller.storage_bytes()
@@ -81,9 +85,11 @@ impl ModelControllerAllocation {
 impl Drop for ModelControllerAllocation {
     fn drop(&mut self) {
         // Reached with words held only when the arena itself is dropped (an
-        // explicit close releases them first); its pose registry drops with
-        // it, so the words are discarded rather than released.
-        self.close_with_poses(&mut DroppedPoseRegistry);
+        // explicit close releases them first); its pose and animation-set
+        // registries drop with it, so the words are discarded rather than
+        // released.
+        self.controller
+            .close_with_poses(&mut ReleaseResources, &mut DroppedPoseRegistry);
     }
 }
 
@@ -192,10 +198,37 @@ impl std::fmt::Debug for TestResourceCallback {
     }
 }
 
+struct ReleaseAnimationResources<'a> {
+    animation_sets: &'a mut crate::animation_set_store::AnimationSetArena,
+}
+impl ControllerResourceBackend for ReleaseAnimationResources<'_> {
+    type Error = Infallible;
+    fn allocate_evaluator(&mut self) -> Result<EvaluatorId, Self::Error> {
+        unreachable!("close/clear never allocates")
+    }
+    fn free_evaluator(&mut self, _: EvaluatorId) {}
+    fn allocate_storage(&mut self, _: usize) -> Result<AllocationId, Self::Error> {
+        unreachable!("close/clear never allocates")
+    }
+    fn free_storage(&mut self, _: AllocationId) {}
+    fn retain_animation(&mut self, _: AnimSetId) {
+        unreachable!("close/clear never retains")
+    }
+    fn release_animation(&mut self, id: AnimSetId) {
+        if let Some(key) = crate::animation_set_store::AnimationSetKey::from_anim_set_id(id) {
+            let _ = self.animation_sets.release(key);
+        }
+    }
+    fn mark_animated(&mut self, _: FrameKey) {
+        unreachable!("close/clear never marks frames")
+    }
+}
+
 struct LiveResources<'a> {
     graph: &'a mut I3dFrameGraph,
     frames: &'a mut Vec<LoadedFrame>,
     members: &'a mut Vec<FrameKey>,
+    animation_sets: &'a mut crate::animation_set_store::AnimationSetArena,
     next_identity: &'a mut u32,
     #[cfg(test)]
     fail_evaluator_after: &'a mut Option<usize>,
@@ -237,11 +270,17 @@ impl ControllerResourceBackend for LiveResources<'_> {
         self.identity().map(AllocationId)
     }
     fn free_storage(&mut self, _: AllocationId) {}
-    fn retain_animation(&mut self, _: AnimSetId) {
+    fn retain_animation(&mut self, id: AnimSetId) {
+        if let Some(key) = crate::animation_set_store::AnimationSetKey::from_anim_set_id(id) {
+            let _ = self.animation_sets.add_ref(key);
+        }
         #[cfg(test)]
         self.event(TestResourceEvent::Retain);
     }
-    fn release_animation(&mut self, _: AnimSetId) {
+    fn release_animation(&mut self, id: AnimSetId) {
+        if let Some(key) = crate::animation_set_store::AnimationSetKey::from_anim_set_id(id) {
+            let _ = self.animation_sets.release(key);
+        }
         #[cfg(test)]
         self.event(TestResourceEvent::Release);
     }
@@ -321,6 +360,26 @@ impl ModelArena {
         self.set_original_model_animation(model, resource, 0, 1., 0, &mut HostControllerFactory)
             .map_err(|error| ModelError::AnimationBinding(format!("{error:?}")))
     }
+    /// `I3D_model::SetAnimation` (LS3DF RVA 0x337b0) for a driver-owned
+    /// `AnimationSetKey` from `anim_cache`, with [`HostControllerFactory`].
+    pub(crate) fn set_model_animation_set_host(
+        &mut self,
+        model: ModelKey,
+        set: Option<crate::animation_set_store::AnimationSetKey>,
+        index: u32,
+        weight: f32,
+        mode: i32,
+    ) -> Result<u32, ModelError> {
+        self.set_original_model_animation_set(
+            model,
+            set,
+            index,
+            weight,
+            mode,
+            &mut HostControllerFactory,
+        )
+        .map_err(|error| ModelError::AnimationBinding(format!("{error:?}")))
+    }
     /// `I3D_model::SetPose(name, pose)` (RVA 0x34210) for a game caller,
     /// with the host controller allocation of [`HostControllerFactory`]:
     /// returns the native result word (0 hit, 0x80000006 miss).
@@ -361,6 +420,10 @@ impl ModelArena {
         let Some(controller) = self.original_model_controller(source)? else {
             return Ok(());
         };
+        if let Some(key) = controller.driver_animation(0) {
+            self.set_model_animation_set_host(destination, Some(key), 0, 1., 0)?;
+            return Ok(());
+        }
         let resource = controller.live_animation(0).cloned();
         if resource.is_none() && controller.animation_id(0).is_some() {
             return Err(ModelError::UnsupportedActiveModelController(source));
@@ -368,6 +431,82 @@ impl ModelArena {
         // The native call also runs for a source controller with null slot0.
         self.bind_loaded_model_animation(destination, resource.as_ref())?;
         Ok(())
+    }
+    /// Native `I3D_model::SetAnimation` (LS3DF RVA 0x337b0) bound to a
+    /// driver-owned [`crate::animation_set_store::AnimationSetKey`] in
+    /// `self.animation_sets`: retains the new set (`AddRef`), releases any
+    /// replaced set (`Release`), reads `owner.options` when `mode == 0`, and
+    /// binds frame tracks against the model's live frames. A stale key is
+    /// refused before allocating a controller or mutating any slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_original_model_animation_set<F: ModelControllerFactory>(
+        &mut self,
+        model: ModelKey,
+        set: Option<crate::animation_set_store::AnimationSetKey>,
+        index: u32,
+        weight: f32,
+        mode: i32,
+        factory: &mut F,
+    ) -> Result<u32, ModelAnimationCallError<F::Error>> {
+        if index >= 8 {
+            return Err(ModelAnimationCallError::SlotOutsideDomain);
+        }
+        let binding = match set {
+            Some(key) => {
+                let owner = self.animation_sets.get(key).map_err(|error| {
+                    ModelError::AnimationBinding(format!("stale animation set: {error:?}"))
+                })?;
+                let id = key.to_anim_set_id().ok_or_else(|| {
+                    ModelError::AnimationBinding("animation set key overflow".into())
+                })?;
+                let tracks = owner
+                    .anims()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|anim| (anim.frame_name.clone(), anim.flags() as u16))
+                    .collect();
+                Some(crate::animation_controller::DriverAnimationBinding {
+                    key,
+                    id,
+                    default_mode: owner.options as i32,
+                    tracks,
+                })
+            }
+            None => None,
+        };
+        if !self.ensure_pose_owner(model, factory)? {
+            return Ok(ANIMATION_OUT_OF_MEMORY);
+        }
+        let mi = self.model_index(model)?;
+        let loaded = &mut self.models[mi];
+        let Some(OriginalModelController::Owned(allocation)) = &mut loaded.original_ipol_set else {
+            unreachable!("published actual owner")
+        };
+        let result = allocation.controller.set_driver_animation(
+            &mut LiveResources {
+                graph: &mut self.graph,
+                frames: &mut self.frames,
+                members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
+                next_identity: &mut allocation.next_identity,
+                #[cfg(test)]
+                fail_evaluator_after: &mut allocation.fail_evaluator_after,
+                #[cfg(test)]
+                test_callback: &mut allocation.test_callback,
+            },
+            binding.as_ref(),
+            index as usize,
+            weight,
+            mode,
+        );
+        match result {
+            Ok(()) => Ok(0),
+            #[cfg(test)]
+            Err(ControllerError::Resource(
+                ModelAnimationResourceError::NativeEvaluatorAllocation,
+            )) => Ok(ANIMATION_OUT_OF_MEMORY),
+            Err(error) => Err(ModelAnimationCallError::Controller(error)),
+        }
     }
     /// Native successful/delegate HRESULT, or host/required-boundary failure.
     /// No evaluator Tick occurs here. Even source=None lazily creates an owner.
@@ -431,6 +570,7 @@ impl ModelArena {
                 graph: &mut self.graph,
                 frames: &mut self.frames,
                 members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
                 next_identity: &mut allocation.next_identity,
                 #[cfg(test)]
                 fail_evaluator_after: &mut allocation.fail_evaluator_after,
@@ -564,6 +704,7 @@ impl ModelArena {
                 graph: &mut self.graph,
                 frames: &mut self.frames,
                 members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
                 next_identity: &mut allocation.next_identity,
                 #[cfg(test)]
                 fail_evaluator_after: &mut allocation.fail_evaluator_after,
@@ -610,6 +751,7 @@ impl ModelArena {
                 graph: &mut self.graph,
                 frames: &mut self.frames,
                 members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
                 next_identity: &mut allocation.next_identity,
                 #[cfg(test)]
                 fail_evaluator_after: &mut allocation.fail_evaluator_after,
@@ -658,6 +800,7 @@ impl ModelArena {
                 graph: &mut self.graph,
                 frames: &mut self.frames,
                 members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
                 next_identity: &mut allocation.next_identity,
                 #[cfg(test)]
                 fail_evaluator_after: &mut allocation.fail_evaluator_after,
@@ -740,6 +883,7 @@ impl ModelArena {
                 graph: &mut self.graph,
                 frames: &mut self.frames,
                 members: &mut loaded.frames,
+                animation_sets: &mut self.animation_sets,
                 next_identity: &mut allocation.next_identity,
                 #[cfg(test)]
                 fail_evaluator_after: &mut allocation.fail_evaluator_after,
@@ -811,7 +955,7 @@ impl ModelArena {
                 return Err(ModelError::UnsupportedActiveModelController(model))
             }
             Some(OriginalModelController::Owned(allocation)) => {
-                allocation.close_with_poses(&mut self.poses)
+                allocation.close_with_poses_and_sets(&mut self.poses, &mut self.animation_sets)
             }
         }
         // Destruction completed while the owner remained published.
@@ -822,14 +966,36 @@ impl ModelArena {
         let mi = self.model_index(model)?;
         match &mut self.models[mi].original_ipol_set {
             None => {}
-            Some(OriginalModelController::Owned(allocation)) => allocation
-                .controller
-                .clear_with_poses(&mut ReleaseResources, &mut self.poses),
+            Some(OriginalModelController::Owned(allocation)) => {
+                allocation.controller.clear_with_poses(
+                    &mut ReleaseAnimationResources {
+                        animation_sets: &mut self.animation_sets,
+                    },
+                    &mut self.poses,
+                )
+            }
             Some(OriginalModelController::External(_)) => {
                 return Err(ModelError::UnsupportedActiveModelController(model))
             }
         }
         Ok(())
+    }
+    /// Driver-heap view of `I3D_model::GetAnimationSet` (LS3DF RVA 0x33860):
+    /// returns the [`crate::animation_set_store::AnimationSetKey`] bound in
+    /// `index`, or `None` when `index >= 8`, no controller exists, or the slot
+    /// does not hold a driver animation set.
+    pub fn original_model_driver_animation_set(
+        &self,
+        model: ModelKey,
+        index: u32,
+    ) -> Result<Option<crate::animation_set_store::AnimationSetKey>, ModelError> {
+        self.model(model)?;
+        if index >= 8 {
+            return Ok(None);
+        }
+        Ok(self
+            .original_model_controller(model)?
+            .and_then(|controller| controller.driver_animation(index as usize)))
     }
     pub fn start_original_model_animation(
         &mut self,
@@ -996,6 +1162,7 @@ impl LiveModelTickOwner for OwnedModelTick<'_> {
         let mut backend = OwnedInterpolatorTick {
             view,
             graph: &mut self.arena.graph,
+            animation_sets: &self.arena.animation_sets,
             failure: None,
             pose_written: false,
         };
@@ -1020,6 +1187,7 @@ impl LiveModelTickOwner for OwnedModelTick<'_> {
 struct OwnedInterpolatorTick<'a> {
     view: ControllerEvaluationView<'a>,
     graph: &'a mut I3dFrameGraph,
+    animation_sets: &'a crate::animation_set_store::AnimationSetArena,
     failure: Option<ModelAnimationTickError>,
     pose_written: bool,
 }
@@ -1077,64 +1245,125 @@ impl OwnedInterpolatorTick<'_> {
                     ));
                 }
                 contributor = Some(slot_index);
-                let resource = self.view.live_animation(slot_index).ok_or(
-                    ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
-                        slot: slot_index,
-                    }),
-                )?;
-                let track = resource
-                    .source()
-                    .tracks
-                    .get(binding.track_index)
-                    .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
                 let time = u32::try_from(slot.current)
                     .map_err(|_| Self::unsupported(id, slot_index, "negative evaluator time"))?;
-                if channel == 2 {
-                    position = Some(
-                        track
-                            .position
-                            .as_ref()
-                            .ok_or_else(|| {
-                                Self::unsupported(id, slot_index, "position channel unavailable")
-                            })?
-                            .sample_position_channel(time)
-                            .map_err(|error| ModelAnimationTickError::Sampling {
-                                evaluator: id,
-                                slot: slot_index,
-                                message: error.to_string(),
-                            })?,
-                    );
-                } else if channel == 4 {
-                    rotation = Some(
-                        sample_rotation_channel(
-                            track.rotation.as_ref().ok_or_else(|| {
-                                Self::unsupported(id, slot_index, "rotation channel unavailable")
-                            })?,
-                            time,
-                        )
-                        .map_err(|error| {
-                            ModelAnimationTickError::Sampling {
+                if let Some(key) = self.view.driver_animation(slot_index) {
+                    let owner = self.animation_sets.get(key).map_err(|_| {
+                        ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                            slot: slot_index,
+                        })
+                    })?;
+                    let anim = owner
+                        .anims()
+                        .and_then(|anims| anims.get(binding.track_index))
+                        .ok_or_else(|| {
+                            Self::unsupported(id, slot_index, "bound track unavailable")
+                        })?;
+                    if channel == 2 {
+                        let (times, values) = anim.position_keys().ok_or_else(|| {
+                            Self::unsupported(id, slot_index, "position channel unavailable")
+                        })?;
+                        position = Some(
+                            lhr_assets::animation::sample_position_keys(times, &values, time)
+                                .map_err(|error| ModelAnimationTickError::Sampling {
+                                    evaluator: id,
+                                    slot: slot_index,
+                                    message: error.to_string(),
+                                })?,
+                        );
+                    } else if channel == 4 {
+                        let (times, values) = anim.rotation_keys().ok_or_else(|| {
+                            Self::unsupported(id, slot_index, "rotation channel unavailable")
+                        })?;
+                        rotation = Some(
+                            crate::rotation_animation::sample_rotation_keys(times, &values, time)
+                                .map_err(|error| ModelAnimationTickError::Sampling {
                                 evaluator: id,
                                 slot: slot_index,
                                 message: format!("{error:?}"),
-                            }
-                        })?,
-                    );
-                } else {
-                    scale = Some(
-                        track
-                            .scale
-                            .as_ref()
-                            .ok_or_else(|| {
-                                Self::unsupported(id, slot_index, "scale channel unavailable")
-                            })?
-                            .sample_scale_channel(time)
-                            .map_err(|error| ModelAnimationTickError::Sampling {
-                                evaluator: id,
-                                slot: slot_index,
-                                message: error.to_string(),
                             })?,
-                    );
+                        );
+                    } else {
+                        let (times, values) = anim.scale_keys().ok_or_else(|| {
+                            Self::unsupported(id, slot_index, "scale channel unavailable")
+                        })?;
+                        scale = Some(
+                            lhr_assets::animation::sample_scale_keys(times, &values, time)
+                                .map_err(|error| ModelAnimationTickError::Sampling {
+                                    evaluator: id,
+                                    slot: slot_index,
+                                    message: error.to_string(),
+                                })?,
+                        );
+                    }
+                } else {
+                    let resource = self.view.live_animation(slot_index).ok_or(
+                        ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                            slot: slot_index,
+                        }),
+                    )?;
+                    let track = resource
+                        .source()
+                        .tracks
+                        .get(binding.track_index)
+                        .ok_or_else(|| {
+                            Self::unsupported(id, slot_index, "bound track unavailable")
+                        })?;
+                    if channel == 2 {
+                        position = Some(
+                            track
+                                .position
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Self::unsupported(
+                                        id,
+                                        slot_index,
+                                        "position channel unavailable",
+                                    )
+                                })?
+                                .sample_position_channel(time)
+                                .map_err(|error| ModelAnimationTickError::Sampling {
+                                    evaluator: id,
+                                    slot: slot_index,
+                                    message: error.to_string(),
+                                })?,
+                        );
+                    } else if channel == 4 {
+                        rotation = Some(
+                            sample_rotation_channel(
+                                track.rotation.as_ref().ok_or_else(|| {
+                                    Self::unsupported(
+                                        id,
+                                        slot_index,
+                                        "rotation channel unavailable",
+                                    )
+                                })?,
+                                time,
+                            )
+                            .map_err(|error| {
+                                ModelAnimationTickError::Sampling {
+                                    evaluator: id,
+                                    slot: slot_index,
+                                    message: format!("{error:?}"),
+                                }
+                            })?,
+                        );
+                    } else {
+                        scale = Some(
+                            track
+                                .scale
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Self::unsupported(id, slot_index, "scale channel unavailable")
+                                })?
+                                .sample_scale_channel(time)
+                                .map_err(|error| ModelAnimationTickError::Sampling {
+                                    evaluator: id,
+                                    slot: slot_index,
+                                    message: error.to_string(),
+                                })?,
+                        );
+                    }
                 }
             }
         }
@@ -1234,6 +1463,13 @@ impl InterpolatorBackend for OwnedInterpolatorTick<'_> {
         Err(TickError::MissingFrame(frame))
     }
     fn duration(&mut self, _: &mut InterpolatorSet, id: AnimSetId) -> Result<i32, TickError> {
+        if let Some(key) = crate::animation_set_store::AnimationSetKey::from_anim_set_id(id) {
+            return self
+                .animation_sets
+                .get(key)
+                .map(|owner| owner.end_time_ms())
+                .map_err(|_| TickError::MissingDuration(id));
+        }
         // end_frame is u16 and duration=end_frame*40, so this conversion is exact.
         self.view
             .live_resource(id)
@@ -1299,6 +1535,7 @@ impl LiveModelTimesOwner for OwnedModelTick<'_> {
         let mut backend = OwnedInterpolatorTick {
             view,
             graph: &mut self.arena.graph,
+            animation_sets: &self.arena.animation_sets,
             failure: None,
             pose_written: false,
         };
@@ -2659,6 +2896,177 @@ mod tests {
         assert_eq!(controller.state().slots[0].current, 0);
         arena.close(model).unwrap();
         arena.release(model.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn driver_animation_set_binds_retains_ticks_samples_and_releases_on_close() {
+        use crate::animation_set_keys::{
+            AnimationSetData, FrameAnim, ANIMF_POS, ANIMF_ROT, ANIMF_SCALE,
+        };
+        let mut arena = ModelArena::default();
+        let (model, frames) = load(&mut arena, parsed(&[b"boneA"]));
+        let bone = frames[0];
+
+        // Build a native word image with ROT (1 key), POS (2 keys), SCALE (1 key).
+        let push_f32 = |words: &mut Vec<u16>, v: f32| {
+            let bits = v.to_bits();
+            words.push((bits & 0xffff) as u16);
+            words.push((bits >> 16) as u16);
+        };
+        let mut keys_words = vec![(ANIMF_ROT | ANIMF_POS | ANIMF_SCALE) as u16, 0];
+        // ROT: n=1 (odd -> no pad), time=0, quat WXYZ = [1, 0, 0, 0]
+        keys_words.push(1);
+        keys_words.push(0);
+        for v in [1.0f32, 0.0, 0.0, 0.0] {
+            push_f32(&mut keys_words, v);
+        }
+        // POS: n=2 (even -> 1 pad word), times=[0, 10], values=[[1,2,3], [5,6,7]]
+        keys_words.push(2);
+        keys_words.push(0);
+        keys_words.push(10);
+        keys_words.push(0);
+        for v in [1.0f32, 2.0, 3.0, 5.0, 6.0, 7.0] {
+            push_f32(&mut keys_words, v);
+        }
+        // SCALE: n=1 (odd -> no pad), time=0, value=[2, 2, 2]
+        keys_words.push(1);
+        keys_words.push(0);
+        for v in [2.0f32, 2.0, 2.0] {
+            push_f32(&mut keys_words, v);
+        }
+
+        let set_key = arena.animation_sets_mut().create();
+        {
+            let owner = arena.animation_sets_mut().get_mut(set_key).unwrap();
+            owner.set_options(2);
+            owner.data = Some(AnimationSetData {
+                num_anims: 1,
+                end_time: 10,
+                anims: vec![FrameAnim {
+                    frame_name: b"boneA".to_vec(),
+                    keys_words,
+                    guard_lo: 0,
+                    guard_hi: 0,
+                }],
+            });
+        }
+        assert_eq!(arena.animation_sets().ref_count(set_key), Ok(1));
+
+        // Bind to slot 0: refcount increments to 2 and mode reads owner.options (2).
+        let mut factory = Factory::default();
+        assert_eq!(
+            arena
+                .set_original_model_animation_set(model, Some(set_key), 0, 1.0, 0, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.animation_sets().ref_count(set_key), Ok(2));
+        assert_eq!(
+            arena.original_model_driver_animation_set(model, 0).unwrap(),
+            Some(set_key)
+        );
+        assert_eq!(arena.original_model_animation_options(model, 0).unwrap(), 2);
+
+        // Tick(0) samples t=0 -> pos=[1,2,3], scale=[2,2,2].
+        assert!(arena.tick_original_model_animation(model, 0).unwrap());
+        assert_eq!(arena.frame_local_position(bone).unwrap(), [1.0, 2.0, 3.0]);
+        assert_eq!(arena.state(bone).unwrap().scale, [2.0, 2.0, 2.0]);
+
+        // Tick(200 ms = frame 5) -> halfway between [1,2,3] and [5,6,7] = [3,4,5].
+        assert!(arena.tick_original_model_animation(model, 200).unwrap());
+        assert_eq!(arena.frame_local_position(bone).unwrap(), [3.0, 4.0, 5.0]);
+        // frame_local_matrix refreshes row-major local matrix with translation in row 3.
+        let mat = arena.frame_local_matrix(bone).unwrap();
+        assert_eq!(mat[3], [3.0, 4.0, 5.0, 1.0]);
+        assert_eq!((mat[0][0], mat[1][1], mat[2][2]), (2.0, 2.0, 2.0));
+
+        // Same-set re-bind on slot 0: refcount unchanged (2), reads updated owner.options (1).
+        arena
+            .animation_sets_mut()
+            .get_mut(set_key)
+            .unwrap()
+            .set_options(1);
+        assert_eq!(
+            arena
+                .set_original_model_animation_set(model, Some(set_key), 0, 1.0, 0, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.animation_sets().ref_count(set_key), Ok(2));
+        assert_eq!(arena.original_model_animation_options(model, 0).unwrap(), 1);
+
+        // Replace slot 0 with a second driver set B: releases set A (2 -> 1), retains B (1 -> 2).
+        let set_b = arena.animation_sets_mut().create();
+        assert_eq!(
+            arena
+                .set_original_model_animation_set(model, Some(set_b), 0, 1.0, 0, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.animation_sets().ref_count(set_key), Ok(1));
+        assert_eq!(arena.animation_sets().ref_count(set_b), Ok(2));
+        assert_eq!(
+            arena.original_model_driver_animation_set(model, 0).unwrap(),
+            Some(set_b)
+        );
+
+        // duplicate_cache_animation clones slot 0 driver set B onto a second model (refcount 2 -> 3).
+        let (dup_model, _) = load(&mut arena, parsed(&[b"boneA"]));
+        arena.duplicate_cache_animation(dup_model, model).unwrap();
+        assert_eq!(arena.animation_sets().ref_count(set_b), Ok(3));
+        assert_eq!(
+            arena
+                .original_model_driver_animation_set(dup_model, 0)
+                .unwrap(),
+            Some(set_b)
+        );
+        // clear_original_model_animation releases dup_model's reference (3 -> 2).
+        arena.clear_original_model_animation(dup_model).unwrap();
+        assert_eq!(arena.animation_sets().ref_count(set_b), Ok(2));
+        assert_eq!(
+            arena
+                .original_model_driver_animation_set(dup_model, 0)
+                .unwrap(),
+            None
+        );
+        arena.close(dup_model).unwrap();
+        arena.release(dup_model.root()).unwrap();
+
+        // Clearing slot 0 with None releases set B (2 -> 1).
+        assert_eq!(
+            arena
+                .set_original_model_animation_set(model, None, 0, 1.0, 0, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.animation_sets().ref_count(set_b), Ok(1));
+        assert_eq!(arena.animation_sets_mut().release(set_b), Ok(0));
+
+        // Re-bind set_key, release caller ref so model's IPolSet is sole owner, then close model.
+        assert_eq!(
+            arena
+                .set_original_model_animation_set(model, Some(set_key), 0, 1.0, 0, &mut factory)
+                .unwrap(),
+            0
+        );
+        assert_eq!(arena.animation_sets_mut().release(set_key), Ok(1));
+        assert_eq!(arena.animation_sets().live_count(), 1);
+
+        // Close model: releases IPolSet's reference -> set drops to 0 and is freed!
+        arena.close(model).unwrap();
+        arena.release(model.root()).unwrap();
+        assert_eq!(arena.animation_sets().live_count(), 0);
+        assert_eq!(arena.live_frame_count(), 0);
+
+        // Stale key is refused before creating a controller on a fresh model.
+        let (model2, _) = load(&mut arena, parsed(&[b"boneA"]));
+        assert!(arena
+            .set_original_model_animation_set(model2, Some(set_key), 0, 1.0, 0, &mut factory)
+            .is_err());
+        assert!(arena.original_model_controller(model2).unwrap().is_none());
+        arena.close(model2).unwrap();
+        arena.release(model2.root()).unwrap();
         assert_eq!(arena.live_frame_count(), 0);
     }
 }

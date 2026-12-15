@@ -41,6 +41,141 @@ pub struct FrameAnim {
     pub guard_lo: u32,
     pub guard_hi: u32,
 }
+
+impl FrameAnim {
+    /// Low 32-bit channel flags dword (`ANIMF_POS`, `ANIMF_ROT`, `ANIMF_SCALE`,
+    /// `ANIMF_NOTE`, `ANIMF_NOTE_STRING`) at word 0 of `keys_words`.
+    pub fn flags(&self) -> u32 {
+        flags_of(&self.keys_words).unwrap_or(0)
+    }
+
+    /// Native rotation track `(times_u16, wxyz_values)` decoded directly from
+    /// `keys_words` (matching `GetRotKey` RVA `0x4b30` / `I3D_IPolSet::SetAnimation`
+    /// RVA `0x1e6f0`). Returns `None` if `ANIMF_ROT` is absent, key count is 0,
+    /// or `keys_words` is truncated.
+    pub fn rotation_keys(&self) -> Option<(&[u16], Vec<[f32; 4]>)> {
+        let keys = &self.keys_words;
+        if (self.flags() & ANIMF_ROT) == 0 {
+            return None;
+        }
+        let n = usize::from(*keys.get(2)?);
+        if n == 0 {
+            return None;
+        }
+        let times = keys.get(3..3 + n)?;
+        let mut v = 3 + n;
+        if n.is_multiple_of(2) {
+            v += 1;
+        }
+        let end = v.checked_add(n.checked_mul(8)?)?;
+        if end > keys.len() {
+            return None;
+        }
+        let mut values = Vec::with_capacity(n);
+        for key in 0..n {
+            let base = v + key * 8;
+            values.push([
+                f32::from_bits(read_u32_le(keys, base)?),
+                f32::from_bits(read_u32_le(keys, base + 2)?),
+                f32::from_bits(read_u32_le(keys, base + 4)?),
+                f32::from_bits(read_u32_le(keys, base + 6)?),
+            ]);
+        }
+        Some((times, values))
+    }
+
+    /// Native position track `(times_u16, xyz_values)` decoded directly from
+    /// `keys_words` (matching `GetPosKey` RVA `0x4c50` / `I3D_IPolSet::SetAnimation`
+    /// RVA `0x1e71c`). Returns `None` if `ANIMF_POS` is absent, key count is 0,
+    /// or `keys_words` is truncated.
+    pub fn position_keys(&self) -> Option<(&[u16], Vec<[f32; 3]>)> {
+        let keys = &self.keys_words;
+        let flags = self.flags();
+        if (flags & ANIMF_POS) == 0 {
+            return None;
+        }
+        let mut pos = 2usize;
+        if (flags & ANIMF_ROT) != 0 {
+            pos = skip_counted_track(pos, keys, ANIM_ROT_KEY_WORDS)?;
+        }
+        decode_vector_track(keys, pos)
+    }
+
+    /// Bounds-checked first position key `[x, y, z]` (`key = 0`) decoded
+    /// directly from `keys_words` without allocating. Returns `None` when
+    /// `ANIMF_POS` is absent, key count is 0, or `keys_words` is truncated.
+    pub fn first_position_key(&self) -> Option<[f32; 3]> {
+        let keys = &self.keys_words;
+        let flags = self.flags();
+        if (flags & ANIMF_POS) == 0 {
+            return None;
+        }
+        let mut pos = 2usize;
+        if (flags & ANIMF_ROT) != 0 {
+            pos = skip_counted_track(pos, keys, ANIM_ROT_KEY_WORDS)?;
+        }
+        let n = usize::from(*keys.get(pos)?);
+        if n == 0 {
+            return None;
+        }
+        keys.get(pos + 1)?;
+        let mut v = pos + 1 + n;
+        if n.is_multiple_of(2) {
+            v += 1;
+        }
+        Some([
+            f32::from_bits(read_u32_le(keys, v)?),
+            f32::from_bits(read_u32_le(keys, v + 2)?),
+            f32::from_bits(read_u32_le(keys, v + 4)?),
+        ])
+    }
+
+    /// Native scale track `(times_u16, xyz_values)` decoded directly from
+    /// `keys_words` (matching `GetSclKey` RVA `0x4db0` / `I3D_IPolSet::SetAnimation`
+    /// RVA `0x1e750`). Returns `None` if `ANIMF_SCALE` is absent, key count is 0,
+    /// or `keys_words` is truncated.
+    pub fn scale_keys(&self) -> Option<(&[u16], Vec<[f32; 3]>)> {
+        let keys = &self.keys_words;
+        let flags = self.flags();
+        if (flags & ANIMF_SCALE) == 0 {
+            return None;
+        }
+        let mut pos = 2usize;
+        if (flags & ANIMF_ROT) != 0 {
+            pos = skip_counted_track(pos, keys, ANIM_ROT_KEY_WORDS)?;
+        }
+        if (flags & ANIMF_POS) != 0 {
+            pos = skip_counted_track(pos, keys, ANIM_VECTOR_KEY_WORDS)?;
+        }
+        decode_vector_track(keys, pos)
+    }
+}
+
+fn decode_vector_track(keys: &[u16], pos: usize) -> Option<(&[u16], Vec<[f32; 3]>)> {
+    let n = usize::from(*keys.get(pos)?);
+    if n == 0 {
+        return None;
+    }
+    let times = keys.get(pos + 1..pos + 1 + n)?;
+    let mut v = pos + 1 + n;
+    if n.is_multiple_of(2) {
+        v += 1;
+    }
+    let end = v.checked_add(n.checked_mul(6)?)?;
+    if end > keys.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(n);
+    for key in 0..n {
+        let base = v + key * 6;
+        values.push([
+            f32::from_bits(read_u32_le(keys, base)?),
+            f32::from_bits(read_u32_le(keys, base + 2)?),
+            f32::from_bits(read_u32_le(keys, base + 4)?),
+        ]);
+    }
+    Some((times, values))
+}
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct AnimationSetData {
     pub num_anims: u16,
@@ -930,5 +1065,75 @@ mod driver_factory_pinning {
         c.options = 0;
         assert_eq!(a.options, ANIM_ONCE);
         assert_eq!(b.options, ANIM_ONCE);
+    }
+
+    #[test]
+    fn frame_anim_channel_decoders_handle_combined_tracks_padding_zero_and_truncation() {
+        let push_f32 = |words: &mut Vec<u16>, v: f32| {
+            let bits = v.to_bits();
+            words.push((bits & 0xffff) as u16);
+            words.push((bits >> 16) as u16);
+        };
+        // Combined ROT (even count 2 -> pad word), POS (odd count 1 -> no pad),
+        // SCALE (even count 2 -> pad word).
+        let mut words = vec![(ANIMF_ROT | ANIMF_POS | ANIMF_SCALE) as u16, 0];
+        // ROT n=2
+        words.extend_from_slice(&[2, 0, 10, 0xbeef]);
+        for v in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            push_f32(&mut words, v);
+        }
+        // POS n=1
+        words.extend_from_slice(&[1, 5]);
+        for v in [-1.5f32, 2.25, 3.5] {
+            push_f32(&mut words, v);
+        }
+        // SCALE n=2
+        words.extend_from_slice(&[2, 0, 4, 0xcafe]);
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            push_f32(&mut words, v);
+        }
+
+        let anim = FrameAnim {
+            frame_name: b"joint".to_vec(),
+            keys_words: words.clone(),
+            guard_lo: 0,
+            guard_hi: 0,
+        };
+        assert_eq!(anim.flags(), ANIMF_ROT | ANIMF_POS | ANIMF_SCALE);
+        let (rt, rv) = anim.rotation_keys().unwrap();
+        assert_eq!(rt, &[0, 10]);
+        assert_eq!(rv, vec![[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]);
+        let (pt, pv) = anim.position_keys().unwrap();
+        assert_eq!(pt, &[5]);
+        assert_eq!(pv, vec![[-1.5, 2.25, 3.5]]);
+        assert_eq!(anim.first_position_key(), Some([-1.5, 2.25, 3.5]));
+        let (st, sv) = anim.scale_keys().unwrap();
+        assert_eq!(st, &[0, 4]);
+        assert_eq!(sv, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+
+        // Every strict truncation of SCALE returns None without panicking.
+        for len in 0..words.len() {
+            let trunc = FrameAnim {
+                frame_name: b"joint".to_vec(),
+                keys_words: words[..len].to_vec(),
+                guard_lo: 0,
+                guard_hi: 0,
+            };
+            assert!(trunc.scale_keys().is_none(), "len={len}");
+        }
+
+        // n == 0 returns None for every channel.
+        for flag in [ANIMF_ROT, ANIMF_POS, ANIMF_SCALE] {
+            let empty = FrameAnim {
+                frame_name: b"empty".to_vec(),
+                keys_words: vec![flag as u16, 0, 0],
+                guard_lo: 0,
+                guard_hi: 0,
+            };
+            assert!(empty.rotation_keys().is_none());
+            assert!(empty.position_keys().is_none());
+            assert!(empty.first_position_key().is_none());
+            assert!(empty.scale_keys().is_none());
+        }
     }
 }

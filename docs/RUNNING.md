@@ -380,6 +380,23 @@ attendant's hose and annotates `C_pumper×3@42 [first unowned: hose
 SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)]`,
 matching `pumper_census`. Terminal disposal leaves no owner, with the same 25
 Open loading presents, 1 Init scene present and 2 Init loading presents.
+A second December 15, 2026 rerun bridges driver-owned `AnimationSetKey` sets
+directly onto `ModelArena` (`SetAnimation` LS3DF `0x337b0`, `GetAnimationSet`
+`0x33860`, `Tick` sampling directly from the native word image with real
+`AddRef`/`Release` through `AnimationSetArena` and full release on model
+`Clear`/`Close`) and ports `C_animations_machine_de_luxe::SetAnim` (GAME
+`0x40e950`, replacing the stub), `C_pumper::SetAnim` (`0x47f8e0`), and
+`C_pumper::GetAnimName` (`0x480f40`). Both `HoseAnimation` and
+`MachineSetAnim` leave `C_pumper`'s blocker list; the `ActorsGameInit`
+preflight now annotates `C_pumper×3@42 [first unowned: InitSounds GAME
+0x480e20 (no session sound table for ConstructSound 0x55f820)]` (matching
+`pumper_census`, which leaves only `Sounds` and `Ground`). On Freeride the
+read-only scratch census decodes and samples every channel at `t = 0` for all
+three original animations: `pumpar hadice.i3d`[575] (`end_ms=22880`,
+`t0=Ok(16)`), `breath01a.i3d`[0] (`end_ms=5240`, `t0=Ok(21)`), and
+`pumpar.i3d`[574] (`end_ms=22920`, `t0=Ok(21)`, `notify` `6800..15200`,
+`pump_time=8400` ms). Terminal disposal leaves no owner, with the same 25 Open
+loading presents, 1 Init scene present and 2 Init loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -486,6 +503,16 @@ removed from each attendant's blocker list), while resolving `pumpar
 hadice.i3d`[575] (`end_ms=22880`) and `pumpar.i3d`[574] (`end_ms=22920`,
 `notify` notes `6800..15200`, predicted `pump_time=8400` ms) in a scratch
 set. Terminal disposal leaves no owner.
+A second December 15, 2026 rerun with driver `AnimationSetKey` -> `ModelArena`
+(`SetAnimation`/`Tick`) and `C_animations_machine_de_luxe::SetAnim` (`0x40e950`)
+/ `C_pumper::SetAnim` (`0x47f8e0`) / `C_pumper::GetAnimName` (`0x480f40`)
+advances `C_pumper`'s preflight annotation to `C_pumper×3@41 [first unowned:
+InitSounds GAME 0x480e20 (no session sound table for ConstructSound
+0x55f820)]` (matching `pumper_census`), and confirms all three original `.5ds`
+sets decode and sample cleanly at `t = 0`: `pumpar hadice.i3d`[575]
+(`end_ms=22880`, `t0=Ok(16)`), `breath01a.i3d`[0] (`end_ms=5240`,
+`t0=Ok(21)`), and `pumpar.i3d`[574] (`end_ms=22920`, `t0=Ok(21)`, `notify`
+`6800..15200`, `pump_time=8400` ms). Terminal disposal leaves no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

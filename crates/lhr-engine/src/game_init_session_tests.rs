@@ -4825,7 +4825,7 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
     stage_track_slots(&mut session);
     session.game_inline_mut().seed_random(4242);
     let random = session.game_state().random_state();
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_animations_machine_de_luxe::SetAnim GAME 0x40e950 (stub)]; owned C_detector\u{d7}1@1";
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)]; owned C_detector\u{d7}1@1";
     let counts = session.owned_counts().unwrap();
     for _ in 0..2 {
         let (result, presents) = presented_actors_game_init(&mut session);
@@ -4862,22 +4862,21 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
         ))
     );
     assert!(!entry.pump_frame && !entry.camera_frame && !entry.pumpa_pumpa);
-    // A hose that is not a model is skipped, so its animation is not reached.
+    // Hose animation and C_animations_machine_de_luxe::SetAnim are now owned,
+    // leaving Sounds and Ground.
     assert_eq!(
         entry.blockers,
-        [
-            PumperGameInitBlocker::MachineSetAnim,
-            PumperGameInitBlocker::Sounds,
-            PumperGameInitBlocker::Ground,
-        ]
+        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
     );
-    assert_eq!(census.anims.len(), 2);
+    assert_eq!(census.anims.len(), 3);
     assert_eq!(census.anims[0].as_ref().unwrap().name, b"pumpar hadice.i3d");
     assert_eq!(census.anims[0].as_ref().unwrap().index, 575);
-    assert_eq!(census.anims[1].as_ref().unwrap().name, b"pumpar.i3d");
-    assert_eq!(census.anims[1].as_ref().unwrap().index, 574);
+    assert_eq!(census.anims[1].as_ref().unwrap().name, b"breath01a.i3d");
+    assert_eq!(census.anims[1].as_ref().unwrap().index, 0);
+    assert_eq!(census.anims[2].as_ref().unwrap().name, b"pumpar.i3d");
+    assert_eq!(census.anims[2].as_ref().unwrap().index, 574);
     assert_eq!(
-        census.anims[1].as_ref().unwrap().pump_notes,
+        census.anims[2].as_ref().unwrap().pump_notes,
         Some((0, 0, 1000))
     );
     // The fixture loads no web: GameInit would read nodes[-1].
@@ -4987,7 +4986,7 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     let census = session.pumper_census().unwrap();
     assert_eq!(census.entries.len(), 4);
 
-    // 1. Non-zero id=2, FRAME_MODEL hose (includes HoseAnimation blocker), valid home+next via u16 truncation.
+    // 1. Non-zero id=2, FRAME_MODEL hose, valid home+next via u16 truncation.
     let e0 = &census.entries[0];
     assert_eq!(e0.id, 2);
     assert_eq!(e0.scene_cigarettes, [true; 4]);
@@ -5005,19 +5004,17 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     assert_eq!(e0.pump_node, Some(1));
     assert_eq!(
         e0.blockers,
-        [
-            PumperGameInitBlocker::HoseAnimation,
-            PumperGameInitBlocker::MachineSetAnim,
-            PumperGameInitBlocker::Sounds,
-            PumperGameInitBlocker::Ground,
-        ]
+        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
     );
     assert_eq!(e0.refusal, None);
 
-    // 2. Absent hose (no HoseAnimation blocker), 0 connections (next == None), no refusal.
+    // 2. Absent hose, 0 connections (next == None), no refusal.
     let e1 = &census.entries[1];
     assert_eq!(e1.hose, Some(PumperHose::Absent));
-    assert!(!e1.blockers.contains(&PumperGameInitBlocker::HoseAnimation));
+    assert_eq!(
+        e1.blockers,
+        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
+    );
     assert_eq!(
         e1.home_node,
         Ok(PumperHomeNode {
@@ -5125,9 +5122,22 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
         out
     };
     let fixture = Fixture::new();
+    let push_f32 = |words: &mut Vec<u16>, v: f32| {
+        let bits = v.to_bits();
+        words.push((bits & 0xffff) as u16);
+        words.push((bits >> 16) as u16);
+    };
+    let mut pos_keys = vec![crate::animation_set_keys::ANIMF_POS as u16, 0, 1, 0];
+    for v in [3.0f32, 4.0, 5.0] {
+        push_f32(&mut pos_keys, v);
+    }
     fixture.write(
         "anims/pumpar hadice.5ds",
-        &five_ds(50, &[(b"base", &[0, 0])]),
+        &five_ds(50, &[(b"base", &pos_keys)]),
+    );
+    fixture.write(
+        "anims/breath01a.5ds",
+        &five_ds(25, &[(b"spine", &pos_keys)]),
     );
     // notify notes: 0x2a at tick 10 (400 ms), 0x2b at tick 60 (2400 ms) -> pump_time 2000 ms.
     let notify_keys = [ANIMF_NOTE as u16, 0, 2, 10, 60, 0x2a, 0x2b];
@@ -5149,8 +5159,8 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     arena.graph.link_to(hose, Some(primary)).unwrap();
     assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
 
-    // Preflight names HoseAnimation first, matching pumper_census.
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: hose SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)]; owned none";
+    // Preflight names Sounds first (HoseAnimation & MachineSetAnim are now owned).
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)]; owned none";
     let (result, presents) = presented_actors_game_init(&mut session);
     assert_eq!(result, Err(expected.to_string()));
     assert_eq!(presents, 0);
@@ -5161,36 +5171,111 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     // Scratch loads have zero side effects on arena, caches, or host pump counts.
     assert_eq!(session.owned_counts().unwrap(), counts_before);
     assert_eq!(session.host_message_pump().counts(), pumps_before);
-    assert_eq!(census.anims.len(), 2);
+    assert_eq!(census.anims.len(), 3);
     let hose_pred = census.anims[0].as_ref().unwrap();
     assert_eq!(
         (
             hose_pred.index,
             hose_pred.name,
             hose_pred.end_time_ms,
+            hose_pred.t0_channels.as_ref(),
             hose_pred.pump_notes
         ),
-        (575, b"pumpar hadice.i3d".as_slice(), Some(2000), None)
+        (
+            575,
+            b"pumpar hadice.i3d".as_slice(),
+            Some(2000),
+            Some(&Ok(1)),
+            None
+        )
     );
-    let pump_pred = census.anims[1].as_ref().unwrap();
+    let breath_pred = census.anims[1].as_ref().unwrap();
+    assert_eq!(
+        (
+            breath_pred.index,
+            breath_pred.name,
+            breath_pred.end_time_ms,
+            breath_pred.t0_channels.as_ref(),
+            breath_pred.pump_notes
+        ),
+        (
+            0,
+            b"breath01a.i3d".as_slice(),
+            Some(1000),
+            Some(&Ok(1)),
+            None
+        )
+    );
+    let pump_pred = census.anims[2].as_ref().unwrap();
     assert_eq!(
         (
             pump_pred.index,
             pump_pred.name,
             pump_pred.end_time_ms,
+            pump_pred.t0_channels.as_ref(),
             pump_pred.pump_notes
         ),
         (
             574,
             b"pumpar.i3d".as_slice(),
             Some(3000),
+            Some(&Ok(0)),
             Some((400, 2400, 2000))
         )
     );
 
+    // Exercise live hose anim_cache.Create -> SetAnimation -> Tick(0) -> Release,
+    // and live C_pumper::SetAnim -> C_animations_machine_de_luxe::SetAnim ->
+    // anim_cache.Create("breath01a.i3d") -> SetAnimation -> Tick(0) -> SetAnimTime(0, 0) -> Release,
+    // then verify terminal disposal leaves zero leaked animation_sets or owners!
+    let hose_model = crate::model_loading::ModelKey(hose);
+    let hose_set = session
+        .bind_model_animation_and_tick_zero(hose_model, b"pumpar hadice.i3d")
+        .unwrap()
+        .expect("hose animation set created");
+    {
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        // Cache holds 1 ref + hose model's IPolSet holds 1 ref = 2.
+        assert_eq!(arena.animation_sets().ref_count(hose_set), Ok(2));
+        // Bind pumper actor's anims machine to a live model with a "spine" child.
+        let pumper_model = arena.create_model().unwrap().0;
+        let spine = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(spine, Some(b"spine")).unwrap();
+        arena.graph.link_to(spine, Some(pumper_model)).unwrap();
+        arena.add_model_member_for_test(crate::model_loading::ModelKey(pumper_model), spine);
+        let state = content.actors.world.pumper_mut(pumper).unwrap();
+        state.anims.init_actor(pumper, Some(pumper_model));
+        state.anim = u32::MAX;
+        state.next_anim = 0;
+        state.anim_once = true;
+        state.anim_use_track = false;
+    }
+    let mut tracks = crate::animation_blending::AnimationTracks::default();
+    session.pumper_set_anim(pumper, 0.0, &mut tracks).unwrap();
+    let pumper_model_key = {
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        let state = content.actors.world.pumper(pumper).unwrap();
+        assert_eq!(state.anim, 0);
+        assert!(state.anims.machine.anim0_on && !state.anims.machine.stage_blending);
+        let pm = state.anims.model.unwrap();
+        let sp = arena.links(pm).unwrap().child.unwrap();
+        // Tick(0) during SetAnim sampled breath01a.5ds "spine" pos=[3,4,5].
+        assert_eq!(arena.frame_local_position(sp).unwrap(), [3.0, 4.0, 5.0]);
+        let breath_set = arena
+            .original_model_driver_animation_set(crate::model_loading::ModelKey(pm), 0)
+            .unwrap()
+            .expect("breath01a bound to slot 0");
+        assert_eq!(arena.animation_sets().ref_count(breath_set), Ok(2));
+        pm
+    };
     let (_, arena) = session.content_and_arena_mut_for_test();
     arena.graph.link_to(hose, None).unwrap();
+    arena.close(hose_model).unwrap();
     arena.release(hose).unwrap();
+    arena
+        .close(crate::model_loading::ModelKey(pumper_model_key))
+        .unwrap();
+    arena.release(pumper_model_key).unwrap();
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
 
@@ -5199,7 +5284,7 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     let (content2, _) = unpumped.content_and_arena_mut_for_test();
     content2.create_mission_actor_for_test(25);
     let census2 = unpumped.pumper_census().unwrap();
-    assert_eq!(census2.anims.len(), 2);
+    assert_eq!(census2.anims.len(), 3);
     for anim in &census2.anims {
         assert!(
             anim.as_ref()

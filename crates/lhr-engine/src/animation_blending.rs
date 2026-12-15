@@ -5,17 +5,26 @@
 //! `RVA`/`VA` (`VA = RVA + 0x400000`); the quoted `C_animations.cpp` line
 //! numbers are from that pin. No original-runtime validation is claimed here.
 //!
-//! Scope: the two-slot stage blend plus the slot-2 extended animation and the
-//! shared `.tck` track helpers. Full model animation playback, `.tck` file
-//! decoding (`C_chunk`), the animation cache owner and per-frame track
-//! interpolation stay DEFERRED and surface as explicit
-//! [`AnimationUnsupported`] errors at those call sites.
+//! Scope: the two-slot stage blend, `SetAnim` (`0x40e950`), `LoadTrack`
+//! (`0x40e020`), the slot-2 extended animation and the shared `.tck` track
+//! helpers. Per-frame `C_animations_machine_de_luxe::Tick` (`0x40f1b0`)
+//! stays DEFERRED and surfaces as an explicit [`AnimationUnsupported`] error.
 //! `GetTrack` (GAME 0x40e4a0) already lives in `actor_animation` and is not
 //! re-claimed here.
 #![forbid(unsafe_code)]
 
 /// Version word accepted by `LoadTrack` (`C_animations.h:14`).
 pub const TCK_VERSION: i32 = 4;
+
+/// `I3DANIMOP_ONCE` (1) and `I3DANIMOP_LOOP` (2) set on `I3D_animation_set`
+/// by `C_animations_machine_de_luxe::SetAnim` (GAME `0x40ec17..0x40ec20`).
+pub const I3DANIMOP_ONCE: u32 = 1;
+pub const I3DANIMOP_LOOP: u32 = 2;
+
+/// Native blend weights `0.95f` (`0x3f733333`) and `0.05f` (`0x3d4ccccd`)
+/// written by `SetAnim` (`0x40ece5`/`0x40ed0e`).
+const SET_ANIM_BLEND_HIGH: f32 = f32::from_bits(0x3f73_3333);
+const SET_ANIM_BLEND_LOW: f32 = f32::from_bits(0x3d4c_cccd);
 
 /// `Tick` result bits (`C_animations.h:18-19`).
 pub const ANIMTICK_END: u32 = 1;
@@ -339,13 +348,407 @@ fn transform_point(p: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
     ]
 }
 
-/// FUNCTION: GAME 0x40e950, RVA 0x00e950 (`C_animations.cpp:263-438`,
-/// `SetAnim`).
+/// `S_vector::operator*=(const S_matrix &)` (LS3DF RVA `0x2e920`, imported at
+/// GAME `0x60fc54`): X sums `(z + y) + x + t`; Y and Z sum `(z + x) + y + t`.
+fn transform_point_inplace_0x2e920(p: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        ((m[2][0] * p[2] + m[1][0] * p[1]) + m[0][0] * p[0]) + m[3][0],
+        ((m[2][1] * p[2] + m[0][1] * p[0]) + m[1][1] * p[1]) + m[3][1],
+        ((m[2][2] * p[2] + m[0][2] * p[0]) + m[1][2] * p[1]) + m[3][2],
+    ]
+}
+
+/// Parameters of `C_animations_machine_de_luxe::SetAnim` (GAME `0x40e950`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SetAnimParams {
+    pub stop_blended: bool,
+    pub equal_time: bool,
+    pub once: bool,
+    pub speed: f32,
+    pub start: f32,
+    pub use_track: bool,
+    pub load_track: bool,
+    pub scale: Option<[f32; 3]>,
+    pub keep_track: bool,
+    pub id: u32,
+}
+
+/// Explicit host failure from [`set_anim`]: either a track host refusal
+/// (buffer overrun, short `.tck`, out-of-range track index) or a model/cache
+/// backend error. When an animation set was already acquired from the cache,
+/// [`set_anim`] always releases that caller reference before returning `Err`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetAnimError<E> {
+    Track(String),
+    Backend(E),
+}
+
+/// Model, `anim_cache`, and animation-set operations reached by
+/// `C_animations_machine_de_luxe::SetAnim` (GAME `0x40e950`) and its inlined
+/// `EqualTime` (`0x40e7f0`) / `GetAnimBaseDelta` (`0x40eeeb..0x40ef2f`).
+pub trait SetAnimBackend {
+    type Set: Copy;
+    type Error;
+
+    fn model_pos(&mut self) -> Result<[f32; 3], Self::Error>;
+    fn model_local_matrix(&mut self) -> Result<[[f32; 4]; 4], Self::Error>;
+    fn create_anim_set(&mut self, name: &[u8]) -> Result<Option<Self::Set>, Self::Error>;
+    fn release_anim_set(&mut self, set: Self::Set) -> Result<(), Self::Error>;
+    fn set_anim_options(&mut self, set: Self::Set, options: u32) -> Result<(), Self::Error>;
+    fn anim_set_end_time(&self, set: Self::Set) -> Result<i32, Self::Error>;
+    fn anim_base_delta(&self, set: Self::Set) -> Result<[f32; 3], Self::Error>;
+    fn model_set_animation(
+        &mut self,
+        set: Self::Set,
+        slot: u32,
+        weight: f32,
+        mode: i32,
+    ) -> Result<(), Self::Error>;
+    fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), Self::Error>;
+    fn model_stop_animation(&mut self, slot: u32) -> Result<(), Self::Error>;
+    fn model_animation_set_end_time(&self, slot: u32) -> Result<Option<i32>, Self::Error>;
+    fn model_anim_time(&self, slot: u32) -> Result<i32, Self::Error>;
+    fn model_set_anim_time(&mut self, slot: u32, time: i32) -> Result<(), Self::Error>;
+    fn model_tick(&mut self, delta: i32) -> Result<(), Self::Error>;
+}
+
+/// Inlined `C_animations_machine_de_luxe::GetAnimBaseDelta` (GAME
+/// `0x40eeeb..0x40ef2f`, STRING `0x63228c` `"blnd"`): returns key 0's position
+/// on the `"blnd"` track via exact byte `strcmp` (`LS3DF 0x10004a80`) and
+/// bounds-checked word decoding (matching `GetPosKey` `LS3DF 0x10004c50` on
+/// well-formed images without panicking on truncated word images), or
+/// `[0.0; 3]` when absent or truncated.
+pub fn anim_base_delta_from_owner(
+    owner: &crate::animation_set_keys::AnimationSetOwner,
+) -> [f32; 3] {
+    use crate::animation_set_keys::{anim_index, StrcmpBackend};
+    struct ByteStrcmp;
+    impl StrcmpBackend for ByteStrcmp {
+        fn strcmp(&mut self, a: &[u8], b: &[u8]) -> i32 {
+            match a.cmp(b) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+    }
+    let link = anim_index(owner, b"blnd", &mut ByteStrcmp);
+    if link >= 0 {
+        if let Some(delta) = owner
+            .anims()
+            .and_then(|anims| anims.get(link as usize))
+            .and_then(|anim| anim.first_position_key())
+        {
+            return delta;
+        }
+    }
+    [0.0; 3]
+}
+
+fn equal_time_on_backend<B: SetAnimBackend>(
+    backend: &mut B,
+    src: u32,
+    dst: u32,
+) -> Result<(), B::Error> {
+    let Some(src_len) = backend.model_animation_set_end_time(src)? else {
+        return Ok(());
+    };
+    let src_time = backend.model_anim_time(src)?;
+    if src_len == 0 || (src_time as u32) > (src_len as u32) {
+        return Ok(());
+    }
+    let Some(dst_len) = backend.model_animation_set_end_time(dst)? else {
+        return Ok(());
+    };
+    if let Some(mapped) = equal_time(src_len as u32, src_time as u32, dst_len as u32) {
+        backend.model_set_anim_time(dst, mapped as i32)?;
+    }
+    Ok(())
+}
+
+/// FUNCTION: GAME 0x40e950, RVA 0x00e950 (`C_animations_machine_de_luxe::SetAnim`,
+/// mafia-re c894500 `game/actors/C_animations.cpp:261-437`, 100%; verified on
+/// `Game.exe` `0x40e950..0x40f168` via `llvm-objdump`).
 ///
-/// Explicit unsupported stub: slot selection, track correction blending and
-/// the animation-cache fetch need the model/track/cache owners.
-pub fn set_anim_stub(_name: &str) -> Result<(), AnimationUnsupported> {
-    Err(AnimationUnsupported::ModelDeviceMissing)
+/// Selects the next animation slot, updates track / `prev_track` / correction
+/// state, acquires `name` through `anim_cache.Create`, sets `I3DANIMOP_ONCE`
+/// (1) or `I3DANIMOP_LOOP` (2), binds and blends slots 0/1 on the model,
+/// applies `EqualTime` or `start` (`Tick(0)` + `SetAnimTime`), computes the
+/// track correction offset (with `LS3DF 0x2e920` vector-matrix association),
+/// and releases the caller's animation-set reference on every exit path.
+///
+/// Host hardening: refuses track names that would overflow the native 64-byte
+/// stack buffer (`buff[64]`), out-of-range `track`/`prev_track` indices, or a
+/// `prev_track` with an empty `positions` vector (where native would index
+/// `positions[-1]`).
+pub fn set_anim<B: SetAnimBackend>(
+    machine: &mut AnimationMachine,
+    name: &[u8],
+    params: SetAnimParams,
+    tracks: &mut AnimationTracks,
+    open_track: &mut TrackFileOpen<'_>,
+    backend: &mut B,
+) -> Result<(), SetAnimError<B::Error>> {
+    if machine.disabled || machine.model.is_none() {
+        return Ok(());
+    }
+    let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+    if params.keep_track {
+        if machine.track != -1 {
+            let idx = usize::try_from(machine.track)
+                .ok()
+                .filter(|&i| i < tracks.tracks().len())
+                .ok_or_else(|| {
+                    SetAnimError::Track(format!(
+                        "SetAnim: track index {} out of range",
+                        machine.track
+                    ))
+                })?;
+            let rem_u = (tracks.tracks()[idx].length as u32).wrapping_sub(machine.track_time);
+            machine.prev_track = if rem_u > 10 { machine.track } else { -1 };
+        } else {
+            machine.prev_track = -1;
+        }
+        if machine.prev_track != -1 {
+            let prev = machine.prev_track as usize;
+            let rest = tracks.tracks()[prev]
+                .length
+                .wrapping_sub(machine.track_time as i32);
+            if rest >= 100 {
+                machine.prev_blend = 0.0;
+                machine.prev_blend_speed = 1.0f32 / (rest as f32);
+                machine.prev_track_time = machine.track_time;
+                machine.prev_track_pos = machine.track_pos;
+                machine.prev_track_pos[1] += machine.land_height;
+                machine.prev_track_matrix = machine.track_matrix;
+            } else {
+                machine.prev_track = -1;
+            }
+        }
+    } else {
+        machine.prev_track = -1;
+    }
+
+    let mut once = params.once;
+    if params.use_track {
+        if name.len() >= 64 {
+            return Err(SetAnimError::Track(format!(
+                "SetAnim: name {:?} overruns 64-byte stack buffer",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        let stem = match name.iter().position(|&b| b == b'.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        };
+        if stem.len() + 5 > 64 {
+            return Err(SetAnimError::Track(format!(
+                "SetAnim: track name for {:?} overruns 64-byte stack buffer",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        let mut tck_name = Vec::with_capacity(stem.len() + 4);
+        tck_name.extend_from_slice(stem);
+        tck_name.extend_from_slice(b".tck");
+        machine.track = if params.load_track {
+            tracks
+                .load_track(&tck_name, open_track)
+                .map_err(SetAnimError::Track)?
+        } else {
+            tracks.get_track(&tck_name)
+        };
+        if machine.track != -1 {
+            machine.track_offset = [0.0; 3];
+            machine.land_height = 0.0;
+            once = true;
+            if machine.prev_track == -1 {
+                machine.track_pos = backend.model_pos().map_err(SetAnimError::Backend)?;
+            } else {
+                let prev = machine.prev_track as usize;
+                let last_pos = *tracks.tracks()[prev].positions.last().ok_or_else(|| {
+                    SetAnimError::Track(format!("SetAnim: prev_track {prev} has no position keys"))
+                })?;
+                let rotated = transform_point_inplace_0x2e920(last_pos, &machine.prev_track_matrix);
+                machine.track_pos = [
+                    machine.prev_track_pos[0] + rotated[0],
+                    machine.prev_track_pos[1] + rotated[1],
+                    machine.prev_track_pos[2] + rotated[2],
+                ];
+            }
+            machine.track_time = 0;
+            let mut local = backend
+                .model_local_matrix()
+                .map_err(SetAnimError::Backend)?;
+            local[3][0] = 0.0;
+            local[3][1] = 0.0;
+            local[3][2] = 0.0;
+            if let Some(scale) = params.scale {
+                local[0][0] *= scale[0];
+                local[1][1] *= scale[1];
+                local[2][2] *= scale[2];
+            }
+            machine.track_matrix = local;
+        }
+    } else {
+        machine.track = -1;
+    }
+
+    let Some(set) = backend
+        .create_anim_set(name)
+        .map_err(SetAnimError::Backend)?
+    else {
+        return Ok(());
+    };
+
+    let body = set_anim_with_set(machine, set, params, once, tracks, backend);
+    let release = backend.release_anim_set(set).map_err(SetAnimError::Backend);
+    body?;
+    release
+}
+
+fn set_anim_with_set<B: SetAnimBackend>(
+    machine: &mut AnimationMachine,
+    set: B::Set,
+    params: SetAnimParams,
+    once: bool,
+    tracks: &AnimationTracks,
+    backend: &mut B,
+) -> Result<(), SetAnimError<B::Error>> {
+    backend
+        .set_anim_options(set, if once { I3DANIMOP_ONCE } else { I3DANIMOP_LOOP })
+        .map_err(SetAnimError::Backend)?;
+
+    if !machine.anim0_on && !machine.anim1_on {
+        // Note: Game.exe 0x40ec31..0x40ec76 leaves `anim0_once` untouched here.
+        machine.anim0_on = true;
+        machine.anim0_stop_blended = params.stop_blended;
+        backend
+            .model_set_animation(set, 0, 1.0, 0)
+            .map_err(SetAnimError::Backend)?;
+        backend
+            .model_set_anim_blend(0, 1.0)
+            .map_err(SetAnimError::Backend)?;
+        backend
+            .model_set_anim_blend(1, 0.0)
+            .map_err(SetAnimError::Backend)?;
+        machine.stage_blending = false;
+        machine.anim_index = 0;
+        machine.anim0_id = params.id;
+    } else {
+        if machine.anim0_on && machine.anim1_on {
+            if machine.blend > 0.5 {
+                machine.anim1_on = false;
+                backend
+                    .model_stop_animation(1)
+                    .map_err(SetAnimError::Backend)?;
+            } else {
+                machine.anim0_on = false;
+                backend
+                    .model_stop_animation(0)
+                    .map_err(SetAnimError::Backend)?;
+            }
+        }
+        if machine.anim0_on {
+            machine.anim1_on = true;
+            machine.anim1_stop_blended = params.stop_blended;
+            machine.anim1_once = once;
+            machine.stage_blending = true;
+            machine.blend = SET_ANIM_BLEND_HIGH;
+            machine.blend_speed = -params.speed;
+            machine.anim_index = 1;
+            backend
+                .model_set_animation(set, 1, 0.0, 0)
+                .map_err(SetAnimError::Backend)?;
+            backend
+                .model_set_anim_blend(0, SET_ANIM_BLEND_HIGH)
+                .map_err(SetAnimError::Backend)?;
+            backend
+                .model_set_anim_blend(1, SET_ANIM_BLEND_LOW)
+                .map_err(SetAnimError::Backend)?;
+            if params.equal_time {
+                equal_time_on_backend(backend, 0, 1).map_err(SetAnimError::Backend)?;
+            }
+            machine.anim1_id = params.id;
+        } else {
+            machine.anim0_on = true;
+            machine.anim0_stop_blended = params.stop_blended;
+            machine.anim0_once = once;
+            machine.stage_blending = true;
+            machine.blend = SET_ANIM_BLEND_LOW;
+            machine.blend_speed = params.speed;
+            machine.anim_index = 0;
+            backend
+                .model_set_animation(set, 0, 0.0, 0)
+                .map_err(SetAnimError::Backend)?;
+            backend
+                .model_set_anim_blend(0, SET_ANIM_BLEND_LOW)
+                .map_err(SetAnimError::Backend)?;
+            backend
+                .model_set_anim_blend(1, SET_ANIM_BLEND_HIGH)
+                .map_err(SetAnimError::Backend)?;
+            if params.equal_time {
+                equal_time_on_backend(backend, 1, 0).map_err(SetAnimError::Backend)?;
+            }
+            machine.anim0_id = params.id;
+        }
+    }
+
+    let mut start = params.start;
+    if machine.next_start > 0.0 {
+        start = machine.next_start;
+        machine.next_start = -1.0;
+    }
+    if !params.equal_time && start >= 0.0 {
+        let end = backend
+            .anim_set_end_time(set)
+            .map_err(SetAnimError::Backend)? as u32;
+        let time = ((end as f32) * start) as i64 as i32;
+        backend.model_tick(0).map_err(SetAnimError::Backend)?;
+        backend
+            .model_set_anim_time(machine.anim_index, time)
+            .map_err(SetAnimError::Backend)?;
+    }
+
+    if machine.prev_track != -1 {
+        let prev = machine.prev_track as usize;
+        machine.correcting = true;
+        let rest =
+            (tracks.tracks()[prev].length as u32).wrapping_sub(machine.prev_track_time) as f32;
+        if rest > 0.0 {
+            machine.correction_speed = 1.0f32 / rest;
+            machine.correction = 0.0;
+            let target = if machine.track != -1 {
+                tracks.tracks()[machine.track as usize].start_pos
+            } else {
+                backend
+                    .anim_base_delta(set)
+                    .map_err(SetAnimError::Backend)?
+            };
+            let prev_end = tracks.tracks()[prev].end_pos;
+            let diff = [
+                prev_end[0] - target[0],
+                prev_end[1] - target[1],
+                prev_end[2] - target[2],
+            ];
+            if !tracks.tracks()[prev].directions.is_empty() {
+                let mut m = backend
+                    .model_local_matrix()
+                    .map_err(SetAnimError::Backend)?;
+                m[3][0] = 0.0;
+                m[3][1] = 0.0;
+                m[3][2] = 0.0;
+                machine.correction_offset = transform_point_inplace_0x2e920(diff, &m);
+            } else {
+                machine.correction_offset =
+                    transform_point_inplace_0x2e920(diff, &machine.track_matrix);
+            }
+        } else {
+            machine.correcting = false;
+        }
+    } else {
+        machine.correcting = false;
+    }
+    Ok(())
 }
 
 /// `C_animations_machine_de_luxe::tracks` (GAME 0x63d2d8, mafia-re c894500
@@ -380,6 +783,12 @@ pub type TrackFileOpen<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> 
 impl AnimationTracks {
     pub fn tracks(&self) -> &[AnimTrack] {
         &self.tracks
+    }
+
+    /// `C_animations_machine_de_luxe::GetTrack` (GAME `0x40e4a0`): reverse
+    /// case-insensitive scan returning the matching track index, or `-1`.
+    pub fn get_track(&self, name: &[u8]) -> i32 {
+        self.find(name).unwrap_or(-1)
     }
 
     /// The search `LoadTrack` and `GetTrack` (GAME 0x40e4a0) share: from the
@@ -995,11 +1404,590 @@ mod tests {
     }
 
     #[test]
-    fn rva_00e950_set_anim_stub_needs_model_device() {
-        // RVA 0x00e950.
+    fn rva_00e950_set_anim_slots_blending_tracks_and_correction() {
+        // GAME 0x40e950: verified against llvm-objdump 0x40e950..0x40f168.
+        #[derive(Default)]
+        struct FakeBackend {
+            pos: [f32; 3],
+            local: [[f32; 4]; 4],
+            next_set: u32,
+            sets: std::collections::HashMap<u32, (i32, u32, [f32; 3], i32)>,
+            slot_sets: [Option<u32>; 2],
+            slot_times: [i32; 2],
+            slot_blends: [f32; 2],
+            slot_on: [bool; 2],
+            ops: Vec<String>,
+            fail_tick: bool,
+            missing: bool,
+        }
+        impl SetAnimBackend for FakeBackend {
+            type Set = u32;
+            type Error = &'static str;
+            fn model_pos(&mut self) -> Result<[f32; 3], Self::Error> {
+                Ok(self.pos)
+            }
+            fn model_local_matrix(&mut self) -> Result<[[f32; 4]; 4], Self::Error> {
+                Ok(self.local)
+            }
+            fn create_anim_set(&mut self, name: &[u8]) -> Result<Option<u32>, Self::Error> {
+                let s = String::from_utf8_lossy(name).into_owned();
+                self.ops.push(format!("create({s})"));
+                if self.missing {
+                    return Ok(None);
+                }
+                self.next_set += 1;
+                let id = self.next_set;
+                let (end_ms, delta) = match name {
+                    b"breath01a.i3d" => (2000, [0.0; 3]),
+                    b"walk.i3d" => (1000, [0.5, 0.25, -0.5]),
+                    b"run.i3d" => (500, [0.0; 3]),
+                    _ => (1200, [1.0, 2.0, 3.0]),
+                };
+                self.sets.insert(id, (end_ms, 0, delta, 1));
+                Ok(Some(id))
+            }
+            fn release_anim_set(&mut self, set: u32) -> Result<(), Self::Error> {
+                self.ops.push(format!("release({set})"));
+                self.sets.get_mut(&set).unwrap().3 -= 1;
+                Ok(())
+            }
+            fn set_anim_options(&mut self, set: u32, options: u32) -> Result<(), Self::Error> {
+                self.ops.push(format!("options({set},{options})"));
+                self.sets.get_mut(&set).unwrap().1 = options;
+                Ok(())
+            }
+            fn anim_set_end_time(&self, set: u32) -> Result<i32, Self::Error> {
+                Ok(self.sets[&set].0)
+            }
+            fn anim_base_delta(&self, set: u32) -> Result<[f32; 3], Self::Error> {
+                Ok(self.sets[&set].2)
+            }
+            fn model_set_animation(
+                &mut self,
+                set: u32,
+                slot: u32,
+                weight: f32,
+                mode: i32,
+            ) -> Result<(), Self::Error> {
+                self.ops.push(format!(
+                    "set_anim(slot={slot},set={set},w={weight},m={mode})"
+                ));
+                self.slot_sets[slot as usize] = Some(set);
+                self.slot_on[slot as usize] = true;
+                Ok(())
+            }
+            fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), Self::Error> {
+                self.ops
+                    .push(format!("blend({slot},{:#010x})", blend.to_bits()));
+                self.slot_blends[slot as usize] = blend;
+                Ok(())
+            }
+            fn model_stop_animation(&mut self, slot: u32) -> Result<(), Self::Error> {
+                self.ops.push(format!("stop({slot})"));
+                self.slot_on[slot as usize] = false;
+                Ok(())
+            }
+            fn model_animation_set_end_time(&self, slot: u32) -> Result<Option<i32>, Self::Error> {
+                Ok(self.slot_sets[slot as usize].map(|id| self.sets[&id].0))
+            }
+            fn model_anim_time(&self, slot: u32) -> Result<i32, Self::Error> {
+                Ok(self.slot_times[slot as usize])
+            }
+            fn model_set_anim_time(&mut self, slot: u32, time: i32) -> Result<(), Self::Error> {
+                self.ops.push(format!("set_time({slot},{time})"));
+                self.slot_times[slot as usize] = time;
+                Ok(())
+            }
+            fn model_tick(&mut self, delta: i32) -> Result<(), Self::Error> {
+                self.ops.push(format!("tick({delta})"));
+                if self.fail_tick {
+                    return Err("tick failed");
+                }
+                Ok(())
+            }
+        }
+
+        let mut no_open = |_: &str| Ok(None);
+        let mut tracks = AnimationTracks::default();
+        let mut backend = FakeBackend {
+            pos: [10.0, 2.0, -3.0],
+            local: [
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [99.0, 88.0, 77.0, 1.0],
+            ],
+            ..Default::default()
+        };
+
+        // Disabled or model-less machines return early with zero backend calls.
+        let mut none_model = init_model_machine(None);
+        let p0 = SetAnimParams {
+            stop_blended: false,
+            equal_time: false,
+            once: true,
+            speed: 4.0,
+            start: 0.0,
+            use_track: false,
+            load_track: false,
+            scale: None,
+            keep_track: false,
+            id: 7,
+        };
+        set_anim(
+            &mut none_model,
+            b"breath01a.i3d",
+            p0,
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert!(backend.ops.is_empty());
+
+        // First animation: slot 0 immediately, anim0_once stays false (native 0x40ec31), Tick(0) + SetAnimTime(0, 500).
+        let mut machine = init_model_machine(Some(1));
+        set_anim(
+            &mut machine,
+            b"breath01a.i3d",
+            SetAnimParams { start: 0.25, ..p0 },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert!(machine.anim0_on && !machine.anim1_on && !machine.stage_blending);
+        assert!(
+            !machine.anim0_once,
+            "first-anim branch does not write anim0_once"
+        );
+        assert_eq!((machine.anim_index, machine.anim0_id), (0, 7));
+        assert_eq!(backend.slot_times[0], 500);
+        assert_eq!(backend.sets[&1].1, I3DANIMOP_ONCE);
+        assert_eq!(backend.sets[&1].3, 0, "caller reference released");
+
+        // Second animation with equal_time=true: blends into slot 1, maps 500/2000 * 1000 = 250.
+        set_anim(
+            &mut machine,
+            b"walk.i3d",
+            SetAnimParams {
+                stop_blended: true,
+                equal_time: true,
+                once: false,
+                speed: 3.5,
+                start: 0.5,
+                use_track: false,
+                load_track: false,
+                scale: None,
+                keep_track: false,
+                id: 8,
+            },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert!(machine.anim0_on && machine.anim1_on && machine.stage_blending);
+        assert_eq!(machine.blend.to_bits(), SET_ANIM_BLEND_HIGH.to_bits());
+        assert_eq!(machine.blend_speed, -3.5);
+        assert_eq!((machine.anim_index, machine.anim1_id), (1, 8));
+        assert_eq!(backend.slot_times[1], 250);
+        assert_eq!(backend.sets[&2].1, I3DANIMOP_LOOP);
+        assert_eq!(backend.sets[&2].3, 0);
+
+        // Third animation while both active & blend > 0.5: stops slot 1 and starts new anim in slot 1.
+        // Also tests next_start overriding start.
+        machine.next_start = 0.5;
+        set_anim(
+            &mut machine,
+            b"run.i3d",
+            SetAnimParams {
+                start: -1.0,
+                id: 9,
+                ..p0
+            },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(machine.next_start, -1.0);
+        assert_eq!(machine.anim_index, 1);
+        assert_eq!(machine.anim1_id, 9);
+        assert_eq!(backend.slot_times[1], 250);
+        assert!(backend.ops.iter().any(|op| op == "stop(1)"));
+
+        // Fourth animation with blend <= 0.5: stops slot 0 and starts new anim in slot 0.
+        machine.blend = 0.5;
+        set_anim(
+            &mut machine,
+            b"walk.i3d",
+            SetAnimParams {
+                start: -1.0,
+                id: 10,
+                ..p0
+            },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(machine.anim_index, 0);
+        assert_eq!(machine.anim0_id, 10);
+        assert_eq!(machine.blend.to_bits(), SET_ANIM_BLEND_LOW.to_bits());
+        assert_eq!(machine.blend_speed, 4.0);
+        assert!(backend.ops.iter().any(|op| op == "stop(0)"));
+
+        // Track + keep_track + correction with "blnd" base delta and directions local matrix.
+        tracks.tracks.push(AnimTrack {
+            name: "walk.tck".into(),
+            length: 500,
+            key_time: 50,
+            start_pos: [1.0, 0.0, 0.0],
+            end_pos: [4.5, 1.25, 2.5],
+            has_directions: true,
+            positions: vec![[1.0, 0.0, 0.0], [4.5, 1.25, 2.5]],
+            directions: vec![[0.0, 0.0, 1.0]],
+        });
+        machine.track = -1;
+        set_anim(
+            &mut machine,
+            b"walk.i3d",
+            SetAnimParams {
+                once: false,
+                use_track: true,
+                load_track: false,
+                scale: Some([2.0, 3.0, 4.0]),
+                start: -1.0,
+                ..p0
+            },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(machine.track, 0);
+        assert_eq!(machine.track_pos, [10.0, 2.0, -3.0]);
+        assert_eq!(machine.track_matrix[3], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(machine.track_matrix[1][1], 3.0);
+        // Track forced once = true -> I3DANIMOP_ONCE even though params.once was false.
+        assert_eq!(backend.sets[&5].1, I3DANIMOP_ONCE);
+
+        // Transition off the track with keep_track=true, remaining = 500 - 100 = 400 >= 100.
+        machine.track_time = 100;
+        machine.land_height = 0.5;
+        set_anim(
+            &mut machine,
+            b"walk.i3d",
+            SetAnimParams {
+                use_track: false,
+                keep_track: true,
+                start: -1.0,
+                ..p0
+            },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!((machine.prev_track, machine.track), (0, -1));
+        assert_eq!(machine.prev_track_pos, [10.0, 2.5, -3.0]);
+        assert_eq!(machine.prev_blend_speed, 1.0f32 / 400.0);
+        assert!(machine.correcting);
+        assert_eq!(machine.correction_speed, 1.0f32 / 400.0);
+        // diff = end_pos [4.5, 1.25, 2.5] - blnd delta [0.5, 0.25, -0.5] = [4.0, 1.0, 3.0].
+        // Rotated by local (row0=[0,0,1], row1=[0,1,0], row2=[-1,0,0], row3=0) -> [-3.0, 1.0, 4.0].
+        assert_eq!(machine.correction_offset, [-3.0, 1.0, 4.0]);
+
+        // Tick error still releases the acquired animation set (zero refcount leak).
+        backend.fail_tick = true;
+        let err = set_anim(
+            &mut machine,
+            b"breath01a.i3d",
+            SetAnimParams { start: 0.0, ..p0 },
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        );
+        assert_eq!(err, Err(SetAnimError::Backend("tick failed")));
         assert_eq!(
-            set_anim_stub("walk"),
-            Err(AnimationUnsupported::ModelDeviceMissing)
+            backend.sets[&7].3, 0,
+            "set released even when model_tick fails"
+        );
+
+        // Cache miss returns Ok(()) without touching slots after updating track state.
+        backend.fail_tick = false;
+        backend.missing = true;
+        let before_index = machine.anim_index;
+        set_anim(
+            &mut machine,
+            b"absent.i3d",
+            p0,
+            &mut tracks,
+            &mut no_open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(machine.anim_index, before_index);
+    }
+
+    #[test]
+    fn rva_00e950_set_anim_track_chaining_boundaries_load_track_and_blnd_delta() {
+        // Covers track-to-track chaining (prev_track != -1 -> next_track),
+        // keep_track unsigned > 10 & signed >= 100 boundaries, directions.is_empty()
+        // track_matrix correction, load_track=true, buff[64] overrun refusals,
+        // and anim_base_delta_from_owner on present, absent, and truncated "blnd".
+        #[derive(Default)]
+        struct MinimalBackend {
+            pos: [f32; 3],
+            local: [[f32; 4]; 4],
+            released: u32,
+        }
+        impl SetAnimBackend for MinimalBackend {
+            type Set = u32;
+            type Error = ();
+            fn model_pos(&mut self) -> Result<[f32; 3], ()> {
+                Ok(self.pos)
+            }
+            fn model_local_matrix(&mut self) -> Result<[[f32; 4]; 4], ()> {
+                Ok(self.local)
+            }
+            fn create_anim_set(&mut self, _: &[u8]) -> Result<Option<u32>, ()> {
+                Ok(Some(1))
+            }
+            fn release_anim_set(&mut self, _: u32) -> Result<(), ()> {
+                self.released += 1;
+                Ok(())
+            }
+            fn set_anim_options(&mut self, _: u32, _: u32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn anim_set_end_time(&self, _: u32) -> Result<i32, ()> {
+                Ok(1000)
+            }
+            fn anim_base_delta(&self, _: u32) -> Result<[f32; 3], ()> {
+                Ok([0.0; 3])
+            }
+            fn model_set_animation(&mut self, _: u32, _: u32, _: f32, _: i32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_set_anim_blend(&mut self, _: u32, _: f32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_stop_animation(&mut self, _: u32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_animation_set_end_time(&self, _: u32) -> Result<Option<i32>, ()> {
+                Ok(Some(1000))
+            }
+            fn model_anim_time(&self, _: u32) -> Result<i32, ()> {
+                Ok(0)
+            }
+            fn model_set_anim_time(&mut self, _: u32, _: i32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_tick(&mut self, _: i32) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+
+        let mut tracks = AnimationTracks::default();
+        // Track 0 ("a.tck"): NO directions -> correction uses track_matrix (not model local).
+        tracks.tracks.push(AnimTrack {
+            name: "a.tck".into(),
+            length: 500,
+            key_time: 50,
+            start_pos: [0.0; 3],
+            end_pos: [6.0, 2.0, 4.0],
+            has_directions: false,
+            positions: vec![[0.0; 3], [2.0, 0.0, 1.0]],
+            directions: vec![],
+        });
+        // Loadable track "b.tck" via load_track=true.
+        let b_tck = tck(4, &[[0.0; 3], [1.0, 0.0, 0.0]], &[]);
+        let mut open = |path: &str| {
+            Ok(if path == "anims\\b.tck" {
+                Some(b_tck.clone())
+            } else {
+                None
+            })
+        };
+        let mut backend = MinimalBackend {
+            pos: [0.0; 3],
+            local: [
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [50.0, 60.0, 70.0, 1.0],
+            ],
+            released: 0,
+        };
+        let base_params = SetAnimParams {
+            stop_blended: false,
+            equal_time: false,
+            once: false,
+            speed: 4.0,
+            start: -1.0,
+            use_track: false,
+            load_track: false,
+            scale: None,
+            keep_track: true,
+            id: 1,
+        };
+
+        // 1. keep_track boundaries on track 0 (length = 500):
+        // rem_u == 10 -> <= 10 -> prev_track = -1.
+        let mut m = init_model_machine(Some(1));
+        m.track = 0;
+        m.track_time = 490;
+        set_anim(
+            &mut m,
+            b"a.i3d",
+            base_params,
+            &mut tracks,
+            &mut open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(m.prev_track, -1);
+
+        // 10 < rem_u < 100 (rest == 99 < 100) -> prev_track = -1.
+        m.track = 0;
+        m.track_time = 401;
+        set_anim(
+            &mut m,
+            b"a.i3d",
+            base_params,
+            &mut tracks,
+            &mut open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(m.prev_track, -1);
+
+        // track_time > length -> unsigned wrap rem_u > 10, then signed rest < 100 -> prev_track = -1.
+        m.track = 0;
+        m.track_time = 510;
+        set_anim(
+            &mut m,
+            b"a.i3d",
+            base_params,
+            &mut tracks,
+            &mut open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(m.prev_track, -1);
+
+        // 2. Track-to-track chaining at rest == 100 with load_track=true & directions empty:
+        // prev_track = 0 (a.tck), next track = 1 (b.tck loaded from open, start_pos=[1,2,3]).
+        m.track = 0;
+        m.track_time = 400; // rest = 100 >= 100
+        m.track_pos = [10.0, 1.0, 20.0];
+        m.land_height = 0.5;
+        // prev_track_matrix scales by 2 along X and swaps nothing.
+        m.track_matrix = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        set_anim(
+            &mut m,
+            b"b.i3d",
+            SetAnimParams {
+                use_track: true,
+                load_track: true,
+                ..base_params
+            },
+            &mut tracks,
+            &mut open,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!((m.prev_track, m.track), (0, 1));
+        assert_eq!(m.prev_track_pos, [10.0, 1.5, 20.0]);
+        // track_pos = prev_track_pos + (last_pos [2,0,1] *= prev_track_matrix diag(2,1,3)) = [14, 1.5, 23].
+        assert_eq!(m.track_pos, [14.0, 1.5, 23.0]);
+        // b.tck start_pos = [1,2,3], a.tck end_pos = [6,2,4] -> diff = [5,0,1].
+        // a.tck has no directions -> uses m.track_matrix (copied from backend.local with row 3 zeroed):
+        // X = 1*(-1) + 0 + 5*0 = -1, Y = 0, Z = 1*0 + 5*1 = 5.
+        assert!(m.correcting);
+        assert_eq!(m.correction_speed, 1.0f32 / 100.0);
+        assert_eq!(m.correction_offset, [-1.0, 0.0, 5.0]);
+
+        // 3. buff[64] overrun refusals (name.len() >= 64 and stem.len() + 5 > 64).
+        let name_64 = [b'a'; 64];
+        assert!(matches!(
+            set_anim(
+                &mut m,
+                &name_64,
+                SetAnimParams {
+                    use_track: true,
+                    ..base_params
+                },
+                &mut tracks,
+                &mut open,
+                &mut backend,
+            ),
+            Err(SetAnimError::Track(_))
+        ));
+        let stem_60_no_ext = [b'b'; 60]; // 60 + 5 (".tck\0") = 65 > 64
+        assert!(matches!(
+            set_anim(
+                &mut m,
+                &stem_60_no_ext,
+                SetAnimParams {
+                    use_track: true,
+                    ..base_params
+                },
+                &mut tracks,
+                &mut open,
+                &mut backend,
+            ),
+            Err(SetAnimError::Track(_))
+        ));
+
+        // 4. anim_base_delta_from_owner: present, absent, and truncated "blnd" (never panics).
+        use crate::animation_set_keys::{
+            AnimationSetData, AnimationSetOwner, FrameAnim, ANIMF_POS,
+        };
+        let push_f32 = |words: &mut Vec<u16>, v: f32| {
+            let bits = v.to_bits();
+            words.push((bits & 0xffff) as u16);
+            words.push((bits >> 16) as u16);
+        };
+        let mut blnd_words = vec![ANIMF_POS as u16, 0, 1, 0];
+        for v in [1.25f32, -2.5, 3.75] {
+            push_f32(&mut blnd_words, v);
+        }
+        let make_owner = |name: &[u8], keys_words: Vec<u16>| AnimationSetOwner {
+            vtable_ls3df: 0x1009_b3e0,
+            refcount: 1,
+            options: 1,
+            data: Some(AnimationSetData {
+                num_anims: 1,
+                end_time: 10,
+                anims: vec![FrameAnim {
+                    frame_name: name.to_vec(),
+                    keys_words,
+                    guard_lo: 0,
+                    guard_hi: 0,
+                }],
+            }),
+        };
+        assert_eq!(
+            anim_base_delta_from_owner(&make_owner(b"blnd", blnd_words)),
+            [1.25, -2.5, 3.75]
+        );
+        assert_eq!(
+            anim_base_delta_from_owner(&make_owner(b"other", vec![ANIMF_POS as u16, 0, 1, 0])),
+            [0.0; 3]
+        );
+        // Truncated right after count word -> returns [0.0; 3] without panicking!
+        assert_eq!(
+            anim_base_delta_from_owner(&make_owner(b"blnd", vec![ANIMF_POS as u16, 0, 1])),
+            [0.0; 3]
         );
     }
 

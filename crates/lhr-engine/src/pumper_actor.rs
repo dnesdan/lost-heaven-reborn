@@ -69,13 +69,37 @@ pub struct PumperSeed {
     pub bytes_00_2ab: [u8; 0x2ac],
 }
 
-/// The members the constructor (0x40e010) gives the embedded
-/// `C_animations_machine_de_luxe anims` (+0xe0): its actor and model,
-/// NULL. `Init(C_actor *)` (0x40e660) runs only from `GameInit`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The embedded `C_animations_machine_de_luxe anims` (+0xe0): the constructor
+/// (GAME `0x40e010`) nulls `actor` and `model`; `Init(C_actor *)` (`0x40e660`)
+/// binds the actor and its `FRAME_MODEL` and clears the machine state.
+#[derive(Clone, Debug, PartialEq)]
 pub struct PumperAnimationMachine {
     pub actor: Option<ActorReferenceId>,
     pub model: Option<FrameKey>,
+    pub machine: crate::animation_blending::AnimationMachine,
+}
+
+impl PumperAnimationMachine {
+    /// GAME `0x40e010` constructor state (`actor = NULL`, `model = NULL`).
+    pub fn uninitialized() -> Self {
+        Self {
+            actor: None,
+            model: None,
+            machine: crate::animation_blending::init_model_machine(None),
+        }
+    }
+
+    /// GAME `0x40e660` `C_animations_machine_de_luxe::Init(C_actor *)`:
+    /// binds the actor and its frame (`FrameKey`) and resets the blend/track
+    /// state.
+    pub fn init_actor(&mut self, actor: ActorReferenceId, model: Option<FrameKey>) {
+        self.actor = Some(actor);
+        self.model = model;
+        self.machine = crate::animation_blending::init_actor_machine(
+            Some(actor.identity()),
+            model.map(|k| k.0),
+        );
+    }
 }
 
 /// The attendant's members (mafia-re c894500 game/actors/C_pumper.h:202-253
@@ -176,10 +200,7 @@ impl PumperState {
             next_anim: breath,
             anim_once: true,
             anim_use_track: false,
-            anims: PumperAnimationMachine {
-                actor: None,
-                model: None,
-            },
+            anims: PumperAnimationMachine::uninitialized(),
             hadice_anim: None,
             node: None,
             last_node: None,
@@ -227,6 +248,75 @@ impl PumperState {
         }
     }
 
+    /// FUNCTION: GAME 0x480f40, RVA 0x80f40 (`C_pumper::GetAnimName`, verified
+    /// on `Game.exe` `0x480f40..0x480fa1` via `llvm-objdump`, jump table
+    /// `0x480fa4` and strings `0x634504..0x634584`).
+    ///
+    /// Maps pumper-private animation IDs `0x10000..=0x10008` to their `.I3D`
+    /// animation filenames, or `None` for any other code.
+    pub fn get_anim_name(anim: u32) -> Option<&'static [u8]> {
+        match anim {
+            0x10000 => Some(b"Nuda01.I3D"),
+            0x10001 => Some(b"Nuda02.I3D"),
+            0x10002 => Some(b"Nuda03.I3D"),
+            0x10003 => Some(b"NudaStativ.I3D"),
+            0x10004 => Some(b"KurakZapaleni.I3D"),
+            0x10005 => Some(b"KurakZahozeni.I3D"),
+            0x10006 => Some(b"KurakPotahnuti.I3D"),
+            0x10007 => Some(b"KurakLoop.I3D"),
+            0x10008 => Some(b"turn1.I3D"),
+            _ => None,
+        }
+    }
+
+    /// FUNCTION: GAME 0x47f8e0, RVA 0x7f8e0 (`C_pumper::SetAnim`, verified on
+    /// `Game.exe` `0x47f8e0..0x47f94e` via `llvm-objdump`): when
+    /// `self.anim != self.next_anim`, resolves `self.next_anim` via
+    /// `_anim_info_[next_anim].filename` (`next_anim < 0xffff`) or
+    /// [`Self::get_anim_name`] (`next_anim >= 0xffff`), invokes
+    /// `anims.SetAnim(name, false, false, self.anim_once, 4.0f, start,
+    /// self.anim_use_track, false, NULL, false, -1)` if a name was resolved,
+    /// and updates `self.anim = self.next_anim`.
+    pub fn set_anim<B: crate::animation_blending::SetAnimBackend>(
+        &mut self,
+        start: f32,
+        tracks: &mut crate::animation_blending::AnimationTracks,
+        open_track: &mut crate::animation_blending::TrackFileOpen<'_>,
+        backend: &mut B,
+    ) -> Result<(), crate::animation_blending::SetAnimError<B::Error>> {
+        if self.anim == self.next_anim {
+            return Ok(());
+        }
+        let name = if self.next_anim < 0xffff {
+            crate::animation_catalog::original_anim_info_name(self.next_anim as i32)
+        } else {
+            Self::get_anim_name(self.next_anim)
+        };
+        if let Some(name) = name {
+            crate::animation_blending::set_anim(
+                &mut self.anims.machine,
+                name,
+                crate::animation_blending::SetAnimParams {
+                    stop_blended: false,
+                    equal_time: false,
+                    once: self.anim_once,
+                    speed: f32::from_bits(0x4080_0000),
+                    start,
+                    use_track: self.anim_use_track,
+                    load_track: false,
+                    scale: None,
+                    keep_track: false,
+                    id: u32::MAX,
+                },
+                tracks,
+                open_track,
+                backend,
+            )?;
+        }
+        self.anim = self.next_anim;
+        Ok(())
+    }
+
     /// Whether any member a `GameInit` stores holds a live owner: the frames,
     /// sounds, collisions, set or nodes it would make or find. The
     /// constructor and `LoadData` leave none.
@@ -241,11 +331,7 @@ impl PumperState {
             || self.pumpa_pumpa.is_some()
             || self.node.is_some()
             || self.last_node.is_some()
-            || self.anims
-                != PumperAnimationMachine {
-                    actor: None,
-                    model: None,
-                }
+            || self.anims != PumperAnimationMachine::uninitialized()
     }
 }
 
@@ -409,6 +495,149 @@ mod tests {
         let mut reader = ActorDataReader::new(&payload[..7]);
         cut.load_data(&mut reader);
         assert_eq!((cut.home_node_id, cut.pump_node_id), (670, 667));
+    }
+
+    #[test]
+    fn get_anim_name_rva_80f40_matches_binary_switch_table() {
+        // GAME 0x480f40, jump table 0x480fa4, strings 0x634504..0x634584.
+        let expected: [(u32, &[u8]); 9] = [
+            (0x10000, b"Nuda01.I3D"),
+            (0x10001, b"Nuda02.I3D"),
+            (0x10002, b"Nuda03.I3D"),
+            (0x10003, b"NudaStativ.I3D"),
+            (0x10004, b"KurakZapaleni.I3D"),
+            (0x10005, b"KurakZahozeni.I3D"),
+            (0x10006, b"KurakPotahnuti.I3D"),
+            (0x10007, b"KurakLoop.I3D"),
+            (0x10008, b"turn1.I3D"),
+        ];
+        for (code, name) in expected {
+            assert_eq!(PumperState::get_anim_name(code), Some(name));
+        }
+        assert_eq!(PumperState::get_anim_name(0x0ffff), None);
+        assert_eq!(PumperState::get_anim_name(0x10009), None);
+        assert_eq!(PumperState::get_anim_name(u32::MAX), None);
+    }
+
+    #[test]
+    fn set_anim_rva_7f8e0_dispatches_catalog_and_private_names_and_updates_anim() {
+        // GAME 0x47f8e0: skips when anim == next_anim; < 0xffff looks up
+        // _anim_info_, >= 0xffff calls GetAnimName (0x480f40), passes
+        // speed = 4.0f / id = -1, then assigns anim = next_anim.
+        #[derive(Default)]
+        struct Capture {
+            names: Vec<Vec<u8>>,
+            options: Vec<u32>,
+            blends: Vec<(u32, f32)>,
+            ticks: Vec<i32>,
+            times: Vec<(u32, i32)>,
+        }
+        impl crate::animation_blending::SetAnimBackend for Capture {
+            type Set = u32;
+            type Error = ();
+            fn model_pos(&mut self) -> Result<[f32; 3], ()> {
+                Ok([0.0; 3])
+            }
+            fn model_local_matrix(&mut self) -> Result<[[f32; 4]; 4], ()> {
+                Ok([
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+            }
+            fn create_anim_set(&mut self, name: &[u8]) -> Result<Option<u32>, ()> {
+                self.names.push(name.to_vec());
+                Ok(Some(1))
+            }
+            fn release_anim_set(&mut self, _: u32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn set_anim_options(&mut self, _: u32, options: u32) -> Result<(), ()> {
+                self.options.push(options);
+                Ok(())
+            }
+            fn anim_set_end_time(&self, _: u32) -> Result<i32, ()> {
+                Ok(1000)
+            }
+            fn anim_base_delta(&self, _: u32) -> Result<[f32; 3], ()> {
+                Ok([0.0; 3])
+            }
+            fn model_set_animation(&mut self, _: u32, _: u32, _: f32, _: i32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), ()> {
+                self.blends.push((slot, blend));
+                Ok(())
+            }
+            fn model_stop_animation(&mut self, _: u32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn model_animation_set_end_time(&self, _: u32) -> Result<Option<i32>, ()> {
+                Ok(Some(1000))
+            }
+            fn model_anim_time(&self, _: u32) -> Result<i32, ()> {
+                Ok(0)
+            }
+            fn model_set_anim_time(&mut self, slot: u32, time: i32) -> Result<(), ()> {
+                self.times.push((slot, time));
+                Ok(())
+            }
+            fn model_tick(&mut self, delta: i32) -> Result<(), ()> {
+                self.ticks.push(delta);
+                Ok(())
+            }
+        }
+
+        let mut pumper = constructed();
+        let actor = crate::script_lookup::ActorLifetime::for_existing(5).reference();
+        pumper.anims.init_actor(actor, Some(FrameKey(9)));
+        let mut tracks = crate::animation_blending::AnimationTracks::default();
+        let mut no_open = |_: &str| Ok(None);
+        let mut cap = Capture::default();
+
+        // Initially anim == next_anim == 0: no-op.
+        pumper
+            .set_anim(0.0, &mut tracks, &mut no_open, &mut cap)
+            .unwrap();
+        assert!(cap.names.is_empty());
+
+        // GameInit pattern: anim = -1, next_anim = 0 (ANIM_BREATH01A -> "breath01a.i3d").
+        pumper.anim = u32::MAX;
+        pumper.next_anim = 0;
+        pumper.anim_once = true;
+        pumper.anim_use_track = false;
+        pumper
+            .set_anim(0.0, &mut tracks, &mut no_open, &mut cap)
+            .unwrap();
+        assert_eq!(cap.names, vec![b"breath01a.i3d".to_vec()]);
+        assert_eq!(cap.options, vec![crate::animation_blending::I3DANIMOP_ONCE]);
+        assert_eq!(cap.ticks, vec![0]);
+        assert_eq!(cap.times, vec![(0, 0)]);
+        assert_eq!(pumper.anim, 0);
+        assert_eq!(pumper.anims.machine.anim0_id, u32::MAX);
+
+        // Private pumper animation 0x10008 -> "turn1.I3D" with speed 4.0 -> -4.0 into slot 1.
+        pumper.next_anim = 0x10008;
+        pumper.anim_once = false;
+        pumper
+            .set_anim(-1.0, &mut tracks, &mut no_open, &mut cap)
+            .unwrap();
+        assert_eq!(cap.names[1], b"turn1.I3D");
+        assert_eq!(cap.options[1], crate::animation_blending::I3DANIMOP_LOOP);
+        assert_eq!(pumper.anims.machine.blend_speed, -4.0);
+        assert_eq!(pumper.anim, 0x10008);
+
+        // Unknown private code (and boundary 0xffff / out-of-range catalog index 600)
+        // still update anim = next_anim without calling SetAnim.
+        for code in [0x10099, 0xffff, 600] {
+            pumper.next_anim = code;
+            pumper
+                .set_anim(0.0, &mut tracks, &mut no_open, &mut cap)
+                .unwrap();
+            assert_eq!(cap.names.len(), 2);
+            assert_eq!(pumper.anim, code);
+        }
     }
 
     #[test]

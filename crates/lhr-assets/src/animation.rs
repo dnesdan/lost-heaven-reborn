@@ -154,6 +154,38 @@ impl PositionTrack {
     }
 }
 
+/// Samples a caller-owned position key channel (`times` in 1/25 s frames,
+/// `values` as `[x, y, z]`) using the exact PC24 vector interpolation of
+/// [`PositionTrack::sample_position_channel`].
+pub fn sample_position_keys(
+    times: &[u16],
+    values: &[[f32; 3]],
+    current_ms: u32,
+) -> Result<[f32; 3]> {
+    if times.is_empty()
+        || times.len() != values.len()
+        || times.len() > u16::MAX as usize
+        || times.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(Error("invalid 5DS position channel keys".into()));
+    }
+    sample_vector_channel(times, values, current_ms, "position")
+}
+
+/// Samples a caller-owned scale key channel (`times` in 1/25 s frames,
+/// `values` as `[x, y, z]`) using the exact PC24 vector interpolation of
+/// [`ScaleTrack::sample_scale_channel`].
+pub fn sample_scale_keys(times: &[u16], values: &[[f32; 3]], current_ms: u32) -> Result<[f32; 3]> {
+    if times.is_empty()
+        || times.len() != values.len()
+        || times.len() > u16::MAX as usize
+        || times.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(Error("invalid 5DS scale channel keys".into()));
+    }
+    sample_vector_channel(times, values, current_ms, "scale")
+}
+
 fn sample_vector_channel(
     times: &[u16],
     values: &[[f32; 3]],
@@ -1291,5 +1323,21 @@ mod tests {
             actual.map(f32::to_bits),
             [1142184797, 3291708494, 3292440172]
         );
+    }
+
+    #[test]
+    fn sample_position_and_scale_keys_validate_inputs_and_interpolate() {
+        for sample in [sample_position_keys, sample_scale_keys] {
+            assert!(sample(&[], &[], 0).is_err());
+            assert!(sample(&[0, 1], &[[1.0; 3]], 0).is_err());
+            assert!(sample(&[5, 5], &[[1.0; 3], [2.0; 3]], 0).is_err());
+            assert!(sample(&[5, 2], &[[1.0; 3], [2.0; 3]], 0).is_err());
+            let times = [2u16, 12];
+            let values = [[1.0, 2.0, 3.0], [5.0, 6.0, 7.0]];
+            // Before first key clamps to values[0]; at/after last clamps to values[1].
+            assert_eq!(sample(&times, &values, 0).unwrap(), [1.0, 2.0, 3.0]);
+            assert_eq!(sample(&times, &values, 280).unwrap(), [3.0, 4.0, 5.0]);
+            assert_eq!(sample(&times, &values, 600).unwrap(), [5.0, 6.0, 7.0]);
+        }
     }
 }

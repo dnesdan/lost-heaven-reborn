@@ -10844,10 +10844,9 @@
       "rva": "0x00e950",
       "va": "0x40e950",
       "name": "C_animations::SetAnim",
-      "symbol": "lhr_engine::animation_blending::set_anim_stub",
+      "symbol": "lhr_engine::animation_blending::set_anim",
       "tier": "contract",
-      "evidence": "STUB: device-deferred SetAnim (GAME 0x40e950). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Read on Game.exe 0x40e950-0x40f168 with llvm-objdump + mafia-re c894500 game/actors/C_animations.cpp:261-437 (100%, C_animations_machine_de_luxe::SetAnim): disabled/null-model early out, keep_track unsigned > 10 and signed >= 100 prev_track carry-over, use_track .tck rename (refusing buff[64] overruns) via LoadTrack (0x40e020) or GetTrack (0x40e4a0) with model pos / prev_track last pos (LS3DF 0x2e920 association) and scaled local basis, anim_cache.Create (0x4104f0), SetOptions (once ? 1 : 2), slot 0/1 selection (leaving anim0_once untouched on the first-anim branch 0x40ec31, stopping the more-blended-out slot on blend > 0.5f, 0.95f/0.05f blend weights, EqualTime 0x40e7f0), next_start override, start >= 0.0f Tick(0) + SetAnimTime, prev_track correction over rest using next track start_pos or inlined GetAnimBaseDelta (\"blnd\" 0x63228c) rotated via local matrix (directions non-empty) or track_matrix (LS3DF 0x2e920), and guaranteed caller Release on every exit path. Wired onto MissionLoadSession via SessionSetAnimBackend over driver AnimationSetKey -> ModelArena::set_original_model_animation_set / tick_original_model_animation. Pinned by rva_00e950_set_anim_slots_blending_tracks_and_correction and pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_model_hose. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -18250,6 +18249,24 @@
       "symbol": "lhr_engine::actor_world::ActorWorld::load_box_new_data",
       "tier": "contract",
       "evidence": "mafia-re c894500 game/actors/C_box_new.cpp:85-126 (100.00%), whole body: the version byte, versions 0/1/2 read is_box and the five floats, 1 adds hit_sound, 2 adds hit_sound and its restart byte and material, other versions read nothing more; the weight clamp to [.01, 100000] runs on every path (a NaN passes), including an exhausted chunk with no version byte, where every native read stores nothing; returns true. Each read of an exhausted payload stores nothing, as C_chunk::Read. Tests: actor_world box_new_tests box_load_data_dispatches_flags_and_clamps (every variant, short payloads, the missing version byte); box_new_actor weight_clamp_pins_both_sides_and_passes_nan, load_flag_decodes_known_and_other_values."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7f8e0",
+      "va": "0x47f8e0",
+      "name": "C_pumper::SetAnim",
+      "symbol": "lhr_engine::pumper_actor::PumperState::set_anim",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x47f8e0-0x47f94e with llvm-objdump: no-op when anim == next_anim; for next_anim < 0xffff resolves _anim_info_[next_anim].filename via original_anim_info_name, else calls C_pumper::GetAnimName (0x480f40); when non-null calls anims.SetAnim(name, false, false, anim_once, 4.0f, start, anim_use_track, false, NULL, false, -1) (0x40e950); then stores anim = next_anim. Wired onto MissionLoadSession::pumper_set_anim. Pinned by set_anim_rva_7f8e0_dispatches_catalog_and_private_names_and_updates_anim and pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_model_hose. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x80f40",
+      "va": "0x480f40",
+      "name": "C_pumper::GetAnimName",
+      "symbol": "lhr_engine::pumper_actor::PumperState::get_anim_name",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x480f40-0x480fa1 with llvm-objdump (jump table 0x480fa4, strings 0x634504..0x634584): maps 0x10000..=0x10008 to Nuda01.I3D, Nuda02.I3D, Nuda03.I3D, NudaStativ.I3D, KurakZapaleni.I3D, KurakZahozeni.I3D, KurakPotahnuti.I3D, KurakLoop.I3D, turn1.I3D and all other codes to NULL. Pinned by get_anim_name_rva_80f40_matches_binary_switch_table. Contract tier: no differential run."
     }
   ],
   "vm": {

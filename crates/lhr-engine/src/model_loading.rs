@@ -391,7 +391,7 @@ pub struct ModelArena {
         Option<crate::loaded_visual_resources::LoadedVisualResources>,
     /// The driver's `I3D_animation_set` heap (`CreateAnimationSet`, LS3DF
     /// 0x192c0), whose sets the anim cache holds.
-    animation_sets: crate::animation_set_store::AnimationSetArena,
+    pub(crate) animation_sets: crate::animation_set_store::AnimationSetArena,
     /// Driver-created `I3D_pose` objects (`CreatePose`, LS3DF 0x19320) and
     /// their refcounts, shared by the models' interpolators.
     pub(crate) poses: crate::animation_pose::PoseRegistry,
@@ -3022,6 +3022,22 @@ impl ModelArena {
     pub fn state(&self, key: FrameKey) -> Result<&I3dFrameState, ModelError> {
         self.frame_index(key)?;
         Ok(self.graph.state(key)?)
+    }
+    /// Refreshed 4x4 row-major local matrix (`I3D_frame::GetLocalMatrix`, GAME `0x40de20`).
+    pub fn frame_local_matrix(&mut self, key: FrameKey) -> Result<[[f32; 4]; 4], ModelError> {
+        self.frame_index(key)?;
+        let e = self.graph.local_matrix(key)?.elements;
+        Ok([
+            [e[0], e[1], e[2], e[3]],
+            [e[4], e[5], e[6], e[7]],
+            [e[8], e[9], e[10], e[11]],
+            [e[12], e[13], e[14], e[15]],
+        ])
+    }
+    #[cfg(test)]
+    pub(crate) fn add_model_member_for_test(&mut self, model: ModelKey, member: FrameKey) {
+        let mi = self.model_index(model).expect("live model");
+        self.models[mi].frames.push(member);
     }
     pub fn links(&self, key: FrameKey) -> Result<crate::frame_transform::FrameLinks, ModelError> {
         self.frame_index(key)?;

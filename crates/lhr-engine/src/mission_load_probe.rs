@@ -977,6 +977,9 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
                         anim.index,
                         anim.end_time_ms
                     );
+                    if let Some(t0) = &anim.t0_channels {
+                        out.push_str(&format!(" t0={t0:?}"));
+                    }
                     if let Some((start, end, pump_time)) = anim.pump_notes {
                         out.push_str(&format!(" notes=({start}..{end}, pump_time={pump_time})"));
                     }

@@ -234,9 +234,9 @@ pub struct PumperCensus {
     pub entries: Vec<crate::actor_world::PumperCensusEntry>,
     /// Each distinct model name with its `model_cache.Open` prediction.
     pub models: Vec<(&'static [u8], Result<String, String>)>,
-    /// `ANIM_PUMPAR_HADICE` and `ANIM_PUMPAR` resolved through the session's
-    /// `_anim_index_` and opened into a scratch animation set (no cache or
-    /// arena effect).
+    /// `ANIM_PUMPAR_HADICE`, `ANIM_BREATH01A`, and `ANIM_PUMPAR` resolved
+    /// through the session's `_anim_index_` and opened into a scratch
+    /// animation set (no cache or arena effect).
     pub anims: Vec<Result<crate::actor_world::PumperAnimPrediction, String>>,
     /// Each track with its `LoadTrack` prediction, in call order.
     pub tracks: Vec<(
@@ -1052,6 +1052,7 @@ impl MissionLoadSession {
         }
         let anims = [
             (crate::pumper_actor::ANIM_PUMPAR_HADICE, false),
+            (crate::pumper_actor::ANIM_BREATH01A, false),
             (crate::pumper_actor::ANIM_PUMPAR, true),
         ]
         .into_iter()
@@ -1059,8 +1060,10 @@ impl MissionLoadSession {
             let Some((index, name)) = self.anim_index.anim_name(code) else {
                 return Err(format!("GetAnimIndex({code:#x}) returned -1"));
             };
-            let text = std::str::from_utf8(name)
-                .map_err(|_| format!("anim_info[{index}] outside ASCII"))?;
+            if !name.is_ascii() {
+                return Err(format!("anim_info[{index}] outside ASCII"));
+            }
+            let text = std::str::from_utf8(name).expect("ASCII");
             let path = format!("Anims\\{text}");
             let mut scratch_set = crate::animation_set_keys::AnimationSetOwner::new();
             let mut scratch_loading = false;
@@ -1073,18 +1076,20 @@ impl MissionLoadSession {
                 &mut scratch_loading,
                 &mut scratch_pump,
             )?;
-            let (end_time_ms, pump_notes) = if open_res == 0 {
+            let (end_time_ms, t0_channels, pump_notes) = if open_res == 0 {
                 let end = Some(scratch_set.end_time_ms());
+                let t0 = Some(crate::actor_world::predict_anim_t0_channels(&scratch_set));
                 let notes = read_pump_notes
                     .then(|| crate::actor_world::predict_pumper_pump_time(&scratch_set));
-                (end, notes)
+                (end, t0, notes)
             } else {
-                (None, read_pump_notes.then_some((0, 0, 1000)))
+                (None, None, read_pump_notes.then_some((0, 0, 1000)))
             };
             Ok(crate::actor_world::PumperAnimPrediction {
                 index,
                 name,
                 end_time_ms,
+                t0_channels,
                 pump_notes,
             })
         })
@@ -1155,5 +1160,288 @@ impl MissionLoadSession {
     #[cfg(test)]
     pub(crate) fn kept_active_actors_mut_for_test(&mut self) -> &mut MissionKeptActiveActors {
         &mut self.kept_active_actors
+    }
+}
+
+/// Live session implementation of [`crate::animation_blending::SetAnimBackend`]
+/// binding `C_animations_machine_de_luxe::SetAnim` (`GAME 0x40e950`) directly
+/// onto the session's `ModelArena`, `MissionCaches` (`anim_cache`),
+/// `Installation`, and `HostMessagePump`.
+pub(crate) struct SessionSetAnimBackend<'a> {
+    model: crate::model_loading::ModelKey,
+    arena: &'a mut crate::model_loading::ModelArena,
+    caches: &'a mut crate::mission_resources::MissionCaches,
+    cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
+    installation: &'a lhr_assets::Installation,
+    ls3df_loading_anim: &'a mut bool,
+    host_message_pump: &'a mut crate::host_message_pump::HostMessagePump,
+}
+
+impl crate::animation_blending::SetAnimBackend for SessionSetAnimBackend<'_> {
+    type Set = crate::animation_set_store::AnimationSetKey;
+    type Error = String;
+
+    fn model_pos(&mut self) -> Result<[f32; 3], String> {
+        self.arena
+            .frame_local_position(self.model.root())
+            .map_err(|error| format!("I3D_frame::GetPos: {error:?}"))
+    }
+
+    fn model_local_matrix(&mut self) -> Result<[[f32; 4]; 4], String> {
+        self.arena
+            .frame_local_matrix(self.model.root())
+            .map_err(|error| format!("I3D_frame::GetLocalMatrix: {error:?}"))
+    }
+
+    fn create_anim_set(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<crate::animation_set_store::AnimationSetKey>, String> {
+        let installation = self.installation;
+        let loading_anim = &mut *self.ls3df_loading_anim;
+        let pump = &mut *self.host_message_pump;
+        let created = self
+            .caches
+            .create_animation_set(self.arena, name, self.cache_memory, &mut |set, path| {
+                let path = std::str::from_utf8(path)
+                    .map_err(|_| "animation path outside the ASCII admission".to_string())?;
+                crate::animation_set_store::open_animation_set_from_installation(
+                    set,
+                    path,
+                    0,
+                    installation,
+                    loading_anim,
+                    pump,
+                )
+            })
+            .map_err(|error| {
+                format!(
+                    "anim_cache.Create({}) (GAME 0x4104f0): {error:?}",
+                    String::from_utf8_lossy(name)
+                )
+            })?;
+        Ok(created.set)
+    }
+
+    fn release_anim_set(
+        &mut self,
+        set: crate::animation_set_store::AnimationSetKey,
+    ) -> Result<(), String> {
+        self.arena
+            .animation_sets_mut()
+            .release(set)
+            .map(|_| ())
+            .map_err(|error| format!("I3D_animation_set::Release: {error:?}"))
+    }
+
+    fn set_anim_options(
+        &mut self,
+        set: crate::animation_set_store::AnimationSetKey,
+        options: u32,
+    ) -> Result<(), String> {
+        self.arena
+            .animation_sets_mut()
+            .get_mut(set)
+            .map(|owner| owner.set_options(options))
+            .map_err(|error| format!("I3D_animation_set::SetOptions: {error:?}"))
+    }
+
+    fn anim_set_end_time(
+        &self,
+        set: crate::animation_set_store::AnimationSetKey,
+    ) -> Result<i32, String> {
+        self.arena
+            .animation_sets()
+            .get(set)
+            .map(|owner| owner.end_time_ms())
+            .map_err(|error| format!("I3D_animation_set::GetEndTime: {error:?}"))
+    }
+
+    fn anim_base_delta(
+        &self,
+        set: crate::animation_set_store::AnimationSetKey,
+    ) -> Result<[f32; 3], String> {
+        self.arena
+            .animation_sets()
+            .get(set)
+            .map(crate::animation_blending::anim_base_delta_from_owner)
+            .map_err(|error| format!("GetAnimBaseDelta: {error:?}"))
+    }
+
+    fn model_set_animation(
+        &mut self,
+        set: crate::animation_set_store::AnimationSetKey,
+        slot: u32,
+        weight: f32,
+        mode: i32,
+    ) -> Result<(), String> {
+        self.arena
+            .set_model_animation_set_host(self.model, Some(set), slot, weight, mode)
+            .map(|_| ())
+            .map_err(|error| format!("I3D_model::SetAnimation: {error:?}"))
+    }
+
+    fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), String> {
+        self.arena
+            .set_original_model_animation_blend(self.model, slot, blend)
+            .map_err(|error| format!("I3D_model::SetAnimBlend: {error:?}"))
+    }
+
+    fn model_stop_animation(&mut self, slot: u32) -> Result<(), String> {
+        self.arena
+            .stop_original_model_animation(self.model, slot)
+            .map_err(|error| format!("I3D_model::StopAnimation: {error:?}"))
+    }
+
+    fn model_animation_set_end_time(&self, slot: u32) -> Result<Option<i32>, String> {
+        if let Some(key) = self
+            .arena
+            .original_model_driver_animation_set(self.model, slot)
+            .map_err(|error| format!("I3D_model::GetAnimationSet: {error:?}"))?
+        {
+            let end = self
+                .arena
+                .animation_sets()
+                .get(key)
+                .map(|owner| owner.end_time_ms())
+                .map_err(|error| format!("I3D_animation_set::GetEndTime: {error:?}"))?;
+            return Ok(Some(end));
+        }
+        if let Some(live) = self
+            .arena
+            .original_model_controller(self.model)
+            .map_err(|error| format!("I3D_model::GetAnimationSet: {error:?}"))?
+            .and_then(|controller| controller.live_animation(slot as usize))
+        {
+            return Ok(Some(live.source().duration_ms() as i32));
+        }
+        Ok(None)
+    }
+
+    fn model_anim_time(&self, slot: u32) -> Result<i32, String> {
+        self.arena
+            .original_model_animation_time(self.model, slot)
+            .map_err(|error| format!("I3D_model::GetAnimTime: {error:?}"))
+    }
+
+    fn model_set_anim_time(&mut self, slot: u32, time: i32) -> Result<(), String> {
+        self.arena
+            .set_original_model_animation_time(self.model, slot, time)
+            .map_err(|error| format!("I3D_model::SetAnimTime: {error:?}"))
+    }
+
+    fn model_tick(&mut self, delta: i32) -> Result<(), String> {
+        self.arena
+            .tick_original_model_animation(self.model, delta)
+            .map(|_| ())
+            .map_err(|error| format!("I3D_model::Tick({delta}): {error:?}"))
+    }
+}
+
+impl MissionLoadSession {
+    /// Native hose animation setup sequence from `C_pumper::GameInit`
+    /// (GAME `0x47dab8..0x47dd21`): `anim_cache.Create(name, &set, NULL, NULL)`,
+    /// if `set` then `model->SetAnimation(set, 0, 1.0f, 0)`, then
+    /// `model->Tick(0)`, then if `set` then `set->Release()`. Releases the
+    /// caller's reference even if `SetAnimation` or `Tick(0)` errors.
+    pub fn bind_model_animation_and_tick_zero(
+        &mut self,
+        model: crate::model_loading::ModelKey,
+        name: &[u8],
+    ) -> Result<Option<crate::animation_set_store::AnimationSetKey>, String> {
+        let mut backend = SessionSetAnimBackend {
+            model,
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            ls3df_loading_anim: &mut self.ls3df_loading_anim,
+            host_message_pump: &mut self.host_message_pump,
+        };
+        use crate::animation_blending::SetAnimBackend;
+        let set = backend.create_anim_set(name)?;
+        let result = (|| -> Result<(), String> {
+            if let Some(key) = set {
+                backend.model_set_animation(key, 0, 1.0, 0)?;
+            }
+            backend.model_tick(0)?;
+            Ok(())
+        })();
+        if let Some(key) = set {
+            let release = backend.release_anim_set(key);
+            result?;
+            release?;
+        } else {
+            result?;
+        }
+        Ok(set)
+    }
+
+    /// Run `C_pumper::SetAnim` (`GAME 0x47f8e0` -> `C_animations_machine_de_luxe::SetAnim`
+    /// `GAME 0x40e950`) on a live session pumper actor whose `anims` machine is
+    /// bound to a `FRAME_MODEL` in `self.arena`.
+    ///
+    /// Note: single-slot playback (`GameInit` idle into slot 0 at weight 1.0)
+    /// ticks cleanly; a blending transition with `start >= 0.0` (weights 0.95
+    /// / 0.05) surfaces `OwnedInterpolatorTick`'s multi-slot blend boundary
+    /// explicitly while still releasing the caller's animation-set reference.
+    pub fn pumper_set_anim(
+        &mut self,
+        actor: ActorReferenceId,
+        start: f32,
+        tracks: &mut crate::animation_blending::AnimationTracks,
+    ) -> Result<(), String> {
+        let model_frame = {
+            let loader = self.loader.as_ref().ok_or("mission actors unavailable")?;
+            let pumper = loader
+                .content
+                .actors
+                .world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))?;
+            pumper.anims.model
+        };
+        let Some(model_frame) = model_frame else {
+            // Native C_pumper::SetAnim still writes `anim = next_anim` even
+            // when `anims.SetAnim` early-outs on a NULL model (0x47f93f).
+            let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+            let pumper = loader
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))?;
+            pumper.anim = pumper.next_anim;
+            return Ok(());
+        };
+        let model = crate::model_loading::ModelKey(model_frame);
+        self.arena.model(model).map_err(|error| {
+            format!("C_pumper::SetAnim: model frame {model_frame:?}: {error:?}")
+        })?;
+        let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+        let pumper = loader
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))?;
+        let installation = &self.installation;
+        let mut open_track = |path: &str| {
+            installation
+                .read_optional_original_path(path)
+                .map_err(|error| format!("{path}: {error:?}"))
+        };
+        let mut backend = SessionSetAnimBackend {
+            model,
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            ls3df_loading_anim: &mut self.ls3df_loading_anim,
+            host_message_pump: &mut self.host_message_pump,
+        };
+        pumper
+            .set_anim(start, tracks, &mut open_track, &mut backend)
+            .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))
     }
 }
