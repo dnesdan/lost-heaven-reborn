@@ -87,16 +87,10 @@ pub const PUMPER_CIGARETTE_MODELS: [&[u8]; 4] = [
 pub const PUMPER_TRACKS: [&[u8]; 3] = [b"turn1.tck", b"Nuda01.tck", b"Nuda02.tck"];
 
 /// A dependency of `C_pumper::GameInit` with no session owner, in the
-/// binary's call order.
+/// binary's call order (`GetAnimIndex` GAME `0x408760` over `_anim_index_`
+/// is owned by the session via [`crate::animation_catalog::OriginalAnimationIndex`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PumperGameInitBlocker {
-    /// `GetAnimIndex` GAME 0x408760 (ported as
-    /// [`crate::player_control::AnimationIndexTable::get_anim_index`]),
-    /// reached for the hose, for `next_anim` and for `pumpar.i3d`: the
-    /// session holds no `_anim_index_`, which `InitAnimIndex` (GAME
-    /// 0x4086b0) builds at process start (mafia-re c894500
-    /// game/Main.cpp:1168).
-    AnimIndex,
     /// A hose `FRAME_MODEL`'s `SetAnimation` (LS3DF 0x337b0) and `Tick(0)`
     /// with the set `anim_cache.Create` gave: the cache's set is a native
     /// word image the model arena's animation path does not take.
@@ -121,7 +115,6 @@ impl PumperGameInitBlocker {
     /// A short label with the GAME address.
     pub fn label(self) -> &'static str {
         match self {
-            Self::AnimIndex => "GetAnimIndex GAME 0x408760 (no session _anim_index_)",
             Self::HoseAnimation => {
                 "hose SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)"
             }
@@ -134,9 +127,69 @@ impl PumperGameInitBlocker {
     }
 }
 
-/// The first dependency of every `C_pumper::GameInit` with no owner: its
-/// `GetAnimIndex(ANIM_BREATH01A)` is unconditional.
-pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::AnimIndex;
+/// The first unconditional dependency of every `C_pumper::GameInit` with no
+/// owner (attendants with a `FRAME_MODEL` hose reach `HoseAnimation` earlier).
+pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::MachineSetAnim;
+
+/// Read-only prediction of `C_pumper::GameInit`'s `GetAnimIndex` +
+/// `anim_cache.Create` lookup for one animation code (`ANIM_PUMPAR_HADICE` or
+/// `ANIM_PUMPAR`), plus the `notify` note-key `pump_time` calculation for
+/// `ANIM_PUMPAR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PumperAnimPrediction {
+    pub index: i32,
+    pub name: &'static [u8],
+    pub end_time_ms: Option<i32>,
+    /// For `ANIM_PUMPAR`: `(note_start, note_end, pump_time)` from `"notify"`
+    /// notes `0x2a`/`0x2b` with the unsigned `< 1000 => 1000` clamp.
+    pub pump_notes: Option<(i32, i32, u32)>,
+}
+
+/// Compute `C_pumper::GameInit`'s `(note_start, note_end, pump_time)` from a
+/// loaded `ANIM_PUMPAR` [`crate::animation_set_keys::AnimationSetOwner`]
+/// (GAME `0x47ddf2-0x47e0d1`; `if (set)` note-key loop and unsigned `< 1000`
+/// clamp at `0x47df77-0x47e0d1`, mafia-re c894500 `game/actors/C_pumper.cpp:279-309`).
+pub fn predict_pumper_pump_time(
+    set: &crate::animation_set_keys::AnimationSetOwner,
+) -> (i32, i32, u32) {
+    use crate::animation_set_keys::{
+        anim_index, get_note_key, num_note_keys, DbgBackend, StrcmpBackend,
+    };
+    use crate::pumper_actor::{PUMPER_NOTE_END_FUEL, PUMPER_NOTE_START_FUEL};
+
+    struct ByteStrcmp;
+    impl StrcmpBackend for ByteStrcmp {
+        fn strcmp(&mut self, a: &[u8], b: &[u8]) -> i32 {
+            match a.cmp(b) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+    }
+    struct SilentDbg;
+    impl DbgBackend for SilentDbg {
+        fn dbg(&mut self, _: &'static str, _: u32, _: u32) {}
+    }
+
+    let mut note_start = 0i32;
+    let mut note_end = 0i32;
+    let link = anim_index(set, b"notify", &mut ByteStrcmp);
+    let num = num_note_keys(set, 0, link as u32, None, &mut SilentDbg);
+    for key in 0..num {
+        if let Ok((time, note)) = get_note_key(set, 0, link as u32, key as u32, &mut SilentDbg) {
+            let note = note as i16;
+            if note == PUMPER_NOTE_START_FUEL {
+                note_start = time;
+            } else if note == PUMPER_NOTE_END_FUEL {
+                note_end = time;
+            }
+        }
+    }
+    let diff = note_end.wrapping_sub(note_start) as u32;
+    let pump_time = if diff < 1000 { 1000 } else { diff };
+    (note_start, note_end, pump_time)
+}
 
 /// What `_pumpa_hadice%i` is in the scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +259,37 @@ fn lookup<T>(
 }
 
 impl ActorWorld {
+    /// First unowned `C_pumper::GameInit` dependency for `actor` in call order:
+    /// `HoseAnimation` when `_pumpa_hadice{id}` resolves to a `FRAME_MODEL` in
+    /// `scene`, otherwise `MachineSetAnim`. Reads only.
+    pub fn pumper_first_blocker(
+        &self,
+        actor: ActorReferenceId,
+        arena: &ModelArena,
+        scene: SceneKey,
+    ) -> PumperGameInitBlocker {
+        let Ok(pumper) = self.pumper(actor) else {
+            return PUMPER_FIRST_BLOCKER;
+        };
+        let hose_name = format!("_pumpa_hadice{}", pumper.id);
+        let is_model_hose = arena
+            .scene_find_frame(
+                scene,
+                Some(hose_name.as_bytes()),
+                ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .ok()
+            .flatten()
+            .and_then(|hose| arena.state(hose).ok())
+            .is_some_and(|state| state.kind == FrameKind::Model);
+        if is_model_hose {
+            PumperGameInitBlocker::HoseAnimation
+        } else {
+            PumperGameInitBlocker::MachineSetAnim
+        }
+    }
+
     /// Every attendant in storage order as `C_pumper::GameInit` would find
     /// it over `arena`, the mission `scene` and the loaded `web` (see
     /// [`PumperCensusEntry`]). Reads only.
@@ -261,7 +345,7 @@ impl ActorWorld {
                                 ENUMF_ALL,
                                 MAX_LOOKUP_VISITS,
                             ),
-                            "FindChildFrame",
+                            &format!("FindChildFrame({})", String::from_utf8_lossy(name)),
                         )
                         .map(|found| found.is_some())
                     };
@@ -294,7 +378,6 @@ impl ActorWorld {
             census.pump_node = web
                 .as_ref()
                 .and_then(|web| web.find_node_id(pumper.pump_node_id as u16).ok());
-            census.blockers.push(PumperGameInitBlocker::AnimIndex);
             if matches!(census.hose, Some(PumperHose::Model { .. })) {
                 census.blockers.push(PumperGameInitBlocker::HoseAnimation);
             }

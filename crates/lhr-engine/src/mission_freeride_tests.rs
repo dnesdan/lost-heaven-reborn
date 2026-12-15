@@ -908,7 +908,11 @@ fn lookup_host_failure_retains_creators_and_does_not_attempt_fallback_or_update(
             None,
         )
         .unwrap();
-    session.arena.set_frame_name(marker, Some(&[0x80])).unwrap();
+    session
+        .arena
+        .set_frame_name(marker, Some(b"marker"))
+        .unwrap();
+    session.arena.frames[(marker.0 - 1) as usize].original_name_bytes = Some(b"bad\0name".to_vec());
     session.arena.scene_add_frame(scene, marker).unwrap();
     session
         .arena
@@ -940,6 +944,110 @@ fn lookup_host_failure_retains_creators_and_does_not_attempt_fallback_or_update(
         Err(FreerideSetupError::AlreadyEntered)
     ));
     discard(&mut session);
+}
+
+#[test]
+fn locate_start_frame_passes_high_byte_siblings_under_initial_c_and_refuses_non_default_locale() {
+    use crate::frame_name_comparison::Ls3dfNameLocale;
+    // 1. Under InitialC, a high-byte sibling linked ahead of the start marker
+    // does not break LocateStartFrame.
+    let fixture = fixture();
+    write_car_index(&fixture);
+    let mut session = fixture.session();
+    session.read_car_database_for_startup().unwrap();
+    session
+        .adopt_freeride_selection_host(1, 0, 7, 1.0, 1.0, 1.0)
+        .unwrap();
+    open(&mut session);
+    let scene = session.scene().unwrap().unwrap();
+    let primary = session.arena.scene_primary_sector(scene).unwrap();
+    let marker = session
+        .arena
+        .insert(
+            crate::frame_transform::I3dFrameState::dummy(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    session
+        .arena
+        .set_frame_name(marker, Some(b"EMETH_7"))
+        .unwrap();
+    session.arena.scene_add_frame(scene, marker).unwrap();
+    session
+        .arena
+        .link_frame(marker, Some(primary.frame()), 0)
+        .unwrap();
+    session.arena.release(marker).unwrap();
+    let high = session
+        .arena
+        .insert(
+            crate::frame_transform::I3dFrameState::dummy(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    session
+        .arena
+        .set_frame_name(high, Some(b"\xa8BODY"))
+        .unwrap();
+    session.arena.scene_add_frame(scene, high).unwrap();
+    // Prepended before marker so EnumSubtree visits the high-byte frame first.
+    session
+        .arena
+        .link_frame(high, Some(primary.frame()), 0)
+        .unwrap();
+    session.arena.release(high).unwrap();
+    session.setup_freeride().unwrap();
+    assert_eq!(
+        session.freeride_setup_progress().start_frame(),
+        Some(session.arena.lookup_reference(marker))
+    );
+    discard(&mut session);
+
+    // 2. Under NonDefault locale, LocateStartFrame refuses with UnsupportedLocale.
+    let fixture2 = self::fixture();
+    write_car_index(&fixture2);
+    let mut session2 = fixture2.session();
+    session2.read_car_database_for_startup().unwrap();
+    session2
+        .adopt_freeride_selection_host(1, 0, 7, 1.0, 1.0, 1.0)
+        .unwrap();
+    open(&mut session2);
+    let scene2 = session2.scene().unwrap().unwrap();
+    let primary2 = session2.arena.scene_primary_sector(scene2).unwrap();
+    let high2 = session2
+        .arena
+        .insert(
+            crate::frame_transform::I3dFrameState::dummy(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    session2
+        .arena
+        .set_frame_name(high2, Some(b"\xa8BODY"))
+        .unwrap();
+    session2.arena.scene_add_frame(scene2, high2).unwrap();
+    session2
+        .arena
+        .link_frame(high2, Some(primary2.frame()), 0)
+        .unwrap();
+    session2.arena.release(high2).unwrap();
+    session2.arena.frame_name_locale = Ls3dfNameLocale::NonDefault;
+    assert!(matches!(
+        session2.setup_freeride(),
+        Err(FreerideSetupError::StartFrameLookup(
+            crate::frame_lookup::FrameLookupError::UnsupportedLocale
+        ))
+    ));
+    discard(&mut session2);
 }
 
 #[test]

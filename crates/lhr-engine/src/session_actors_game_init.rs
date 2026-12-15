@@ -180,10 +180,21 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
 
 /// The first dependency with no session owner of an unowned class
 /// `GameInit` this session has surveyed: `C_pumper::GameInit` (GAME
-/// 0x47caa0, see [`crate::actor_world::PumperGameInitBlocker`]).
-fn unowned_game_init_dependency(vtable: ActorVtable) -> Option<&'static str> {
+/// 0x47caa0, see [`crate::actor_world::PumperGameInitBlocker`]). Inspects
+/// `first_actor`'s live hose so the preflight matches `pumper_census`.
+fn unowned_game_init_dependency(
+    vtable: ActorVtable,
+    first_actor: ActorReferenceId,
+    world: &crate::actor_world::ActorWorld,
+    arena: &crate::model_loading::ModelArena,
+    scene: crate::scene_ownership::SceneKey,
+) -> Option<&'static str> {
     match vtable {
-        ActorVtable::Pumper => Some(crate::actor_world::PUMPER_FIRST_BLOCKER.label()),
+        ActorVtable::Pumper => Some(
+            world
+                .pumper_first_blocker(first_actor, arena, scene)
+                .label(),
+        ),
         _ => None,
     }
 }
@@ -223,6 +234,10 @@ pub struct PumperCensus {
     pub entries: Vec<crate::actor_world::PumperCensusEntry>,
     /// Each distinct model name with its `model_cache.Open` prediction.
     pub models: Vec<(&'static [u8], Result<String, String>)>,
+    /// `ANIM_PUMPAR_HADICE` and `ANIM_PUMPAR` resolved through the session's
+    /// `_anim_index_` and opened into a scratch animation set (no cache or
+    /// arena effect).
+    pub anims: Vec<Result<crate::actor_world::PumperAnimPrediction, String>>,
     /// Each track with its `LoadTrack` prediction, in call order.
     pub tracks: Vec<(
         &'static [u8],
@@ -361,7 +376,13 @@ impl MissionLoadSession {
                     count: 1,
                     first: index,
                     owned: owner.is_some(),
-                    blocked_on: unowned_game_init_dependency(vtable),
+                    blocked_on: unowned_game_init_dependency(
+                        vtable,
+                        actor,
+                        world,
+                        &self.arena,
+                        scene,
+                    ),
                 }),
             }
             if let Some(owner) = owner {
@@ -984,15 +1005,20 @@ impl MissionLoadSession {
     /// The mission's attendants as `C_pumper::GameInit` would find them
     /// (host diagnostics; see [`crate::actor_world::PumperCensusEntry`]),
     /// with what its `model_cache.Open` of
-    /// [`crate::actor_world::PUMPER_CIGARETTE_MODELS`] and its `LoadTrack`
+    /// [`crate::actor_world::PUMPER_CIGARETTE_MODELS`], its `GetAnimIndex` +
+    /// `anim_cache.Create` of `ANIM_PUMPAR_HADICE` and `ANIM_PUMPAR` (plus
+    /// `notify` note keys `0x2a`/`0x2b` for `pump_time`), and its `LoadTrack`
     /// of [`crate::actor_world::PUMPER_TRACKS`] would give for the first
     /// attendant: the models through
     /// [`crate::mission_resources::MissionCaches::predict_model_open`], the
-    /// tracks over a scratch [`crate::animation_blending::AnimationTracks`]
-    /// (the process vector GAME 0x63d2d8, which no step this session owns
-    /// fills), so a later attendant finds `turn1.tck` loaded. `None`
-    /// without mission actors. No session frame, cache item, track or CRT
-    /// draw is made.
+    /// animations into a scratch [`crate::animation_set_keys::AnimationSetOwner`]
+    /// using a clone of `self.host_message_pump` (if no host message pump mode
+    /// was selected on the session yet, `anims` reports that refusal before
+    /// file lookup), and the tracks over a scratch
+    /// [`crate::animation_blending::AnimationTracks`] (the process vector GAME
+    /// 0x63d2d8, which no step this session owns fills), so a later attendant
+    /// finds `turn1.tck` loaded. `None` without mission actors. No session
+    /// frame, cache item, animation set, pump count, track or CRT draw is made.
     pub fn pumper_census(&self) -> Option<PumperCensus> {
         let world = &self.loader.as_ref()?.content.actors.world;
         let scene = self.scene().map_err(|error| format!("{error:?}"));
@@ -1024,6 +1050,45 @@ impl MissionLoadSession {
                 });
             models.push((name, prediction));
         }
+        let anims = [
+            (crate::pumper_actor::ANIM_PUMPAR_HADICE, false),
+            (crate::pumper_actor::ANIM_PUMPAR, true),
+        ]
+        .into_iter()
+        .map(|(code, read_pump_notes)| {
+            let Some((index, name)) = self.anim_index.anim_name(code) else {
+                return Err(format!("GetAnimIndex({code:#x}) returned -1"));
+            };
+            let text = std::str::from_utf8(name)
+                .map_err(|_| format!("anim_info[{index}] outside ASCII"))?;
+            let path = format!("Anims\\{text}");
+            let mut scratch_set = crate::animation_set_keys::AnimationSetOwner::new();
+            let mut scratch_loading = false;
+            let mut scratch_pump = self.host_message_pump.clone();
+            let open_res = crate::animation_set_store::open_animation_set_from_installation(
+                &mut scratch_set,
+                &path,
+                0,
+                &self.installation,
+                &mut scratch_loading,
+                &mut scratch_pump,
+            )?;
+            let (end_time_ms, pump_notes) = if open_res == 0 {
+                let end = Some(scratch_set.end_time_ms());
+                let notes = read_pump_notes
+                    .then(|| crate::actor_world::predict_pumper_pump_time(&scratch_set));
+                (end, notes)
+            } else {
+                (None, read_pump_notes.then_some((0, 0, 1000)))
+            };
+            Ok(crate::actor_world::PumperAnimPrediction {
+                index,
+                name,
+                end_time_ms,
+                pump_notes,
+            })
+        })
+        .collect();
         let installation = &self.installation;
         let mut open = |path: &str| {
             installation
@@ -1039,6 +1104,7 @@ impl MissionLoadSession {
         Some(PumperCensus {
             entries,
             models,
+            anims,
             tracks,
         })
     }

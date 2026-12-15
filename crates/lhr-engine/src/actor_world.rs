@@ -862,8 +862,9 @@ pub use game_init::{
 };
 pub use ph_thing_game_init::{BoxNewCensus, BoxNewGameInitReport, PhThingSoundCreator};
 pub use pumper_game_init::{
-    PumperCensusEntry, PumperGameInitBlocker, PumperHomeNode, PumperHose, PUMPER_BONES,
-    PUMPER_CIGARETTE_MODELS, PUMPER_FIRST_BLOCKER, PUMPER_TRACKS,
+    predict_pumper_pump_time, PumperAnimPrediction, PumperCensusEntry, PumperGameInitBlocker,
+    PumperHomeNode, PumperHose, PUMPER_BONES, PUMPER_CIGARETTE_MODELS, PUMPER_FIRST_BLOCKER,
+    PUMPER_TRACKS,
 };
 pub(crate) use traffic_game_init::{
     created_model_type, inspect_pedestrian_model, TRY_DO_RICI_GAME_INIT,
@@ -1462,6 +1463,9 @@ pub struct ActorWorld {
     bridge_table: Option<BridgeTable>,
     bridge_sectors: BridgeSectors,
     traffic_tuning: TrafficTuning,
+    /// Session `_anim_index_` view (`GAME 0x408760` `GetAnimIndex`), defaulting
+    /// to NULL (returning `-1`) until the session installs the initialized table.
+    anim_index: crate::player_control::AnimationIndexTable,
 }
 impl ActorWorld {
     pub(crate) fn lookup_actor_frame(
@@ -1503,7 +1507,17 @@ impl ActorWorld {
             bridge_table: None,
             bridge_sectors: BridgeSectors::default(),
             traffic_tuning: TrafficTuning::default(),
+            anim_index: crate::player_control::AnimationIndexTable::from_existing_entries(None)
+                .expect("null animation index"),
         })
+    }
+
+    pub fn set_anim_index(&mut self, table: crate::player_control::AnimationIndexTable) {
+        self.anim_index = table;
+    }
+
+    pub fn anim_index(&self) -> &crate::player_control::AnimationIndexTable {
+        &self.anim_index
     }
     fn collection(&self, source: ActorSource) -> &ActorCollection {
         match source {
@@ -3224,9 +3238,8 @@ impl ActorWorld {
     }
     /// Genuine C_pumper construction (GAME 0x47c540): the caller's base
     /// owner plus the typed derived state for kind 25 (0x2ac bytes, vtable
-    /// 0x624990, see [`PumperState::construct`]). The constructor's
-    /// `GetAnimIndex(ANIM_BREATH01A)` result stays unresolved: no session
-    /// owns `_anim_index_` (see [`crate::pumper_actor`]).
+    /// 0x624990, see [`PumperState::construct`]), calling
+    /// `GetAnimIndex(ANIM_BREATH01A)` over [`Self::anim_index`].
     pub fn construct_pumper<B: ActorCollectionBackend + ?Sized>(
         &mut self,
         identity: u32,
@@ -3240,7 +3253,7 @@ impl ActorWorld {
         })?;
         let actor = self.construct_base(identity, base, backend)?;
         let i = self.index(actor).expect("constructed pumper owner");
-        self.actors[i].pumper = Some(PumperState::construct(seed));
+        self.actors[i].pumper = Some(PumperState::construct(seed, &self.anim_index));
         self.actors[i].state.vtable = ActorVtable::Pumper;
         self.actors[i].state.word_10 = 25;
         Ok(actor)
@@ -8807,7 +8820,19 @@ mod pumper_tests {
         assert_eq!((pumper.home_node_id, pumper.pump_node_id), (0x29a, 0x29b));
         assert_eq!((pumper.id, pumper.dabing_id), (0, 0x497cc));
         assert_eq!(pumper.sound_ids[0], 0x1e);
+        // Without InitAnimIndex (_anim_index_ == NULL), GetAnimIndex(1) returns -1.
+        assert_eq!((pumper.anim, pumper.next_anim), (u32::MAX, u32::MAX));
         assert!(world.inspect_pumper(actor).is_some());
+        let mut with_index = pumper_world(8);
+        let anim_index = crate::animation_catalog::OriginalAnimationIndex::init_original();
+        with_index.set_anim_index(anim_index.table().clone());
+        let mut heap2 = Heap {
+            identity: 0x81000400,
+            ..Heap::default()
+        };
+        let actor2 = self::actor(&mut with_index, &mut heap2);
+        let pumper2 = with_index.pumper(actor2).unwrap();
+        assert_eq!((pumper2.anim, pumper2.next_anim), (0, 0));
         let mut empty = pumper_world(8);
         let mut null = Heap {
             null: true,

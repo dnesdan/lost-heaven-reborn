@@ -371,6 +371,18 @@ mod tests {
         arena.set_frame_name(model.root(), Some(&[0x80])).unwrap();
         assert_eq!(
             arena.scene_find_child_frame(scene, Some(b"marker"), 0xffff, 32),
+            Ok(Some(child))
+        );
+        arena.frame_name_locale = crate::frame_name_comparison::Ls3dfNameLocale::NonDefault;
+        assert_eq!(
+            arena.scene_find_child_frame(scene, Some(b"marker"), 0xffff, 32),
+            Err(FrameLookupError::UnsupportedLocale)
+        );
+        arena.frame_name_locale = crate::frame_name_comparison::Ls3dfNameLocale::InitialC;
+        arena.frames[(model.root().0 - 1) as usize].original_name_bytes =
+            Some(b"bad\0name".to_vec());
+        assert_eq!(
+            arena.scene_find_child_frame(scene, Some(b"marker"), 0xffff, 32),
             Err(FrameLookupError::UnsupportedName)
         );
         arena.set_frame_name(model.root(), Some(b"parent")).unwrap();

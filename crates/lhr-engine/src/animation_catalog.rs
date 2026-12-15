@@ -653,6 +653,86 @@ pub fn init_original_animation_index<B: crate::animation_index::AnimationIndexBa
         .map_err(OriginalAnimationIndexError::Index)
 }
 
+/// `_anim_info_[index].name` for a non-negative catalog index; returns `None`
+/// for negative indices, out-of-range indices, or the `0xffff` sentinel.
+pub fn original_anim_info_name(index: i32) -> Option<&'static [u8]> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| ORIGINAL_ANIMATION_CATALOG.get(i))
+        .and_then(|entry| entry.filename)
+}
+
+/// Session-owned projection of Game's process-start `_anim_index_`
+/// (`InitAnimIndex` GAME `0x4086b0` at `Main.cpp:1168`, `GetAnimIndex` GAME
+/// `0x408760`), built once from [`ORIGINAL_ANIMATION_CATALOG`] (`_anim_info_`,
+/// GAME `0x62e488`). Survives mission close like native process globals; freed
+/// only when the session drops (native cleanup `GAME 0x408750`, mafia-re
+/// `DoneAnimIndex`, original name unknown, runs at process exit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalAnimationIndex {
+    count: u32,
+    table: crate::player_control::AnimationIndexTable,
+}
+
+impl OriginalAnimationIndex {
+    /// Runs `InitAnimIndex` (`GAME 0x4086b0`) over [`ORIGINAL_ANIMATION_CATALOG`].
+    pub fn init_original() -> Self {
+        struct SessionAnimIndexBackend;
+        impl crate::animation_index::AnimationIndexBackend for SessionAnimIndexBackend {
+            type Error = &'static str;
+            fn allocate(&mut self, bytes: u32) -> Result<u32, Self::Error> {
+                if bytes == 0 {
+                    return Err("zero-byte animation index allocation");
+                }
+                Ok(0x10000)
+            }
+            fn release(&mut self, _pointer_identity: u32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        let mut state = crate::animation_index::AnimationIndexState::from_existing_globals(0, 0);
+        // `init_anim_index` ignores `resource_identity` (scanning `code` only);
+        // these opaque nonzero ids satisfy `bind_original_animation_catalog`
+        // without leaking outside this constructor.
+        let mut identity = 0x20000u32;
+        init_original_animation_index(
+            &mut state,
+            |_| {
+                identity += 4;
+                Ok(identity)
+            },
+            &mut SessionAnimIndexBackend,
+        )
+        .expect("static ORIGINAL_ANIMATION_CATALOG initializes _anim_index_");
+        let count = state.count();
+        let table = state
+            .table()
+            .expect("initialized _anim_index_ yields AnimationIndexTable");
+        Self { count, table }
+    }
+
+    /// `GetAnimIndex(code)` (`GAME 0x408760`): returns the `_anim_info_` index,
+    /// or `-1` when `code` is absent.
+    pub fn get_anim_index(&self, code: u32) -> i32 {
+        self.table.get_anim_index(code)
+    }
+
+    /// `GetAnimIndex(code)` followed by `_anim_info_[index].name` when `index > -1`.
+    pub fn anim_name(&self, code: u32) -> Option<(i32, &'static [u8])> {
+        let index = self.get_anim_index(code);
+        let name = original_anim_info_name(index)?;
+        Some((index, name))
+    }
+
+    pub fn table(&self) -> &crate::player_control::AnimationIndexTable {
+        &self.table
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 /// Game-global animation preload latch for NOANIMPRELOAD (mafia-re 113b5b6
 /// game/mission/C_program.cpp:6766, C_game::SetAnimPreload GAME 0x47b690).
 /// C_game::Init stores true (game.cpp:318); NOANIMPRELOAD clears it with
@@ -736,6 +816,28 @@ mod tests {
         assert_eq!(index.get_anim_index(0x0001), 0);
         assert_eq!(index.get_anim_index(0x0202), 23);
         assert_eq!(index.get_anim_index(0x0154), 575);
+    }
+
+    #[test]
+    fn original_animation_index_resolves_pumper_and_breath_codes_and_sentinel() {
+        let anim_index = OriginalAnimationIndex::init_original();
+        assert_eq!(anim_index.count(), 576);
+        assert_eq!(
+            anim_index.anim_name(0x0001),
+            Some((0, b"breath01a.i3d".as_slice()))
+        );
+        assert_eq!(
+            anim_index.anim_name(0x0153),
+            Some((574, b"pumpar.i3d".as_slice()))
+        );
+        assert_eq!(
+            anim_index.anim_name(0x0154),
+            Some((575, b"pumpar hadice.i3d".as_slice()))
+        );
+        assert_eq!(anim_index.get_anim_index(0xdead_beef), -1);
+        assert_eq!(anim_index.anim_name(0xdead_beef), None);
+        assert_eq!(original_anim_info_name(-1), None);
+        assert_eq!(original_anim_info_name(576), None);
     }
 
     #[test]

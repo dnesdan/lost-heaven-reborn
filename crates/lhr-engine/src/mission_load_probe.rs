@@ -966,14 +966,34 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
                 )
             })
             .collect();
+        let anims: Vec<String> = census
+            .anims
+            .iter()
+            .map(|prediction| match prediction {
+                Ok(anim) => {
+                    let mut out = format!(
+                        "{:?}[{}] end_ms={:?}",
+                        String::from_utf8_lossy(anim.name),
+                        anim.index,
+                        anim.end_time_ms
+                    );
+                    if let Some((start, end, pump_time)) = anim.pump_notes {
+                        out.push_str(&format!(" notes=({start}..{end}, pump_time={pump_time})"));
+                    }
+                    out
+                }
+                Err(error) => format!("<{error}>"),
+            })
+            .collect();
         let tracks: Vec<String> = census
             .tracks
             .iter()
             .map(|(name, prediction)| format!("{:?} {prediction:?}", String::from_utf8_lossy(name)))
             .collect();
         line.push_str(&format!(
-            "; models [{}]; tracks (first attendant) [{}]",
+            "; models [{}]; anims [{}]; tracks (first attendant) [{}]",
             models.join(", "),
+            anims.join(", "),
             tracks.join(", ")
         ));
     }

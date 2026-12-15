@@ -4825,7 +4825,7 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
     stage_track_slots(&mut session);
     session.game_inline_mut().seed_random(4242);
     let random = session.game_state().random_state();
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: GetAnimIndex GAME 0x408760 (no session _anim_index_)]; owned C_detector\u{d7}1@1";
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_animations_machine_de_luxe::SetAnim GAME 0x40e950 (stub)]; owned C_detector\u{d7}1@1";
     let counts = session.owned_counts().unwrap();
     for _ in 0..2 {
         let (result, presents) = presented_actors_game_init(&mut session);
@@ -4837,7 +4837,10 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
         assert!(track_slots_staged(&session));
         assert!(!detector_runtime_started(&session, detector));
         let world = &session.loader().unwrap().content.actors.world;
-        assert!(!world.pumper(pumper).unwrap().holds_game_init_state());
+        let state = world.pumper(pumper).unwrap();
+        assert!(!state.holds_game_init_state());
+        // Session installed _anim_index_, so C_pumper::C_pumper resolved ANIM_BREATH01A -> 0.
+        assert_eq!((state.anim, state.next_anim), (0, 0));
         assert_eq!(session.actors_game_init(), None);
     }
     let census = session.pumper_census().unwrap();
@@ -4863,11 +4866,19 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
     assert_eq!(
         entry.blockers,
         [
-            PumperGameInitBlocker::AnimIndex,
             PumperGameInitBlocker::MachineSetAnim,
             PumperGameInitBlocker::Sounds,
             PumperGameInitBlocker::Ground,
         ]
+    );
+    assert_eq!(census.anims.len(), 2);
+    assert_eq!(census.anims[0].as_ref().unwrap().name, b"pumpar hadice.i3d");
+    assert_eq!(census.anims[0].as_ref().unwrap().index, 575);
+    assert_eq!(census.anims[1].as_ref().unwrap().name, b"pumpar.i3d");
+    assert_eq!(census.anims[1].as_ref().unwrap().index, 574);
+    assert_eq!(
+        census.anims[1].as_ref().unwrap().pump_notes,
+        Some((0, 0, 1000))
     );
     // The fixture loads no web: GameInit would read nodes[-1].
     assert!(entry.home_node.is_err());
@@ -4995,7 +5006,6 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     assert_eq!(
         e0.blockers,
         [
-            PumperGameInitBlocker::AnimIndex,
             PumperGameInitBlocker::HoseAnimation,
             PumperGameInitBlocker::MachineSetAnim,
             PumperGameInitBlocker::Sounds,
@@ -5038,4 +5048,166 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     }
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn predict_pumper_pump_time_reads_notify_notes_and_clamps_unsigned_below_1000() {
+    use crate::actor_world::predict_pumper_pump_time;
+    use crate::animation_set_keys::{AnimationSetData, AnimationSetOwner, FrameAnim, ANIMF_NOTE};
+    let make_set = |notes: &[(u16, u16)]| {
+        let mut keys_words = vec![ANIMF_NOTE as u16, 0, notes.len() as u16];
+        for &(ticks, _) in notes {
+            keys_words.push(ticks);
+        }
+        for &(_, code) in notes {
+            keys_words.push(code);
+        }
+        AnimationSetOwner {
+            vtable_ls3df: 0x1009_b3e0,
+            refcount: 1,
+            options: 1,
+            data: Some(AnimationSetData {
+                num_anims: 1,
+                end_time: 100,
+                anims: vec![FrameAnim {
+                    frame_name: b"notify".to_vec(),
+                    keys_words,
+                    guard_lo: 0,
+                    guard_hi: 0,
+                }],
+            }),
+        }
+    };
+    // 10 * 40 = 400 ms, 85 * 40 = 3400 ms -> diff 3000 ms.
+    let normal = make_set(&[(10, 0x2a), (20, 0x3e), (85, 0x2b)]);
+    assert_eq!(predict_pumper_pump_time(&normal), (400, 3400, 3000));
+    // 10 * 40 = 400 ms, 30 * 40 = 1200 ms -> diff 800 ms < 1000 => clamped to 1000.
+    let short = make_set(&[(10, 0x2a), (30, 0x2b)]);
+    assert_eq!(predict_pumper_pump_time(&short), (400, 1200, 1000));
+    // note_end < note_start: unsigned wrap is >= 1000 (native cmpl $0x3e8 + jae).
+    let reversed = make_set(&[(30, 0x2a), (10, 0x2b)]);
+    assert_eq!(
+        predict_pumper_pump_time(&reversed),
+        (1200, 400, (-800i32) as u32)
+    );
+}
+
+#[test]
+fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_model_hose() {
+    use crate::animation_set_keys::ANIMF_NOTE;
+    let five_ds = |end_time: u16, frames: &[(&[u8], &[u16])]| {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(frames.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&end_time.to_le_bytes());
+        let table = payload.len();
+        payload.resize(table + frames.len() * 8, 0);
+        for (index, (name, keys)) in frames.iter().enumerate() {
+            let name_at = payload.len() as u32;
+            payload.extend_from_slice(name);
+            payload.push(0);
+            if payload.len() % 2 == 1 {
+                payload.push(0);
+            }
+            let keys_at = payload.len() as u32;
+            for word in *keys {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+            payload[table + index * 8..table + index * 8 + 4]
+                .copy_from_slice(&name_at.to_le_bytes());
+            payload[table + index * 8 + 4..table + index * 8 + 8]
+                .copy_from_slice(&keys_at.to_le_bytes());
+        }
+        let mut out = b"5DS\0".to_vec();
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    };
+    let fixture = Fixture::new();
+    fixture.write(
+        "anims/pumpar hadice.5ds",
+        &five_ds(50, &[(b"base", &[0, 0])]),
+    );
+    // notify notes: 0x2a at tick 10 (400 ms), 0x2b at tick 60 (2400 ms) -> pump_time 2000 ms.
+    let notify_keys = [ANIMF_NOTE as u16, 0, 2, 10, 60, 0x2a, 0x2b];
+    fixture.write(
+        "anims/pumpar.5ds",
+        &five_ds(75, &[(b"notify", &notify_keys)]),
+    );
+
+    // 1. With a selected host message pump and a FRAME_MODEL hose on the first pumper:
+    let mut session = session_after_shadow_models(&fixture);
+    let scene = session.scene().unwrap().unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let pumper = content.create_mission_actor_for_test(25);
+    give_actor_frame(&mut session, pumper, [0.0; 3], [0.0, 0.0, 1.0]);
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    let primary = arena.scene_primary_sector(scene).unwrap().frame();
+    let hose = arena.create_model().unwrap().0;
+    arena.set_frame_name(hose, Some(b"_pumpa_hadice0")).unwrap();
+    arena.graph.link_to(hose, Some(primary)).unwrap();
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+
+    // Preflight names HoseAnimation first, matching pumper_census.
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: hose SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)]; owned none";
+    let (result, presents) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Err(expected.to_string()));
+    assert_eq!(presents, 0);
+
+    let counts_before = session.owned_counts().unwrap();
+    let pumps_before = session.host_message_pump().counts();
+    let census = session.pumper_census().unwrap();
+    // Scratch loads have zero side effects on arena, caches, or host pump counts.
+    assert_eq!(session.owned_counts().unwrap(), counts_before);
+    assert_eq!(session.host_message_pump().counts(), pumps_before);
+    assert_eq!(census.anims.len(), 2);
+    let hose_pred = census.anims[0].as_ref().unwrap();
+    assert_eq!(
+        (
+            hose_pred.index,
+            hose_pred.name,
+            hose_pred.end_time_ms,
+            hose_pred.pump_notes
+        ),
+        (575, b"pumpar hadice.i3d".as_slice(), Some(2000), None)
+    );
+    let pump_pred = census.anims[1].as_ref().unwrap();
+    assert_eq!(
+        (
+            pump_pred.index,
+            pump_pred.name,
+            pump_pred.end_time_ms,
+            pump_pred.pump_notes
+        ),
+        (
+            574,
+            b"pumpar.i3d".as_slice(),
+            Some(3000),
+            Some((400, 2400, 2000))
+        )
+    );
+
+    let (_, arena) = session.content_and_arena_mut_for_test();
+    arena.graph.link_to(hose, None).unwrap();
+    arena.release(hose).unwrap();
+    session.discard_terminal().unwrap();
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+
+    // 2. Without a selected HostMessagePumpMode, census.anims reports the refusal cleanly.
+    let mut unpumped = session_after_car_tables_without_pump(&fixture);
+    let (content2, _) = unpumped.content_and_arena_mut_for_test();
+    content2.create_mission_actor_for_test(25);
+    let census2 = unpumped.pumper_census().unwrap();
+    assert_eq!(census2.anims.len(), 2);
+    for anim in &census2.anims {
+        assert!(
+            anim.as_ref()
+                .unwrap_err()
+                .contains("no host message pump mode selected"),
+            "{anim:?}"
+        );
+    }
+    unpumped.discard_terminal().unwrap();
+    assert_eq!(unpumped.owned_counts().unwrap(), Default::default());
 }

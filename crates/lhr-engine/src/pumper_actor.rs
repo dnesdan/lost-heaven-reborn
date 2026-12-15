@@ -22,12 +22,11 @@
 //! adf4944c5cdac23fcc4e9af9ef3ec1ba6234497e57cec2af2ff1a7a15c62a46f
 //! corroborates the class name only, not the PC member layout.
 //!
-//! The constructor's `GetAnimIndex(ANIM_BREATH01A)` reads `_anim_index_`,
-//! which `InitAnimIndex` (GAME 0x4086b0) builds at process start (mafia-re
-//! c894500 game/Main.cpp:1168); no session owns that table, so the result
-//! is held as [`PumperAnim::BreathIndexUnresolved`], never a guessed index.
-//! Nothing reads `anim` or `next_anim` before `GameInit` (which is not
-//! ported, see `pumper_game_init.rs`) rewrites both.
+//! The constructor calls `GetAnimIndex(ANIM_BREATH01A)` (`GAME 0x408760`)
+//! over the caller's [`crate::player_control::AnimationIndexTable`]
+//! (`_anim_index_`, built by `InitAnimIndex` `GAME 0x4086b0` at process start,
+//! mafia-re c894500 game/Main.cpp:1168): `0` when initialized over the
+//! original catalog, or `u32::MAX` (`-1`) when `_anim_index_` is null.
 //!
 //! Members no constructor store and no ported function reaches (`state`
 //! +0xd0, `camera_frame` +0x21c, `inv_matrix` +0x268 and the animation
@@ -39,6 +38,7 @@ use crate::animation_set_store::AnimationSetKey;
 use crate::frame_sound::SoundKey;
 use crate::frame_transform::FrameKey;
 use crate::game_collision::DynamicCollisionKey;
+use crate::player_control::AnimationIndexTable;
 use crate::police_state::PoliceTimer as STimer;
 use crate::script_scheduler::ActorReferenceId;
 
@@ -67,17 +67,6 @@ pub const PUMPER_NOTE_END_FUEL: i16 = 0x2b;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PumperSeed {
     pub bytes_00_2ab: [u8; 0x2ac],
-}
-
-/// `anim` and `next_anim` (+0xd4, +0xd8): `_anim_info_` indices or the
-/// attendant's own `PUMPER_ANIM_*` ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PumperAnim {
-    /// The constructor's `GetAnimIndex(ANIM_BREATH01A)` result, which no
-    /// session `_anim_index_` can give (see the module docs).
-    BreathIndexUnresolved,
-    /// A stored id (`-1`, an `_anim_info_` index or a `PUMPER_ANIM_*` id).
-    Id(u32),
 }
 
 /// The members the constructor (0x40e010) gives the embedded
@@ -115,9 +104,10 @@ pub struct PumperState {
     pub sounds: [Option<SoundKey>; PUMPER_NUM_SOUNDS],
     /// +0xcc, saved and loaded only; 0.
     pub unknown_cc: f32,
-    /// +0xd4, +0xd8.
-    pub anim: PumperAnim,
-    pub next_anim: PumperAnim,
+    /// +0xd4, +0xd8: `_anim_info_` indices or `PUMPER_ANIM_*` ids (`uint`
+    /// natively; `u32::MAX` for `-1`).
+    pub anim: u32,
+    pub next_anim: u32,
     /// +0xdc, +0xdd: `SetAnim`'s once (true) and use_track (false).
     pub anim_once: bool,
     pub anim_use_track: bool,
@@ -161,12 +151,13 @@ pub struct PumperState {
 impl PumperState {
     /// GAME 0x47c540 `C_pumper::C_pumper` after the base constructor (see
     /// the module docs). The allocation is consumed, not read.
-    pub(crate) fn construct(_allocation: PumperSeed) -> Self {
+    pub(crate) fn construct(_allocation: PumperSeed, anim_index: &AnimationIndexTable) -> Self {
         let mut sound_ids = [0; PUMPER_NUM_SOUNDS];
         for (index, id) in sound_ids.iter_mut().enumerate() {
             *id = PUMPER_SOUND_FIRST + index as i32;
         }
         sound_ids[0] = PUMPER_SOUND_FIRST_ID;
+        let breath = anim_index.get_anim_index(ANIM_BREATH01A) as u32;
         let mut wait_timer = STimer::new();
         wait_timer.reset(0);
         Self {
@@ -181,8 +172,8 @@ impl PumperState {
             particle_timer: STimer::new(),
             sounds: [None; PUMPER_NUM_SOUNDS],
             unknown_cc: 0.0,
-            anim: PumperAnim::BreathIndexUnresolved,
-            next_anim: PumperAnim::BreathIndexUnresolved,
+            anim: breath,
+            next_anim: breath,
             anim_once: true,
             anim_use_track: false,
             anims: PumperAnimationMachine {
@@ -311,9 +302,13 @@ mod tests {
     use crate::human_actor::ActorDataReader;
 
     fn constructed() -> PumperState {
-        PumperState::construct(PumperSeed {
-            bytes_00_2ab: [0xaa; 0x2ac],
-        })
+        let index = crate::animation_catalog::OriginalAnimationIndex::init_original();
+        PumperState::construct(
+            PumperSeed {
+                bytes_00_2ab: [0xaa; 0x2ac],
+            },
+            index.table(),
+        )
     }
 
     #[test]
@@ -349,13 +344,22 @@ mod tests {
             (0, 0)
         );
         assert_eq!(state.unknown_cc.to_bits(), 0);
-        assert_eq!(state.anim, PumperAnim::BreathIndexUnresolved);
-        assert_eq!(state.next_anim, PumperAnim::BreathIndexUnresolved);
+        assert_eq!((state.anim, state.next_anim), (0, 0));
         assert!(state.anim_once && !state.anim_use_track);
         assert_eq!((state.pump_time, state.fuel_rate.to_bits()), (0, 0));
         assert!(!state.pumping);
         assert_eq!((state.dabing_channel, state.repeats), (0, 0));
         assert!(!state.holds_game_init_state());
+
+        // Before InitAnimIndex (_anim_index_ == NULL), GetAnimIndex returns -1.
+        let null_index = AnimationIndexTable::from_existing_entries(None).unwrap();
+        let pre_init = PumperState::construct(
+            PumperSeed {
+                bytes_00_2ab: [0xaa; 0x2ac],
+            },
+            &null_index,
+        );
+        assert_eq!((pre_init.anim, pre_init.next_anim), (u32::MAX, u32::MAX));
     }
 
     #[test]

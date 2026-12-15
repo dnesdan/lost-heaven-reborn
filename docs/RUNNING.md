@@ -363,6 +363,23 @@ refuse with `FrameLookupError::UnsupportedName` because `enum_subtree`
 currently rejects high-byte (non-ASCII) frame names present in Freeride's
 primary sector. Terminal disposal leaves no owner, with the same 25 Open
 loading presents, 1 Init scene present and 2 Init loading presents.
+A December 15, 2026 rerun switches `enum_subtree` onto the evidenced LS3DF
+initial-C-locale comparator (`frame_name_comparison::enum_name_matches`,
+LS3DF RVA `0x1c020` / `__strcmpi` `0x98830`), installs the session-owned
+`_anim_index_` (`InitAnimIndex` GAME `0x4086b0` / `GetAnimIndex` `0x408760`
+over `ORIGINAL_ANIMATION_CATALOG`), and completes `C_pumper::C_pumper`
+(`0x47c540`, resolving `ANIM_BREATH01A` to index `0`). On Freeride all 12
+previous `UnsupportedName` refusals disappear: all 3 attendants find their
+parented `FRAME_MODEL` hose (`_pumpa_hadice2/1/0`) and `_pumpa*`,
+`_pumpa_camera*` and `_pumpa_pumpa*` frames with zero refusals. The census
+also resolves `ANIM_PUMPAR_HADICE` (`pumpar hadice.i3d`[575], `end_ms=22880`)
+and `ANIM_PUMPAR` (`pumpar.i3d`[574], `end_ms=22920`, `notify` notes `0x2a`
+at 6800 ms and `0x2b` at 15200 ms, predicted `pump_time=8400` ms) into a
+scratch animation set. The `ActorsGameInit` preflight now inspects the first
+attendant's hose and annotates `C_pumper×3@42 [first unowned: hose
+SetAnimation/Tick LS3DF 0x337b0 (no anim_cache set to model path)]`,
+matching `pumper_census`. Terminal disposal leaves no owner, with the same 25
+Open loading presents, 1 Init scene present and 2 Init loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -461,6 +478,14 @@ connection each, `pump` 671/669/667 at nodes 12134/4846/3775, `dabing`
 models loading from `Models\` and `turn1.tck` (59 position and 59 direction
 keys; `Nuda01.tck` and `Nuda02.tck` absent, `-1`). Terminal disposal leaves
 no owner.
+A December 15, 2026 rerun with `enum_subtree` C-locale matching and the
+session-owned `_anim_index_` advances `C_pumper`'s preflight annotation to
+`C_pumper×3@41 [first unowned: hose SetAnimation/Tick LS3DF 0x337b0 (no
+anim_cache set to model path)]` (matching `pumper_census`, with `AnimIndex`
+removed from each attendant's blocker list), while resolving `pumpar
+hadice.i3d`[575] (`end_ms=22880`) and `pumpar.i3d`[574] (`end_ms=22920`,
+`notify` notes `6800..15200`, predicted `pump_time=8400` ms) in a scratch
+set. Terminal disposal leaves no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

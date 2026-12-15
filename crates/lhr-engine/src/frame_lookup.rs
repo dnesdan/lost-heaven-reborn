@@ -621,38 +621,6 @@ fn subtree_kind_mask(kind: FrameKind) -> u32 {
         FrameKind::Occluder | FrameKind::Scene => 0,
     }
 }
-
-fn subtree_mask_matches(pattern: &[u8], stored: &[u8], flags: u32) -> bool {
-    let pat = subtree_c_str(pattern);
-    let name = subtree_c_str(stored);
-    if flags & 0x10000 == 0 {
-        if flags & 0x20000 != 0 {
-            pat == name
-        } else {
-            pat.eq_ignore_ascii_case(name)
-        }
-    } else {
-        let len = pat.len().min(name.len()) + 1;
-        for i in 0..len {
-            let a = pat.get(i).copied().unwrap_or(0);
-            let b = name.get(i).copied().unwrap_or(0);
-            if a == b'*' {
-                break;
-            }
-            if a != b'?' {
-                let same = if flags & 0x20000 != 0 {
-                    a == b
-                } else {
-                    a.eq_ignore_ascii_case(&b)
-                };
-                if !same {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-}
 /// Working name for the self type gate of `I3D_frame::GetChildFrame` (mafia-re
 /// ls3df/I3D/frames/I3d_frame.cpp:737-755 at pin 113b5b6: the `type_flags`
 /// switch on `m_Type`). The `GetChildFrame` body lives at already-occupied PC
@@ -681,10 +649,14 @@ pub fn get_child_frame_self_type_accepts(kind: FrameKind, flags: u32) -> bool {
 /// gate is modeled. Unlike the subtree walk, which compares the model-stripped
 /// original name, this gate compares the full stored name (`m_pName`). A null
 /// query accepts without reading the name; a null stored name rejects.
-/// Otherwise the exact, case-sensitive and wildcard arms run exactly as in
-/// `subtree_mask_matches` (the native spells the insensitive arm with
-/// `toupper`, ASCII-only here like the shared core -- disclosed). No state
-/// moves.
+/// Otherwise the exact, case-sensitive and wildcard arms run through
+/// [`crate::frame_name_comparison::enum_name_matches`] under
+/// [`crate::frame_name_comparison::Ls3dfNameLocale::InitialC`] (ASCII A..Z
+/// folding, raw bytes for `0x80..=0xff`). Note: `GetChildFrame`'s native
+/// wildcard-insensitive arm calls CRT `toupper` (`0x1008dc0b`, checking
+/// `LC_CTYPE` at `0x101caa84`), unlike `EnumSubtree`'s inline `I3Dtoupper`,
+/// so threading a `NonDefault` locale here later must not reuse
+/// `enum_name_matches`'s locale-ignoring wildcard arm. No state moves.
 pub fn get_child_frame_self_name_accepts(
     stored: Option<&[u8]>,
     query: Option<&[u8]>,
@@ -696,7 +668,13 @@ pub fn get_child_frame_self_name_accepts(
     let Some(name) = stored else {
         return false;
     };
-    subtree_mask_matches(pattern, name, flags)
+    crate::frame_name_comparison::enum_name_matches(
+        crate::frame_name_comparison::Ls3dfNameLocale::InitialC,
+        subtree_c_str(pattern),
+        subtree_c_str(name),
+        flags,
+    )
+    .expect("subtree_c_str strips NUL and InitialC is supported")
 }
 /// Sectors `I3D_scene::FindFrame` visits, in order (mafia-re
 /// ls3df/I3D/I3d_scene.cpp:228-249 at pin 113b5b6: primary first, then the
@@ -755,12 +733,15 @@ pub fn find_frame_stops_at_first_hit(hit: bool) -> bool {
 /// all-types bypass; Occluder/Scene never match partial masks. Unrepresented
 /// native kinds (User 0x100, Volume 0x200, Shadow 0x2000 have no FrameKind
 /// variant yet) need mask bits when those frame types are introduced.
-/// Mask compares
-/// original names with exact or wild/card case arms. Callback words are
-/// OK(0), SKIPCHILDREN(1) and CANCEL(2); CANCEL maps to CANCELED
-/// (0x8000000d). Deleted-mid-enumeration keys are skipped defensively;
-/// ancestor cycles, visit exhaustion and non-ASCII eligible names are
-/// explicit errors. No separate credit for the 0x1a050 fast-tree helper.
+/// Mask compares original names through
+/// [`crate::frame_name_comparison::enum_name_matches`] over `arena.frame_name_locale`
+/// (LS3DF initial C locale: ASCII A..Z folding and raw byte equality for
+/// `0x80..=0xff`, matching LS3DF `EnumSubtree` RVA `0x1c020` and `__strcmpi`
+/// `0x98830`). Callback words are OK(0), SKIPCHILDREN(1) and CANCEL(2); CANCEL
+/// maps to CANCELED (0x8000000d). Deleted-mid-enumeration keys are skipped
+/// defensively; ancestor cycles, visit exhaustion, stored embedded NUL and
+/// non-default locale on case-insensitive exact comparisons are explicit errors.
+/// No separate credit for the 0x1a050 fast-tree helper.
 pub fn enum_subtree(
     arena: &ModelArena,
     root: FrameKey,
@@ -771,11 +752,6 @@ pub fn enum_subtree(
 ) -> Result<u32, FrameLookupError> {
     if visits == 0 || visits > MAX_LOOKUP_VISITS {
         return Err(FrameLookupError::InvalidBudget);
-    }
-    if let Some(pattern) = mask {
-        if !subtree_c_str(pattern).is_ascii() {
-            return Err(FrameLookupError::UnsupportedName);
-        }
     }
     arena
         .frame(root)
@@ -841,12 +817,24 @@ fn enum_visit(
                     return enum_children(arena, key, proc, flags, mask, active, remaining);
                 }
                 Some(orig) => {
-                    // Native compares truncated C strings (strlen semantics);
-                    // embedded NUL is an explicit host error, non-ASCII likewise.
-                    if !orig.is_ascii() || orig.contains(&0) {
-                        return Err(FrameLookupError::UnsupportedName);
-                    }
-                    if !subtree_mask_matches(pattern, orig, flags) {
+                    // Native compares C strings through LS3DF's initial C locale
+                    // (RVA 0x1c020 / __strcmpi 0x98830): high bytes 0x80..=0xff
+                    // compare raw without decoding; an embedded NUL in stored
+                    // bytes or an unreconstructed non-default locale is an error.
+                    use crate::frame_name_comparison::{enum_name_matches, NameComparisonError};
+                    let matched = enum_name_matches(
+                        arena.frame_name_locale,
+                        subtree_c_str(pattern),
+                        orig,
+                        flags,
+                    )
+                    .map_err(|error| match error {
+                        NameComparisonError::EmbeddedNul => FrameLookupError::UnsupportedName,
+                        NameComparisonError::UnsupportedLocale => {
+                            FrameLookupError::UnsupportedLocale
+                        }
+                    })?;
+                    if !matched {
                         return enum_children(arena, key, proc, flags, mask, active, remaining);
                     }
                 }
@@ -1376,6 +1364,60 @@ mod tests {
             Err(FrameLookupError::StaleFrame(
                 FrameReferenceId::from_existing(u32::MAX)
             ))
+        );
+    }
+
+    #[test]
+    fn enum_subtree_uses_ls3df_initial_c_locale_for_high_bytes_and_refuses_nul_or_non_default() {
+        use crate::frame_name_comparison::Ls3dfNameLocale;
+        use crate::model_loading::ModelArena;
+        let mut arena = ModelArena::default();
+        let root = arena.create_model().unwrap().root();
+        arena.set_frame_name(root, Some(b"root")).unwrap();
+        let high = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(high, Some(b"\xa8BODY")).unwrap();
+        let target = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(target, Some(b"_pumpa0")).unwrap();
+        arena.link_frame(target, Some(root), 0).unwrap();
+        // Prepended before target so traversal always visits the high-byte sibling first.
+        arena.link_frame(high, Some(root), 0).unwrap();
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"_pumpa0"), 0xffff, 16),
+            Ok(Some(target))
+        );
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"\xa8body"), 0xffff, 16),
+            Ok(Some(high))
+        );
+        // Extended bytes do not case-fold (0xc0 != 0xe0).
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"\xc0body"), 0xffff, 16),
+            Ok(None)
+        );
+        // Wildcard and case-sensitive match high bytes even under NonDefault locale.
+        arena.frame_name_locale = Ls3dfNameLocale::NonDefault;
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"_pumpa0"), 0xffff, 16),
+            Err(FrameLookupError::UnsupportedLocale)
+        );
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"\xa8b*"), 0x1ffff, 16),
+            Ok(Some(high))
+        );
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"\xa8BODY"), 0x2ffff, 16),
+            Ok(Some(high))
+        );
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"\xa8body"), 0x2ffff, 16),
+            Ok(None)
+        );
+        // Stored embedded NUL still stops explicitly with UnsupportedName.
+        arena.frame_name_locale = Ls3dfNameLocale::InitialC;
+        arena.frames[(high.0 - 1) as usize].original_name_bytes = Some(b"bad\0name".to_vec());
+        assert_eq!(
+            find_child_frame(&arena, root, Some(b"_pumpa0"), 0xffff, 16),
+            Err(FrameLookupError::UnsupportedName)
         );
     }
     #[test]

@@ -562,6 +562,11 @@ pub struct MissionLoadSession {
     freeride: crate::game_loadsave_lifecycle::FreerideState,
     freeride_selection_adopted: bool,
     freeride_profile: Option<crate::game_loadsave_lifecycle::FreerideProfile>,
+    /// Process-start `_anim_index_` (`InitAnimIndex` GAME `0x4086b0` at
+    /// `Main.cpp:1168`, `GetAnimIndex` `0x408760`) over `_anim_info_`
+    /// (`ORIGINAL_ANIMATION_CATALOG`). Survives mission close like
+    /// `car_database` and `definition_tables`.
+    anim_index: crate::animation_catalog::OriginalAnimationIndex,
     car_database: crate::car_database::CarDatabase,
     definition_tables: GameDefinitionTables,
     definition_source: InstalledDefinitionSource,
@@ -1072,6 +1077,7 @@ impl MissionLoadSession {
             freeride: Default::default(),
             freeride_selection_adopted: false,
             freeride_profile: None,
+            anim_index: crate::animation_catalog::OriginalAnimationIndex::init_original(),
             car_database: Default::default(),
             definition_tables: GameDefinitionTables::default(),
             definition_source: InstalledDefinitionSource::default(),
@@ -1498,6 +1504,11 @@ impl MissionLoadSession {
     pub fn cache_memory(&self) -> &CpuMissionCacheMemory {
         &self.cache_memory
     }
+    /// Session-owned `_anim_index_` (`InitAnimIndex` `0x4086b0` / `GetAnimIndex` `0x408760`).
+    pub fn anim_index(&self) -> &crate::animation_catalog::OriginalAnimationIndex {
+        &self.anim_index
+    }
+
     /// Session-owned navigation intake in `Open` order.
     pub fn navigation(&self) -> &SessionNavigation {
         &self.navigation
@@ -3478,6 +3489,11 @@ impl MissionLoadSession {
                         .as_bytes()
                         .to_vec()
                 });
+                loader
+                    .content
+                    .actors
+                    .world
+                    .set_anim_index(self.anim_index.table().clone());
                 loader
                     .content
                     .set_program_context(mission_path)
