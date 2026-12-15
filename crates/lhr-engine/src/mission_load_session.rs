@@ -87,6 +87,9 @@ pub enum MissionLoadInitError {
     /// `new C_effects` (`C_mission::Init`, GAME 0x53f230): the constructor's
     /// `tables\effects.tbl` load stopped at a host admission boundary.
     Effects(String),
+    /// `sound_table.Load("tables\\sounds.dat")` (GAME 0x5bfd4b -> 0x55f390):
+    /// the process-start sound table load stopped at a host admission boundary.
+    SoundTable(String),
 }
 
 #[derive(Debug)]
@@ -140,6 +143,7 @@ pub enum MissionDiscardPhase {
     PhThingRelease,
     DoorRelease,
     TrafficGeneratorRelease,
+    PumperRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -272,6 +276,8 @@ pub struct MissionOwnedCounts {
     pub pose_faults: usize,
     /// `C_mission::frame_actor_buffer` entries.
     pub frame_actor_buffer: usize,
+    /// `C_mission::actor_sounds` (+0xcc) buffered sound frames.
+    pub actor_sound_buffer: usize,
 }
 
 #[derive(Debug)]
@@ -327,6 +333,9 @@ pub enum MissionDiscardCause {
     /// The host release of the traffic generators' `GameInit` state (the
     /// pedestrians' models, actor slots and neck poses) stopped.
     TrafficGeneratorRelease(String),
+    /// The host release of the pumpers' sound frames or `actor_sounds` buffer
+    /// (`FrmActBuff_ClearAll` GAME 0x546b70) stopped.
+    PumperRelease(String),
 }
 
 #[derive(Debug)]
@@ -471,6 +480,7 @@ impl MissionOwnedCounts {
             poses: arena.poses.live_count(),
             pose_faults: arena.poses.fault_count(),
             frame_actor_buffer: 0,
+            actor_sound_buffer: 0,
         })
     }
 }
@@ -567,6 +577,11 @@ pub struct MissionLoadSession {
     /// (`ORIGINAL_ANIMATION_CATALOG`). Survives mission close like
     /// `car_database` and `definition_tables`.
     anim_index: crate::animation_catalog::OriginalAnimationIndex,
+    /// Process-start `sound_table` (GAME `0x646f50`, loaded by
+    /// `C_sound_table::Load("tables\\sounds.dat")` GAME `0x55f390` at
+    /// `0x5bfd4b` right after `InitAnimIndex`). Survives mission close and
+    /// owns no mission allocation.
+    sound_table: crate::indexed_sound_manager::SoundTable,
     car_database: crate::car_database::CarDatabase,
     definition_tables: GameDefinitionTables,
     definition_source: InstalledDefinitionSource,
@@ -677,6 +692,13 @@ pub struct MissionLoadSession {
     /// `C_game::Done`. None of those callers is ported, so a fresh session
     /// finds it empty; `FrmActBuff_GetModel` reads it.
     frame_actor_buffer: Vec<crate::mission_scene_loading::FrameActorBufferEntry>,
+    /// `C_mission::actor_sounds` (+0xcc, mafia-re c894500
+    /// game/mission/Mission.h:167): `(C_actor*, int number, I3D_sound*)`
+    /// entries kept across missions by `FrmActBuff_StoreActorSound`
+    /// (GAME `0x546830`) and taken back by `FrmActBuff_GetActorSound`
+    /// (GAME `0x546aa0`). Empty on a fresh session; terminal disposal drains
+    /// it from the back (`FrmActBuff_ClearAll`, GAME `0x546b70`).
+    actor_sound_buffer: Vec<SessionActorSoundEntry>,
     /// The last seed the game's CRT stream took: `C_game::Init`'s
     /// `srand(time(NULL))` (the host time input of `DriverAndConsoles`), or
     /// a later host reseed through `seed_owned_game_random`.
@@ -1010,7 +1032,7 @@ mod owned_program_runtime;
 mod player_select;
 pub use actors_game_init::{
     ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
-    TrafficModelCensusEntry, TrafficModelOpen,
+    SessionActorSoundEntry, TrafficModelCensusEntry, TrafficModelOpen,
 };
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
@@ -1026,6 +1048,9 @@ impl MissionLoadSession {
     ) -> Result<Self, MissionLoadInitError> {
         let effects = crate::session_effects::SessionEffects::construct(&installation)
             .map_err(MissionLoadInitError::Effects)?;
+        let sound_table =
+            crate::indexed_sound_manager::SoundTable::load_from_installation(&installation)
+                .map_err(MissionLoadInitError::SoundTable)?;
         let installation = std::sync::Arc::new(installation);
         let menu_draw_resources = crate::menu_draw_resources::MenuDrawResources::from_cpu_factory(
             crate::menu_draw_resources::MenuTextDatabase::new(),
@@ -1078,6 +1103,7 @@ impl MissionLoadSession {
             freeride_selection_adopted: false,
             freeride_profile: None,
             anim_index: crate::animation_catalog::OriginalAnimationIndex::init_original(),
+            sound_table,
             car_database: Default::default(),
             definition_tables: GameDefinitionTables::default(),
             definition_source: InstalledDefinitionSource::default(),
@@ -1113,6 +1139,7 @@ impl MissionLoadSession {
             actors_game_init: None,
             kept_active_actors: Default::default(),
             frame_actor_buffer: Vec::new(),
+            actor_sound_buffer: Vec::new(),
             init_random_seed: None,
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
@@ -3162,6 +3189,21 @@ impl MissionLoadSession {
         &mut self.frame_actor_buffer
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_sound_frame_for_test(&mut self) -> crate::frame_sound::SoundKey {
+        let scene = self.scene().unwrap().unwrap();
+        self.driver
+            .create_sound_frame(&mut self.arena, &self.resources, scene)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn del_sound_cache_dir_for_test(&mut self, dir: &[u8]) {
+        self.caches
+            .del_dir(MissionCacheKind::Sound, dir, &mut self.cache_memory)
+            .unwrap();
+    }
+
     /// Mutable test access to `C_game::using_object`, to stage entries no
     /// session producer makes (the session's `AddObject` caller is
     /// `C_door::GameInit`).
@@ -3276,6 +3318,7 @@ impl MissionLoadSession {
         )?;
         counts.using_objects = self.using_object.objects().len();
         counts.frame_actor_buffer = self.frame_actor_buffer.len();
+        counts.actor_sound_buffer = self.actor_sound_buffer.len();
         Ok(counts)
     }
 
@@ -3589,6 +3632,16 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::TrafficGeneratorRelease;
         self.release_traffic_generators_for_disposal()
             .map_err(MissionDiscardCause::TrafficGeneratorRelease)?;
+        // Host release, not native: any sound frames still held by pumpers
+        // (`C_pumper::InitSounds` GAME 0x480e20) or buffered in
+        // `C_mission::actor_sounds` (+0xcc). Natively `C_pumper::ReleaseSounds`
+        // (0x480f00) moves pumper sounds into `actor_sounds`, and
+        // `C_mission::FrmActBuff_ClearAll` (0x546b70) releases them from the
+        // back at mission close; releasing both here keeps terminal disposal
+        // leak-free after an interrupted Init or direct host call.
+        self.discard.phase = MissionDiscardPhase::PumperRelease;
+        self.release_pumpers_and_actor_sounds_for_disposal()
+            .map_err(MissionDiscardCause::PumperRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3818,6 +3871,25 @@ impl MissionLoadSession {
         let world = &mut loader.content.actors.world;
         for actor in world.traffic_generators_holding_game_init_state() {
             world.release_traffic_generator_game_init(&mut self.arena, actor)?;
+        }
+        Ok(())
+    }
+
+    /// Host release of sound frames held by pumpers (`C_pumper::sounds`) and
+    /// entries in `C_mission::actor_sounds` (`FrmActBuff_ClearAll`, GAME
+    /// `0x546b70`, released from the back).
+    fn release_pumpers_and_actor_sounds_for_disposal(&mut self) -> Result<(), String> {
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            for actor in world.pumpers_holding_sounds() {
+                world.release_pumper_sounds_for_disposal(&mut self.arena, actor)?;
+            }
+        }
+        while let Some(entry) = self.actor_sound_buffer.last().copied() {
+            self.arena
+                .release(entry.sound.frame())
+                .map_err(|error| format!("actor_sound_buffer Release: {error:?}"))?;
+            self.actor_sound_buffer.pop();
         }
         Ok(())
     }

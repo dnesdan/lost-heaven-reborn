@@ -317,6 +317,79 @@ impl PumperState {
         Ok(())
     }
 
+    /// GAME 0x480e20 (`C_pumper::InitSounds`, RVA `0x80e20`, mafia-re c894500
+    /// `game/actors/C_pumper.cpp:1148-1152`): loops `i = 0..6`, calling
+    /// [`Self::init_sound`] for each slot.
+    pub fn init_sounds<B: PumperSoundBackend>(&mut self, backend: &mut B) -> Result<(), B::Error> {
+        for i in 0..PUMPER_NUM_SOUNDS as u32 {
+            self.init_sound(i, backend)?;
+        }
+        Ok(())
+    }
+
+    /// GAME 0x480e40 (`C_pumper::InitSound`, RVA `0x80e40`, mafia-re c894500
+    /// `game/actors/C_pumper.cpp:1155-1174`, verified with `llvm-objdump
+    /// 0x480e40..0x480ef5`):
+    /// 1. Unsigned `index >= 6` or `self.sounds[index].is_some()` -> return.
+    /// 2. `act_mission->FrmActBuff_GetActorSound(this, index)` (GAME `0x546aa0`);
+    ///    when found, stores it and returns immediately (no `SetOn`/`SetLoop`/`LinkTo`).
+    /// 3. `driver->CreateFrame(FRAME_SOUND = 4)` -> stored in `self.sounds[index]`;
+    ///    if `sound_table.ConstructSound(sound, self.sound_ids[index])` (GAME `0x55f820`)
+    ///    returns `false`, calls `sound->Release()` and clears `self.sounds[index]`.
+    /// 4. If `self.sounds[index]` is live: `SetOn(false)`, `SetLoop(false)`,
+    ///    `LinkTo(self.frame, 0)`, in exact binary order.
+    pub fn init_sound<B: PumperSoundBackend>(
+        &mut self,
+        index: u32,
+        backend: &mut B,
+    ) -> Result<(), B::Error> {
+        if index >= PUMPER_NUM_SOUNDS as u32 {
+            return Ok(());
+        }
+        let slot = index as usize;
+        if self.sounds[slot].is_some() {
+            return Ok(());
+        }
+        if let Some(buffered) = backend.get_actor_sound(index as i32) {
+            self.sounds[slot] = Some(buffered);
+            return Ok(());
+        }
+        let Some(sound) = backend.create_sound_frame()? else {
+            return Ok(());
+        };
+        self.sounds[slot] = Some(sound);
+        let id = self.sound_ids[slot] as u32;
+        if !backend.construct_sound(sound, id)? {
+            backend.release_sound_frame(sound)?;
+            self.sounds[slot] = None;
+            return Ok(());
+        }
+        backend.set_sound_on(sound, false)?;
+        backend.set_sound_loop(sound, false)?;
+        backend.link_sound_to_actor(sound)?;
+        Ok(())
+    }
+
+    /// GAME 0x480f00 (`C_pumper::ReleaseSounds`, RVA `0x80f00`, mafia-re c894500
+    /// `game/actors/C_pumper.cpp:1177-1187`, verified with `llvm-objdump
+    /// 0x480f00..0x480f33`): for `i = 0..6`, moves each live `self.sounds[i]`
+    /// into `act_mission->FrmActBuff_StoreActorSound(this, i, sound)` (GAME
+    /// `0x546830`) and sets `self.sounds[i] = None` after the store succeeds
+    /// (matching `0x480f1c..0x480f21`; a refused duplicate store keeps the live
+    /// sound in `self.sounds[i]` so it is never orphaned).
+    pub fn release_sounds<B: PumperSoundBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), B::Error> {
+        for (i, slot) in self.sounds.iter_mut().enumerate() {
+            if let Some(sound) = *slot {
+                backend.store_actor_sound(i as i32, sound)?;
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether any member a `GameInit` stores holds a live owner: the frames,
     /// sounds, collisions, set or nodes it would make or find. The
     /// constructor and `LoadData` leave none.
@@ -333,6 +406,41 @@ impl PumperState {
             || self.last_node.is_some()
             || self.anims != PumperAnimationMachine::uninitialized()
     }
+}
+
+/// Host backend for `C_pumper::InitSounds` (GAME `0x480e20`), `InitSound`
+/// (`0x480e40`), and `ReleaseSounds` (`0x480f00`).
+pub trait PumperSoundBackend {
+    type Error;
+
+    /// GAME `0x546aa0` `act_mission->FrmActBuff_GetActorSound(this, number)`.
+    fn get_actor_sound(&mut self, number: i32) -> Option<SoundKey>;
+
+    /// GAME `0x546830` `act_mission->FrmActBuff_StoreActorSound(this, number, sound)`.
+    /// Returning `Err` (e.g. on a duplicate `(actor, number)` that would
+    /// otherwise orphan a live sound frame) leaves `self.sounds[number]` intact.
+    fn store_actor_sound(&mut self, number: i32, sound: SoundKey) -> Result<(), Self::Error>;
+
+    /// `driver->CreateFrame(FRAME_SOUND = 4)` (vtable `+0x50`).
+    /// Returns `Ok(None)` only for the native NULL-allocation arm; host
+    /// creation errors return `Err`.
+    fn create_sound_frame(&mut self) -> Result<Option<SoundKey>, Self::Error>;
+
+    /// GAME `0x55f820` `sound_table.ConstructSound(sound, id)`.
+    fn construct_sound(&mut self, sound: SoundKey, id: u32) -> Result<bool, Self::Error>;
+
+    /// `I3D_sound::Release` (vtable `+0x00`).
+    fn release_sound_frame(&mut self, sound: SoundKey) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetOn(on)` (vtable `+0x24`, clearing/setting `FRMFLAGS_ON`
+    /// and updating `RuntimeAudio`).
+    fn set_sound_on(&mut self, sound: SoundKey, on: bool) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetLoop(looping)` (vtable `+0x6c`).
+    fn set_sound_loop(&mut self, sound: SoundKey, looping: bool) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::LinkTo(self.frame, 0)` (vtable `+0x2c`).
+    fn link_sound_to_actor(&mut self, sound: SoundKey) -> Result<(), Self::Error>;
 }
 
 /// RVA 0x81840, VA 0x481840 (`C_pumper::ScriptCanPump`, mafia-re fe7e746
@@ -638,6 +746,172 @@ mod tests {
             assert_eq!(cap.names.len(), 2);
             assert_eq!(pumper.anim, code);
         }
+    }
+
+    #[test]
+    fn init_sounds_and_release_sounds_match_binary_order_rva_80e20_80e40_80f00() {
+        use crate::frame_transform::FrameKey;
+        use crate::script_scheduler::FrameReferenceId;
+
+        struct MockSoundBackend {
+            next_id: u32,
+            buffer: Vec<(i32, SoundKey)>,
+            fail_id: Option<u32>,
+            events: Vec<String>,
+        }
+
+        impl MockSoundBackend {
+            fn make_key(&mut self) -> SoundKey {
+                let id = self.next_id;
+                self.next_id += 1;
+                SoundKey::for_test(FrameKey(id), FrameReferenceId::scoped(id, 1))
+            }
+        }
+
+        impl PumperSoundBackend for MockSoundBackend {
+            type Error = &'static str;
+
+            fn get_actor_sound(&mut self, number: i32) -> Option<SoundKey> {
+                self.events.push(format!("get_buf({number})"));
+                for i in (0..self.buffer.len()).rev() {
+                    if self.buffer[i].0 == number {
+                        let (_, key) = self.buffer.swap_remove(i);
+                        self.events
+                            .push(format!("buf_hit({number})={}", key.frame().0));
+                        return Some(key);
+                    }
+                }
+                None
+            }
+
+            fn store_actor_sound(
+                &mut self,
+                number: i32,
+                sound: SoundKey,
+            ) -> Result<(), Self::Error> {
+                self.events
+                    .push(format!("store_buf({number})={}", sound.frame().0));
+                if self.buffer.iter().rev().any(|(n, _)| *n == number) {
+                    return Err("duplicate actor sound slot");
+                }
+                self.buffer.push((number, sound));
+                Ok(())
+            }
+
+            fn create_sound_frame(&mut self) -> Result<Option<SoundKey>, Self::Error> {
+                let key = self.make_key();
+                self.events.push(format!("create={}", key.frame().0));
+                Ok(Some(key))
+            }
+
+            fn construct_sound(&mut self, sound: SoundKey, id: u32) -> Result<bool, Self::Error> {
+                let ok = self.fail_id != Some(id);
+                self.events
+                    .push(format!("construct({}, {id})={ok}", sound.frame().0));
+                Ok(ok)
+            }
+
+            fn release_sound_frame(&mut self, sound: SoundKey) -> Result<(), Self::Error> {
+                self.events.push(format!("release({})", sound.frame().0));
+                Ok(())
+            }
+
+            fn set_sound_on(&mut self, sound: SoundKey, on: bool) -> Result<(), Self::Error> {
+                self.events
+                    .push(format!("set_on({}, {on})", sound.frame().0));
+                Ok(())
+            }
+
+            fn set_sound_loop(
+                &mut self,
+                sound: SoundKey,
+                looping: bool,
+            ) -> Result<(), Self::Error> {
+                self.events
+                    .push(format!("set_loop({}, {looping})", sound.frame().0));
+                Ok(())
+            }
+
+            fn link_sound_to_actor(&mut self, sound: SoundKey) -> Result<(), Self::Error> {
+                self.events.push(format!("link({})", sound.frame().0));
+                Ok(())
+            }
+        }
+
+        let mut pumper = constructed();
+        let mut backend = MockSoundBackend {
+            next_id: 10,
+            buffer: Vec::new(),
+            fail_id: Some(122), // slot 2 fails ConstructSound -> Release + NULL
+            events: Vec::new(),
+        };
+        // Pre-buffer slot 1: must be returned immediately without CreateFrame/SetOn/SetLoop/LinkTo.
+        let buffered_slot1 = SoundKey::for_test(FrameKey(99), FrameReferenceId::scoped(99, 1));
+        backend.buffer.push((1, buffered_slot1));
+
+        // Out-of-range unsigned indices (>= 6, including negative cast) are no-ops.
+        pumper.init_sound(6, &mut backend).unwrap();
+        pumper.init_sound(u32::MAX, &mut backend).unwrap();
+        assert!(backend.events.is_empty());
+
+        pumper.init_sounds(&mut backend).unwrap();
+        assert_eq!(pumper.sounds[0].map(|k| k.frame().0), Some(10));
+        assert_eq!(pumper.sounds[1], Some(buffered_slot1));
+        assert_eq!(pumper.sounds[2], None);
+        assert_eq!(pumper.sounds[3].map(|k| k.frame().0), Some(12));
+        assert_eq!(pumper.sounds[4].map(|k| k.frame().0), Some(13));
+        assert_eq!(pumper.sounds[5].map(|k| k.frame().0), Some(14));
+
+        // Verify exact call order for slot 0 (constructed), slot 1 (buffered), slot 2 (failed construct).
+        assert_eq!(
+            &backend.events[0..14],
+            &[
+                "get_buf(0)",
+                "create=10",
+                "construct(10, 30)=true",
+                "set_on(10, false)",
+                "set_loop(10, false)",
+                "link(10)",
+                "get_buf(1)",
+                "buf_hit(1)=99",
+                "get_buf(2)",
+                "create=11",
+                "construct(11, 122)=false",
+                "release(11)",
+                "get_buf(3)",
+                "create=12",
+            ]
+        );
+
+        // Calling init_sound on an already-populated slot is a no-op.
+        let count_before = backend.events.len();
+        pumper.init_sound(0, &mut backend).unwrap();
+        assert_eq!(backend.events.len(), count_before);
+
+        // ReleaseSounds moves each non-null sound into actor_sounds in 0..6 order and clears slots.
+        backend.events.clear();
+        pumper.release_sounds(&mut backend).unwrap();
+        assert!(pumper.sounds.iter().all(Option::is_none));
+        assert_eq!(
+            backend.events,
+            vec![
+                "store_buf(0)=10",
+                "store_buf(1)=99",
+                "store_buf(3)=12",
+                "store_buf(4)=13",
+                "store_buf(5)=14",
+            ]
+        );
+        assert_eq!(backend.buffer.len(), 5);
+
+        // A duplicate (actor, number) refuses without clearing pumper.sounds[0].
+        let dup = SoundKey::for_test(FrameKey(77), FrameReferenceId::scoped(77, 1));
+        pumper.sounds[0] = Some(dup);
+        assert_eq!(
+            pumper.release_sounds(&mut backend),
+            Err("duplicate actor sound slot")
+        );
+        assert_eq!(pumper.sounds[0], Some(dup));
     }
 
     #[test]

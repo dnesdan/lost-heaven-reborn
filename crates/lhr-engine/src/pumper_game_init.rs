@@ -89,15 +89,13 @@ pub const PUMPER_TRACKS: [&[u8]; 3] = [b"turn1.tck", b"Nuda01.tck", b"Nuda02.tck
 /// A dependency of `C_pumper::GameInit` with no session owner, in the
 /// binary's call order (`GetAnimIndex` GAME `0x408760` over `_anim_index_`,
 /// driver `AnimationSetKey` -> `I3D_model::SetAnimation`/`Tick(0)` LS3DF
-/// `0x337b0`, `C_animations_machine_de_luxe::SetAnim` GAME `0x40e950`, and
-/// `C_pumper::SetAnim`/`GetAnimName` GAME `0x47f8e0`/`0x480f40` are now owned).
+/// `0x337b0`, `C_animations_machine_de_luxe::SetAnim` GAME `0x40e950`,
+/// `C_pumper::SetAnim`/`GetAnimName` GAME `0x47f8e0`/`0x480f40`, session
+/// `sound_table` / `ConstructSound` GAME `0x55f820`, `FrmActBuff_GetActorSound`
+/// `0x546aa0`, and `C_pumper::InitSounds`/`InitSound`/`ReleaseSounds` GAME
+/// `0x480e20`/`0x480e40`/`0x480f00` are now owned).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PumperGameInitBlocker {
-    /// `InitSounds` GAME 0x480e20: `FrmActBuff_GetActorSound`, then
-    /// `ConstructSound` (0x55f820) over the session's sound table, which
-    /// the session does not hold; its rand draws would come between the
-    /// two timers'.
-    Sounds,
     /// `C_pumper::ground` GAME 0x47f830: `DynSetNextCollOwnerMult`
     /// (0x5c3d60), `TestLineV` (0x5d5910, `_TestLineV` 0x5c6b10 with the
     /// mask 0xffdffffe, so `LineInDynamics` then the level tree) and
@@ -110,9 +108,6 @@ impl PumperGameInitBlocker {
     /// A short label with the GAME address.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sounds => {
-                "InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)"
-            }
             Self::Ground => "C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)",
         }
     }
@@ -120,7 +115,22 @@ impl PumperGameInitBlocker {
 
 /// The first unconditional dependency of every `C_pumper::GameInit` with no
 /// owner.
-pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::Sounds;
+pub const PUMPER_FIRST_BLOCKER: PumperGameInitBlocker = PumperGameInitBlocker::Ground;
+
+/// Read-only prediction of `C_sound_table::ConstructSound` (GAME `0x55f820`)
+/// for one distinct pumper `sound_id`, with zero RNG draws and zero mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PumperSoundPrediction {
+    pub id: i32,
+    /// Whether `tables\sounds.dat` contains a row with this ID (and `enabled`).
+    pub row_found: bool,
+    pub enabled: bool,
+    pub variants: usize,
+    /// `(filename, present_in_sound_cache_or_dirs)` for each weighted file in
+    /// the row, checked read-only against cached sound items and the configured
+    /// `sound_cache` search directories.
+    pub files: Vec<(Vec<u8>, Result<bool, String>)>,
+}
 
 /// Read-only prediction of `C_pumper::GameInit`'s `GetAnimIndex` +
 /// `anim_cache.Create` lookup for one animation code (`ANIM_PUMPAR_HADICE`,
@@ -295,9 +305,8 @@ fn lookup<T>(
 
 impl ActorWorld {
     /// First unowned `C_pumper::GameInit` dependency for `actor` in call order.
-    /// Now that driver `AnimationSetKey` -> `SetAnimation`/`Tick(0)` and
-    /// `C_animations_machine_de_luxe::SetAnim` / `C_pumper::SetAnim` are owned,
-    /// every attendant reaches `Sounds` first.
+    /// Now that animations (`SetAnim`) and sounds (`InitSounds` / `ConstructSound`)
+    /// are owned, every attendant reaches `Ground` (`TestLineV` `0x5c6b10`) last.
     pub fn pumper_first_blocker(
         &self,
         _actor: ActorReferenceId,
@@ -305,6 +314,47 @@ impl ActorWorld {
         _scene: SceneKey,
     ) -> PumperGameInitBlocker {
         PUMPER_FIRST_BLOCKER
+    }
+
+    /// Pumpers still holding live sound frames in `C_pumper::sounds` (+0xb4).
+    pub fn pumpers_holding_sounds(&self) -> Vec<ActorReferenceId> {
+        self.actors
+            .iter()
+            .filter(|entry| {
+                entry
+                    .pumper
+                    .as_ref()
+                    .is_some_and(|pumper| pumper.sounds.iter().any(Option::is_some))
+            })
+            .map(|entry| entry.lifetime.reference())
+            .collect()
+    }
+
+    /// Host release of sound frames still held by a pumper (`C_pumper::sounds`)
+    /// for terminal disposal (not `C_pumper::ReleaseSounds`, which moves them
+    /// into `C_mission::actor_sounds`). Returns whether any sound was released.
+    pub fn release_pumper_sounds_for_disposal(
+        &mut self,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<bool, String> {
+        let i = self
+            .index(actor)
+            .map_err(|error| format!("C_pumper actor: {error:?}"))?;
+        let Some(pumper) = self.actors[i].pumper.as_mut() else {
+            return Ok(false);
+        };
+        let mut held = false;
+        for slot in &mut pumper.sounds {
+            if let Some(sound) = *slot {
+                arena
+                    .release(sound.frame())
+                    .map_err(|error| format!("C_pumper sound Release: {error:?}"))?;
+                *slot = None;
+                held = true;
+            }
+        }
+        Ok(held)
     }
 
     /// Every attendant in storage order as `C_pumper::GameInit` would find
@@ -395,9 +445,7 @@ impl ActorWorld {
             census.pump_node = web
                 .as_ref()
                 .and_then(|web| web.find_node_id(pumper.pump_node_id as u16).ok());
-            census
-                .blockers
-                .extend([PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground]);
+            census.blockers.push(PumperGameInitBlocker::Ground);
             if !refusals.is_empty() {
                 census.refusal = Some(refusals.join("; "));
             }

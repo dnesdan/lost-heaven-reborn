@@ -18267,6 +18267,33 @@
       "symbol": "lhr_engine::pumper_actor::PumperState::get_anim_name",
       "tier": "contract",
       "evidence": "Read on Game.exe 0x480f40-0x480fa1 with llvm-objdump (jump table 0x480fa4, strings 0x634504..0x634584): maps 0x10000..=0x10008 to Nuda01.I3D, Nuda02.I3D, Nuda03.I3D, NudaStativ.I3D, KurakZapaleni.I3D, KurakZahozeni.I3D, KurakPotahnuti.I3D, KurakLoop.I3D, turn1.I3D and all other codes to NULL. Pinned by get_anim_name_rva_80f40_matches_binary_switch_table. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x80e20",
+      "va": "0x480e20",
+      "name": "C_pumper::InitSounds",
+      "symbol": "lhr_engine::pumper_actor::PumperState::init_sounds",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x480e20-0x480e36 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:1148-1152): loops i = 0..6 calling C_pumper::InitSound(i) (0x480e40). Wired onto MissionLoadSession::pumper_init_sounds. Pinned by init_sounds_and_release_sounds_match_binary_order_rva_80e20_80e40_80f00 and session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip_cleanly. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x80e40",
+      "va": "0x480e40",
+      "name": "C_pumper::InitSound",
+      "symbol": "lhr_engine::pumper_actor::PumperState::init_sound",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x480e40-0x480ef5 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:1155-1174): unsigned index >= 6 or existing sounds[i] early return; FrmActBuff_GetActorSound(this, i) (0x546aa0) early return; CreateFrame(FRAME_SOUND = 4), sound_table.ConstructSound(sound, sound_ids[i]) (0x55f820) with Release + NULL on false; then SetOn(false), SetLoop(false), LinkTo(frame, 0) in binary order. Wired onto MissionLoadSession::pumper_init_sound over the session sound_table (tables\\sounds.dat), sound_cache, RuntimeAudio, actor_sound_buffer, and shared GameRandom. Pinned by init_sounds_and_release_sounds_match_binary_order_rva_80e20_80e40_80f00 and session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip_cleanly. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x80f00",
+      "va": "0x480f00",
+      "name": "C_pumper::ReleaseSounds",
+      "symbol": "lhr_engine::pumper_actor::PumperState::release_sounds",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x480f00-0x480f33 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:1177-1187): loops i = 0..6, moving each non-null sounds[i] into act_mission->FrmActBuff_StoreActorSound(this, i, sounds[i]) (0x546830) and clearing sounds[i] = NULL. Wired onto MissionLoadSession::pumper_release_sounds. Pinned by init_sounds_and_release_sounds_match_binary_order_rva_80e20_80e40_80f00 and session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip_cleanly. Contract tier: no differential run."
     }
   ],
   "vm": {

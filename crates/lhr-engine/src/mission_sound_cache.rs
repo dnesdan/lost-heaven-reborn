@@ -54,6 +54,23 @@ impl MissionCaches {
     pub fn sound_open_progress(&self) -> Option<&SoundCacheOpenProgress> {
         self.sound_open.as_ref()
     }
+    /// Read-only check matching `begin_sound_open`'s cached-item lookup
+    /// (`model_cache::matches_name`), with no cache or string allocation.
+    pub fn sound_cache_contains_name(&self, name: &[u8]) -> Result<bool, StringError> {
+        let slot = MissionCacheKind::Sound.slot();
+        let name = &name[..name.iter().position(|&x| x == 0).unwrap_or(name.len())];
+        for item in &self.caches[slot].items {
+            let cached_rep = self.strings.string(item.name)?.rep;
+            let cached = cached_rep
+                .map(|rep| self.strings.rep(rep).map(|rep| rep.bytes.as_slice()))
+                .transpose()?
+                .unwrap_or(&[]);
+            if cached.is_ascii() && model_cache::matches_name(cached, name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn erase_sound_item<B: CStrBackend>(
         &mut self,
         index: usize,

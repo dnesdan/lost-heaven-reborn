@@ -397,6 +397,26 @@ three original animations: `pumpar hadice.i3d`[575] (`end_ms=22880`,
 `pumpar.i3d`[574] (`end_ms=22920`, `t0=Ok(21)`, `notify` `6800..15200`,
 `pump_time=8400` ms). Terminal disposal leaves no owner, with the same 25 Open
 loading presents, 1 Init scene present and 2 Init loading presents.
+A third December 15, 2026 rerun wires the session-owned `sound_table`
+(`tables\sounds.dat`, `C_sound_table::Load` GAME `0x55f390` at process start
+`0x5bfd4b`), `C_sound_table::ConstructSound` (`0x55f820`) over the live
+`sound_cache`, `RuntimeAudio`, and shared `GameRandom`, the session
+`actor_sound_buffer` (`C_mission::actor_sounds` `+0xcc`, `FrmActBuff_StoreActorSound`
+`0x546830` / `FrmActBuff_GetActorSound` `0x546aa0` / `FrmActBuff_ClearAll`
+`0x546b70`), and `C_pumper::InitSounds` / `InitSound` / `ReleaseSounds`
+(`0x480e20` / `0x480e40` / `0x480f00`). `Sounds` leaves `C_pumper`'s blocker
+list; the `ActorsGameInit` preflight now annotates `C_pumper×3@42 [first
+unowned: C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)]`
+(matching `pumper_census`, leaving `Ground` as the sole remaining unowned
+dependency of `C_pumper::GameInit`). On Freeride `tables\sounds.dat` loads
+311 rows at session startup, and the read-only census confirms all 6 attendant
+sound IDs resolve with every referenced WAV present under `Sounds\` (`id=30`:
+`s011.wav`..`s015.wav`; `id=121`..`125`: `pumpa1.wav`..`pumpa5.wav`, 1 variant
+each). Terminal disposal adds a host `PumperRelease` phase for interrupted
+`Init` cleanup of pumper-held sounds and `actor_sound_buffer` (counted in
+`MissionOwnedCounts::actor_sound_buffer`); terminal disposal leaves no owner,
+with the same 25 Open loading presents, 1 Init scene present and 2 Init
+loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -513,6 +533,15 @@ sets decode and sample cleanly at `t = 0`: `pumpar hadice.i3d`[575]
 (`end_ms=22880`, `t0=Ok(16)`), `breath01a.i3d`[0] (`end_ms=5240`,
 `t0=Ok(21)`), and `pumpar.i3d`[574] (`end_ms=22920`, `t0=Ok(21)`, `notify`
 `6800..15200`, `pump_time=8400` ms). Terminal disposal leaves no owner.
+A third December 15, 2026 rerun with the session-owned `sound_table`
+(`tables\sounds.dat`, 311 rows), `ConstructSound` (`0x55f820`),
+`actor_sound_buffer`, and `C_pumper::InitSounds` / `InitSound` / `ReleaseSounds`
+(`0x480e20` / `0x480e40` / `0x480f00`) advances `C_pumper`'s preflight
+annotation to `C_pumper×3@41 [first unowned: C_pumper::ground GAME 0x47f830
+(no session TestLineV 0x5c6b10)]` (matching `pumper_census`) and confirms all 6
+attendant sound IDs (`id=30`: `s011.wav`..`s015.wav`; `id=121`..`125`:
+`pumpa1.wav`..`pumpa5.wav`) resolve cleanly under `Sounds\`. Terminal disposal
+leaves no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

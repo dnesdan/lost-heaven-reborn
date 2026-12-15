@@ -1,6 +1,288 @@
-//! Source-backed sounds.dat v2 intake and ConstructSound55f820. Numeric material
-//! sound IDs select real table rows; they are never interpreted as pointers.
+//! Source-backed sounds.dat v2 intake and ConstructSound (GAME 0x55f820).
+//! Numeric material and actor sound IDs select real table rows; they are never
+//! interpreted as pointers.
+//!
+//! Game.exe 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27:
+//! - `C_sound_table::Load` GAME 0x55f390 (RVA 0x15f390), called at process
+//!   start (0x5bfd4b, right after `InitAnimIndex` at 0x5bfd3c) with
+//!   STRING GAME 0x637bc8 `"tables\\sounds.dat"`;
+//! - `C_sound_table::ConstructSound` GAME 0x55f820 (RVA 0x15f820);
+//! - `C_sound_table` cleanup GAME 0x55ee00 (RVA 0x15ee00).
 use crate::vehicle_init::VehicleInitBackend;
+
+/// Native STRING GAME `0x637bc8` (`tables\sounds.dat`), as an
+/// installation-relative path.
+pub const SOUND_TABLE_PATH: &str = "tables/sounds.dat";
+
+/// One filename + inclusive weighted threshold entry inside a `sounds.dat` row
+/// (row `+0x0c..+0x24` pointers and `+0x24..+0x3c` thresholds).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SoundTableFile {
+    pub name: Vec<u8>,
+    pub threshold: u32,
+}
+
+/// One 36-byte sound parameter variant inside a `sounds.dat` row
+/// (`row + 0x40 + variant * 36`). Stored as the raw 36 bytes read from disk so
+/// every float bit pattern passes through bit-preserved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SoundTableSetting {
+    pub raw: [u8; 36],
+}
+
+impl SoundTableSetting {
+    pub fn kind(&self) -> u8 {
+        self.raw[0]
+    }
+
+    fn word(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.raw[offset..offset + 4].try_into().unwrap())
+    }
+
+    pub fn range_bits(&self) -> [u32; 4] {
+        [
+            self.word(0x04),
+            self.word(0x08),
+            self.word(0x0c),
+            self.word(0x10),
+        ]
+    }
+
+    pub fn range(&self) -> [f32; 4] {
+        self.range_bits().map(f32::from_bits)
+    }
+
+    pub fn cone_bits(&self) -> [u32; 2] {
+        [self.word(0x14), self.word(0x18)]
+    }
+
+    pub fn cone(&self) -> [f32; 2] {
+        self.cone_bits().map(f32::from_bits)
+    }
+
+    pub fn volume_bits(&self) -> u32 {
+        self.word(0x1c)
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits())
+    }
+
+    pub fn out_volume_bits(&self) -> u32 {
+        self.word(0x20)
+    }
+
+    pub fn out_volume(&self) -> f32 {
+        f32::from_bits(self.out_volume_bits())
+    }
+}
+
+/// One `0xd0`-byte row of `C_sound_table` (GAME `0x646f50`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SoundTableRow {
+    pub id: u32,
+    pub unknown: u32,
+    pub enabled: bool,
+    pub files: Vec<SoundTableFile>,
+    pub settings: Vec<SoundTableSetting>,
+}
+
+/// Session-owned backend for typed [`SoundTable::construct_sound`] (GAME
+/// `0x55f820`) over the live `RuntimeAudio`, `MissionCaches` (`sound_cache`),
+/// and `GameRandomSource` (`holdrand` GAME `0x63a200`).
+pub trait SessionSoundConstructBackend {
+    type Error;
+
+    /// GAME `0x408450` `rnd(limit)`: draws from the shared Game CRT stream
+    /// (`holdrand`, GAME `0x63a200`). Returns `0` when `limit < 1`.
+    fn rnd(&mut self, limit: u32) -> Result<u32, Self::Error>;
+
+    /// GAME `0x408d90` `sound_cache.Open(sound, name, 0, NULL, NULL, NULL)`:
+    /// returns `true` when the native HRESULT is `0` (`I3D_OK`), `false` on
+    /// any non-zero HRESULT (which disables the row in `ConstructSound`).
+    fn open_sound(&mut self, name: &[u8]) -> Result<bool, Self::Error>;
+
+    /// `I3D_sound::SetSoundType` (vtable `+0x58`).
+    fn set_sound_type(&mut self, sound_type: u32) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetRange` (vtable `+0x5c`), bit-exact 4 floats.
+    fn set_range(&mut self, range: [f32; 4]) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetCone` (vtable `+0x60`), bit-exact 2 floats.
+    fn set_cone(&mut self, cone: [f32; 2]) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetVolume` (vtable `+0x68`), bit-exact float.
+    fn set_volume(&mut self, volume: f32) -> Result<(), Self::Error>;
+
+    /// `I3D_sound::SetOutVol` (vtable `+0x64`), bit-exact float.
+    fn set_out_volume(&mut self, out_volume: f32) -> Result<(), Self::Error>;
+}
+
+/// Typed session owner for `C_sound_table` (global GAME `0x646f50`), backed by
+/// the same `sounds.dat` v2 parser and `ConstructSound` (`0x55f820`) contract
+/// as [`load_sound_manager`] / [`construct_sound`].
+///
+/// Process-start global natively (`0x5bfd4b`); survives mission close and owns
+/// no mission allocation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SoundTable {
+    header: [u32; 2],
+    rows: Vec<SoundTableRow>,
+    loaded: bool,
+}
+
+impl SoundTable {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn header(&self) -> [u32; 2] {
+        self.header
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn rows(&self) -> &[SoundTableRow] {
+        &self.rows
+    }
+
+    /// Parse `sounds.dat` v2 bytes (`C_sound_table::Load`, GAME `0x55f390`).
+    /// Returns `Ok(false)` without modifying existing rows when the file
+    /// version is not `2` (matching `0x55f3be..0x55f3d3`).
+    pub fn load_bytes(&mut self, data: &[u8]) -> Result<bool, &'static str> {
+        let Some(table) = parse(data)? else {
+            return Ok(false);
+        };
+        self.header = table.header;
+        self.rows = table
+            .rows
+            .into_iter()
+            .map(|row| SoundTableRow {
+                id: row.id,
+                unknown: row.unknown,
+                enabled: true,
+                files: row
+                    .names
+                    .into_iter()
+                    .map(|(name, threshold)| SoundTableFile { name, threshold })
+                    .collect(),
+                settings: row
+                    .settings
+                    .into_iter()
+                    .map(|raw| SoundTableSetting { raw })
+                    .collect(),
+            })
+            .collect();
+        self.loaded = true;
+        Ok(true)
+    }
+
+    /// Load `tables\sounds.dat` (`0x5bfd4b` -> `0x55f390`) from an
+    /// `Installation`. Absence (`Ok(None)`) matches native `ROpen == -1`
+    /// (`0x55f3ab`) and leaves the table empty (`is_loaded() == false`).
+    pub fn load_from_installation(installation: &lhr_assets::Installation) -> Result<Self, String> {
+        let mut table = Self::empty();
+        match installation.read_optional_original_path(SOUND_TABLE_PATH) {
+            Ok(None) => Ok(table),
+            Ok(Some(bytes)) => {
+                table
+                    .load_bytes(&bytes)
+                    .map_err(|error| format!("C_sound_table::Load (GAME 0x55f390): {error}"))?;
+                Ok(table)
+            }
+            Err(error) => Err(format!(
+                "C_sound_table::Load (GAME 0x55f390) source {SOUND_TABLE_PATH}: {error}"
+            )),
+        }
+    }
+
+    /// Read-only reverse ID lookup matching `ConstructSound` (`0x55f85b..0x55f86d`):
+    /// returns the last row with `row.id == id`, with no RNG draws or mutations.
+    pub fn find_row(&self, id: u32) -> Option<&SoundTableRow> {
+        self.rows.iter().rev().find(|row| row.id == id)
+    }
+
+    /// GAME `0x55fa10`: re-enables every row (`enabled = true`).
+    pub fn reset_enabled(&mut self) {
+        for row in self.rows.iter_mut().rev() {
+            row.enabled = true;
+        }
+    }
+
+    /// GAME `0x55f820` (`C_sound_table::ConstructSound`): reverse ID lookup,
+    /// early return on disabled/empty row without touching RNG, `rnd(100)`
+    /// inclusive weighted file pick, `rnd(variants)` setting pick,
+    /// `sound_cache.Open` with load-failure row disable (`enabled = false`),
+    /// and settings in exact binary order: `SetSoundType`, `SetRange`,
+    /// `SetCone`, `SetVolume`, `SetOutVol`.
+    pub fn construct_sound<B: SessionSoundConstructBackend>(
+        &mut self,
+        id: u32,
+        backend: &mut B,
+    ) -> Result<bool, IndexedSoundError<B::Error>> {
+        let Some(row) = self.rows.iter_mut().rev().find(|row| row.id == id) else {
+            return Ok(false);
+        };
+        if !row.enabled || row.files.is_empty() || row.settings.is_empty() {
+            return Ok(false);
+        }
+        if row.files.len() > 6 || row.settings.len() > 4 {
+            return Err(IndexedSoundError::Data("sound row fixed extent"));
+        }
+        let draw = backend.rnd(100).map_err(IndexedSoundError::Backend)? as i32;
+        let mut choice = 0usize;
+        while choice < row.files.len() && draw > row.files[choice].threshold as i32 {
+            choice += 1;
+        }
+        if choice == row.files.len() {
+            choice -= 1;
+        }
+        let variant = backend
+            .rnd(row.settings.len() as u32)
+            .map_err(IndexedSoundError::Backend)? as usize;
+        let opened = backend
+            .open_sound(&row.files[choice].name)
+            .map_err(IndexedSoundError::Backend)?;
+        if !opened {
+            row.enabled = false;
+            return Ok(false);
+        }
+        let setting = row.settings[variant];
+        match setting.kind() {
+            0 => backend
+                .set_sound_type(3)
+                .map_err(IndexedSoundError::Backend)?,
+            1 => backend
+                .set_sound_type(1)
+                .map_err(IndexedSoundError::Backend)?,
+            2 => backend
+                .set_sound_type(2)
+                .map_err(IndexedSoundError::Backend)?,
+            3 => return Err(IndexedSoundError::UnsupportedSoundType(3)),
+            _ => {}
+        }
+        backend
+            .set_range(setting.range())
+            .map_err(IndexedSoundError::Backend)?;
+        backend
+            .set_cone(setting.cone())
+            .map_err(IndexedSoundError::Backend)?;
+        backend
+            .set_volume(setting.volume())
+            .map_err(IndexedSoundError::Backend)?;
+        backend
+            .set_out_volume(setting.out_volume())
+            .map_err(IndexedSoundError::Backend)?;
+        Ok(true)
+    }
+}
+
 pub trait IndexedSoundBackend: VehicleInitBackend {
     fn indexed_sound_table(&mut self) -> Result<Vec<u8>, Self::Error>;
     fn indexed_sound_open(&mut self, sound: u32, name_pointer: u32) -> Result<bool, Self::Error>;
@@ -445,5 +727,209 @@ mod tests {
         assert!(b.calls.is_empty());
         cleanup_sound_manager(&mut b, 0x646f50).unwrap();
         assert_eq!(b.memory.allocations().count(), 0);
+    }
+
+    struct TypedSoundRecorder {
+        rng: crate::game_housekeeping::GameRandom,
+        opens: Vec<Vec<u8>>,
+        accept: bool,
+        events: Vec<String>,
+    }
+
+    impl TypedSoundRecorder {
+        fn new(seed: u32, accept: bool) -> Self {
+            let mut rng = crate::game_housekeeping::GameRandom::default();
+            rng.seed(seed);
+            Self {
+                rng,
+                opens: Vec::new(),
+                accept,
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl SessionSoundConstructBackend for TypedSoundRecorder {
+        type Error = &'static str;
+
+        fn rnd(&mut self, limit: u32) -> Result<u32, Self::Error> {
+            if limit < 1 {
+                return Ok(0);
+            }
+            let raw = self.rng.source().next_raw().ok_or("rng dropped")?;
+            let value = raw % limit;
+            self.events.push(format!("rnd({limit})={value}"));
+            Ok(value)
+        }
+
+        fn open_sound(&mut self, name: &[u8]) -> Result<bool, Self::Error> {
+            self.opens.push(name.to_vec());
+            self.events.push(format!(
+                "open({})={}",
+                String::from_utf8_lossy(name),
+                self.accept
+            ));
+            Ok(self.accept)
+        }
+
+        fn set_sound_type(&mut self, sound_type: u32) -> Result<(), Self::Error> {
+            self.events.push(format!("type={sound_type}"));
+            Ok(())
+        }
+
+        fn set_range(&mut self, range: [f32; 4]) -> Result<(), Self::Error> {
+            self.events.push(format!("range={range:?}"));
+            Ok(())
+        }
+
+        fn set_cone(&mut self, cone: [f32; 2]) -> Result<(), Self::Error> {
+            self.events.push(format!("cone={cone:?}"));
+            Ok(())
+        }
+
+        fn set_volume(&mut self, volume: f32) -> Result<(), Self::Error> {
+            self.events.push(format!("vol={volume}"));
+            Ok(())
+        }
+
+        fn set_out_volume(&mut self, out_volume: f32) -> Result<(), Self::Error> {
+            self.events.push(format!("out_vol={out_volume}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn typed_sound_table_matches_construct_sound_order_thresholds_and_disable() {
+        let mut bytes = Vec::new();
+        for x in [2u32, 11, 22, 0, 2] {
+            bytes.extend(x.to_le_bytes());
+        }
+        // Row 0: id 30, shadowed by Row 1 with same id 30
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(b"old0");
+        bytes.extend(30u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend([1u8, 1u8]);
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(b"old.wav");
+        bytes.extend(100u32.to_le_bytes());
+        bytes.extend([0u8; 36]);
+
+        // Row 1: id 30, 2 files with inclusive thresholds [38, 100], 2 variants (kind 0=Ambient, kind 1=Point)
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(b"new1");
+        bytes.extend(30u32.to_le_bytes());
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend([2u8, 2u8]);
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(b"a.wav");
+        bytes.extend(38u32.to_le_bytes());
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(b"b.wav");
+        bytes.extend(100u32.to_le_bytes());
+        let mut s0 = [0u8; 36];
+        s0[0] = 0; // Ambient -> 3
+        for (i, v) in [2.0f32, 12.0, 0.5, 0.25, 0.4, 0.8, 0.9, 0.1]
+            .into_iter()
+            .enumerate()
+        {
+            s0[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut s1 = [0u8; 36];
+        s1[0] = 1; // Point -> 1
+        for (i, v) in [3.0f32, 20.0, 0.6, 0.3, 0.5, 1.0, 0.75, 0.2]
+            .into_iter()
+            .enumerate()
+        {
+            s1[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend(s0);
+        bytes.extend(s1);
+
+        let mut table = SoundTable::empty();
+        assert!(!table.is_loaded());
+        assert!(table.load_bytes(&bytes).unwrap());
+        assert!(table.is_loaded());
+        assert_eq!(table.header(), [11, 22]);
+        assert_eq!(table.row_count(), 2);
+
+        // Non-v2 header returns Ok(false) and keeps existing loaded rows intact.
+        let mut bad = bytes.clone();
+        bad[0..4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(!table.load_bytes(&bad).unwrap());
+        assert_eq!(table.row_count(), 2);
+
+        // Seed 0: first raw draw is 38 -> 38 % 100 = 38 <= threshold 38 -> chooses a.wav!
+        // Second raw draw is 7719 -> 7719 % 2 = 1 -> chooses s1 (Point -> 1).
+        let mut rec = TypedSoundRecorder::new(0, true);
+        assert!(table.construct_sound(30, &mut rec).unwrap());
+        assert_eq!(rec.opens, vec![b"a.wav".to_vec()]);
+        assert_eq!(
+            rec.events,
+            vec![
+                "rnd(100)=38",
+                "rnd(2)=1",
+                "open(a.wav)=true",
+                "type=1",
+                "range=[3.0, 20.0, 0.6, 0.3]",
+                "cone=[0.5, 1.0]",
+                "vol=0.75",
+                "out_vol=0.2",
+            ]
+        );
+
+        // Missing ID performs zero RNG draws.
+        let rng_before = rec.rng.state();
+        assert!(!table.construct_sound(999, &mut rec).unwrap());
+        assert_eq!(rec.rng.state(), rng_before);
+
+        // Failed open disables the latest matching row and blocks subsequent calls without RNG draws
+        // (does NOT fall through to Row 0).
+        let mut fail_rec = TypedSoundRecorder::new(1, false);
+        assert!(!table.construct_sound(30, &mut fail_rec).unwrap());
+        assert_eq!(fail_rec.opens, vec![b"b.wav".to_vec()]);
+        assert!(!table.find_row(30).unwrap().enabled);
+        let rng_after_disable = fail_rec.rng.state();
+        assert!(!table.construct_sound(30, &mut fail_rec).unwrap());
+        assert_eq!(fail_rec.rng.state(), rng_after_disable);
+        assert_eq!(fail_rec.opens.len(), 1);
+
+        // reset_enabled (0x55fa10) re-enables the row.
+        table.reset_enabled();
+        assert!(table.find_row(30).unwrap().enabled);
+    }
+
+    #[test]
+    fn typed_sound_table_rejects_volume_kind_3_and_skips_unknown_kind() {
+        let make = |kind: u8| {
+            let mut bytes = Vec::new();
+            for x in [2u32, 0, 0, 0, 1] {
+                bytes.extend(x.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(7u32.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend([1u8, 1u8]);
+            bytes.extend(5u32.to_le_bytes());
+            bytes.extend(b"x.wav");
+            bytes.extend(100u32.to_le_bytes());
+            let mut setting = [0u8; 36];
+            setting[0] = kind;
+            bytes.extend(setting);
+            let mut table = SoundTable::empty();
+            table.load_bytes(&bytes).unwrap();
+            table
+        };
+        let mut t3 = make(3);
+        let mut rec = TypedSoundRecorder::new(0, true);
+        assert!(matches!(
+            t3.construct_sound(7, &mut rec),
+            Err(IndexedSoundError::UnsupportedSoundType(3))
+        ));
+
+        let mut t4 = make(4);
+        let mut rec4 = TypedSoundRecorder::new(0, true);
+        assert!(t4.construct_sound(7, &mut rec4).unwrap());
+        assert!(!rec4.events.iter().any(|e| e.starts_with("type=")));
     }
 }

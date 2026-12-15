@@ -226,8 +226,19 @@ pub struct ActorClassCensus {
     pub blocked_on: Option<&'static str>,
 }
 
-/// The mission's attendants and the models and tracks their
-/// `C_pumper::GameInit` would open (see
+/// One buffered actor sound entry in `C_mission::actor_sounds` (+0xcc,
+/// mafia-re c894500 `game/mission/Mission.h:108-115, 167`): stored by
+/// `C_mission::FrmActBuff_StoreActorSound` (GAME `0x546830`) and retrieved by
+/// `C_mission::FrmActBuff_GetActorSound` (GAME `0x546aa0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionActorSoundEntry {
+    pub actor: ActorReferenceId,
+    pub number: i32,
+    pub sound: crate::frame_sound::SoundKey,
+}
+
+/// The mission's attendants and the models, animations, tracks, and sounds
+/// their `C_pumper::GameInit` would open (see
 /// [`MissionLoadSession::pumper_census`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PumperCensus {
@@ -238,6 +249,11 @@ pub struct PumperCensus {
     /// through the session's `_anim_index_` and opened into a scratch
     /// animation set (no cache or arena effect).
     pub anims: Vec<Result<crate::actor_world::PumperAnimPrediction, String>>,
+    /// Each distinct attendant `sound_id` looked up read-only in the session's
+    /// `sound_table` (`tables\sounds.dat`) with file-presence checks over the
+    /// session's cached sound items and configured `sound_cache` directories
+    /// (no RNG draw, no sound frame, no cache mutation).
+    pub sounds: Vec<crate::actor_world::PumperSoundPrediction>,
     /// Each track with its `LoadTrack` prediction, in call order.
     pub tracks: Vec<(
         &'static [u8],
@@ -1094,6 +1110,94 @@ impl MissionLoadSession {
             })
         })
         .collect();
+        let sound_dirs = self
+            .caches
+            .directory_bytes(crate::mission_resources::MissionCacheKind::Sound)
+            .map_err(|error| format!("sound_cache directories: {error:?}"));
+        let mut sounds = Vec::new();
+        for entry in &entries {
+            for id in entry.sound_ids {
+                if sounds
+                    .iter()
+                    .any(|s: &crate::actor_world::PumperSoundPrediction| s.id == id)
+                {
+                    continue;
+                }
+                let prediction = match self.sound_table.find_row(id as u32) {
+                    None => crate::actor_world::PumperSoundPrediction {
+                        id,
+                        row_found: false,
+                        enabled: false,
+                        variants: 0,
+                        files: Vec::new(),
+                    },
+                    Some(row) => {
+                        let files = row
+                            .files
+                            .iter()
+                            .map(|file| {
+                                let res = if file.name.is_empty() {
+                                    Ok(false)
+                                } else if !file.name.is_ascii() {
+                                    Err("sound filename outside ASCII".into())
+                                } else {
+                                    let cached = self
+                                        .caches
+                                        .sound_cache_contains_name(&file.name)
+                                        .map_err(|error| format!("sound_cache lookup: {error:?}"));
+                                    match cached {
+                                        Ok(true) => Ok(true),
+                                        Err(error) => Err(error),
+                                        Ok(false) => match &sound_dirs {
+                                            Err(error) => Err(error.clone()),
+                                            Ok(dirs) => {
+                                                let mut found = Ok(false);
+                                                for dir in dirs {
+                                                    let mut full = dir.clone();
+                                                    full.extend_from_slice(&file.name);
+                                                    if !full.is_ascii() {
+                                                        found =
+                                                            Err("sound path outside ASCII".into());
+                                                        break;
+                                                    }
+                                                    let path =
+                                                        std::str::from_utf8(&full).expect("ASCII");
+                                                    match self
+                                                        .installation
+                                                        .read_optional_original_path(path)
+                                                    {
+                                                        Ok(Some(_)) => {
+                                                            found = Ok(true);
+                                                            break;
+                                                        }
+                                                        Ok(None) => {}
+                                                        Err(error) => {
+                                                            found =
+                                                                Err(format!("{path}: {error:?}"));
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                found
+                                            }
+                                        },
+                                    }
+                                };
+                                (file.name.clone(), res)
+                            })
+                            .collect();
+                        crate::actor_world::PumperSoundPrediction {
+                            id,
+                            row_found: true,
+                            enabled: row.enabled,
+                            variants: row.settings.len(),
+                            files,
+                        }
+                    }
+                };
+                sounds.push(prediction);
+            }
+        }
         let installation = &self.installation;
         let mut open = |path: &str| {
             installation
@@ -1110,6 +1214,7 @@ impl MissionLoadSession {
             entries,
             models,
             anims,
+            sounds,
             tracks,
         })
     }
@@ -1443,5 +1548,385 @@ impl MissionLoadSession {
         pumper
             .set_anim(start, tracks, &mut open_track, &mut backend)
             .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))
+    }
+
+    /// Read-only view of the session-owned `sound_table` (`tables\sounds.dat`,
+    /// GAME `0x646f50`, loaded at session startup via `0x55f390`).
+    pub fn sound_table(&self) -> &crate::indexed_sound_manager::SoundTable {
+        &self.sound_table
+    }
+
+    /// Read-only view of `C_mission::actor_sounds` (+0xcc).
+    pub fn actor_sound_buffer(&self) -> &[SessionActorSoundEntry] {
+        &self.actor_sound_buffer
+    }
+
+    /// Run `C_sound_table::ConstructSound(sound, id)` (GAME `0x55f820`) over
+    /// the session's `sound_table`, `sound_cache`, `arena`, `audio`, and
+    /// shared Game CRT random stream (`holdrand` GAME `0x63a200`).
+    pub fn construct_sound_in_session(
+        &mut self,
+        sound: crate::frame_sound::SoundKey,
+        id: u32,
+    ) -> Result<bool, String> {
+        let random = self.game_inline.random_source();
+        let mut backend = SessionSoundTableBackend {
+            sound,
+            arena: &mut self.arena,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            random,
+        };
+        self.sound_table
+            .construct_sound(id, &mut backend)
+            .map_err(|error| {
+                format!("C_sound_table::ConstructSound({id}) (GAME 0x55f820): {error:?}")
+            })
+    }
+
+    /// Run `C_pumper::InitSounds` (GAME `0x480e20`) on a live session pumper
+    /// actor, creating and constructing all 6 sound frames (`sound_ids[0..6]`)
+    /// through `actor_sound_buffer`, `driver`, `sound_table`, `sound_cache`,
+    /// `RuntimeAudio`, and the shared Game CRT random stream.
+    pub fn pumper_init_sounds(&mut self, actor: ActorReferenceId) -> Result<(), String> {
+        self.with_pumper_sound_backend(actor, |pumper, backend| pumper.init_sounds(backend))
+    }
+
+    /// Run `C_pumper::InitSound(index)` (GAME `0x480e40`) on a live session
+    /// pumper actor.
+    pub fn pumper_init_sound(&mut self, actor: ActorReferenceId, index: u32) -> Result<(), String> {
+        self.with_pumper_sound_backend(actor, |pumper, backend| pumper.init_sound(index, backend))
+    }
+
+    /// Run `C_pumper::ReleaseSounds` (GAME `0x480f00`) on a live session
+    /// pumper actor, moving each live `sounds[i]` into `C_mission::actor_sounds`
+    /// (`FrmActBuff_StoreActorSound`, GAME `0x546830`) and clearing `sounds[i]`.
+    pub fn pumper_release_sounds(&mut self, actor: ActorReferenceId) -> Result<(), String> {
+        self.with_pumper_sound_backend(actor, |pumper, backend| pumper.release_sounds(backend))
+    }
+
+    fn with_pumper_sound_backend<R>(
+        &mut self,
+        actor: ActorReferenceId,
+        f: impl FnOnce(
+            &mut crate::pumper_actor::PumperState,
+            &mut SessionPumperSoundBackend<'_>,
+        ) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let scene = self
+            .scene()
+            .map_err(|error| format!("mission Scene owner: {error:?}"))?
+            .ok_or("no mission Scene for C_pumper sound initialization")?;
+        let actor_frame = {
+            let loader = self.loader.as_ref().ok_or("mission actors unavailable")?;
+            let world = &loader.content.actors.world;
+            world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper: {error:?}"))?;
+            let frame_ref = world
+                .state(actor)
+                .map_err(|error| format!("C_pumper actor state: {error:?}"))?
+                .frame;
+            match frame_ref {
+                Some(reference) => {
+                    let key = crate::frame_transform::FrameKey(reference.identity());
+                    if self.arena.lookup_reference(key) != reference
+                        || self.arena.frame(key).is_err()
+                    {
+                        return Err(format!("C_pumper frame {reference:?} is no longer live"));
+                    }
+                    Some(key)
+                }
+                None => None,
+            }
+        };
+        let random = self.game_inline.random_source();
+        let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+        let pumper = loader
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper: {error:?}"))?;
+        let mut backend = SessionPumperSoundBackend {
+            actor,
+            actor_frame,
+            scene,
+            arena: &mut self.arena,
+            driver: &mut self.driver,
+            resources: &self.resources,
+            caches: &mut self.caches,
+            cache_memory: &mut self.cache_memory,
+            installation: &self.installation,
+            sound_table: &mut self.sound_table,
+            actor_sound_buffer: &mut self.actor_sound_buffer,
+            random,
+        };
+        f(pumper, &mut backend)
+    }
+}
+
+/// Live session implementation of
+/// [`crate::indexed_sound_manager::SessionSoundConstructBackend`] connecting
+/// `C_sound_table::ConstructSound` (GAME `0x55f820`) directly to the session's
+/// `sound_cache`, `RuntimeAudio`, `ModelArena`, `Installation`, and shared
+/// `GameRandomSource`.
+struct SessionSoundTableBackend<'a> {
+    sound: crate::frame_sound::SoundKey,
+    arena: &'a mut crate::model_loading::ModelArena,
+    caches: &'a mut crate::mission_resources::MissionCaches,
+    cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
+    installation: &'a lhr_assets::Installation,
+    random: crate::game_housekeeping::GameRandomSource,
+}
+
+impl SessionSoundTableBackend<'_> {
+    fn audio_and_id(
+        &self,
+    ) -> Result<
+        (
+            crate::runtime_audio::RuntimeAudio,
+            crate::runtime_audio::SoundId,
+        ),
+        String,
+    > {
+        let audio = self
+            .arena
+            .host_sound_backend()
+            .map_err(|error| format!("sound host backend: {error:?}"))?
+            .audio
+            .clone();
+        let id = self
+            .arena
+            .sound(self.sound)
+            .map_err(|error| format!("sound frame: {error:?}"))?
+            .audio_id()
+            .clone();
+        Ok((audio, id))
+    }
+}
+
+impl crate::indexed_sound_manager::SessionSoundConstructBackend for SessionSoundTableBackend<'_> {
+    type Error = String;
+
+    fn rnd(&mut self, limit: u32) -> Result<u32, String> {
+        if limit < 1 {
+            return Ok(0);
+        }
+        let raw = self
+            .random
+            .next_raw()
+            .ok_or_else(|| "the game's CRT random stream is gone".to_string())?;
+        Ok(raw % limit)
+    }
+
+    fn open_sound(&mut self, name: &[u8]) -> Result<bool, String> {
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let hr = self
+            .caches
+            .open_static_sound(
+                self.arena,
+                self.installation,
+                self.sound,
+                name,
+                self.cache_memory,
+            )
+            .map_err(|error| {
+                format!(
+                    "sound_cache.Open({}) (GAME 0x408d90): {error:?}",
+                    String::from_utf8_lossy(name)
+                )
+            })?;
+        Ok(hr == 0)
+    }
+
+    fn set_sound_type(&mut self, sound_type: u32) -> Result<(), String> {
+        let (audio, id) = self.audio_and_id()?;
+        audio
+            .set_sound_kind_from_record(&id, sound_type)
+            .map_err(|error| format!("I3D_sound::SetSoundType({sound_type}): {error}"))
+    }
+
+    fn set_range(&mut self, range: [f32; 4]) -> Result<(), String> {
+        let (audio, id) = self.audio_and_id()?;
+        audio
+            .set_sound_range(&id, range)
+            .map_err(|error| format!("I3D_sound::SetRange: {error}"))
+    }
+
+    fn set_cone(&mut self, cone: [f32; 2]) -> Result<(), String> {
+        let (audio, id) = self.audio_and_id()?;
+        audio
+            .set_sound_cone(&id, cone)
+            .map_err(|error| format!("I3D_sound::SetCone: {error}"))
+    }
+
+    fn set_volume(&mut self, volume: f32) -> Result<(), String> {
+        let (audio, id) = self.audio_and_id()?;
+        audio
+            .set_sound_volume(&id, volume)
+            .map_err(|error| format!("I3D_sound::SetVolume: {error}"))
+    }
+
+    fn set_out_volume(&mut self, out_volume: f32) -> Result<(), String> {
+        let (audio, id) = self.audio_and_id()?;
+        audio
+            .set_sound_outside_volume(&id, out_volume)
+            .map_err(|error| format!("I3D_sound::SetOutVol: {error}"))
+    }
+}
+
+/// Live session implementation of [`crate::pumper_actor::PumperSoundBackend`].
+struct SessionPumperSoundBackend<'a> {
+    actor: ActorReferenceId,
+    actor_frame: Option<crate::frame_transform::FrameKey>,
+    scene: crate::scene_ownership::SceneKey,
+    arena: &'a mut crate::model_loading::ModelArena,
+    driver: &'a mut crate::driver_scene::DriverSceneOwner,
+    resources: &'a crate::scene_resources::SceneResources,
+    caches: &'a mut crate::mission_resources::MissionCaches,
+    cache_memory: &'a mut crate::mission_resources::CpuMissionCacheMemory,
+    installation: &'a lhr_assets::Installation,
+    sound_table: &'a mut crate::indexed_sound_manager::SoundTable,
+    actor_sound_buffer: &'a mut Vec<SessionActorSoundEntry>,
+    random: crate::game_housekeeping::GameRandomSource,
+}
+
+impl crate::pumper_actor::PumperSoundBackend for SessionPumperSoundBackend<'_> {
+    type Error = String;
+
+    fn get_actor_sound(&mut self, number: i32) -> Option<crate::frame_sound::SoundKey> {
+        for index in (0..self.actor_sound_buffer.len()).rev() {
+            if self.actor_sound_buffer[index].actor == self.actor
+                && self.actor_sound_buffer[index].number == number
+            {
+                return Some(self.actor_sound_buffer.swap_remove(index).sound);
+            }
+        }
+        None
+    }
+
+    fn store_actor_sound(
+        &mut self,
+        number: i32,
+        sound: crate::frame_sound::SoundKey,
+    ) -> Result<(), String> {
+        if self
+            .actor_sound_buffer
+            .iter()
+            .rev()
+            .any(|entry| entry.actor == self.actor && entry.number == number)
+        {
+            return Err(format!(
+                "C_mission::FrmActBuff_StoreActorSound (GAME 0x546830): duplicate buffered sound for actor {:?} slot {number} would orphan a live sound frame",
+                self.actor
+            ));
+        }
+        self.actor_sound_buffer.push(SessionActorSoundEntry {
+            actor: self.actor,
+            number,
+            sound,
+        });
+        Ok(())
+    }
+
+    fn create_sound_frame(&mut self) -> Result<Option<crate::frame_sound::SoundKey>, String> {
+        let sound = self
+            .driver
+            .create_sound_frame(self.arena, self.resources, self.scene)
+            .map_err(|failure| {
+                let mut detail = format!("CreateFrame(FRAME_SOUND): {:?}", failure.error);
+                if let Some(frame) = failure.frame {
+                    if let Err(error) = self.arena.release(frame.frame()) {
+                        detail.push_str(&format!("; releasing its frame: {error:?}"));
+                    }
+                }
+                detail
+            })?;
+        Ok(Some(sound))
+    }
+
+    fn construct_sound(
+        &mut self,
+        sound: crate::frame_sound::SoundKey,
+        id: u32,
+    ) -> Result<bool, String> {
+        let mut table_backend = SessionSoundTableBackend {
+            sound,
+            arena: self.arena,
+            caches: self.caches,
+            cache_memory: self.cache_memory,
+            installation: self.installation,
+            random: self.random.clone(),
+        };
+        self.sound_table
+            .construct_sound(id, &mut table_backend)
+            .map_err(|error| {
+                format!("C_sound_table::ConstructSound({id}) (GAME 0x55f820): {error:?}")
+            })
+    }
+
+    fn release_sound_frame(&mut self, sound: crate::frame_sound::SoundKey) -> Result<(), String> {
+        self.arena
+            .release(sound.frame())
+            .map(|_| ())
+            .map_err(|error| format!("I3D_sound::Release: {error:?}"))
+    }
+
+    fn set_sound_on(
+        &mut self,
+        sound: crate::frame_sound::SoundKey,
+        on: bool,
+    ) -> Result<(), String> {
+        self.arena
+            .set_frame_on(sound.frame(), u32::from(on))
+            .map_err(|error| format!("I3D_frame::SetOn({on}): {error:?}"))?;
+        let audio = self
+            .arena
+            .host_sound_backend()
+            .map_err(|error| format!("sound host backend: {error:?}"))?
+            .audio
+            .clone();
+        let id = self
+            .arena
+            .sound(sound)
+            .map_err(|error| format!("sound frame: {error:?}"))?
+            .audio_id()
+            .clone();
+        audio
+            .set_sound_enabled(&id, on)
+            .map_err(|error| format!("I3D_sound::SetOn({on}): {error}"))
+    }
+
+    fn set_sound_loop(
+        &mut self,
+        sound: crate::frame_sound::SoundKey,
+        looping: bool,
+    ) -> Result<(), String> {
+        let audio = self
+            .arena
+            .host_sound_backend()
+            .map_err(|error| format!("sound host backend: {error:?}"))?
+            .audio
+            .clone();
+        let id = self
+            .arena
+            .sound(sound)
+            .map_err(|error| format!("sound frame: {error:?}"))?
+            .audio_id()
+            .clone();
+        audio
+            .set_sound_looping(&id, looping)
+            .map_err(|error| format!("I3D_sound::SetLoop({looping}): {error}"))
+    }
+
+    fn link_sound_to_actor(&mut self, sound: crate::frame_sound::SoundKey) -> Result<(), String> {
+        self.arena
+            .link_frame(sound.frame(), self.actor_frame, 0)
+            .map(|_| ())
+            .map_err(|error| format!("I3D_sound::LinkTo: {error:?}"))
     }
 }

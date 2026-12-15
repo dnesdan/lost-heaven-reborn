@@ -578,7 +578,7 @@ class RewriteProgressTests(unittest.TestCase):
         # STUB evidence) are reported apart from Implemented: 303 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 303)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 - 3 - 2 - 303,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 - 3 - 2 - 303,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

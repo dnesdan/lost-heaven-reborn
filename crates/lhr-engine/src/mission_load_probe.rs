@@ -988,15 +988,46 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
                 Err(error) => format!("<{error}>"),
             })
             .collect();
+        let sounds: Vec<String> = census
+            .sounds
+            .iter()
+            .map(|sound| {
+                if !sound.row_found {
+                    return format!("id={}<missing>", sound.id);
+                }
+                let files: Vec<String> = sound
+                    .files
+                    .iter()
+                    .map(|(name, present)| {
+                        let tag = match present {
+                            Ok(true) => "ok".to_string(),
+                            Ok(false) => "missing".to_string(),
+                            Err(error) => format!("<{error}>"),
+                        };
+                        format!("{:?}={tag}", String::from_utf8_lossy(name))
+                    })
+                    .collect();
+                format!(
+                    "id={} (enabled={} variants={} files=[{}])",
+                    sound.id,
+                    sound.enabled,
+                    sound.variants,
+                    files.join(", ")
+                )
+            })
+            .collect();
         let tracks: Vec<String> = census
             .tracks
             .iter()
             .map(|(name, prediction)| format!("{:?} {prediction:?}", String::from_utf8_lossy(name)))
             .collect();
         line.push_str(&format!(
-            "; models [{}]; anims [{}]; tracks (first attendant) [{}]",
+            "; sound_table(loaded={} rows={}); models [{}]; anims [{}]; sounds [{}]; tracks (first attendant) [{}]",
+            session.sound_table().is_loaded(),
+            session.sound_table().row_count(),
             models.join(", "),
             anims.join(", "),
+            sounds.join(", "),
             tracks.join(", ")
         ));
     }

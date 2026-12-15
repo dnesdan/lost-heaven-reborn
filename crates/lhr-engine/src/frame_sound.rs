@@ -24,6 +24,10 @@ impl SoundKey {
     pub fn frame(self) -> FrameKey {
         self.frame
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(frame: FrameKey, reference: FrameReferenceId) -> Self {
+        Self { frame, reference }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SoundError {

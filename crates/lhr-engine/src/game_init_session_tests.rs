@@ -4825,7 +4825,7 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
     stage_track_slots(&mut session);
     session.game_inline_mut().seed_random(4242);
     let random = session.game_state().random_state();
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)]; owned C_detector\u{d7}1@1";
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)]; owned C_detector\u{d7}1@1";
     let counts = session.owned_counts().unwrap();
     for _ in 0..2 {
         let (result, presents) = presented_actors_game_init(&mut session);
@@ -4862,12 +4862,9 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
         ))
     );
     assert!(!entry.pump_frame && !entry.camera_frame && !entry.pumpa_pumpa);
-    // Hose animation and C_animations_machine_de_luxe::SetAnim are now owned,
-    // leaving Sounds and Ground.
-    assert_eq!(
-        entry.blockers,
-        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
-    );
+    // Animations (SetAnim) and sounds (InitSounds / ConstructSound) are now owned,
+    // leaving only Ground (TestLineV).
+    assert_eq!(entry.blockers, [PumperGameInitBlocker::Ground]);
     assert_eq!(census.anims.len(), 3);
     assert_eq!(census.anims[0].as_ref().unwrap().name, b"pumpar hadice.i3d");
     assert_eq!(census.anims[0].as_ref().unwrap().index, 575);
@@ -5002,19 +4999,13 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
         })
     );
     assert_eq!(e0.pump_node, Some(1));
-    assert_eq!(
-        e0.blockers,
-        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
-    );
+    assert_eq!(e0.blockers, [PumperGameInitBlocker::Ground]);
     assert_eq!(e0.refusal, None);
 
     // 2. Absent hose, 0 connections (next == None), no refusal.
     let e1 = &census.entries[1];
     assert_eq!(e1.hose, Some(PumperHose::Absent));
-    assert_eq!(
-        e1.blockers,
-        [PumperGameInitBlocker::Sounds, PumperGameInitBlocker::Ground,]
-    );
+    assert_eq!(e1.blockers, [PumperGameInitBlocker::Ground]);
     assert_eq!(
         e1.home_node,
         Ok(PumperHomeNode {
@@ -5159,8 +5150,8 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     arena.graph.link_to(hose, Some(primary)).unwrap();
     assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
 
-    // Preflight names Sounds first (HoseAnimation & MachineSetAnim are now owned).
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: InitSounds GAME 0x480e20 (no session sound table for ConstructSound 0x55f820)]; owned none";
+    // Preflight names Ground (animations and sounds are now owned).
+    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)]; owned none";
     let (result, presents) = presented_actors_game_init(&mut session);
     assert_eq!(result, Err(expected.to_string()));
     assert_eq!(presents, 0);
@@ -5295,4 +5286,275 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     }
     unpumped.discard_terminal().unwrap();
     assert_eq!(unpumped.owned_counts().unwrap(), Default::default());
+}
+
+#[test]
+fn session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip_cleanly() {
+    fn minimal_mono_pcm_wav() -> Vec<u8> {
+        let mut wav = Vec::new();
+        let data = [0i16, 1000, -1000, 0];
+        let data_bytes = (data.len() * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&22050u32.to_le_bytes());
+        wav.extend_from_slice(&(22050u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in data {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    type SoundDatRow<'a> = (u32, &'a [(&'a str, u32)], &'a [(u8, [f32; 8])]);
+
+    fn build_sounds_dat(rows: &[SoundDatRow<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in [2u32, 1, 2, 0, rows.len() as u32] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &(id, files, settings) in rows {
+            out.extend_from_slice(&0u32.to_le_bytes()); // desc_len
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // unknown
+            out.push(files.len() as u8);
+            out.push(settings.len() as u8);
+            for &(name, thresh) in files {
+                out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&thresh.to_le_bytes());
+            }
+            for &(kind, floats) in settings {
+                let mut block = [0u8; 36];
+                block[0] = kind;
+                for (i, v) in floats.into_iter().enumerate() {
+                    block[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&block);
+            }
+        }
+        out
+    }
+
+    let fixture = Fixture::new();
+    let wav = minimal_mono_pcm_wav();
+    fixture.write("Sounds/step.wav", &wav);
+    fixture.write("Sounds/fuel.wav", &wav);
+    // Sound IDs for default pumper: [30, 121, 122, 123, 124, 125].
+    // - 30: present (step.wav), kind=1 (Point -> 1)
+    // - 121: present (fuel.wav), kind=2 (Spot -> 2)
+    // - 122: row present, file missing (missing.wav) -> ConstructSound fails, disables row, releases frame
+    // - 123: absent from table -> ConstructSound returns false without RNG draw, releases frame
+    // - 124: present (step.wav, cache hit!), kind=0 (Ambient -> 3)
+    // - 125: present (fuel.wav, cache hit!), kind=1 (Point -> 1)
+    let dat = build_sounds_dat(&[
+        (
+            30,
+            &[("step.wav", 100)],
+            &[(1, [1.5, 18.0, 0.5, 0.25, 0.4, 0.9, 0.85, 0.15])],
+        ),
+        (
+            121,
+            &[("fuel.wav", 100)],
+            &[(2, [2.0, 25.0, 0.4, 0.2, 0.6, 1.2, 0.7, 0.1])],
+        ),
+        (
+            122,
+            &[("missing.wav", 100)],
+            &[(1, [1.0, 10.0, 0.5, 0.5, 0.5, 1.0, 1.0, 0.0])],
+        ),
+        (
+            124,
+            &[("step.wav", 100)],
+            &[(0, [1.0, 12.0, 0.5, 0.5, 0.5, 1.0, 0.6, 0.0])],
+        ),
+        (
+            125,
+            &[("fuel.wav", 100)],
+            &[(1, [1.0, 14.0, 0.5, 0.5, 0.5, 1.0, 0.9, 0.2])],
+        ),
+    ]);
+    fixture.write("tables/sounds.dat", &dat);
+
+    let mut session = session_after_shadow_models(&fixture);
+    assert!(session.sound_table().is_loaded());
+    assert_eq!(session.sound_table().row_count(), 5);
+
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let pumper = content.create_mission_actor_for_test(25);
+    let actor_frame = give_actor_frame(&mut session, pumper, [1.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+
+    // Census is strictly read-only and makes zero CRT RNG draws.
+    session.game_inline_mut().seed_random(777);
+    let rng_before_census = session.game_state().random_state();
+    let census = session.pumper_census().unwrap();
+    assert_eq!(session.game_state().random_state(), rng_before_census);
+    assert_eq!(census.sounds.len(), 6);
+    assert!(census.sounds[0].row_found && census.sounds[0].files[0].1 == Ok(true));
+    assert!(census.sounds[2].row_found && census.sounds[2].files[0].1 == Ok(false));
+    assert!(!census.sounds[3].row_found);
+
+    // Run C_pumper::InitSounds (0x480e20) over live session owners.
+    // Expected RNG draws: slots 0, 1, 2, 4, 5 each draw 2 (rnd(100) + rnd(variants));
+    // slot 3 (id 123 missing) draws 0 -> total 10 draws from seed 777.
+    let mut expected_rng = crate::game_housekeeping::GameRandom::default();
+    expected_rng.seed(777);
+    for _ in 0..10 {
+        expected_rng.source().next_raw().unwrap();
+    }
+    session.pumper_init_sounds(pumper).unwrap();
+    assert_eq!(session.game_state().random_state(), expected_rng.state());
+    // Row 122 was disabled on open failure.
+    assert!(!session.sound_table().find_row(122).unwrap().enabled);
+
+    let sounds = {
+        let world = &session.loader().unwrap().content.actors.world;
+        world.pumper(pumper).unwrap().sounds
+    };
+    assert!(sounds[0].is_some());
+    assert!(sounds[1].is_some());
+    assert!(sounds[2].is_none());
+    assert!(sounds[3].is_none());
+    assert!(sounds[4].is_some());
+    assert!(sounds[5].is_some());
+
+    // Verify exact audio parameters, SetOn(false) (both frame bit & mixer), SetLoop(false), and LinkTo(actor_frame).
+    let s0 = sounds[0].unwrap();
+    assert_eq!(session.arena().state(s0.frame()).unwrap().flags & 1, 0);
+    assert_eq!(
+        session.arena().links(s0.frame()).unwrap().parent,
+        Some(actor_frame)
+    );
+    {
+        let s0_state = session.audio().sound(s0.frame().0).unwrap();
+        assert!(!s0_state.on && !s0_state.looping);
+        assert_eq!(s0_state.sound_type, 1);
+        assert_eq!(s0_state.range, [1.5, 18.0, 0.5, 0.25]);
+        assert_eq!(s0_state.cone, [0.4, 0.9]);
+        assert_eq!(s0_state.volume, 0.85);
+        assert_eq!(s0_state.out_volume, 0.15);
+    }
+
+    let s1 = sounds[1].unwrap();
+    assert_eq!(session.audio().sound(s1.frame().0).unwrap().sound_type, 2);
+    let s4 = sounds[4].unwrap();
+    assert_eq!(session.audio().sound(s4.frame().0).unwrap().sound_type, 3);
+
+    // ReleaseSounds (0x480f00) moves the 4 live sounds into actor_sound_buffer and clears pumper.sounds.
+    session.pumper_release_sounds(pumper).unwrap();
+    assert_eq!(session.actor_sound_buffer().len(), 4);
+    assert_eq!(session.owned_counts().unwrap().actor_sound_buffer, 4);
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        assert!(world
+            .pumper(pumper)
+            .unwrap()
+            .sounds
+            .iter()
+            .all(Option::is_none));
+    }
+
+    // Re-running InitSounds takes back all 4 buffered sounds via FrmActBuff_GetActorSound (0x546aa0)
+    // with ZERO RNG draws (slot 2 is disabled, slot 3 is absent -> 0 draws too!).
+    let rng_before_reinit = session.game_state().random_state();
+    session.pumper_init_sounds(pumper).unwrap();
+    assert_eq!(session.game_state().random_state(), rng_before_reinit);
+    assert!(session.actor_sound_buffer().is_empty());
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        let restored = world.pumper(pumper).unwrap().sounds;
+        assert_eq!(restored[0], Some(s0));
+        assert_eq!(restored[1], Some(s1));
+        assert_eq!(restored[2], None);
+        assert_eq!(restored[3], None);
+        assert_eq!(restored[4], Some(s4));
+        assert_eq!(restored[5], sounds[5]);
+    }
+
+    // Move one sound to buffer (keeping 3 on pumper + 1 in buffer) to test BOTH disposal paths together!
+    session.pumper_release_sounds(pumper).unwrap();
+    session.pumper_init_sound(pumper, 0).unwrap();
+    assert_eq!(session.actor_sound_buffer().len(), 3);
+
+    // Terminal disposal cleans up both pumper-held sounds and actor_sound_buffer with ZERO leaked owners!
+    if let Err(err) = session.discard_terminal() {
+        panic!(
+            "discard_terminal failed: {err:?}; failure={:?}",
+            session.discard_failure()
+        );
+    }
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+    // Process-start sound_table survives mission disposal.
+    assert!(session.sound_table().is_loaded());
+    assert_eq!(session.sound_table().row_count(), 5);
+
+    // 2. Error-path ownership: mid-init_sound Err (UnsupportedSoundType(3)) retains
+    // the created sound in pumper.sounds[0] so PumperRelease disposes it cleanly with zero leaks.
+    let fixture_err = Fixture::new();
+    fixture_err.write("Sounds/vol3.wav", &wav);
+    let dat_vol3 = build_sounds_dat(&[(
+        30,
+        &[("vol3.wav", 100)],
+        &[(3, [1.0, 10.0, 0.5, 0.5, 0.5, 1.0, 1.0, 0.0])],
+    )]);
+    fixture_err.write("tables/sounds.dat", &dat_vol3);
+    let mut err_session = session_after_shadow_models(&fixture_err);
+    let (content, _) = err_session.content_and_arena_mut_for_test();
+    let pumper_err = content.create_mission_actor_for_test(25);
+    give_actor_frame(&mut err_session, pumper_err, [0.0; 3], [0.0, 0.0, 1.0]);
+    let init_err = err_session.pumper_init_sound(pumper_err, 0).unwrap_err();
+    assert!(init_err.contains("UnsupportedSoundType(3)"), "{init_err}");
+    {
+        let world = &err_session.loader().unwrap().content.actors.world;
+        assert!(world.pumper(pumper_err).unwrap().sounds[0].is_some());
+    }
+    err_session.discard_terminal().unwrap();
+    assert_eq!(err_session.owned_counts().unwrap(), Default::default());
+
+    // 3. Duplicate (actor, number) in ReleaseSounds refuses without orphaning the live sound frame,
+    // and terminal disposal frees both the buffered sound and the still-held pumper sound.
+    let mut dup_session = session_after_shadow_models(&fixture);
+    let (content, _) = dup_session.content_and_arena_mut_for_test();
+    let pumper_dup = content.create_mission_actor_for_test(25);
+    give_actor_frame(&mut dup_session, pumper_dup, [0.0; 3], [0.0, 0.0, 1.0]);
+    dup_session.pumper_init_sound(pumper_dup, 0).unwrap();
+    dup_session.pumper_release_sounds(pumper_dup).unwrap();
+    assert_eq!(dup_session.actor_sound_buffer().len(), 1);
+    let extra_sound = dup_session.create_sound_frame_for_test();
+    {
+        let (content, _) = dup_session.content_and_arena_mut_for_test();
+        content.actors.world.pumper_mut(pumper_dup).unwrap().sounds[0] = Some(extra_sound);
+    }
+    let dup_err = dup_session.pumper_release_sounds(pumper_dup).unwrap_err();
+    assert!(dup_err.contains("duplicate buffered sound"), "{dup_err}");
+    {
+        let world = &dup_session.loader().unwrap().content.actors.world;
+        assert_eq!(
+            world.pumper(pumper_dup).unwrap().sounds[0],
+            Some(extra_sound)
+        );
+    }
+    dup_session.discard_terminal().unwrap();
+    assert_eq!(dup_session.owned_counts().unwrap(), Default::default());
+
+    // 4. pumper_census respects configured sound_cache directories (empty dirs => no implicit Sounds\).
+    let mut empty_dir_session = session_after_shadow_models(&fixture);
+    let (content, _) = empty_dir_session.content_and_arena_mut_for_test();
+    content.create_mission_actor_for_test(25);
+    empty_dir_session.del_sound_cache_dir_for_test(b"Sounds");
+    let census_empty = empty_dir_session.pumper_census().unwrap();
+    assert!(census_empty.sounds[0].row_found);
+    assert_eq!(census_empty.sounds[0].files[0].1, Ok(false));
+    empty_dir_session.discard_terminal().unwrap();
+    assert_eq!(
+        empty_dir_session.owned_counts().unwrap(),
+        Default::default()
+    );
 }
