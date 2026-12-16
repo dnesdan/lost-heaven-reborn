@@ -564,21 +564,27 @@ class RewriteProgressTests(unittest.TestCase):
         # 0x4d820 stubs re-pointed to the ActorWorld ports (contract; same
         # overlay count, three stubs fewer).
         # C_animations_machine_de_luxe::LoadTrack 0x00e020 stub re-pointed
-        # to AnimationTracks::load_track (contract; no session caller, as
-        # C_pumper::GameInit 0x47caa0 is not owned; one stub fewer), +1
-        # C_pumper::LoadData 0x7c860 (contract; typed PumperState), and +1
-        # C_pumper::C_pumper 0x7c540 (contract; now performs GetAnimIndex
-        # over the session's _anim_index_), C_animations::SetAnim 0x00e950
-        # promoted from stub to animation_blending::set_anim (contract; one
-        # stub fewer), +1 C_pumper::SetAnim 0x7f8e0 (contract), and +1
-        # C_pumper::GetAnimName 0x80f40 (contract). C_web_path::FindNodeID
-        # 0x14af60, ported on WebPathView, is still not entered: the symbol
-        # check cannot resolve a method on a type defined in a #[path] sibling.
+        # to AnimationTracks::load_track (contract; wired into session
+        # C_pumper::GameInit; one stub fewer), +1 C_pumper::LoadData 0x7c860
+        # (contract; typed PumperState), and +1 C_pumper::C_pumper 0x7c540
+        # (contract; now performs GetAnimIndex over the session's _anim_index_),
+        # C_animations::SetAnim 0x00e950 promoted from stub to
+        # animation_blending::set_anim (contract; one stub fewer), +1
+        # C_pumper::SetAnim 0x7f8e0 (contract), +1 C_pumper::GetAnimName
+        # 0x80f40 (contract), +3 C_pumper::InitSounds/InitSound/ReleaseSounds
+        # 0x80e20/0x80e40/0x80f00 (contract), and +4 GameCollision/pumper
+        # GameInit wave (g_collision::LineInDynamics 0x1c5040,
+        # g_collision::TestLineV 0x1d5910, C_pumper::ground 0x7f830,
+        # C_pumper::GameInit 0x7caa0; all contract; DynSetNextCollOwner
+        # 0x1c3d10, DynSetNextCollOwnerMult 0x1c3d60 and _TestLineV 0x1c6b10
+        # already ledger-credited). C_web_path::FindNodeID 0x14af60, ported on
+        # WebPathView, is still not entered: the symbol check cannot resolve a
+        # method on a type defined in a #[path] sibling.
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 303 Game.exe
         # entries, two of them on the differential tier.
         self.assertEqual(game["stubs"], 303)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 - 3 - 2 - 303,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 - 3 - 2 - 303,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

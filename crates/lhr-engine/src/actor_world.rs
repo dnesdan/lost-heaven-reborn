@@ -863,8 +863,12 @@ pub use game_init::{
 pub use ph_thing_game_init::{BoxNewCensus, BoxNewGameInitReport, PhThingSoundCreator};
 pub use pumper_game_init::{
     predict_anim_t0_channels, predict_pumper_pump_time, PumperAnimPrediction, PumperCensusEntry,
-    PumperGameInitBlocker, PumperHomeNode, PumperHose, PumperSoundPrediction, PUMPER_BONES,
-    PUMPER_CIGARETTE_MODELS, PUMPER_FIRST_BLOCKER, PUMPER_TRACKS,
+    PumperGameInitReport, PumperHomeNode, PumperHose, PumperSoundPrediction, PUMPER_BONES,
+    PUMPER_CIGARETTE_MODELS, PUMPER_TRACKS,
+};
+pub(crate) use pumper_game_init::{
+    pumper_dir_normalize, pumper_home_node, scene_cigarette_names, PUMPER_CIGARETTE_SPECS,
+    PUMPER_ENUMF_ALL,
 };
 pub(crate) use traffic_game_init::{
     created_model_type, inspect_pedestrian_model, TRY_DO_RICI_GAME_INIT,

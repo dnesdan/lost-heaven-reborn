@@ -45,6 +45,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `tDynamicCollObject::type` of an oriented box (`DYNCOLL_OBB`, mafia-re
 /// c894500 game/collision/g_colls.h:52).
 pub const DYNCOLL_OBB: u32 = 0x40;
+/// `tDynamicCollObject::type` of an axis-aligned box (`DYNCOLL_AABB`, mafia-re
+/// c894500 game/collision/g_colls.h:53).
+pub const DYNCOLL_AABB: u32 = 0x41;
+/// `tDynamicCollObject::type` of a sphere (`DYNCOLL_SPHERE`, mafia-re c894500
+/// game/collision/g_colls.h:54; stored by `C_pumper::GameInit` GAME 0x47e37b).
+pub const DYNCOLL_SPHERE: u32 = 0x42;
+/// `tDynamicCollObject::type` of a track sphere (`DYNCOLL_TRACK_SPHERE`,
+/// mafia-re c894500 game/collision/g_colls.h:55).
+pub const DYNCOLL_TRACK_SPHERE: u32 = 0x44;
+/// `tDynamicCollObject::type` of a track hook (`DYNCOLL_TRACK`, mafia-re
+/// c894500 game/collision/g_colls.h:57).
+pub const DYNCOLL_TRACK: u32 = 0x48;
+/// `tDynamicCollObject::flags` `DYNCOLLF_LOWER` and `DYNCOLLF_UPPER` (mafia-re
+/// c894500 game/collision/g_colls.h:76-77; stored by `C_pumper::GameInit`
+/// GAME 0x47e3b7 and 0x47e4ad).
+pub const DYNCOLLF_LOWER: u32 = 0x1;
+pub const DYNCOLLF_UPPER: u32 = 0x2;
+/// `tDynamicCollObject::flags` `DYNCOLLF_DOG_PUMPER` (mafia-re c894500
+/// game/collision/g_colls.h:106; `0x100000`, stored by `C_pumper::GameInit`
+/// GAME 0x47e3b7 and 0x47e4ad).
+pub const DYNCOLLF_DOG_PUMPER: u32 = 0x10_0000;
 /// `tDynamicCollObject::flags` of a physical thing (`DYNCOLLF_PHTHING`,
 /// mafia-re c894500 game/collision/g_colls.h:94).
 pub const DYNCOLLF_PHTHING: u32 = 0x800;
@@ -85,6 +106,8 @@ pub enum DynamicCollisionMatrix {
     FrameWorld(FrameReferenceId),
     /// `C_door::inv_matrix` (+0xc0) of the actor.
     DoorInvMatrix(ActorReferenceId),
+    /// `C_pumper::inv_matrix` (+0x268) of the actor.
+    PumperInvMatrix(ActorReferenceId),
     /// `C_traffic_element::inv_matrix` (+0x10c) of a generator's pedestrian,
     /// by the generator and the element's index in its `elements` array.
     TrafficElementInvMatrix {
@@ -210,6 +233,12 @@ impl DynamicCells {
     }
     pub(super) fn entry_count(&self) -> usize {
         self.cells.iter().map(|cell| cell.objects.len()).sum()
+    }
+    pub(super) fn slots(&self) -> &[Option<u32>] {
+        &self.slots
+    }
+    pub(super) fn cell(&self, index: u32) -> Option<&DynamicCell> {
+        self.cells.get(index as usize)
     }
 }
 

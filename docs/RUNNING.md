@@ -417,6 +417,28 @@ each). Terminal disposal adds a host `PumperRelease` phase for interrupted
 `MissionOwnedCounts::actor_sound_buffer`); terminal disposal leaves no owner,
 with the same 25 Open loading presents, 1 Init scene present and 2 Init
 loading presents.
+A December 16, 2026 rerun connects live session collision line queries on
+`GameCollision` (`DynSetNextCollOwner` GAME `0x5c3d10`,
+`DynSetNextCollOwnerMult` `0x5c3d60`, `LineInDynamics` `0x5c5040`, and
+`TestLineV` / `_TestLineV` `0x5d5910` -> `0x5c6b10` over the live
+`CollisionLevel` and `DynamicCells`), ports `C_pumper::ground` (`0x47f830`)
+and `C_pumper::GameInit` (`0x47caa0`) in full binary order (including
+session-owned `.tck` `animation_tracks` GAME `0x63d2d8` and full host
+`PumperRelease` disposal of sounds, dynamic collisions, cigarette models,
+hose/idle animations, and `notify` callback), and promotes `C_pumper` to an
+owned class in `ActorsGameInit`. On Freeride owned actors rise to 371 of 419
+(88.5%: `C_door×2`, `C_pumper×3`, `C_detector×75`, `C_traffic_generator×5`,
+`C_box_new×286`), leaving 5 unowned classes (`C_bridge×2@2`, `C_railway×38@4`,
+`C_car×6@108`, `C_traffic_car×1@115`, `C_player×1@418`) with zero owned
+refusals. Because unowned classes still refuse `ActorsGameInit` before any
+effect, `C_pumper::GameInit` has not run on Freeride data (its full body and
+disposal are verified by synthetic session tests); the read-only census runs
+static `TestLineV` from each attendant's home web node against Freeride's live
+`tree.klz` and predicts clean ground hits for all 3 attendants (`pumpar2`:
+`[-112.89126, 8.469791, -138.62611]`, `pumpar1`: `[-1377.0204, -6.912922,
+-62.435123]`, `pumpar`: `[-1779.9609, -4.9091587, -211.45119]`). Terminal
+disposal leaves no owner, with the same 25 Open loading presents, 1 Init scene
+present and 2 Init loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -541,7 +563,18 @@ annotation to `C_pumper×3@41 [first unowned: C_pumper::ground GAME 0x47f830
 (no session TestLineV 0x5c6b10)]` (matching `pumper_census`) and confirms all 6
 attendant sound IDs (`id=30`: `s011.wav`..`s015.wav`; `id=121`..`125`:
 `pumpa1.wav`..`pumpa5.wav`) resolve cleanly under `Sounds\`. Terminal disposal
-leaves no owner.
+leaves no owner. A December 16, 2026 rerun promotes `C_pumper` to an owned
+class in `ActorsGameInit` after wiring `GameCollision::test_line_v` /
+`line_in_dynamics`, `C_pumper::ground` (`0x47f830`), and `C_pumper::GameInit`
+(`0x47caa0`): MISE01 owned actors rise to 255 of 293 (87.0%: `C_detector×32@35`,
+`C_pumper×3@41`, `C_traffic_generator×3@69`, `C_door×1@72`, `C_box_new×216@77`),
+leaving 6 unowned classes (`C_railway×27@0`, `C_entity×5@27`, `C_player×1@32`,
+`C_car×2@33`, `C_bridge×2@38`, `C_traffic_car×1@45`) with zero owned refusals.
+The read-only `C_pumper` census runs `TestLineV` against MISE01's live 4.6 MB
+`tree.klz` and predicts clean ground hits for all 3 attendants (`pumpar2`:
+`[-112.89126, 8.469791, -138.62611]`, `pumpar1`: `[-1377.0204, -6.912922,
+-62.435123]`, `pumpar`: `[-1779.9609, -4.9091587, -211.45119]`). Terminal
+disposal leaves no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

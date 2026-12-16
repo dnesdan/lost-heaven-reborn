@@ -908,7 +908,7 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
     };
     let found = |found: bool| if found { "y" } else { "n" };
     let mut line = format!(
-        "C_pumper census (GameInit GAME 0x47caa0 not owned): {} attendants",
+        "C_pumper census (GameInit GAME 0x47caa0 owned): {} attendants",
         census.entries.len()
     );
     for entry in &census.entries {
@@ -925,8 +925,14 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
             ),
             Err(error) => format!("<{error}>"),
         };
+        let ground = match &entry.ground_prediction {
+            None => "no-level".to_string(),
+            Some(Ok(Some(pt))) => format!("hit({pt:?})"),
+            Some(Ok(None)) => "miss".to_string(),
+            Some(Err(error)) => format!("<{error}>"),
+        };
         line.push_str(&format!(
-            "; {:?} id={} home={} ({home}) pump={} (node {:?}) dabing={} sounds={:?} scene_cigarettes={} bones r_hand/neck/l_hand/notify={} hose={:?} _pumpa={} _pumpa_camera={} _pumpa_pumpa={} blocked_on=[{}]{}",
+            "; {:?} id={} home={} ({home}) pump={} (node {:?}) dabing={} sounds={:?} scene_cigarettes={} bones r_hand/neck/l_hand/notify={} hose={:?} _pumpa={} _pumpa_camera={} _pumpa_pumpa={} ground={ground}{}",
             String::from_utf8_lossy(&entry.frame_name),
             entry.id,
             entry.home_node_id,
@@ -940,12 +946,6 @@ fn pumper_census_line(session: &MissionLoadSession) -> String {
             found(entry.pump_frame),
             found(entry.camera_frame),
             found(entry.pumpa_pumpa),
-            entry
-                .blockers
-                .iter()
-                .map(|blocker| blocker.label())
-                .collect::<Vec<_>>()
-                .join(", "),
             entry
                 .refusal
                 .as_ref()

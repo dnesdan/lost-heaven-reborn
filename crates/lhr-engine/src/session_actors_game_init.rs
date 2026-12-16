@@ -26,7 +26,7 @@
 use super::MissionLoadSession;
 use crate::actor_world::{
     ActorSource, ActorVtable, BoxNewGameInitReport, DoorGameInitCall, DoorGameInitOwners,
-    TrafficGameInitOwners, TrafficGameInitReport, ACTSTATE_ACTIVE,
+    PumperGameInitReport, TrafficGameInitOwners, TrafficGameInitReport, ACTSTATE_ACTIVE,
 };
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::script_scheduler::ActorReferenceId;
@@ -155,7 +155,7 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::Bridge => "C_bridge",
         ActorVtable::Door => return ("C_door".into(), Some(ClassGameInit::Door)),
         ActorVtable::TrafficCar => "C_traffic_car",
-        ActorVtable::Pumper => "C_pumper",
+        ActorVtable::Pumper => return ("C_pumper".into(), Some(ClassGameInit::Pumper)),
         ActorVtable::BoxNew => return ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
         ActorVtable::Human => "C_human",
         ActorVtable::Player => "C_player",
@@ -179,24 +179,16 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
 }
 
 /// The first dependency with no session owner of an unowned class
-/// `GameInit` this session has surveyed: `C_pumper::GameInit` (GAME
-/// 0x47caa0, see [`crate::actor_world::PumperGameInitBlocker`]). Inspects
-/// `first_actor`'s live hose so the preflight matches `pumper_census`.
+/// `GameInit` this session has surveyed. All previously surveyed dependencies
+/// for `C_pumper` are now owned.
 fn unowned_game_init_dependency(
-    vtable: ActorVtable,
-    first_actor: ActorReferenceId,
-    world: &crate::actor_world::ActorWorld,
-    arena: &crate::model_loading::ModelArena,
-    scene: crate::scene_ownership::SceneKey,
+    _vtable: ActorVtable,
+    _first_actor: ActorReferenceId,
+    _world: &crate::actor_world::ActorWorld,
+    _arena: &crate::model_loading::ModelArena,
+    _scene: crate::scene_ownership::SceneKey,
 ) -> Option<&'static str> {
-    match vtable {
-        ActorVtable::Pumper => Some(
-            world
-                .pumper_first_blocker(first_actor, arena, scene)
-                .label(),
-        ),
-        _ => None,
-    }
+    None
 }
 
 /// The class `GameInit` bodies this session owns.
@@ -212,6 +204,8 @@ enum ClassGameInit {
     Door,
     /// GAME 0x44e500 `C_traffic_generator::GameInit`.
     TrafficGenerator,
+    /// GAME 0x47caa0 `C_pumper::GameInit`.
+    Pumper,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -282,6 +276,8 @@ pub struct ActorsGameInitReport {
     pub door_inits: Vec<DoorGameInitCall>,
     /// What each `C_traffic_generator::GameInit` did, in call order.
     pub traffic_inits: Vec<TrafficGameInitReport>,
+    /// What each `C_pumper::GameInit` did, in call order.
+    pub pumper_inits: Vec<PumperGameInitReport>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -529,6 +525,34 @@ impl MissionLoadSession {
                     // reads them through the host policy (listed in the
                     // census and the report).
                 }
+                ClassGameInit::Pumper => {
+                    world
+                        .pumper_game_init_admission(
+                            &self.arena,
+                            scene,
+                            self.navigation.web_path(),
+                            actor,
+                        )
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.host_sound_backend().map_err(|error| {
+                        format!(
+                            "mission actor {index}: C_pumper::GameInit InitSounds needs the host sound backend: {error:?}"
+                        )
+                    })?;
+                    if self.host_message_pump.mode().is_none() {
+                        return Err(format!(
+                            "mission actor {index}: C_pumper::GameInit animation opens need a selected host message pump"
+                        ));
+                    }
+                    if let Some(level) = self.collision.level() {
+                        if level.phase() != crate::game_collision::CollisionLevelPhase::Coherent {
+                            return Err(format!(
+                                "mission actor {index}: C_pumper::GameInit ground() needs a coherent CollisionLevel (found {:?})",
+                                level.phase()
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -703,6 +727,12 @@ impl MissionLoadSession {
                             .traffic_generator_game_init_in_session(scene, actor)
                             .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
                         report.traffic_inits.push(done);
+                    }
+                    Some(ClassGameInit::Pumper) => {
+                        let done = self
+                            .pumper_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.pumper_inits.push(done);
                     }
                     None => {
                         return Err(format!(
@@ -1038,7 +1068,12 @@ impl MissionLoadSession {
     pub fn pumper_census(&self) -> Option<PumperCensus> {
         let world = &self.loader.as_ref()?.content.actors.world;
         let scene = self.scene().map_err(|error| format!("{error:?}"));
-        let entries = world.pumper_census(&self.arena, scene, self.navigation.web_path());
+        let entries = world.pumper_census(
+            &self.arena,
+            scene,
+            self.navigation.web_path(),
+            &self.collision,
+        );
         if entries.is_empty() {
             return Some(PumperCensus::default());
         }
@@ -1496,8 +1531,35 @@ impl MissionLoadSession {
         start: f32,
         tracks: &mut crate::animation_blending::AnimationTracks,
     ) -> Result<(), String> {
+        Self::pumper_set_anim_inner(
+            &mut self.loader,
+            &mut self.arena,
+            &mut self.caches,
+            &mut self.cache_memory,
+            &self.installation,
+            &mut self.ls3df_loading_anim,
+            &mut self.host_message_pump,
+            actor,
+            start,
+            tracks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pumper_set_anim_inner(
+        loader: &mut Option<crate::mission_scene_loading::MissionSceneLoader>,
+        arena: &mut crate::model_loading::ModelArena,
+        caches: &mut crate::mission_resources::MissionCaches,
+        cache_memory: &mut crate::mission_resources::CpuMissionCacheMemory,
+        installation: &lhr_assets::Installation,
+        ls3df_loading_anim: &mut bool,
+        host_message_pump: &mut crate::host_message_pump::HostMessagePump,
+        actor: ActorReferenceId,
+        start: f32,
+        tracks: &mut crate::animation_blending::AnimationTracks,
+    ) -> Result<(), String> {
         let model_frame = {
-            let loader = self.loader.as_ref().ok_or("mission actors unavailable")?;
+            let loader = loader.as_ref().ok_or("mission actors unavailable")?;
             let pumper = loader
                 .content
                 .actors
@@ -1509,7 +1571,7 @@ impl MissionLoadSession {
         let Some(model_frame) = model_frame else {
             // Native C_pumper::SetAnim still writes `anim = next_anim` even
             // when `anims.SetAnim` early-outs on a NULL model (0x47f93f).
-            let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+            let loader = loader.as_mut().ok_or("mission actors unavailable")?;
             let pumper = loader
                 .content
                 .actors
@@ -1520,17 +1582,16 @@ impl MissionLoadSession {
             return Ok(());
         };
         let model = crate::model_loading::ModelKey(model_frame);
-        self.arena.model(model).map_err(|error| {
+        arena.model(model).map_err(|error| {
             format!("C_pumper::SetAnim: model frame {model_frame:?}: {error:?}")
         })?;
-        let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+        let loader = loader.as_mut().ok_or("mission actors unavailable")?;
         let pumper = loader
             .content
             .actors
             .world
             .pumper_mut(actor)
             .map_err(|error| format!("C_pumper::SetAnim: {error:?}"))?;
-        let installation = &self.installation;
         let mut open_track = |path: &str| {
             installation
                 .read_optional_original_path(path)
@@ -1538,12 +1599,12 @@ impl MissionLoadSession {
         };
         let mut backend = SessionSetAnimBackend {
             model,
-            arena: &mut self.arena,
-            caches: &mut self.caches,
-            cache_memory: &mut self.cache_memory,
-            installation: &self.installation,
-            ls3df_loading_anim: &mut self.ls3df_loading_anim,
-            host_message_pump: &mut self.host_message_pump,
+            arena,
+            caches,
+            cache_memory,
+            installation,
+            ls3df_loading_anim,
+            host_message_pump,
         };
         pumper
             .set_anim(start, tracks, &mut open_track, &mut backend)
@@ -1556,9 +1617,748 @@ impl MissionLoadSession {
         &self.sound_table
     }
 
+    /// Read-only view of the session-owned `.tck` animation tracks vector
+    /// (`GAME 0x63d2d8`, populated by `C_animations_machine_de_luxe::LoadTrack`
+    /// `0x40e020`).
+    pub fn animation_tracks(&self) -> &crate::animation_blending::AnimationTracks {
+        &self.animation_tracks
+    }
+
     /// Read-only view of `C_mission::actor_sounds` (+0xcc).
     pub fn actor_sound_buffer(&self) -> &[SessionActorSoundEntry] {
         &self.actor_sound_buffer
+    }
+
+    /// Run `C_pumper::ground` (GAME `0x47f830`, RVA `0x7f830`) on a live
+    /// session pumper actor against the session's `GameCollision` (`gifCollision`),
+    /// excluding `pumper.colls[0..2]` via `DynSetNextCollOwnerMult` /
+    /// `DynSetNextCollOwner`, and copying any hit position into `actor.position`.
+    pub fn pumper_ground(&mut self, actor: ActorReferenceId) -> Result<Option<[f32; 3]>, String> {
+        let mut pos = {
+            let loader = self.loader.as_ref().ok_or("mission actors unavailable")?;
+            let world = &loader.content.actors.world;
+            world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper::ground: {error:?}"))?;
+            world
+                .state(actor)
+                .map_err(|error| format!("C_pumper::ground actor state: {error:?}"))?
+                .pos()
+        };
+        let hit = {
+            let loader = self.loader.as_ref().ok_or("mission actors unavailable")?;
+            let world = &loader.content.actors.world;
+            let pumper = world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper::ground: {error:?}"))?;
+            let mut resolver = SessionDynamicCollisionResolver {
+                world,
+                arena: &mut self.arena,
+            };
+            pumper
+                .ground(&mut pos, &mut self.collision, &mut resolver)
+                .map_err(|error| format!("C_pumper::ground (GAME 0x47f830): {error:?}"))?
+        };
+        if hit.is_some() {
+            let loader = self.loader.as_mut().ok_or("mission actors unavailable")?;
+            loader
+                .content
+                .actors
+                .world
+                .state_mut(actor)
+                .map_err(|error| format!("C_pumper::ground write pos: {error:?}"))?
+                .set_pos(pos);
+        }
+        Ok(hit)
+    }
+
+    /// Run `C_pumper::GameInit` (GAME `0x47caa0`, RVA `0x7caa0`) in exact
+    /// binary order over the session's live owners (see `pumper_game_init`
+    /// module docs for the 13-step walk).
+    pub fn pumper_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<PumperGameInitReport, String> {
+        use crate::actor_world::{
+            debustize_frame, no_shadow_frame, predict_pumper_pump_time, pumper_dir_normalize,
+            pumper_home_node, scene_cigarette_names, PUMPER_CIGARETTE_SPECS, PUMPER_ENUMF_ALL,
+            PUMPER_TRACKS,
+        };
+        use crate::frame_callback::LS3D_CALLBACK_NOTE;
+        use crate::frame_lookup::{find_child_frame, MAX_LOOKUP_VISITS};
+        use crate::frame_transform::{FrameKey, FrameKind, I3DLINK_UPDMATRIX};
+        use crate::game_collision::{
+            DynamicCollisionKey, DynamicCollisionMatrix, DynamicCollisionObject,
+            DYNCOLLF_DOG_PUMPER, DYNCOLLF_LOWER, DYNCOLLF_UPPER, DYNCOLL_OBB, DYNCOLL_SPHERE,
+        };
+        use crate::model_loading::ModelKey;
+        use crate::native_transform::SQuat;
+        use crate::pumper_actor::{
+            ANIM_BREATH01A, ANIM_PUMPAR, ANIM_PUMPAR_HADICE, PUMPER_NOTIFY_CALLBACK_TOKEN,
+            PUMPER_STATE_IDLE,
+        };
+
+        let (id, actor_frame_ref, actor_frame) = {
+            let loader = self
+                .loader
+                .as_ref()
+                .ok_or("mission actors vanished during C_pumper::GameInit")?;
+            let world = &loader.content.actors.world;
+            let pumper = world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            let frame_ref = world
+                .state(actor)
+                .map_err(|error| format!("C_pumper::GameInit actor state: {error:?}"))?
+                .frame
+                .ok_or("C_pumper::GameInit: no frame")?;
+            let frame = FrameKey(frame_ref.identity());
+            if self.arena.lookup_reference(frame) != frame_ref || self.arena.frame(frame).is_err() {
+                return Err(format!(
+                    "C_pumper::GameInit: actor frame {frame_ref:?} is not live"
+                ));
+            }
+            (pumper.id, frame_ref, frame)
+        };
+
+        // 1. Hide scene-authored cigarette children under actor frame (`0x47caca..0x47cb8f`).
+        for (slot, name) in scene_cigarette_names(id).iter().enumerate() {
+            let found = find_child_frame(
+                &self.arena,
+                actor_frame,
+                Some(name),
+                PUMPER_ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .map_err(|error| {
+                format!(
+                    "C_pumper::GameInit FindChildFrame({}): {error:?}",
+                    String::from_utf8_lossy(name)
+                )
+            })?;
+            if let Some(child) = found {
+                self.arena.set_frame_on(child, 0).map_err(|error| {
+                    format!("C_pumper::GameInit scene cigarette SetOn(0): {error:?}")
+                })?;
+            }
+            self.loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                .cigarettes[slot] = None;
+        }
+
+        // 2. Create and open the four `FRAME_MODEL` cigarette frames (`0x47cb90..0x47d9c0`).
+        let mut cigarettes_opened = 0u8;
+        for (slot, spec) in PUMPER_CIGARETTE_SPECS.iter().enumerate() {
+            let model = self
+                .driver
+                .create_model_frame(&mut self.arena, &self.resources, scene)
+                .map_err(|error| {
+                    format!(
+                        "C_pumper::GameInit CreateFrame(FRAME_MODEL) cigarette[{slot}]: {error:?}"
+                    )
+                })?;
+            let root = model.root();
+            self.loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                .cigarettes[slot] = Some(root);
+            let hr = self
+                .caches
+                .open_static_model(
+                    &mut self.arena,
+                    &self.installation,
+                    model,
+                    spec.model,
+                    &mut self.cache_memory,
+                )
+                .map_err(|error| {
+                    format!(
+                        "C_pumper::GameInit model_cache.Open({}): {error:?}",
+                        String::from_utf8_lossy(spec.model)
+                    )
+                })?;
+            if hr == 0 {
+                cigarettes_opened += 1;
+                let hand = find_child_frame(
+                    &self.arena,
+                    actor_frame,
+                    Some(spec.bone),
+                    PUMPER_ENUMF_ALL,
+                    MAX_LOOKUP_VISITS,
+                )
+                .map_err(|error| {
+                    format!(
+                        "C_pumper::GameInit FindChildFrame({}): {error:?}",
+                        String::from_utf8_lossy(spec.bone)
+                    )
+                })?;
+                self.arena.link_frame(root, hand, 0).map_err(|error| {
+                    format!("C_pumper::GameInit cigarette[{slot}] LinkTo: {error:?}")
+                })?;
+                self.arena
+                    .set_frame_position(root, spec.pos_bits.map(f32::from_bits))
+                    .map_err(|error| {
+                        format!("C_pumper::GameInit cigarette[{slot}] SetPos: {error:?}")
+                    })?;
+                self.arena
+                    .graph
+                    .assign_rotation(
+                        root,
+                        SQuat {
+                            wxyz: spec.rot_wxyz_bits.map(f32::from_bits),
+                        },
+                    )
+                    .map_err(|error| {
+                        format!("C_pumper::GameInit cigarette[{slot}] SetRot: {error:?}")
+                    })?;
+                self.arena.update_frame(root).map_err(|error| {
+                    format!("C_pumper::GameInit cigarette[{slot}] Update: {error:?}")
+                })?;
+            } else {
+                self.arena.release(root).map_err(|error| {
+                    format!("C_pumper::GameInit cigarette[{slot}] Release: {error:?}")
+                })?;
+                self.loader
+                    .as_mut()
+                    .unwrap()
+                    .content
+                    .actors
+                    .world
+                    .pumper_mut(actor)
+                    .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                    .cigarettes[slot] = None;
+            }
+        }
+        // Native turns them off in order cigaro (0), xcigaro (2), cigaro_box (1), xcigaro_box (3).
+        for slot in [0usize, 2, 1, 3] {
+            let cig = self
+                .loader
+                .as_ref()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                .cigarettes[slot];
+            if let Some(frame) = cig {
+                self.arena.set_frame_on(frame, 0).map_err(|error| {
+                    format!("C_pumper::GameInit cigarette[{slot}] SetOn(0): {error:?}")
+                })?;
+            }
+        }
+
+        // 3. Hose `_pumpa_hadice%i` (`0x47d9c0..0x47dd2e`).
+        let mut hose_initialized = false;
+        let hose_name = format!("_pumpa_hadice{id}");
+        let hose = self
+            .arena
+            .scene_find_frame(
+                scene,
+                Some(hose_name.as_bytes()),
+                PUMPER_ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .map_err(|error| format!("C_pumper::GameInit FindFrame({hose_name}): {error:?}"))?;
+        if let Some(hose) = hose {
+            let kind = self
+                .arena
+                .state(hose)
+                .map_err(|error| format!("C_pumper::GameInit hose GetType: {error:?}"))?
+                .kind;
+            if kind == FrameKind::Model {
+                hose_initialized = true;
+                self.loader
+                    .as_mut()
+                    .unwrap()
+                    .content
+                    .actors
+                    .world
+                    .pumper_mut(actor)
+                    .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                    .hadice = Some(hose);
+                let parent = self
+                    .arena
+                    .links(hose)
+                    .map_err(|error| format!("C_pumper::GameInit hose GetParent: {error:?}"))?
+                    .parent;
+                if let Some(parent) = parent {
+                    self.loader
+                        .as_mut()
+                        .unwrap()
+                        .content
+                        .actors
+                        .world
+                        .pumper_mut(actor)
+                        .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                        .hadice_parent = Some(parent);
+                    let primary = self
+                        .arena
+                        .scene_primary_sector(scene)
+                        .map_err(|error| format!("C_pumper::GameInit GetPrimarySector: {error:?}"))?
+                        .frame();
+                    self.arena
+                        .link_frame(hose, Some(primary), I3DLINK_UPDMATRIX)
+                        .map_err(|error| format!("C_pumper::GameInit hose LinkTo: {error:?}"))?;
+                    self.arena
+                        .scene_set_frame_sector(scene, hose)
+                        .map_err(|error| {
+                            format!("C_pumper::GameInit hose SetFrameSector: {error:?}")
+                        })?;
+                }
+                debustize_frame(&mut self.arena, Some(hose))?;
+                no_shadow_frame(&mut self.arena, Some(hose))?;
+                let hose_anim_idx = self.anim_index.get_anim_index(ANIM_PUMPAR_HADICE);
+                if hose_anim_idx > -1 {
+                    if let Some(name) =
+                        crate::animation_catalog::original_anim_info_name(hose_anim_idx)
+                    {
+                        let set = self.bind_model_animation_and_tick_zero(ModelKey(hose), name)?;
+                        self.loader
+                            .as_mut()
+                            .unwrap()
+                            .content
+                            .actors
+                            .world
+                            .pumper_mut(actor)
+                            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                            .hadice_anim = set;
+                    }
+                }
+                self.arena
+                    .set_frame_on(hose, 1)
+                    .map_err(|error| format!("C_pumper::GameInit hose SetOn(1): {error:?}"))?;
+            }
+        }
+
+        // 4. `C_actor::GameInit`, `state = PUMPER_STATE_IDLE (1)`, `anims.Init`, `SetAnim(0.0f)` (`0x47dd2f..0x47dd7c`).
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_game_init(&mut self.arena, scene, actor)?;
+        let breath_idx = self.anim_index.get_anim_index(ANIM_BREATH01A) as u32;
+        {
+            let pumper = self
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            pumper.state = PUMPER_STATE_IDLE;
+            pumper.anims.init_actor(actor, Some(actor_frame));
+            pumper.anim = u32::MAX;
+            pumper.next_anim = breath_idx;
+            pumper.anim_once = true;
+            pumper.anim_use_track = false;
+        }
+        self.pumper_set_anim_with_session_tracks(actor, 0.0)?;
+
+        // 5. Primary sector `_pumpa%i` and `_pumpa_camera%i` (`0x47dd7d..0x47ddf1`).
+        let primary = self
+            .arena
+            .scene_primary_sector(scene)
+            .map_err(|error| format!("C_pumper::GameInit GetPrimarySector: {error:?}"))?
+            .frame();
+        let pump_name = format!("_pumpa{id}");
+        let pump_frame = find_child_frame(
+            &self.arena,
+            primary,
+            Some(pump_name.as_bytes()),
+            PUMPER_ENUMF_ALL,
+            MAX_LOOKUP_VISITS,
+        )
+        .map_err(|error| format!("C_pumper::GameInit FindChildFrame({pump_name}): {error:?}"))?;
+        let camera_name = format!("_pumpa_camera{id}");
+        let camera_frame = find_child_frame(
+            &self.arena,
+            primary,
+            Some(camera_name.as_bytes()),
+            PUMPER_ENUMF_ALL,
+            MAX_LOOKUP_VISITS,
+        )
+        .map_err(|error| format!("C_pumper::GameInit FindChildFrame({camera_name}): {error:?}"))?;
+        {
+            let pumper = self
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            pumper.pump_frame = pump_frame;
+            pumper.camera_frame = camera_frame;
+        }
+
+        // 6. `ANIM_PUMPAR` `"notify"` note keys `0x2a`/`0x2b` -> `pump_time` (`0x47ddf2..0x47e0d1`).
+        let mut pump_time = 1000u32;
+        let pump_anim_idx = self.anim_index.get_anim_index(ANIM_PUMPAR);
+        if pump_anim_idx > -1 {
+            if let Some(name) = crate::animation_catalog::original_anim_info_name(pump_anim_idx) {
+                let installation = &self.installation;
+                let loading_anim = &mut self.ls3df_loading_anim;
+                let host_pump = &mut self.host_message_pump;
+                let created = self
+                    .caches
+                    .create_animation_set(
+                        &mut self.arena,
+                        name,
+                        &mut self.cache_memory,
+                        &mut |set, path| {
+                            let path = std::str::from_utf8(path).map_err(|_| {
+                                "animation path outside the ASCII admission".to_string()
+                            })?;
+                            crate::animation_set_store::open_animation_set_from_installation(
+                                set,
+                                path,
+                                0,
+                                installation,
+                                loading_anim,
+                                host_pump,
+                            )
+                        },
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "C_pumper::GameInit anim_cache.Create({}): {error:?}",
+                            String::from_utf8_lossy(name)
+                        )
+                    })?;
+                if let Some(set_key) = created.set {
+                    let read_res = self
+                        .arena
+                        .animation_sets()
+                        .get(set_key)
+                        .map(predict_pumper_pump_time)
+                        .map_err(|error| format!("C_pumper::GameInit ANIM_PUMPAR get: {error:?}"));
+                    let release_res = self
+                        .arena
+                        .animation_sets_mut()
+                        .release(set_key)
+                        .map(|_| ())
+                        .map_err(|error| {
+                            format!("C_pumper::GameInit ANIM_PUMPAR Release: {error:?}")
+                        });
+                    let (_, _, computed) = read_res?;
+                    release_res?;
+                    pump_time = computed;
+                }
+            }
+        }
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .pump_time = pump_time;
+
+        // 7. Web path home node & initial `pos`/`dir` (`0x47e0d2..0x47e30c`).
+        let home_node_id = self
+            .loader
+            .as_ref()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .home_node_id;
+        let home = pumper_home_node(self.navigation.web_path().as_ref(), home_node_id)?;
+        let home_node_u32 = home.index as u32;
+        let next_node_u32 = home.next.map(|(n, _)| u32::from(n));
+        {
+            let world = &mut self.loader.as_mut().unwrap().content.actors.world;
+            let pumper = world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            pumper.last_node = Some(home_node_u32);
+            if let Some((next_idx, next_pos)) = home.next {
+                pumper.node = Some(u32::from(next_idx));
+                let diff =
+                    [0, 1, 2].map(|lane| native_precision::sub(next_pos[lane], home.pos[lane]));
+                let dir = pumper_dir_normalize(diff);
+                let state = world
+                    .state_mut(actor)
+                    .map_err(|error| format!("C_pumper::GameInit actor state: {error:?}"))?;
+                state.set_pos(home.pos);
+                state.set_dir(dir);
+            }
+        }
+
+        // 8. Dynamic collisions `colls[0]` (sphere) & `colls[1]` (OBB) + `DynInsert` (`0x47e30d..0x47e5d2`).
+        let bv = self
+            .arena
+            .hr_bound_volume(actor_frame)
+            .map_err(|error| format!("C_pumper::GameInit GetHRBoundVolume: {error:?}"))?;
+        let world_mat = self
+            .arena
+            .world_matrix(actor_frame)
+            .map_err(|error| format!("C_pumper::GameInit GetMatrix: {error:?}"))?;
+        let (inv_mat, _) = world_mat
+            .inverse()
+            .map_err(|error| format!("C_pumper::GameInit inv_matrix.Invert: {error:?}"))?;
+        let actor_pos = self
+            .loader
+            .as_ref()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .state(actor)
+            .map_err(|error| format!("C_pumper::GameInit actor state: {error:?}"))?
+            .pos();
+        let half = [0, 1, 2].map(|lane| {
+            native_precision::mul(
+                native_precision::sub(bv.bbox[1][lane], bv.bbox[0][lane]),
+                f32::from_bits(0x3f00_0000),
+            )
+        });
+        let sphere0_pos = [0, 1, 2].map(|lane| native_precision::add(half[lane], bv.bbox[0][lane]));
+        let k0 = DynamicCollisionKey::Actor { actor, slot: 0 };
+        let k1 = DynamicCollisionKey::Actor { actor, slot: 1 };
+        let mut c0 = DynamicCollisionObject::zeroed(k0);
+        c0.kind = DYNCOLL_SPHERE;
+        c0.frame = Some(actor_frame_ref);
+        c0.owner = Some(actor);
+        c0.sphere_radius = bv.radius;
+        c0.flags = DYNCOLLF_DOG_PUMPER | DYNCOLLF_UPPER;
+        c0.matrix = Some(DynamicCollisionMatrix::FrameWorld(actor_frame_ref));
+        c0.inv_matrix = Some(DynamicCollisionMatrix::PumperInvMatrix(actor));
+        c0.sphere_pos = sphere0_pos;
+
+        let mut c1 = DynamicCollisionObject::zeroed(k1);
+        c1.kind = DYNCOLL_OBB;
+        c1.frame = Some(actor_frame_ref);
+        c1.owner = Some(actor);
+        c1.sphere_radius = bv.radius;
+        c1.flags = DYNCOLLF_DOG_PUMPER | DYNCOLLF_LOWER;
+        c1.bbox = bv.bbox;
+        c1.matrix = Some(DynamicCollisionMatrix::FrameWorld(actor_frame_ref));
+        c1.inv_matrix = Some(DynamicCollisionMatrix::PumperInvMatrix(actor));
+        c1.sphere_pos = actor_pos;
+
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .inv_matrix = inv_mat;
+        self.collision
+            .dyn_insert(&mut c0)
+            .map_err(|error| format!("C_pumper::GameInit DynInsert(colls[0]): {error:?}"))?;
+        {
+            let pumper = self
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            pumper.colls[0] = Some(k0);
+            pumper.coll_objects[0] = Some(c0);
+        }
+        self.collision
+            .dyn_insert(&mut c1)
+            .map_err(|error| format!("C_pumper::GameInit DynInsert(colls[1]): {error:?}"))?;
+        {
+            let pumper = self
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?;
+            pumper.colls[1] = Some(k1);
+            pumper.coll_objects[1] = Some(c1);
+        }
+
+        // 9. `ground_timer.Reset(rnd(100) + 100)` (`0x47e5d3..0x47e5ed`).
+        let ground_roll = self
+            .game_inline
+            .random_source()
+            .next_raw()
+            .ok_or("C_pumper::GameInit ground_timer: CRT random stream is gone")?;
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .ground_timer
+            .reset((ground_roll % 100) + 100);
+
+        // 10. `notify` child `SetCallback(pumper_notify_callback, LS3D_CALLBACK_NOTE)` (`0x47e5ee..0x47e616`).
+        let notify = find_child_frame(
+            &self.arena,
+            actor_frame,
+            Some(b"notify"),
+            PUMPER_ENUMF_ALL,
+            MAX_LOOKUP_VISITS,
+        )
+        .map_err(|error| format!("C_pumper::GameInit FindChildFrame(notify): {error:?}"))?;
+        if let Some(notify) = notify {
+            self.arena
+                .set_frame_callback(
+                    notify,
+                    Some(PUMPER_NOTIFY_CALLBACK_TOKEN),
+                    LS3D_CALLBACK_NOTE,
+                )
+                .map_err(|error| format!("C_pumper::GameInit notify SetCallback: {error:?}"))?;
+            self.loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .pumper_mut(actor)
+                .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+                .notify_frame = Some(notify);
+        }
+
+        // 11. `pumping = false`, `InitSounds()`, `wait_timer.Reset(rnd(2000) + 2000)` (`0x47e617..0x47e644`).
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .pumping = false;
+        self.pumper_init_sounds(actor)?;
+        let wait_roll = self
+            .game_inline
+            .random_source()
+            .next_raw()
+            .ok_or("C_pumper::GameInit wait_timer: CRT random stream is gone")?;
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .wait_timer
+            .reset((wait_roll % 2000) + 2000);
+
+        // 12. `LoadTrack` of `"turn1.tck"`, `"Nuda01.tck"`, `"Nuda02.tck"` (`0x47e645..0x47e65d`).
+        {
+            let installation = &self.installation;
+            let mut open_track = |path: &str| {
+                installation
+                    .read_optional_original_path(path)
+                    .map_err(|error| format!("{path}: {error:?}"))
+            };
+            for name in PUMPER_TRACKS {
+                self.animation_tracks
+                    .load_track(name, &mut open_track)
+                    .map_err(|error| {
+                        format!(
+                            "C_pumper::GameInit LoadTrack({}): {error}",
+                            String::from_utf8_lossy(name)
+                        )
+                    })?;
+            }
+        }
+
+        // 13. `_pumpa_pumpa%i`, `DebustizeFrame(frame)`, `NoShadowFrame(frame)`, `particles = [-1; 3]`, `ground()` (`0x47e65e..0x47e6c1`).
+        let pumpa_pumpa_name = format!("_pumpa_pumpa{id}");
+        let pumpa_pumpa = self
+            .arena
+            .scene_find_frame(
+                scene,
+                Some(pumpa_pumpa_name.as_bytes()),
+                PUMPER_ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .map_err(|error| {
+                format!("C_pumper::GameInit FindFrame({pumpa_pumpa_name}): {error:?}")
+            })?;
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .pumpa_pumpa = pumpa_pumpa;
+        debustize_frame(&mut self.arena, Some(actor_frame))?;
+        no_shadow_frame(&mut self.arena, Some(actor_frame))?;
+        self.loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .pumper_mut(actor)
+            .map_err(|error| format!("C_pumper::GameInit: {error:?}"))?
+            .particles = [-1, -1, -1];
+        let ground_hit = self.pumper_ground(actor)?;
+
+        Ok(PumperGameInitReport {
+            actor,
+            id,
+            cigarettes_opened,
+            hose_initialized,
+            pump_time,
+            home_node: home_node_u32,
+            next_node: next_node_u32,
+            ground_hit,
+        })
+    }
+
+    /// Run `C_pumper::SetAnim` (`GAME 0x47f8e0`) against the session's owned
+    /// `animation_tracks` vector (`GAME 0x63d2d8`).
+    fn pumper_set_anim_with_session_tracks(
+        &mut self,
+        actor: ActorReferenceId,
+        start: f32,
+    ) -> Result<(), String> {
+        Self::pumper_set_anim_inner(
+            &mut self.loader,
+            &mut self.arena,
+            &mut self.caches,
+            &mut self.cache_memory,
+            &self.installation,
+            &mut self.ls3df_loading_anim,
+            &mut self.host_message_pump,
+            actor,
+            start,
+            &mut self.animation_tracks,
+        )
     }
 
     /// Run `C_sound_table::ConstructSound(sound, id)` (GAME `0x55f820`) over
@@ -1928,5 +2728,33 @@ impl crate::pumper_actor::PumperSoundBackend for SessionPumperSoundBackend<'_> {
             .link_frame(sound.frame(), self.actor_frame, 0)
             .map(|_| ())
             .map_err(|error| format!("I3D_sound::LinkTo: {error:?}"))
+    }
+}
+
+/// Live session implementation of
+/// [`crate::game_collision::DynamicCollisionResolver`] over `&ActorWorld` and
+/// `&mut ModelArena` (lazily resolving `FrameWorld` matrices via
+/// `I3D_frame::GetMatrix()`).
+struct SessionDynamicCollisionResolver<'a> {
+    world: &'a crate::actor_world::ActorWorld,
+    arena: &'a mut crate::model_loading::ModelArena,
+}
+
+impl crate::game_collision::DynamicCollisionResolver for SessionDynamicCollisionResolver<'_> {
+    type Error = String;
+
+    fn dynamic_object(
+        &self,
+        key: crate::game_collision::DynamicCollisionKey,
+    ) -> Result<Option<&crate::game_collision::DynamicCollisionObject>, String> {
+        Ok(self.world.resolve_dynamic_collision_object(key))
+    }
+
+    fn resolve_matrix(
+        &mut self,
+        matrix: crate::game_collision::DynamicCollisionMatrix,
+    ) -> Result<[f32; 16], String> {
+        self.world
+            .resolve_dynamic_collision_matrix(self.arena, matrix)
     }
 }

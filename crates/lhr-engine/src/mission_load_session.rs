@@ -582,6 +582,10 @@ pub struct MissionLoadSession {
     /// `0x5bfd4b` right after `InitAnimIndex`). Survives mission close and
     /// owns no mission allocation.
     sound_table: crate::indexed_sound_manager::SoundTable,
+    /// Process-scoped `.tck` animation tracks vector (`GAME 0x63d2d8`, filled
+    /// by `C_animations_machine_de_luxe::LoadTrack` GAME `0x40e020`). Survives
+    /// mission close like `anim_index` and `sound_table`.
+    animation_tracks: crate::animation_blending::AnimationTracks,
     car_database: crate::car_database::CarDatabase,
     definition_tables: GameDefinitionTables,
     definition_source: InstalledDefinitionSource,
@@ -1104,6 +1108,7 @@ impl MissionLoadSession {
             freeride_profile: None,
             anim_index: crate::animation_catalog::OriginalAnimationIndex::init_original(),
             sound_table,
+            animation_tracks: crate::animation_blending::AnimationTracks::default(),
             car_database: Default::default(),
             definition_tables: GameDefinitionTables::default(),
             definition_source: InstalledDefinitionSource::default(),
@@ -3632,13 +3637,15 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::TrafficGeneratorRelease;
         self.release_traffic_generators_for_disposal()
             .map_err(MissionDiscardCause::TrafficGeneratorRelease)?;
-        // Host release, not native: any sound frames still held by pumpers
-        // (`C_pumper::InitSounds` GAME 0x480e20) or buffered in
-        // `C_mission::actor_sounds` (+0xcc). Natively `C_pumper::ReleaseSounds`
-        // (0x480f00) moves pumper sounds into `actor_sounds`, and
-        // `C_mission::FrmActBuff_ClearAll` (0x546b70) releases them from the
-        // back at mission close; releasing both here keeps terminal disposal
-        // leak-free after an interrupted Init or direct host call.
+        // Host release, not native: all `C_pumper::GameInit` state (sound
+        // frames, dynamic collisions, cigarette models, hose/idle animations,
+        // notify callback) plus any sounds buffered in
+        // `C_mission::actor_sounds` (+0xcc). Natively `C_pumper::GameDone`
+        // (0x47e6e0) releases collisions/cigarettes/hose and moves sounds into
+        // `actor_sounds`, and `C_mission::FrmActBuff_ClearAll` (0x546b70)
+        // releases buffered sounds from the back at mission close; releasing
+        // both here keeps terminal disposal leak-free after an interrupted
+        // Init or direct host call.
         self.discard.phase = MissionDiscardPhase::PumperRelease;
         self.release_pumpers_and_actor_sounds_for_disposal()
             .map_err(MissionDiscardCause::PumperRelease)?;
@@ -3875,14 +3882,15 @@ impl MissionLoadSession {
         Ok(())
     }
 
-    /// Host release of sound frames held by pumpers (`C_pumper::sounds`) and
-    /// entries in `C_mission::actor_sounds` (`FrmActBuff_ClearAll`, GAME
+    /// Host release of all `GameInit` state held by pumpers (sounds, dynamic
+    /// collisions, cigarette models, hose/idle animations, notify callback)
+    /// and entries in `C_mission::actor_sounds` (`FrmActBuff_ClearAll`, GAME
     /// `0x546b70`, released from the back).
     fn release_pumpers_and_actor_sounds_for_disposal(&mut self) -> Result<(), String> {
         if let Some(loader) = self.loader.as_mut() {
             let world = &mut loader.content.actors.world;
-            for actor in world.pumpers_holding_sounds() {
-                world.release_pumper_sounds_for_disposal(&mut self.arena, actor)?;
+            for actor in world.pumpers_holding_game_init_state() {
+                world.release_pumper_game_init(&mut self.arena, &mut self.collision, actor)?;
             }
         }
         while let Some(entry) = self.actor_sound_buffer.last().copied() {

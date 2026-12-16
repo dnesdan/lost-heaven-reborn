@@ -4801,8 +4801,8 @@ fn a_recorded_pose_fault_shows_in_the_owner_counts_and_refuses_terminal_disposal
 }
 
 #[test]
-fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_no_effect() {
-    use crate::actor_world::{PumperGameInitBlocker, PumperHose};
+fn actors_game_init_refuses_pumper_missing_web_with_no_effect_and_census_reports_details() {
+    use crate::actor_world::PumperHose;
     use crate::animation_blending::TrackLoadPrediction;
     let fixture = Fixture::new();
     let mut session = session_after_shadow_models(&fixture);
@@ -4825,11 +4825,11 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
     stage_track_slots(&mut session);
     session.game_inline_mut().seed_random(4242);
     let random = session.game_state().random_state();
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)]; owned C_detector\u{d7}1@1";
     let counts = session.owned_counts().unwrap();
     for _ in 0..2 {
         let (result, presents) = presented_actors_game_init(&mut session);
-        assert_eq!(result, Err(expected.to_string()));
+        let err = result.unwrap_err();
+        assert!(err.contains("mission actor 0:"), "{err}");
         assert_eq!(presents, 0);
         // No CRT draw, no dynamic collision, no frame, not entered.
         assert_eq!(session.game_state().random_state(), random);
@@ -4862,9 +4862,7 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
         ))
     );
     assert!(!entry.pump_frame && !entry.camera_frame && !entry.pumpa_pumpa);
-    // Animations (SetAnim) and sounds (InitSounds / ConstructSound) are now owned,
-    // leaving only Ground (TestLineV).
-    assert_eq!(entry.blockers, [PumperGameInitBlocker::Ground]);
+    assert_eq!(entry.ground_prediction, None);
     assert_eq!(census.anims.len(), 3);
     assert_eq!(census.anims[0].as_ref().unwrap().name, b"pumpar hadice.i3d");
     assert_eq!(census.anims[0].as_ref().unwrap().index, 575);
@@ -4898,7 +4896,7 @@ fn actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_n
 
 #[test]
 fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusals() {
-    use crate::actor_world::{PumperGameInitBlocker, PumperHomeNode, PumperHose};
+    use crate::actor_world::{PumperHomeNode, PumperHose};
     let make_node = |id: u16, pos: [f32; 3], conns: u8| {
         let mut bytes = [0u8; 30];
         for (slot, value) in pos.into_iter().enumerate() {
@@ -4949,8 +4947,20 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     load_pumper(&mut content.actors.world, p_oob_conn, 672, 670, 4);
     load_pumper(&mut content.actors.world, p_miss_and_frameless, 999, 670, 5);
 
-    let frame2 = give_actor_frame(&mut session, p_model_hose, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-    let _frame3 = give_actor_frame(&mut session, p_zero_conns, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let give_model_frame = |session: &mut MissionLoadSession,
+                            actor: crate::script_scheduler::ActorReferenceId,
+                            pos: [f32; 3]| {
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        let key = arena.create_model().unwrap().0;
+        arena.set_frame_position(key, pos).unwrap();
+        let state = content.actors.world.base_state_mut_for_test(actor);
+        state.frame = Some(arena.lookup_reference(key));
+        state.release_frame = 1;
+        key
+    };
+    let frame2 = give_model_frame(&mut session, p_model_hose, [1.0, 0.0, 0.0]);
+    let _frame3 = give_model_frame(&mut session, p_zero_conns, [2.0, 0.0, 0.0]);
+    // Dummy frame on p_oob_conn also exercises the census non-Model frame refusal!
     let _frame4 = give_actor_frame(&mut session, p_oob_conn, [3.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
 
     let (_, arena) = session.content_and_arena_mut_for_test();
@@ -4999,13 +5009,11 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
         })
     );
     assert_eq!(e0.pump_node, Some(1));
-    assert_eq!(e0.blockers, [PumperGameInitBlocker::Ground]);
     assert_eq!(e0.refusal, None);
 
     // 2. Absent hose, 0 connections (next == None), no refusal.
     let e1 = &census.entries[1];
     assert_eq!(e1.hose, Some(PumperHose::Absent));
-    assert_eq!(e1.blockers, [PumperGameInitBlocker::Ground]);
     assert_eq!(
         e1.home_node,
         Ok(PumperHomeNode {
@@ -5017,10 +5025,12 @@ fn pumper_census_covers_model_hose_absent_hose_loaded_web_non_zero_id_and_refusa
     );
     assert_eq!(e1.refusal, None);
 
-    // 3. Out-of-bounds connection target is flagged as a refusal.
+    // 3. Out-of-bounds connection target and non-Model frame are both flagged as refusals.
     let e2 = &census.entries[2];
     assert!(e2.home_node.is_err());
-    assert!(e2.refusal.as_deref().unwrap().contains("outside web"));
+    let e2_refusal = e2.refusal.as_deref().unwrap();
+    assert!(e2_refusal.contains("outside web"), "{e2_refusal}");
+    assert!(e2_refusal.contains("expected Model"), "{e2_refusal}");
 
     // 4. Frameless pumper + missing home_node_id reports both refusals.
     let e3 = &census.entries[3];
@@ -5150,10 +5160,11 @@ fn pumper_census_loads_5ds_in_scratch_without_side_effects_and_preflight_tracks_
     arena.graph.link_to(hose, Some(primary)).unwrap();
     assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
 
-    // Preflight names Ground (animations and sounds are now owned).
-    let expected = "unowned GameInit for C_pumper (first at actor 0); unowned C_pumper\u{d7}1@0 [first unowned: C_pumper::ground GAME 0x47f830 (no session TestLineV 0x5c6b10)]; owned none";
+    // C_pumper is now owned: preflight refuses only because this fixture has no
+    // web (and dummy actor frame instead of FRAME_MODEL), with zero side effects.
     let (result, presents) = presented_actors_game_init(&mut session);
-    assert_eq!(result, Err(expected.to_string()));
+    let err = result.unwrap_err();
+    assert!(err.contains("mission actor 0: C_pumper::GameInit"), "{err}");
     assert_eq!(presents, 0);
 
     let counts_before = session.owned_counts().unwrap();
@@ -5557,4 +5568,428 @@ fn session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip
         empty_dir_session.owned_counts().unwrap(),
         Default::default()
     );
+}
+
+#[test]
+fn actors_game_init_runs_pumper_game_init_and_ground_with_zero_leaks() {
+    use crate::animation_set_keys::{ANIMF_NOTE, ANIMF_POS};
+    use crate::game_collision::{
+        DYNCOLLF_DOG_PUMPER, DYNCOLLF_LOWER, DYNCOLLF_UPPER, DYNCOLL_OBB, DYNCOLL_SPHERE,
+        KLZ_LEVEL_VERTICES, KLZ_MAGIC,
+    };
+    use crate::pumper_actor::{PUMPER_NOTIFY_CALLBACK_TOKEN, PUMPER_STATE_IDLE};
+
+    let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    let push_f32 = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+    // 1. Minimal KLZ with 1x1 cell [-10, 10] x [-10, 10] and a floor triangle at y = 0.0.
+    let klz = {
+        let mut data = Vec::new();
+        for f in [-10.0, -10.0, 10.0, 10.0, 20.0, 20.0] {
+            push_f32(&mut data, f);
+        }
+        push_u32(&mut data, 1);
+        push_u32(&mut data, 1);
+        push_f32(&mut data, 20.0);
+        for _ in 0..3 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, 1); // face_count
+        for _ in 0..11 {
+            push_u32(&mut data, 0);
+        }
+        push_u32(&mut data, 3); // vertex_count
+        push_u32(&mut data, 0);
+        assert_eq!(data.len(), 0x68);
+        data.resize(data.len() + 20, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | 0);
+        push_u32(&mut data, 1);
+        push_u32(&mut data, 2);
+        for f in [0.0, -1.0, 0.0, 0.0] {
+            push_f32(&mut data, f);
+        }
+        for v in [[0.0, 0.0, 0.0], [0.0, 0.0, 8.0], [8.0, 0.0, 0.0]] {
+            for f in v {
+                push_f32(&mut data, f);
+            }
+        }
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 1); // cell 0 ref count
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 10.0);
+        push_u32(
+            &mut data,
+            (u32::from(lhr_assets::klz::PrimitiveKind::Triangle.tag()) << 24) | 0,
+        );
+        data.resize(data.len() + 4, 0);
+        let mut file = Vec::new();
+        push_u32(&mut file, KLZ_MAGIC);
+        push_u32(&mut file, 5);
+        push_u32(&mut file, 0x18);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        file.extend_from_slice(&data);
+        file
+    };
+
+    // 2. check.bin with home node 666 at [1.0, 0.4, 1.0] connected to node 667 at [4.0, 0.4, 5.0].
+    let make_node = |id: u16, pos: [f32; 3], conns: u8| {
+        let mut bytes = [0u8; 30];
+        for (slot, value) in pos.into_iter().enumerate() {
+            bytes[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        bytes[0xe..0x10].copy_from_slice(&id.to_le_bytes());
+        bytes[0x1d] = conns;
+        bytes
+    };
+    let mut check_bin = 0x01ab_cedfu32.to_le_bytes().to_vec();
+    check_bin.extend_from_slice(&2u32.to_le_bytes());
+    check_bin.extend_from_slice(&make_node(666, [1.0, 0.4, 1.0], 1));
+    check_bin.extend_from_slice(&make_node(667, [4.0, 0.4, 5.0], 0));
+    let mut conn = [0u8; 8];
+    conn[0..2].copy_from_slice(&1u16.to_le_bytes());
+    check_bin.extend_from_slice(&conn);
+
+    // 3. Animations (pumpar hadice.5ds, breath01a.5ds, pumpar.5ds with notify notes 0x2a/0x2b).
+    let five_ds = |end_time: u16, frames: &[(&[u8], &[u16])]| {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(frames.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&end_time.to_le_bytes());
+        let table = payload.len();
+        payload.resize(table + frames.len() * 8, 0);
+        for (index, (name, keys)) in frames.iter().enumerate() {
+            let name_at = payload.len() as u32;
+            payload.extend_from_slice(name);
+            payload.push(0);
+            if payload.len() % 2 == 1 {
+                payload.push(0);
+            }
+            let keys_at = payload.len() as u32;
+            for word in *keys {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+            payload[table + index * 8..table + index * 8 + 4]
+                .copy_from_slice(&name_at.to_le_bytes());
+            payload[table + index * 8 + 4..table + index * 8 + 8]
+                .copy_from_slice(&keys_at.to_le_bytes());
+        }
+        let mut out = b"5DS\0".to_vec();
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    };
+    let mut pos_keys = vec![ANIMF_POS as u16, 0, 1, 0];
+    for v in [0.0f32, 0.0, 0.0] {
+        let bits = v.to_bits();
+        pos_keys.push((bits & 0xffff) as u16);
+        pos_keys.push((bits >> 16) as u16);
+    }
+    let notify_keys = [ANIMF_NOTE as u16, 0, 2, 10, 60, 0x2a, 0x2b];
+
+    // 4. Minimal version-4 .tck file for turn1.tck (version, start_pos, end_pos, length, key_time, pos[], dir[]).
+    let mut tck = Vec::new();
+    tck.extend_from_slice(&4u32.to_le_bytes()); // version = 4
+    for f in [0.0f32; 6] {
+        push_f32(&mut tck, f);
+    }
+    tck.extend_from_slice(&200u32.to_le_bytes()); // length
+    tck.extend_from_slice(&100u32.to_le_bytes()); // key_time
+    tck.extend_from_slice(&1u32.to_le_bytes()); // pos_count = 1
+    for f in [0.0f32, 0.0, 0.0] {
+        push_f32(&mut tck, f);
+    }
+    tck.extend_from_slice(&0u32.to_le_bytes()); // dir_count = 0
+
+    // 5. Minimal PCM WAV + tables/sounds.dat for pumper sound_ids [30, 121..125].
+    let wav = {
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&40u32.to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&22050u32.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&4u32.to_le_bytes());
+        w.extend_from_slice(&[0u8; 4]);
+        w
+    };
+    let mut sounds_dat = Vec::new();
+    for w in [2u32, 1, 2, 0, 6] {
+        sounds_dat.extend_from_slice(&w.to_le_bytes());
+    }
+    for id in [30u32, 0x79, 0x7a, 0x7b, 0x7c, 0x7d] {
+        sounds_dat.extend_from_slice(&0u32.to_le_bytes()); // desc_len
+        sounds_dat.extend_from_slice(&id.to_le_bytes());
+        sounds_dat.extend_from_slice(&0u32.to_le_bytes()); // unknown
+        sounds_dat.push(1u8); // num_files
+        sounds_dat.push(1u8); // num_params
+        sounds_dat.extend_from_slice(&8u32.to_le_bytes());
+        sounds_dat.extend_from_slice(b"pump.wav");
+        sounds_dat.extend_from_slice(&100u32.to_le_bytes());
+        let mut block = [0u8; 36];
+        block[0] = 2u8; // 3D sound
+        for (i, v) in [1.0f32, 10.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+            .into_iter()
+            .enumerate()
+        {
+            block[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        sounds_dat.extend_from_slice(&block);
+    }
+
+    let fixture = Fixture::new();
+    fixture.write("missions/mise01/tree.klz", &klz);
+    fixture.write("missions/mise01/check.bin", &check_bin);
+    fixture.write(
+        "anims/pumpar hadice.5ds",
+        &five_ds(50, &[(b"base", &pos_keys)]),
+    );
+    fixture.write(
+        "anims/breath01a.5ds",
+        &five_ds(25, &[(b"spine", &pos_keys)]),
+    );
+    fixture.write(
+        "anims/pumpar.5ds",
+        &five_ds(75, &[(b"notify", &notify_keys)]),
+    );
+    fixture.write("anims/turn1.tck", &tck);
+    let cig_model = pedestrian_4ds(b"aaa000");
+    fixture.write("models/FMVcigareta2.4ds", &cig_model);
+    fixture.write("models/FMVcigara.4ds", &cig_model);
+    fixture.write("Sounds/pump.wav", &wav);
+    fixture.write("tables/sounds.dat", &sounds_dat);
+
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    session.load_collision_for_new_mission("mise01").unwrap();
+    let scene = session.scene().unwrap().unwrap();
+    let (content, _) = session.content_and_arena_mut_for_test();
+    let pumper = content.create_mission_actor_for_test(25);
+    let detector = content.create_mission_actor_for_test(5);
+    // Give the pumper a FRAME_MODEL root with child bones, scene cigarette, and notify frame.
+    let (pumper_frame, scene_cig, notify_child, hose_model, pump_frame, cam_frame, pumpa_pumpa) = {
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        let primary = arena.scene_primary_sector(scene).unwrap().frame();
+        let adopt = |arena: &mut crate::model_loading::ModelArena, key| {
+            arena.scene_add_frame(scene, key).unwrap();
+            arena.release(key).unwrap();
+        };
+        let root = arena.create_model().unwrap().0;
+        arena.set_frame_name(root, Some(b"pumper0")).unwrap();
+        arena.link_frame(root, Some(primary), 0).unwrap();
+        arena.set_frame_position(root, [1.0, 0.4, 1.0]).unwrap();
+        arena.scene_add_frame(scene, root).unwrap();
+        let root_ref = arena.lookup_reference(root);
+        let pstate = content.actors.world.state_mut(pumper).unwrap();
+        pstate.frame = Some(root_ref);
+        pstate.release_frame = 1;
+
+        let scene_cig = arena.create_dummy_frame().unwrap();
+        arena
+            .set_frame_name(scene_cig, Some(b"_pumpa_cigaro0"))
+            .unwrap();
+        arena.set_frame_on(scene_cig, 1).unwrap();
+        arena.link_frame(scene_cig, Some(root), 0).unwrap();
+        adopt(arena, scene_cig);
+
+        let notify_child = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(notify_child, Some(b"notify")).unwrap();
+        arena.link_frame(notify_child, Some(root), 0).unwrap();
+        adopt(arena, notify_child);
+
+        for bone in [b"r_hand".as_slice(), b"neck", b"l_hand"] {
+            let b = arena.create_dummy_frame().unwrap();
+            arena.set_frame_name(b, Some(bone)).unwrap();
+            arena.link_frame(b, Some(root), 0).unwrap();
+            adopt(arena, b);
+        }
+
+        let hose_parent = arena.create_dummy_frame().unwrap();
+        arena.link_frame(hose_parent, Some(primary), 0).unwrap();
+        adopt(arena, hose_parent);
+        let hose_model = arena.create_model().unwrap().0;
+        arena
+            .set_frame_name(hose_model, Some(b"_pumpa_hadice0"))
+            .unwrap();
+        arena.set_frame_on(hose_model, 0).unwrap();
+        arena.link_frame(hose_model, Some(hose_parent), 0).unwrap();
+        adopt(arena, hose_model);
+
+        let pump_frame = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(pump_frame, Some(b"_pumpa0")).unwrap();
+        arena.link_frame(pump_frame, Some(primary), 0).unwrap();
+        adopt(arena, pump_frame);
+        let cam_frame = arena.create_dummy_frame().unwrap();
+        arena
+            .set_frame_name(cam_frame, Some(b"_pumpa_camera0"))
+            .unwrap();
+        arena.link_frame(cam_frame, Some(primary), 0).unwrap();
+        adopt(arena, cam_frame);
+        let pumpa_pumpa = arena.create_dummy_frame().unwrap();
+        arena
+            .set_frame_name(pumpa_pumpa, Some(b"_pumpa_pumpa0"))
+            .unwrap();
+        arena.link_frame(pumpa_pumpa, Some(primary), 0).unwrap();
+        adopt(arena, pumpa_pumpa);
+        (
+            root,
+            scene_cig,
+            notify_child,
+            hose_model,
+            pump_frame,
+            cam_frame,
+            pumpa_pumpa,
+        )
+    };
+    give_actor_frame(&mut session, detector, [3.0, 0.0, 4.0], [0.0, 0.0, 1.0]);
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+
+    // Read-only census predicts ground hit at y = 0.0 before GameInit runs!
+    let census = session.pumper_census().unwrap();
+    assert_eq!(census.entries.len(), 1);
+    assert_eq!(
+        census.entries[0].ground_prediction,
+        Some(Ok(Some([1.0, 0.0, 1.0])))
+    );
+
+    // Predict exact CRT RNG sequence for seed 4242:
+    // 1. ground_timer: rnd(100) + 100
+    // 2. InitSounds (6 sounds, each draws rnd(100) and rnd(1) inside ConstructSound)
+    // 3. wait_timer: rnd(2000) + 2000
+    let mut expected_rng = crate::game_housekeeping::GameRandom::default();
+    expected_rng.seed(4242);
+    let mut expected_src = expected_rng.source();
+    let mut expected_ground_timer = crate::police_state::PoliceTimer::new();
+    expected_ground_timer.reset((expected_src.next_raw().unwrap() % 100) + 100);
+    for _ in 0..6 {
+        let _ = expected_src.next_raw().unwrap(); // file weight rnd(100)
+        let _ = expected_src.next_raw().unwrap(); // setting rnd(1)
+    }
+    let mut expected_wait_timer = crate::police_state::PoliceTimer::new();
+    expected_wait_timer.reset((expected_src.next_raw().unwrap() % 2000) + 2000);
+
+    session.game_inline_mut().seed_random(4242);
+    let (result, _presents) = presented_actors_game_init(&mut session);
+    assert_eq!(result, Ok(()));
+
+    // Verify full C_pumper::GameInit + C_pumper::ground state!
+    let report = session.actors_game_init().unwrap();
+    assert!(report.completed);
+    assert_eq!(report.pumper_inits.len(), 1);
+    assert_eq!(report.pumper_inits[0].actor, pumper);
+    assert_eq!(report.pumper_inits[0].cigarettes_opened, 4);
+    assert!(report.pumper_inits[0].hose_initialized);
+    assert_eq!(report.pumper_inits[0].pump_time, 2000);
+    assert_eq!(report.pumper_inits[0].home_node, 0);
+    assert_eq!(report.pumper_inits[0].next_node, Some(1));
+    assert_eq!(report.pumper_inits[0].ground_hit, Some([1.0, 0.0, 1.0]));
+
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        let state = world.state(pumper).unwrap();
+        // ground() snapped position from [1.0, 0.4, 1.0] down to floor [1.0, 0.0, 1.0]!
+        assert_eq!(state.pos(), [1.0, 0.0, 1.0]);
+        // dir = normalize([4-1, 0, 5-1]) = [0.6, 0.0, 0.8]
+        assert_eq!(state.dir(), [0.6, 0.0, 0.8]);
+
+        let ps = world.pumper(pumper).unwrap();
+        assert_eq!(ps.state, PUMPER_STATE_IDLE);
+        assert_eq!(ps.anim, 0);
+        assert_eq!(ps.next_anim, 0);
+        assert!(ps.anim_once);
+        assert!(!ps.anim_use_track);
+        assert_eq!(ps.anims.model, Some(pumper_frame));
+        assert_eq!(ps.hadice, Some(hose_model));
+        assert!(ps.hadice_parent.is_some());
+        assert_eq!(ps.pump_frame, Some(pump_frame));
+        assert_eq!(ps.camera_frame, Some(cam_frame));
+        assert_eq!(ps.pumpa_pumpa, Some(pumpa_pumpa));
+        assert_eq!(ps.pump_time, 2000);
+        assert_eq!(ps.last_node, Some(0));
+        assert_eq!(ps.node, Some(1));
+        assert_eq!(ps.ground_timer, expected_ground_timer);
+        assert_eq!(ps.wait_timer, expected_wait_timer);
+        assert!(!ps.pumping);
+        assert_eq!(ps.particles, [-1, -1, -1]);
+        assert!(ps.sounds.iter().all(Option::is_some));
+        assert_eq!(ps.notify_frame, Some(notify_child));
+        // Both colls[0] (sphere, 0x100002) and colls[1] (OBB, 0x100001) inserted!
+        let c0 = ps.coll_objects[0].as_ref().unwrap();
+        let c1 = ps.coll_objects[1].as_ref().unwrap();
+        assert_eq!(c0.kind, DYNCOLL_SPHERE);
+        assert_eq!(c0.flags, DYNCOLLF_DOG_PUMPER | DYNCOLLF_UPPER);
+        assert_eq!(c1.kind, DYNCOLL_OBB);
+        assert_eq!(c1.flags, DYNCOLLF_DOG_PUMPER | DYNCOLLF_LOWER);
+        assert!(c0.in_cell() && c1.in_cell());
+    }
+    // Scene cigarette turned off, hose turned on, notify callback installed, track loaded,
+    // and ground() cleared next_coll_owners!
+    assert_eq!(session.arena().graph.frame_is_on(scene_cig), Ok(false));
+    assert_eq!(session.arena().graph.frame_is_on(hose_model), Ok(true));
+    assert_eq!(
+        session.arena().frame_callback(notify_child),
+        Ok(Some(PUMPER_NOTIFY_CALLBACK_TOKEN))
+    );
+    assert!(crate::frame_transform::frame_callback_wants_note(
+        session.arena().state(notify_child).unwrap().flags
+    ));
+    assert_eq!(session.animation_tracks().tracks().len(), 1);
+    assert_eq!(session.animation_tracks().tracks()[0].name, "turn1.tck");
+    assert!(session.collision().next_coll_owners().is_empty());
+    assert_eq!(session.collision().dynamic_entry_count(), 2);
+
+    // Check all 4 opened cigarette models are present, turned off, and then
+    // cleaned up by PumperRelease during terminal disposal!
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        let ps = world.pumper(pumper).unwrap();
+        assert!(ps.cigarettes.iter().all(Option::is_some));
+        for cig in ps.cigarettes.into_iter().flatten() {
+            assert_eq!(session.arena().graph.frame_is_on(cig), Ok(false));
+        }
+    }
+
+    // Terminal disposal cleans up ALL pumper GameInit owners (4 cigarette models,
+    // 6 sound frames, 2 dynamic collisions, hose/idle animations, notify callback),
+    // detector runtime, and scene frames with ZERO leaks!
+    let discard = session.discard_terminal_after_interrupted_init_host();
+    assert!(
+        discard.is_ok(),
+        "discard failed: {discard:?}, failure={:?}",
+        session.discard_failure()
+    );
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+
+    // Preflight refuses an unselected host_message_pump with zero side effects!
+    let mut unpumped = session_after_car_tables_without_pump(&fixture);
+    let scene2 = unpumped.scene().unwrap().unwrap();
+    {
+        let (content, arena) = unpumped.content_and_arena_mut_for_test();
+        let p2 = content.create_mission_actor_for_test(25);
+        let primary = arena.scene_primary_sector(scene2).unwrap().frame();
+        let root = arena.create_model().unwrap().0;
+        arena.link_frame(root, Some(primary), 0).unwrap();
+        arena.scene_add_frame(scene2, root).unwrap();
+        let st = content.actors.world.state_mut(p2).unwrap();
+        st.frame = Some(arena.lookup_reference(root));
+        st.release_frame = 1;
+    }
+    assert_eq!(unpumped.execute(InitStep::PlayerSelect), Ok(()));
+    let counts_before = unpumped.owned_counts().unwrap();
+    let (res, presents) = presented_actors_game_init(&mut unpumped);
+    let err = res.unwrap_err();
+    assert!(err.contains("selected host message pump"), "{err}");
+    assert_eq!(presents, 0);
+    assert_eq!(unpumped.owned_counts().unwrap(), counts_before);
+    assert_eq!(unpumped.actors_game_init(), None);
+    unpumped.discard_terminal().unwrap();
+    assert_eq!(unpumped.owned_counts().unwrap(), Default::default());
 }

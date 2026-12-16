@@ -28,19 +28,35 @@
 //! mafia-re c894500 game/Main.cpp:1168): `0` when initialized over the
 //! original catalog, or `u32::MAX` (`-1`) when `_anim_index_` is null.
 //!
-//! Members no constructor store and no ported function reaches (`state`
-//! +0xd0, `camera_frame` +0x21c, `inv_matrix` +0x268 and the animation
-//! machine's other members) are not represented; the allocation bytes are
-//! not read.
+//! Members no constructor store reaches are initialized to zero/identity on
+//! construction and populated by `C_pumper::GameInit` (`state` +0xd0,
+//! `camera_frame` +0x21c, `inv_matrix` +0x268, `coll_objects` backing
+//! `colls[0..2]` +0x220..+0x228); the allocation bytes are not read.
 #![forbid(unsafe_code)]
 
 use crate::animation_set_store::AnimationSetKey;
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
+use crate::frame_callback::FrameCallbackToken;
 use crate::frame_sound::SoundKey;
 use crate::frame_transform::FrameKey;
-use crate::game_collision::DynamicCollisionKey;
+use crate::game_collision::{
+    DynamicCollisionKey, DynamicCollisionObject, DynamicCollisionResolver, GameCollision,
+    SessionCollisionQueryError,
+};
+use crate::native_precision;
+use crate::native_transform::SMatrix;
 use crate::player_control::AnimationIndexTable;
 use crate::police_state::PoliceTimer as STimer;
 use crate::script_scheduler::ActorReferenceId;
+
+/// `PUMPER_STATE_IDLE` (`1`, verified at `Game.exe` `0x47dd3d`: `movl $0x1, 0xd0(%ebp)`).
+pub const PUMPER_STATE_IDLE: u32 = 1;
+/// Native callback pointer `pumper_notify_callback` (`GAME 0x4809c0`, passed
+/// with `LS3D_CALLBACK_NOTE = 0x200` at `Game.exe` `0x47e609..0x47e614`).
+pub const PUMPER_NOTIFY_CALLBACK_TOKEN: FrameCallbackToken = FrameCallbackToken(0x0048_09c0);
+/// Dynamic collision selector mask passed by `C_pumper::ground` (`Game.exe`
+/// `0x47f865`: `pushl $0xffdffffe`).
+pub const PUMPER_GROUND_SELECTOR: i32 = 0xffdf_fffe_u32 as i32;
 
 /// `PUMPER_NUM_SOUNDS` (mafia-re c894500 game/actors/C_pumper.h:92).
 pub const PUMPER_NUM_SOUNDS: usize = 6;
@@ -128,6 +144,9 @@ pub struct PumperState {
     pub sounds: [Option<SoundKey>; PUMPER_NUM_SOUNDS],
     /// +0xcc, saved and loaded only; 0.
     pub unknown_cc: f32,
+    /// +0xd0, `E_pumper_state` (`PUMPER_STATE_IDLE = 1` stored by `GameInit`
+    /// at GAME `0x47dd3d`; unwritten by the constructor, seeded to 0).
+    pub state: u32,
     /// +0xd4, +0xd8: `_anim_info_` indices or `PUMPER_ANIM_*` ids (`uint`
     /// natively; `u32::MAX` for `-1`).
     pub anim: u32,
@@ -146,8 +165,18 @@ pub struct PumperState {
     pub unknown_214: Option<u32>,
     /// +0x218, "_pumpa%i"; NULL.
     pub pump_frame: Option<FrameKey>,
-    /// +0x220, +0x224: the lower and upper collisions; NULL.
+    /// +0x21c, "_pumpa_camera%i"; NULL.
+    pub camera_frame: Option<FrameKey>,
+    /// +0x220, +0x224: the upper sphere and lower OBB collisions; NULL.
     pub colls: [Option<DynamicCollisionKey>; 2],
+    /// Owned `tDynamicCollObject` storage for `colls[0]` (sphere) and
+    /// `colls[1]` (OBB), matching native `new tDynamicCollObject` at
+    /// GAME `0x47e33d` and `0x47e426`.
+    pub coll_objects: [Option<DynamicCollisionObject>; 2],
+    /// Host tracking of the `"notify"` child frame when `GameInit` installs
+    /// [`PUMPER_NOTIFY_CALLBACK_TOKEN`] (`GAME 0x47e5ee..0x47e616`), so host
+    /// disposal can clear the callback cleanly.
+    pub notify_frame: Option<FrameKey>,
     /// +0x228.
     pub ground_timer: STimer,
     /// +0x230; 0.
@@ -168,6 +197,10 @@ pub struct PumperState {
     pub wait_timer: STimer,
     /// +0x264; 0.
     pub repeats: u8,
+    /// +0x268, `inv_matrix`: `frame->GetMatrix().Invert()` written by
+    /// `GameInit` at GAME `0x47e3f0..0x47e41b` and referenced by
+    /// `colls[0..2].inv_matrix`.
+    pub inv_matrix: SMatrix,
     /// +0x2a8, the hose's parent; NULL.
     pub hadice_parent: Option<FrameKey>,
 }
@@ -196,6 +229,7 @@ impl PumperState {
             particle_timer: STimer::new(),
             sounds: [None; PUMPER_NUM_SOUNDS],
             unknown_cc: 0.0,
+            state: 0,
             anim: breath,
             next_anim: breath,
             anim_once: true,
@@ -206,7 +240,10 @@ impl PumperState {
             last_node: None,
             unknown_214: None,
             pump_frame: None,
+            camera_frame: None,
             colls: [None; 2],
+            coll_objects: [None, None],
+            notify_frame: None,
             ground_timer: STimer::new(),
             dabing_channel: 0,
             hadice: None,
@@ -218,6 +255,7 @@ impl PumperState {
             pumping: false,
             wait_timer,
             repeats: 0,
+            inv_matrix: SMatrix::identity(),
             hadice_parent: None,
         }
     }
@@ -390,18 +428,72 @@ impl PumperState {
         Ok(())
     }
 
+    /// GAME `0x47f830` (RVA `0x7f830`, `C_pumper::ground`, verified on
+    /// `Game.exe` `0x47f830..0x47f8d4` via `llvm-objdump`):
+    /// 1. `gifCollision.DynSetNextCollOwnerMult(&colls[0], 2, 0)` (`0x5c3d60`)
+    /// 2. `origin = [pos[0], pos[1] + 1.0f, pos[2]]`, `delta = [0.0f, -2.5f, 0.0f]`
+    /// 3. `gifCollision.TestLineV(origin, delta, &hit_pos, &hit_normal, 0xffdffffe, 0)`
+    ///    (`0x5d5910` -> `_TestLineV` `0x5c6b10`)
+    /// 4. `gifCollision.DynSetNextCollOwner(NULL, 0)` (`0x5c3d10`)
+    /// 5. If `TestLineV` hit, copies `hit_pos` verbatim into `actor_pos`
+    ///    (without calling `frame->SetPos`).
+    pub fn ground<R: DynamicCollisionResolver + ?Sized>(
+        &self,
+        actor_pos: &mut [f32; 3],
+        collision: &mut GameCollision,
+        resolver: &mut R,
+    ) -> Result<Option<[f32; 3]>, SessionCollisionQueryError<R::Error>> {
+        let mut own_keys = [DynamicCollisionKey::Actor {
+            actor: ActorReferenceId::from_existing(0),
+            slot: 0,
+        }; 2];
+        let mut count = 0usize;
+        for coll in self.colls.into_iter().flatten() {
+            own_keys[count] = coll;
+            count += 1;
+        }
+        collision.dyn_set_next_coll_owner_mult(Some(&own_keys[..count]), 0);
+        let request = CollisionLineRequest {
+            origin: [
+                actor_pos[0],
+                native_precision::add(actor_pos[1], f32::from_bits(0x3f80_0000)),
+                actor_pos[2],
+            ],
+            delta: [0.0, f32::from_bits(0xc020_0000), 0.0],
+            selector: PUMPER_GROUND_SELECTOR,
+            reject_mask: 0,
+        };
+        let mut outputs = CollisionLineOutputs {
+            point: Some([0.0; 3]),
+            normal: Some([0.0; 3]),
+        };
+        let mut traversal = CollisionTraversalState::default();
+        let hit = collision.test_line_v(&request, &mut outputs, &mut traversal, resolver);
+        collision.dyn_set_next_coll_owner(None, 0);
+        if hit?.is_some() {
+            let point = outputs.point.expect("point output requested");
+            *actor_pos = point;
+            Ok(Some(point))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Whether any member a `GameInit` stores holds a live owner: the frames,
     /// sounds, collisions, set or nodes it would make or find. The
     /// constructor and `LoadData` leave none.
     pub fn holds_game_init_state(&self) -> bool {
         self.sounds.iter().any(Option::is_some)
             || self.colls.iter().any(Option::is_some)
+            || self.coll_objects.iter().any(Option::is_some)
             || self.cigarettes.iter().any(Option::is_some)
             || self.hadice.is_some()
             || self.hadice_anim.is_some()
             || self.hadice_parent.is_some()
             || self.pump_frame.is_some()
+            || self.camera_frame.is_some()
             || self.pumpa_pumpa.is_some()
+            || self.notify_frame.is_some()
             || self.node.is_some()
             || self.last_node.is_some()
             || self.anims != PumperAnimationMachine::uninitialized()

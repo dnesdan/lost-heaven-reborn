@@ -28,15 +28,20 @@
 //! (`lhr_assets::klz`) is a separate host intake and is not consulted here.
 //!
 //! The moving objects' cells, the free cells and the cells to check are the
-//! [`dynamic`] part of this owner (`DynInsert`, `DynErase`, `DynUpdate`).
-//! The byte-address copies in `dynamic_collision_manager` run over the
-//! vehicle-memory backend and are a separate owner. No query is connected
-//! yet.
+//! [`dynamic`] part of this owner (`DynInsert`, `DynErase`, `DynUpdate`), and
+//! the [`query`] part connects `DynSetNextCollOwner` (`0x5c3d10`),
+//! `DynSetNextCollOwnerMult` (`0x5c3d60`), `LineInDynamics` (`0x5c5040`), and
+//! `TestLineV` / `_TestLineV` (`0x5d5910` -> `0x5c6b10`) over the live level
+//! and dynamic grid. The byte-address copies in `dynamic_collision_manager`
+//! run over the vehicle-memory backend and are a separate owner.
 #![forbid(unsafe_code)]
 
 #[path = "game_collision_dynamic.rs"]
 pub mod dynamic;
 pub use dynamic::*;
+#[path = "game_collision_query.rs"]
+pub mod query;
+pub use query::*;
 
 use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
 
@@ -546,6 +551,66 @@ impl CollisionLevel {
         None
     }
 
+    /// Look up the bound volume metadata for a non-face primitive.
+    pub fn volume(&self, primitive: PrimitiveId) -> Option<&LevelVolume> {
+        self.volumes.get(self.volume_slot(primitive)?)
+    }
+
+    /// Read the stored geometry of one non-face volume record directly from
+    /// `self.data` (using the `lhr_assets::klz` binary record layout).
+    pub fn volume_geometry(
+        &self,
+        primitive: PrimitiveId,
+    ) -> Option<crate::collision_volumes::VolumeGeometry> {
+        use crate::collision_volumes::VolumeGeometry;
+        let layout = self.layout?;
+        let (array_idx, count_at) = VOLUME_ARRAYS
+            .iter()
+            .enumerate()
+            .find_map(|(i, &(kind, count_at))| (kind == primitive.kind).then_some((i, count_at)))?;
+        if primitive.index >= self.count(count_at)? as usize {
+            return None;
+        }
+        let base = layout.volumes[array_idx].checked_add(
+            i64::try_from(primitive.index)
+                .ok()?
+                .checked_mul(primitive.kind.stride() as i64)?,
+        )?;
+        let raw = self.bytes(base, primitive.kind.stride())?;
+        let f = |offset: usize| f32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+        let f3 = |offset: usize| [f(offset), f(offset + 4), f(offset + 8)];
+        let f16 = |offset: usize| std::array::from_fn(|i| f(offset + i * 4));
+        Some(match primitive.kind {
+            PrimitiveKind::Aabb => VolumeGeometry::Aabb {
+                min: f3(8),
+                max: f3(20),
+            },
+            PrimitiveKind::XtObb => VolumeGeometry::XtObb {
+                min: f3(8),
+                max: f3(20),
+                extent_min: f3(32),
+                extent_max: f3(44),
+                matrix: f16(56),
+                inverse: f16(120),
+            },
+            PrimitiveKind::Cylinder => VolumeGeometry::Cylinder {
+                center: [f(8), f(12)],
+                radius: f(16),
+            },
+            PrimitiveKind::Obb => VolumeGeometry::Obb {
+                extent_min: f3(8),
+                extent_max: f3(20),
+                matrix: f16(32),
+                inverse: f16(96),
+            },
+            PrimitiveKind::Sphere => VolumeGeometry::Sphere {
+                center: f3(8),
+                radius: f(20),
+            },
+            PrimitiveKind::Triangle => return None,
+        })
+    }
+
     /// A cell volume word resolved as g_c_glob.cpp:266-288 does.
     fn resolve_cell_volume(&self, word: u32) -> CellVolume {
         let tag = (word >> 24) as u8;
@@ -716,6 +781,12 @@ pub struct GameCollision {
     dyn_grid: Option<DynamicCollisionGrid>,
     /// The grid's cells and cell lists; present exactly with `dyn_grid`.
     dyn_cells: Option<DynamicCells>,
+    /// `+0x2b4..+0x2bc`: dynamic collision objects excluded by the next query
+    /// (`DynSetNextCollOwner` GAME `0x5c3d10` / `DynSetNextCollOwnerMult`
+    /// GAME `0x5c3d60`).
+    next_coll_owners: Vec<DynamicCollisionKey>,
+    /// `+0x2b0`: companion flag word stored by `DynSetNextCollOwner*`.
+    next_coll_flag: i32,
     loaded_level: bool,
     progress: LoadCollisionProgress,
 }
@@ -738,6 +809,36 @@ impl GameCollision {
     /// `C_human::MovementIntern` stores its human here around a step test.
     pub fn set_step_actor(&mut self, actor: Option<ActorReferenceId>) {
         self.step_actor = actor;
+    }
+    /// GAME `0x5c3d10` (RVA `0x1c3d10`) `g_collision::DynSetNextCollOwner`:
+    /// sets the single excluded dynamic object (`Some(owner)` -> count 1,
+    /// `None` -> count 0) and stores `flag` at `+0x2b0`.
+    pub fn dyn_set_next_coll_owner(&mut self, owner: Option<DynamicCollisionKey>, flag: i32) {
+        self.next_coll_owners.clear();
+        if let Some(key) = owner {
+            self.next_coll_owners.push(key);
+        }
+        self.next_coll_flag = flag;
+    }
+    /// GAME `0x5c3d60` (RVA `0x1c3d60`) `g_collision::DynSetNextCollOwnerMult`:
+    /// sets the excluded dynamic objects (`Some(owners)` -> `owners.len()`,
+    /// `None` -> count 0) and stores `flag` at `+0x2b0`.
+    pub fn dyn_set_next_coll_owner_mult(
+        &mut self,
+        owners: Option<&[DynamicCollisionKey]>,
+        flag: i32,
+    ) {
+        self.next_coll_owners.clear();
+        if let Some(keys) = owners {
+            self.next_coll_owners.extend_from_slice(keys);
+        }
+        self.next_coll_flag = flag;
+    }
+    pub fn next_coll_owners(&self) -> &[DynamicCollisionKey] {
+        &self.next_coll_owners
+    }
+    pub fn next_coll_flag(&self) -> i32 {
+        self.next_coll_flag
     }
     /// The `LoadedLevel` global: set by a load past link resolution, never
     /// cleared (not even by `DeleteCollsLevel`).

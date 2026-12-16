@@ -18294,6 +18294,42 @@
       "symbol": "lhr_engine::pumper_actor::PumperState::release_sounds",
       "tier": "contract",
       "evidence": "Read on Game.exe 0x480f00-0x480f33 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:1177-1187): loops i = 0..6, moving each non-null sounds[i] into act_mission->FrmActBuff_StoreActorSound(this, i, sounds[i]) (0x546830) and clearing sounds[i] = NULL. Wired onto MissionLoadSession::pumper_release_sounds. Pinned by init_sounds_and_release_sounds_match_binary_order_rva_80e20_80e40_80f00 and session_sound_table_construct_sound_and_pumper_init_release_sounds_round_trip_cleanly. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c5040",
+      "va": "0x5c5040",
+      "name": "g_collision::LineInDynamics",
+      "symbol": "lhr_engine::game_collision::GameCollision::line_in_dynamics",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x5c5040-0x5c5560 with llvm-objdump: dynamic grid cell span with unsigned hi-bound clamp (0x5c50ef-0x5c5102), selector bitmask reject (flags & selector != 0) before reverse-order next_coll_owners exclusion scan (+0x2b8/+0x2bc), sphere/XZ broadphase reject, then OBB (0x40), AABB (0x41), Sphere/TrackSphere (0x42/0x44), and Track (0x48) workers over live session DynamicCells and DynamicCollisionResolver. Pinned by line_in_dynamics_skips_objects_by_selector_mask and test_line_v_pumper_ground_excludes_own_colls_and_hits_static_floor_and_dynamic_beats_equal_tie. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5910",
+      "va": "0x5d5910",
+      "name": "g_collision::TestLineV",
+      "symbol": "lhr_engine::game_collision::GameCollision::test_line_v",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x5d5910-0x5d5919 (mov ecx, 0x647f48; jmp _TestLineV 0x5c6b10): dispatches over the session GameCollision owner's live CollisionLevel and DynamicCells, running LineInDynamics (0x5c5040) when selector != -1 and dyn_grid is present, then walking static CollisionLevel cells in row-major Z/X order with strict nearest fraction tie-breaking (dynamic before static on ties) and outward unit normal conversion. Pinned by test_line_v_no_level_returns_none_and_preserves_outputs, test_line_v_hits_static_triangle_and_aabb_with_nearest_tie_break, and test_line_v_pumper_ground_excludes_own_colls_and_hits_static_floor_and_dynamic_beats_equal_tie. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7f830",
+      "va": "0x47f830",
+      "name": "C_pumper::ground",
+      "symbol": "lhr_engine::pumper_actor::PumperState::ground",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x47f830-0x47f8d4 with llvm-objdump: DynSetNextCollOwnerMult(&colls[0], 2, 0) (0x5c3d60), TestLineV([pos.x, pos.y + 1.0f, pos.z], [0.0f, -2.5f, 0.0f], &hit_pos, &hit_normal, 0xffdffffe, 0) (0x5d5910), DynSetNextCollOwner(NULL, 0) (0x5c3d10), copying hit_pos verbatim into actor.pos on hit without calling frame->SetPos. Wired onto MissionLoadSession::pumper_ground and called from C_pumper::GameInit. Pinned by actors_game_init_runs_pumper_game_init_and_ground_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7caa0",
+      "va": "0x47caa0",
+      "name": "C_pumper::GameInit",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::pumper_game_init_in_session",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x47caa0-0x47e6d8 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:134-372, 92.13%): hides scene cigarette children, creates/opens/links/positions/rotates/updates 4 cigarette FRAME_MODELs (exact binary float bits) and turns them off in order [0, 2, 1, 3], relinks/debustizes/unshadows/animates _pumpa_hadice%i, runs C_actor::GameInit, sets state = PUMPER_STATE_IDLE (1), anims.Init + SetAnim(0.0f) (ANIM_BREATH01A), finds _pumpa%i and _pumpa_camera%i, reads ANIM_PUMPAR notify notes 0x2a/0x2b for pump_time (unsigned < 1000 => 1000), resolves home_node_id and connection 0 for pos/dir (x*x + y*y + z*z normalize), builds and DynInserts colls[0] (DYNCOLL_SPHERE, 0x100002) and colls[1] (DYNCOLL_OBB, 0x100001) with inv_matrix, resets ground_timer (rnd(100)+100), installs notify LS3D_CALLBACK_NOTE (0x4809c0), calls InitSounds, resets wait_timer (rnd(2000)+2000), calls LoadTrack for turn1/Nuda01/Nuda02.tck into session animation_tracks, finds _pumpa_pumpa%i, DebustizeFrame + NoShadowFrame, clears particles to -1, and calls ground() (0x47f830). Promoted to owned class in ActorsGameInit; host PumperRelease cleans up all state at terminal disposal. Pinned by actors_game_init_runs_pumper_game_init_and_ground_with_zero_leaks. Contract tier: no differential run."
     }
   ],
   "vm": {
