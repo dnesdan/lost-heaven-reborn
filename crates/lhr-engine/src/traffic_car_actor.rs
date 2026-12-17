@@ -17,6 +17,14 @@
 //! coefficients live in [`TrafficTuning`]; the static traffic count lives in
 //! [`TrafficCarCount`].
 
+#[path = "ai_driver.rs"]
+pub mod driver;
+
+use crate::frame_transform::FrameKey;
+use crate::native_precision::{add, div, mul, sub};
+use crate::native_transform::ftol_low_word;
+use crate::script_scheduler::ActorReferenceId;
+
 /// Actual untouched allocation bytes of one 0x26c-byte traffic-car object.
 /// Pointer words overwritten by construction are not promoted into owners.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -937,6 +945,526 @@ impl TrafficLoadVersion {
     }
 }
 
+/// Entry point of `C_traffic_car::GameInit` (GAME VA `0x4b54a0`, RVA `0xb54a0`).
+pub const TRAFFIC_GAME_INIT_ENTRY: u32 = 0x4b54a0;
+/// Entry point of `C_traffic_car::GameDone` (GAME VA `0x4b8010`, RVA `0xb8010`).
+pub const TRAFFIC_GAME_DONE_ENTRY: u32 = 0x4b8010;
+/// Entry point of `C_traffic_car::ChlupatejVystrik` (GAME VA `0x4b9560`, RVA `0xb9560`).
+pub const CHLUPATEJ_VYSTRIK_ENTRY: u32 = 0x4b9560;
+/// Entry point of `C_traffic_car::MafianVystrik` (GAME VA `0x4b9580`, RVA `0xb9580`).
+pub const MAFIAN_VYSTRIK_ENTRY: u32 = 0x4b9580;
+
+/// Length of `C_traffic_car::name_order` (`TRAFFIC_NAME_ORDER_SIZE` in `C_trf_c.h:21`).
+pub const TRAFFIC_NAME_ORDER_SIZE: usize = 100;
+/// Maximum number of per-car color slots (`bool colors[10]` in `GameInit` `0x4b5cdb`).
+pub const TRAFFIC_MAX_CAR_COLORS: usize = 10;
+/// Civil mask used for mafia traffic drivers (`TRAFFIC_CIVILMASK_MAFIA`, `C_trf_c.h:18`).
+pub const TRAFFIC_CIVILMASK_MAFIA: u32 = 0x20;
+/// Radar ARGB colors passed to `mafiaIndicators.RadarAddCar` (`C_trf_c.cpp:38-40`).
+pub const TRAFFIC_RADAR_POLICE: u32 = 0xff00_9fff;
+pub const TRAFFIC_RADAR_MAFIA: u32 = 0xffff_9f00;
+pub const TRAFFIC_RADAR_CIVIL: u32 = 0xffb0_e0b0;
+
+/// `C_traffic_car::S_CAR_NAME` field offsets (0x20-byte record, verified against
+/// `mafia-re/game/vehicles/C_trf_c.h:81-89` and `Game.exe 0x4b5a0d..0x4b5d46`).
+pub const TRAFFIC_CAR_NAME_MAX_LEN: usize = 0x14;
+pub const TRAFFIC_CAR_NAME_WEIGHT_OFFSET: usize = 0x14;
+pub const TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET: usize = 0x18;
+pub const TRAFFIC_CAR_NAME_POLICE_OFFSET: usize = 0x1c;
+pub const TRAFFIC_CAR_NAME_NO_LANE_CHANGE_OFFSET: usize = 0x1d;
+pub const TRAFFIC_CAR_NAME_MAFIA_OFFSET: usize = 0x1e;
+/// `elems_coefff` threshold below which `num_elems == 0` stays 0 (`0.05f` at
+/// `Game.exe 0x6234e0`, tested at `0x4b5a6f`).
+pub const TRAFFIC_ELEMS_COEFF_FLOOR: f32 = f32::from_bits(0x3d4c_cccd);
+
+/// Parsed `C_traffic_car::S_CAR_NAME` (0x20-byte record from `TrafficCarState::elements`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficCarNameEntry {
+    /// Model prefix bytes up to the first NUL (`+0x00..+0x14`).
+    pub name: Vec<u8>,
+    /// Share weight (`+0x14`, `f32`).
+    pub weight: f32,
+    /// Maximum color count cap (`+0x18`, `i32`).
+    pub max_colors: i32,
+    /// Police traffic flag (`+0x1c`, `bool`; scaled by `police_coefff`).
+    pub police: bool,
+    /// Disallows lane changes and parking (`+0x1d`, `bool`).
+    pub no_lane_change: bool,
+    /// Mafia traffic flag (`+0x1e`, `bool`; scaled by `mafian_coefff` when `!police`).
+    pub mafia: bool,
+}
+
+impl TrafficCarNameEntry {
+    /// Decode one 0x20-byte `S_CAR_NAME` record.
+    pub fn from_record(record: &[u8; TRAFFIC_NAME_SIZE]) -> Self {
+        let name_field = &record[..TRAFFIC_CAR_NAME_MAX_LEN];
+        let name_end = name_field
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(TRAFFIC_CAR_NAME_MAX_LEN);
+        let weight = f32::from_le_bytes(
+            record[TRAFFIC_CAR_NAME_WEIGHT_OFFSET..TRAFFIC_CAR_NAME_WEIGHT_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let max_colors = i32::from_le_bytes(
+            record[TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET..TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        Self {
+            name: name_field[..name_end].to_vec(),
+            weight,
+            max_colors,
+            police: record[TRAFFIC_CAR_NAME_POLICE_OFFSET] != 0,
+            no_lane_change: record[TRAFFIC_CAR_NAME_NO_LANE_CHANGE_OFFSET] != 0,
+            mafia: record[TRAFFIC_CAR_NAME_MAFIA_OFFSET] != 0,
+        }
+    }
+
+    /// Encode this entry back into a 0x20-byte `S_CAR_NAME` record.
+    pub fn to_record(&self) -> [u8; TRAFFIC_NAME_SIZE] {
+        let mut record = [0u8; TRAFFIC_NAME_SIZE];
+        let copy_len = self.name.len().min(TRAFFIC_CAR_NAME_MAX_LEN);
+        record[..copy_len].copy_from_slice(&self.name[..copy_len]);
+        record[TRAFFIC_CAR_NAME_WEIGHT_OFFSET..TRAFFIC_CAR_NAME_WEIGHT_OFFSET + 4]
+            .copy_from_slice(&self.weight.to_le_bytes());
+        record[TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET..TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET + 4]
+            .copy_from_slice(&self.max_colors.to_le_bytes());
+        record[TRAFFIC_CAR_NAME_POLICE_OFFSET] = u8::from(self.police);
+        record[TRAFFIC_CAR_NAME_NO_LANE_CHANGE_OFFSET] = u8::from(self.no_lane_change);
+        record[TRAFFIC_CAR_NAME_MAFIA_OFFSET] = u8::from(self.mafia);
+        record
+    }
+
+    /// Decode all whole 0x20-byte `S_CAR_NAME` records from a flat byte slice.
+    pub fn parse_elements(bytes: &[u8]) -> Vec<Self> {
+        let (chunks, _) = bytes.as_chunks::<TRAFFIC_NAME_SIZE>();
+        chunks.iter().map(Self::from_record).collect()
+    }
+
+    /// Non-negative color cap suitable for [`select_valid_colors`].
+    pub fn max_colors_usize(&self) -> usize {
+        self.max_colors.max(0) as usize
+    }
+}
+
+impl TrafficCarState {
+    /// Parse all retained 0x20-byte `S_CAR_NAME` entries from `self.elements()`.
+    pub fn parse_name_entries(&self) -> Vec<TrafficCarNameEntry> {
+        TrafficCarNameEntry::parse_elements(&self.elements)
+    }
+}
+
+/// Typed runtime owner for one `C_traffic_car::S_ELEMENT` (0x158 bytes in
+/// `mafia-re/game/vehicles/C_trf_c.h:32-64`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrafficCarElement {
+    /// `+0x00`: active in the traffic simulation.
+    pub active: bool,
+    /// `+0x04`: car's model frame.
+    pub frame: Option<FrameKey>,
+    /// `+0x08`: original frame saved while `swapped` is true.
+    pub orig_frame: Option<FrameKey>,
+    /// `+0x0c`: car actor handle.
+    pub car: Option<ActorReferenceId>,
+    /// `+0x10`: original car actor saved while `swapped` is true.
+    pub orig_car: Option<ActorReferenceId>,
+    /// `+0x14`: owned AI driver (`C_driver`).
+    pub driver: Option<driver::AiDriver>,
+    /// `+0x18`: last computed distance to camera.
+    pub camera_dist: f32,
+    /// `+0x1c`: seat-0 driver model frame.
+    pub driver_model: Option<FrameKey>,
+    /// `+0x20`: seat-1 passenger model frame.
+    pub passenger_model: Option<FrameKey>,
+    /// `+0x14c`: driver walked to car and opened door (`ChodDoRici`).
+    pub door_anim_on: bool,
+    /// `+0x14d`: driver pulled out (`Corovacka`).
+    pub driver_out: bool,
+    /// `+0x14e`: driver getting into car.
+    pub getting_in: bool,
+    /// `+0x14f`: copied from `S_CAR_NAME::no_lane_change`.
+    pub no_lane_change: bool,
+    /// `+0x150`: police traffic car flag.
+    pub police: bool,
+    /// `+0x151`: temporary car swap flag.
+    pub swapped: bool,
+    /// `+0x152`: replaced by a taken-over copy.
+    pub taken_over: bool,
+    /// `+0x153`: pool pick marker (`ActivateElems`).
+    pub picked: u8,
+    /// `+0x154`: externally owned car/driver (`NoTakMiTedaDajTuPleckuJaJuOdvezu`).
+    pub external: bool,
+    /// `+0x155`: mafia traffic car flag (always false when `police` is true).
+    pub mafia: bool,
+}
+
+/// Per-car-name pool allocated by `C_traffic_car::GameInit` (`pools[i]`, length
+/// `pool_sizes[i]`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrafficCarPool {
+    pub name_index: usize,
+    pub elements: Vec<TrafficCarElement>,
+}
+
+/// Entry of `C_traffic_car::v_bridges` (`S_BRIDGE`, 8 bytes in `C_trf_c.h:74-78`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficCarBridge {
+    pub bridge: ActorReferenceId,
+    pub node: u16,
+}
+
+/// Entry of `C_traffic_car::v_mafian` (`S_MAFIAN`, 0x0c bytes in `C_trf_c.h:66-71`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficCarMafian {
+    pub car: ActorReferenceId,
+    pub human1: ActorReferenceId,
+    pub human2: Option<ActorReferenceId>,
+}
+
+/// Per-instance runtime fields populated by `C_traffic_car::GameInit`
+/// (`0x4b54a0`) and torn down by `C_traffic_car::GameDone` (`0x4b8010`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficCarRuntime {
+    /// `+0x70`: set by `GameInit`.
+    pub spawn_enabled: bool,
+    /// `+0x74`: active traffic slots (`num_elems` entries, referencing `(pool_index, elem_index)`).
+    pub elems: Vec<Option<(usize, usize)>>,
+    /// `+0x78`: zeroed by `GameInit`.
+    pub unknown_78: i32,
+    /// `+0x7c`: per-name car pools (`num_names` pools).
+    pub pools: Vec<TrafficCarPool>,
+    /// `+0x80`: size of each pool (`pool_sizes[i]`).
+    pub pool_sizes: Vec<usize>,
+    /// `+0x84`: weighted spawn order (`name_order[100]`).
+    pub name_order: [usize; TRAFFIC_NAME_ORDER_SIZE],
+    /// `+0x214`: cursor into `name_order`.
+    pub name_order_index: usize,
+    /// `+0x218`: count of active cars in `elems`.
+    pub num_active: usize,
+    /// `+0x220`: effective active car budget (`num_elems`).
+    pub num_elems: usize,
+    /// `+0x25c`: set at the end of `GameInit`.
+    pub unknown_25c: bool,
+}
+
+impl Default for TrafficCarRuntime {
+    fn default() -> Self {
+        Self {
+            spawn_enabled: false,
+            elems: Vec::new(),
+            unknown_78: 0,
+            pools: Vec::new(),
+            pool_sizes: Vec::new(),
+            name_order: [0; TRAFFIC_NAME_ORDER_SIZE],
+            name_order_index: 0,
+            num_active: 0,
+            num_elems: 0,
+            unknown_25c: false,
+        }
+    }
+}
+
+impl TrafficCarRuntime {
+    /// Tear down runtime pools and active slot pointers for `GameDone` (`0x4b8010`).
+    pub fn clear_for_game_done(&mut self) {
+        self.elems.clear();
+        self.pools.clear();
+        self.pool_sizes.clear();
+        self.num_active = 0;
+        self.name_order_index = 0;
+    }
+}
+
+/// Static state owned by `C_traffic_car` (`C_trf_c.h:206-224`, `C_trf_c.cpp:42-70`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrafficCarStatics {
+    /// Police traffic count (`GAME 0x63d810`, `chlupac_count`).
+    pub chlupac_count: i32,
+    /// Mafia traffic count (`GAME 0x63d80c`, `mafian_count`).
+    pub mafian_count: i32,
+    /// Traffic hidden flag (`GAME 0x63d809`, `scipni_vcil`).
+    pub scipni_vcil: bool,
+    /// Traffic sleep flag (`GAME 0x63d808`, `dame_slofika_vcil`).
+    pub dame_slofika_vcil: bool,
+    /// Next suffix counter for `"Corle auto"` / `"Police auto"` (`GAME 0x63d878`, `cores_count`).
+    pub cores_count: i32,
+    /// Registered mission bridges (`GAME 0x63d854`, `v_bridges`).
+    pub v_bridges: Vec<TrafficCarBridge>,
+    /// Active traffic elements (`GAME 0x63d844`, `v_elems`).
+    pub v_elems: Vec<TrafficListSlot>,
+    /// Parked traffic elements (`GAME 0x63d834`, `v_elems_parking`).
+    pub v_elems_parking: Vec<TrafficListSlot>,
+    /// External traffic elements (`GAME 0x63d868`, `v_elems_external`).
+    pub v_elems_external: Vec<TrafficCarElement>,
+    /// Cars in `v_car_corovacka` (`GAME 0x63d824`).
+    pub v_car_corovacka: Vec<ActorReferenceId>,
+    /// Active mafia chase entries (`GAME 0x63d814`, `v_mafian`).
+    pub v_mafian: Vec<TrafficCarMafian>,
+}
+
+impl TrafficCarStatics {
+    /// Port of `C_traffic_car::ChlupatejVystrik` (GAME VA `0x4b9560`, RVA `0xb9560`):
+    /// decrements `chlupac_count` and clamps at 0.
+    pub fn chlupatej_vystrik(&mut self) {
+        self.chlupac_count = self.chlupac_count.wrapping_sub(1);
+        if self.chlupac_count < 0 {
+            self.chlupac_count = 0;
+        }
+    }
+
+    /// Port of `C_traffic_car::MafianVystrik` (GAME VA `0x4b9580`, RVA `0xb9580`;
+    /// verified in `Game.exe 0x4b9580..0x4b9597`): decrements `mafian_count`
+    /// and clamps at 0.
+    pub fn mafian_vystrik(&mut self) {
+        self.mafian_count = self.mafian_count.wrapping_sub(1);
+        if self.mafian_count < 0 {
+            self.mafian_count = 0;
+        }
+    }
+
+    /// Update `cores_count` from one car actor frame name as in
+    /// `C_traffic_car::GameInit` (`Game.exe 0x4b7f71..0x4b7fb7`).
+    pub fn observe_corle_auto_name(&mut self, name: &[u8]) {
+        if let Some(value) = parse_corle_auto_index(name) {
+            let value = value as i32;
+            if value > self.cores_count {
+                self.cores_count = value.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Reset counters cleared at the start of `C_traffic_car::GameInit`
+    /// (`Game.exe 0x4b54e6..0x4b54f1`).
+    pub fn reset_for_game_init(&mut self) {
+        self.chlupac_count = 0;
+        self.mafian_count = 0;
+    }
+
+    /// Clear visibility/sleep flags at the end of `C_traffic_car::GameInit`
+    /// (`Game.exe 0x4b7fcc..0x4b7fd9`).
+    pub fn finish_game_init(&mut self) {
+        self.dame_slofika_vcil = false;
+        self.scipni_vcil = false;
+    }
+
+    /// Clear static vectors torn down by `C_traffic_car::GameDone`
+    /// (`Game.exe 0x4b8010`, `C_trf_c.cpp:3190,3193,3288-3289`).
+    pub fn clear_for_game_done(&mut self) {
+        self.v_bridges.clear();
+        self.v_elems_parking.clear();
+        self.v_mafian.clear();
+        self.v_elems_external.clear();
+    }
+}
+
+/// Deterministic spawn plan produced by `C_traffic_car::GameInit`
+/// (`Game.exe 0x4b59f4..0x4b5cc0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficCarPlan {
+    pub num_elems: usize,
+    pub name_order: [usize; TRAFFIC_NAME_ORDER_SIZE],
+    pub pool_sizes: Vec<usize>,
+}
+
+/// Compute `num_elems`, `name_order[100]`, and `pool_sizes[0..entries.len()]`
+/// using exact PC24 single-precision arithmetic matching `C_traffic_car::GameInit`
+/// (`Game.exe 0x4b59f4..0x4b5cc0`, mafia-re `game/vehicles/C_trf_c.cpp:2797-2867`).
+///
+/// - Accumulates `total` in reverse entry order (`n = num_names - 1` down to `0`)
+///   with `police` taking precedence over `mafia`.
+/// - Returns `None` if `entries` is empty, `total` is zero/non-positive/non-finite,
+///   or `num_elems <= 0`.
+/// - Runs the weighted Bresenham accumulator with the exact x87 `!(acc[k] >= 1.0f)`
+///   branch (`Game.exe 0x4b5b86..0x4b5b93`: `fcomp 1.0f; fnstsw ax; and eax, 0x100; je`).
+/// - Computes each entry's `pool_sizes[n]` as the cyclic sliding-window maximum
+///   of width `num_elems` over `name_order[0..100]`.
+pub fn compute_traffic_car_plan(
+    entries: &[TrafficCarNameEntry],
+    tuning: &TrafficTuning,
+    data_num_elems: i32,
+) -> Option<TrafficCarPlan> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    let elems_coeff = f32::from_bits(tuning.elems_coeff_bits());
+    let mafian_coeff = f32::from_bits(tuning.mafian_coeff_bits());
+    let police_coeff = f32::from_bits(tuning.police_coeff_bits());
+
+    // Reverse accumulation matching Game.exe 0x4b5a0d..0x4b5a39.
+    let mut total = 0.0_f32;
+    for entry in entries.iter().rev() {
+        if entry.police {
+            total = add(total, mul(police_coeff, entry.weight));
+        } else if entry.mafia {
+            total = add(total, mul(mafian_coeff, entry.weight));
+        } else {
+            total = add(total, entry.weight);
+        }
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+
+    // Effective active car count (Game.exe 0x4b5a50..0x4b5a94).
+    let mut num_elems = ftol_low_word(mul(data_num_elems as f32, elems_coeff));
+    if elems_coeff > TRAFFIC_ELEMS_COEFF_FLOOR && num_elems == 0 {
+        num_elems = 1;
+    }
+    if num_elems <= 0 {
+        return None;
+    }
+    let num_elems = num_elems as usize;
+
+    let scale = div(1.0_f32, total);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    // Weighted Bresenham accumulator (Game.exe 0x4b5b31..0x4b5bc8).
+    let mut acc = vec![0.0_f32; entries.len()];
+    let mut name_order = [0usize; TRAFFIC_NAME_ORDER_SIZE];
+    let mut k = 0usize;
+    let mut m = 0usize;
+    let step_cap = (TRAFFIC_NAME_ORDER_SIZE + 2)
+        .saturating_mul(entries.len())
+        .saturating_mul(16)
+        .max(4096);
+    let mut steps = 0usize;
+
+    while m < TRAFFIC_NAME_ORDER_SIZE {
+        if steps >= step_cap {
+            return None;
+        }
+        steps += 1;
+        let entry = &entries[k];
+        let mut x = mul(scale, entry.weight);
+        if entry.police {
+            x = mul(x, police_coeff);
+        } else if entry.mafia {
+            x = mul(x, mafian_coeff);
+        }
+        acc[k] = add(acc[k], x);
+        // Exact x87 `!(acc[k] >= 1.0f)` check (`0x4b5b8e: and eax, 0x100`).
+        if acc[k].is_nan() || acc[k] < 1.0_f32 {
+            k += 1;
+            if k >= entries.len() {
+                k = 0;
+            }
+            continue;
+        }
+        acc[k] = sub(acc[k], 1.0_f32);
+        name_order[m] = k;
+        k += 1;
+        if k >= entries.len() {
+            k = 0;
+        }
+        m += 1;
+    }
+
+    // Cyclic sliding-window maximum of width `num_elems` (Game.exe 0x4b5c07..0x4b5cc0).
+    let mut pool_sizes = vec![0usize; entries.len()];
+    for p in 0..TRAFFIC_NAME_ORDER_SIZE {
+        acc.fill(0.0);
+        for c in 0..num_elems {
+            let at = (p + c) % TRAFFIC_NAME_ORDER_SIZE;
+            let idx = name_order[at];
+            acc[idx] = add(acc[idx], 1.0_f32);
+        }
+        for (pool, &count) in pool_sizes.iter_mut().zip(&acc) {
+            if (*pool as f32) < count {
+                *pool = ftol_low_word(count) as usize;
+            }
+        }
+    }
+
+    Some(TrafficCarPlan {
+        num_elems,
+        name_order,
+        pool_sizes,
+    })
+}
+
+/// Select the enabled color indices for car name entry `entry_index` given
+/// `ncolors = GetCarMaxColor(id) + 1` and the entry's `max_colors` cap,
+/// matching `C_traffic_car::GameInit` (`Game.exe 0x4b5cdb..0x4b5d8d`, mafia-re
+/// `game/vehicles/C_trf_c.cpp:2871-2905`).
+///
+/// - When `ncolors == 0`: returns empty `Vec` (triggering native `last < 0` bailout).
+/// - When `ncolors <= max_colors`: keeps all `[0..ncolors)` (capped at 10).
+/// - When `ncolors > max_colors`:
+///   - Odd `entry_index`: keeps `[0..max_colors)` (zeroes `[max_colors..10)`).
+///   - Even `entry_index`: keeps `[ncolors - max_colors..ncolors)` (zeroes `[0..ncolors - max_colors)`).
+pub fn select_valid_colors(entry_index: usize, ncolors: usize, max_colors: usize) -> Vec<usize> {
+    let ncolors = ncolors.min(TRAFFIC_MAX_CAR_COLORS);
+    if ncolors == 0 {
+        return Vec::new();
+    }
+    let mut colors = [false; TRAFFIC_MAX_CAR_COLORS];
+    colors[..ncolors].fill(true);
+    if ncolors > max_colors {
+        if entry_index & 1 != 0 {
+            if max_colors < TRAFFIC_MAX_CAR_COLORS {
+                colors[max_colors..].fill(false);
+            }
+        } else {
+            let drop_count = ncolors - max_colors;
+            colors[..drop_count].fill(false);
+        }
+    }
+    colors
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &enabled)| enabled.then_some(idx))
+        .collect()
+}
+
+fn parse_c_atoi(bytes: &[u8]) -> i32 {
+    let mut idx = 0usize;
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        idx += 1;
+    }
+    let mut negative = false;
+    if idx < bytes.len() {
+        if bytes[idx] == b'-' {
+            negative = true;
+            idx += 1;
+        } else if bytes[idx] == b'+' {
+            idx += 1;
+        }
+    }
+    let mut acc: i32 = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        acc = acc
+            .wrapping_mul(10)
+            .wrapping_add(i32::from(bytes[idx] - b'0'));
+        idx += 1;
+    }
+    if negative {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
+}
+
+/// Parse the numeric suffix of a `"Corle auto<n>"` car frame name as in
+/// `C_traffic_car::GameInit` (`Game.exe 0x4b7f71..0x4b7fa9`:
+/// `strncmp("Corle auto", name, 10) == 0` followed by `atoi(name + 10)`).
+///
+/// Returns `None` if `name` does not begin with `"Corle auto"` or if `atoi`
+/// produces a negative integer; otherwise returns `Some(v as u32)`.
+pub fn parse_corle_auto_index(name: &[u8]) -> Option<u32> {
+    const PREFIX: &[u8] = b"Corle auto";
+    let trimmed = match name.iter().position(|&b| b == 0) {
+        Some(end) => &name[..end],
+        None => name,
+    };
+    let tail = trimmed.strip_prefix(PREFIX)?;
+    u32::try_from(parse_c_atoi(tail)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1722,5 +2250,230 @@ mod traffic_net_direct_empty_tests {
         traffic_net_direct_empty(0);
         traffic_net_direct_empty(16);
         traffic_net_direct_empty(u32::MAX);
+    }
+
+    fn make_entry(
+        name: &[u8],
+        weight: f32,
+        max_colors: i32,
+        police: bool,
+        no_lane_change: bool,
+        mafia: bool,
+    ) -> TrafficCarNameEntry {
+        TrafficCarNameEntry {
+            name: name.to_vec(),
+            weight,
+            max_colors,
+            police,
+            no_lane_change,
+            mafia,
+        }
+    }
+
+    #[test]
+    fn name_entry_parses_exact_0x20_layout_from_state_elements() {
+        let entry0 = make_entry(b"taxi", 2.5, 4, false, true, false);
+        let entry1 = make_entry(b"polic", 1.25, 2, true, false, true);
+        let rec0 = entry0.to_record();
+        let rec1 = entry1.to_record();
+        assert_eq!(&rec0[0..5], b"taxi\0");
+        assert_eq!(
+            f32::from_le_bytes(rec0[0x14..0x18].try_into().unwrap()),
+            2.5
+        );
+        assert_eq!(i32::from_le_bytes(rec0[0x18..0x1c].try_into().unwrap()), 4);
+        assert_eq!(rec0[0x1c], 0);
+        assert_eq!(rec0[0x1d], 1);
+        assert_eq!(rec0[0x1e], 0);
+        assert_eq!(rec1[0x1c], 1);
+        assert_eq!(rec1[0x1d], 0);
+        assert_eq!(rec1[0x1e], 1);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&rec0);
+        payload.extend_from_slice(&rec1);
+        let mut state = TrafficCarState::allocation(TrafficCarSeed {
+            bytes_00_26b: [0; 0x26c],
+        });
+        state.complete_constructor();
+        state.replace_elements(payload);
+        assert_eq!(state.parse_name_entries(), vec![entry0, entry1]);
+    }
+
+    #[test]
+    fn compute_plan_matches_exact_pc24_bresenham_and_cyclic_window() {
+        let tuning = TrafficTuning::construction_defaults();
+
+        // 3:1 civil ratio with data_num_elems = 8.
+        let entries_3_1 = vec![
+            make_entry(b"fordt", 3.0, 5, false, false, false),
+            make_entry(b"taxi", 1.0, 2, false, false, false),
+        ];
+        let plan = compute_traffic_car_plan(&entries_3_1, &tuning, 8).unwrap();
+        assert_eq!(plan.num_elems, 8);
+        assert_eq!(
+            &plan.name_order[..12],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+        );
+        assert_eq!(plan.name_order.iter().filter(|&&x| x == 0).count(), 75);
+        assert_eq!(plan.name_order.iter().filter(|&&x| x == 1).count(), 25);
+        assert_eq!(plan.pool_sizes, vec![6, 2]);
+
+        // Civil (1.0), Police (1.0 * 2.0), Mafia (1.0 * 0.5) with data_num_elems = 7.
+        let mut scaled = TrafficTuning::construction_defaults();
+        scaled.set_police_coeff_bits(2.0_f32.to_bits());
+        scaled.set_mafian_coeff_bits(0.5_f32.to_bits());
+        let entries_mixed = vec![
+            make_entry(b"fordt", 1.0, 5, false, false, false),
+            make_entry(b"polic", 1.0, 1, true, false, true), // police takes precedence over mafia
+            make_entry(b"mafia", 1.0, 3, false, false, true),
+        ];
+        let plan2 = compute_traffic_car_plan(&entries_mixed, &scaled, 7).unwrap();
+        assert_eq!(plan2.num_elems, 7);
+        assert_eq!(
+            &plan2.name_order[..14],
+            &[1, 0, 1, 1, 0, 1, 2, 1, 0, 1, 1, 0, 1, 2]
+        );
+        assert_eq!(plan2.name_order.iter().filter(|&&x| x == 0).count(), 29);
+        assert_eq!(plan2.name_order.iter().filter(|&&x| x == 1).count(), 57);
+        assert_eq!(plan2.name_order.iter().filter(|&&x| x == 2).count(), 14);
+        assert_eq!(plan2.pool_sizes, vec![3, 4, 1]);
+    }
+
+    #[test]
+    fn compute_plan_handles_zero_total_and_elems_coeff_floor() {
+        let mut tuning = TrafficTuning::construction_defaults();
+        // Empty entries -> None.
+        assert_eq!(compute_traffic_car_plan(&[], &tuning, 10), None);
+        // Zero total weight -> None.
+        let zero_entries = vec![make_entry(b"taxi", 0.0, 1, false, false, false)];
+        assert_eq!(compute_traffic_car_plan(&zero_entries, &tuning, 10), None);
+
+        // elems_coefff > 0.05 raises truncated num_elems == 0 to 1.
+        let one_entry = vec![make_entry(b"taxi", 1.0, 1, false, false, false)];
+        tuning.set_elems_coeff_bits(0.1_f32.to_bits());
+        let raised = compute_traffic_car_plan(&one_entry, &tuning, 1).unwrap();
+        assert_eq!(raised.num_elems, 1);
+        assert_eq!(raised.pool_sizes, vec![1]);
+
+        // elems_coefff <= 0.05 leaves num_elems == 0 -> returns None.
+        tuning.set_elems_coeff_bits(TRAFFIC_ELEMS_COEFF_FLOOR.to_bits());
+        assert_eq!(compute_traffic_car_plan(&one_entry, &tuning, 1), None);
+    }
+
+    #[test]
+    fn select_valid_colors_matches_game_init_parity_trimming() {
+        // ncolors == 0 -> empty (native bailout).
+        assert_eq!(select_valid_colors(0, 0, 3), Vec::<usize>::new());
+        assert_eq!(select_valid_colors(1, 0, 3), Vec::<usize>::new());
+        // ncolors <= max_colors -> keeps all [0..ncolors).
+        assert_eq!(select_valid_colors(0, 3, 5), vec![0, 1, 2]);
+        assert_eq!(select_valid_colors(1, 3, 3), vec![0, 1, 2]);
+        // ncolors > max_colors: odd i keeps [0..max_colors), even i keeps [ncolors - max_colors..ncolors).
+        assert_eq!(select_valid_colors(1, 5, 3), vec![0, 1, 2]);
+        assert_eq!(select_valid_colors(0, 5, 3), vec![2, 3, 4]);
+        assert_eq!(select_valid_colors(2, 6, 2), vec![4, 5]);
+        assert_eq!(select_valid_colors(3, 6, 2), vec![0, 1]);
+        // max_colors == 0 clears all slots.
+        assert_eq!(select_valid_colors(0, 4, 0), Vec::<usize>::new());
+        assert_eq!(select_valid_colors(1, 4, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn parse_corle_auto_index_matches_strncmp_and_atoi() {
+        assert_eq!(parse_corle_auto_index(b"Corle auto0"), Some(0));
+        assert_eq!(parse_corle_auto_index(b"Corle auto7"), Some(7));
+        assert_eq!(parse_corle_auto_index(b"Corle auto42extra"), Some(42));
+        assert_eq!(parse_corle_auto_index(b"Corle auto  15\0tail"), Some(15));
+        assert_eq!(parse_corle_auto_index(b"Corle auto+9"), Some(9));
+        assert_eq!(parse_corle_auto_index(b"Corle auto"), Some(0));
+        assert_eq!(parse_corle_auto_index(b"Corle auto-1"), None);
+        assert_eq!(parse_corle_auto_index(b"Police auto5"), None);
+        assert_eq!(parse_corle_auto_index(b"Corle aut"), None);
+    }
+
+    #[test]
+    fn statics_mafian_vystrik_corle_auto_and_game_done_cleanup() {
+        assert_eq!(TRAFFIC_GAME_INIT_ENTRY, 0x4b54a0);
+        assert_eq!(TRAFFIC_GAME_DONE_ENTRY, 0x4b8010);
+        assert_eq!(CHLUPATEJ_VYSTRIK_ENTRY, 0x4b9560);
+        assert_eq!(MAFIAN_VYSTRIK_ENTRY, 0x4b9580);
+
+        let mut statics = TrafficCarStatics {
+            chlupac_count: 1,
+            mafian_count: 2,
+            scipni_vcil: true,
+            dame_slofika_vcil: true,
+            cores_count: 0,
+            v_bridges: vec![TrafficCarBridge {
+                bridge: ActorReferenceId::from_existing(10),
+                node: 4,
+            }],
+            v_elems: vec![TrafficListSlot { frame: 1, car: 2 }],
+            v_elems_parking: vec![TrafficListSlot { frame: 3, car: 4 }],
+            v_elems_external: vec![TrafficCarElement {
+                driver: Some(driver::AiDriver::new()),
+                external: true,
+                ..TrafficCarElement::default()
+            }],
+            v_car_corovacka: vec![ActorReferenceId::from_existing(20)],
+            v_mafian: vec![TrafficCarMafian {
+                car: ActorReferenceId::from_existing(30),
+                human1: ActorReferenceId::from_existing(31),
+                human2: None,
+            }],
+        };
+
+        // MafianVystrik 0x4b9580 decrements and clamps at 0.
+        statics.mafian_vystrik();
+        assert_eq!(statics.mafian_count, 1);
+        statics.mafian_vystrik();
+        assert_eq!(statics.mafian_count, 0);
+        statics.mafian_vystrik();
+        assert_eq!(statics.mafian_count, 0);
+
+        // ChlupatejVystrik 0x4b9560 decrements and clamps at 0.
+        statics.chlupatej_vystrik();
+        assert_eq!(statics.chlupac_count, 0);
+        statics.chlupatej_vystrik();
+        assert_eq!(statics.chlupac_count, 0);
+
+        // Corle auto observation: strictly greater updates cores_count to v + 1.
+        statics.observe_corle_auto_name(b"Corle auto0");
+        assert_eq!(statics.cores_count, 0);
+        statics.observe_corle_auto_name(b"Corle auto3");
+        assert_eq!(statics.cores_count, 4);
+        statics.observe_corle_auto_name(b"Corle auto4");
+        assert_eq!(statics.cores_count, 4);
+        statics.observe_corle_auto_name(b"Corle auto5");
+        assert_eq!(statics.cores_count, 6);
+
+        statics.finish_game_init();
+        assert!(!statics.scipni_vcil);
+        assert!(!statics.dame_slofika_vcil);
+
+        statics.clear_for_game_done();
+        assert!(statics.v_bridges.is_empty());
+        assert!(statics.v_elems_parking.is_empty());
+        assert!(statics.v_mafian.is_empty());
+        assert!(statics.v_elems_external.is_empty());
+
+        let mut runtime = TrafficCarRuntime {
+            spawn_enabled: true,
+            elems: vec![Some((0, 0))],
+            pools: vec![TrafficCarPool {
+                name_index: 0,
+                elements: vec![TrafficCarElement::default()],
+            }],
+            pool_sizes: vec![1],
+            num_active: 1,
+            num_elems: 1,
+            ..TrafficCarRuntime::default()
+        };
+        runtime.clear_for_game_done();
+        assert!(runtime.elems.is_empty());
+        assert!(runtime.pools.is_empty());
+        assert!(runtime.pool_sizes.is_empty());
+        assert_eq!(runtime.num_active, 0);
     }
 }

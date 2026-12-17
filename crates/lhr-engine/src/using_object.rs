@@ -43,6 +43,24 @@ pub enum UsingObjectId {
         generator: ActorReferenceId,
         element: u32,
     },
+    /// The object an entity embeds (`C_entity`).
+    Entity(ActorReferenceId),
+    /// One seat entry of a car (`C_car`).
+    CarSeat {
+        actor: ActorReferenceId,
+        seat: u32,
+        as_driver: bool,
+    },
+    /// One inner (exit) entry of a rail vehicle (`C_railway::inner_entries[index]`, +0x270).
+    RailwayInner {
+        actor: ActorReferenceId,
+        index: usize,
+    },
+    /// One outer (boarding) entry of a rail vehicle (`C_railway::outer_entries[index]`, +0x274).
+    RailwayOuter {
+        actor: ActorReferenceId,
+        index: usize,
+    },
 }
 
 /// What `S_using_object::matrix` (+0x10) points at: a matrix its owner keeps
@@ -75,9 +93,16 @@ pub const GAMEITEM_SPECIAL_ACTION: u16 = 1;
 /// c894500 game/tools.h:51-52, names mafia-re's).
 pub const USING_ACTION_OPEN_DOOR: i32 = 2000;
 pub const USING_ACTION_CLOSE_DOOR: i32 = 2001;
+/// The special actions a rail vehicle offers (`S_GameItem::ammo_loaded`;
+/// mafia-re c894500 game/tools.h:56-57, 65-66; verified in `C_railway::GenEntries`
+/// `Game.exe` `0x494eee`, `0x494f60`, `0x495045`, `0x4950ba`).
+pub const USING_ACTION_BOARD_TRAIN: i32 = 2007;
+pub const USING_ACTION_EXIT_TRAIN: i32 = 2008;
 /// The special action a pedestrian offers (mafia-re c894500 game/tools.h:63,
 /// name mafia-re's; GAME 0x456e8e stores 0x7de).
 pub const USING_ACTION_TALK: i32 = 2014;
+pub const USING_ACTION_BOARD_TROLLEY: i32 = 2016;
+pub const USING_ACTION_EXIT_TROLLEY: i32 = 2017;
 
 /// `S_using_object` (mafia-re c894500 game/tools.h:77-95; member names
 /// mafia-re's) as its owner embeds it. Floats compare bit for bit.
@@ -287,8 +312,11 @@ mod tests {
                 "delete",
                 match object {
                     UsingObjectId::Allocated(id) => id,
-                    UsingObjectId::Door(actor) => actor.identity(),
+                    UsingObjectId::Door(actor) | UsingObjectId::Entity(actor) => actor.identity(),
                     UsingObjectId::TrafficElement { element, .. } => element,
+                    UsingObjectId::CarSeat { seat, .. } => seat,
+                    UsingObjectId::RailwayInner { index, .. }
+                    | UsingObjectId::RailwayOuter { index, .. } => index as u32,
                 },
             )
         }

@@ -169,6 +169,38 @@ impl GameDefinitionTables {
         }
         Ok(())
     }
+    /// Number of loaded `S_item_def` records (`numOfGameItems`).
+    pub fn item_count(&self) -> usize {
+        self.count(DefinitionKind::Items)
+    }
+    /// Typed `S_item_def` record `index` (`gameItemTable[index]`) inside the
+    /// live items table (`tables/predmety.def`, stride `0xbc`). Returns `None`
+    /// when `index >= item_count()` or the buffer is shorter than the record.
+    pub fn item_def(&self, index: usize) -> Option<GameItemDef> {
+        if index >= self.item_count() {
+            return None;
+        }
+        let start = index.checked_mul(ITEM_DEFINITION_STRIDE)?;
+        let end = start.checked_add(ITEM_DEFINITION_STRIDE)?;
+        let record = self.table(DefinitionKind::Items)?.get(start..end)?;
+        let word = |offset: usize| -> u32 {
+            u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap())
+        };
+        let raw_model = &record[0x24..0x4c];
+        let model_len = raw_model
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(raw_model.len());
+        Some(GameItemDef {
+            flags: word(0x20),
+            model: raw_model[..model_len].to_vec(),
+            sound: word(0x54),
+            reload_sound: word(0x58),
+            kind: word(0x5c) as i32,
+            ammo_max: word(0x60),
+            spare_max: word(0x64),
+        })
+    }
     /// Borrowed view of particle definition `index` (`gameParticleTable[i]`)
     /// inside the live particle table. None when the live count does not
     /// cover it or the buffer is shorter than the counted records.
@@ -180,6 +212,14 @@ impl GameDefinitionTables {
         let rest = self.table(DefinitionKind::Particles)?.get(start..)?;
         (rest.len() >= PARTICLE_DEFINITION_STRIDE).then_some(ParticleDefinition { rest })
     }
+    /// A completed item intake of `bytes` holding `count` records.
+    #[cfg(test)]
+    pub(crate) fn with_item_table_for_test(bytes: Vec<u8>, count: usize) -> Self {
+        let mut tables = Self::default();
+        tables.tables[DefinitionKind::Items.index()] = Some(bytes);
+        tables.counts[DefinitionKind::Items.index()] = count;
+        tables
+    }
     /// A completed particle intake of `bytes` holding `count` records.
     #[cfg(test)]
     pub(crate) fn with_particle_table_for_test(bytes: Vec<u8>, count: usize) -> Self {
@@ -188,6 +228,29 @@ impl GameDefinitionTables {
         tables.counts[DefinitionKind::Particles.index()] = count;
         tables
     }
+}
+
+/// `S_item_def` record size (`tables/predmety.def`, `0xbc` bytes).
+pub const ITEM_DEFINITION_STRIDE: usize = 0xbc;
+
+/// Typed view of one `S_item_def` record (`tables/predmety.def`, stride `0xbc`;
+/// mafia-re `c894500` `game/g_material.h:217-249`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GameItemDef {
+    /// `+0x20`: `ITEMF_*` flags word.
+    pub flags: u32,
+    /// `+0x24..0x4c`: NUL-trimmed weapon model filename bytes.
+    pub model: Vec<u8>,
+    /// `+0x54`: weapon sound table id (`NOTE_WEAPON_SOUND`).
+    pub sound: u32,
+    /// `+0x58`: reload sound table id (`"Reload"` group).
+    pub reload_sound: u32,
+    /// `+0x5c`: weapon kind (`WEAPON_KIND_*`).
+    pub kind: i32,
+    /// `+0x60`: maximum rounds loaded in the weapon.
+    pub ammo_max: u32,
+    /// `+0x64`: maximum spare rounds in reserve.
+    pub spare_max: u32,
 }
 
 /// `S_particle_def` record size (tables/particles.def).
@@ -469,5 +532,62 @@ mod tests {
             source.events.last(),
             Some(&Event::Read(TableFile(2), length))
         );
+    }
+    #[test]
+    fn item_def_reads_offsets_and_nul_trims_model_bytes() {
+        let mut records = vec![0u8; 2 * ITEM_DEFINITION_STRIDE + 5];
+        let put = |bytes: &mut [u8], base: usize, off: usize, word: u32| {
+            bytes[base + off..base + off + 4].copy_from_slice(&word.to_le_bytes());
+        };
+        // Record 0: Colt 1911 style record with NUL-terminated model bytes.
+        put(&mut records, 0, 0x20, 0x0200_0020);
+        records[0x24..0x24 + 10].copy_from_slice(b"2colt.i3d\0");
+        records[0x24 + 10..0x4c].fill(b'Z'); // trailing junk after NUL must be trimmed
+        put(&mut records, 0, 0x54, 12);
+        put(&mut records, 0, 0x58, 34);
+        put(&mut records, 0, 0x5c, 1);
+        put(&mut records, 0, 0x60, 7);
+        put(&mut records, 0, 0x64, 49);
+
+        // Record 1: full 0x28-byte model with no NUL and negative kind.
+        let base1 = ITEM_DEFINITION_STRIDE;
+        put(&mut records, base1, 0x20, 0x4);
+        records[base1 + 0x24..base1 + 0x4c].fill(b'm');
+        put(&mut records, base1, 0x54, 99);
+        put(&mut records, base1, 0x58, 100);
+        put(&mut records, base1, 0x5c, (-2i32) as u32);
+        put(&mut records, base1, 0x60, 0);
+        put(&mut records, base1, 0x64, 0);
+
+        let mut tables = GameDefinitionTables::with_item_table_for_test(records, 2);
+        assert_eq!(tables.item_count(), 2);
+        assert_eq!(
+            tables.item_def(0),
+            Some(GameItemDef {
+                flags: 0x0200_0020,
+                model: b"2colt.i3d".to_vec(),
+                sound: 12,
+                reload_sound: 34,
+                kind: 1,
+                ammo_max: 7,
+                spare_max: 49,
+            })
+        );
+        assert_eq!(
+            tables.item_def(1),
+            Some(GameItemDef {
+                flags: 0x4,
+                model: vec![b'm'; 0x28],
+                sound: 99,
+                reload_sound: 100,
+                kind: -2,
+                ammo_max: 0,
+                spare_max: 0,
+            })
+        );
+        assert_eq!(tables.item_def(2), None);
+        // Declared count exceeding backing buffer stays safe and returns None.
+        tables.counts[DefinitionKind::Items.index()] = 3;
+        assert_eq!(tables.item_def(2), None);
     }
 }

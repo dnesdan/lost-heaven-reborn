@@ -11,6 +11,15 @@
 //! [`RailwayState::load_payload`] implement that round-trip over caller-owned
 //! bytes.
 
+#[path = "railway_game_init.rs"]
+pub mod game_init;
+pub use game_init::{
+    REntry, RailAnimDef, RailDoors, RailDummy, RailDummyCollision, RailEntries, RailEntry,
+    RailGlass, RailGlassBackend, RailHuman, RailHumanAnimBackend, RailLight, RailMaterialId,
+    RailMeshId, RailSeatRow, RailSeats, RailSemaphore, RailTimer, RailWindow, RailwayGlobalState,
+    RailwayRuntimeState, ScheduleItem, SeatOccupant, SemaphoreAxis,
+};
+
 /// Actual untouched allocation bytes after the inherited0x70-byte C_actor.
 /// Pointer words overwritten by construction are not promoted into owners.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,11 +63,13 @@ pub struct RailwayVectorHeader {
 #[derive(Debug)]
 pub struct RailwayState {
     bytes_70_36f: [u8; 0x300],
+    runtime: Option<RailwayRuntimeState>,
 }
 impl RailwayState {
     pub(crate) fn allocation(seed: RailwaySeed) -> Self {
         Self {
             bytes_70_36f: seed.bytes_70_36f,
+            runtime: None,
         }
     }
     pub(crate) fn complete_constructor(&mut self, identity: u32) {
@@ -175,6 +186,71 @@ impl RailwayState {
     /// index into the material list; descriptive name).
     pub fn material_word(&self) -> u32 {
         self.word(0x2ac)
+    }
+
+    /// Number of wagons (`+0x1a8`, `SaveData`/`LoadData`).
+    pub fn num_wagons(&self) -> i32 {
+        self.word(0x1a8) as i32
+    }
+
+    /// Vehicle body length (`+0x1ac`, default `8.0`).
+    pub fn vehicle_length(&self) -> f32 {
+        f32::from_bits(self.word(0x1ac))
+    }
+
+    /// Wagon length (`+0x1b0`, default `17.0`).
+    pub fn wagon_length(&self) -> f32 {
+        f32::from_bits(self.word(0x1b0))
+    }
+
+    /// Maximum speed (`+0x1b4`, default `12.5`).
+    pub fn max_speed(&self) -> f32 {
+        f32::from_bits(self.word(0x1b4))
+    }
+
+    /// Acceleration (`+0x1b8`, default `3.0`).
+    pub fn acceleration(&self) -> f32 {
+        f32::from_bits(self.word(0x1b8))
+    }
+
+    /// Vehicle mass (`+0x1bc`, default `10000.0`).
+    pub fn vehicle_mass(&self) -> f32 {
+        f32::from_bits(self.word(0x1bc))
+    }
+
+    /// Owned runtime state populated by `C_railway::GameInit`.
+    pub fn runtime(&self) -> Option<&RailwayRuntimeState> {
+        self.runtime.as_ref()
+    }
+
+    /// Mutable owned runtime state populated by `C_railway::GameInit`.
+    pub fn runtime_mut(&mut self) -> Option<&mut RailwayRuntimeState> {
+        self.runtime.as_mut()
+    }
+
+    /// Install or clear the owned [`RailwayRuntimeState`].
+    pub fn set_runtime(&mut self, runtime: Option<RailwayRuntimeState>) {
+        self.runtime = runtime;
+    }
+
+    /// Initialize an owned [`RailwayRuntimeState`] seeded from this actor's
+    /// constructed/loaded parameters (`+0x1a8..+0x1bc`).
+    pub fn init_runtime_from_loaded(&mut self) -> &mut RailwayRuntimeState {
+        let mut rt = RailwayRuntimeState::new();
+        rt.num_wagons = self.num_wagons();
+        rt.vehicle_length = self.vehicle_length();
+        rt.wagon_length = self.wagon_length();
+        rt.max_speed = self.max_speed();
+        rt.acceleration = self.acceleration();
+        rt.vehicle_mass = self.vehicle_mass();
+        rt.inv_mass = if rt.vehicle_mass != 0.0 {
+            1.0_f32 / rt.vehicle_mass
+        } else {
+            0.0_f32
+        };
+        rt.material = self.material_word() as i32;
+        self.runtime = Some(rt);
+        self.runtime.as_mut().unwrap()
     }
 
     #[cfg(test)] // Test-only staging writer for the material word.

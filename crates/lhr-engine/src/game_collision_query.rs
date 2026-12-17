@@ -656,6 +656,31 @@ impl GameCollision {
             fraction: hit.fraction,
         }))
     }
+
+    /// Reads the KLZ material id (`(properties >> 24) as u8`, native
+    /// `g_collision_header::material`) for a winning [`SessionLineHit`].
+    /// Returns `(properties >> 24) as u8` for static triangle or volume
+    /// primitives in the installed `CollisionLevel`, and `0` for dynamic hits
+    /// or when no matching static primitive is present.
+    pub fn hit_material(&self, hit: SessionLineHit) -> u8 {
+        match hit.target {
+            SessionLineHitTarget::Dynamic(_) => 0,
+            SessionLineHitTarget::Static(primitive) => {
+                let Some(level) = self.level.as_ref() else {
+                    return 0;
+                };
+                let properties = if primitive.kind == PrimitiveKind::Triangle {
+                    level
+                        .triangles
+                        .get(primitive.index)
+                        .map(|tri| tri.properties)
+                } else {
+                    level.volume(primitive).map(|vol| vol.properties)
+                };
+                properties.map_or(0, |word| (word >> 24) as u8)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1140,5 +1165,66 @@ mod tests {
             Err(SessionCollisionQueryError::MissingDynamicObject(k1))
         );
         assert_eq!(q, before);
+    }
+
+    #[test]
+    fn hit_material_reads_high_byte_for_static_triangle_and_volume_and_zero_for_dynamic() {
+        let mut klz = build_minimal_klz(true, [1.0, 2.0]);
+        // data_offset is 0x18 + 4 + 8 = 0x24; level header is 0x68; padding is 20 bytes.
+        // Triangle 0 properties sits at 0x24 + 0x68 + 20 = 0xa0.
+        // AABB 0 properties sits 32 bytes later at 0xc0.
+        let tri_prop_off = 0x24 + 0x68 + 20;
+        let aabb_prop_off = tri_prop_off + 32;
+        // Set material 24 (MAT_GLASS) on the triangle and material 41 (MAT_CRASH) on the AABB.
+        let tri_word = u32::from_le_bytes(klz[tri_prop_off..tri_prop_off + 4].try_into().unwrap());
+        klz[tri_prop_off..tri_prop_off + 4]
+            .copy_from_slice(&(tri_word | (24u32 << 24)).to_le_bytes());
+        let aabb_word =
+            u32::from_le_bytes(klz[aabb_prop_off..aabb_prop_off + 4].try_into().unwrap());
+        klz[aabb_prop_off..aabb_prop_off + 4]
+            .copy_from_slice(&(aabb_word | (41u32 << 24)).to_le_bytes());
+
+        let mut collision = GameCollision::default();
+        let mut scene = StaticSourceScene { bytes: klz };
+        assert_eq!(
+            collision
+                .load_collision("mat.klz", true, &mut scene)
+                .unwrap(),
+            LoadCollisionOutcome::Installed
+        );
+
+        let tri_hit = SessionLineHit {
+            target: SessionLineHitTarget::Static(PrimitiveId {
+                kind: PrimitiveKind::Triangle,
+                index: 0,
+            }),
+            fraction: 0.5,
+        };
+        let aabb_hit = SessionLineHit {
+            target: SessionLineHitTarget::Static(PrimitiveId {
+                kind: PrimitiveKind::Aabb,
+                index: 0,
+            }),
+            fraction: 0.25,
+        };
+        let missing_hit = SessionLineHit {
+            target: SessionLineHitTarget::Static(PrimitiveId {
+                kind: PrimitiveKind::Triangle,
+                index: 99,
+            }),
+            fraction: 0.5,
+        };
+        let dyn_hit = SessionLineHit {
+            target: SessionLineHitTarget::Dynamic(DynamicCollisionKey::Actor {
+                actor: ActorReferenceId::from_existing(7),
+                slot: 0,
+            }),
+            fraction: 0.1,
+        };
+
+        assert_eq!(collision.hit_material(tri_hit), 24);
+        assert_eq!(collision.hit_material(aabb_hit), 41);
+        assert_eq!(collision.hit_material(missing_hit), 0);
+        assert_eq!(collision.hit_material(dyn_hit), 0);
     }
 }

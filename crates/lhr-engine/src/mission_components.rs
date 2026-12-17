@@ -16,7 +16,8 @@ pub use game::{CameraProfile, CameraResetError, GameConstructorGlobals, GameCons
 mod web_path;
 pub use web_path::{
     WebArrayKind, WebConnection, WebPathAllocator, WebPathBoundary, WebPathChunk, WebPathLoadError,
-    WebPathNodeView, WebPathView,
+    WebPathNodeView, WebPathView, WEBF_BLOCKED, WEBF_ONEWAY, WEBF_RAIL, WEBF_SEMAPHORE,
+    WEBF_SEMA_SEARCHED, WEBF_STOP, WEB_NODES_ANY,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

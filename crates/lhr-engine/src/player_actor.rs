@@ -8,7 +8,13 @@
 //! Follow-up slice (mafia-re fe7e746): small C_player getters, guards and
 //! flag transitions below; scene/device effects stay with their owners.
 #![forbid(unsafe_code)]
-use crate::human_actor::{EmptyHumanCollection, HumanSeed, HumanState};
+use crate::frame_sound::SoundKey;
+use crate::frame_transform::FrameKey;
+use crate::human_actor::{
+    EmptyHumanCollection, HumanSeed, HumanState, HUMAN_SEAT_NONE, WEAPON_KIND_FISTS,
+    WEAPON_KIND_THROWN,
+};
+use crate::indicators::{INDF_AMMO, INDF_CROSSHAIR};
 use crate::script_scheduler::FrameReferenceId;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,10 +84,65 @@ impl PlayerStatics {
     }
 }
 
+/// Live session runtime fields established by `C_player::GameInit`
+/// (GAME `0x594060`, mafia-re `c894500` `game/actors/C_player.cpp:1174-1207`)
+/// and torn down by `C_player::GameDone` (GAME `0x594180`).
+#[derive(Debug, Default)]
+pub struct PlayerGameInitRuntime {
+    pub primary_controls: u32,
+    pub turn_last: f32,
+    pub turn_idle: f32,
+    pub turn_pending: f32,
+    pub use_timer: u32,
+    pub alpha_base: Option<FrameKey>,
+    pub alpha_objects: Vec<FrameKey>,
+    pub horn: bool,
+    pub always_run: bool,
+    pub manual_gearing: bool,
+    pub side_step_state: u32,
+    pub side_step_time: u32,
+    pub car_free_look: bool,
+    pub horn_sound: Option<SoundKey>,
+    pub horn_time: u32,
+    pub game_init_entered: bool,
+}
+
+/// Staged inputs for `C_player::IndicatorSetAimed` (GAME `0x5952f0`,
+/// mafia-re `c894500` `game/actors/C_player.cpp:1552-1571`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndicatorAimedContext {
+    pub weapon_kind: u32,
+    pub camera_is_sniper: bool,
+    pub carrying_box: bool,
+    pub carrying_dead_body: bool,
+    pub car_is_car: bool,
+    pub seat: i32,
+    pub using_car_is_car: bool,
+}
+
+/// Renderer, camera, and frame effects requested when
+/// `C_player::SetSniperMode(false)` (GAME `0x595440`, mafia-re `c894500`
+/// `game/actors/C_player.cpp:1593-1606`) exits sniper mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SniperModeOffEffects {
+    pub restore_w_buffer: bool,
+    pub disable_camera_sniper_mode: bool,
+    pub frame_visible: Option<bool>,
+}
+
+/// Default `C_player::use_timer` reset interval from `C_player::GameInit`
+/// (GAME `0x594060`, `C_player.cpp:1193`: `use_timer.Reset(536)`).
+pub const PLAYER_USE_TIMER_RESET_MS: u32 = 536;
+/// Default `C_player::primary_controls` bitmask from `C_player::GameInit`
+/// (GAME `0x594060`, `C_player.cpp:1176`: `primary_controls = 0xffff`).
+pub const PLAYER_PRIMARY_CONTROLS_ALL: u32 = 0xffff;
+
 #[derive(Debug)]
 pub struct PlayerState {
     pub(crate) constructor_words: [u32; 2],
     pub(crate) collection: EmptyHumanCollection,
+    /// Live session handles and runtime state owned across `GameInit`..`GameDone`.
+    pub runtime: PlayerGameInitRuntime,
     controls_locked: bool,
     /// The player's alpha and the one it fades to (mafia-re 113b5b6
     /// game/actors/C_player.h:67-70: 0xab8 fade_alpha and 0xabc fade_target,
@@ -124,6 +185,7 @@ impl PlayerState {
         Self {
             constructor_words: [0, 200],
             collection: EmptyHumanCollection::construct(allocator_tag),
+            runtime: PlayerGameInitRuntime::default(),
             controls_locked: false,
             fade_alpha: 1.0,
             fade_target: 1.0,
@@ -331,6 +393,163 @@ impl PlayerState {
         } else {
             Some((current_item as u32).wrapping_add(WEAPON_TEXT_BASE))
         }
+    }
+
+    /// GAME `0x594060` (RVA `0x194060`) `C_player::GameInit` prefix before
+    /// `C_human::GameInit()` (mafia-re `c894500` `game/actors/C_player.cpp:1174-1201`):
+    /// initializes player controls, turn accumulators, flags, HUD latches,
+    /// `use_timer = 536`, `fade_alpha = 1.0`, `alpha_base`, and clears
+    /// `alpha_objects`.
+    pub fn apply_game_init_pre_human(&mut self, alpha_base: Option<FrameKey>) {
+        self.runtime.primary_controls = PLAYER_PRIMARY_CONTROLS_ALL;
+        self.runtime.turn_last = 0.0;
+        self.runtime.turn_pending = 0.0;
+        self.runtime.turn_idle = 0.0;
+        self.runtime.always_run = true;
+        self.runtime.horn = false;
+        self.recoil = 0.0;
+        self.aim_time = 0;
+        self.controls_locked = false;
+        self.car_damage_time = -1;
+        self.damage_car = None;
+        self.runtime.side_step_state = 0;
+        self.runtime.side_step_time = 0;
+        self.shown_weapon = -1;
+        self.runtime.car_free_look = false;
+        self.runtime.manual_gearing = false;
+        self.runtime.use_timer = PLAYER_USE_TIMER_RESET_MS;
+        self.fade_alpha = 1.0;
+        self.runtime.alpha_base = alpha_base;
+        self.runtime.alpha_objects.clear();
+        self.runtime.game_init_entered = true;
+    }
+
+    /// GAME `0x594060` (RVA `0x194060`) `C_player::GameInit` tail after
+    /// `C_human::GameInit()` (mafia-re `c894500` `game/actors/C_player.cpp:1203-1206`):
+    /// clears `horn_sound` and `horn_time`. Callers with the paired `HumanState`
+    /// also set `human.inventory_mut().set_messages(true)` and
+    /// `human.set_idle_anims(true)` (or use [`Self::apply_game_init_post_human_with_human`]).
+    pub fn apply_game_init_post_human(&mut self) {
+        self.runtime.horn_sound = None;
+        self.horn_sound = None;
+        self.runtime.horn_time = 0;
+    }
+
+    /// Complete `C_player::GameInit` tail (`C_player.cpp:1203-1206`) applying
+    /// both player-owned horn resets and the inherited `HumanState` writes
+    /// (`inventory.SetMessages(true)` and `idle_anims = true`).
+    pub fn apply_game_init_post_human_with_human(&mut self, human: &mut HumanState) {
+        human.inventory_mut().set_messages(true);
+        self.apply_game_init_post_human();
+        human.set_idle_anims(true);
+    }
+
+    /// Whether this player holds any live `GameInit` runtime handle or latch.
+    pub fn holds_game_init_state(&self) -> bool {
+        self.runtime.game_init_entered
+            || self.runtime.alpha_base.is_some()
+            || !self.runtime.alpha_objects.is_empty()
+            || self.runtime.horn_sound.is_some()
+            || self.horn_sound.is_some()
+    }
+
+    /// GAME `0x595cb0` (RVA `0x195cb0`) `C_player::AddAlphaObject` / `cbAlpha`
+    /// (`0x595cf0`, mafia-re `c894500` `game/actors/C_player.cpp:1748-1776`):
+    /// appends `object` to `runtime.alpha_objects` if not already listed.
+    /// Returns `true` when `fade_alpha < 1.0`, signalling the caller to apply
+    /// `SetAlpha(self.fade_alpha())`.
+    pub fn add_alpha_object(&mut self, object: FrameKey) -> bool {
+        let already_present = self
+            .runtime
+            .alpha_objects
+            .iter()
+            .rev()
+            .any(|&f| f == object);
+        if !already_present {
+            self.runtime.alpha_objects.push(object);
+        }
+        self.fade_alpha < 1.0
+    }
+
+    /// Batch form of [`Self::add_alpha_object`] for a frame hierarchy's
+    /// `I3D_VISUAL_OBJECT` frames. Returns `true` when `fade_alpha < 1.0`.
+    pub fn add_alpha_objects<I: IntoIterator<Item = FrameKey>>(&mut self, objects: I) -> bool {
+        for object in objects {
+            let _ = self.add_alpha_object(object);
+        }
+        self.fade_alpha < 1.0
+    }
+
+    /// GAME `0x595d70` (RVA `0x195d70`) `C_player::DelAlphaObject` /
+    /// `cbDelAlpha` (`0x595d90`, mafia-re `c894500`
+    /// `game/actors/C_player.cpp:1780-1801`): removes `object` from
+    /// `runtime.alpha_objects` using the native reverse scan + swap-with-back
+    /// pop. Returns `true` if removed.
+    pub fn del_alpha_object(&mut self, object: FrameKey) -> bool {
+        for index in (0..self.runtime.alpha_objects.len()).rev() {
+            if self.runtime.alpha_objects[index] == object {
+                self.runtime.alpha_objects.swap_remove(index);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Batch form of [`Self::del_alpha_object`] for a frame hierarchy.
+    pub fn del_alpha_objects<I: IntoIterator<Item = FrameKey>>(&mut self, objects: I) -> usize {
+        let mut removed = 0;
+        for object in objects {
+            if self.del_alpha_object(object) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// GAME `0x5952f0` (RVA `0x1952f0`) `C_player::IndicatorSetAimed`
+    /// (mafia-re `c894500` `game/actors/C_player.cpp:1552-1571`): updates the
+    /// HUD indicator flags (`INDF_CROSSHAIR` and `INDF_AMMO`) based on the
+    /// player's equipped weapon kind, camera sniper mode, carried box/body,
+    /// and car/seat state.
+    pub fn indicator_set_aimed(show_flags: &mut u32, ctx: IndicatorAimedContext) {
+        if ctx.weapon_kind > WEAPON_KIND_FISTS && ctx.weapon_kind < WEAPON_KIND_THROWN {
+            if ctx.camera_is_sniper || ctx.carrying_box || ctx.carrying_dead_body {
+                *show_flags &= !INDF_CROSSHAIR;
+            } else if ctx.car_is_car {
+                if ctx.seat == HUMAN_SEAT_NONE {
+                    *show_flags |= INDF_CROSSHAIR;
+                }
+            } else if !ctx.using_car_is_car {
+                *show_flags |= INDF_CROSSHAIR;
+            }
+            *show_flags |= INDF_AMMO;
+        } else {
+            *show_flags &= !(INDF_AMMO | INDF_CROSSHAIR);
+        }
+    }
+
+    /// GAME `0x595440` (RVA `0x195440`) `C_player::SetSniperMode(false)`
+    /// (mafia-re `c894500` `game/actors/C_player.cpp:1593-1606`): when the
+    /// camera is in `CAMERA_CP_SNIPER`, clears `human.sniper_mode` and returns
+    /// the renderer/camera/frame effects (`SetWBuffer(true)`,
+    /// `camera.SetSniperMode(false)`, and `frame->SetOn(!inside_view)` if
+    /// `has_frame`). Leaves `human.sniper_mode` untouched and returns `None`
+    /// when the camera is not in sniper mode.
+    pub fn set_sniper_mode_off(
+        human: &mut HumanState,
+        camera_is_sniper: bool,
+        has_frame: bool,
+        camera_is_inside_view: bool,
+    ) -> Option<SniperModeOffEffects> {
+        if !camera_is_sniper {
+            return None;
+        }
+        human.set_sniper_mode(false);
+        Some(SniperModeOffEffects {
+            restore_w_buffer: true,
+            disable_camera_sniper_mode: true,
+            frame_visible: has_frame.then_some(!camera_is_inside_view),
+        })
     }
 }
 
@@ -580,6 +799,237 @@ mod lock_tests {
         assert_eq!(
             player.poll_weapon_name(8, 0, 0, true),
             Some(8 + WEAPON_TEXT_BASE)
+        );
+    }
+
+    #[test]
+    // GAME 0x594060 C_player::GameInit pre/post human halves.
+    fn game_init_rva_194060_pre_and_post_human_reset_all_runtime_fields() {
+        let mut human = HumanState::construct(human_seed());
+        let mut player = PlayerState::construct(0xd7, &mut human);
+        assert!(!player.holds_game_init_state());
+
+        player.runtime.primary_controls = 0;
+        player.runtime.turn_last = 1.5;
+        player.runtime.turn_idle = 2.5;
+        player.runtime.turn_pending = 3.5;
+        player.runtime.always_run = false;
+        player.runtime.horn = true;
+        player.recoil = 0.75;
+        player.aim_time = 2500;
+        player.controls_locked = true;
+        player.car_damage_time = 3000;
+        player.damage_car = Some(42);
+        player.runtime.side_step_state = 2;
+        player.runtime.side_step_time = 99;
+        player.shown_weapon = 9;
+        player.runtime.car_free_look = true;
+        player.runtime.manual_gearing = true;
+        player.runtime.use_timer = 12;
+        player.fade_alpha = 0.25;
+        player.runtime.alpha_objects.push(FrameKey(77));
+        player.runtime.horn_sound = Some(SoundKey::for_test(
+            FrameKey(88),
+            FrameReferenceId::from_existing(88),
+        ));
+        player.horn_sound = Some(88);
+        player.runtime.horn_time = 400;
+
+        player.apply_game_init_pre_human(Some(FrameKey(10)));
+        assert!(player.holds_game_init_state());
+        assert!(player.runtime.game_init_entered);
+        assert_eq!(player.runtime.primary_controls, 0xffff);
+        assert_eq!(player.runtime.turn_last, 0.0);
+        assert_eq!(player.runtime.turn_idle, 0.0);
+        assert_eq!(player.runtime.turn_pending, 0.0);
+        assert!(player.runtime.always_run);
+        assert!(!player.runtime.horn);
+        assert_eq!(player.recoil(), 0.0);
+        assert_eq!(player.aim_time(), 0);
+        assert!(!player.controls_locked());
+        assert_eq!(player.car_damage_time, -1);
+        assert_eq!(player.damage_car, None);
+        assert_eq!(player.runtime.side_step_state, 0);
+        assert_eq!(player.runtime.side_step_time, 0);
+        assert_eq!(player.shown_weapon, -1);
+        assert!(!player.runtime.car_free_look);
+        assert!(!player.runtime.manual_gearing);
+        assert_eq!(player.runtime.use_timer, 536);
+        assert_eq!(player.fade_alpha(), 1.0);
+        assert_eq!(player.runtime.alpha_base, Some(FrameKey(10)));
+        assert!(player.runtime.alpha_objects.is_empty());
+
+        player.apply_game_init_post_human_with_human(&mut human);
+        assert_eq!(player.runtime.horn_sound, None);
+        assert_eq!(player.horn_sound, None);
+        assert_eq!(player.runtime.horn_time, 0);
+        assert!(human.inventory().messages());
+        assert!(human.idle_anims());
+    }
+
+    #[test]
+    // GAME 0x595cb0 AddAlphaObject & 0x595d70 DelAlphaObject.
+    fn alpha_objects_deduplicate_report_fade_and_swap_remove() {
+        let mut human = HumanState::construct(human_seed());
+        let mut player = PlayerState::construct(0xd7, &mut human);
+        assert!(!player.add_alpha_object(FrameKey(1)));
+        assert!(!player.add_alpha_object(FrameKey(2)));
+        assert!(!player.add_alpha_object(FrameKey(3)));
+        assert!(!player.add_alpha_object(FrameKey(2)));
+        assert_eq!(
+            player.runtime.alpha_objects,
+            vec![FrameKey(1), FrameKey(2), FrameKey(3)]
+        );
+
+        player.fade_alpha = 0.5;
+        assert!(player.add_alpha_object(FrameKey(4)));
+        assert_eq!(
+            player.runtime.alpha_objects,
+            vec![FrameKey(1), FrameKey(2), FrameKey(3), FrameKey(4)]
+        );
+
+        assert!(player.del_alpha_object(FrameKey(2)));
+        // Native cbDelAlpha swaps with back element (FrameKey(4)) and pops.
+        assert_eq!(
+            player.runtime.alpha_objects,
+            vec![FrameKey(1), FrameKey(4), FrameKey(3)]
+        );
+        assert!(!player.del_alpha_object(FrameKey(99)));
+    }
+
+    #[test]
+    // GAME 0x5952f0 C_player::IndicatorSetAimed.
+    fn indicator_set_aimed_rva_1952f0_matches_all_weapon_and_car_gates() {
+        use crate::human_actor::{WEAPON_KIND_PISTOL, WEAPON_KIND_SMG};
+        use crate::indicators::INDF_PLAYER;
+
+        // Fists clear both AMMO and CROSSHAIR, preserving other flags.
+        let mut flags = INDF_PLAYER | INDF_AMMO | INDF_CROSSHAIR;
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_FISTS,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_PLAYER);
+
+        // Pistol on foot sets both CROSSHAIR and AMMO.
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_PISTOL,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_PLAYER | INDF_CROSSHAIR | INDF_AMMO);
+
+        // Sniper camera removes CROSSHAIR but keeps AMMO.
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_PISTOL,
+                camera_is_sniper: true,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_PLAYER | INDF_AMMO);
+
+        // Carrying a box or dead body removes CROSSHAIR but keeps AMMO.
+        flags = INDF_CROSSHAIR;
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_SMG,
+                carrying_box: true,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_AMMO);
+
+        // Seated inside a car (seat != -1): leaves CROSSHAIR untouched, sets AMMO.
+        flags = 0;
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_PISTOL,
+                car_is_car: true,
+                seat: 0,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_AMMO);
+
+        // Truck back (car_is_car && seat == -1): sets both CROSSHAIR and AMMO.
+        flags = 0;
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_PISTOL,
+                car_is_car: true,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, INDF_CROSSHAIR | INDF_AMMO);
+
+        // Thrown weapons clear both AMMO and CROSSHAIR.
+        PlayerState::indicator_set_aimed(
+            &mut flags,
+            IndicatorAimedContext {
+                weapon_kind: WEAPON_KIND_THROWN,
+                seat: HUMAN_SEAT_NONE,
+                ..IndicatorAimedContext::default()
+            },
+        );
+        assert_eq!(flags, 0);
+    }
+
+    #[test]
+    // GAME 0x595440 C_player::SetSniperMode(false).
+    fn set_sniper_mode_off_rva_195440_clears_only_when_camera_is_sniper() {
+        let mut human = HumanState::construct(human_seed());
+        human.set_sniper_mode(true);
+
+        // Non-sniper camera leaves human.sniper_mode untouched.
+        assert_eq!(
+            PlayerState::set_sniper_mode_off(&mut human, false, true, false),
+            None
+        );
+        assert!(human.sniper_mode());
+
+        // Sniper camera with outside view turns frame visible.
+        assert_eq!(
+            PlayerState::set_sniper_mode_off(&mut human, true, true, false),
+            Some(SniperModeOffEffects {
+                restore_w_buffer: true,
+                disable_camera_sniper_mode: true,
+                frame_visible: Some(true),
+            })
+        );
+        assert!(!human.sniper_mode());
+
+        // Inside view hides frame; absent frame yields None.
+        human.set_sniper_mode(true);
+        assert_eq!(
+            PlayerState::set_sniper_mode_off(&mut human, true, true, true),
+            Some(SniperModeOffEffects {
+                restore_w_buffer: true,
+                disable_camera_sniper_mode: true,
+                frame_visible: Some(false),
+            })
+        );
+        assert_eq!(
+            PlayerState::set_sniper_mode_off(&mut human, true, false, false),
+            Some(SniperModeOffEffects {
+                restore_w_buffer: true,
+                disable_camera_sniper_mode: true,
+                frame_visible: None,
+            })
         );
     }
 }

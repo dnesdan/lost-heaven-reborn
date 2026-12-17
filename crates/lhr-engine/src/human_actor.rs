@@ -47,19 +47,28 @@
 //! unsupported stubs (frame/collision/sound/device owners DEFERRED).
 #![forbid(unsafe_code)]
 
+use crate::animation_controller::PoseId;
+use crate::frame_sound::SoundKey;
+use crate::frame_transform::FrameKey;
+use crate::game_collision::DynamicCollisionObject;
 use crate::mission_options::OPTION_HIGH;
+use crate::model_loading::ModelKey;
 use crate::original_program::ProgramReader;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 
 #[path = "human_actor_game_init.rs"]
 mod game_init;
 pub use game_init::{
-    game_init_through_lower_collision_setup, game_init_through_pose_setup, HumanAnimationPlayback,
-    HumanCarriedFrame, HumanCollisionFrameSlots, HumanDynCollsSetupBackend,
-    HumanDynCollsStorageError, HumanDynamicCollision, HumanDynamicCollisionHandle,
-    HumanDynamicCollisionSlots, HumanDynamicCollisions, HumanGameInitBackend,
-    HumanGameInitBoundary, HumanGameInitError, HumanGameInitFields, HumanGameInitStage,
-    HumanGameInitStatus, HumanGameInitValue, HumanNullReference,
+    change_weapon_model, create_dyn_colls, erase_dyn_colls,
+    game_init_through_lower_collision_setup, game_init_through_pose_setup, pose_validate,
+    pose_validate_blend, ChangeWeaponModelBackend, ChangeWeaponModelContext,
+    ChangeWeaponModelReport, HumanAnimationPlayback, HumanCarriedFrame, HumanCollisionFrameSlots,
+    HumanDynCollsSetupBackend, HumanDynCollsStorageError, HumanDynamicCollision,
+    HumanDynamicCollisionHandle, HumanDynamicCollisionSlots, HumanDynamicCollisions,
+    HumanGameInitBackend, HumanGameInitBoundary, HumanGameInitError, HumanGameInitFields,
+    HumanGameInitReport, HumanGameInitStage, HumanGameInitStatus, HumanGameInitValue,
+    HumanNullReference, HumanPoseValidateBackend, HumanWeaponItemSpec, HUMAN_LOWER_COLL_RADIUS,
+    HUMAN_UPPER_COLL_RADIUS, POSE_VALIDATE_TICK_MS,
 };
 
 /// The machine constructor leaves its middle DWORD untouched. This explicit
@@ -131,6 +140,15 @@ impl HumanInventoryItem {
     /// ushort id at +0x0; stored widened, the low 16 bits carry the value).
     pub fn item_id(&self) -> u16 {
         self.bits[0] as u16
+    }
+    /// Magazine-out latch (mafia-re c894500 game/actors/g_inventory.h:17:
+    /// ushort clip_out at +0x2, stored in the high 16 bits of word 0).
+    pub fn clip_out(&self) -> u16 {
+        (self.bits[0] >> 16) as u16
+    }
+    /// Set the magazine-out latch at +0x2 without modifying the item id.
+    pub fn set_clip_out(&mut self, clip_out: u16) {
+        self.bits[0] = (self.bits[0] & 0xffff) | (u32::from(clip_out) << 16);
     }
     /// Loaded ammunition (mafia-re 113b5b6 game/actors/g_inventory.h:22:
     /// int ammo_loaded at +0x4).
@@ -212,6 +230,67 @@ impl HumanInventory {
         self.last_parameters = [0; 4];
         self.items.clear();
         self.cycle_flag = 0;
+        self.right_hand = HumanInventoryItem::construct();
+        self.big_weapon = HumanInventoryItem::construct();
+        self.pockets = [HumanInventoryItem::construct(); INVENTORY_POCKETS];
+    }
+    /// GAME 0x47b020 (RVA 0x7b020) `G_Inventory::Clear` (mafia-re c894500
+    /// `game/actors/g_inventory.h:172-185`): reset all inventory slots,
+    /// `can_have_big_weapon = 1`, `in_car = 0`, `num_items = 0`,
+    /// `cycle_id = 0xffffff`, `messages = false`, and clear the cycle vector.
+    pub fn reset_for_game_init(&mut self) {
+        self.reset();
+    }
+    /// GAME 0x609920 (RVA 0x209920) `G_Inventory::SetCanHaveBigWeapon(true, NULL)`
+    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1842-1851`): allow carrying a
+    /// big weapon (`can_have_big_weapon = 1`; the `true` path never drops).
+    pub fn set_can_have_big_weapon_true(&mut self) {
+        self.cycle_state = 1;
+    }
+    /// Whether `can_have_big_weapon` (+0x0) is enabled.
+    pub fn can_have_big_weapon(&self) -> bool {
+        self.cycle_state != 0
+    }
+    /// GAME 0x607b80 (RVA 0x207b80) `G_Inventory::GetWeaponInRightHand`
+    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1271-1276`): returns the
+    /// `gameItemTable` index for `right_hand.id` when `< num_game_items`,
+    /// otherwise `0` (`&gameItemTable[0]`).
+    pub fn get_weapon_in_right_hand(&self, num_game_items: usize) -> usize {
+        let id = usize::from(self.right_hand.item_id());
+        if id < num_game_items {
+            id
+        } else {
+            0
+        }
+    }
+    /// GAME 0x607bb0 (RVA 0x207bb0) `G_Inventory::GetWeaponInLeftHand`
+    /// (mafia-re c894500 `game/ui/g_loadsave.cpp:1279-1282`): always returns
+    /// `0` (`&gameItemTable[0]`).
+    pub fn get_weapon_in_left_hand(&self) -> usize {
+        0
+    }
+    /// GAME 0x609d20 (RVA 0x209d20) `G_Inventory::GetAmmo` (mafia-re c894500
+    /// `game/ui/g_loadsave.cpp:1898-1911`): returns `(loaded, spare)` for the
+    /// right-hand weapon, or `(0, 0)` when `right_hand.id == 0`.
+    pub fn get_ammo(&self) -> (u32, i32) {
+        if self.right_hand.item_id() == 0 {
+            (0, 0)
+        } else {
+            (
+                self.right_hand.ammo_loaded() as u32,
+                self.right_hand.ammo_spare(),
+            )
+        }
+    }
+    /// `G_Inventory::SetMessages(bool)` (mafia-re c894500
+    /// `game/actors/g_inventory.h:225-228`, byte +0xe0): enable/disable
+    /// HUD inventory console messages (enabled by `C_player::GameInit`).
+    pub fn set_messages(&mut self, enabled: bool) {
+        self.cycle_flag = u8::from(enabled);
+    }
+    /// Whether inventory console messages (+0xe0) are enabled.
+    pub fn messages(&self) -> bool {
+        self.cycle_flag != 0
     }
     pub fn allocator_tag(&self) -> u8 {
         self.allocator_tag
@@ -756,6 +835,247 @@ pub const HUMAN_ACTION_JUMP: i32 = 11;
 /// the Movement and car-function writers of the remaining HUMAN_ACTION_*
 /// values stay DEFERRED.
 pub const HUMAN_ACTION_CAR: i32 = 9;
+/// Original stealing-car action value (mafia-re c894500
+/// `game/actors/C_human.h:152 HUMAN_ACTION_STEAL`).
+pub const HUMAN_ACTION_STEAL: i32 = 10;
+/// `C_human::human_flags` bit 0 (mafia-re c894500 `game/actors/C_human.h:54`).
+pub const HUMANF_WALK_HALF: u32 = 0x1;
+/// `C_human::human_flags` bit 1 (mafia-re c894500 `game/actors/C_human.h:55`):
+/// set by `C_entity::GameInit` when the entity program handles
+/// `EVENT_HIT_FROM_PLAYER`.
+pub const HUMANF_EVENT_HIT_FROM_PLAYER: u32 = 0x2;
+/// `C_human::pose_flags` bit masks (mafia-re c894500 `game/actors/C_human.h:430-433`,
+/// verified at `Game.exe 0x57a560`).
+pub const HUMAN_POSEF_NEW: u32 = 0x1;
+pub const HUMAN_POSEF_AIMED: u32 = 0x2;
+pub const HUMAN_POSEF_NULL_ROTATE: u32 = 0x4;
+pub const HUMAN_POSEF_FORCE_RECORD: u32 = 0x8;
+/// `S_item_def::flags` scope bit (mafia-re c894500 `game/g_material.h:133`).
+pub const ITEMF_SCOPE: u32 = 0x4000;
+/// `gameItemTable` weapon ids referenced by `ChangeWeaponModel` (mafia-re
+/// c894500 `game/g_material.h:149-156`).
+pub const GAMEITEM_SW_MAGNUM: u16 = 7;
+pub const GAMEITEM_SAWED_OFF: u16 = 12;
+pub const GAMEITEM_SPRINGFIELD: u16 = 13;
+pub const GAMEITEM_MOSIN_NAGANT: u16 = 14;
+/// Sound table indices for pump/bolt weapons in `ChangeWeaponModel` (mafia-re
+/// c894500 `game/actors/C_human.h:67-68`).
+pub const SOUND_SHOTGUN_PUMP: u32 = 0xd7;
+pub const SOUND_RIFLE_BOLT: u32 = 0xbe;
+/// Hit-part ids for `C_ShotSkeleton` (`vzoroveKosti`, mafia-re c894500
+/// `game/actors/C_human.h:29-34`, verified against `Game.exe 0x637fd8`).
+pub const HIT_PART_HAND_R: u32 = 1;
+pub const HIT_PART_HAND_L: u32 = 2;
+pub const HIT_PART_LEG_R: u32 = 3;
+pub const HIT_PART_LEG_L: u32 = 4;
+pub const HIT_PART_BODY: u32 = 5;
+
+/// `C_ShotSkeleton` joint and bone counts (`g_shot.h:23, 37`).
+pub const SHOT_JOINT_COUNT: usize = 16;
+pub const SHOT_BONE_COUNT: usize = 10;
+
+/// Joint indices into `SHOT_JOINT_NAMES` / `ShotSkeleton::joints` (`g_shot.h:7-22`).
+pub const SHOT_JOINT_R_HAND: usize = 0;
+pub const SHOT_JOINT_R_ELBOW: usize = 1;
+pub const SHOT_JOINT_R_ARM: usize = 2;
+pub const SHOT_JOINT_R_FOOT: usize = 3;
+pub const SHOT_JOINT_R_SHIN: usize = 4;
+pub const SHOT_JOINT_R_THIGH: usize = 5;
+pub const SHOT_JOINT_L_HAND: usize = 6;
+pub const SHOT_JOINT_L_ELBOW: usize = 7;
+pub const SHOT_JOINT_L_ARM: usize = 8;
+pub const SHOT_JOINT_L_FOOT: usize = 9;
+pub const SHOT_JOINT_L_SHIN: usize = 10;
+pub const SHOT_JOINT_L_THIGH: usize = 11;
+pub const SHOT_JOINT_BASE: usize = 12;
+pub const SHOT_JOINT_BACK1: usize = 13;
+pub const SHOT_JOINT_BACK3: usize = 14;
+pub const SHOT_JOINT_NECK: usize = 15;
+
+/// Exact 16 `jointName` strings from `Game.exe 0x637f98` (mafia-re c894500
+/// `game/actors/g_shot.cpp:9-27`).
+pub const SHOT_JOINT_NAMES: [&str; SHOT_JOINT_COUNT] = [
+    "r_hand", "r_elbow", "r_arm", "r_foot", "r_shin", "r_thigh", "l_hand", "l_elbow", "l_arm",
+    "l_foot", "l_shin", "l_thigh", "base", "back1", "back3", "neck",
+];
+
+/// One `S_shot_bone` descriptor (`g_shot.h:27-34`, 0x18 bytes in `Game.exe`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShotBone {
+    pub joint0: usize,
+    pub joint1: usize,
+    pub start: f32,
+    pub end: f32,
+    pub radius: f32,
+    pub part: u32,
+}
+
+/// Exact 10 `vzoroveKosti` bone descriptors from `Game.exe 0x637fd8` (mafia-re
+/// c894500 `game/actors/g_shot.cpp:31-42`, IEEE-754 bits verified against
+/// pinned `Game.exe`).
+pub const SHOT_MODEL_BONES: [ShotBone; SHOT_BONE_COUNT] = [
+    ShotBone {
+        joint0: SHOT_JOINT_R_HAND,
+        joint1: SHOT_JOINT_R_ELBOW,
+        start: -0.5,
+        end: 1.2,
+        radius: 0.06,
+        part: HIT_PART_HAND_R,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_L_HAND,
+        joint1: SHOT_JOINT_L_ELBOW,
+        start: -0.5,
+        end: 1.2,
+        radius: 0.06,
+        part: HIT_PART_HAND_L,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_R_ELBOW,
+        joint1: SHOT_JOINT_R_ARM,
+        start: 0.0,
+        end: 1.3,
+        radius: 0.08,
+        part: HIT_PART_HAND_R,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_L_ELBOW,
+        joint1: SHOT_JOINT_L_ARM,
+        start: 0.0,
+        end: 1.3,
+        radius: 0.08,
+        part: HIT_PART_HAND_L,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_R_FOOT,
+        joint1: SHOT_JOINT_R_SHIN,
+        start: -0.3,
+        end: 1.1,
+        radius: 0.1,
+        part: HIT_PART_LEG_R,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_L_FOOT,
+        joint1: SHOT_JOINT_L_SHIN,
+        start: -0.3,
+        end: 1.1,
+        radius: 0.1,
+        part: HIT_PART_LEG_L,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_R_SHIN,
+        joint1: SHOT_JOINT_R_THIGH,
+        start: 0.1,
+        end: 1.2,
+        radius: 0.12,
+        part: HIT_PART_LEG_R,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_L_SHIN,
+        joint1: SHOT_JOINT_L_THIGH,
+        start: 0.1,
+        end: 1.2,
+        radius: 0.12,
+        part: HIT_PART_LEG_L,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_BACK1,
+        joint1: SHOT_JOINT_BACK3,
+        start: -0.5,
+        end: 1.2,
+        radius: 0.17,
+        part: HIT_PART_BODY,
+    },
+    ShotBone {
+        joint0: SHOT_JOINT_BACK3,
+        joint1: SHOT_JOINT_NECK,
+        start: 0.5,
+        end: 3.0,
+        radius: 0.12,
+        part: HIT_PART_HEAD,
+    },
+];
+
+/// `C_ShotSkeleton` (`g_shot.h:41-59`, `g_shot.cpp:45-52`, GAME `0x5d6f80`):
+/// 16 model joint frame handles plus the 10 `vzoroveKosti` hit-bone segments.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShotSkeleton {
+    pub joints: [Option<FrameKey>; SHOT_JOINT_COUNT],
+    pub bones: [ShotBone; SHOT_BONE_COUNT],
+}
+
+impl ShotSkeleton {
+    /// GAME `0x5d6f80` (RVA `0x1d6f80`) `C_ShotSkeleton::Init(I3D_frame *frm)`:
+    /// looks up each of the 16 `SHOT_JOINT_NAMES` via `find_child` (`ENUMF_ALL`)
+    /// and copies the 10 `SHOT_MODEL_BONES` descriptors. Returns how many joint
+    /// frames were found.
+    pub fn init(&mut self, mut find_child: impl FnMut(&str) -> Option<FrameKey>) -> usize {
+        let mut found = 0;
+        for (slot, name) in self.joints.iter_mut().zip(SHOT_JOINT_NAMES.iter()) {
+            *slot = find_child(name);
+            if slot.is_some() {
+                found += 1;
+            }
+        }
+        self.bones = SHOT_MODEL_BONES;
+        found
+    }
+
+    /// Clear all resolved joint handles (e.g. on `GameDone` or model unload).
+    pub fn clear(&mut self) {
+        self.joints = [None; SHOT_JOINT_COUNT];
+    }
+
+    /// Number of currently resolved joint frames.
+    pub fn resolved_joint_count(&self) -> usize {
+        self.joints.iter().filter(|j| j.is_some()).count()
+    }
+}
+
+/// Live session handles and runtime state established by `C_human::GameInit`
+/// (GAME `0x574bd0`, mafia-re `c894500` `game/actors/C_human.cpp:3188-3429`)
+/// and torn down by `C_human::GameDone` (GAME `0x5757c0`).
+#[derive(Debug, Default)]
+pub struct HumanGameInitRuntime {
+    pub game_init_entered: bool,
+    pub scene_detached: bool,
+    pub base_frame_key: Option<FrameKey>,
+    pub coll_objects: [Option<DynamicCollisionObject>; 2],
+    pub coll_frames: [Option<FrameKey>; 2],
+    pub colls_active: bool,
+    /// `[back1, back2, neck]` pose handles from `CreatePose` / `SetPose`.
+    pub poses: [Option<PoseId>; 3],
+    pub pose_back1_dir: [f32; 3],
+    pub pose_back2_dir: [f32; 3],
+    pub pose_neck_dir: [f32; 3],
+    pub pose_flags: u32,
+    pub step_sound: Option<SoundKey>,
+    pub weapon_sound: Option<SoundKey>,
+    pub reload_sound: Option<SoundKey>,
+    pub pump_sound: Option<SoundKey>,
+    pub voice: Option<SoundKey>,
+    pub notify_frame: Option<FrameKey>,
+    pub shadow_frame: Option<FrameKey>,
+    pub weapon_model: Option<ModelKey>,
+    pub weapon_model2: Option<ModelKey>,
+    pub right_hand: Option<FrameKey>,
+    pub left_hand: Option<FrameKey>,
+    pub left_hand_target: Option<FrameKey>,
+    pub right_hand_target: Option<FrameKey>,
+    pub cartridge_frame: Option<FrameKey>,
+    pub shot_frame: Option<FrameKey>,
+    pub strike_frames: [Option<FrameKey>; 4],
+    pub num_strike_frames: usize,
+    pub muzzle: i32,
+    pub shot_skeleton: ShotSkeleton,
+    pub cutscene_channel_0: bool,
+    pub cutscene_blending: bool,
+    pub cutscene_blend: f32,
+    pub tck_time: u32,
+    pub tck_on: bool,
+    pub ground_material: u8,
+    pub tilt: f32,
+}
 /// No-seat sentinel for the seat latch (descriptive working name: the
 /// upstream field name `seat` is itself a guess per mafia-re 113b5b6
 /// game/actors/C_human.h:718-719). Evidenced by the Intern_FromCar guard
@@ -1300,6 +1620,8 @@ pub struct HumanState {
     game_init_fields: HumanGameInitFields,
     game_init_status: HumanGameInitStatus,
     dynamic_collisions: HumanDynamicCollisions,
+    /// Live session handles and runtime state owned across `GameInit`..`GameDone`.
+    pub runtime: HumanGameInitRuntime,
     /// Script-visible car latch for HUMAN_GETOWNER (mafia-re 113b5b6
     /// game/actors/C_human.h:1120 GetCar GAME 0x47b7b0). Populated by the
     /// Intern_UseCar seat core and cleared by the Intern_FromCar placement
@@ -1698,6 +2020,7 @@ impl HumanState {
             game_init_fields: HumanGameInitFields::default(),
             game_init_status: HumanGameInitStatus::NotStarted,
             dynamic_collisions: HumanDynamicCollisions::default(),
+            runtime: HumanGameInitRuntime::default(),
             car: None,
             using_car: None,
             action_state: HUMAN_ACTION_STAND,
@@ -1808,6 +2131,57 @@ impl HumanState {
     }
     pub fn inventory(&self) -> &HumanInventory {
         &self.inventory
+    }
+    pub fn inventory_mut(&mut self) -> &mut HumanInventory {
+        &mut self.inventory
+    }
+    /// GAME `0x57a560` (RVA `0x17a560`) `C_human::PoseNullRotate` (mafia-re
+    /// `c894500` `game/actors/C_human.cpp:4735-4742`, verified against
+    /// `Game.exe 0x57a560`): resets the three pose direction vectors to
+    /// `[0.0, 0.0, 1.0]`, clears `look_frame`, sets `pose_moving = true`, and
+    /// updates `pose_flags = (pose_flags & !0x2) | 0x5`.
+    pub fn pose_null_rotate(&mut self) {
+        self.runtime.pose_back1_dir = [0.0, 0.0, 1.0];
+        self.runtime.pose_back2_dir = [0.0, 0.0, 1.0];
+        self.runtime.pose_neck_dir = [0.0, 0.0, 1.0];
+        self.look_frame = None;
+        self.game_init_fields.pose_moving = Some(true);
+        self.runtime.pose_flags = (self.runtime.pose_flags & !HUMAN_POSEF_AIMED)
+            | (HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW);
+    }
+    /// Whether this human holds any live `GameInit` runtime handle or latch
+    /// that `GameDone` must release before the actor is destroyed.
+    pub fn holds_game_init_state(&self) -> bool {
+        let r = &self.runtime;
+        r.game_init_entered
+            || r.scene_detached
+            || r.base_frame_key.is_some()
+            || r.coll_objects.iter().any(Option::is_some)
+            || r.coll_frames.iter().any(Option::is_some)
+            || r.colls_active
+            || r.poses.iter().any(Option::is_some)
+            || r.step_sound.is_some()
+            || r.weapon_sound.is_some()
+            || r.reload_sound.is_some()
+            || r.pump_sound.is_some()
+            || r.voice.is_some()
+            || r.notify_frame.is_some()
+            || r.shadow_frame.is_some()
+            || r.weapon_model.is_some()
+            || r.weapon_model2.is_some()
+            || r.right_hand.is_some()
+            || r.left_hand.is_some()
+            || r.left_hand_target.is_some()
+            || r.right_hand_target.is_some()
+            || r.cartridge_frame.is_some()
+            || r.shot_frame.is_some()
+            || r.strike_frames.iter().any(Option::is_some)
+            || r.shot_skeleton.joints.iter().any(Option::is_some)
+    }
+    /// Set bit(s) in `C_human::human_flags` (e.g. `HUMANF_EVENT_HIT_FROM_PLAYER`).
+    pub fn set_human_flag(&mut self, flag: u32) {
+        let current = self.game_init_fields.human_flags.unwrap_or(0);
+        self.game_init_fields.human_flags = Some(current | flag);
     }
     pub fn previous_animation_code(&self) -> u32 {
         self.previous_animation_code
@@ -10783,5 +11157,158 @@ mod ai_loc_blob_rva_tests {
             push_out_of_walls_unsupported(),
             Err(WallPushError::Unsupported { entry: 0x58c4f0 })
         );
+    }
+
+    #[test]
+    // GAME 0x5d6f80 C_ShotSkeleton::Init, 0x637f98 jointName, 0x637fd8 vzoroveKosti.
+    fn shot_skeleton_init_rva_1d6f80_resolves_16_joints_and_copies_10_bones() {
+        assert_eq!(
+            SHOT_JOINT_NAMES,
+            [
+                "r_hand", "r_elbow", "r_arm", "r_foot", "r_shin", "r_thigh", "l_hand", "l_elbow",
+                "l_arm", "l_foot", "l_shin", "l_thigh", "base", "back1", "back3", "neck",
+            ]
+        );
+        // Verify exact IEEE-754 float bits from Game.exe 0x637fd8.
+        let expected_bits: [(usize, usize, u32, u32, u32, u32); SHOT_BONE_COUNT] = [
+            (0, 1, 0xbf00_0000, 0x3f99_999a, 0x3d75_c28f, HIT_PART_HAND_R),
+            (6, 7, 0xbf00_0000, 0x3f99_999a, 0x3d75_c28f, HIT_PART_HAND_L),
+            (1, 2, 0x0000_0000, 0x3fa6_6666, 0x3da3_d70a, HIT_PART_HAND_R),
+            (7, 8, 0x0000_0000, 0x3fa6_6666, 0x3da3_d70a, HIT_PART_HAND_L),
+            (3, 4, 0xbe99_999a, 0x3f8c_cccd, 0x3dcc_cccd, HIT_PART_LEG_R),
+            (9, 10, 0xbe99_999a, 0x3f8c_cccd, 0x3dcc_cccd, HIT_PART_LEG_L),
+            (4, 5, 0x3dcc_cccd, 0x3f99_999a, 0x3df5_c28f, HIT_PART_LEG_R),
+            (
+                10,
+                11,
+                0x3dcc_cccd,
+                0x3f99_999a,
+                0x3df5_c28f,
+                HIT_PART_LEG_L,
+            ),
+            (13, 14, 0xbf00_0000, 0x3f99_999a, 0x3e2e_147b, HIT_PART_BODY),
+            (14, 15, 0x3f00_0000, 0x4040_0000, 0x3df5_c28f, HIT_PART_HEAD),
+        ];
+        for (bone, &(j0, j1, sb, eb, rb, part)) in SHOT_MODEL_BONES.iter().zip(expected_bits.iter())
+        {
+            assert_eq!(bone.joint0, j0);
+            assert_eq!(bone.joint1, j1);
+            assert_eq!(bone.start.to_bits(), sb);
+            assert_eq!(bone.end.to_bits(), eb);
+            assert_eq!(bone.radius.to_bits(), rb);
+            assert_eq!(bone.part, part);
+        }
+
+        let mut skel = ShotSkeleton::default();
+        assert_eq!(skel.resolved_joint_count(), 0);
+        let mut queried = Vec::new();
+        let found = skel.init(|name| {
+            let idx = queried.len() as u32;
+            queried.push(name.to_string());
+            if name == "back3" {
+                None
+            } else {
+                Some(FrameKey(100 + idx))
+            }
+        });
+        assert_eq!(queried.len(), SHOT_JOINT_COUNT);
+        assert_eq!(found, 15);
+        assert_eq!(skel.resolved_joint_count(), 15);
+        assert_eq!(skel.joints[SHOT_JOINT_R_HAND], Some(FrameKey(100)));
+        assert_eq!(skel.joints[SHOT_JOINT_BACK3], None);
+        assert_eq!(skel.joints[SHOT_JOINT_NECK], Some(FrameKey(115)));
+        assert_eq!(skel.bones, SHOT_MODEL_BONES);
+
+        skel.clear();
+        assert_eq!(skel.resolved_joint_count(), 0);
+    }
+
+    #[test]
+    // GAME 0x47b020 Clear, 0x609920 SetCanHaveBigWeapon, 0x607b80/0x607bb0
+    // GetWeaponInRight/LeftHand, 0x609d20 GetAmmo, SetMessages.
+    fn human_inventory_game_init_methods_match_native_addresses() {
+        let mut inv = HumanInventory::construct(HumanInventorySeed {
+            allocator_tag: 0x3a,
+        });
+        assert!(inv.can_have_big_weapon());
+        assert!(!inv.messages());
+        assert_eq!(inv.get_ammo(), (0, 0));
+        assert_eq!(inv.get_weapon_in_right_hand(35), 0);
+        assert_eq!(inv.get_weapon_in_left_hand(), 0);
+
+        let mut colt = HumanInventoryItem::from_weapon_parts(9, 7, 28);
+        colt.set_clip_out(1);
+        assert_eq!(colt.item_id(), 9);
+        assert_eq!(colt.clip_out(), 1);
+        inv.set_right_hand(colt);
+        inv.set_messages(true);
+        assert!(inv.messages());
+        assert_eq!(inv.get_ammo(), (7, 28));
+        assert_eq!(inv.get_weapon_in_right_hand(35), 9);
+        assert_eq!(inv.get_weapon_in_right_hand(5), 0);
+        assert_eq!(inv.get_weapon_in_left_hand(), 0);
+
+        inv.cycle_state = 0;
+        assert!(!inv.can_have_big_weapon());
+        inv.set_can_have_big_weapon_true();
+        assert!(inv.can_have_big_weapon());
+        assert_eq!(inv.cycle_state(), 1);
+
+        inv.push_weapon(colt);
+        inv.reset_for_game_init();
+        assert!(inv.items().is_empty());
+        assert_eq!(inv.right_hand().item_id(), 0);
+        assert_eq!(inv.get_ammo(), (0, 0));
+        assert!(!inv.messages());
+        assert_eq!(inv.cycle_state(), 1);
+        assert_eq!(inv.cycle_mask(), 0x00ff_ffff);
+    }
+
+    #[test]
+    // GAME 0x57a560 C_human::PoseNullRotate & holds_game_init_state.
+    fn pose_null_rotate_and_holds_game_init_state_match_native() {
+        let seed = HumanSeed {
+            allocator_tag: 0x11,
+            animation_machine: HumanAnimationMachineSeed { untouched_word: 0 },
+            previous_animation_code: 0,
+            requested_animation_code: 0,
+            human_type_mask: 0,
+            current_properties: HumanProperties::from_record([0; 64]),
+            target_e: None,
+            target_n: None,
+            base_frame: None,
+            auxiliary: std::array::from_fn(|_| HumanAuxiliarySeed {
+                untouched_word: 0,
+                padding: [0; 3],
+                untouched_tail: [0; 16],
+            }),
+        };
+        let mut human = HumanState::construct(seed);
+        assert!(!human.holds_game_init_state());
+
+        human.set_look_frame(Some(FrameReferenceId::from_existing(7)));
+        human.runtime.pose_back1_dir = [1.0, 0.0, 0.0];
+        human.runtime.pose_back2_dir = [0.0, 1.0, 0.0];
+        human.runtime.pose_neck_dir = [-1.0, 0.0, 0.0];
+        human.runtime.pose_flags = HUMAN_POSEF_AIMED | HUMAN_POSEF_FORCE_RECORD;
+
+        human.pose_null_rotate();
+        assert_eq!(human.runtime.pose_back1_dir, [0.0, 0.0, 1.0]);
+        assert_eq!(human.runtime.pose_back2_dir, [0.0, 0.0, 1.0]);
+        assert_eq!(human.runtime.pose_neck_dir, [0.0, 0.0, 1.0]);
+        assert_eq!(human.look_frame(), None);
+        assert_eq!(human.game_init_fields().pose_moving, Some(true));
+        assert_eq!(
+            human.runtime.pose_flags,
+            HUMAN_POSEF_FORCE_RECORD | HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW
+        );
+
+        human.runtime.game_init_entered = true;
+        assert!(human.holds_game_init_state());
+        human.runtime.game_init_entered = false;
+        human.runtime.poses[0] = Some(PoseId(3));
+        assert!(human.holds_game_init_state());
+        human.runtime.poses[0] = None;
+        assert!(!human.holds_game_init_state());
     }
 }

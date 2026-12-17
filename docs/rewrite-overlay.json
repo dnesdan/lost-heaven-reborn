@@ -8382,10 +8382,10 @@
       "binary": "Game.exe",
       "rva": "0x174bd0",
       "va": "0x574bd0",
-      "name": "C_human::GameInit (prefix slice)",
-      "symbol": "lhr_engine::human_actor::HumanState::apply_game_init_prefix",
+      "name": "C_human::GameInit",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::human_game_init_in_session",
       "tier": "contract",
-      "evidence": "mafia-re 113b5b6 game/actors/C_human.cpp:3174-3176 (car = NULL; using_car = NULL; action_state = HUMAN_ACTION_STAND) + :3180 (memcpy(properties, max_properties, sizeof(properties))) + game/actors/C_human.h:137 (HUMAN_ACTION_STAND 1) + :707-713 (0x9c C_car *using_car, name ours per upstream comment) + :824-826 (0x40c int action_state, name ours) + S_human_savegame 0x6d ushort packing; Game.exe SHA256 08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27 base 0x400000; contract tier: upstream source plus authored Rust tests in human_actor.rs (prefix-defaults and dirty-restore vectors); SCOPE: prefix slice only, the :3162-3407 remainder (orig_model, C_actor::GameInit prefix, base_frame lookup, DebustizeFrame/NoShadowFrame, vehicle_action, anim_machine.Init, anim/velocity/combat/move/shot words, poses, sound frames, shadow, weapons, inventory, ground snap, loc/blob/cutscene words) plus AI/Update DEFERRED; authored tests not executed (cargo unavailable); executed green by orchestrator: `cargo test -p lhr-engine --lib human_actor` 11 passed (base 42b7d07 + uncommitted)"
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x574bd0): base GameInit, pose setup/validate, CreateDynColls, 5 sound frames, ShotSkeleton::Init, shadow/lightness registration, weapon models/hand targets, ChangeWeaponModel, ground TestLineV. Wired into ActorsGameInit and verified on real MISE01/Freeride data with zero leaks. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12834,10 +12834,9 @@
       "rva": "0x17a5f0",
       "va": "0x57a5f0",
       "name": "C_human::PoseValidate",
-      "symbol": "lhr_engine::human_actor::pose_validate_unsupported",
+      "symbol": "lhr_engine::human_actor::pose_validate",
       "tier": "contract",
-      "evidence": "STUB: frame owner deferred (GAME 0x57a5f0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x57a5f0): updates pose blend weights (1.0/0.0) across pose handles and ticks the model animation by 1 ms. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13569,20 +13568,18 @@
       "rva": "0x1b5450",
       "va": "0x5b5450",
       "name": "C_game::LightnessAdd",
-      "symbol": "lhr_engine::game_housekeeping::lightness_add",
+      "symbol": "lhr_engine::game_housekeeping::lightness_add_live",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Lightness add (GAME 0x5b5450). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp (GAME 0x5b5450): registers actor/frame into live game_lists.lightness with flags and offset for C_human and C_car GameInit. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1b56f0",
       "va": "0x5b56f0",
       "name": "C_game::LightnessDel",
-      "symbol": "lhr_engine::game_housekeeping::lightness_del",
+      "symbol": "lhr_engine::game_housekeeping::lightness_del_live",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Lightness del (GAME 0x5b56f0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp (GAME 0x5b56f0): unregisters actor/frame from live game_lists.lightness during C_human and C_car GameDone. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13689,10 +13686,9 @@
       "rva": "0x0b54a0",
       "va": "0x4b54a0",
       "name": "C_traffic_car::GameInit",
-      "symbol": "lhr_engine::game_housekeeping::traffic_car_game_init",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::traffic_car_game_init_in_session",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car GameInit (GAME 0x4b54a0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp (GAME 0x4b54a0): computes PC24 weighted pool plan, resolves valid car colors, spawns pooled C_car actors with AiDriver and seated drivers/passengers, clears road crossing lane counts, registers bridge crossings and Corle auto indices. Verified on real MISE01 (11 traffic cars) and Freeride (28 traffic cars) with zero leaks. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -15417,21 +15413,19 @@
       "binary": "Game.exe",
       "rva": "0x1ad2a0",
       "va": "0x5ad2a0",
-      "name": "C_game::AddFrameForShadow STUB",
-      "symbol": "lhr_engine::game_housekeeping::add_frame_for_shadow",
+      "name": "C_game::AddFrameForShadow",
+      "symbol": "lhr_engine::game_housekeeping::add_frame_for_shadow_live",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: owners deferred (GAME 0x5ad2a0).",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp (GAME 0x5ad2a0): creates an unlinked disabled (on = false) shadow model entry in game_lists live shadow items from shadow_temp via ShadowFrameOwners (duplication/linking runs in SetFrameForShadow). Replaces previous STUB entry. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1ad7c0",
       "va": "0x5ad7c0",
-      "name": "C_game::DelFrameForShadow STUB",
-      "symbol": "lhr_engine::game_housekeeping::del_frame_for_shadow",
+      "name": "C_game::DelFrameForShadow",
+      "symbol": "lhr_engine::game_housekeeping::del_frame_for_shadow_live",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: owners deferred (GAME 0x5ad7c0).",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp (GAME 0x5ad7c0): removes matching frame from shadow_items and unlinks/closes/releases its shadow model via ShadowFrameOwners. Replaces previous STUB entry. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -15458,20 +15452,18 @@
       "rva": "0x175ca0",
       "va": "0x575ca0",
       "name": "C_human::CreateDynColls",
-      "symbol": "lhr_engine::human_actor::HumanState::create_dyn_colls_unsupported",
+      "symbol": "lhr_engine::human_actor::create_dyn_colls",
       "tier": "contract",
-      "evidence": "REA ev_055f91c523 (entry bytes decode as code, Game.exe 08398317). STUB: explicit Unsupported (frame/collision/mission/model/anim owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x575ca0): creates lower/upper human dynamic sphere colliders and DynInserts them into session gifCollision. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x175ed0",
       "va": "0x575ed0",
       "name": "C_human::EraseDynColls",
-      "symbol": "lhr_engine::human_actor::HumanState::erase_dyn_colls_unsupported",
+      "symbol": "lhr_engine::human_actor::erase_dyn_colls",
       "tier": "contract",
-      "evidence": "REA ev_13c83a4719 (entry bytes decode as code, Game.exe 08398317). STUB: explicit Unsupported (frame/collision/mission/model/anim owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x575ed0): DynErases both human dynamic sphere colliders from session gifCollision and clears coll_objects slots. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -15508,10 +15500,9 @@
       "rva": "0x17ec20",
       "va": "0x57ec20",
       "name": "C_human::ChangeWeaponModel",
-      "symbol": "lhr_engine::human_actor::HumanState::change_weapon_model_unsupported",
+      "symbol": "lhr_engine::human_actor::change_weapon_model",
       "tier": "contract",
-      "evidence": "REA ev_7ae08a9c7a (entry bytes decode as code, Game.exe 08398317). STUB: explicit Unsupported (frame/collision/mission/model/anim owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x57ec20): loads/attaches weapon_model/weapon_model2 to hand frames and target frames, sets muzzle/zaver children, updates sounds and player alpha objects. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -15678,10 +15669,9 @@
       "rva": "0x29580",
       "va": "0x429580",
       "name": "C_car::SetEnterProtect",
-      "symbol": "lhr_engine::vehicle_small_accessors::car_set_enter_protect_unsupported",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::car_set_enter_protect_in_session",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_car.cpp (GAME 0x429580): updates enter_protect_flag and removes/restores seat UsingObjectId::CarSeat entries in session C_using_object. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16248,10 +16238,9 @@
       "rva": "0xce960",
       "va": "0x4ce960",
       "name": "C_Vehicle::CalmVehicle",
-      "symbol": "lhr_engine::vehicle_small_accessors::vehicle_calm_vehicle_unsupported",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::calm_vehicle_in_session",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. C_game::Init's ActorsGameInit would reach it for each ACTOR_CAR (call at 0x5a1bf6, this = actor + 0x70); it is unreached while car GameInit is unowned, and the step's host check refuses any ACTOR_CAR before an effect.",
-      "stub": true
+      "evidence": "Ported from Game.exe 0x4ce960-0x4ceb25 (mafia-re c894500 game/vehicles/C_Vehicle.cpp:5086-5113): saves detail/vehicle flags, installs VEHDETAIL_WHEEL_RAYS|VEHDETAIL_AXLES and VEHF_AWAKE, runs 83ms settling ticks against live gifCollision wheel rays until VEHF_AT_REST or budget expires, restores flags, updates, and zeroes angular/linear velocity and speed. Wired into ActorsGameInit after each ACTOR_CAR GameInit. Replaces previous *_unsupported stub. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17623,7 +17612,7 @@
       "name": "C_pumper::C_pumper",
       "symbol": "lhr_engine::actor_world::ActorWorld::construct_pumper",
       "tier": "contract",
-      "evidence": "Read on Game.exe 0x47c540-0x47c6d9 with llvm-objdump + mafia-re c894500 game/actors/C_pumper.cpp:28-73 (100%): base C_actor ctor (0x405d20), vtable 0x624990, type 25, and PumperState::construct (particle_timer and ground_timer {0, 200}, anims ctor 0x40e010 with actor/model NULL, wait_timer {0, 200} then Reset(0), walk_speed 2.0f / 0x40000000, unknown_74 0.5f / 0x3f000000, unknown_cc 0.0f, GetAnimIndex(ANIM_BREATH01A) 0x408760 ecx=1 over the session's _anim_index_ — 0 when initialized from ORIGINAL_ANIMATION_CATALOG, u32::MAX when null — stored into next_anim then anim, anim_once true, anim_use_track false, home_node_id 666, pump_node_id 667, dabing_id 301004, id 0, sound_ids [30, 0x79..=0x7d], sounds/frames/nodes/colls/car NULL, particles [-1; 3], pump_time 0, fuel_rate 0.0f, pumping false, dabing_channel 0, repeats 0). Pinned by constructor_rva_7c540_stores_the_binary_values, pumper_factory_constructs_exact_derived_bytes_and_kind and actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_no_effect. Contract tier: no differential run."
+      "evidence": "Read on Game.exe 0x47c540-0x47c6d9 with llvm-objdump + mafia-re c894500 game/actors/C_pumper.cpp:28-73 (100%): base C_actor ctor (0x405d20), vtable 0x624990, type 25, and PumperState::construct (particle_timer and ground_timer {0, 200}, anims ctor 0x40e010 with actor/model NULL, wait_timer {0, 200} then Reset(0), walk_speed 2.0f / 0x40000000, unknown_74 0.5f / 0x3f000000, unknown_cc 0.0f, GetAnimIndex(ANIM_BREATH01A) 0x408760 ecx=1 over the session's _anim_index_ \u2014 0 when initialized from ORIGINAL_ANIMATION_CATALOG, u32::MAX when null \u2014 stored into next_anim then anim, anim_once true, anim_use_track false, home_node_id 666, pump_node_id 667, dabing_id 301004, id 0, sound_ids [30, 0x79..=0x7d], sounds/frames/nodes/colls/car NULL, particles [-1; 3], pump_time 0, fuel_rate 0.0f, pumping false, dabing_channel 0, repeats 0). Pinned by constructor_rva_7c540_stores_the_binary_values, pumper_factory_constructs_exact_derived_bytes_and_kind and actors_game_init_refuses_pumpers_naming_their_first_unowned_dependency_with_no_effect. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -18366,6 +18355,150 @@
       "symbol": "lhr_engine::actor_world::ActorWorld::bridge_game_done",
       "tier": "contract",
       "evidence": "Read on Game.exe 0x56a600-0x56a6a5 with llvm-objdump (mafia-re c894500 game/actors/C_bridge.cpp:755-785): DynErase + delete nadparnik_coll, call C_actor::GameDone (0x4063e0), release sound and signal_sound, for index != 0 release parnik[0..2] model/leonardo/kate (host release_bridge_game_init_for_disposal additionally releases parnik[i].sound omitted by native GameDone), and set globalFirstBridge = true. Pinned by actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d6f80",
+      "va": "0x5d6f80",
+      "name": "S_ShotSkeleton::Init",
+      "symbol": "lhr_engine::human_actor::ShotSkeleton",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/actors/C_human.cpp (GAME 0x5d6f80): resolves 16 skeleton joints and builds 10 bone segments over ModelArena for C_human::GameInit. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107d30",
+      "va": "0x507d30",
+      "name": "C_entity::GameDone",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::entity_game_done_in_session",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/ai/jp_ai_entity.cpp (GAME 0x507d30): destroys AI substructures, calls C_human::GameDone, tears down embedded CProgram runtime, and removes UsingObjectId::Entity from session C_using_object. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x92e00",
+      "va": "0x492e00",
+      "name": "C_railway::Enumerate",
+      "symbol": "lhr_engine::railway_actor::enumerate",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp (GAME 0x492e00): enumerates railway and wagon dummies (preserving PC RDUMMY_ENTRY side-0 behavior at 0x49331c..0x4933d3), collecting doors, windows, seats, lights, entries, and dynamic dummy OBBs. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8f860",
+      "va": "0x48f860",
+      "name": "C_railway::Place",
+      "symbol": "lhr_engine::railway_actor::place",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp (GAME 0x48f860): places railway head and wagons along WEBF_RAIL web path nodes with spring-damped articulated orientation and position updates. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x97c90",
+      "va": "0x497c90",
+      "name": "C_railway::SetRLWState",
+      "symbol": "lhr_engine::railway_actor::set_rlw_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp (GAME 0x497c90): transitions railway operating state and updates door/sound state flags. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ad640",
+      "va": "0x5ad640",
+      "name": "C_game::SetFrameForShadow",
+      "symbol": "lhr_engine::game_housekeeping::set_frame_for_shadow_live",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp (GAME 0x5ad640): duplicates the selected shadow template onto the existing shadow item and links/enables it on the target frame via ShadowFrameOwners. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c4020",
+      "va": "0x5c4020",
+      "name": "g_collision::DynGetIn",
+      "symbol": "lhr_engine::game_collision::GameCollision::dyn_get_in",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/collision/g_c_glob.cpp:523-528 (GAME 0x5c4020): erases dynamic collision object from the grid and appends its key to the vehicle dynamic collision list. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c41d0",
+      "va": "0x5c41d0",
+      "name": "g_collision::DynGetOut",
+      "symbol": "lhr_engine::game_collision::GameCollision::dyn_get_out",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/collision/g_c_glob.cpp:532-543 (GAME 0x5c41d0): removes dynamic collision key from the vehicle dynamic collision list and re-inserts the object into the grid. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c97b0",
+      "va": "0x5c97b0",
+      "name": "g_collision::LineInVehicle",
+      "symbol": "lhr_engine::game_collision::GameCollision::line_in_vehicle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/collision/g_c_line.cpp (GAME 0x5c97b0): intersects ray against a single dynamic vehicle/railway OBB collider. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c9b80",
+      "va": "0x5c9b80",
+      "name": "g_collision::TestLineInVehicle",
+      "symbol": "lhr_engine::game_collision::GameCollision::test_line_in_vehicle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/collision/g_c_line.cpp (GAME 0x5c9b80): tests ray against a dynamic vehicle/railway collider returning nearest hit distance and point, used by C_railway passenger floor placement. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1fa780",
+      "va": "0x5fa780",
+      "name": "G_IndicatorsClass::RadarAddObject",
+      "symbol": "lhr_engine::indicators::IndicatorsState::radar_add_object",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp (GAME 0x5fa780): adds tracked radar blip object entry for non-metro railways and mission actors. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1fa990",
+      "va": "0x5fa990",
+      "name": "G_IndicatorsClass::RadarRemoveObject",
+      "symbol": "lhr_engine::indicators::IndicatorsState::radar_remove_object",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp (GAME 0x5fa990): removes tracked radar blip object entry on actor GameDone. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15b370",
+      "va": "0x55b370",
+      "name": "C_roads::GetNearNode",
+      "symbol": "lhr_engine::road_network::RoadNetwork::get_near_node",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/ai/road_web.cpp (GAME 0x55b370): binary-searches road network links/nodes (C_roads::nodes) to find the nearest road node for C_traffic_car::GameInit bridge registration. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x164890",
+      "va": "0x564890",
+      "name": "C_Debris::Init",
+      "symbol": "lhr_engine::debris::DebrisState::init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/VE_Debris.cpp (GAME 0x564890): initializes debris/flash pools and gravity vector. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1649d0",
+      "va": "0x5649d0",
+      "name": "C_Debris::Tick",
+      "symbol": "lhr_engine::debris::DebrisState::tick_in_arena",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/VE_Debris.cpp (GAME 0x5649d0): integrates debris gravity/position/roll with clamped dt, unlinks and releases expired frames in ModelArena, and advances flash trails. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x164920",
+      "va": "0x564920",
+      "name": "C_Debris::Done",
+      "symbol": "lhr_engine::debris::DebrisState::clear",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/vehicles/VE_Debris.cpp (GAME 0x564920): unlinks and releases all live debris frames and clears debris/flash pools. Contract tier: no differential run."
     }
   ],
   "vm": {

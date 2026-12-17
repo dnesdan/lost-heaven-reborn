@@ -1012,6 +1012,11 @@ pub struct GameInlineState {
     /// `sound_play_timer` (+0x304), an `S_timer` (mafia-re game/tools.h:17-22
     /// at pin fe7e746: `uint time`, `uint period`, constructed `0, 200`).
     sound_play_timer: SoundPlayTimer,
+    /// `semaphore_phase_x` (+0x19c) and `semaphore_phase_z` (+0x1a0; mafia-re
+    /// `c894500` `game/mission/game.h:482-483`): signed traffic-light phase
+    /// indices into [`SEMAPHORE_LIGHTS`] (`0..10`), default `0`.
+    semaphore_phase_x: i32,
+    semaphore_phase_z: i32,
 }
 
 /// `C_game::sound_play_timer`'s `S_timer`, the existing port shared with the
@@ -1554,6 +1559,7 @@ impl GameInlineState {
     /// Working name, no function credit for the fragment itself.
     pub fn init_lightness_clear(&mut self, lists: &mut GameInitLists) {
         lightness_clear(&mut lists.lightness);
+        lists.live_lightness.clear();
         self.lightness_next = 0;
         lists.invisible_actors.clear();
     }
@@ -2128,6 +2134,26 @@ impl GameInlineState {
         self.race6_result
     }
 
+    /// Reads `C_game::semaphore_phase_x` (+0x19c, default `0`).
+    pub fn semaphore_phase_x(&self) -> i32 {
+        self.semaphore_phase_x
+    }
+
+    /// Writes `C_game::semaphore_phase_x` (+0x19c).
+    pub fn set_semaphore_phase_x(&mut self, phase: i32) {
+        self.semaphore_phase_x = phase;
+    }
+
+    /// Reads `C_game::semaphore_phase_z` (+0x1a0, default `0`).
+    pub fn semaphore_phase_z(&self) -> i32 {
+        self.semaphore_phase_z
+    }
+
+    /// Writes `C_game::semaphore_phase_z` (+0x1a0).
+    pub fn set_semaphore_phase_z(&mut self, phase: i32) {
+        self.semaphore_phase_z = phase;
+    }
+
     /// Reads the staged mission objective ids.
     pub fn objectives(&self) -> &[u32] {
         &self.objectives
@@ -2502,6 +2528,378 @@ pub fn setup_shadow_select(
     }
 }
 
+/// Minimum spare shadow-name buffer size (`SHADOW_NAME_SIZE = 32`, mafia-re
+/// `c894500` `game/mission/game.h:699`).
+pub const SHADOW_NAME_SIZE: usize = 32;
+
+/// Full live record of `C_game::S_shadow_item` (mafia-re `c894500`
+/// `game/mission/game.h:230-239`), paired with the marker-only [`ShadowItem`]
+/// so existing `ShadowItem { dist }` test literals stay unbroken.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveShadowItem {
+    /// `+0x0`: owner frame casting the shadow.
+    pub frame: FrameKey,
+    /// `+0x4`: driver-created `I3D_shadow` frame (`FRAME_SHADOW`).
+    pub model: FrameKey,
+    /// `+0x8`: optional frame toggled off while the dynamic shadow is on.
+    pub replaced_frame: Option<FrameKey>,
+    /// `+0xc`: whether the dynamic shadow is currently linked/active on `frame`.
+    pub on: bool,
+    /// `+0x10`: optional custom shadow model basename (matched via `SetupShadow`),
+    /// or `None` to duplicate `shadow_temp[model_index]`.
+    pub name: Option<Vec<u8>>,
+    /// `+0x14`: index into `shadow_temp`.
+    pub model_index: u32,
+    /// `+0x18`: distance from the camera, sorted by [`compare_shadows`].
+    pub dist: f32,
+}
+
+impl LiveShadowItem {
+    /// Projects `dist` to the marker [`ShadowItem`] for [`compare_shadows`].
+    pub fn as_shadow_item(&self) -> ShadowItem {
+        ShadowItem { dist: self.dist }
+    }
+}
+
+/// Live frame/shadow backend for [`add_frame_for_shadow_live`] (GAME `0x5ad2a0`),
+/// [`set_frame_for_shadow_live`] (GAME `0x5ad640`), and
+/// [`del_frame_for_shadow_live`] (GAME `0x5ad7c0`).
+pub trait ShadowFrameOwners {
+    /// `driver->CreateFrame(FRAME_SHADOW)` (LS3DF `0x193e0`, type `0xf`).
+    fn create_shadow_frame(&mut self) -> Result<FrameKey, String>;
+    /// `shadow->LinkTo(NULL, 0)` (LS3DF `0x513d0`).
+    fn unlink_shadow(&mut self, model: FrameKey) -> Result<(), String>;
+    /// `shadow->LinkTo(parent, 0)` (LS3DF `0x513d0`).
+    fn link_shadow_to_frame(&mut self, model: FrameKey, parent: FrameKey) -> Result<(), String>;
+    /// `shadow->Close()` (LS3DF `0x514e0`).
+    fn close_shadow(&mut self, model: FrameKey) -> Result<(), String>;
+    /// `shadow->Release()` (LS3DF `0x1aae0` / `0x50b90`).
+    fn release_shadow(&mut self, model: FrameKey) -> Result<(), String>;
+    /// `dst->Duplicate(src)` (LS3DF `0x50c60`), used by `SetupShadow`.
+    fn duplicate_shadow(&mut self, dst: FrameKey, src: FrameKey) -> Result<(), String>;
+    /// `frame->Update()` (LS3DF `0x1ca60`).
+    fn update_frame(&mut self, frame: FrameKey) -> Result<(), String>;
+    /// `frame->SetOn(on)`.
+    fn set_frame_on(&mut self, frame: FrameKey, on: bool) -> Result<(), String>;
+}
+
+/// FUNCTION: GAME `0x5ad2a0` (RVA `0x1ad2a0`, mafia-re `c894500`
+/// `game/mission/game.cpp:3677-3722`, `C_game::AddFrameForShadow`).
+///
+/// Validates `(type2 as u32) < shadow_temp.len()`, non-null `frame`, and no
+/// existing entry for `frame` in the selected list (`type1 == 0` ->
+/// `live_shadow_items`, else `live_car_shadow_items`, reverse scan). Creates a
+/// shadow frame via `owners.create_shadow_frame()`, appends a [`LiveShadowItem`]
+/// with `on = false`, turns `replaced_frame` on if present, and returns the
+/// newly created shadow `FrameKey` (`Ok(None)` mirrors native `0` return).
+pub fn add_frame_for_shadow_live(
+    lists: &mut GameInitLists,
+    frame: Option<FrameKey>,
+    type1: i32,
+    type2: i32,
+    replaced_frame: Option<FrameKey>,
+    name: Option<&[u8]>,
+    owners: &mut impl ShadowFrameOwners,
+) -> Result<Option<FrameKey>, String> {
+    if (type2 as u32) as usize >= lists.shadow_temp.len() {
+        return Ok(None);
+    }
+    let Some(frame) = frame else {
+        return Ok(None);
+    };
+    let list = if type1 == 0 {
+        &mut lists.live_shadow_items
+    } else {
+        &mut lists.live_car_shadow_items
+    };
+    for item in list.iter().rev() {
+        if item.frame == frame {
+            return Ok(None);
+        }
+    }
+    let model = owners.create_shadow_frame()?;
+    list.push(LiveShadowItem {
+        frame,
+        model,
+        replaced_frame,
+        on: false,
+        name: name.map(|bytes| bytes.to_vec()),
+        model_index: type2 as u32,
+        dist: 0.0,
+    });
+    if let Some(replaced) = replaced_frame {
+        owners.set_frame_on(replaced, true)?;
+    }
+    Ok(Some(model))
+}
+
+/// FUNCTION: GAME `0x5ad640` (RVA `0x1ad640`, mafia-re `c894500`
+/// `game/mission/game.cpp:3727-3752`, `C_game::SetFrameForShadow`).
+///
+/// Updates `model_index` for `frame`'s shadow entry in the `type1`-selected
+/// list (reverse scan). When the shadow is currently `on`, unlinks, closes,
+/// updates `frame`, runs `SetupShadow` (`setup_shadow_select` +
+/// `duplicate_shadow`), links back to `frame`, and updates `frame` again in
+/// exact native order. Returns `Ok(false)` when `type2` is out of range or
+/// `frame` is not listed.
+pub fn set_frame_for_shadow_live(
+    lists: &mut GameInitLists,
+    frame: FrameKey,
+    type1: i32,
+    type2: i32,
+    owners: &mut impl ShadowFrameOwners,
+) -> Result<bool, String> {
+    if (type2 as u32) as usize >= lists.shadow_temp.len() {
+        return Ok(false);
+    }
+    let list = if type1 == 0 {
+        &mut lists.live_shadow_items
+    } else {
+        &mut lists.live_car_shadow_items
+    };
+    let Some(index) = list.iter().rposition(|item| item.frame == frame) else {
+        return Ok(false);
+    };
+    list[index].model_index = type2 as u32;
+    let on = list[index].on;
+    let model = list[index].model;
+    let item_frame = list[index].frame;
+    let name_copy = list[index].name.clone();
+    let model_index = list[index].model_index as usize;
+    if on {
+        owners.unlink_shadow(model)?;
+        owners.close_shadow(model)?;
+        owners.update_frame(item_frame)?;
+        let template_index =
+            match setup_shadow_select(&lists.shadow_temp, name_copy.as_deref(), model_index) {
+                ShadowDuplicateSource::Template(idx) | ShadowDuplicateSource::ModelIndex(idx) => {
+                    Some(idx)
+                }
+                ShadowDuplicateSource::NoMatch => None,
+            };
+        if let Some(template) = template_index.and_then(|idx| lists.shadow_temp.get(idx)) {
+            owners.duplicate_shadow(model, template.model)?;
+        }
+        owners.link_shadow_to_frame(model, item_frame)?;
+        owners.update_frame(item_frame)?;
+    }
+    Ok(true)
+}
+
+/// FUNCTION: GAME `0x5ad7c0` (RVA `0x1ad7c0`, mafia-re `c894500`
+/// `game/mission/game.cpp:3757-3789`, `C_game::DelFrameForShadow`).
+///
+/// Removes `frame`'s shadow entry from the `shadow_type`-selected list
+/// (reverse scan, swap-with-last removal): unlinks, closes, and releases
+/// `item.model`, removes the list entry (preventing double release on a later
+/// host error, matching native `item.model = NULL`), updates `item.frame`, and
+/// calls `replaced_frame->SetOn(false)` when present. Returns `Ok(false)` when
+/// `frame` has no entry in that list.
+pub fn del_frame_for_shadow_live(
+    lists: &mut GameInitLists,
+    frame: FrameKey,
+    shadow_type: i32,
+    owners: &mut impl ShadowFrameOwners,
+) -> Result<bool, String> {
+    let list = if shadow_type == 0 {
+        &mut lists.live_shadow_items
+    } else {
+        &mut lists.live_car_shadow_items
+    };
+    let Some(index) = list.iter().rposition(|item| item.frame == frame) else {
+        return Ok(false);
+    };
+    let model = list[index].model;
+    let item_frame = list[index].frame;
+    let replaced_frame = list[index].replaced_frame;
+    owners.unlink_shadow(model)?;
+    owners.close_shadow(model)?;
+    owners.release_shadow(model)?;
+    list.swap_remove(index);
+    owners.update_frame(item_frame)?;
+    if let Some(replaced) = replaced_frame {
+        owners.set_frame_on(replaced, false)?;
+    }
+    Ok(true)
+}
+
+/// Zero-leak host disposal for live shadow items: unlinks, closes, and
+/// releases every shadow frame in `lists.live_shadow_items` and
+/// `lists.live_car_shadow_items` (from the back of each list, popping each
+/// item only once `release_shadow` succeeds so a host stop retains remaining
+/// live frames for retry). Companion to [`done_intern_release_shadow_models`].
+pub fn drain_shadow_items_for_disposal(
+    lists: &mut GameInitLists,
+    owners: &mut impl ShadowModelOwners,
+) -> Result<(), String> {
+    for (label, list) in [
+        ("shadow_items", &mut lists.live_shadow_items),
+        ("car_shadow_items", &mut lists.live_car_shadow_items),
+    ] {
+        while let Some(item) = list.last() {
+            let model = item.model;
+            owners
+                .unlink_shadow(model)
+                .map_err(|error| format!("{label} LinkTo(NULL, 0): {error}"))?;
+            owners
+                .close_shadow(model)
+                .map_err(|error| format!("{label} Close: {error}"))?;
+            owners
+                .release_shadow(model)
+                .map_err(|error| format!("{label} Release: {error}"))?;
+            list.pop();
+        }
+    }
+    Ok(())
+}
+
+/// Bit of `S_lightness::flags` (`LIGHTNESSF_SUBTREE = 0x1`, mafia-re `c894500`
+/// `game/mission/game.h:339`): applies lightness across the frame's visual
+/// subtree regardless of the frame's own type.
+pub const LIGHTNESSF_SUBTREE: u16 = 0x1;
+
+/// Full live record of `C_game::S_lightness` (mafia-re `c894500`
+/// `game/mission/game.h:327-336`), paired with the marker-only
+/// [`LightnessEntry`] so existing `LightnessEntry { marker }` test literals
+/// stay unbroken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveLightnessEntry {
+    /// `+0x0`: owning actor (`None` for native `NULL`).
+    pub actor: Option<crate::script_scheduler::ActorReferenceId>,
+    /// `+0x4`: frame whose lightness is tracked.
+    pub frame: FrameKey,
+    /// `+0x8`: `LIGHTNESSF_*` flags.
+    pub flags: u16,
+    /// `+0xc`: local measurement offset from the actor's frame world position.
+    pub pos: [f32; 3],
+    /// `+0x18`: current lightness (`1.0` at add).
+    pub lightness: f32,
+    /// `+0x1c`: target scene lightness (`1.0` at add).
+    pub target: f32,
+    /// `+0x20`: `game_time` of the last target measurement (`0` at add).
+    pub time: u32,
+}
+
+/// Returns whether a visual fourCC is one of the 9 visual types admitted by
+/// `C_game::LightnessAdd` (GAME `0x5b5450`, `game.cpp:5777-5791`) when
+/// [`LIGHTNESSF_SUBTREE`] is clear.
+pub fn lightness_visual_type_admitted(visual_type: u32) -> bool {
+    matches!(
+        visual_type,
+        crate::driver_strings::VISUAL_OBJECT
+            | crate::driver_strings::VISUAL_LIT_OBJECT
+            | crate::driver_strings::VISUAL_SINGLEMESH
+            | crate::driver_strings::VISUAL_LENSF
+            | crate::driver_strings::VISUAL_MORPH
+            | crate::driver_strings::VISUAL_SINGLEMORPH
+            | crate::driver_strings::VISUAL_PART_BASE
+            | crate::driver_strings::VISUAL_PART_ELEMENT
+            | crate::driver_strings::VISUAL_LANDPATCH
+    )
+}
+
+/// Read-only frame-type query used by [`lightness_add_live`] (GAME `0x5b5450`)
+/// when [`LIGHTNESSF_SUBTREE`] is clear.
+pub trait LightnessFrameQuery {
+    /// Returns `Some(visual_type_fourcc)` when `frame` is a `FRAME_VISUAL`
+    /// (`GetType() == FRAME_VISUAL`), or `None` for any non-visual frame.
+    fn visual_type(&self, frame: FrameKey) -> Option<u32>;
+}
+
+impl LightnessFrameQuery for crate::model_loading::ModelArena {
+    fn visual_type(&self, frame: FrameKey) -> Option<u32> {
+        let loaded = self.frame(frame).ok()?;
+        let state = self.state(frame).ok()?;
+        match state.kind {
+            crate::frame_transform::FrameKind::Singlemesh => {
+                Some(crate::driver_strings::VISUAL_SINGLEMESH)
+            }
+            crate::frame_transform::FrameKind::Lensflare => {
+                Some(crate::driver_strings::VISUAL_LENSF)
+            }
+            crate::frame_transform::FrameKind::Projector => {
+                Some(crate::driver_strings::VISUAL_PROJECTOR)
+            }
+            crate::frame_transform::FrameKind::Mesh => {
+                if loaded.morph.is_some() {
+                    Some(crate::driver_strings::VISUAL_MORPH)
+                } else if loaded.mirror.is_some() {
+                    Some(crate::driver_strings::VISUAL_MIRROR)
+                } else if loaded.billboard.is_some() {
+                    Some(crate::driver_strings::VISUAL_BILLBOARD)
+                } else {
+                    Some(crate::driver_strings::VISUAL_OBJECT)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// FUNCTION: GAME `0x5b5450` (RVA `0x1b5450`, mafia-re `c894500`
+/// `game/mission/game.cpp:5766-5802`, `C_game::LightnessAdd`).
+///
+/// Rejects `None` frame, duplicate `frame` (reverse scan), and non-admitted
+/// frames when `flags & LIGHTNESSF_SUBTREE == 0`. Otherwise appends a
+/// [`LiveLightnessEntry`] initialized with `lightness = 1.0`, `target = 1.0`,
+/// `time = 0`. Returns `true` if added, `false` if skipped.
+pub fn lightness_add_live(
+    lists: &mut GameInitLists,
+    actor: Option<crate::script_scheduler::ActorReferenceId>,
+    frame: Option<FrameKey>,
+    flags: u16,
+    pos: [f32; 3],
+    query: &impl LightnessFrameQuery,
+) -> bool {
+    let Some(frame) = frame else {
+        return false;
+    };
+    for entry in lists.live_lightness.iter().rev() {
+        if entry.frame == frame {
+            return false;
+        }
+    }
+    if flags & LIGHTNESSF_SUBTREE == 0 {
+        let Some(visual_type) = query.visual_type(frame) else {
+            return false;
+        };
+        if !lightness_visual_type_admitted(visual_type) {
+            return false;
+        }
+    }
+    lists.live_lightness.push(LiveLightnessEntry {
+        actor,
+        frame,
+        flags,
+        pos,
+        lightness: 1.0,
+        target: 1.0,
+        time: 0,
+    });
+    true
+}
+
+/// FUNCTION: GAME `0x5b56f0` (RVA `0x1b56f0`, mafia-re `c894500`
+/// `game/mission/game.cpp:5806-5818`, `C_game::LightnessDel`).
+///
+/// Scans `lists.live_lightness` from the back for `frame`, swap-removes the
+/// first match (`lightness[i] = lightness.back(); lightness.pop_back();`), and
+/// returns `true`, or `false` if absent.
+pub fn lightness_del_live(lists: &mut GameInitLists, frame: FrameKey) -> bool {
+    for index in (0..lists.live_lightness.len()).rev() {
+        if lists.live_lightness[index].frame == frame {
+            lists.live_lightness.swap_remove(index);
+            return true;
+        }
+    }
+    false
+}
+
+/// Empties `lists.live_lightness` (`C_game::LightnessClear`, GAME `0x5b5780`).
+pub fn lightness_clear_live(lists: &mut GameInitLists) {
+    lists.live_lightness.clear();
+}
+
 /// Actor candidate for [`entity_block`]: only the `type == ACTOR_ENTITY`
 /// filter participates here; the entity behavior stays with the actor owner
 /// behind the backend.
@@ -2854,6 +3252,9 @@ pub struct GameInitLists {
     pub npc_kill_events: Vec<NpcKillEvent>,
     /// `lightness` (+0x150), the owned entries `LightnessClear` deletes.
     pub lightness: Vec<LightnessEntry>,
+    /// Live `S_lightness` entries owned by [`lightness_add_live`] /
+    /// [`lightness_del_live`] (GAME `0x5b5450` / `0x5b56f0`).
+    pub live_lightness: Vec<LiveLightnessEntry>,
     /// `invisible_actors` (+0x17c).
     pub invisible_actors: Vec<InvisibleActor>,
     /// `boxes` (+0x2e80, `std::vector<S_box_placement*>`): borrowed
@@ -2879,6 +3280,12 @@ pub struct GameInitLists {
     /// `S_shadow_item` projection; `Init`'s `clear()` releases nothing.
     pub shadow_items: Vec<ShadowItem>,
     pub car_shadow_items: Vec<ShadowItem>,
+    /// Live `S_shadow_item` entries (`type1 == 0` humans vs `type1 != 0` cars)
+    /// owned by [`add_frame_for_shadow_live`] / [`set_frame_for_shadow_live`] /
+    /// [`del_frame_for_shadow_live`] and released via
+    /// [`drain_shadow_items_for_disposal`].
+    pub live_shadow_items: Vec<LiveShadowItem>,
+    pub live_car_shadow_items: Vec<LiveShadowItem>,
     /// `shadow_temp` (+0x280, `std::vector<S_shadow_temp>`): the shadows
     /// `AddShadowModel` opens and owns (one creator reference each) until
     /// `DoneIntern` releases them; `SetupShadow` duplicates from them.
@@ -2892,6 +3299,8 @@ impl GameInitLists {
     pub fn init_shadow_items_clear(&mut self) {
         self.shadow_items.clear();
         self.car_shadow_items.clear();
+        self.live_shadow_items.clear();
+        self.live_car_shadow_items.clear();
     }
 
     /// The box-placement clears that open `Init`'s `EffectsStart` span,
@@ -7656,5 +8065,322 @@ mod tests {
         assert!(!del_driver_man(&mut men, 99, &mut backend));
         assert!(backend.stopped.is_empty() && backend.legs.is_empty());
         assert_eq!(men.len(), 2);
+    }
+
+    #[derive(Default)]
+    struct MockShadowFrameOwners {
+        next_shadow: u32,
+        log: Vec<String>,
+        fail_release_on: Option<FrameKey>,
+    }
+
+    impl ShadowFrameOwners for MockShadowFrameOwners {
+        fn create_shadow_frame(&mut self) -> Result<FrameKey, String> {
+            self.next_shadow += 1;
+            let key = FrameKey(100 + self.next_shadow);
+            self.log.push(format!("create({})", key.0));
+            Ok(key)
+        }
+        fn unlink_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.log.push(format!("unlink({})", model.0));
+            Ok(())
+        }
+        fn link_shadow_to_frame(
+            &mut self,
+            model: FrameKey,
+            parent: FrameKey,
+        ) -> Result<(), String> {
+            self.log.push(format!("link({}->{})", model.0, parent.0));
+            Ok(())
+        }
+        fn close_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.log.push(format!("close({})", model.0));
+            Ok(())
+        }
+        fn release_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            self.log.push(format!("release({})", model.0));
+            if self.fail_release_on == Some(model) {
+                return Err("injected release fault".into());
+            }
+            Ok(())
+        }
+        fn duplicate_shadow(&mut self, dst: FrameKey, src: FrameKey) -> Result<(), String> {
+            self.log.push(format!("dup({}<-{})", dst.0, src.0));
+            Ok(())
+        }
+        fn update_frame(&mut self, frame: FrameKey) -> Result<(), String> {
+            self.log.push(format!("update({})", frame.0));
+            Ok(())
+        }
+        fn set_frame_on(&mut self, frame: FrameKey, on: bool) -> Result<(), String> {
+            self.log.push(format!("on({},{on})", frame.0));
+            Ok(())
+        }
+    }
+
+    impl ShadowModelOwners for MockShadowFrameOwners {
+        fn create_shadow_frame(&mut self) -> Result<FrameKey, String> {
+            ShadowFrameOwners::create_shadow_frame(self)
+        }
+        fn open_shadow(
+            &mut self,
+            _model: FrameKey,
+            _name: &[u8],
+            _flags: u32,
+        ) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn unlink_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            ShadowFrameOwners::unlink_shadow(self, model)
+        }
+        fn close_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            ShadowFrameOwners::close_shadow(self, model)
+        }
+        fn release_shadow(&mut self, model: FrameKey) -> Result<(), String> {
+            ShadowFrameOwners::release_shadow(self, model)
+        }
+    }
+
+    #[test]
+    fn live_shadow_add_set_del_and_drain_follow_native_order() {
+        let mut lists = GameInitLists {
+            shadow_temp: vec![
+                ShadowTemplateEntry {
+                    model: FrameKey(10),
+                    name: Some(b"ShadowManHIGH.i3d".to_vec()),
+                },
+                ShadowTemplateEntry {
+                    model: FrameKey(11),
+                    name: Some(b"ShadowCar.i3d".to_vec()),
+                },
+            ],
+            ..GameInitLists::default()
+        };
+        let mut owners = MockShadowFrameOwners::default();
+
+        // Rejects out-of-range / negative type2 and None frame.
+        assert_eq!(
+            add_frame_for_shadow_live(&mut lists, Some(FrameKey(1)), 0, 2, None, None, &mut owners)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            add_frame_for_shadow_live(
+                &mut lists,
+                Some(FrameKey(1)),
+                0,
+                -1,
+                None,
+                None,
+                &mut owners
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            add_frame_for_shadow_live(&mut lists, None, 0, 0, None, None, &mut owners).unwrap(),
+            None
+        );
+
+        // Add human shadow (type1 == 0) with replaced_frame -> SetOn(true).
+        let sh_human = add_frame_for_shadow_live(
+            &mut lists,
+            Some(FrameKey(1)),
+            0,
+            0,
+            Some(FrameKey(50)),
+            None,
+            &mut owners,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sh_human, FrameKey(101));
+        assert_eq!(lists.live_shadow_items.len(), 1);
+        assert_eq!(owners.log, vec!["create(101)", "on(50,true)"]);
+
+        // Duplicate frame in same list is rejected; same frame in car list (type1 != 0) is allowed.
+        assert_eq!(
+            add_frame_for_shadow_live(&mut lists, Some(FrameKey(1)), 0, 0, None, None, &mut owners)
+                .unwrap(),
+            None
+        );
+        let sh_car = add_frame_for_shadow_live(
+            &mut lists,
+            Some(FrameKey(1)),
+            1,
+            1,
+            None,
+            Some(b"shadowcar.i3d"),
+            &mut owners,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sh_car, FrameKey(102));
+        assert_eq!(lists.live_car_shadow_items.len(), 1);
+
+        // SetFrameForShadow when off updates model_index only; when on runs SetupShadow + relink.
+        owners.log.clear();
+        assert!(set_frame_for_shadow_live(&mut lists, FrameKey(1), 0, 1, &mut owners).unwrap());
+        assert_eq!(lists.live_shadow_items[0].model_index, 1);
+        assert!(owners.log.is_empty());
+
+        lists.live_shadow_items[0].on = true;
+        assert!(set_frame_for_shadow_live(&mut lists, FrameKey(1), 0, 0, &mut owners).unwrap());
+        assert_eq!(
+            owners.log,
+            vec![
+                "unlink(101)",
+                "close(101)",
+                "update(1)",
+                "dup(101<-10)",
+                "link(101->1)",
+                "update(1)",
+            ]
+        );
+
+        // DelFrameForShadow unlinks, closes, releases, updates frame, turns replaced_frame off.
+        owners.log.clear();
+        assert!(del_frame_for_shadow_live(&mut lists, FrameKey(1), 0, &mut owners).unwrap());
+        assert!(lists.live_shadow_items.is_empty());
+        assert_eq!(
+            owners.log,
+            vec![
+                "unlink(101)",
+                "close(101)",
+                "release(101)",
+                "update(1)",
+                "on(50,false)",
+            ]
+        );
+        assert!(!del_frame_for_shadow_live(&mut lists, FrameKey(1), 0, &mut owners).unwrap());
+
+        // drain_shadow_items_for_disposal retains remaining items on host fault, then finishes cleanly.
+        owners.log.clear();
+        owners.fail_release_on = Some(sh_car);
+        assert!(drain_shadow_items_for_disposal(&mut lists, &mut owners).is_err());
+        assert_eq!(lists.live_car_shadow_items.len(), 1);
+        owners.fail_release_on = None;
+        owners.log.clear();
+        drain_shadow_items_for_disposal(&mut lists, &mut owners).unwrap();
+        assert!(lists.live_car_shadow_items.is_empty());
+        assert_eq!(
+            owners.log,
+            vec!["unlink(102)", "close(102)", "release(102)"]
+        );
+    }
+
+    #[test]
+    fn live_lightness_add_and_del_filter_visuals_and_support_subtree_flag() {
+        let mut arena = crate::model_loading::ModelArena::default();
+        let dummy = arena.create_dummy_frame().unwrap();
+        let mesh = arena
+            .insert(
+                crate::frame_transform::I3dFrameState::mesh(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let lensflare = arena
+            .insert(
+                crate::frame_transform::I3dFrameState::lensflare(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        let mut lists = GameInitLists::default();
+        let actor = Some(crate::script_scheduler::ActorReferenceId::from_existing(5));
+
+        // Non-visual dummy rejected without LIGHTNESSF_SUBTREE, accepted with it.
+        assert!(!lightness_add_live(
+            &mut lists, actor, None, 0, [0.0; 3], &arena
+        ));
+        assert!(!lightness_add_live(
+            &mut lists,
+            actor,
+            Some(dummy),
+            0,
+            [0.0, 1.0, 0.0],
+            &arena
+        ));
+        assert!(lightness_add_live(
+            &mut lists,
+            actor,
+            Some(dummy),
+            LIGHTNESSF_SUBTREE,
+            [0.0, 1.0, 0.0],
+            &arena
+        ));
+        // Duplicate frame rejected even with different flags.
+        assert!(!lightness_add_live(
+            &mut lists,
+            actor,
+            Some(dummy),
+            LIGHTNESSF_SUBTREE,
+            [0.0; 3],
+            &arena
+        ));
+        // Admitted visual types accepted without LIGHTNESSF_SUBTREE.
+        assert!(lightness_add_live(
+            &mut lists,
+            actor,
+            Some(mesh),
+            0,
+            [1.0, 2.0, 3.0],
+            &arena
+        ));
+        assert!(lightness_add_live(
+            &mut lists,
+            actor,
+            Some(lensflare),
+            0,
+            [0.0; 3],
+            &arena
+        ));
+        assert_eq!(lists.live_lightness.len(), 3);
+        assert_eq!(lists.live_lightness[0].lightness, 1.0);
+        assert_eq!(lists.live_lightness[0].target, 1.0);
+        assert_eq!(lists.live_lightness[0].time, 0);
+        assert_eq!(lists.live_lightness[1].pos, [1.0, 2.0, 3.0]);
+
+        // Projector/mirror/billboard visual types are rejected.
+        assert!(!lightness_visual_type_admitted(
+            crate::driver_strings::VISUAL_PROJECTOR
+        ));
+        assert!(!lightness_visual_type_admitted(
+            crate::driver_strings::VISUAL_MIRROR
+        ));
+        assert!(!lightness_visual_type_admitted(
+            crate::driver_strings::VISUAL_BILLBOARD
+        ));
+        assert!(lightness_visual_type_admitted(
+            crate::driver_strings::VISUAL_LANDPATCH
+        ));
+
+        // LightnessDel swap-removes from the back.
+        assert!(lightness_del_live(&mut lists, dummy));
+        assert_eq!(lists.live_lightness.len(), 2);
+        assert_eq!(lists.live_lightness[0].frame, lensflare);
+        assert_eq!(lists.live_lightness[1].frame, mesh);
+        assert!(!lightness_del_live(&mut lists, dummy));
+
+        // init_lightness_clear empties live_lightness too.
+        let mut inline = GameInlineState::default();
+        inline.init_lightness_clear(&mut lists);
+        assert!(lists.live_lightness.is_empty());
+    }
+
+    #[test]
+    fn game_inline_state_semaphore_phases_default_zero_and_round_trip() {
+        let mut state = GameInlineState::default();
+        assert_eq!(state.semaphore_phase_x(), 0);
+        assert_eq!(state.semaphore_phase_z(), 0);
+        state.set_semaphore_phase_x(3);
+        state.set_semaphore_phase_z(8);
+        assert_eq!(state.semaphore_phase_x(), 3);
+        assert_eq!(state.semaphore_phase_z(), 8);
     }
 }

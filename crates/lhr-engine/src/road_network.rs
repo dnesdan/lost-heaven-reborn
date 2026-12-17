@@ -420,6 +420,26 @@ pub const ROAD_LANE_FLAG_OFFSET: usize = 0x14;
 /// `dist_bits = 0x501502f9`). Unreached nodes keep this value; the native
 /// unreached test reads the predecessor `-1`, which the rewrite preserves.
 pub const ROAD_UNREACHED_DIST_BITS: u32 = 0x5015_02f9;
+/// Crossing semaphore byte at `S_road_crossing + 0x0C` (mafia-re
+/// `game/ai/road_web.h:66`, Game.exe `C_traffic_car` semaphore checks).
+pub const ROAD_NODE_SEMAPHORE_OFFSET: usize = 0x0C;
+/// Active traffic-car count per crossing road (`S_road_crossing::lanes[l].count`,
+/// `u16` at `+0x1C + l * 0x34 + 0x10 = +0x2C + l * 0x34`, verified in Game.exe
+/// `0x4b7cb7`: `mov word ptr [eax + edx + 0x2c], bp`).
+pub const ROAD_LANE_COUNT_OFFSET: usize = 0x2C;
+/// Per-sublane traffic lock counters (`S_road_crossing::lanes[l].lane[s].count[0..2]`,
+/// two `u8`s at `+0x1C + l * 0x34 + 0x14 + s * 0x08 = +0x30 + l * 0x34 + s * 0x08`,
+/// verified in Game.exe `0x4b7cd1`/`0x4b7ce5`).
+pub const ROAD_SUBLANE_COUNT_OFFSET: usize = 0x30;
+/// Size of one `S_road_lanes::S_lane` entry inside a crossing road (`0x08` bytes).
+pub const ROAD_SUBLANE_STRIDE: usize = 0x08;
+/// Number of `S_lane` sublanes per crossing road (`ROAD_LANES` in `road_web.h`).
+pub const ROAD_SUBLANES: usize = 4;
+/// `C_roads::GetNearNode` entry (GAME VA 0x55b370, RVA 0x15b370).
+pub const GET_NEAR_NODE_ENTRY: u32 = 0x55b370;
+/// Initial best squared distance loaded by `C_roads::GetNearNode` at Game.exe
+/// `0x55b44d` from `0x625294` (`3.4e38f`, IEEE-754 bits `0x7f7fc99e`).
+pub const ROAD_NEAR_NODE_INIT_DIST_BITS: u32 = 0x7f7f_c99e;
 
 fn read_u16(record: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(record[offset..offset + 2].try_into().unwrap())
@@ -480,6 +500,55 @@ impl RoadNode {
             &self.bytes,
             ROAD_LANE_WEIGHT_OFFSET + lane * ROAD_LANE_STRIDE,
         )
+    }
+
+    /// Whether this crossing has a semaphore (`S_road_crossing::semaphore`,
+    /// byte at `+0x0C`).
+    pub fn semaphore(&self) -> bool {
+        self.bytes[ROAD_NODE_SEMAPHORE_OFFSET] != 0
+    }
+
+    /// Set the crossing's semaphore byte (`+0x0C`).
+    pub fn set_semaphore(&mut self, value: bool) {
+        self.bytes[ROAD_NODE_SEMAPHORE_OFFSET] = u8::from(value);
+    }
+
+    /// Active traffic-car count for crossing road `lane` (`u16` at
+    /// `+0x2C + lane * 0x34`).
+    pub fn lane_count(&self, lane: usize) -> u16 {
+        debug_assert!(lane < ROAD_LANES);
+        read_u16(
+            &self.bytes,
+            ROAD_LANE_COUNT_OFFSET + lane * ROAD_LANE_STRIDE,
+        )
+    }
+
+    /// Traffic lock counters `[count[0], count[1]]` for crossing road `lane`
+    /// and `sublane` (`[u8; 2]` at `+0x30 + lane * 0x34 + sublane * 0x08`).
+    pub fn sublane_counts(&self, lane: usize, sublane: usize) -> [u8; 2] {
+        debug_assert!(lane < ROAD_LANES);
+        debug_assert!(sublane < ROAD_SUBLANES);
+        let offset =
+            ROAD_SUBLANE_COUNT_OFFSET + lane * ROAD_LANE_STRIDE + sublane * ROAD_SUBLANE_STRIDE;
+        [self.bytes[offset], self.bytes[offset + 1]]
+    }
+
+    /// Zero all four road counts (`+0x2C + l * 0x34`) and all `4 × 4 × 2`
+    /// sublane lock counts (`+0x30/+0x31 + l * 0x34 + s * 0x08`) on this
+    /// crossing, matching `C_traffic_car::GameInit` (`0x4b7ca1..0x4b7cf0`).
+    pub fn clear_lane_counts(&mut self) {
+        for lane in 0..ROAD_LANES {
+            let count_off = ROAD_LANE_COUNT_OFFSET + lane * ROAD_LANE_STRIDE;
+            self.bytes[count_off] = 0;
+            self.bytes[count_off + 1] = 0;
+            for sublane in 0..ROAD_SUBLANES {
+                let sub_off = ROAD_SUBLANE_COUNT_OFFSET
+                    + lane * ROAD_LANE_STRIDE
+                    + sublane * ROAD_SUBLANE_STRIDE;
+                self.bytes[sub_off] = 0;
+                self.bytes[sub_off + 1] = 0;
+            }
+        }
     }
 }
 
@@ -550,6 +619,96 @@ impl RoadNetwork {
             Ok(self.link(id)?.position())
         } else {
             Ok(self.node(id)?.position())
+        }
+    }
+
+    /// Nearest road node (`S_road_node`, stored in `self.links`) to `pos`,
+    /// ported from `C_roads::GetNearNode` (GAME VA `0x55b370`, RVA `0x15b370`;
+    /// mafia-re `game/ai/road_web.cpp:357-416`).
+    ///
+    /// Binary-searches `self.links` sorted by `pos[0]` (`x`), then scans
+    /// downward from `mid` and upward from `mid + 1`, stopping each scan once
+    /// `dx * dx > best`. Returns the index into `self.links` without
+    /// `ROAD_ZONE_BIT`, or `None` (native `0xFFFF`) when `self.links` is empty
+    /// or no candidate is strictly nearer than `3.4e38f`.
+    pub fn get_near_node(&self, pos: [f32; 3]) -> Option<usize> {
+        let len = self.links.len();
+        if len == 0 {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = len - 1;
+        let mid = if pos[0] < self.links[0].position()[0] {
+            0
+        } else if pos[0] > self.links[hi].position()[0] {
+            hi
+        } else {
+            let mut m;
+            loop {
+                m = (lo + hi) / 2;
+                if pos[0] < self.links[m].position()[0] {
+                    hi = m;
+                } else {
+                    lo = m;
+                }
+                if hi.saturating_sub(lo) <= 1 {
+                    break;
+                }
+            }
+            m
+        };
+
+        let mut best = f32::from_bits(ROAD_NEAR_NODE_INIT_DIST_BITS);
+        let mut nearest: Option<usize> = None;
+
+        // Downward scan: `mid` down to `0` (Game.exe 0x55b45f..0x55b4c5).
+        let mut down = Some(mid);
+        while let Some(idx) = down {
+            let npos = self.links[idx].position();
+            let dy = pos[1] - npos[1];
+            let dx = pos[0] - npos[0];
+            let dx2 = dx * dx;
+            if dx2 > best {
+                break;
+            }
+            let dz = pos[2] - npos[2];
+            let dist = (dz * dz + dy * dy) + dx2;
+            if dist < best {
+                best = dist;
+                nearest = Some(idx);
+            }
+            down = idx.checked_sub(1);
+        }
+
+        // Upward scan: `mid + 1` up to `len - 1` (Game.exe 0x55b4d0..0x55b550).
+        let mut up = mid + 1;
+        while up < len {
+            let npos = self.links[up].position();
+            let dy = pos[1] - npos[1];
+            let dx = npos[0] - pos[0];
+            let dx2 = dx * dx;
+            if dx2 > best {
+                break;
+            }
+            let dz = npos[2] - pos[2];
+            let dist = (dz * dz + dy * dy) + dx2;
+            if dist < best {
+                best = dist;
+                nearest = Some(up);
+            }
+            up += 1;
+        }
+
+        nearest
+    }
+
+    /// Zero every crossing's four road counts (`lanes[0..4].count`) and
+    /// sublane lock counts (`lanes[0..4].lane[0..4].count[0..2]`), ported from
+    /// `C_traffic_car::GameInit` (`Game.exe 0x4b7c64..0x4b7cf2`, mafia-re
+    /// `game/vehicles/C_trf_c.cpp:3138-3149`).
+    pub fn clear_crossing_lane_counts(&mut self) {
+        for crossing in &mut self.nodes {
+            crossing.clear_lane_counts();
         }
     }
 }
@@ -1673,5 +1832,117 @@ mod tests {
         assert_eq!(graph.nodes[0].lane_weight(0), 5.0);
         assert_eq!(graph.nodes[0].lane_neighbor(0), 1);
         assert_eq!(graph.links[0].backrefs(), (41, 1));
+    }
+
+    fn xyz_link(pos: [f32; 3]) -> RoadLink {
+        let mut bytes = [0u8; ROAD_LINK_SIZE];
+        bytes[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&pos[2].to_le_bytes());
+        RoadLink { bytes }
+    }
+
+    #[test]
+    fn road_node_semaphore_reads_and_writes_offset_0c() {
+        let mut node = RoadNode {
+            bytes: [0u8; ROAD_NODE_SIZE],
+        };
+        assert!(!node.semaphore());
+        node.set_semaphore(true);
+        assert!(node.semaphore());
+        assert_eq!(node.bytes[ROAD_NODE_SEMAPHORE_OFFSET], 1);
+        // Any non-zero byte at +0x0C is truthy.
+        node.bytes[ROAD_NODE_SEMAPHORE_OFFSET] = 0x7f;
+        assert!(node.semaphore());
+        node.set_semaphore(false);
+        assert!(!node.semaphore());
+        assert_eq!(node.bytes[ROAD_NODE_SEMAPHORE_OFFSET], 0);
+    }
+
+    #[test]
+    fn get_near_node_matches_game_exe_binary_search_and_outward_scans() {
+        assert_eq!(GET_NEAR_NODE_ENTRY, 0x55b370);
+        assert_eq!(ROAD_NEAR_NODE_INIT_DIST_BITS, 0x7f7f_c99e);
+
+        // Empty network returns None (native 0xFFFF).
+        let empty = RoadNetwork::default();
+        assert_eq!(empty.get_near_node([0.0, 0.0, 0.0]), None);
+
+        // Single-element network.
+        let single = RoadNetwork {
+            nodes: Vec::new(),
+            links: vec![xyz_link([10.0, 2.0, -3.0])],
+        };
+        assert_eq!(single.get_near_node([0.0, 0.0, 0.0]), Some(0));
+        assert_eq!(single.get_near_node([10.0, 2.0, -3.0]), Some(0));
+        assert_eq!(single.get_near_node([99.0, 0.0, 0.0]), Some(0));
+
+        // Sorted by X: index 2 has closest X (10.0) to query X=10.0,
+        // but huge Z (100.0); index 1 at X=8.0, Z=0.0 is actually closest
+        // (found by downward scan), and index 3 at X=11.0, Z=1.0 beats
+        // index 2 when queried near X=10.5 (found by upward scan).
+        let network = RoadNetwork {
+            nodes: Vec::new(),
+            links: vec![
+                xyz_link([-50.0, 0.0, 0.0]),
+                xyz_link([8.0, 0.0, 0.0]),
+                xyz_link([10.0, 0.0, 100.0]),
+                xyz_link([11.0, 0.0, 1.0]),
+                xyz_link([40.0, 0.0, 0.0]),
+            ],
+        };
+        // Below min X -> clamps to 0.
+        assert_eq!(network.get_near_node([-100.0, 0.0, 0.0]), Some(0));
+        // Above max X -> clamps to last.
+        assert_eq!(network.get_near_node([100.0, 0.0, 0.0]), Some(4));
+        // Query at [9.5, 0, 0]: index 1 dist^2 = 2.25, index 3 dist^2 = 3.25 -> index 1.
+        assert_eq!(network.get_near_node([9.5, 0.0, 0.0]), Some(1));
+        // Query at [10.5, 0, 0]: index 3 dist^2 = 1.25, index 1 dist^2 = 6.25 -> index 3.
+        assert_eq!(network.get_near_node([10.5, 0.0, 0.0]), Some(3));
+        // Query near index 2's Z=100.0 -> index 2 wins.
+        assert_eq!(network.get_near_node([10.0, 0.0, 99.0]), Some(2));
+        // NaN query never beats 3.4e38f and returns None without looping.
+        assert_eq!(network.get_near_node([f32::NAN, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn clear_crossing_lane_counts_zeros_only_exact_count_bytes() {
+        let mut network = RoadNetwork {
+            nodes: vec![
+                RoadNode {
+                    bytes: [0xA5; ROAD_NODE_SIZE],
+                },
+                RoadNode {
+                    bytes: [0x5A; ROAD_NODE_SIZE],
+                },
+            ],
+            links: Vec::new(),
+        };
+        network.clear_crossing_lane_counts();
+
+        for (crossing_idx, fill) in [(0usize, 0xA5u8), (1usize, 0x5Au8)] {
+            let node = &network.nodes[crossing_idx];
+            // Build the exact set of byte offsets that must be zeroed.
+            let mut expected_zero = [false; ROAD_NODE_SIZE];
+            for lane in 0..ROAD_LANES {
+                assert_eq!(node.lane_count(lane), 0);
+                let count_off = ROAD_LANE_COUNT_OFFSET + lane * ROAD_LANE_STRIDE;
+                expected_zero[count_off] = true;
+                expected_zero[count_off + 1] = true;
+                for sublane in 0..ROAD_SUBLANES {
+                    assert_eq!(node.sublane_counts(lane, sublane), [0, 0]);
+                    let sub_off = ROAD_SUBLANE_COUNT_OFFSET
+                        + lane * ROAD_LANE_STRIDE
+                        + sublane * ROAD_SUBLANE_STRIDE;
+                    expected_zero[sub_off] = true;
+                    expected_zero[sub_off + 1] = true;
+                }
+            }
+            // Every other byte in the 236-byte crossing stays intact.
+            for (offset, &byte) in node.bytes.iter().enumerate() {
+                let want = if expected_zero[offset] { 0 } else { fill };
+                assert_eq!(byte, want, "crossing {crossing_idx} offset {offset:#x}");
+            }
+        }
     }
 }

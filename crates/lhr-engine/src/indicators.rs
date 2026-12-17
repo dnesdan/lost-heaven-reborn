@@ -364,9 +364,12 @@ pub struct RadarCar {
     pub color: u32,
 }
 
+/// One radar object row (`G_RadarItem`, 8 bytes: `tDynamicCollObject *object`,
+/// `uint color`; `g_indicators.h:158-162`). The object is keyed by its
+/// [`crate::game_collision::DynamicCollisionKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RadarItem {
-    pub object: u32,
+    pub object: crate::game_collision::DynamicCollisionKey,
     pub color: u32,
 }
 
@@ -1212,6 +1215,44 @@ impl IndicatorsState {
         self.radar_cars.push(RadarCar { car, color });
     }
 
+    /// `RadarAddObject` (GAME RVA 0x1fa780, VA 0x5fa780; mafia-re c894500
+    /// `game/ui/g_indicators.cpp:1661-1678`; verified against `Game.exe`
+    /// `0x5fa780..0x5fa820`): a NULL object does nothing; else the colour gets
+    /// an opaque alpha (`color | 0xff00_0000`) and either recolours the first
+    /// row already holding `object` (preserving its index) or appends a new
+    /// row.
+    pub fn radar_add_object(
+        &mut self,
+        object: Option<crate::game_collision::DynamicCollisionKey>,
+        color: u32,
+    ) {
+        let Some(object) = object else {
+            return;
+        };
+        let color = color | 0xff00_0000;
+        if let Some(row) = self.radar_items.iter_mut().find(|row| row.object == object) {
+            row.color = color;
+            return;
+        }
+        self.radar_items.push(RadarItem { object, color });
+    }
+
+    /// `RadarRemoveObject` (GAME RVA 0x1fa990, VA 0x5fa990; mafia-re c894500
+    /// `game/ui/g_indicators.cpp:1680-1691`; verified against `Game.exe`
+    /// `0x5fa990..0x5fa9e4`): removes the first matching row (preserving the
+    /// order of remaining entries, matching `std::vector::erase`). Returns
+    /// whether a row was removed.
+    pub fn radar_remove_object(
+        &mut self,
+        object: crate::game_collision::DynamicCollisionKey,
+    ) -> bool {
+        if let Some(index) = self.radar_items.iter().position(|row| row.object == object) {
+            self.radar_items.remove(index);
+            return true;
+        }
+        false
+    }
+
     /// `RadarSetPlayerCar` (GAME RVA 0x1fa500, VA 0x5fa500; mafia-re
     /// c894500 game/ui/g_indicators.cpp:1622-1625, scoring 100%): the car
     /// pointer, NULL included, stored as is in `radar_player_car` (+0x44a8;
@@ -1497,6 +1538,10 @@ impl IndicatorsState {
 
     pub fn radar_car_count(&self) -> usize {
         self.radar_cars.len()
+    }
+    /// The radar object rows in order.
+    pub fn radar_items(&self) -> &[RadarItem] {
+        &self.radar_items
     }
     pub fn radar_item_count(&self) -> usize {
         self.radar_items.len()
@@ -2652,5 +2697,64 @@ mod tests {
             IndicatorsStubError::Unsupported("blood quad device owner")
         );
         assert_eq!(state.show_flags(), 0);
+    }
+
+    #[test]
+    fn rva_1fa780_and_1fa990_radar_add_and_remove_object() {
+        // GAME VA 0x5fa780 (RadarAddObject) and 0x5fa990 (RadarRemoveObject).
+        use crate::game_collision::DynamicCollisionKey;
+        use crate::script_scheduler::ActorReferenceId;
+        let mut state = IndicatorsState::constructed(staged_clock());
+        let actor = ActorReferenceId::from_existing(42);
+        let k0 = DynamicCollisionKey::Actor { actor, slot: 0 };
+        let k1 = DynamicCollisionKey::Actor { actor, slot: 1 };
+        let k2 = DynamicCollisionKey::Actor { actor, slot: 2 };
+        // NULL object is a no-op.
+        state.radar_add_object(None, 0x00ff_ff00);
+        assert_eq!(state.radar_item_count(), 0);
+        // Appends with opaque alpha (color | 0xff00_0000).
+        state.radar_add_object(Some(k0), 0x00ff_ff00);
+        state.radar_add_object(Some(k1), 0x0011_2233);
+        state.radar_add_object(Some(k2), 0xffff_ff00);
+        assert_eq!(
+            state.radar_items(),
+            &[
+                RadarItem {
+                    object: k0,
+                    color: 0xffff_ff00,
+                },
+                RadarItem {
+                    object: k1,
+                    color: 0xff11_2233,
+                },
+                RadarItem {
+                    object: k2,
+                    color: 0xffff_ff00,
+                },
+            ]
+        );
+        // Existing object recolours in place without duplicating.
+        state.radar_add_object(Some(k1), 0x00ab_cdef);
+        assert_eq!(state.radar_item_count(), 3);
+        assert_eq!(state.radar_items()[1].color, 0xffab_cdef);
+        // Remove preserves order of remaining entries.
+        assert!(state.radar_remove_object(k1));
+        assert!(!state.radar_remove_object(k1));
+        assert_eq!(
+            state.radar_items(),
+            &[
+                RadarItem {
+                    object: k0,
+                    color: 0xffff_ff00,
+                },
+                RadarItem {
+                    object: k2,
+                    color: 0xffff_ff00,
+                },
+            ]
+        );
+        // RadarClear empties radar_items too.
+        state.radar_clear();
+        assert_eq!(state.radar_item_count(), 0);
     }
 }

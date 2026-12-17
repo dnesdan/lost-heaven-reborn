@@ -587,8 +587,16 @@ class RewriteProgressTests(unittest.TestCase):
         # C_traffic_car::GetBridgeCarCount 0xba930, C_bridge::ShutDown
         # 0x16a7b0, C_bridge::GameDone 0x16a600; C_bridge::GameInit/AI/Update
         # virtual slots are outside retained_entries).
-        self.assertEqual(game["stubs"], 303)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 - 3 - 2 - 303,
+        # +16 new contract entries and 11 graduated stubs (C_human::CreateDynColls/
+        # EraseDynColls/PoseValidate/ChangeWeaponModel, C_car::SetEnterProtect,
+        # C_Vehicle::CalmVehicle, C_traffic_car::GameInit, C_game::AddFrameForShadow/
+        # DelFrameForShadow/LightnessAdd/LightnessDel; plus S_ShotSkeleton::Init,
+        # C_entity::GameDone, C_railway::Enumerate/Place/SetRLWState,
+        # C_game::SetFrameForShadow, g_collision::DynGetIn/DynGetOut/LineInVehicle/
+        # TestLineInVehicle, RadarAddObject/RadarRemoveObject, C_roads::GetNearNode,
+        # C_Debris::Init/Tick/Done) completing 100% ActorsGameInit on MISE01 and Freeride.
+        self.assertEqual(game["stubs"], 292)
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 - 3 - 2 - 292,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

@@ -9,6 +9,19 @@ use super::{ComponentError, MissionAllocation, MissionAllocator, MissionMemoryDo
 const NODE_SIZE: usize = 0x1e;
 const CONNECTION_SIZE: usize = 8;
 
+/// Navigation web node/connection flags (`WEBF_*`, mafia-re c894500
+/// `game/ai/pathweb.h:26-65`; verified against `Game.exe` `0x54c9a0`,
+/// `0x54cd20`, `0x486c30`, `0x487120`, `0x4f28c0`).
+pub const WEBF_RAIL: u16 = 0x0004;
+pub const WEBF_STOP: u16 = 0x0008;
+pub const WEBF_ONEWAY: u16 = 0x0080;
+pub const WEBF_SEMAPHORE: u16 = 0x0800;
+pub const WEBF_SEMA_SEARCHED: u16 = 0x1000;
+pub const WEBF_BLOCKED: u16 = 0x4000;
+/// `GetNearNode` flag mask matching any node kind (`WEB_NODES_ANY`,
+/// `game/ai/pathweb.h:65`).
+pub const WEB_NODES_ANY: u16 = 0xffff;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WebArrayKind {
     Nodes,
@@ -567,6 +580,104 @@ impl<'a> WebPathView<'a> {
         }
         Ok(-1)
     }
+    /// GAME 0x54c9a0 `C_web_path::GetNearNode` (mafia-re c894500
+    /// `game/ai/pathweb.cpp:733-800`; verified against `Game.exe`
+    /// `0x54c9a0..0x54cb9f`): finds the nearest unblocked node matching
+    /// `flags` (`(node.flags & flags) != 0 && (node.flags & WEBF_BLOCKED) == 0`),
+    /// returning its index or `-1` for none.
+    ///
+    /// Binary-searches the X-sorted node array by `pos[0]`, then scans
+    /// backward from `idx` and forward from `idx + 1`, stopping each scan
+    /// once `(dx)^2 > best` (`best` starts at `3.4e38f`, `0x7f7f_c99e` at
+    /// `Game.exe 0x625294`). When `radius > 0.0`, `radius` acts as a minimum
+    /// distance threshold (`min_dist_sq = radius * radius + 0.001`, skipping
+    /// nodes with `d < min_dist_sq`); passing `-1.0` (or `<= 0.0`) disables
+    /// the minimum-distance filter.
+    pub fn get_near_node(&self, pos: [f32; 3], radius: f32, flags: u16) -> Result<i32, String> {
+        let mut min_dist_sq = radius;
+        if min_dist_sq > 0.0_f32 {
+            min_dist_sq = min_dist_sq * min_dist_sq + 0.001_f32;
+        }
+        let num_nodes = self.node_count();
+        if num_nodes == 0 {
+            return Ok(-1);
+        }
+        let read_node = |index: usize| {
+            self.node(index)
+                .ok_or_else(|| format!("web node {index} of {num_nodes} is not live"))
+        };
+        let mut lo = 0usize;
+        let mut hi = (num_nodes - 1) as usize;
+        let start: usize = if pos[0] < read_node(0)?.pos()[0] {
+            0
+        } else if pos[0] > read_node(hi)?.pos()[0] {
+            hi
+        } else {
+            let mut idx;
+            loop {
+                idx = (hi + lo) / 2;
+                if pos[0] < read_node(idx)?.pos()[0] {
+                    hi = idx;
+                } else {
+                    lo = idx;
+                }
+                if hi.saturating_sub(lo) <= 1 {
+                    break;
+                }
+            }
+            idx
+        };
+        let mut best = f32::from_bits(0x7f7f_c99e); // 3.4e38f (Game.exe 0x625294)
+        let mut found: i32 = -1;
+        for idx in (0..=start).rev() {
+            let n = read_node(idx)?;
+            let nflags = n.flags();
+            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 {
+                continue;
+            }
+            let npos = n.pos();
+            let dy = pos[1] - npos[1];
+            let dx = pos[0] - npos[0];
+            let dx2 = dx * dx;
+            if dx2 > best {
+                break;
+            }
+            let dz = pos[2] - npos[2];
+            let d = dx2 + dy * dy + dz * dz;
+            if d < min_dist_sq {
+                continue;
+            }
+            if d < best {
+                best = d;
+                found = idx as i32;
+            }
+        }
+        for j in (start + 1)..(num_nodes as usize) {
+            let n = read_node(j)?;
+            let nflags = n.flags();
+            if (nflags & flags) == 0 || (nflags & WEBF_BLOCKED) != 0 {
+                continue;
+            }
+            let npos = n.pos();
+            let dy = pos[1] - npos[1];
+            let dx = npos[0] - pos[0];
+            let dx2 = dx * dx;
+            if dx2 > best {
+                break;
+            }
+            let dz = npos[2] - pos[2];
+            let d = dx2 + dy * dy + dz * dz;
+            if d < min_dist_sq {
+                continue;
+            }
+            if d < best {
+                best = d;
+                found = j as i32;
+            }
+        }
+        Ok(found)
+    }
+
     pub fn node(&self, index: usize) -> Option<WebPathNodeView<'a>> {
         if index >= self.node_count() as usize {
             return None;
@@ -631,9 +742,236 @@ pub struct WebConnection {
     pub distance_bits: u32,
 }
 
+impl WebConnection {
+    /// Connection flags (`C_web_connection::flags`, +0x2, `WEBF_*`).
+    pub fn flags(&self) -> u16 {
+        self.word_2
+    }
+
+    /// Connection distance (`C_web_connection::distance`, +0x4).
+    pub fn distance(&self) -> f32 {
+        f32::from_bits(self.distance_bits)
+    }
+}
+
+impl super::MissionComponent {
+    /// Bitwise-OR `flags` (low 16 bits, matching native `C_web_node::flags`
+    /// `ushort` at `+0xc`) into an active navigation node's flags word.
+    /// Used by `C_railway::GameInit` (`0x48c448`, `0x48c7e4`, `0x48cc13`) to
+    /// mark `WEBF_SEMA_SEARCHED` and `WEBF_SEMAPHORE`.
+    pub fn or_node_flags(
+        &mut self,
+        index: usize,
+        flags: u32,
+    ) -> Result<u16, ComponentError<std::convert::Infallible>> {
+        self.web_path_leaf()?;
+        if !self.constructed {
+            return Err(ComponentError::ConstructorIncomplete);
+        }
+        let active_count = word(&self.allocation.bytes, 0xc) as usize;
+        if index >= active_count {
+            return Err(boundary(WebPathBoundary::NodeOutsideAllocation));
+        }
+        let graph = self
+            .web_path
+            .as_mut()
+            .ok_or_else(|| boundary(WebPathBoundary::NullNodeDestination))?;
+        graph.check(&self.allocation.bytes)?;
+        let nodes = graph
+            .nodes
+            .as_mut()
+            .ok_or_else(|| boundary(WebPathBoundary::NullNodeDestination))?;
+        if nodes.freed || nodes.allocation.domain != self.allocation.domain {
+            return Err(boundary(WebPathBoundary::ForeignStorage));
+        }
+        let bytes = nodes
+            .node_mut(index)
+            .ok_or_else(|| boundary(WebPathBoundary::NodeOutsideAllocation))?;
+        let current = u16::from_le_bytes([bytes[0xc], bytes[0xd]]);
+        let updated = current | (flags as u16);
+        bytes[0xc..0xe].copy_from_slice(&updated.to_le_bytes());
+        Ok(updated)
+    }
+}
+
 #[cfg(test)]
 #[path = "mission_web_path_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod near_node_and_flags_tests {
+    use super::*;
+    use crate::mission_components::{MissionComponent, MissionComponentKind, MissionMemoryDomain};
+
+    struct TestAlloc {
+        domain: MissionMemoryDomainId,
+        next: u32,
+    }
+    impl TestAlloc {
+        fn new() -> Self {
+            Self {
+                domain: MissionMemoryDomainId::fresh(),
+                next: 0x20000,
+            }
+        }
+        fn alloc_bytes(&mut self, len: usize) -> MissionAllocation {
+            let id = self.next;
+            self.next += (len as u32 + 16).max(32);
+            MissionAllocation {
+                domain: self.domain,
+                identity: id,
+                bytes: vec![0u8; len],
+            }
+        }
+    }
+    impl MissionMemoryDomain for TestAlloc {
+        fn mission_memory_domain(&self) -> MissionMemoryDomainId {
+            self.domain
+        }
+    }
+    impl MissionAllocator for TestAlloc {
+        type Error = ();
+        fn allocate(
+            &mut self,
+            kind: MissionComponentKind,
+        ) -> Result<Option<MissionAllocation>, ()> {
+            Ok(Some(self.alloc_bytes(kind.allocation_size())))
+        }
+        fn free(&mut self, _identity: u32) -> Result<(), ()> {
+            Ok(())
+        }
+        fn open_effects_table(&mut self) -> Result<bool, ()> {
+            Ok(false)
+        }
+    }
+    impl WebPathAllocator for TestAlloc {
+        fn allocate_web_array(
+            &mut self,
+            _kind: WebArrayKind,
+            _elements: u32,
+            byte_length: u32,
+        ) -> Result<Option<MissionAllocation>, ()> {
+            Ok(Some(self.alloc_bytes(byte_length as usize)))
+        }
+    }
+
+    struct SliceChunk<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> WebPathChunk for SliceChunk<'a> {
+        type Error = ();
+        type Bound = i32;
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn is_writing(&self) -> bool {
+            false
+        }
+        fn active_bound(&self) -> Option<i32> {
+            Some(self.bytes.len() as i32)
+        }
+        fn seek_current(&mut self) -> Result<i32, ()> {
+            Ok(self.pos as i32)
+        }
+        fn read_bound(&self, bound: i32) -> Result<i32, ()> {
+            Ok(bound)
+        }
+        fn read_data(&mut self, destination: &mut [u8]) -> Result<usize, ()> {
+            let avail = (self.bytes.len() - self.pos).min(destination.len());
+            destination[..avail].copy_from_slice(&self.bytes[self.pos..self.pos + avail]);
+            self.pos += avail;
+            Ok(avail)
+        }
+    }
+
+    fn make_node_bytes(pos: [f32; 3], flags: u16, id: u16) -> [u8; 30] {
+        let mut b = [0u8; 30];
+        b[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        b[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        b[8..12].copy_from_slice(&pos[2].to_le_bytes());
+        b[12..14].copy_from_slice(&flags.to_le_bytes());
+        b[14..16].copy_from_slice(&id.to_le_bytes());
+        b
+    }
+
+    fn load_nodes(nodes: &[[u8; 30]]) -> MissionComponent {
+        let mut payload = 0x01ab_cedfu32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        for n in nodes {
+            payload.extend_from_slice(n);
+        }
+        let mut alloc = TestAlloc::new();
+        let comp_alloc = alloc
+            .allocate(MissionComponentKind::WebPath)
+            .unwrap()
+            .unwrap();
+        let mut comp =
+            MissionComponent::construct(MissionComponentKind::WebPath, comp_alloc).unwrap();
+        let mut chunk = SliceChunk {
+            bytes: &payload,
+            pos: 0,
+        };
+        comp.load_web_nodes(&mut alloc, &mut chunk).unwrap();
+        comp
+    }
+
+    #[test]
+    fn get_near_node_rva_14c9a0_matches_flags_skips_blocked_and_min_radius() {
+        // Nodes sorted by X, as check.bin stores them.
+        let comp = load_nodes(&[
+            make_node_bytes([-10.0, 0.0, 0.0], WEBF_RAIL, 1),
+            make_node_bytes([0.0, 0.0, 0.0], WEBF_RAIL | WEBF_BLOCKED, 2),
+            make_node_bytes([2.0, 0.0, 0.0], WEBF_STOP, 3),
+            make_node_bytes([5.0, 0.0, 0.0], WEBF_RAIL, 4),
+            make_node_bytes([20.0, 0.0, 0.0], WEBF_RAIL, 5),
+        ]);
+        let view = comp.web_path().unwrap();
+        // Node 1 at x=0 is blocked, so nearest rail|stop to (0,0,0) is node 2 (WEBF_STOP at x=2).
+        assert_eq!(
+            view.get_near_node([0.0, 0.0, 0.0], -1.0, WEBF_RAIL | WEBF_STOP),
+            Ok(2)
+        );
+        // Requiring WEBF_RAIL skips node 2 (WEBF_STOP only) and picks node 3 at x=5.
+        assert_eq!(view.get_near_node([0.0, 0.0, 0.0], -1.0, WEBF_RAIL), Ok(3));
+        // Positive radius acts as minimum distance: radius=3.0 skips node 2 (dist=2) and picks node 3 (dist=5).
+        assert_eq!(
+            view.get_near_node([0.0, 0.0, 0.0], 3.0, WEBF_RAIL | WEBF_STOP),
+            Ok(3)
+        );
+        // Unmatched flags return -1.
+        assert_eq!(
+            view.get_near_node([0.0, 0.0, 0.0], -1.0, WEBF_SEMAPHORE),
+            Ok(-1)
+        );
+        // Empty graph returns -1.
+        let empty = load_nodes(&[]);
+        assert_eq!(
+            empty
+                .web_path()
+                .unwrap()
+                .get_near_node([0.0, 0.0, 0.0], -1.0, WEB_NODES_ANY),
+            Ok(-1)
+        );
+    }
+
+    #[test]
+    fn or_node_flags_mutates_in_place_and_rejects_out_of_bounds() {
+        let mut comp = load_nodes(&[make_node_bytes([0.0, 0.0, 0.0], WEBF_RAIL, 10)]);
+        assert_eq!(
+            comp.or_node_flags(0, u32::from(WEBF_SEMA_SEARCHED | WEBF_SEMAPHORE))
+                .unwrap(),
+            WEBF_RAIL | WEBF_SEMA_SEARCHED | WEBF_SEMAPHORE
+        );
+        assert_eq!(
+            comp.web_path().unwrap().node(0).unwrap().flags(),
+            WEBF_RAIL | WEBF_SEMA_SEARCHED | WEBF_SEMAPHORE
+        );
+        assert!(comp
+            .or_node_flags(1, u32::from(WEBF_SEMA_SEARCHED))
+            .is_err());
+    }
+}
 
 #[path = "mission_web_path_reset.rs"]
 mod reset;

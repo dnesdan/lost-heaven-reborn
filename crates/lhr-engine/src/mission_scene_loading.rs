@@ -129,14 +129,13 @@ fn publish(
 pub const TIME_TRANSPARENT_MIN_FADE: i16 = 83;
 
 /// Deferred `C_mission` owners around this slice (marker-only, no credit):
-/// `FrmActBuff_GetActor` (GAME 0x546280, mafia-re
-/// `game/mission/Mission.cpp:1924-1952`), and the whole `Open`/`CreateActor`/
-/// `Tick` bodies. `FrmActBuff_StoreActor` and the rest of the `FrmActBuff`
+/// the whole `Open`/`CreateActor`/`Tick` bodies. `FrmActBuff_StoreActor`,
+/// `FrmActBuff_GetActor` (GAME 0x546280) and the rest of the `FrmActBuff`
 /// family are ported below; only actor/car/scene effects stay behind caller
 /// backends.
-/// Deferred actor-takeback side of the frame/actor buffer (GAME 0x546280,
-/// mafia-re `game/mission/Mission.cpp:1924-1952`).
-pub const FRM_ACT_BUFF_GET_ACTOR_DEFERRED: bool = true;
+/// `FrmActBuff_GetActor` (GAME 0x546280, mafia-re
+/// `game/mission/Mission.cpp:1932-1961`) is ported below.
+pub const FRM_ACT_BUFF_GET_ACTOR_DEFERRED: bool = false;
 /// Deferred mission open path; settings application stays host-callback only.
 pub const MISSION_OPEN_DEFERRED: bool = true;
 /// Deferred actor factory path.
@@ -221,13 +220,85 @@ pub fn finish_time_transparent_objects<B: TimeTransparentBackend>(
 /// `S_frame_actor_buffer` entry (mafia-re `game/mission/Mission.h:97-107`):
 /// the kept actor (none for a stored model), its frame or the model, the file
 /// name without folders, and the `StoreActor` release flag (always false for a
-/// stored model). Actor behavior (`StoreActor`/`GetActor`) stays deferred.
+/// stored model).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameActorBufferEntry {
     pub actor: Option<FrameKey>,
     pub frame: FrameKey,
     pub name: Vec<u8>,
     pub release_frame: bool,
+}
+
+/// Owned wrapper around `C_mission::frame_actor_buffer` providing method-form
+/// access to the `FrmActBuff` store/get family.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameActorBuffer {
+    pub entries: Vec<FrameActorBufferEntry>,
+}
+
+impl FrameActorBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entries(&self) -> &[FrameActorBufferEntry] {
+        &self.entries
+    }
+
+    pub fn entries_mut(&mut self) -> &mut Vec<FrameActorBufferEntry> {
+        &mut self.entries
+    }
+
+    pub fn store_model(&mut self, model: Option<FrameKey>, file_name: &[u8]) {
+        frm_act_buff_store_model(&mut self.entries, model, file_name);
+    }
+
+    pub fn find_model(&self, name: &[u8]) -> Option<usize> {
+        frm_act_buff_find_model(&self.entries, name)
+    }
+
+    pub fn get_model(&mut self, name: &[u8]) -> Option<FrameKey> {
+        frm_act_buff_get_model(&mut self.entries, name)
+    }
+
+    pub fn store_actor<B: FrmActBuffStoreBackend>(
+        &mut self,
+        backend: &mut B,
+        actor: Option<FrameKey>,
+        keep: [Option<FrameKey>; 2],
+        release_frame: bool,
+    ) -> bool {
+        frm_act_buff_store_actor(&mut self.entries, backend, actor, keep, release_frame)
+    }
+
+    pub fn find_actor<F: Fn(FrameKey) -> i32>(
+        &self,
+        name: &[u8],
+        actor_type: i32,
+        actor_type_of: F,
+    ) -> Option<usize> {
+        frm_act_buff_find_actor(&self.entries, name, actor_type, actor_type_of)
+    }
+
+    pub fn take_actor<F: Fn(FrameKey) -> i32>(
+        &mut self,
+        name: &[u8],
+        actor_type: i32,
+        actor_type_of: F,
+    ) -> Option<FrameActorBufferEntry> {
+        frm_act_buff_take_actor(&mut self.entries, name, actor_type, actor_type_of)
+    }
+
+    /// Take back a buffered actor matching model filename `name` and
+    /// `actor_type` (GAME `0x546280`, `C_mission::FrmActBuff_GetActor`).
+    pub fn get_actor<B: FrmActBuffGetActorBackend>(
+        &mut self,
+        backend: &mut B,
+        name: &[u8],
+        actor_type: i32,
+    ) -> Option<FrameKey> {
+        frm_act_buff_get_actor(&mut self.entries, backend, name, actor_type)
+    }
 }
 
 /// File-name tail after the last `\`, else the whole name (mafia-re
@@ -287,6 +358,99 @@ pub fn frm_act_buff_find_model(buffer: &[FrameActorBufferEntry], name: &[u8]) ->
     (0..buffer.len()).rev().find(|&index| {
         buffer[index].actor.is_none() && buffer[index].name.eq_ignore_ascii_case(name)
     })
+}
+
+/// Entry point of `C_mission::FrmActBuff_GetActor` (GAME VA `0x546280`,
+/// RVA `0x146280`).
+pub const FRM_ACT_BUFF_GET_ACTOR_ENTRY: u32 = 0x546280;
+/// Native `ACTOR_PLAYER` type word (`2`, tested at Game.exe `0x546383`).
+pub const BUFFERED_ACTOR_TYPE_PLAYER: i32 = 2;
+/// Native `ACTOR_CAR` type word (`4`, tested at Game.exe `0x546388`).
+pub const BUFFERED_ACTOR_TYPE_CAR: i32 = 4;
+/// Native `ACTOR_ENTITY` type word (`27` = `0x1b`, tested at Game.exe `0x54638d`).
+pub const BUFFERED_ACTOR_TYPE_ENTITY: i32 = 27;
+
+/// Host effects for [`frm_act_buff_get_actor`] (GAME `0x546280`): reading the
+/// actor's type word (`[actor + 0x10]`), calling `C_actor::Rebirth`
+/// (`0x406dd0`), and dispatching the post-unlink type-specific revival
+/// (`C_entity::ResetState` `0x507c80` -> `C_human::Activate` `0x58ac90` for
+/// entities, `C_human::Activate` for players, `C_car::Reset(0.0f, true)`
+/// `0x422be0` + `C_car::SetFuel(GetTankSize())` `0x4cb6e0` for cars).
+pub trait FrmActBuffGetActorBackend {
+    fn buffered_actor_type(&self, actor: FrameKey) -> i32;
+    fn rebirth_buffered_actor(&mut self, actor: FrameKey);
+    fn reset_buffered_entity_state(&mut self, actor: FrameKey);
+    fn activate_buffered_human(&mut self, actor: FrameKey);
+    fn reset_buffered_car_full_tank(&mut self, car: FrameKey);
+}
+
+/// Pure reverse search matching `C_mission::FrmActBuff_GetActor` (GAME
+/// `0x546280`, `0x5462a6..0x5462dc`): returns the last buffer index whose
+/// stored filename matches `name` case-insensitively (`_stricmp`), carries an
+/// actor (`Some`), and has `actor_type_of(actor) == actor_type`.
+pub fn frm_act_buff_find_actor<F: Fn(FrameKey) -> i32>(
+    buffer: &[FrameActorBufferEntry],
+    name: &[u8],
+    actor_type: i32,
+    actor_type_of: F,
+) -> Option<usize> {
+    (0..buffer.len()).rev().find(|&index| {
+        let entry = &buffer[index];
+        entry.name.eq_ignore_ascii_case(name)
+            && entry
+                .actor
+                .is_some_and(|actor| actor_type_of(actor) == actor_type)
+    })
+}
+
+/// Pure entry transfer for `C_mission::FrmActBuff_GetActor`: unlinks the last
+/// matching buffered actor entry via native back-swap (`swap_remove`) and
+/// returns the removed entry (actor + frame + name + release flag) without
+/// running actor revival callbacks.
+pub fn frm_act_buff_take_actor<F: Fn(FrameKey) -> i32>(
+    buffer: &mut Vec<FrameActorBufferEntry>,
+    name: &[u8],
+    actor_type: i32,
+    actor_type_of: F,
+) -> Option<FrameActorBufferEntry> {
+    let index = frm_act_buff_find_actor(buffer, name, actor_type, actor_type_of)?;
+    Some(buffer.swap_remove(index))
+}
+
+/// FUNCTION: GAME RVA 0x146280, VA 0x546280 (mafia-re c894500,
+/// `game/mission/Mission.cpp:1932-1961`, `C_mission::FrmActBuff_GetActor`):
+/// searches `buffer` from back to front for an actor entry whose basename
+/// matches `name` case-insensitively and whose actor type equals `actor_type`.
+/// On a match: runs `Rebirth`, unlinks the entry with a back-swap
+/// (`swap_remove`), then runs the type-specific revival (`ACTOR_ENTITY`:
+/// `ResetState` + `Activate`; `ACTOR_PLAYER`: `Activate`; `ACTOR_CAR`:
+/// `Reset(0.0f, true)` + `SetFuel(GetTankSize())`) and returns the actor.
+pub fn frm_act_buff_get_actor<B: FrmActBuffGetActorBackend>(
+    buffer: &mut Vec<FrameActorBufferEntry>,
+    backend: &mut B,
+    name: &[u8],
+    actor_type: i32,
+) -> Option<FrameKey> {
+    let index = frm_act_buff_find_actor(buffer, name, actor_type, |actor| {
+        backend.buffered_actor_type(actor)
+    })?;
+    let actor = buffer[index].actor?;
+    backend.rebirth_buffered_actor(actor);
+    let _removed = buffer.swap_remove(index);
+    match backend.buffered_actor_type(actor) {
+        BUFFERED_ACTOR_TYPE_ENTITY => {
+            backend.reset_buffered_entity_state(actor);
+            backend.activate_buffered_human(actor);
+        }
+        BUFFERED_ACTOR_TYPE_PLAYER => {
+            backend.activate_buffered_human(actor);
+        }
+        BUFFERED_ACTOR_TYPE_CAR => {
+            backend.reset_buffered_car_full_tank(actor);
+        }
+        _ => {}
+    }
+    Some(actor)
 }
 
 /// Actor-kind dispatch shared by the `FrmActBuff` store/take-back ports
@@ -4401,7 +4565,7 @@ mod tests {
         frm_act_buff_store_model(&mut buffer, Some(FrameKey(12)), b"plain.i3d");
         assert_eq!(buffer.len(), 2);
         assert_eq!(buffer[1].name, b"plain.i3d".to_vec());
-        const { assert!(FRM_ACT_BUFF_GET_ACTOR_DEFERRED) };
+        const { assert!(!FRM_ACT_BUFF_GET_ACTOR_DEFERRED) };
         const { assert!(MISSION_OPEN_DEFERRED) };
         const { assert!(MISSION_CREATE_ACTOR_DEFERRED) };
         const { assert!(MISSION_TICK_DEFERRED) };
@@ -4434,6 +4598,158 @@ mod tests {
         );
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer[0].frame, FrameKey(13));
+    }
+    struct GetActorFake {
+        types: Vec<(FrameKey, i32)>,
+        calls: Vec<(&'static str, FrameKey)>,
+    }
+    impl FrmActBuffGetActorBackend for GetActorFake {
+        fn buffered_actor_type(&self, actor: FrameKey) -> i32 {
+            self.types
+                .iter()
+                .find_map(|&(key, ty)| (key == actor).then_some(ty))
+                .unwrap_or(-1)
+        }
+        fn rebirth_buffered_actor(&mut self, actor: FrameKey) {
+            self.calls.push(("rebirth", actor));
+        }
+        fn reset_buffered_entity_state(&mut self, actor: FrameKey) {
+            self.calls.push(("reset_entity_state", actor));
+        }
+        fn activate_buffered_human(&mut self, actor: FrameKey) {
+            self.calls.push(("activate_human", actor));
+        }
+        fn reset_buffered_car_full_tank(&mut self, car: FrameKey) {
+            self.calls.push(("reset_car_full_tank", car));
+        }
+    }
+    #[test]
+    fn frm_act_buff_get_actor_rva_146280_reverse_search_swap_remove_and_dispatch() {
+        // GAME 0x546280, mafia-re `game/mission/Mission.cpp:1932-1961`.
+        assert_eq!(FRM_ACT_BUFF_GET_ACTOR_ENTRY, 0x546280);
+        let mut buf = FrameActorBuffer::new();
+        buf.store_model(Some(FrameKey(10)), b"models\\taxi10.i3d");
+        buf.entries_mut().push(FrameActorBufferEntry {
+            actor: Some(FrameKey(1)),
+            frame: FrameKey(101),
+            name: b"taxi10.i3d".to_vec(),
+            release_frame: true,
+        });
+        buf.entries_mut().push(FrameActorBufferEntry {
+            actor: Some(FrameKey(2)),
+            frame: FrameKey(102),
+            name: b"taxi10.i3d".to_vec(),
+            release_frame: true,
+        });
+        buf.entries_mut().push(FrameActorBufferEntry {
+            actor: Some(FrameKey(3)),
+            frame: FrameKey(103),
+            name: b"tommy.i3d".to_vec(),
+            release_frame: false,
+        });
+        buf.entries_mut().push(FrameActorBufferEntry {
+            actor: Some(FrameKey(4)),
+            frame: FrameKey(104),
+            name: b"ped.i3d".to_vec(),
+            release_frame: false,
+        });
+        buf.entries_mut().push(FrameActorBufferEntry {
+            actor: Some(FrameKey(5)),
+            frame: FrameKey(105),
+            name: b"misc.i3d".to_vec(),
+            release_frame: false,
+        });
+        let mut backend = GetActorFake {
+            types: vec![
+                (FrameKey(1), BUFFERED_ACTOR_TYPE_CAR),
+                (FrameKey(2), BUFFERED_ACTOR_TYPE_CAR),
+                (FrameKey(3), BUFFERED_ACTOR_TYPE_PLAYER),
+                (FrameKey(4), BUFFERED_ACTOR_TYPE_ENTITY),
+                (FrameKey(5), 99),
+            ],
+            calls: Vec::new(),
+        };
+
+        // Wrong type misses without mutating buffer or invoking callbacks.
+        assert_eq!(
+            buf.get_actor(&mut backend, b"taxi10.i3d", BUFFERED_ACTOR_TYPE_PLAYER),
+            None
+        );
+        assert!(backend.calls.is_empty());
+        assert_eq!(buf.entries().len(), 6);
+
+        // Reverse search picks the LAST matching car (FrameKey(2)), case-insensitively.
+        assert_eq!(
+            buf.get_actor(&mut backend, b"TAXI10.I3D", BUFFERED_ACTOR_TYPE_CAR),
+            Some(FrameKey(2))
+        );
+        assert_eq!(
+            backend.calls,
+            vec![
+                ("rebirth", FrameKey(2)),
+                ("reset_car_full_tank", FrameKey(2)),
+            ]
+        );
+        // Back-swap moved last entry (FrameKey(5)) into slot 2.
+        assert_eq!(buf.entries().len(), 5);
+        assert_eq!(buf.entries()[2].actor, Some(FrameKey(5)));
+
+        // Entity falls through from ResetState into Activate.
+        backend.calls.clear();
+        assert_eq!(
+            buf.get_actor(&mut backend, b"PED.I3D", BUFFERED_ACTOR_TYPE_ENTITY),
+            Some(FrameKey(4))
+        );
+        assert_eq!(
+            backend.calls,
+            vec![
+                ("rebirth", FrameKey(4)),
+                ("reset_entity_state", FrameKey(4)),
+                ("activate_human", FrameKey(4)),
+            ]
+        );
+
+        // Player activates without entity ResetState.
+        backend.calls.clear();
+        assert_eq!(
+            buf.get_actor(&mut backend, b"tommy.i3d", BUFFERED_ACTOR_TYPE_PLAYER),
+            Some(FrameKey(3))
+        );
+        assert_eq!(
+            backend.calls,
+            vec![("rebirth", FrameKey(3)), ("activate_human", FrameKey(3))]
+        );
+
+        // Other actor types run only Rebirth.
+        backend.calls.clear();
+        assert_eq!(
+            buf.get_actor(&mut backend, b"misc.i3d", 99),
+            Some(FrameKey(5))
+        );
+        assert_eq!(backend.calls, vec![("rebirth", FrameKey(5))]);
+
+        // Pure take_actor transfers the full entry (actor + frame) cleanly, leaving
+        // model-only entry untouched.
+        let taken = buf.take_actor(b"taxi10.i3d", BUFFERED_ACTOR_TYPE_CAR, |_| {
+            BUFFERED_ACTOR_TYPE_CAR
+        });
+        assert_eq!(
+            taken,
+            Some(FrameActorBufferEntry {
+                actor: Some(FrameKey(1)),
+                frame: FrameKey(101),
+                name: b"taxi10.i3d".to_vec(),
+                release_frame: true,
+            })
+        );
+        // Only the model-only entry remains; get_actor never matches model-only entries.
+        assert_eq!(buf.entries().len(), 1);
+        assert_eq!(
+            buf.get_actor(&mut backend, b"taxi10.i3d", BUFFERED_ACTOR_TYPE_CAR),
+            None
+        );
+        assert_eq!(buf.get_model(b"taxi10.i3d"), Some(FrameKey(10)));
+        assert!(buf.entries().is_empty());
     }
     struct StoreActorFake {
         frame: Option<FrameKey>,

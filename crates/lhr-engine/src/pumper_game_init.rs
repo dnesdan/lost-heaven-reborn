@@ -459,6 +459,44 @@ impl ActorWorld {
                 }
             }
         }
+        if let Some(human) = entry.human.as_ref() {
+            if let Some(obj) = human
+                .runtime
+                .coll_objects
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+            {
+                return Some(obj);
+            }
+        }
+        if let Some(car) = entry.car.as_ref() {
+            if let Some(obj) = car
+                .session_handles()
+                .dyn_coll_objects
+                .iter()
+                .find(|obj| obj.key() == key)
+            {
+                return Some(obj);
+            }
+        }
+        if let Some(railway) = entry.railway.as_ref() {
+            if let Some(rt) = railway.runtime() {
+                if let Some(obj) = rt.colls.iter().find(|obj| obj.key() == key) {
+                    return Some(obj);
+                }
+                if let Some(obj) = rt
+                    .dummy_colls
+                    .iter()
+                    .map(|d| &d.coll)
+                    .find(|obj| obj.key() == key)
+                {
+                    return Some(obj);
+                }
+                if let Some(obj) = rt.person_colls.iter().find(|obj| obj.key() == key) {
+                    return Some(obj);
+                }
+            }
+        }
         None
     }
 
@@ -540,6 +578,90 @@ impl ActorWorld {
                         format!(
                             "TrafficElementInvMatrix: generator {generator:?} element {element} has no inv_matrix"
                         )
+                    })
+            }
+            DynamicCollisionMatrix::CarModelMatrix(actor) => {
+                let frame_ref = self
+                    .state(actor)
+                    .map_err(|error| format!("CarModelMatrix actor: {error:?}"))?
+                    .frame
+                    .ok_or_else(|| format!("CarModelMatrix: actor {actor:?} has no frame"))?;
+                let key = live_frame_key(arena, frame_ref)?;
+                arena
+                    .world_matrix(key)
+                    .map(|m| m.elements)
+                    .map_err(|error| format!("CarModelMatrix GetMatrix: {error:?}"))
+            }
+            DynamicCollisionMatrix::CarInvModelMatrix(actor) => {
+                let frame_ref = self
+                    .state(actor)
+                    .map_err(|error| format!("CarInvModelMatrix actor: {error:?}"))?
+                    .frame
+                    .ok_or_else(|| format!("CarInvModelMatrix: actor {actor:?} has no frame"))?;
+                let key = live_frame_key(arena, frame_ref)?;
+                let world = arena
+                    .world_matrix(key)
+                    .map_err(|error| format!("CarInvModelMatrix GetMatrix: {error:?}"))?;
+                let (inv, _) = world
+                    .inverse()
+                    .map_err(|error| format!("CarInvModelMatrix Inverse: {error:?}"))?;
+                Ok(inv.elements)
+            }
+            DynamicCollisionMatrix::RailwayCollMatrix { actor, index } => {
+                let rlw = self
+                    .railway(actor)
+                    .map_err(|error| format!("RailwayCollMatrix actor: {error:?}"))?;
+                let rt = rlw
+                    .runtime()
+                    .ok_or_else(|| format!("RailwayCollMatrix: actor {actor:?} has no runtime"))?;
+                if index == 0 {
+                    Ok(rt.coll_matrix.elements)
+                } else {
+                    let frame = rt
+                        .wagon_frames
+                        .get(index - 1)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            format!("RailwayCollMatrix: actor {actor:?} wagon {index} missing")
+                        })?;
+                    arena
+                        .world_matrix(frame)
+                        .map(|m| m.elements)
+                        .map_err(|error| format!("RailwayCollMatrix wagon GetMatrix: {error:?}"))
+                }
+            }
+            DynamicCollisionMatrix::RailwayInvMatrix { actor, index } => {
+                let rlw = self
+                    .railway(actor)
+                    .map_err(|error| format!("RailwayInvMatrix actor: {error:?}"))?;
+                rlw.runtime()
+                    .and_then(|rt| rt.inv_matrices.get(index))
+                    .map(|m| m.elements)
+                    .ok_or_else(|| {
+                        format!("RailwayInvMatrix: actor {actor:?} index {index} missing")
+                    })
+            }
+            DynamicCollisionMatrix::RailwayDummyMatrix { actor, index } => {
+                let rlw = self
+                    .railway(actor)
+                    .map_err(|error| format!("RailwayDummyMatrix actor: {error:?}"))?;
+                rlw.runtime()
+                    .and_then(|rt| rt.dummy_colls.get(index))
+                    .map(|d| d.matrix.elements)
+                    .ok_or_else(|| {
+                        format!("RailwayDummyMatrix: actor {actor:?} index {index} missing")
+                    })
+            }
+            DynamicCollisionMatrix::RailwayDummyInvMatrix { actor, index } => {
+                let rlw = self
+                    .railway(actor)
+                    .map_err(|error| format!("RailwayDummyInvMatrix actor: {error:?}"))?;
+                rlw.runtime()
+                    .and_then(|rt| rt.dummy_colls.get(index))
+                    .map(|d| d.inv_matrix.elements)
+                    .ok_or_else(|| {
+                        format!("RailwayDummyInvMatrix: actor {actor:?} index {index} missing")
                     })
             }
         }

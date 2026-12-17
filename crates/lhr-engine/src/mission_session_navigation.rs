@@ -21,6 +21,17 @@ use crate::mission_components::{
 use crate::mission_navigation_input::{load_installed_navigation, NavigationLoadOutcome};
 use std::collections::BTreeMap;
 
+/// Navigation web node/connection flags (`WEBF_*`, mafia-re c894500
+/// `game/ai/pathweb.h:26-65`; verified against `Game.exe` `0x54c9a0`,
+/// `0x54cd20`, `0x486c30`, `0x487120`, `0x4f28c0`).
+pub const WEBF_RAIL: u16 = 0x0004;
+pub const WEBF_STOP: u16 = 0x0008;
+pub const WEBF_ONEWAY: u16 = 0x0080;
+pub const WEBF_SEMAPHORE: u16 = 0x0800;
+pub const WEBF_SEMA_SEARCHED: u16 = 0x1000;
+pub const WEBF_BLOCKED: u16 = 0x4000;
+pub const WEB_NODES_ANY: u16 = 0xffff;
+
 /// Host admission for the session navigation domain.
 const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LIVE_ALLOCATIONS: usize = 1_048_576;
@@ -230,6 +241,26 @@ impl SessionNavigation {
     pub fn node_flags(&self, index: usize) -> Option<u16> {
         let view = self.component.as_ref()?.web_path()?;
         view.node(index).map(|node| node.flags())
+    }
+
+    /// Bitwise-OR `flags` (low 16 bits, matching native `C_web_node::flags`
+    /// `ushort` at `+0xc`) into an active loaded node's flags word. Used by
+    /// `C_railway::GameInit` (`0x48c448`, `0x48c7e4`, `0x48cc13`) to mark
+    /// `WEBF_SEMA_SEARCHED` and `WEBF_SEMAPHORE`.
+    pub fn or_node_flags(&mut self, node: usize, flags: u32) -> Result<(), String> {
+        match (&self.outcome, self.component.as_mut()) {
+            (SessionNavigationOutcome::Loaded { .. }, Some(component)) => component
+                .or_node_flags(node, flags)
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}")),
+            (SessionNavigationOutcome::NotAttempted, _) => {
+                Err("the Open navigation load was not attempted".into())
+            }
+            (SessionNavigationOutcome::Loaded { .. }, None) => {
+                Err("the loaded navigation owner was destroyed".into())
+            }
+            _ => Err("the Open navigation load has no completed live owner".into()),
+        }
     }
 
     /// Total connection count across live nodes; zero unless loaded.
@@ -571,5 +602,25 @@ mod tests {
         // The interrupted component refuses teardown; the disposal boundary
         // stays explicit instead of freeing a retained prefix implicitly.
         assert!(nav.destroy().is_err());
+    }
+
+    #[test]
+    fn or_node_flags_sets_bits_on_loaded_node_and_rejects_unloaded() {
+        let scratch = Scratch::new();
+        let mut nav = SessionNavigation::new();
+        assert!(nav.or_node_flags(0, u32::from(WEBF_SEMA_SEARCHED)).is_err());
+        let mut n0 = [0u8; 30];
+        n0[12..14].copy_from_slice(&WEBF_RAIL.to_le_bytes());
+        scratch.write("check.bin", &payload(&[n0], &[]));
+        nav.load(&scratch.installation(), "check.bin").unwrap();
+        assert_eq!(nav.node_flags(0), Some(WEBF_RAIL));
+        nav.or_node_flags(0, u32::from(WEBF_SEMA_SEARCHED | WEBF_SEMAPHORE))
+            .unwrap();
+        assert_eq!(
+            nav.node_flags(0),
+            Some(WEBF_RAIL | WEBF_SEMA_SEARCHED | WEBF_SEMAPHORE)
+        );
+        assert!(nav.or_node_flags(1, u32::from(WEBF_SEMA_SEARCHED)).is_err());
+        nav.destroy().unwrap();
     }
 }

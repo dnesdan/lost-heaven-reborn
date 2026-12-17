@@ -145,6 +145,10 @@ pub enum MissionDiscardPhase {
     TrafficGeneratorRelease,
     PumperRelease,
     BridgeRelease,
+    TrafficCarRelease,
+    CarRelease,
+    HumanPlayerEntityRelease,
+    RailwayRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -340,6 +344,14 @@ pub enum MissionDiscardCause {
     /// The host release of bridges' `GameInit` state (sounds, nadparnik
     /// dynamic collision, and second-bridge steamship models/sounds) stopped.
     BridgeRelease(String),
+    /// The host release of `C_traffic_car::GameInit` state stopped.
+    TrafficCarRelease(String),
+    /// The host release of `C_car::GameInit` state stopped.
+    CarRelease(String),
+    /// The host release of `C_human`/`C_player`/`C_entity` `GameInit` state stopped.
+    HumanPlayerEntityRelease(String),
+    /// The host release of `C_railway::GameInit` state stopped.
+    RailwayRelease(String),
 }
 
 #[derive(Debug)]
@@ -711,6 +723,13 @@ pub struct MissionLoadSession {
     /// `srand(time(NULL))` (the host time input of `DriverAndConsoles`), or
     /// a later host reseed through `seed_owned_game_random`.
     init_random_seed: Option<u32>,
+    /// `mafiaLoadSave.settings` audio volume fields (`GetSpeechVolume` `0x5e5fb0`).
+    profile_audio: crate::game_loadsave_lifecycle::ProfileAudioSettings,
+    /// `C_traffic_car` process statics (`car_names`, `car_indices`, `pool`,
+    /// `bridge`, `mafian_vystrik`).
+    traffic_car_statics: crate::traffic_car_actor::TrafficCarStatics,
+    /// `C_railway` process globals (`ranims`, `rail_glass`, `sirens`, etc.).
+    railway_globals: crate::railway_actor::RailwayGlobalState,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
     /// statics `t_horn`, `try_do_rici`, `taxi_timer`, `t_scream` and
     /// `first_frame`, `array`, `anims`; GAME 0x63d730, 0x63d738, 0x63d734,
@@ -1036,20 +1055,37 @@ pub const EFFECTS_START_STOP: &str = "ff_manager.GameInit (GAME 0x4446b0, called
 mod actors_game_init;
 #[path = "session_bridge_game_init.rs"]
 mod bridge_game_init;
+#[path = "session_car_calm.rs"]
+mod car_calm;
+#[path = "session_car_game_init.rs"]
+mod car_game_init;
+#[path = "session_entity_game_init.rs"]
+mod entity_game_init;
+#[path = "session_human_player_game_init.rs"]
+mod human_player_game_init;
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
 mod player_select;
+#[path = "session_railway_game_init.rs"]
+mod railway_game_init;
+#[path = "session_traffic_car_game_init.rs"]
+mod traffic_car_game_init;
 pub use actors_game_init::{
     ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
     SessionActorSoundEntry, TrafficModelCensusEntry, TrafficModelOpen,
 };
+pub use car_game_init::CarGameInitSessionReport;
+pub use entity_game_init::EntityGameInitSessionReport;
+pub use human_player_game_init::{HumanGameInitSessionReport, PlayerGameInitSessionReport};
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
     SessionActorProgramError, SessionGameDiffPrograms, SessionProgramEffects,
     GAME_INIT_DISPATCH_BUDGET, GAME_INIT_PROGRAM_LOCALES,
 };
 pub use player_select::PlayerSelectReport;
+pub use railway_game_init::RailwayGameInitSessionReport;
+pub use traffic_car_game_init::TrafficCarGameInitSessionReport;
 
 impl MissionLoadSession {
     pub fn new(
@@ -1152,6 +1188,9 @@ impl MissionLoadSession {
             frame_actor_buffer: Vec::new(),
             actor_sound_buffer: Vec::new(),
             init_random_seed: None,
+            profile_audio: Default::default(),
+            traffic_car_statics: Default::default(),
+            railway_globals: Default::default(),
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
@@ -3658,6 +3697,18 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::BridgeRelease;
         self.release_bridges_for_disposal()
             .map_err(MissionDiscardCause::BridgeRelease)?;
+        self.discard.phase = MissionDiscardPhase::TrafficCarRelease;
+        self.release_traffic_cars_host()
+            .map_err(MissionDiscardCause::TrafficCarRelease)?;
+        self.discard.phase = MissionDiscardPhase::CarRelease;
+        self.release_cars_host()
+            .map_err(MissionDiscardCause::CarRelease)?;
+        self.discard.phase = MissionDiscardPhase::HumanPlayerEntityRelease;
+        self.release_humans_players_entities_host()
+            .map_err(MissionDiscardCause::HumanPlayerEntityRelease)?;
+        self.discard.phase = MissionDiscardPhase::RailwayRelease;
+        self.release_railways_host()
+            .map_err(MissionDiscardCause::RailwayRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3684,6 +3735,7 @@ impl MissionLoadSession {
         // touched by `Done` natively (only `Init` clears it), so it stays.
         self.discard.phase = MissionDiscardPhase::GameDoneLists;
         crate::game_housekeeping::lightness_clear(&mut self.game_lists.lightness);
+        crate::game_housekeeping::lightness_clear_live(&mut self.game_lists);
         self.effects.mission_done();
         if !self.game_lists.diff_frames.is_empty() || !self.game_lists.diff_actors.is_empty() {
             return Err(MissionDiscardCause::ClearDiffData {
@@ -3941,6 +3993,12 @@ impl MissionLoadSession {
             loading: &mut self.ls3df_loading,
             pump: &mut self.host_message_pump,
         };
+        // Drain any surviving live shadow items before releasing templates so a
+        // partial actor GameInit failure cannot leak shadow frames.
+        crate::game_housekeeping::drain_shadow_items_for_disposal(
+            &mut self.game_lists,
+            &mut owners,
+        )?;
         let released = crate::game_housekeeping::done_intern_release_shadow_models(
             &mut self.game_lists.shadow_temp,
             &mut owners,

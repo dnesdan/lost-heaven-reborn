@@ -336,6 +336,19 @@ impl DriverSceneOwner {
         self.validate_scene_domain(arena, resources, scene)?;
         arena.create_dummy_frame().map_err(DriverSceneError::Model)
     }
+    /// Original CreateFrame `FRAME_TARGET` arm (type 7, `new I3D_target`,
+    /// LS3DF RVA `0x59490`): returns the constructor's creator reference with
+    /// `I3dTargetState::default()` (`flags = 1`, empty frame list) registered
+    /// on the frame graph. No scene or driver registry membership is added.
+    pub fn create_target_frame(
+        &mut self,
+        arena: &mut ModelArena,
+        resources: &SceneResources,
+        scene: SceneKey,
+    ) -> Result<crate::frame_transform::FrameKey, DriverSceneError<std::convert::Infallible>> {
+        self.validate_scene_domain(arena, resources, scene)?;
+        arena.create_target_frame().map_err(DriverSceneError::Model)
+    }
     /// Original type2 arm delegates the existing canonical light constructor
     /// and CRT stream; lights have no scene registry append here.
     pub fn create_light_frame(
@@ -1274,6 +1287,53 @@ pub(crate) mod tests {
             assert!(matches!(failure.error, DriverSceneError::ForeignDomain));
             assert_eq!(failure.scene, None);
             assert_eq!(arena.global_sector_version(), version);
+            driver
+                .release_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    scene,
+                )
+                .unwrap();
+        });
+    }
+    #[test]
+    fn create_target_frame_validates_scene_domain_and_registers_default_target_state() {
+        Pc24PrecisionState::default().run(|| {
+            let mut arena = ModelArena::default();
+            let mut resources = SceneResources::default();
+            let mut textures = TextureResources::new().unwrap();
+            let mut storage = CpuTextureStorage::default();
+            let mut driver = DriverSceneOwner::default();
+            let scene = driver
+                .create_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    &mut screen(),
+                    &mut MissingImages,
+                    NativeSceneSoundDriver::Absent,
+                )
+                .unwrap();
+            let target = driver
+                .create_target_frame(&mut arena, &resources, scene)
+                .unwrap();
+            assert_eq!(
+                arena.state(target).unwrap().kind,
+                crate::frame_transform::FrameKind::Target
+            );
+            assert_eq!(arena.frame(target).unwrap().references, 1);
+            let target_state = arena.target_state(target).unwrap();
+            assert_eq!(target_state.flags(), 1);
+            assert!(target_state.frames().is_empty());
+
+            arena.release(target).unwrap();
             driver
                 .release_scene(
                     &mut DriverSceneContext {

@@ -36,7 +36,11 @@
 //! cells left empty; it is not ported, so in production the list stays
 //! empty and every empty slot gets a new cell. The arm is ported and tested
 //! with a test-only seed.
-use super::{DynamicCollisionGrid, GameCollision};
+use super::{
+    DynamicCollisionGrid, DynamicCollisionResolver, GameCollision, SessionCollisionQueryError,
+};
+use crate::collision_line::LineQuery;
+use crate::collision_volumes::{line_in_volume, Volume, VolumeGeometry};
 use crate::native_precision::{div, record_precision, sub};
 use crate::native_transform::ftol_low_word;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
@@ -54,6 +58,10 @@ pub const DYNCOLL_SPHERE: u32 = 0x42;
 /// `tDynamicCollObject::type` of a track sphere (`DYNCOLL_TRACK_SPHERE`,
 /// mafia-re c894500 game/collision/g_colls.h:55).
 pub const DYNCOLL_TRACK_SPHERE: u32 = 0x44;
+/// `tDynamicCollObject::type` of an oriented box tested from inside
+/// (`DYNCOLL_OBB_INSIDE`, mafia-re c894500 game/collision/g_colls.h:57;
+/// `LineInVehicle` `0x5c97b0` -> `LineInAABoxInverted` `0x5c5ec0`).
+pub const DYNCOLL_OBB_INSIDE: u32 = 0x45;
 /// `tDynamicCollObject::type` of a track hook (`DYNCOLL_TRACK`, mafia-re
 /// c894500 game/collision/g_colls.h:57).
 pub const DYNCOLL_TRACK: u32 = 0x48;
@@ -62,6 +70,16 @@ pub const DYNCOLL_TRACK: u32 = 0x48;
 /// GAME 0x47e3b7 and 0x47e4ad).
 pub const DYNCOLLF_LOWER: u32 = 0x1;
 pub const DYNCOLLF_UPPER: u32 = 0x2;
+/// `tDynamicCollObject::flags` `DYNCOLLF_VEHICLE` (mafia-re c894500
+/// game/collision/g_colls.h:90; vehicle body collisions).
+pub const DYNCOLLF_VEHICLE: u32 = 0x0000_0200;
+/// `tDynamicCollObject::flags` `DYNCOLLF_RAIL` (mafia-re c894500
+/// game/collision/g_colls.h:88; verified at `Game.exe` `0x48b39b`:
+/// `mov dword ptr [ecx + 0x8], 0x2000`).
+pub const DYNCOLLF_RAIL: u32 = 0x0000_2000;
+/// `tDynamicCollObject::flags` `DYNCOLLF_DROPPED` (mafia-re c894500
+/// game/collision/g_colls.h:103; dropped physical things / weapons).
+pub const DYNCOLLF_DROPPED: u32 = 0x0008_0000;
 /// `tDynamicCollObject::flags` `DYNCOLLF_DOG_PUMPER` (mafia-re c894500
 /// game/collision/g_colls.h:106; `0x100000`, stored by `C_pumper::GameInit`
 /// GAME 0x47e3b7 and 0x47e4ad).
@@ -121,6 +139,30 @@ pub enum DynamicCollisionMatrix {
     TrafficElementInvMatrix {
         generator: ActorReferenceId,
         element: u32,
+    },
+    /// `C_car` model world matrix.
+    CarModelMatrix(ActorReferenceId),
+    /// `C_car` inverse model world matrix.
+    CarInvModelMatrix(ActorReferenceId),
+    /// `C_railway::coll_matrix` (+0x168, `index == 0`) or wagon collision matrix.
+    RailwayCollMatrix {
+        actor: ActorReferenceId,
+        index: usize,
+    },
+    /// `C_railway::inv_matrices[index]` (+0x110).
+    RailwayInvMatrix {
+        actor: ActorReferenceId,
+        index: usize,
+    },
+    /// `C_railway::dummy_colls[index]->matrix` (+0xec).
+    RailwayDummyMatrix {
+        actor: ActorReferenceId,
+        index: usize,
+    },
+    /// `C_railway::dummy_colls[index]->inv_matrix` (+0xec).
+    RailwayDummyInvMatrix {
+        actor: ActorReferenceId,
+        index: usize,
     },
 }
 
@@ -458,6 +500,397 @@ impl GameCollision {
         });
         Ok(())
     }
+
+    /// GAME 0x5c4020 `g_collision::DynGetIn` (mafia-re c894500
+    /// `game/collision/g_c_glob.cpp:523-528`; verified against `Game.exe`
+    /// `0x5c4020..0x5c4048`): if `object` currently belongs to a dynamic grid
+    /// cell, removes it via [`Self::dyn_erase`], then appends `object.key()`
+    /// to `colls`.
+    pub fn dyn_get_in(
+        &mut self,
+        object: &mut DynamicCollisionObject,
+        colls: &mut Vec<DynamicCollisionKey>,
+    ) -> Result<(), DynamicCollisionError> {
+        if object.cell.is_some() {
+            self.dyn_erase(object)?;
+        }
+        colls.push(object.key());
+        Ok(())
+    }
+
+    /// GAME 0x5c41d0 `g_collision::DynGetOut` (mafia-re c894500
+    /// `game/collision/g_c_glob.cpp:532-543`): removes the first occurrence of
+    /// `object.key()` from `colls` and inserts `object` back into the grid.
+    pub fn dyn_get_out(
+        &mut self,
+        object: &mut DynamicCollisionObject,
+        colls: &mut Vec<DynamicCollisionKey>,
+    ) -> Result<(), DynamicCollisionError> {
+        if let Some(at) = colls.iter().position(|&key| key == object.key()) {
+            colls.remove(at);
+        }
+        self.dyn_insert(object)
+    }
+
+    /// GAME 0x5c97b0 `g_collision::LineInVehicle` (mafia-re c894500
+    /// `game/collision/g_c_line.cpp:1320-1404`; verified against `Game.exe`
+    /// `0x5c97b0..0x5c9b7f`): tests a line segment against a vehicle's
+    /// internal dynamic collision list (`colls`), skipping objects with any
+    /// bit in `flags` or listed in `next_coll_owners`. Supports `DYNCOLL_SPHERE`,
+    /// `DYNCOLL_TRACK_SPHERE` (`DYNCOLL_SPHERE_OUTSIDE`), `DYNCOLL_AABB`,
+    /// `DYNCOLL_OBB`, and `DYNCOLL_OBB_INSIDE` (`LineInAABoxInverted`
+    /// `0x5c5ec0`).
+    ///
+    /// Transactional on error: `query` is updated only if the entire scan
+    /// succeeds, returning `Some(key)` when a hit nearer than `query.best_fraction`
+    /// was found.
+    pub fn line_in_vehicle<R: DynamicCollisionResolver + ?Sized>(
+        &self,
+        colls: &[DynamicCollisionKey],
+        flags: u32,
+        query: &mut LineQuery,
+        resolver: &mut R,
+    ) -> Result<Option<DynamicCollisionKey>, SessionCollisionQueryError<R::Error>> {
+        let dir_sq = veh_dot(query.delta, query.delta, [0, 1, 2])?;
+        if dir_sq.abs() < 1.0e-8_f32 {
+            return Ok(None);
+        }
+        let mut work = *query;
+        let mut best_key: Option<DynamicCollisionKey> = None;
+        for &key in colls {
+            let (obj_flags, kind, center, radius, bbox, matrix_ref, inv_matrix_ref) = {
+                let object = resolver
+                    .dynamic_object(key)
+                    .map_err(SessionCollisionQueryError::Resolver)?
+                    .ok_or(SessionCollisionQueryError::MissingDynamicObject(key))?;
+                (
+                    object.flags,
+                    object.kind,
+                    object.sphere_pos,
+                    object.sphere_radius,
+                    object.bbox,
+                    object.matrix,
+                    object.inv_matrix,
+                )
+            };
+            if obj_flags & flags != 0 {
+                continue;
+            }
+            if self
+                .next_coll_owners
+                .iter()
+                .rev()
+                .any(|&owner| owner == key)
+            {
+                continue;
+            }
+            let hit =
+                match kind as u8 as u32 {
+                    DYNCOLL_SPHERE | DYNCOLL_TRACK_SPHERE => {
+                        let offset = [
+                            veh_sub(center[0], work.origin[0])?,
+                            veh_sub(center[1], work.origin[1])?,
+                            veh_sub(center[2], work.origin[2])?,
+                        ];
+                        let b = veh_dot(offset, work.delta, [0, 1, 2])?;
+                        let dist_sq = veh_dot(offset, offset, [0, 1, 2])?;
+                        let disc = veh_sub(
+                            veh_mul(b, b)?,
+                            veh_mul(veh_sub(dist_sq, veh_mul(radius, radius)?)?, dir_sq)?,
+                        )?;
+                        if disc < 0.0 {
+                            false
+                        } else {
+                            let t = veh_div(veh_sub(b, veh_sqrt(disc)?)?, dir_sq)?;
+                            if t < 0.0 || t >= work.best_fraction {
+                                false
+                            } else {
+                                for (axis, c) in center.into_iter().enumerate() {
+                                    work.normal[axis] = veh_sub(
+                                        c,
+                                        veh_add(work.origin[axis], veh_mul(work.delta[axis], t)?)?,
+                                    )?;
+                                }
+                                work.best_fraction = t;
+                                work.primitive = Some(1);
+                                true
+                            }
+                        }
+                    }
+                    DYNCOLL_AABB => {
+                        let volume = Volume {
+                            properties: 0x81,
+                            identity: 1,
+                            geometry: VolumeGeometry::Aabb {
+                                min: bbox[0],
+                                max: bbox[1],
+                            },
+                        };
+                        let saved = work.reject_mask;
+                        work.reject_mask = 0;
+                        let result = line_in_volume(&volume, &mut work)
+                            .map_err(|_| SessionCollisionQueryError::DynamicNumericDomain);
+                        work.reject_mask = saved;
+                        result?
+                    }
+                    DYNCOLL_OBB => {
+                        let forward_ref =
+                            matrix_ref.ok_or(SessionCollisionQueryError::MissingDynamicMatrix {
+                                key,
+                                inverse: false,
+                            })?;
+                        let inverse_ref = inv_matrix_ref.ok_or(
+                            SessionCollisionQueryError::MissingDynamicMatrix { key, inverse: true },
+                        )?;
+                        let matrix = resolver
+                            .resolve_matrix(forward_ref)
+                            .map_err(SessionCollisionQueryError::Resolver)?;
+                        let inverse = resolver
+                            .resolve_matrix(inverse_ref)
+                            .map_err(SessionCollisionQueryError::Resolver)?;
+                        let volume = Volume {
+                            properties: 0x80,
+                            identity: 1,
+                            geometry: VolumeGeometry::XtObb {
+                                min: [0.0; 3],
+                                max: [0.0; 3],
+                                extent_min: bbox[0],
+                                extent_max: bbox[1],
+                                matrix,
+                                inverse,
+                            },
+                        };
+                        let saved = work.reject_mask;
+                        work.reject_mask = 0;
+                        let result = line_in_volume(&volume, &mut work)
+                            .map_err(|_| SessionCollisionQueryError::DynamicNumericDomain);
+                        work.reject_mask = saved;
+                        result?
+                    }
+                    DYNCOLL_OBB_INSIDE => {
+                        let forward_ref =
+                            matrix_ref.ok_or(SessionCollisionQueryError::MissingDynamicMatrix {
+                                key,
+                                inverse: false,
+                            })?;
+                        let inverse_ref = inv_matrix_ref.ok_or(
+                            SessionCollisionQueryError::MissingDynamicMatrix { key, inverse: true },
+                        )?;
+                        let matrix = resolver
+                            .resolve_matrix(forward_ref)
+                            .map_err(SessionCollisionQueryError::Resolver)?;
+                        let inverse = resolver
+                            .resolve_matrix(inverse_ref)
+                            .map_err(SessionCollisionQueryError::Resolver)?;
+                        let end = [
+                            veh_add(work.origin[0], work.delta[0])?,
+                            veh_add(work.origin[1], work.delta[1])?,
+                            veh_add(work.origin[2], work.delta[2])?,
+                        ];
+                        let local_from = veh_transform_point(work.origin, &inverse)?;
+                        let local_to = veh_transform_point(end, &inverse)?;
+                        let local_dir = [
+                            veh_sub(local_to[0], local_from[0])?,
+                            veh_sub(local_to[1], local_from[1])?,
+                            veh_sub(local_to[2], local_from[2])?,
+                        ];
+                        if let Some((t, local_normal)) = line_in_aa_box_inverted(
+                            bbox[0],
+                            bbox[1],
+                            local_from,
+                            local_dir,
+                            work.best_fraction,
+                        )? {
+                            work.best_fraction = t;
+                            work.normal = veh_rotate_vector(local_normal, &matrix)?;
+                            work.primitive = Some(1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+            if hit {
+                best_key = Some(key);
+            }
+        }
+        *query = work;
+        Ok(best_key)
+    }
+
+    /// GAME 0x5c9b80 `g_collision::TestLineInVehicle` (mafia-re c894500
+    /// `game/collision/g_c_line.cpp:1410-1433`; verified against `Game.exe`
+    /// `0x5c9b80..0x5c9e30`): queries `from + dir * t` (`t in [0, 1)`) against
+    /// `colls` via [`Self::line_in_vehicle`], returning the winning collision
+    /// key, fraction, hit position `from + dir * t`, and negated normalized
+    /// outward surface normal.
+    pub fn test_line_in_vehicle<R: DynamicCollisionResolver + ?Sized>(
+        &self,
+        colls: &[DynamicCollisionKey],
+        from: [f32; 3],
+        dir: [f32; 3],
+        flags: u32,
+        resolver: &mut R,
+    ) -> Result<Option<VehicleLineHit>, SessionCollisionQueryError<R::Error>> {
+        let to = [
+            veh_add(from[0], dir[0])?,
+            veh_add(from[1], dir[1])?,
+            veh_add(from[2], dir[2])?,
+        ];
+        let mut query = LineQuery {
+            origin: from,
+            delta: dir,
+            min_xz: [from[0].min(to[0]), from[2].min(to[2])],
+            max_xz: [from[0].max(to[0]), from[2].max(to[2])],
+            reject_mask: 0,
+            best_fraction: 1.0,
+            normal: [0.0; 3],
+            primitive: None,
+        };
+        let Some(target) = self.line_in_vehicle(colls, flags, &mut query, resolver)? else {
+            return Ok(None);
+        };
+        let pos = [
+            veh_add(from[0], veh_mul(dir[0], query.best_fraction)?)?,
+            veh_add(from[1], veh_mul(dir[1], query.best_fraction)?)?,
+            veh_add(from[2], veh_mul(dir[2], query.best_fraction)?)?,
+        ];
+        let negated = [-query.normal[0], -query.normal[1], -query.normal[2]];
+        let normal = veh_normalize(negated)?;
+        Ok(Some(VehicleLineHit {
+            target,
+            fraction: query.best_fraction,
+            pos,
+            normal,
+        }))
+    }
+}
+
+/// Result of a hitting [`GameCollision::test_line_in_vehicle`] call
+/// (`GAME 0x5c9b80`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleLineHit {
+    pub target: DynamicCollisionKey,
+    pub fraction: f32,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+fn veh_add<E>(a: f32, b: f32) -> Result<f32, SessionCollisionQueryError<E>> {
+    crate::collision_swept::add(a, b).map_err(|_| SessionCollisionQueryError::DynamicNumericDomain)
+}
+fn veh_sub<E>(a: f32, b: f32) -> Result<f32, SessionCollisionQueryError<E>> {
+    crate::collision_swept::sub(a, b).map_err(|_| SessionCollisionQueryError::DynamicNumericDomain)
+}
+fn veh_mul<E>(a: f32, b: f32) -> Result<f32, SessionCollisionQueryError<E>> {
+    crate::collision_swept::mul(a, b).map_err(|_| SessionCollisionQueryError::DynamicNumericDomain)
+}
+fn veh_div<E>(a: f32, b: f32) -> Result<f32, SessionCollisionQueryError<E>> {
+    crate::collision_swept::div(a, b).map_err(|_| SessionCollisionQueryError::DynamicNumericDomain)
+}
+fn veh_sqrt<E>(x: f32) -> Result<f32, SessionCollisionQueryError<E>> {
+    crate::collision_swept::sqrt(x).map_err(|_| SessionCollisionQueryError::DynamicNumericDomain)
+}
+fn veh_dot<E>(
+    a: [f32; 3],
+    b: [f32; 3],
+    order: [usize; 3],
+) -> Result<f32, SessionCollisionQueryError<E>> {
+    veh_add(
+        veh_add(
+            veh_mul(a[order[0]], b[order[0]])?,
+            veh_mul(a[order[1]], b[order[1]])?,
+        )?,
+        veh_mul(a[order[2]], b[order[2]])?,
+    )
+}
+fn veh_transform_point<E>(
+    point: [f32; 3],
+    matrix: &[f32; 16],
+) -> Result<[f32; 3], SessionCollisionQueryError<E>> {
+    let [x, y, z] = point;
+    Ok([
+        veh_add(
+            veh_add(
+                veh_add(veh_mul(matrix[8], z)?, veh_mul(matrix[4], y)?)?,
+                veh_mul(matrix[0], x)?,
+            )?,
+            matrix[12],
+        )?,
+        veh_add(
+            veh_add(
+                veh_add(veh_mul(matrix[9], z)?, veh_mul(matrix[1], x)?)?,
+                veh_mul(matrix[5], y)?,
+            )?,
+            matrix[13],
+        )?,
+        veh_add(
+            veh_add(
+                veh_add(veh_mul(matrix[10], z)?, veh_mul(matrix[2], x)?)?,
+                veh_mul(matrix[6], y)?,
+            )?,
+            matrix[14],
+        )?,
+    ])
+}
+fn veh_rotate_vector<E>(
+    vector: [f32; 3],
+    matrix: &[f32; 16],
+) -> Result<[f32; 3], SessionCollisionQueryError<E>> {
+    let mut out = [0.0; 3];
+    for axis in 0..3 {
+        out[axis] = veh_add(
+            veh_add(
+                veh_mul(vector[0], matrix[axis])?,
+                veh_mul(vector[1], matrix[4 + axis])?,
+            )?,
+            veh_mul(vector[2], matrix[8 + axis])?,
+        )?;
+    }
+    Ok(out)
+}
+fn veh_normalize<E>(v: [f32; 3]) -> Result<[f32; 3], SessionCollisionQueryError<E>> {
+    let sq = veh_dot(v, v, [2, 1, 0])?;
+    if veh_sub(sq, 1.0)?.abs() < 1.0e-8_f32 {
+        return Ok(v);
+    }
+    if sq >= 1.0e-8_f32 {
+        let len = veh_sqrt(sq)?;
+        let inv = veh_div(1.0, len)?;
+        return Ok([
+            veh_mul(v[0], inv)?,
+            veh_mul(v[1], inv)?,
+            veh_mul(v[2], inv)?,
+        ]);
+    }
+    Ok(v)
+}
+
+/// GAME 0x5c5ec0 `g_collision::LineInAABoxInverted` (mafia-re c894500
+/// `game/collision/g_c_line.cpp:331-382`): tests exit planes in Y, X, Z order
+/// (`dir < 0 ? min : max`) without testing the face bounds, taking the first
+/// plane with `0.0 < t < best`.
+fn line_in_aa_box_inverted<E>(
+    min: [f32; 3],
+    max: [f32; 3],
+    from: [f32; 3],
+    dir: [f32; 3],
+    best: f32,
+) -> Result<Option<(f32, [f32; 3])>, SessionCollisionQueryError<E>> {
+    for axis in [1usize, 0, 2] {
+        let d = dir[axis];
+        if d.abs() > 1.0e-8_f32 {
+            let plane = if d < 0.0 { min[axis] } else { max[axis] };
+            let t = veh_div(veh_sub(plane, from[axis])?, d)?;
+            if t < best && t > 0.0 {
+                let mut normal = [0.0; 3];
+                normal[axis] = if d > 0.0 { 1.0 } else { -1.0 };
+                return Ok(Some((t, normal)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -690,5 +1123,160 @@ mod tests {
         );
         // Not emptied: nothing queued.
         assert_eq!(owner.dynamic_cell_lists(), (0, 0));
+    }
+
+    struct VehicleResolver {
+        objects: std::collections::HashMap<DynamicCollisionKey, DynamicCollisionObject>,
+        matrices: std::collections::HashMap<u32, [f32; 16]>,
+    }
+
+    impl DynamicCollisionResolver for VehicleResolver {
+        type Error = String;
+        fn dynamic_object(
+            &self,
+            key: DynamicCollisionKey,
+        ) -> Result<Option<&DynamicCollisionObject>, Self::Error> {
+            Ok(self.objects.get(&key))
+        }
+        fn resolve_matrix(
+            &mut self,
+            matrix: DynamicCollisionMatrix,
+        ) -> Result<[f32; 16], Self::Error> {
+            let id = match matrix {
+                DynamicCollisionMatrix::RailwayDummyMatrix { index, .. } => index as u32,
+                DynamicCollisionMatrix::RailwayDummyInvMatrix { index, .. } => 1000 + index as u32,
+                _ => return Err("unexpected matrix".into()),
+            };
+            self.matrices
+                .get(&id)
+                .copied()
+                .ok_or_else(|| format!("missing matrix {id}"))
+        }
+    }
+
+    #[test]
+    fn rva_1c4020_dyn_get_in_and_out_move_between_grid_and_vehicle_list() {
+        let mut owner = grid(4, 3);
+        let mut a = object(0, [0.0, 0.0, 20.0]);
+        let mut b = object(1, [0.0, 0.0, 20.0]);
+        owner.dyn_insert(&mut a).unwrap();
+        assert!(a.in_cell());
+        let mut vehicle_colls = Vec::new();
+        // Object currently in the grid is erased first, then pushed to vehicle_colls.
+        owner.dyn_get_in(&mut a, &mut vehicle_colls).unwrap();
+        assert!(!a.in_cell());
+        assert_eq!(owner.dynamic_entry_count(), 0);
+        assert_eq!(vehicle_colls, vec![a.key()]);
+        // Object not in a cell is still pushed cleanly.
+        owner.dyn_get_in(&mut b, &mut vehicle_colls).unwrap();
+        assert_eq!(vehicle_colls, vec![a.key(), b.key()]);
+        // DynGetOut removes from list and inserts back into the grid.
+        owner.dyn_get_out(&mut a, &mut vehicle_colls).unwrap();
+        assert!(a.in_cell());
+        assert_eq!(vehicle_colls, vec![b.key()]);
+        assert_eq!(owner.dynamic_entry_count(), 1);
+    }
+
+    #[test]
+    fn rva_1c97b0_and_1c9b80_test_line_in_vehicle_hits_obb_aabb_sphere_and_respects_flags() {
+        let mut owner = GameCollision::default();
+        let actor = ActorReferenceId::from_existing(0x2000);
+        let k_obb = DynamicCollisionKey::Actor { actor, slot: 10 };
+        let k_sphere = DynamicCollisionKey::Actor { actor, slot: 11 };
+        let k_inside = DynamicCollisionKey::Actor { actor, slot: 12 };
+
+        let mut obb = DynamicCollisionObject::zeroed(k_obb);
+        obb.kind = DYNCOLL_OBB;
+        obb.flags = 0;
+        obb.bbox = [[-2.0, -0.5, -2.0], [2.0, 0.5, 2.0]];
+        obb.matrix = Some(DynamicCollisionMatrix::RailwayDummyMatrix { actor, index: 0 });
+        obb.inv_matrix = Some(DynamicCollisionMatrix::RailwayDummyInvMatrix { actor, index: 0 });
+
+        let mut sphere = DynamicCollisionObject::zeroed(k_sphere);
+        sphere.kind = DYNCOLL_SPHERE;
+        sphere.flags = DYNCOLLF_UPPER;
+        sphere.sphere_pos = [0.0, 0.6, 0.0];
+        sphere.sphere_radius = 0.2;
+
+        let mut inside = DynamicCollisionObject::zeroed(k_inside);
+        inside.kind = DYNCOLL_OBB_INSIDE;
+        inside.flags = 0;
+        inside.bbox = [[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]];
+        inside.matrix = Some(DynamicCollisionMatrix::RailwayDummyMatrix { actor, index: 0 });
+        inside.inv_matrix = Some(DynamicCollisionMatrix::RailwayDummyInvMatrix { actor, index: 0 });
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut resolver = VehicleResolver {
+            objects: [(k_obb, obb), (k_sphere, sphere), (k_inside, inside)]
+                .into_iter()
+                .collect(),
+            matrices: [(0, identity), (1000, identity)].into_iter().collect(),
+        };
+
+        // Floor test matching C_railway::GameInit: from (0, 0.8, 0) dir (0, -1.6, 0) excluding DYNCOLLF_UPPER.
+        let hit = owner
+            .test_line_in_vehicle(
+                &[k_sphere, k_obb],
+                [0.0, 0.8, 0.0],
+                [0.0, -1.6, 0.0],
+                DYNCOLLF_UPPER,
+                &mut resolver,
+            )
+            .unwrap()
+            .expect("OBB floor hit");
+        assert_eq!(hit.target, k_obb);
+        assert!((hit.pos[1] - 0.5).abs() < 1e-5);
+        assert_eq!(hit.normal, [0.0, 1.0, 0.0]);
+
+        // Without DYNCOLLF_UPPER exclusion, the closer sphere at y=0.6 (r=0.2, top=0.8 -> t=0) wins.
+        let sphere_hit = owner
+            .test_line_in_vehicle(
+                &[k_sphere, k_obb],
+                [0.0, 0.9, 0.0],
+                [0.0, -1.6, 0.0],
+                0,
+                &mut resolver,
+            )
+            .unwrap()
+            .expect("sphere hit");
+        assert_eq!(sphere_hit.target, k_sphere);
+        assert!((sphere_hit.pos[1] - 0.8).abs() < 1e-5);
+
+        // Next-coll-owner exclusion skips k_obb.
+        owner.dyn_set_next_coll_owner(Some(k_obb), 0);
+        assert!(owner
+            .test_line_in_vehicle(
+                &[k_obb],
+                [0.0, 0.8, 0.0],
+                [0.0, -1.6, 0.0],
+                0,
+                &mut resolver,
+            )
+            .unwrap()
+            .is_none());
+        owner.dyn_set_next_coll_owner(None, 0);
+
+        // DYNCOLL_OBB_INSIDE hits the exit face at y=-1.0 from origin (0,0,0) dir (0,-2,0) at t=0.5.
+        let inside_hit = owner
+            .test_line_in_vehicle(
+                &[k_inside],
+                [0.0, 0.0, 0.0],
+                [0.0, -2.0, 0.0],
+                0,
+                &mut resolver,
+            )
+            .unwrap()
+            .expect("inside OBB hit");
+        assert_eq!(inside_hit.target, k_inside);
+        assert!((inside_hit.fraction - 0.5).abs() < 1e-5);
+        assert_eq!(inside_hit.normal, [0.0, 1.0, 0.0]);
+
+        // Null line returns None.
+        assert!(owner
+            .test_line_in_vehicle(&[k_obb], [0.0, 0.8, 0.0], [0.0, 0.0, 0.0], 0, &mut resolver,)
+            .unwrap()
+            .is_none());
     }
 }

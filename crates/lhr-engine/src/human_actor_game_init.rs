@@ -11,8 +11,21 @@
 //! no x87 policy. World-cache arithmetic remains in the actual frame owner.
 #![forbid(unsafe_code)]
 
-use super::{HumanState, ANIM_BREATH01A, HUMAN_ACTION_STAND, HUMAN_STEP_END};
+use super::{
+    FireActionTable, HumanState, ANIM_BREATH01A, GAMEITEM_MOSIN_NAGANT, GAMEITEM_SAWED_OFF,
+    GAMEITEM_SHOTGUN, GAMEITEM_SPRINGFIELD, GAMEITEM_SW_MAGNUM, HUMAN_ACTION_STAND,
+    HUMAN_ACTION_STEAL, HUMAN_SEAT_NONE, HUMAN_STEP_END, ITEMF_SCOPE, SOUND_RIFLE_BOLT,
+    SOUND_SHOTGUN_PUMP, WEAPON_KIND_BAT, WEAPON_KIND_FISTS, WEAPON_KIND_KNIFE,
+    WEAPON_KIND_KNUCKLEDUSTER, WEAPON_KIND_PISTOL, WEAPON_KIND_RIFLE, WEAPON_KIND_SMG,
+};
 use crate::animation_pose::PoseHandle;
+use crate::frame_sound::SoundKey;
+use crate::frame_transform::FrameKey;
+use crate::game_collision::{
+    DynamicCollisionError, DynamicCollisionKey, DynamicCollisionObject, GameCollision,
+    DYNCOLLF_HUMAN, DYNCOLLF_LOWER, DYNCOLLF_UPPER, DYNCOLL_SPHERE,
+};
+use crate::model_loading::ModelKey;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
 use std::cell::RefCell;
 use std::collections::TryReserveError;
@@ -876,6 +889,523 @@ pub fn game_init_through_lower_collision_setup<Backend: HumanDynCollsSetupBacken
     stage_human(backend, actor, Stage::FinishLowerCollisionSetup)?.game_init_status =
         HumanGameInitStatus::AtBoundary(HumanGameInitBoundary::InsertLowerDynamicCollision);
     Ok(HumanGameInitBoundary::InsertLowerDynamicCollision)
+}
+
+/// Summary of live session resources established by `C_human::GameInit`
+/// (GAME `0x574bd0`, mafia-re `c894500` `game/actors/C_human.cpp:3188-3429`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HumanGameInitReport {
+    pub base_frame_found: bool,
+    pub scene_detached: bool,
+    pub poses_created: usize,
+    pub dyn_colls_active: bool,
+    pub sounds_created: usize,
+    pub shot_skeleton_joints_found: usize,
+    pub notify_frame_found: bool,
+    pub shadow_registered: bool,
+    pub weapon_models_created: usize,
+    pub hand_targets_created: usize,
+    pub weapon_model_loaded: bool,
+    pub pose_validated: bool,
+    pub grounded: bool,
+    pub lightness_added: bool,
+}
+
+/// Lower dynamic collision sphere radius in `C_human::CreateDynColls`
+/// (GAME `0x575ca0`, `C_human.cpp:3598`, IEEE-754 `0x3e99_999a`).
+pub const HUMAN_LOWER_COLL_RADIUS: f32 = 0.3;
+/// Upper dynamic collision sphere radius in `C_human::CreateDynColls`
+/// (GAME `0x575ca0`, `C_human.cpp:3614`, IEEE-754 `0x3f99_999a`).
+pub const HUMAN_UPPER_COLL_RADIUS: f32 = 1.2;
+/// Fixed frame tick interval passed by `C_human::PoseValidate`
+/// (GAME `0x57a5f0`, `C_human.cpp:4750`).
+pub const POSE_VALIDATE_TICK_MS: u32 = 1;
+
+/// GAME `0x575ca0` (RVA `0x175ca0`) `C_human::CreateDynColls` (mafia-re
+/// `c894500` `game/actors/C_human.cpp:3585-3619`): allocates and inserts the
+/// lower sphere (`DYNCOLL_SPHERE`, `DYNCOLLF_HUMAN | DYNCOLLF_LOWER`, radius
+/// `0.3`) at the actor root frame, then looks up the `"base"` frame and
+/// inserts the upper sphere (`DYNCOLL_SPHERE`, `DYNCOLLF_HUMAN | DYNCOLLF_UPPER`,
+/// radius `1.2`) at `"base"`'s world position (with `coll.frame` still pointing
+/// at the actor root frame). If `base_frame_key` is `None`, calls
+/// [`erase_dyn_colls`] and returns `Ok(false)`. Otherwise sets
+/// `colls_active = true` and returns `Ok(true)`.
+pub fn create_dyn_colls(
+    human: &mut HumanState,
+    actor: ActorReferenceId,
+    actor_frame_key: FrameKey,
+    actor_frame_ref: Option<FrameReferenceId>,
+    base_frame_key: Option<FrameKey>,
+    collision: &mut GameCollision,
+    mut frame_world_pos: impl FnMut(FrameKey) -> [f32; 3],
+) -> Result<bool, DynamicCollisionError> {
+    human.runtime.coll_objects = [None, None];
+    human.runtime.coll_frames = [Some(actor_frame_key), None];
+
+    let mut lower = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 });
+    lower.kind = DYNCOLL_SPHERE;
+    lower.flags = DYNCOLLF_HUMAN | DYNCOLLF_LOWER;
+    lower.sphere_pos = frame_world_pos(actor_frame_key);
+    lower.sphere_radius = HUMAN_LOWER_COLL_RADIUS;
+    lower.frame = actor_frame_ref;
+    lower.owner = Some(actor);
+    collision.dyn_insert(&mut lower)?;
+    human.runtime.coll_objects[0] = Some(lower);
+
+    let Some(base_key) = base_frame_key else {
+        erase_dyn_colls(human, collision)?;
+        return Ok(false);
+    };
+    human.runtime.coll_frames[1] = Some(base_key);
+
+    let mut upper = DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 1 });
+    upper.kind = DYNCOLL_SPHERE;
+    upper.flags = DYNCOLLF_HUMAN | DYNCOLLF_UPPER;
+    upper.sphere_pos = frame_world_pos(base_key);
+    upper.sphere_radius = HUMAN_UPPER_COLL_RADIUS;
+    upper.frame = actor_frame_ref;
+    upper.owner = Some(actor);
+    collision.dyn_insert(&mut upper)?;
+    human.runtime.coll_objects[1] = Some(upper);
+
+    human.runtime.colls_active = true;
+    human.colls_active = true;
+    Ok(true)
+}
+
+/// GAME `0x575ed0` (RVA `0x175ed0`) `C_human::EraseDynColls` (mafia-re
+/// `c894500` `game/actors/C_human.cpp:3622-3640`): clears `colls_active`,
+/// erases live dynamic collision objects in reverse slot order (`1` then `0`),
+/// and clears both `coll_objects` and `coll_frames`. Returns the count of
+/// collision objects erased.
+pub fn erase_dyn_colls(
+    human: &mut HumanState,
+    collision: &mut GameCollision,
+) -> Result<usize, DynamicCollisionError> {
+    human.runtime.colls_active = false;
+    human.colls_active = false;
+    let mut erased = 0;
+    for slot in (0..2).rev() {
+        if let Some(mut coll) = human.runtime.coll_objects[slot].take() {
+            collision.dyn_erase(&mut coll)?;
+            erased += 1;
+        }
+    }
+    human.runtime.coll_frames = [None, None];
+    Ok(erased)
+}
+
+/// Target pose blend weight for `C_human::PoseValidate` (GAME `0x57a5f0`,
+/// `C_human.cpp:4749`): `1.0` when valid, `0.0` otherwise.
+pub fn pose_validate_blend(valid: bool) -> f32 {
+    if valid {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Live frame backend for `C_human::PoseValidate` (GAME `0x57a5f0`).
+pub trait HumanPoseValidateBackend {
+    type Error;
+    fn set_pose_blend(&mut self, frame: FrameKey, blend: f32) -> Result<(), Self::Error>;
+    fn tick_frame(&mut self, frame: FrameKey, time_ms: u32) -> Result<(), Self::Error>;
+}
+
+/// GAME `0x57a5f0` (RVA `0x17a5f0`) `C_human::PoseValidate(bool valid)`
+/// (mafia-re `c894500` `game/actors/C_human.cpp:4745-4752`): if `frame` is
+/// present, sets its pose blend (`1.0` or `0.0`) and ticks it by `1` ms.
+/// Returns `Ok(true)` when executed, `Ok(false)` when `frame` is `None`.
+pub fn pose_validate<B: HumanPoseValidateBackend>(
+    frame: Option<FrameKey>,
+    valid: bool,
+    backend: &mut B,
+) -> Result<bool, B::Error> {
+    let Some(frame) = frame else {
+        return Ok(false);
+    };
+    backend.set_pose_blend(frame, pose_validate_blend(valid))?;
+    backend.tick_frame(frame, POSE_VALIDATE_TICK_MS)?;
+    Ok(true)
+}
+
+/// Projected `S_item_def` fields read by `C_human::ChangeWeaponModel`
+/// (mafia-re `c894500` `game/g_material.h:217-231`, `tables/predmety.def`
+/// stride `0xbc`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HumanWeaponItemSpec {
+    pub flags: u32,
+    pub model: String,
+    pub sound: u32,
+    pub reload_sound: u32,
+    pub kind: u32,
+}
+
+impl HumanWeaponItemSpec {
+    /// Decode one `0xbc`-byte `S_item_def` record from `tables/predmety.def`.
+    pub fn from_item_def_bytes(entry: &[u8]) -> Option<Self> {
+        if entry.len() < 0x60 {
+            return None;
+        }
+        let flags = u32::from_le_bytes(entry[0x20..0x24].try_into().ok()?);
+        let model_slice = &entry[0x24..0x4c];
+        let model_len = model_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(model_slice.len());
+        let model = String::from_utf8_lossy(&model_slice[..model_len]).into_owned();
+        let sound = u32::from_le_bytes(entry[0x54..0x58].try_into().ok()?);
+        let reload_sound = u32::from_le_bytes(entry[0x58..0x5c].try_into().ok()?);
+        let kind = u32::from_le_bytes(entry[0x5c..0x60].try_into().ok()?);
+        Some(Self {
+            flags,
+            model,
+            sound,
+            reload_sound,
+            kind,
+        })
+    }
+}
+
+/// Caller-supplied actor/mission context for `C_human::ChangeWeaponModel`
+/// (GAME `0x57ec20`, `C_human.cpp:5811-6020`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChangeWeaponModelContext {
+    pub is_player: bool,
+    pub is_entity: bool,
+    pub car_is_car: bool,
+    pub using_car_is_car: bool,
+    /// True when the human's seated car seat is on the left side (`IsSeatLeft`).
+    pub seat_is_left: bool,
+    pub is_night_mission: bool,
+    pub ff_human_effects: bool,
+    pub num_game_items: usize,
+}
+
+/// Summary of `C_human::ChangeWeaponModel` (GAME `0x57ec20`) decisions and
+/// outcomes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChangeWeaponModelReport {
+    pub right_hand_item_index: usize,
+    pub left_hand_item_index: Option<usize>,
+    pub weapon_model_present: bool,
+    pub weapon_model_loaded: bool,
+    pub weapon_model2_loaded: bool,
+    pub muzzle: i32,
+    pub num_strike_frames: usize,
+    pub cleared_thief_indicator: bool,
+    pub disabled_sniper_mode: bool,
+    pub ff_shot_duration: Option<u32>,
+}
+
+/// Live session backend for `C_human::ChangeWeaponModel` (GAME `0x57ec20`).
+pub trait ChangeWeaponModelBackend {
+    type Error;
+
+    fn clear_thief_indicator(&mut self) -> Result<(), Self::Error>;
+    fn del_extended_anim(&mut self, blend: f32) -> Result<(), Self::Error>;
+    fn disable_player_car_free_look(&mut self) -> Result<(), Self::Error>;
+    fn entity_weapon_get_info(&mut self) -> Result<(), Self::Error>;
+    fn item_spec(&self, index: usize) -> HumanWeaponItemSpec;
+    fn set_player_sniper_mode_off(&mut self) -> Result<(), Self::Error>;
+    fn player_set_ammo(&mut self, loaded: u32, spare: i32) -> Result<(), Self::Error>;
+    fn player_del_alpha_object(&mut self, model: ModelKey) -> Result<(), Self::Error>;
+    fn player_add_alpha_object(&mut self, model: ModelKey) -> Result<(), Self::Error>;
+    fn set_model_on(&mut self, model: ModelKey, on: bool) -> Result<(), Self::Error>;
+    fn delete_from_target(&mut self, target: FrameKey, model: ModelKey) -> Result<(), Self::Error>;
+    fn add_to_target(&mut self, target: FrameKey, model: ModelKey) -> Result<(), Self::Error>;
+    fn unlink_model(&mut self, model: ModelKey) -> Result<(), Self::Error>;
+    fn set_sound_on(&mut self, sound: SoundKey, on: bool) -> Result<(), Self::Error>;
+    fn construct_sound(&mut self, sound: SoundKey, sound_id: u32) -> Result<(), Self::Error>;
+    fn close_and_unlink_model(&mut self, model: ModelKey) -> Result<(), Self::Error>;
+    fn open_weapon_model(&mut self, model: ModelKey, path: &str) -> Result<bool, Self::Error>;
+    fn set_model_name(&mut self, model: ModelKey, name: &str) -> Result<(), Self::Error>;
+    fn hide_clip_without_mag(&mut self, item_id: u16, model: ModelKey) -> Result<(), Self::Error>;
+    fn attach_weapon_model(&mut self, model: ModelKey, parent: FrameKey)
+        -> Result<(), Self::Error>;
+    fn link_model_to(&mut self, model: ModelKey, parent: FrameKey) -> Result<(), Self::Error>;
+    fn find_model_child_all(
+        &mut self,
+        model: ModelKey,
+        name: &str,
+    ) -> Result<Option<FrameKey>, Self::Error>;
+    fn find_model_child_dummy(
+        &mut self,
+        model: ModelKey,
+        name: &str,
+    ) -> Result<Option<FrameKey>, Self::Error>;
+    fn frame_property(&self, frame: FrameKey) -> Option<String>;
+    fn set_ff_shot_duration(&mut self, duration_us: u32) -> Result<(), Self::Error>;
+    fn set_frame_for_shadow(&mut self) -> Result<(), Self::Error>;
+    fn player_indicator_set_aimed(&mut self, weapon_kind: u32) -> Result<(), Self::Error>;
+}
+
+fn c_atoi(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut acc: i32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        acc = acc
+            .wrapping_mul(10)
+            .wrapping_add(i32::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if neg {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
+}
+
+/// GAME `0x57ec20` (RVA `0x17ec20`) `C_human::ChangeWeaponModel` (mafia-re
+/// `c894500` `game/actors/C_human.cpp:5811-6020`): resets weapon/fire latches,
+/// updates sounds/models/targets/muzzle/strike frames for the right- and
+/// left-hand inventory items, and updates player HUD/shadow/force-feedback
+/// hooks through `backend`.
+pub fn change_weapon_model<B: ChangeWeaponModelBackend>(
+    human: &mut HumanState,
+    ctx: ChangeWeaponModelContext,
+    backend: &mut B,
+) -> Result<ChangeWeaponModelReport, B::Error> {
+    let mut report = ChangeWeaponModelReport {
+        muzzle: -1,
+        ..ChangeWeaponModelReport::default()
+    };
+
+    human.changing_weapon = false;
+    human.apply_reset_weapon_effects();
+    human.reload_effects = false;
+    human.aimed = false;
+    human.fire_held = false;
+    if ctx.is_player && human.action_state != HUMAN_ACTION_STEAL {
+        backend.clear_thief_indicator()?;
+        report.cleared_thief_indicator = true;
+    }
+    human.del_extended_anim_calls = human.del_extended_anim_calls.wrapping_add(1);
+    human.del_extended_anim_blend = Some(4.0);
+    backend.del_extended_anim(4.0)?;
+    human.reloading = false;
+    human.reload_forced = false;
+    human.loading_shells = false;
+    human.strike_anim_time = -1;
+    human.weapon_displaced = false;
+    human.reload_effects = false;
+
+    if ctx.is_player {
+        backend.disable_player_car_free_look()?;
+    }
+    if ctx.is_entity {
+        backend.entity_weapon_get_info()?;
+    }
+
+    let item_index = human.inventory.get_weapon_in_right_hand(ctx.num_game_items);
+    report.right_hand_item_index = item_index;
+    let item = backend.item_spec(item_index);
+
+    if ctx.is_player && (item.flags & ITEMF_SCOPE) == 0 {
+        backend.set_player_sniper_mode_off()?;
+        report.disabled_sniper_mode = true;
+    }
+    if ctx.is_player {
+        let (ammo, spare) = human.inventory.get_ammo();
+        backend.player_set_ammo(ammo, spare)?;
+    }
+
+    let Some(weapon_model) = human.runtime.weapon_model else {
+        return Ok(report);
+    };
+    report.weapon_model_present = true;
+
+    if ctx.is_player {
+        backend.player_del_alpha_object(weapon_model)?;
+    }
+
+    let seated_in_car = human.car.is_some() && ctx.car_is_car && human.seat != HUMAN_SEAT_NONE;
+    if !seated_in_car && !human.carrying_box() && !human.carrying_dead_body() {
+        backend.set_model_on(weapon_model, true)?;
+        if let Some(weapon_model2) = human.runtime.weapon_model2 {
+            backend.set_model_on(weapon_model2, true)?;
+        }
+    }
+
+    if let Some(left_target) = human.runtime.left_hand_target {
+        backend.delete_from_target(left_target, weapon_model)?;
+    }
+    if let Some(right_target) = human.runtime.right_hand_target {
+        backend.delete_from_target(right_target, weapon_model)?;
+    }
+    backend.unlink_model(weapon_model)?;
+    if let Some(weapon_model2) = human.runtime.weapon_model2 {
+        backend.unlink_model(weapon_model2)?;
+    }
+
+    let item2 = if human.runtime.weapon_model2.is_some() {
+        let idx2 = human.inventory.get_weapon_in_left_hand();
+        report.left_hand_item_index = Some(idx2);
+        Some(backend.item_spec(idx2))
+    } else {
+        None
+    };
+
+    human.weapon_kind = item.kind;
+
+    if let Some(weapon_sound) = human.runtime.weapon_sound {
+        backend.set_sound_on(weapon_sound, false)?;
+        backend.construct_sound(weapon_sound, item.sound)?;
+    }
+    if let Some(reload_sound) = human.runtime.reload_sound {
+        backend.set_sound_on(reload_sound, false)?;
+        backend.construct_sound(reload_sound, item.reload_sound)?;
+    }
+    let right_hand_id = human.inventory.right_hand().item_id();
+    if let Some(pump_sound) = human.runtime.pump_sound {
+        backend.set_sound_on(pump_sound, false)?;
+        if i32::from(right_hand_id) == GAMEITEM_SHOTGUN {
+            backend.construct_sound(pump_sound, SOUND_SHOTGUN_PUMP)?;
+        } else if right_hand_id == GAMEITEM_SPRINGFIELD || right_hand_id == GAMEITEM_MOSIN_NAGANT {
+            backend.construct_sound(pump_sound, SOUND_RIFLE_BOLT)?;
+        }
+    }
+
+    backend.close_and_unlink_model(weapon_model)?;
+    let mut loaded = false;
+    if !item.model.is_empty() {
+        loaded = backend.open_weapon_model(weapon_model, &item.model)?;
+        if loaded {
+            backend.set_model_name(weapon_model, "weapon")?;
+        }
+    }
+    report.weapon_model_loaded = loaded;
+
+    if human.inventory.right_hand().clip_out() != 0 {
+        backend.hide_clip_without_mag(right_hand_id, weapon_model)?;
+    }
+
+    if let (Some(weapon_model2), Some(item2)) = (human.runtime.weapon_model2, item2.as_ref()) {
+        if ctx.is_player {
+            backend.player_del_alpha_object(weapon_model2)?;
+        }
+        if !item2.model.is_empty() && backend.open_weapon_model(weapon_model2, &item2.model)? {
+            report.weapon_model2_loaded = true;
+            if let Some(left_hand) = human.runtime.left_hand {
+                backend.attach_weapon_model(weapon_model2, left_hand)?;
+            }
+            if ctx.is_player {
+                backend.player_add_alpha_object(weapon_model2)?;
+            }
+        }
+    }
+
+    human.runtime.muzzle = -1;
+    let (left_hand, right_hand) = (human.runtime.left_hand, human.runtime.right_hand);
+    if let (true, Some(left_hand), Some(right_hand)) = (loaded, left_hand, right_hand) {
+        backend.attach_weapon_model(weapon_model, right_hand)?;
+        if ctx.is_player {
+            backend.player_add_alpha_object(weapon_model)?;
+        }
+        human.runtime.cartridge_frame = backend.find_model_child_all(weapon_model, "zaver")?;
+        human.runtime.shot_frame = backend.find_model_child_all(weapon_model, "muzzle")?;
+        if let Some(shot_frame) = human.runtime.shot_frame {
+            let mut muzzle = backend
+                .frame_property(shot_frame)
+                .as_deref()
+                .map_or(0, c_atoi);
+            if ctx.is_night_mission {
+                muzzle += 1;
+            }
+            human.runtime.muzzle = muzzle;
+        }
+
+        let in_any_car = human.seat != HUMAN_SEAT_NONE
+            && ((human.using_car.is_some() && ctx.using_car_is_car)
+                || (human.car.is_some() && ctx.car_is_car));
+        let is_two_handed =
+            human.weapon_kind == WEAPON_KIND_RIFLE || human.weapon_kind == WEAPON_KIND_SMG;
+        if !in_any_car {
+            if is_two_handed {
+                if let Some(left_target) = human.runtime.left_hand_target {
+                    backend.add_to_target(left_target, weapon_model)?;
+                }
+            }
+        } else if is_two_handed {
+            if ctx.seat_is_left {
+                if let Some(left_target) = human.runtime.left_hand_target {
+                    backend.add_to_target(left_target, weapon_model)?;
+                }
+            } else if let Some(right_target) = human.runtime.right_hand_target {
+                backend.link_model_to(weapon_model, left_hand)?;
+                backend.add_to_target(right_target, weapon_model)?;
+            }
+        } else if human.weapon_kind == WEAPON_KIND_PISTOL && human.seat == 0 {
+            backend.link_model_to(weapon_model, left_hand)?;
+        }
+    } else {
+        human.runtime.cartridge_frame = None;
+        human.runtime.shot_frame = None;
+    }
+    report.muzzle = human.runtime.muzzle;
+
+    human.fire_action = FireActionTable::Ready;
+    human.fire_step = 0;
+    human.fire_time = 0;
+
+    if ctx.is_player && ctx.ff_human_effects {
+        let duration = if i32::from(right_hand_id) == GAMEITEM_SHOTGUN
+            || right_hand_id == GAMEITEM_SAWED_OFF
+            || right_hand_id == GAMEITEM_SW_MAGNUM
+        {
+            120_000
+        } else {
+            80_000
+        };
+        backend.set_ff_shot_duration(duration)?;
+        report.ff_shot_duration = Some(duration);
+    }
+
+    human.game_init_fields.striking = Some(false);
+    human.runtime.strike_frames = [None; 4];
+    human.runtime.num_strike_frames = 0;
+    if human.weapon_kind == WEAPON_KIND_FISTS || human.weapon_kind == WEAPON_KIND_KNUCKLEDUSTER {
+        if let Some(lh) = human.runtime.left_hand {
+            human.runtime.strike_frames[human.runtime.num_strike_frames] = Some(lh);
+            human.runtime.num_strike_frames += 1;
+        }
+        if let Some(rh) = human.runtime.right_hand {
+            human.runtime.strike_frames[human.runtime.num_strike_frames] = Some(rh);
+            human.runtime.num_strike_frames += 1;
+        }
+    } else if loaded
+        && (human.weapon_kind == WEAPON_KIND_KNIFE || human.weapon_kind == WEAPON_KIND_BAT)
+    {
+        for hit_name in ["hit1", "hit2", "hit3", "hit4"] {
+            if let Some(hit_frame) = backend.find_model_child_dummy(weapon_model, hit_name)? {
+                human.runtime.strike_frames[human.runtime.num_strike_frames] = Some(hit_frame);
+                human.runtime.num_strike_frames += 1;
+            }
+        }
+    }
+    report.num_strike_frames = human.runtime.num_strike_frames;
+
+    if human.car.is_none() {
+        backend.set_frame_for_shadow()?;
+    }
+    if ctx.is_player {
+        backend.player_indicator_set_aimed(human.weapon_kind)?;
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2566,6 +3096,360 @@ mod tests {
         assert_eq!(
             backend.human.game_init_status(),
             HumanGameInitStatus::NotStarted
+        );
+    }
+
+    #[test]
+    // GAME 0x575ca0 CreateDynColls & 0x575ed0 EraseDynColls.
+    fn create_and_erase_dyn_colls_manage_lower_and_upper_spheres_and_rollback_missing_base() {
+        use crate::game_collision::DynamicCollisionGrid;
+
+        let actor = ActorReferenceId::from_existing(42);
+        let root_key = FrameKey(10);
+        let root_ref = Some(frame(10));
+        let base_key = FrameKey(11);
+
+        let mut collision = GameCollision::default();
+        collision.install_dynamic_grid_for_test(DynamicCollisionGrid {
+            min_x: -100.0,
+            min_z: -100.0,
+            cell_size_x: 10.0,
+            cell_size_z: 10.0,
+            width: 20,
+            height: 20,
+        });
+
+        let mut human = HumanState::construct(seed());
+        // Missing "base" rolls back the lower collision immediately.
+        let active = create_dyn_colls(
+            &mut human,
+            actor,
+            root_key,
+            root_ref,
+            None,
+            &mut collision,
+            |_| [1.0, 2.0, 3.0],
+        )
+        .unwrap();
+        assert!(!active);
+        assert!(!human.runtime.colls_active);
+        assert!(!human.colls_active());
+        assert_eq!(collision.dynamic_entry_count(), 0);
+        assert!(human.runtime.coll_objects.iter().all(Option::is_none));
+        assert!(human.runtime.coll_frames.iter().all(Option::is_none));
+
+        // Present "base" inserts both lower (0.3) and upper (1.2) spheres.
+        let active = create_dyn_colls(
+            &mut human,
+            actor,
+            root_key,
+            root_ref,
+            Some(base_key),
+            &mut collision,
+            |k| {
+                if k == root_key {
+                    [5.0, 0.0, 6.0]
+                } else {
+                    [5.0, 1.0, 6.0]
+                }
+            },
+        )
+        .unwrap();
+        assert!(active);
+        assert!(human.runtime.colls_active);
+        assert!(human.colls_active());
+        assert_eq!(collision.dynamic_entry_count(), 2);
+
+        let lower = human.runtime.coll_objects[0].as_ref().unwrap();
+        assert_eq!(lower.kind, DYNCOLL_SPHERE);
+        assert_eq!(lower.flags, DYNCOLLF_HUMAN | DYNCOLLF_LOWER);
+        assert_eq!(lower.sphere_pos, [5.0, 0.0, 6.0]);
+        assert_eq!(lower.sphere_radius.to_bits(), 0x3e99_999a);
+        assert_eq!(lower.frame, root_ref);
+        assert_eq!(lower.owner, Some(actor));
+
+        let upper = human.runtime.coll_objects[1].as_ref().unwrap();
+        assert_eq!(upper.kind, DYNCOLL_SPHERE);
+        assert_eq!(upper.flags, DYNCOLLF_HUMAN | DYNCOLLF_UPPER);
+        assert_eq!(upper.sphere_pos, [5.0, 1.0, 6.0]);
+        assert_eq!(upper.sphere_radius.to_bits(), 0x3f99_999a);
+        assert_eq!(upper.frame, root_ref);
+        assert_eq!(upper.owner, Some(actor));
+
+        let erased = erase_dyn_colls(&mut human, &mut collision).unwrap();
+        assert_eq!(erased, 2);
+        assert!(!human.runtime.colls_active);
+        assert!(!human.colls_active());
+        assert_eq!(collision.dynamic_entry_count(), 0);
+    }
+
+    #[test]
+    // GAME 0x57a5f0 C_human::PoseValidate.
+    fn pose_validate_rva_17a5f0_sets_blend_and_ticks_1ms_when_frame_present() {
+        #[derive(Default)]
+        struct PoseBackend {
+            calls: Vec<(FrameKey, f32, Option<u32>)>,
+        }
+        impl HumanPoseValidateBackend for PoseBackend {
+            type Error = ();
+            fn set_pose_blend(&mut self, frame: FrameKey, blend: f32) -> Result<(), ()> {
+                self.calls.push((frame, blend, None));
+                Ok(())
+            }
+            fn tick_frame(&mut self, frame: FrameKey, time_ms: u32) -> Result<(), ()> {
+                self.calls.push((frame, -1.0, Some(time_ms)));
+                Ok(())
+            }
+        }
+
+        let mut backend = PoseBackend::default();
+        assert!(!pose_validate(None, true, &mut backend).unwrap());
+        assert!(backend.calls.is_empty());
+
+        assert!(pose_validate(Some(FrameKey(7)), true, &mut backend).unwrap());
+        assert!(pose_validate(Some(FrameKey(8)), false, &mut backend).unwrap());
+        assert_eq!(
+            backend.calls,
+            vec![
+                (FrameKey(7), 1.0, None),
+                (FrameKey(7), -1.0, Some(1)),
+                (FrameKey(8), 0.0, None),
+                (FrameKey(8), -1.0, Some(1)),
+            ]
+        );
+    }
+
+    #[test]
+    // GAME 0x57ec20 C_human::ChangeWeaponModel & S_item_def decoding.
+    fn change_weapon_model_rva_17ec20_handles_fists_shotgun_and_knife() {
+        use crate::human_actor::HumanInventoryItem;
+
+        // Decode 0xbc-byte predmety.def record.
+        let mut raw = vec![0u8; 0xbc];
+        raw[0x20..0x24].copy_from_slice(&ITEMF_SCOPE.to_le_bytes());
+        raw[0x24..0x2e].copy_from_slice(b"shotgn.i3d");
+        raw[0x54..0x58].copy_from_slice(&44u32.to_le_bytes());
+        raw[0x58..0x5c].copy_from_slice(&55u32.to_le_bytes());
+        raw[0x5c..0x60].copy_from_slice(&WEAPON_KIND_SMG.to_le_bytes());
+        let decoded = HumanWeaponItemSpec::from_item_def_bytes(&raw).unwrap();
+        assert_eq!(decoded.flags, ITEMF_SCOPE);
+        assert_eq!(decoded.model, "shotgn.i3d");
+        assert_eq!(decoded.sound, 44);
+        assert_eq!(decoded.reload_sound, 55);
+        assert_eq!(decoded.kind, WEAPON_KIND_SMG);
+
+        #[derive(Default)]
+        struct WeaponBackend {
+            items: Vec<HumanWeaponItemSpec>,
+            constructed_sounds: Vec<(SoundKey, u32)>,
+            added_targets: Vec<(FrameKey, ModelKey)>,
+            shadow_calls: usize,
+            indicator_calls: usize,
+            ff_durations: Vec<u32>,
+            ammo_updates: Vec<(u32, i32)>,
+            sniper_off_calls: usize,
+            muzzle_prop: Option<String>,
+        }
+        impl ChangeWeaponModelBackend for WeaponBackend {
+            type Error = ();
+            fn clear_thief_indicator(&mut self) -> Result<(), ()> {
+                Ok(())
+            }
+            fn del_extended_anim(&mut self, _blend: f32) -> Result<(), ()> {
+                Ok(())
+            }
+            fn disable_player_car_free_look(&mut self) -> Result<(), ()> {
+                Ok(())
+            }
+            fn entity_weapon_get_info(&mut self) -> Result<(), ()> {
+                Ok(())
+            }
+            fn item_spec(&self, index: usize) -> HumanWeaponItemSpec {
+                self.items.get(index).cloned().unwrap_or_default()
+            }
+            fn set_player_sniper_mode_off(&mut self) -> Result<(), ()> {
+                self.sniper_off_calls += 1;
+                Ok(())
+            }
+            fn player_set_ammo(&mut self, loaded: u32, spare: i32) -> Result<(), ()> {
+                self.ammo_updates.push((loaded, spare));
+                Ok(())
+            }
+            fn player_del_alpha_object(&mut self, _model: ModelKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn player_add_alpha_object(&mut self, _model: ModelKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn set_model_on(&mut self, _model: ModelKey, _on: bool) -> Result<(), ()> {
+                Ok(())
+            }
+            fn delete_from_target(
+                &mut self,
+                _target: FrameKey,
+                _model: ModelKey,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            fn add_to_target(&mut self, target: FrameKey, model: ModelKey) -> Result<(), ()> {
+                self.added_targets.push((target, model));
+                Ok(())
+            }
+            fn unlink_model(&mut self, _model: ModelKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn set_sound_on(&mut self, _sound: SoundKey, _on: bool) -> Result<(), ()> {
+                Ok(())
+            }
+            fn construct_sound(&mut self, sound: SoundKey, sound_id: u32) -> Result<(), ()> {
+                self.constructed_sounds.push((sound, sound_id));
+                Ok(())
+            }
+            fn close_and_unlink_model(&mut self, _model: ModelKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn open_weapon_model(&mut self, _model: ModelKey, path: &str) -> Result<bool, ()> {
+                Ok(!path.is_empty())
+            }
+            fn set_model_name(&mut self, _model: ModelKey, _name: &str) -> Result<(), ()> {
+                Ok(())
+            }
+            fn hide_clip_without_mag(&mut self, _item_id: u16, _model: ModelKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn attach_weapon_model(
+                &mut self,
+                _model: ModelKey,
+                _parent: FrameKey,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            fn link_model_to(&mut self, _model: ModelKey, _parent: FrameKey) -> Result<(), ()> {
+                Ok(())
+            }
+            fn find_model_child_all(
+                &mut self,
+                _model: ModelKey,
+                name: &str,
+            ) -> Result<Option<FrameKey>, ()> {
+                Ok(match name {
+                    "zaver" => Some(FrameKey(501)),
+                    "muzzle" => Some(FrameKey(502)),
+                    _ => None,
+                })
+            }
+            fn find_model_child_dummy(
+                &mut self,
+                _model: ModelKey,
+                name: &str,
+            ) -> Result<Option<FrameKey>, ()> {
+                Ok(match name {
+                    "hit1" => Some(FrameKey(601)),
+                    "hit2" => Some(FrameKey(602)),
+                    _ => None,
+                })
+            }
+            fn frame_property(&self, _frame: FrameKey) -> Option<String> {
+                self.muzzle_prop.clone()
+            }
+            fn set_ff_shot_duration(&mut self, duration_us: u32) -> Result<(), ()> {
+                self.ff_durations.push(duration_us);
+                Ok(())
+            }
+            fn set_frame_for_shadow(&mut self) -> Result<(), ()> {
+                self.shadow_calls += 1;
+                Ok(())
+            }
+            fn player_indicator_set_aimed(&mut self, _weapon_kind: u32) -> Result<(), ()> {
+                self.indicator_calls += 1;
+                Ok(())
+            }
+        }
+
+        let mut items = vec![HumanWeaponItemSpec::default(); 16];
+        items[0] = HumanWeaponItemSpec {
+            kind: WEAPON_KIND_FISTS,
+            ..HumanWeaponItemSpec::default()
+        };
+        items[3] = HumanWeaponItemSpec {
+            model: "knife.i3d".to_string(),
+            kind: WEAPON_KIND_KNIFE,
+            ..HumanWeaponItemSpec::default()
+        };
+        items[11] = HumanWeaponItemSpec {
+            model: "shotgun.i3d".to_string(),
+            sound: 70,
+            reload_sound: 71,
+            kind: WEAPON_KIND_SMG,
+            flags: 0,
+        };
+
+        let mut backend = WeaponBackend {
+            items,
+            muzzle_prop: Some(" 4 ".to_string()),
+            ..WeaponBackend::default()
+        };
+
+        let mut human = HumanState::construct(seed());
+        human.runtime.weapon_model = Some(ModelKey(FrameKey(200)));
+        human.runtime.left_hand = Some(FrameKey(201));
+        human.runtime.right_hand = Some(FrameKey(202));
+        human.runtime.left_hand_target = Some(FrameKey(203));
+        let pump_sound = SoundKey::for_test(FrameKey(204), frame(204));
+        human.runtime.pump_sound = Some(pump_sound);
+
+        let ctx = ChangeWeaponModelContext {
+            is_player: true,
+            is_night_mission: true,
+            ff_human_effects: true,
+            num_game_items: 16,
+            ..ChangeWeaponModelContext::default()
+        };
+
+        // Case 1: Fists (item 0) -> 2 hand strike frames, sniper off, 80ms FF.
+        let rep = change_weapon_model(&mut human, ctx, &mut backend).unwrap();
+        assert_eq!(rep.right_hand_item_index, 0);
+        assert!(!rep.weapon_model_loaded);
+        assert_eq!(rep.muzzle, -1);
+        assert_eq!(rep.num_strike_frames, 2);
+        assert_eq!(
+            human.runtime.strike_frames,
+            [Some(FrameKey(201)), Some(FrameKey(202)), None, None]
+        );
+        assert_eq!(rep.ff_shot_duration, Some(80_000));
+        assert_eq!(backend.sniper_off_calls, 1);
+        assert_eq!(backend.shadow_calls, 1);
+        assert_eq!(backend.indicator_calls, 1);
+
+        // Case 2: Shotgun (item 11) on night mission -> muzzle 4+1=5, pump sound 0xd7, 120ms FF, left target.
+        human
+            .inventory_mut()
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(11, 8, 24));
+        let rep = change_weapon_model(&mut human, ctx, &mut backend).unwrap();
+        assert_eq!(rep.right_hand_item_index, 11);
+        assert!(rep.weapon_model_loaded);
+        assert_eq!(rep.muzzle, 5);
+        assert_eq!(human.runtime.cartridge_frame, Some(FrameKey(501)));
+        assert_eq!(human.runtime.shot_frame, Some(FrameKey(502)));
+        assert_eq!(rep.ff_shot_duration, Some(120_000));
+        assert_eq!(
+            backend.constructed_sounds,
+            vec![(pump_sound, SOUND_SHOTGUN_PUMP)]
+        );
+        assert_eq!(
+            backend.added_targets,
+            vec![(FrameKey(203), ModelKey(FrameKey(200)))]
+        );
+
+        // Case 3: Knife (item 3) -> dummy strike frames hit1, hit2.
+        human
+            .inventory_mut()
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(3, 0, 0));
+        let rep = change_weapon_model(&mut human, ctx, &mut backend).unwrap();
+        assert_eq!(rep.num_strike_frames, 2);
+        assert_eq!(
+            human.runtime.strike_frames,
+            [Some(FrameKey(601)), Some(FrameKey(602)), None, None]
         );
     }
 }

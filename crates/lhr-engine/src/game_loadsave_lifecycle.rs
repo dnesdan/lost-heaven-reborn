@@ -1245,6 +1245,70 @@ pub struct ProfileSettings {
     pub speedometer_mph: bool,
 }
 
+/// Audio volume slice of `S_profile_settings` (`mafiaLoadSave.settings`
+/// `+0x20` `sound_volume` and `+0x2c` `speech_volume`; mafia-re `c894500`
+/// `game/ui/g_loadsave.h:217-244`). Kept separate from [`ProfileSettings`]
+/// and [`LoadSaveProgress`] so existing literal constructions remain
+/// compatible without modification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProfileAudioSettings {
+    /// `+0x20` (`"Sounds"`): default `1.0`.
+    pub sound_volume: f32,
+    /// `+0x2c` (`"Speech"`): default `1.0`.
+    pub speech_volume: f32,
+}
+
+impl Default for ProfileAudioSettings {
+    fn default() -> Self {
+        Self {
+            sound_volume: 1.0,
+            speech_volume: 1.0,
+        }
+    }
+}
+
+/// Inline `S_profile_settings::GetSpeechVolume` (mafia-re `c894500`
+/// `game/ui/g_loadsave.h:243`):
+/// `speech_volume / (sound_volume + 0.01f) * 0.95f + 0.05f`, evaluated under
+/// PC24 `native_precision`.
+pub fn get_speech_volume(speech_volume: f32, sound_volume: f32) -> f32 {
+    use crate::native_precision::{add, div, mul};
+    add(
+        mul(div(speech_volume, add(sound_volume, 0.01_f32)), 0.95_f32),
+        0.05_f32,
+    )
+}
+
+impl ProfileAudioSettings {
+    /// Inline `S_profile_settings::GetSpeechVolume` (mafia-re `c894500`
+    /// `game/ui/g_loadsave.h:243`) for this audio-settings record.
+    pub fn get_speech_volume(&self) -> f32 {
+        get_speech_volume(self.speech_volume, self.sound_volume)
+    }
+}
+
+impl ProfileSettings {
+    /// Default profile audio volume settings (`sound_volume = 1.0`,
+    /// `speech_volume = 1.0`).
+    pub fn default_audio_settings() -> ProfileAudioSettings {
+        ProfileAudioSettings::default()
+    }
+
+    /// Inline `S_profile_settings::GetSpeechVolume` using the default audio
+    /// volumes (`sound_volume = 1.0`, `speech_volume = 1.0`).
+    pub fn get_speech_volume(&self) -> f32 {
+        ProfileAudioSettings::default().get_speech_volume()
+    }
+}
+
+impl LoadSaveProgress {
+    /// Inline `S_profile_settings::GetSpeechVolume` for this process profile's
+    /// audio defaults (`sound_volume = 1.0`, `speech_volume = 1.0`).
+    pub fn get_speech_volume(&self) -> f32 {
+        self.settings.unwrap_or_default().get_speech_volume()
+    }
+}
+
 /// What `G_LoadSaveClass::Init`'s `ProfileLoad` found for the chosen
 /// profile, as the host observes the installation's `savegame` directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3271,5 +3335,53 @@ mod loadsave_gates_tests {
         assert!(!is_car_in(&full, None));
         // NULL compares equal to empty slots, as in the original.
         assert!(is_car_in(&LoadSaveGarage::new(), None));
+    }
+
+    #[test]
+    fn profile_audio_settings_defaults_and_get_speech_volume_pc24() {
+        let defaults = ProfileAudioSettings::default();
+        assert_eq!(defaults.sound_volume, 1.0);
+        assert_eq!(defaults.speech_volume, 1.0);
+
+        let mut precision = crate::native_precision::Pc24PrecisionState::default();
+        let default_vol = precision.run(|| defaults.get_speech_volume());
+        let expected_default = ((1.0_f32 / (1.0_f32 + 0.01_f32)) * 0.95_f32) + 0.05_f32;
+        assert_eq!(default_vol.to_bits(), expected_default.to_bits());
+        assert!(precision.precision_raised());
+
+        // Zero speech_volume yields exact 0.05f.
+        let zero_speech = ProfileAudioSettings {
+            sound_volume: 1.0,
+            speech_volume: 0.0,
+        };
+        assert_eq!(
+            zero_speech.get_speech_volume().to_bits(),
+            0.05_f32.to_bits()
+        );
+
+        // Zero sound_volume divides by 0.01f without div-by-zero.
+        let low_sound = ProfileAudioSettings {
+            sound_volume: 0.0,
+            speech_volume: 0.5,
+        };
+        let expected_low = ((0.5_f32 / (0.0_f32 + 0.01_f32)) * 0.95_f32) + 0.05_f32;
+        assert_eq!(
+            low_sound.get_speech_volume().to_bits(),
+            expected_low.to_bits()
+        );
+
+        // ProfileSettings and LoadSaveProgress expose matching default speech volume.
+        let settings = ProfileSettings {
+            speedometer_mph: true,
+        };
+        assert_eq!(
+            settings.get_speech_volume().to_bits(),
+            expected_default.to_bits()
+        );
+        let progress = LoadSaveProgress::default();
+        assert_eq!(
+            progress.get_speech_volume().to_bits(),
+            expected_default.to_bits()
+        );
     }
 }

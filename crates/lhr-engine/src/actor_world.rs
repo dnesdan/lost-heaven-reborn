@@ -1643,7 +1643,7 @@ impl ActorWorld {
         self.state_mut_inner(actor)?.byte_66 = 1;
         Ok(())
     }
-    fn state_mut_inner(
+    pub(crate) fn state_mut_inner(
         &mut self,
         actor: ActorReferenceId,
     ) -> Result<&mut BaseActorState, ActorWorldError> {
@@ -2139,6 +2139,31 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::UnsupportedVtable)
     }
+    pub fn car_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut CarActorState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .car
+            .as_mut()
+            .ok_or(ActorWorldError::UnsupportedVtable)
+    }
+    pub(crate) fn car_and_services_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<(&mut CarActorState, &mut CarActorServices), ActorWorldError> {
+        let i = self.index(actor)?;
+        let services = self.car_services.as_mut().ok_or(ActorWorldError::Effect {
+            stage: "car_resources",
+            detail: "Game car resource context unavailable".into(),
+        })?;
+        let car = self.actors[i]
+            .car
+            .as_mut()
+            .ok_or(ActorWorldError::UnsupportedVtable)?;
+        Ok((car, services))
+    }
     pub fn construct_car<B: ActorCollectionBackend + ?Sized>(
         &mut self,
         identity: u32,
@@ -2614,6 +2639,16 @@ impl ActorWorld {
         self.actors[self.index(actor)?]
             .railway
             .as_ref()
+            .ok_or(ActorWorldError::NotRailway)
+    }
+    pub fn railway_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut RailwayState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .railway
+            .as_mut()
             .ok_or(ActorWorldError::NotRailway)
     }
     pub fn inspect_railway(&self, actor: ActorReferenceId) -> Option<&RailwayState> {
@@ -3110,6 +3145,16 @@ impl ActorWorld {
         self.actors[self.index(actor)?]
             .traffic_car
             .as_ref()
+            .ok_or(ActorWorldError::NotTrafficCar)
+    }
+    pub fn traffic_car_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut TrafficCarState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .traffic_car
+            .as_mut()
             .ok_or(ActorWorldError::NotTrafficCar)
     }
     pub fn inspect_traffic_car(&self, actor: ActorReferenceId) -> Option<&TrafficCarState> {
@@ -4324,10 +4369,30 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::NotHuman)
     }
+    pub fn human_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut HumanState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .human
+            .as_mut()
+            .ok_or(ActorWorldError::NotHuman)
+    }
     pub fn player(&self, actor: ActorReferenceId) -> Result<&PlayerState, ActorWorldError> {
         self.actors[self.index(actor)?]
             .player
             .as_ref()
+            .ok_or(ActorWorldError::NotPlayer)
+    }
+    pub fn player_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut PlayerState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .player
+            .as_mut()
             .ok_or(ActorWorldError::NotPlayer)
     }
     pub fn entity(&self, actor: ActorReferenceId) -> Result<&EntityState, ActorWorldError> {
@@ -4335,6 +4400,36 @@ impl ActorWorld {
             .entity
             .as_ref()
             .ok_or(ActorWorldError::NotEntity)
+    }
+    pub fn entity_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut EntityState, ActorWorldError> {
+        let i = self.index(actor)?;
+        self.actors[i]
+            .entity
+            .as_mut()
+            .ok_or(ActorWorldError::NotEntity)
+    }
+    pub fn human_and_player_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<(&mut HumanState, &mut PlayerState), ActorWorldError> {
+        let i = self.index(actor)?;
+        let owner = &mut self.actors[i];
+        let human = owner.human.as_mut().ok_or(ActorWorldError::NotHuman)?;
+        let player = owner.player.as_mut().ok_or(ActorWorldError::NotPlayer)?;
+        Ok((human, player))
+    }
+    pub fn human_and_entity_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<(&mut HumanState, &mut EntityState), ActorWorldError> {
+        let i = self.index(actor)?;
+        let owner = &mut self.actors[i];
+        let human = owner.human.as_mut().ok_or(ActorWorldError::NotHuman)?;
+        let entity = owner.entity.as_mut().ok_or(ActorWorldError::NotEntity)?;
+        Ok((human, entity))
     }
     /// Live Process scratch of an entity actor for program dispatch. The
     /// actor stays the authoritative owner; dispatch round-trips every value

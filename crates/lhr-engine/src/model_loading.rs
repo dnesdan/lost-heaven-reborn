@@ -527,6 +527,169 @@ impl ModelArena {
     pub fn create_sound_frame(&mut self) -> Result<FrameKey, ModelError> {
         self.insert(I3dFrameState::sound(), None, Vec::new(), Vec::new(), None)
     }
+    /// Original `I3D_target::I3D_target` (`FRAME_TARGET = 7`, LS3DF RVA
+    /// `0x59490`): inserts a `FrameKind::Target` frame with its creator
+    /// reference and registers `I3dTargetState::default()` (`flags = 1`, empty
+    /// frame list) on the frame graph.
+    pub fn create_target_frame(&mut self) -> Result<FrameKey, ModelError> {
+        let key = self.insert(I3dFrameState::target(), None, Vec::new(), Vec::new(), None)?;
+        if let Err(error) = self.graph.register_target(key, I3dTargetState::default()) {
+            let _ = self.graph.destroy_base(key);
+            if let Ok(index) = self.frame_index(key) {
+                self.frames[index].alive = false;
+                self.frames[index].references = 0;
+            }
+            return Err(error.into());
+        }
+        Ok(key)
+    }
+    /// Read-only view of a live target frame's registered [`I3dTargetState`].
+    pub fn target_state(&self, target: FrameKey) -> Result<&I3dTargetState, ModelError> {
+        self.frame(target)?;
+        Ok(self.graph.target_state(target)?)
+    }
+    /// Original `I3D_target::AddToTarget` (LS3DF RVA `0x596f0`): validates
+    /// `target` and `frame` as live arena frames and delegates to
+    /// `TargetRegistry::add_to_target` (self-link is a no-op; removes `frame`
+    /// from any prior target if `0x4000` is set; appends `frame` to `target`'s
+    /// [`I3dTargetState`] and sets `0x4000`).
+    pub fn target_add_frame(
+        &mut self,
+        target: FrameKey,
+        frame: FrameKey,
+    ) -> Result<(), ModelError> {
+        self.frame(target)?;
+        self.frame(frame)?;
+        self.graph.add_duplicate_target_member(target, frame)?;
+        Ok(())
+    }
+    /// Original `I3D_target::DeleteFromTarget` (LS3DF RVA `0x597f0`): validates
+    /// `target` and `frame`, delegates swap-remove to
+    /// `TargetRegistry::remove_from_target` on `target`'s [`I3dTargetState`],
+    /// and clears `frame`'s `0x4000` target-member bit when removed. Returns
+    /// `Ok(())` when `frame` is not a member of `target` (mirroring native
+    /// non-fatal `I3DERR_OBJECTNOTFOUND`).
+    pub fn target_delete_frame(
+        &mut self,
+        target: FrameKey,
+        frame: FrameKey,
+    ) -> Result<(), ModelError> {
+        self.frame(target)?;
+        self.frame(frame)?;
+        let state = self.graph.target_state(target)?.clone();
+        if !state.frames().contains(&frame) {
+            return Ok(());
+        }
+        for &linked in state.frames() {
+            self.graph.state(linked)?;
+        }
+        let mut temp_registry = crate::target_state::TargetRegistry::default();
+        temp_registry
+            .insert(target, state)
+            .map_err(ModelError::Target)?;
+        let mut frame_flags = self.graph.state(frame)?.flags;
+        let removed = temp_registry
+            .remove_from_target(target, frame, &mut frame_flags)
+            .map_err(ModelError::Target)?;
+        if !removed {
+            return Ok(());
+        }
+        let updated_state = temp_registry
+            .state(target)
+            .map_err(ModelError::Target)?
+            .clone();
+        self.graph.destroy_derived(target)?;
+        self.graph.register_target(target, updated_state)?;
+        self.graph.change_flags(frame, 0x4000, 0)?;
+        Ok(())
+    }
+    /// FUNCTION: GAME `0x4087b0` (`UnlinkAllFrameChild`, `C_actor.cpp:1859`).
+    /// Collects all direct children of `frame` in forward sibling (`m_pNext`)
+    /// order first, then unlinks each via `link_frame(child, None, 0)`.
+    pub fn unlink_all_frame_children(&mut self, frame: FrameKey) -> Result<(), ModelError> {
+        self.frame(frame)?;
+        let mut children = Vec::new();
+        let mut current = self.links(frame)?.child;
+        while let Some(child) = current {
+            children.push(child);
+            current = self.links(child)?.next;
+        }
+        for child in children {
+            self.link_frame(child, None, 0)?;
+        }
+        Ok(())
+    }
+    /// Driver `CreatePose` (LS3DF RVA `0x19320`): allocates a fresh arena-owned
+    /// `I3D_pose` with `refcount = 1` and unit scale `(1, 1, 1)`.
+    pub fn create_pose(
+        &mut self,
+    ) -> Result<crate::animation_controller::PoseId, crate::animation_pose::PoseRegistryError> {
+        self.poses.create_pose()
+    }
+    /// Read-only view of a live arena-owned `I3D_pose`.
+    pub fn pose(
+        &self,
+        pose: crate::animation_controller::PoseId,
+    ) -> Option<&crate::animation_pose::I3dPose> {
+        self.poses.pose(pose)
+    }
+    /// Releases one reference on an arena-owned `I3D_pose` (`I3D_pose::Release`,
+    /// LS3DF RVA `0x45980`), destroying it when the refcount reaches zero.
+    pub fn release_pose(
+        &mut self,
+        pose: crate::animation_controller::PoseId,
+    ) -> Result<i32, crate::animation_pose::PoseRegistryError> {
+        self.poses.release(pose)
+    }
+    /// Ergonomic wrapper for `I3D_model::SetPose(name, pose)` (LS3DF RVA
+    /// `0x34210`) using the host controller allocation policy. Returns the
+    /// native result word (`0` on hit, `0x8000_0006` on miss).
+    pub fn set_model_pose_named(
+        &mut self,
+        model: ModelKey,
+        frame_name: &[u8],
+        pose: crate::animation_controller::PoseId,
+    ) -> Result<u32, ModelError> {
+        self.set_model_pose_named_host(model, frame_name, pose)
+    }
+    /// Ergonomic wrapper for `I3D_model::SetPoseBlend(blend)` (LS3DF RVA
+    /// `0x342b0`): stores `blend`'s exact IEEE-754 bits on every interpolator
+    /// without clamping. Returns `0` on success or `0x8000_0006` when the
+    /// model has no animation controller.
+    pub fn set_model_pose_blend(&mut self, model: ModelKey, blend: f32) -> Result<u32, ModelError> {
+        struct ArenaHostControllerFactory;
+        impl crate::model_animation_runtime::ModelControllerFactory for ArenaHostControllerFactory {
+            type Error = std::convert::Infallible;
+            fn allocate(
+                &mut self,
+                owner: crate::model_animation_runtime::ModelAnimationDestination,
+            ) -> Result<
+                Option<crate::model_animation_runtime::ModelControllerAllocation>,
+                Self::Error,
+            > {
+                Ok(Some(
+                    crate::model_animation_runtime::ModelControllerAllocation::new(owner, false),
+                ))
+            }
+            fn allocation_failed(
+                &mut self,
+                _: crate::model_animation_runtime::ModelControllerAllocationFailure,
+            ) -> Result<(), Self::Error> {
+                unreachable!("host Box allocation does not return a native null")
+            }
+        }
+        self.set_original_model_pose_blend(model, blend.to_bits(), &mut ArenaHostControllerFactory)
+            .map_err(|error| ModelError::AnimationBinding(format!("SetPoseBlend: {error:?}")))
+    }
+    /// Ergonomic wrapper for `I3D_model::Tick(delta)` over the model's owned
+    /// animation controller (`tick_original_model_animation`).
+    pub fn tick_model(
+        &mut self,
+        model: ModelKey,
+        delta: i32,
+    ) -> Result<bool, crate::model_animation_runtime::ModelAnimationTickError> {
+        self.tick_original_model_animation(model, delta)
+    }
     /// Host frame publication boundary: unlock the actual retained manager
     /// buffers before CPU inspection/draw or explicit resource destruction.
     /// This is not a reconstruction of the original driver's whole frame loop.
@@ -7128,5 +7291,98 @@ mod destroy_model_tests {
         // minus the model's hold released by Close: creator + external remain.
         assert_eq!(arena.frame(member).unwrap().references, 2);
         arena.release(member).unwrap();
+    }
+
+    #[test]
+    fn target_frame_create_add_delete_and_unlink_all_children() {
+        let mut arena = ModelArena::default();
+        let target_a = arena.create_target_frame().unwrap();
+        let target_b = arena.create_target_frame().unwrap();
+        assert_eq!(arena.state(target_a).unwrap().kind, FrameKind::Target);
+        assert_eq!(arena.target_state(target_a).unwrap().flags(), 1);
+        assert!(arena.target_state(target_a).unwrap().frames().is_empty());
+
+        let child1 = arena.create_dummy_frame().unwrap();
+        let child2 = arena.create_dummy_frame().unwrap();
+        let child3 = arena.create_dummy_frame().unwrap();
+
+        // Add child1 & child2 to target_a, self-link is a no-op.
+        arena.target_add_frame(target_a, target_a).unwrap();
+        assert!(arena.target_state(target_a).unwrap().frames().is_empty());
+        arena.target_add_frame(target_a, child1).unwrap();
+        arena.target_add_frame(target_a, child2).unwrap();
+        assert_eq!(
+            arena.target_state(target_a).unwrap().frames(),
+            &[child1, child2]
+        );
+        assert_ne!(arena.state(child1).unwrap().flags & 0x4000, 0);
+        assert_ne!(arena.state(child2).unwrap().flags & 0x4000, 0);
+
+        // Re-adding child1 to target_b removes it from target_a first.
+        arena.target_add_frame(target_b, child1).unwrap();
+        assert_eq!(arena.target_state(target_a).unwrap().frames(), &[child2]);
+        assert_eq!(arena.target_state(target_b).unwrap().frames(), &[child1]);
+        assert_ne!(arena.state(child1).unwrap().flags & 0x4000, 0);
+
+        // Deleting a non-member is a non-fatal no-op; deleting child1 clears 0x4000.
+        arena.target_delete_frame(target_a, child1).unwrap();
+        assert_eq!(arena.target_state(target_a).unwrap().frames(), &[child2]);
+        arena.target_delete_frame(target_b, child1).unwrap();
+        assert!(arena.target_state(target_b).unwrap().frames().is_empty());
+        assert_eq!(arena.state(child1).unwrap().flags & 0x4000, 0);
+        arena.target_delete_frame(target_a, child2).unwrap();
+        assert!(arena.target_state(target_a).unwrap().frames().is_empty());
+        assert_eq!(arena.state(child2).unwrap().flags & 0x4000, 0);
+
+        // UnlinkAllFrameChild detaches all direct children while keeping grandchildren intact.
+        let parent = arena.create_dummy_frame().unwrap();
+        arena.link_frame(child1, Some(parent), 0).unwrap();
+        arena.link_frame(child2, Some(parent), 0).unwrap();
+        arena.link_frame(child3, Some(child2), 0).unwrap();
+        assert_eq!(arena.links(parent).unwrap().child_count, 2);
+
+        arena.unlink_all_frame_children(parent).unwrap();
+        assert_eq!(arena.links(parent).unwrap().child_count, 0);
+        assert_eq!(arena.links(parent).unwrap().child, None);
+        assert_eq!(arena.links(child1).unwrap().parent, None);
+        assert_eq!(arena.links(child2).unwrap().parent, None);
+        assert_eq!(arena.links(child3).unwrap().parent, Some(child2));
+
+        // Clean release.
+        for key in [child3, child2, child1, parent, target_b, target_a] {
+            arena.release(key).unwrap();
+        }
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn ergonomic_pose_and_tick_wrappers_manage_pose_refcounts_and_blend() {
+        let mut arena = ModelArena::default();
+        let model = arena.create_model().unwrap();
+        let part = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(part, Some(b"neck")).unwrap();
+        arena.add_frame(model, part).unwrap();
+
+        // Without a controller yet, SetPoseBlend returns OBJECTNOTFOUND and tick_model returns false.
+        assert_eq!(arena.set_model_pose_blend(model, 0.5).unwrap(), 0x8000_0006);
+        assert!(!arena.tick_model(model, 16).unwrap());
+
+        let pose = arena.create_pose().unwrap();
+        assert_eq!(arena.pose(pose).unwrap().refcount(), 1);
+        assert_eq!(arena.set_model_pose_named(model, b"neck", pose).unwrap(), 0);
+        assert_eq!(arena.pose(pose).unwrap().refcount(), 2);
+        assert_eq!(arena.set_model_pose_blend(model, 0.75).unwrap(), 0);
+        assert_eq!(
+            arena.original_model_pose_blend(model).unwrap(),
+            0.75_f32.to_bits()
+        );
+        assert!(arena.tick_model(model, 16).unwrap());
+
+        // Destroying model releases its interpolator hold; caller releases creator hold.
+        arena.destroy_model(model).unwrap();
+        assert_eq!(arena.pose(pose).unwrap().refcount(), 1);
+        assert_eq!(arena.release_pose(pose).unwrap(), 0);
+        assert!(arena.pose(pose).is_none());
+        arena.release(part).unwrap();
     }
 }

@@ -15,6 +15,10 @@ use crate::{
     vehicle_init::*,
 };
 
+#[path = "vehicle_calm.rs"]
+pub mod calm;
+#[path = "car_level_table_host.rs"]
+pub mod level_table_host;
 #[path = "car_actor_source.rs"]
 mod source;
 
@@ -42,6 +46,25 @@ pub struct VehicleDoorOpenRequest {
     pub door: u32,
     pub open01: f32,
     pub unknown: bool,
+}
+
+/// Live session handles created during `C_car::GameInit` (`0x41ed00`) /
+/// `C_Vehicle::GameInit` (`0x4c17c0`) so `C_car::GameDone` / `CarRelease` can
+/// release every frame, sound, dynamic collision, using-object, shadow item,
+/// and lightness item with zero leaks.
+#[derive(Clone, Debug, Default)]
+pub struct CarGameInitSessionHandles {
+    pub dyn_colls: Vec<crate::game_collision::DynamicCollisionKey>,
+    pub dyn_coll_objects: Vec<crate::game_collision::DynamicCollisionObject>,
+    pub using_objects: Vec<crate::using_object::UsingObjectId>,
+    pub shadow_model: Option<FrameKey>,
+    pub shadow_registered_frame: Option<FrameKey>,
+    pub lightness_registered_frame: Option<FrameKey>,
+    pub created_frames: Vec<FrameKey>,
+    pub created_sounds: Vec<crate::frame_sound::SoundKey>,
+    pub calm_report: Option<crate::car_actor::calm::CalmVehicleReport>,
+    pub driver: crate::traffic_car_actor::driver::AiDriver,
+    pub deactivated: bool,
 }
 
 #[derive(Debug)]
@@ -92,6 +115,18 @@ pub struct CarActorState {
     /// `game/vehicles/C_Vehicle.h:553`), read back by `GetUnknown1fac`
     /// (`C_Vehicle.h:249-256`).
     dynamic_colls_unknown: bool,
+    /// Host guard tracking whether `C_car::GameInit` has been entered for this
+    /// car actor in the current session. Starts clear.
+    game_init_entered: bool,
+    /// Snapshot of `C_Vehicle::seats[i].pos` (`vehicle + 0xca4`, stride `0x24`,
+    /// offset `+0x0..+0xc`) captured when `finish_init` succeeds.
+    seat_positions: Vec<[f32; 3]>,
+    /// Snapshot of `C_car::v_seats[i]` (`pos` at `+0x0..+0xc`, `occupied` at
+    /// `+0xc`; `car + 0x21cc`, stride `0xa0`) captured when `finish_init`
+    /// succeeds.
+    v_seats: Vec<([f32; 3], bool)>,
+    /// Live session handles created during `C_car::GameInit`.
+    session_handles: CarGameInitSessionHandles,
 }
 
 /// Read-only provenance for a reached Init automatic vector. These are
@@ -168,6 +203,9 @@ impl CarActorServices {
                 operation,
             )
         }
+    }
+    pub(crate) fn memory_mut(&mut self) -> &mut VehicleFrameMemory {
+        &mut self.memory
     }
     pub(crate) fn init_backend<'a>(
         &'a mut self,
@@ -648,15 +686,196 @@ impl CarActorState {
     pub fn dynamic_colls_unknown(&self) -> bool {
         self.dynamic_colls_unknown
     }
-    // Deferred, no latch here: `C_Vehicle::CalmVehicle` (GAME 0x4ce960;
-    // mafia-re 113b5b6 `game/vehicles/C_Vehicle.cpp:260-264`, called from the
-    // start-of-game settle loop at `game/mission/game.cpp:576` and the
-    // `CAR_CALM` script at `game/mission/C_program.cpp:6839-6846,7306`) is not
-    // a clean flag settle. Its `wake_request` store (see `C_Vehicle.h:529-531`)
-    // plus the velocity/angular-velocity and `dyn_coll` collision-object
-    // effects belong to the deferred dynamics/collision owners, so recording
-    // a bare boolean here would claim coverage of collider behavior this
-    // module does not own.
+    fn known_vehicle_word(&self, vehicle_offset: usize) -> Option<u32> {
+        let bytes = self.known_vehicle_range(vehicle_offset, 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+    fn known_vehicle_vec3(&self, vehicle_offset: usize) -> Option<[f32; 3]> {
+        let bytes = self.known_vehicle_range(vehicle_offset, 12)?;
+        Some([
+            f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        ])
+    }
+    fn write_vehicle_word(&mut self, vehicle_offset: u32, value: u32) -> Result<(), String> {
+        let mut scratch = self.storage().scratch;
+        let vehicle = self.vehicle.as_mut().ok_or("car constructor incomplete")?;
+        let mut memory = vehicle
+            .car_live_memory(&mut scratch)
+            .ok_or("car storage unavailable")?;
+        let address = self
+            .identity
+            .wrapping_add(0x70)
+            .wrapping_add(vehicle_offset);
+        memory.write_word(address, value).ok_or_else(|| {
+            format!("car vehicle word {vehicle_offset:#x} outside projected storage")
+        })
+    }
+    fn write_vehicle_byte(&mut self, vehicle_offset: u32, value: u8) -> Result<(), String> {
+        let mut scratch = self.storage().scratch;
+        let vehicle = self.vehicle.as_mut().ok_or("car constructor incomplete")?;
+        let mut memory = vehicle
+            .car_live_memory(&mut scratch)
+            .ok_or("car storage unavailable")?;
+        let address = self
+            .identity
+            .wrapping_add(0x70)
+            .wrapping_add(vehicle_offset);
+        memory.write_byte(address, value).ok_or_else(|| {
+            format!("car vehicle byte {vehicle_offset:#x} outside projected storage")
+        })
+    }
+    /// Live `VehicleInitState` backing this car actor, if initialized.
+    pub fn vehicle_state(&self) -> Option<&VehicleInitState> {
+        self.vehicle.as_ref()
+    }
+    /// Mutable `VehicleInitState` backing this car actor, if initialized.
+    pub fn vehicle_state_mut(&mut self) -> Option<&mut VehicleInitState> {
+        self.vehicle.as_mut()
+    }
+    /// Read-only `CarSourceLoad` metadata captured when `C_car::Init` loaded
+    /// the mission car record.
+    pub fn car_source(&self) -> Option<&crate::car_state_source::CarSourceLoad> {
+        self.source.as_ref()
+    }
+    /// Live session handles created during `C_car::GameInit`.
+    pub fn session_handles(&self) -> &CarGameInitSessionHandles {
+        &self.session_handles
+    }
+    /// Mutable live session handles created during `C_car::GameInit`.
+    pub fn session_handles_mut(&mut self) -> &mut CarGameInitSessionHandles {
+        &mut self.session_handles
+    }
+    /// Whether `C_car::GameInit` has been entered for this car in the current
+    /// session.
+    pub fn game_init_entered(&self) -> bool {
+        self.game_init_entered
+    }
+    /// Sets the session `C_car::GameInit` entry latch.
+    pub fn set_game_init_entered(&mut self, entered: bool) {
+        self.game_init_entered = entered;
+    }
+    /// `C_Vehicle::init_flags` (`vehicle + 0xc70`, `car + 0xce0`).
+    pub fn init_flags(&self) -> Option<u32> {
+        self.known_vehicle_word(0xc70)
+    }
+    /// `C_Vehicle::SetInitFlags` (`vehicle + 0xc70`, `car + 0xce0`;
+    /// mafia-re c894500 `game/vehicles/C_Vehicle.h:2125-2128`).
+    pub fn set_init_flags(&mut self, flags: u32) -> Result<(), String> {
+        self.write_vehicle_word(0xc70, flags)
+    }
+    /// `C_car::GetModelName` (GAME `0x47b3f0`, `car + 0x218c` /
+    /// `vehicle + 0x211c`, 32-byte NUL-terminated buffer).
+    pub fn model_name(&self) -> Option<&[u8]> {
+        let bytes = self.known_vehicle_range(0x211c, 32)?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(&bytes[..end])
+    }
+    /// `C_Vehicle::GetNumSeats` (GAME `0x47b1f0`, `vehicle + 0xca4..0xcac`,
+    /// stride `0x24`).
+    pub fn num_seats(&self) -> usize {
+        let Some(bytes) = self.known_vehicle_range(0xca4, 8) else {
+            return 0;
+        };
+        let begin = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let end = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if begin == 0 {
+            return 0;
+        }
+        let count = (end.wrapping_sub(begin) as i32) / 0x24;
+        count.max(0) as usize
+    }
+    /// Local position of `C_Vehicle::seats[index]` (`pos` at `+0x0..+0xc`),
+    /// captured from `services.memory` when `finish_init` succeeds.
+    pub fn seat_pos(&self, index: usize) -> Option<[f32; 3]> {
+        self.seat_positions.get(index).copied()
+    }
+    /// Local position of `C_car::v_seats[index]` (`S_INPOINT::pos` at
+    /// `+0x0..+0xc`), captured from `services.memory` when `finish_init`
+    /// succeeds.
+    pub fn v_seat_pos(&self, index: usize) -> Option<[f32; 3]> {
+        self.v_seats.get(index).map(|(pos, _)| *pos)
+    }
+    /// `C_car::v_seats[index].occupied` (`+0xc`), captured when `finish_init`
+    /// succeeds.
+    pub fn v_seat_occupied(&self, index: usize) -> Option<bool> {
+        self.v_seats.get(index).map(|(_, occupied)| *occupied)
+    }
+    /// `C_Vehicle::GetVehicleSize(bool)` (GAME `0x4cd5c0`; `vehicle + 0x158`
+    /// for `false`, `vehicle + 0x164` for `true`).
+    pub fn vehicle_size(&self, second: bool) -> Option<[f32; 3]> {
+        self.known_vehicle_vec3(if second { 0x164 } else { 0x158 })
+    }
+    /// `C_Vehicle::GetVehiclePivotPos(bool)` (GAME `0x4cd5e0`;
+    /// `vehicle + 0x170` for `false`, `vehicle + 0x17c` for `true`).
+    pub fn pivot_pos(&self, second: bool) -> Option<[f32; 3]> {
+        self.known_vehicle_vec3(if second { 0x17c } else { 0x170 })
+    }
+    /// `C_Vehicle::gear` (`vehicle + 0x55c`, `car + 0x5cc`).
+    pub fn gear(&self) -> Option<i32> {
+        self.known_vehicle_word(0x55c).map(|word| word as i32)
+    }
+    /// `C_Vehicle::wanted_gear` (`vehicle + 0x560`, `car + 0x5d0`).
+    pub fn wanted_gear(&self) -> Option<i32> {
+        self.known_vehicle_word(0x560).map(|word| word as i32)
+    }
+    /// Sets both `C_Vehicle::gear` (`vehicle + 0x55c`) and
+    /// `C_Vehicle::wanted_gear` (`vehicle + 0x560`), matching `C_Vehicle::GameInit`
+    /// (`mafia-re c894500 game/vehicles/C_Vehicle.cpp:1885-1886`).
+    pub fn set_gear(&mut self, gear: i32) -> Result<(), String> {
+        self.write_vehicle_word(0x55c, gear as u32)?;
+        self.write_vehicle_word(0x560, gear as u32)
+    }
+    /// `C_Vehicle::cut_time` (`vehicle + 0xc24`, `car + 0xc94`, in seconds).
+    pub fn cut_time(&self) -> Option<f32> {
+        self.known_vehicle_word(0xc24).map(f32::from_bits)
+    }
+    /// `C_Vehicle::SetCutTime(int)` (GAME `0x4cb7b0`, `vehicle + 0xc24`;
+    /// mafia-re c894500 `game/vehicles/C_Vehicle.cpp:4243-4249`).
+    /// Accepts `5..=50` ms, storing `time_ms as f32 * 0.001_f32` and returning
+    /// `Ok(true)`; out-of-range values leave storage untouched and return
+    /// `Ok(false)`.
+    pub fn set_cut_time(&mut self, time_ms: i32) -> Result<bool, String> {
+        if !(5..=50).contains(&time_ms) {
+            return Ok(false);
+        }
+        let seconds = (time_ms as f32) * 0.001_f32;
+        self.write_vehicle_word(0xc24, seconds.to_bits())?;
+        Ok(true)
+    }
+    /// `C_car::traffic_car` (`car + 0x217d`, `vehicle + 0x210d`).
+    pub fn traffic_car(&self) -> Option<bool> {
+        Some(self.known_vehicle_range(0x210d, 1)?[0] != 0)
+    }
+    /// `C_car::SetTrafficCar(bool)` (GAME `0x41e9b0`, `car + 0x217d` /
+    /// `vehicle + 0x210d`; mafia-re c894500 `game/vehicles/C_car.cpp:908-911`).
+    pub fn set_traffic_car(&mut self, on: bool) -> Result<(), String> {
+        self.write_vehicle_byte(0x210d, u8::from(on))
+    }
+    /// `C_car::enter_protected` (`car + 0x20f4`, `vehicle + 0x2084`).
+    pub fn enter_protect_flag(&self) -> Option<bool> {
+        Some(self.known_vehicle_range(0x2084, 1)?[0] != 0)
+    }
+    /// Stores `C_car::enter_protected` (`car + 0x20f4` / `vehicle + 0x2084`,
+    /// written at the end of `C_car::SetEnterProtect` GAME `0x429580`).
+    /// Using-object add/remove stays with the session's `UsingObject` owner.
+    pub fn set_enter_protect_flag(&mut self, protect: bool) -> Result<(), String> {
+        self.write_vehicle_byte(0x2084, u8::from(protect))
+    }
+    /// `C_Vehicle::detail_flags` (`vehicle + 0xc68`, `car + 0xcd8`).
+    pub fn detail_flags(&self) -> Option<u32> {
+        self.known_vehicle_word(0xc68)
+    }
+    /// `C_Vehicle::SetDetailFlags` (`vehicle + 0xc68`, `car + 0xcd8`;
+    /// mafia-re c894500 `game/vehicles/C_Vehicle.h:1335-1340`). The wake-up
+    /// callback edge stays deferred to the dynamics owner.
+    pub fn set_detail_flags(&mut self, flags: u32) -> Result<(), String> {
+        self.write_vehicle_word(0xc68, flags)
+    }
+    // `C_Vehicle::CalmVehicle` (GAME 0x4ce960..0x4ceb25) is implemented in
+    // `crate::car_actor::calm` over the `VehicleCalmBackend` trait so the
+    // caller's dynamics/collision/clock owners drive Tick/Update/flags directly.
     pub(crate) fn allocation(actor: ActorReferenceId, seed: CarSeed) -> Result<Self, String> {
         // A checked, scoped compatibility translation, never another actor ID
         // or an original process pointer. Distinct actors cannot overlap.
@@ -710,6 +929,10 @@ impl CarActorState {
             special_dynamic_colls: false,
             dynamic_colls_on: false,
             dynamic_colls_unknown: false,
+            game_init_entered: false,
+            seat_positions: Vec::new(),
+            v_seats: Vec::new(),
+            session_handles: CarGameInitSessionHandles::default(),
         })
     }
     pub(crate) fn construct(
@@ -805,13 +1028,75 @@ impl CarActorState {
         vehicle
             .finish_car_init_after_base(&mut services.memory, self.identity, model)
             .map_err(|e| format!("car Init caller: {e:?}"))?;
-        let mut backend = services.init_backend(arena, installation);
-        vehicle
-            .init_car_after_actor(&mut backend, model, storage, || {
-                self.vehicle_returned_initialized = true
-            })
-            .map(|outcome| outcome == CarInitOutcome::Initialized)
-            .map_err(|e| format!("car Init: {e:?}"))
+        let initialized = {
+            let mut backend = services.init_backend(arena, installation);
+            vehicle
+                .init_car_after_actor(&mut backend, model, storage, || {
+                    self.vehicle_returned_initialized = true
+                })
+                .map(|outcome| outcome == CarInitOutcome::Initialized)
+                .map_err(|e| format!("car Init: {e:?}"))?
+        };
+        if initialized {
+            self.snapshot_seats(&mut services.memory);
+        }
+        Ok(initialized)
+    }
+    fn snapshot_seats(&mut self, memory: &mut VehicleFrameMemory) {
+        self.seat_positions.clear();
+        if let Some(bytes) = self.known_vehicle_range(0xca4, 8) {
+            let begin = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let end = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let count = if begin == 0 {
+                0
+            } else {
+                ((end.wrapping_sub(begin) as i32) / 0x24).max(0) as u32
+            };
+            for index in 0..count {
+                let base = begin.wrapping_add(index.wrapping_mul(0x24));
+                let Ok(x) = VehicleInitBackend::read_word(memory, base) else {
+                    break;
+                };
+                let Ok(y) = VehicleInitBackend::read_word(memory, base.wrapping_add(4)) else {
+                    break;
+                };
+                let Ok(z) = VehicleInitBackend::read_word(memory, base.wrapping_add(8)) else {
+                    break;
+                };
+                self.seat_positions
+                    .push([f32::from_bits(x), f32::from_bits(y), f32::from_bits(z)]);
+            }
+        }
+        self.v_seats.clear();
+        if let Some(bytes) = self.known_vehicle_range(0x215c, 8) {
+            let begin = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let end = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let count = if begin == 0 {
+                0
+            } else {
+                ((end.wrapping_sub(begin) as i32) / 0xa0).max(0) as u32
+            };
+            for index in 0..count {
+                let base = begin.wrapping_add(index.wrapping_mul(0xa0));
+                let Ok(x) = VehicleInitBackend::read_word(memory, base) else {
+                    break;
+                };
+                let Ok(y) = VehicleInitBackend::read_word(memory, base.wrapping_add(4)) else {
+                    break;
+                };
+                let Ok(z) = VehicleInitBackend::read_word(memory, base.wrapping_add(8)) else {
+                    break;
+                };
+                let Ok(occupied) = VehicleInitBackend::read_byte(memory, base.wrapping_add(0xc))
+                else {
+                    break;
+                };
+                self.v_seats.push((
+                    [f32::from_bits(x), f32::from_bits(y), f32::from_bits(z)],
+                    occupied != 0,
+                ));
+            }
+        }
     }
     pub(crate) fn destroy_derived(
         &mut self,
@@ -1189,5 +1474,168 @@ mod tests {
         state.set_dynamic_colls_on(false, false);
         assert!(!state.dynamic_colls_on());
         assert!(!state.dynamic_colls_unknown());
+    }
+    #[test]
+    fn game_init_accessors_read_and_mutate_canonical_vehicle_and_car_offsets() {
+        let mut services = CarActorServices::new(1).unwrap();
+        let mut state = car(13, 0xa5);
+
+        // Before construct(), vehicle storage is absent.
+        assert!(!state.game_init_entered());
+        assert_eq!(state.init_flags(), None);
+        assert_eq!(state.model_name(), None);
+        assert_eq!(state.num_seats(), 0);
+        assert_eq!(state.seat_pos(0), None);
+        assert_eq!(state.vehicle_size(false), None);
+        assert_eq!(state.pivot_pos(false), None);
+        assert!(state.set_init_flags(1).is_err());
+        assert!(state.set_gear(1).is_err());
+        assert!(state.set_cut_time(42).is_err());
+        assert!(state.set_traffic_car(true).is_err());
+        assert!(state.set_enter_protect_flag(true).is_err());
+        assert!(state.set_detail_flags(0).is_err());
+
+        state.set_game_init_entered(true);
+        assert!(state.game_init_entered());
+        state.set_game_init_entered(false);
+        assert!(!state.game_init_entered());
+
+        // Construct establishes canonical C_Vehicle / C_car storage.
+        state.construct(&mut services, || Ok(())).unwrap();
+        assert_eq!(state.init_flags(), Some(0));
+        assert_eq!(state.model_name(), Some(b"".as_slice()));
+        assert_eq!(state.num_seats(), 0);
+        assert_eq!(state.detail_flags(), Some(0xdfff));
+        assert_eq!(state.traffic_car(), Some(false));
+        assert_eq!(state.cut_time(), Some(f32::from_bits(0x3ce5_6042)));
+
+        // SetInitFlags writes vehicle + 0xc70 (car + 0xce0).
+        state.set_init_flags(1).unwrap();
+        assert_eq!(state.init_flags(), Some(1));
+        let bytes = state.legacy_vehicle_storage().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[0xc70..0xc74].try_into().unwrap()),
+            1
+        );
+
+        // SetGear writes both gear (vehicle + 0x55c) and wanted_gear (vehicle + 0x560).
+        state.set_gear(1).unwrap();
+        assert_eq!(state.gear(), Some(1));
+        assert_eq!(state.wanted_gear(), Some(1));
+
+        // SetCutTime validates 5..=50 ms and stores ms * 0.001 at vehicle + 0xc24.
+        assert_eq!(state.set_cut_time(4), Ok(false));
+        assert_eq!(state.set_cut_time(51), Ok(false));
+        assert_eq!(state.cut_time(), Some(f32::from_bits(0x3ce5_6042)));
+        assert_eq!(state.set_cut_time(42), Ok(true));
+        assert_eq!(state.cut_time(), Some(42.0_f32 * 0.001_f32));
+        assert_eq!(state.set_cut_time(5), Ok(true));
+        assert_eq!(state.cut_time(), Some(5.0_f32 * 0.001_f32));
+        assert_eq!(state.set_cut_time(50), Ok(true));
+        assert_eq!(state.cut_time(), Some(50.0_f32 * 0.001_f32));
+
+        // SetTrafficCar writes car + 0x217d (vehicle + 0x210d).
+        state.set_traffic_car(true).unwrap();
+        assert_eq!(state.traffic_car(), Some(true));
+        assert_eq!(state.legacy_vehicle_storage().unwrap()[0x210d], 1);
+        state.set_traffic_car(false).unwrap();
+        assert_eq!(state.traffic_car(), Some(false));
+
+        // SetEnterProtect flag writes car + 0x20f4 (vehicle + 0x2084).
+        state.set_enter_protect_flag(true).unwrap();
+        assert_eq!(state.enter_protect_flag(), Some(true));
+        assert_eq!(state.legacy_vehicle_storage().unwrap()[0x2084], 1);
+        state.set_enter_protect_flag(false).unwrap();
+        assert_eq!(state.enter_protect_flag(), Some(false));
+
+        // SetDetailFlags writes vehicle + 0xc68 (car + 0xcd8).
+        state.set_detail_flags(0).unwrap();
+        assert_eq!(state.detail_flags(), Some(0));
+        state.set_detail_flags(0x801).unwrap();
+        assert_eq!(state.detail_flags(), Some(0x801));
+
+        // Write synthetic model_name, vehicle_size, pivot_pos, and seats to verify readers.
+        for (i, &b) in b"FORDTTUD\0".iter().enumerate() {
+            state.write_vehicle_byte(0x211c + i as u32, b).unwrap();
+        }
+        assert_eq!(state.model_name(), Some(b"FORDTTUD".as_slice()));
+
+        for (offset, vec3) in [
+            (0x158u32, [1.8_f32, 1.5, 4.2]),
+            (0x164, [2.0, 1.6, 4.4]),
+            (0x170, [0.9, 0.2, 2.1]),
+            (0x17c, [1.0, 0.3, 2.2]),
+        ] {
+            for (axis, value) in vec3.iter().enumerate() {
+                state
+                    .write_vehicle_word(offset + axis as u32 * 4, value.to_bits())
+                    .unwrap();
+            }
+        }
+        assert_eq!(state.vehicle_size(false), Some([1.8, 1.5, 4.2]));
+        assert_eq!(state.vehicle_size(true), Some([2.0, 1.6, 4.4]));
+        assert_eq!(state.pivot_pos(false), Some([0.9, 0.2, 2.1]));
+        assert_eq!(state.pivot_pos(true), Some([1.0, 0.3, 2.2]));
+
+        // Allocate synthetic seats (stride 0x24) and v_seats (stride 0xa0) and snapshot them.
+        let seat_buf = services.memory.allocate(2 * 0x24).unwrap();
+        for (i, pos) in [[0.5_f32, 0.8, 0.1], [-0.5, 0.8, 0.1]].iter().enumerate() {
+            let base = seat_buf + i as u32 * 0x24;
+            for (axis, value) in pos.iter().enumerate() {
+                VehicleInitBackend::write_word(
+                    &mut services.memory,
+                    base + axis as u32 * 4,
+                    value.to_bits(),
+                )
+                .unwrap();
+            }
+        }
+        state.write_vehicle_word(0xca4, seat_buf).unwrap();
+        state
+            .write_vehicle_word(0xca8, seat_buf + 2 * 0x24)
+            .unwrap();
+        assert_eq!(state.num_seats(), 2);
+
+        let v_seat_buf = services.memory.allocate(2 * 0xa0).unwrap();
+        for (i, (pos, occ)) in [([0.4_f32, 0.7, 0.2], 1u8), ([-0.4, 0.7, 0.2], 0u8)]
+            .iter()
+            .enumerate()
+        {
+            let base = v_seat_buf + i as u32 * 0xa0;
+            for (axis, value) in pos.iter().enumerate() {
+                VehicleInitBackend::write_word(
+                    &mut services.memory,
+                    base + axis as u32 * 4,
+                    value.to_bits(),
+                )
+                .unwrap();
+            }
+            VehicleInitBackend::write_byte(&mut services.memory, base + 0xc, *occ).unwrap();
+        }
+        state.write_vehicle_word(0x215c, v_seat_buf).unwrap();
+        state
+            .write_vehicle_word(0x2160, v_seat_buf + 2 * 0xa0)
+            .unwrap();
+
+        state.snapshot_seats(&mut services.memory);
+        assert_eq!(state.seat_pos(0), Some([0.5, 0.8, 0.1]));
+        assert_eq!(state.seat_pos(1), Some([-0.5, 0.8, 0.1]));
+        assert_eq!(state.seat_pos(2), None);
+        assert_eq!(state.v_seat_pos(0), Some([0.4, 0.7, 0.2]));
+        assert_eq!(state.v_seat_occupied(0), Some(true));
+        assert_eq!(state.v_seat_pos(1), Some([-0.4, 0.7, 0.2]));
+        assert_eq!(state.v_seat_occupied(1), Some(false));
+        assert_eq!(state.v_seat_pos(2), None);
+
+        // Clean up synthetic heap allocations (also clean up vector pointers so destroy_derived works).
+        services.memory.free(seat_buf).unwrap();
+        services.memory.free(v_seat_buf).unwrap();
+        state.write_vehicle_word(0xca4, 0).unwrap();
+        state.write_vehicle_word(0xca8, 0).unwrap();
+        state.write_vehicle_word(0x215c, 0).unwrap();
+        state.write_vehicle_word(0x2160, 0).unwrap();
+        let mut arena = ModelArena::default();
+        state.destroy_derived(&mut services, &mut arena).unwrap();
+        assert_eq!(services.allocations(), 0);
     }
 }

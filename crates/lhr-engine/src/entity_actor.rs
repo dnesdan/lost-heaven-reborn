@@ -3,6 +3,10 @@
 //! PS2 names corroborate character-log/substate-lock and unsigned collections;
 //! member names here are descriptive, not original layout/member assertions.
 #![forbid(unsafe_code)]
+
+#[path = "entity_game_init.rs"]
+pub mod game_init;
+
 use crate::human_actor::{EmptyHumanCollection, HumanSeed};
 use crate::original_program::{CProgram, ProgramSeed};
 
@@ -38,6 +42,7 @@ pub struct EntityState {
     constructor_byte: u8,
     untouched_padding: [u8; 3],
     process: EntityProcessState,
+    game_init: game_init::EntityGameInitState,
 }
 /// Live C_entity Process scratch mirrored from the native per-actor words.
 /// The authoritative owner is the actor: programs only borrow this through
@@ -73,6 +78,7 @@ impl EntityState {
             constructor_byte: 0,
             untouched_padding: seed.untouched_padding,
             process: EntityProcessState::default(),
+            game_init: game_init::EntityGameInitState::default(),
         }
     }
     pub fn process_state(&self) -> EntityProcessState {
@@ -80,6 +86,169 @@ impl EntityState {
     }
     pub(crate) fn store_process_state(&mut self, state: &EntityProcessState) {
         self.process = *state;
+    }
+    /// Single-source-of-truth `C_entity::script_flags` (`+0xf08`, `process.process_flags`).
+    pub fn script_flags(&self) -> u32 {
+        self.process.process_flags
+    }
+    /// Single-source-of-truth `C_entity::ai_flags` (`+0xf50`, `process.visibility_bits`).
+    pub fn ai_flags(&self) -> u32 {
+        self.process.visibility_bits
+    }
+    /// Single-source-of-truth `C_entity::talkman.enabled` (`+0x10cc`, `process.shut_up != 0`).
+    pub fn talkman_enabled(&self) -> bool {
+        self.process.shut_up != 0
+    }
+    pub fn game_init_state(&self) -> &game_init::EntityGameInitState {
+        &self.game_init
+    }
+    pub fn game_init_state_mut(&mut self) -> &mut game_init::EntityGameInitState {
+        &mut self.game_init
+    }
+    /// Whether this entity currently holds any live `GameInit` runtime resources
+    /// that `GameDone` must tear down before actor destruction.
+    pub fn holds_game_init_state(&self) -> bool {
+        self.game_init.game_init_entered
+            || self.game_init.neck.is_some()
+            || self.game_init.fight_modes.has_corner_hide_info()
+            || self.game_init.sensors.has_live_blobs()
+            || !self.game_init.action_manager.is_empty()
+            || !self.game_init.blocked_cons.is_empty()
+    }
+    /// Steps 3–24 of `C_entity::GameInit` (GAME `0x5074d0`, mafia-re `c894500`
+    /// `game/ai/jp_ai_entity.cpp:865-961`).
+    ///
+    /// Runs after the caller has completed `C_human::GameInit` (step 1) and
+    /// `C_program::Init` (step 2). Calls `rnd(2000)` then `rnd(1000)` in exact
+    /// native order for weapon burst/pause deadlines, writes `script_flags`,
+    /// `ai_flags`, and `talkman.enabled` into `self.process` as the single
+    /// source of truth, and returns [`game_init::EntityGameInitReport`] carrying
+    /// `use_ab_param` and `has_hit_from_player` so the session caller can
+    /// register the using-object and apply the `HumanState` effects
+    /// (`HUMANF_EVENT_HIT_FROM_PLAYER`, `pose_null_rotate`,
+    /// `set_can_have_big_weapon_true`, `empty_ghost_colls`).
+    pub fn apply_game_init_tail(
+        &mut self,
+        input: game_init::EntityGameInitTailInput,
+        rnd: &mut dyn FnMut(u32) -> u32,
+    ) -> game_init::EntityGameInitReport {
+        let owner = Some(input.actor);
+
+        // Step 3: faction from human_type (jump table 0x507aa4 / 0x507ac4).
+        let faction = game_init::entity_faction_from_human_type(input.human_type);
+        self.game_init.faction = faction;
+
+        // Steps 4–8: logs, vis_logs, sensors, character, logs.Init.
+        self.game_init.logs.clear();
+        self.game_init.vis_logs.init(owner);
+        self.game_init.sensors.init(owner);
+        self.game_init.character.init(owner);
+        self.game_init.logs.init(owner);
+
+        // Step 9: script/AI state defaults (single source of truth in self.process).
+        self.game_init.walk_dir = [0.0; 3];
+        self.process.process_flags = game_init::ESCRIPTF_STOPPED;
+        self.game_init.command_state = 0;
+        self.game_init.script_walking = 0;
+        self.game_init.walk_retry_time = 0;
+        self.game_init.walk_target = [0.0; 3];
+        self.game_init.used_railway = None;
+        self.game_init.ai_state = game_init::ENTITY_STATE_SCRIPT;
+        self.game_init.ai_substate = game_init::ENTITY_SUB_SCRIPT;
+        self.game_init.ai_state_flags = 0;
+        self.process.visibility_bits = game_init::ENTITYF_NORETURNFROMPANIC;
+        self.game_init.police_action_id = 0;
+        self.game_init.ai_state_priority = 0.0;
+        self.game_init.ai_state_param = 0.0;
+        self.game_init.path_active = false;
+        self.game_init.look_pos = input.frame_dir;
+
+        // Step 10: action_manager.Clear(true).
+        self.game_init.action_manager.clear(true);
+
+        // Steps 11–12: EVENT_USE_AB & EVENT_HIT_FROM_PLAYER reported for caller.
+        // Step 13: "Neck" (fallback "neck") frame handle.
+        self.game_init.neck = input.neck_frame;
+
+        // Step 14: Event(this, ENTITY_EVENT_INIT, NULL) is a native no-op.
+        // Step 15–16: action_flags & fight_modes.Init(this).
+        self.game_init.action_flags = 0;
+        self.game_init.fight_modes.init(owner);
+
+        // Step 17: weapon AI state.
+        self.game_init.weapon_ready = 0.0;
+        self.game_init.weapon_armed = false;
+        self.game_init.weapon_state = 0;
+        self.game_init.weapon_check = 0;
+
+        // Step 18: burst/pause timing (rnd(2000) then rnd(1000)).
+        self.game_init.burst_duration = game_init::ENTITY_BURST_DURATION_MS;
+        self.game_init.pause_duration_range = game_init::ENTITY_PAUSE_DURATION_RANGE_MS;
+        self.game_init.pause_duration = game_init::ENTITY_PAUSE_DURATION_MS;
+        self.game_init.burst_duration_range = game_init::ENTITY_BURST_DURATION_RANGE_MS;
+        let burst_end = rnd(self.game_init.burst_duration_range as u32)
+            .wrapping_add(input.game_time)
+            .wrapping_add(self.game_init.burst_duration as u32);
+        let pause_end = rnd(self.game_init.pause_duration_range as u32)
+            .wrapping_add(burst_end)
+            .wrapping_add(self.game_init.pause_duration as u32);
+        self.game_init.burst_end_time = burst_end;
+        self.game_init.pause_end_time = pause_end;
+
+        // Step 19: substate locks.
+        self.game_init.locked_state = game_init::ENTITY_STATE_NONE;
+        self.game_init.locked_substate = 0;
+        self.game_init.substate_locks.clear();
+        self.substate_locks.clear();
+
+        // Step 20: attitude scale modifiers.
+        self.game_init.anger_scale.init();
+        self.game_init.fear_scale.init();
+        self.game_init.ohrozeni_scale.init();
+
+        // Step 21: talkman.Init(this) sets self.process.shut_up = 1.
+        self.game_init
+            .talkman
+            .init(owner, &mut self.process.shut_up);
+
+        // Step 22: PoseNullRotate + inventory.SetCanHaveBigWeapon(true, NULL)
+        // are applied on the paired HumanState by the session caller.
+        // Step 23: group/party state.
+        self.game_init.group_id = 0;
+        self.game_init.party_target = None;
+        self.game_init.party_time = input.game_time;
+
+        // Step 24: ghost.Init() + beware/flee/fight_target.
+        self.game_init.ghost.init();
+        self.game_init.beware_time = 0;
+        self.game_init.flee_from = None;
+        self.game_init.fight_target = None;
+        self.game_init.game_init_entered = true;
+
+        game_init::EntityGameInitReport {
+            faction,
+            use_ab_param: input.use_ab_param,
+            has_hit_from_player: input.has_hit_from_player,
+            neck_found: self.game_init.neck.is_some(),
+            burst_end_time: burst_end,
+            pause_end_time: pause_end,
+            party_time: input.game_time,
+            corner_hide_allocated: self.game_init.fight_modes.has_corner_hide_info(),
+        }
+    }
+    /// Steps 1–4 of `C_entity::GameDone` (GAME `0x507d30`, mafia-re `c894500`
+    /// `game/ai/jp_ai_entity.cpp:1016-1025`): clears `action_manager` with
+    /// `reset_uid = false`, clears `blocked_cons`, destroys `fight_modes`
+    /// (freeing `modes[2].corner_info`), and destroys `sensors` (freeing smell
+    /// blobs). Callers then run `C_human::GameDone`, `C_program::Done`, and
+    /// `UsingObjects::del_object`.
+    pub fn apply_game_done_head(&mut self) {
+        self.game_init.action_manager.clear(false);
+        self.game_init.blocked_cons.clear();
+        self.game_init.fight_modes.destroy();
+        self.game_init.sensors.destroy();
+        self.game_init.neck = None;
+        self.game_init.game_init_entered = false;
     }
     pub fn program(&self) -> Option<&CProgram> {
         self.program.as_ref()

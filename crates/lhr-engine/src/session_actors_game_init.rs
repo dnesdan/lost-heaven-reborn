@@ -19,7 +19,8 @@
 //!
 //! The loop starts with a host check that has no effect (native `Init` has
 //! none): every actor is mapped to an owned class `GameInit` before the
-//! first store, and an `ACTOR_CAR` refuses while `CalmVehicle` is unowned.
+//! first store, and a non-car actor carrying `ACTOR_CAR` refuses before any
+//! side effect.
 //! The actors share one CRT random stream and read each other's state, so a
 //! partial or reordered run would not be the native one; an unowned
 //! dependency refuses the whole step, which stays re-runnable.
@@ -152,17 +153,19 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         // its GameInit is C_actor::GameInit itself.
         ActorVtable::Base => return ("C_actor".into(), Some(ClassGameInit::Actor)),
         ActorVtable::Detector => return ("C_detector".into(), Some(ClassGameInit::Detector)),
-        ActorVtable::Railway => "C_railway",
+        ActorVtable::Railway => return ("C_railway".into(), Some(ClassGameInit::Railway)),
         ActorVtable::Bridge => return ("C_bridge".into(), Some(ClassGameInit::Bridge)),
         ActorVtable::Door => return ("C_door".into(), Some(ClassGameInit::Door)),
-        ActorVtable::TrafficCar => "C_traffic_car",
+        ActorVtable::TrafficCar => {
+            return ("C_traffic_car".into(), Some(ClassGameInit::TrafficCar))
+        }
         ActorVtable::Pumper => return ("C_pumper".into(), Some(ClassGameInit::Pumper)),
         ActorVtable::BoxNew => return ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
-        ActorVtable::Human => "C_human",
-        ActorVtable::Player => "C_player",
-        ActorVtable::Entity => "C_entity",
-        ActorVtable::Car => "C_car",
-        ActorVtable::CarEx => "C_car_ex",
+        ActorVtable::Human => return ("C_human".into(), Some(ClassGameInit::Human)),
+        ActorVtable::Player => return ("C_player".into(), Some(ClassGameInit::Player)),
+        ActorVtable::Entity => return ("C_entity".into(), Some(ClassGameInit::Entity)),
+        ActorVtable::Car => return ("C_car".into(), Some(ClassGameInit::Car)),
+        ActorVtable::CarEx => return ("C_car_ex".into(), Some(ClassGameInit::Car)),
         ActorVtable::Clock => "C_clock",
         ActorVtable::ActorShot => "C_actor_shot",
         ActorVtable::RailGenerator => "C_rail_generator",
@@ -209,6 +212,18 @@ enum ClassGameInit {
     Pumper,
     /// GAME 0x569510 `C_bridge::GameInit`.
     Bridge,
+    /// GAME 0x574bd0 `C_human::GameInit`.
+    Human,
+    /// GAME 0x594060 `C_player::GameInit`.
+    Player,
+    /// GAME 0x5074d0 `C_entity::GameInit`.
+    Entity,
+    /// GAME 0x41ed00 `C_car::GameInit` (+ `C_Vehicle::GameInit` / `CalmVehicle`).
+    Car,
+    /// GAME 0x4b54a0 `C_traffic_car::GameInit`.
+    TrafficCar,
+    /// GAME 0x48a390 `C_railway::GameInit`.
+    Railway,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -283,6 +298,18 @@ pub struct ActorsGameInitReport {
     pub pumper_inits: Vec<PumperGameInitReport>,
     /// What each `C_bridge::GameInit` did, in call order.
     pub bridge_inits: Vec<BridgeGameInitReport>,
+    /// What each `C_human::GameInit` did, in call order.
+    pub human_inits: Vec<super::HumanGameInitSessionReport>,
+    /// What each `C_player::GameInit` did, in call order.
+    pub player_inits: Vec<super::PlayerGameInitSessionReport>,
+    /// What each `C_entity::GameInit` did, in call order.
+    pub entity_inits: Vec<super::EntityGameInitSessionReport>,
+    /// What each `C_car::GameInit` (+ `CalmVehicle(20)`) did, in call order.
+    pub car_inits: Vec<super::CarGameInitSessionReport>,
+    /// What each `C_traffic_car::GameInit` did, in call order.
+    pub traffic_car_inits: Vec<super::TrafficCarGameInitSessionReport>,
+    /// What each `C_railway::GameInit` did, in call order.
+    pub railway_inits: Vec<super::RailwayGameInitSessionReport>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -309,8 +336,8 @@ impl MissionLoadSession {
     /// no Scene, no mission actors (or content no longer admitting them), a
     /// non-empty kept-active list, a NULL actor slot (natively
     /// dereferenced), any actor whose class `GameInit` this session does
-    /// not own (the error names the first and lists every class), an
-    /// `ACTOR_CAR` (its `CalmVehicle` is unowned), and an owned actor its
+    /// not own (the error names the first and lists every class), a non-car
+    /// actor carrying `ACTOR_CAR` without `C_car` storage, and an owned actor its
     /// `GameInit` could not take (see
     /// [`crate::actor_world::ActorWorld::base_game_init_admission`],
     /// [`crate::actor_world::ActorWorld::detector_game_init_admission`] and
@@ -482,12 +509,9 @@ impl MissionLoadSession {
         second_bridge_seen: &mut bool,
     ) -> Result<(), String> {
         {
-            // The loop calls CalmVehicle(20) after each ACTOR_CAR's GameInit
-            // (0x5a1beb-0x5a1bf6); with no owner for it, such an actor would
-            // stop the loop after effects, so it refuses here first.
-            if actor_type == crate::actor_world::ACTOR_CAR {
+            if actor_type == crate::actor_world::ACTOR_CAR && world.car(actor).is_err() {
                 return Err(format!(
-                    "mission actor {index} is an ACTOR_CAR: C_Vehicle::CalmVehicle (GAME 0x4ce960) is not owned"
+                    "mission actor {index} has ACTOR_CAR type word but no C_car storage for CalmVehicle"
                 ));
             }
             match owner {
@@ -623,6 +647,46 @@ impl MissionLoadSession {
                                 "mission actor {index}: C_bridge::GameInit model_cache.Open(lodriver.i3d): {error}"
                             ));
                         }
+                    }
+                }
+                ClassGameInit::Human | ClassGameInit::Player | ClassGameInit::Entity => {
+                    world
+                        .base_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.host_sound_backend().map_err(|error| {
+                        format!(
+                            "mission actor {index}: C_human::GameInit CreateFrame(FRAME_SOUND) needs the host sound backend: {error:?}"
+                        )
+                    })?;
+                }
+                ClassGameInit::Car => {
+                    world
+                        .base_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                }
+                ClassGameInit::TrafficCar => {
+                    world
+                        .base_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                }
+                ClassGameInit::Railway => {
+                    world
+                        .base_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    let frame = world
+                        .state(actor)
+                        .map_err(|error| format!("mission actor {index}: {error:?}"))?
+                        .frame
+                        .ok_or_else(|| {
+                            format!(
+                                "mission actor {index}: C_railway::GameInit: missing actor frame"
+                            )
+                        })?;
+                    let key = crate::frame_transform::FrameKey(frame.identity());
+                    if self.arena.lookup_reference(key) != frame {
+                        return Err(format!(
+                            "mission actor {index}: C_railway::GameInit: actor frame not live"
+                        ));
                     }
                 }
             }
@@ -812,6 +876,42 @@ impl MissionLoadSession {
                             .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
                         report.bridge_inits.push(done);
                     }
+                    Some(ClassGameInit::Human) => {
+                        let done = self
+                            .human_game_init_in_session(scene, actor, false)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.human_inits.push(done);
+                    }
+                    Some(ClassGameInit::Player) => {
+                        let done = self
+                            .player_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.player_inits.push(done);
+                    }
+                    Some(ClassGameInit::Entity) => {
+                        let done = self
+                            .entity_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.entity_inits.push(done);
+                    }
+                    Some(ClassGameInit::Car) => {
+                        let done = self
+                            .car_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.car_inits.push(done);
+                    }
+                    Some(ClassGameInit::TrafficCar) => {
+                        let done = self
+                            .traffic_car_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.traffic_car_inits.push(done);
+                    }
+                    Some(ClassGameInit::Railway) => {
+                        let done = self
+                            .railway_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.railway_inits.push(done);
+                    }
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -820,13 +920,15 @@ impl MissionLoadSession {
                 }
                 report.game_inits.push((actor, class));
             }
-            // Unreachable while the check above refuses every ACTOR_CAR;
-            // kept so the loop's order stays the native one when car
-            // GameInit and CalmVehicle gain owners.
             if actor_type == crate::actor_world::ACTOR_CAR {
-                crate::vehicle_small_accessors::vehicle_calm_vehicle_unsupported(20).map_err(
-                    |error| format!("mission actor {index} C_Vehicle::CalmVehicle(20): {error:?}"),
-                )?;
+                let calm = self.calm_vehicle_in_session(actor, 20).map_err(|error| {
+                    format!("mission actor {index} C_Vehicle::CalmVehicle(20): {error}")
+                })?;
+                if let Some(last_car) = report.car_inits.last_mut() {
+                    if last_car.actor == actor {
+                        last_car.calm = Some(calm);
+                    }
+                }
             }
             count += 1;
             if count >= every {

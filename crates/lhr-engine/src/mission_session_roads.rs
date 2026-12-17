@@ -71,6 +71,10 @@ impl SessionRoads {
         self.network.as_ref()
     }
 
+    pub fn network_mut(&mut self) -> Option<&mut RoadNetwork> {
+        self.network.as_mut()
+    }
+
     /// Live node count; zero unless loaded and not destroyed.
     pub fn node_count(&self) -> usize {
         self.network
