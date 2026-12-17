@@ -62,7 +62,7 @@ const FOOT_SPRINT_SPEED_MPS: f32 = 5.2;
 const FOOT_TURN_RATE: f32 = 10.0;
 
 /// Car interaction & slope-sampling constants.
-const CAR_BOARD_MAX_DIST_SQ: f32 = 4.0 * 4.0;
+const CAR_BOARD_MAX_DIST_SQ: f32 = 6.0 * 6.0;
 const CAR_EXIT_LEFT_OFFSET_M: f32 = 2.0;
 const CAR_SLOPE_HALF_SPAN_M: f32 = 1.4;
 
@@ -117,6 +117,12 @@ pub struct GameplaySessionState {
     /// Tommy's child frames while host gameplay animation playback runs,
     /// restored cleanly on `release_gameplay_tick_host`.
     pub saved_player_callback_flags: Vec<(FrameKey, u32)>,
+    /// Cached brake-light child frames (`STOP` / `LIGHTBR*` and nested
+    /// `BILLBOARD*` glows) for the currently driven vehicle `(car_frame, frames)`.
+    pub active_car_brake_lights: Option<(FrameKey, Vec<FrameKey>)>,
+    /// Original `frame_is_on` values (`0` or `1`) of brake-light frames toggled
+    /// during live driving, restored on car exit and `release_gameplay_tick_host`.
+    pub saved_brake_light_states: Vec<(FrameKey, u32)>,
     pub vehicle_drive: VehicleDriveState,
     pub audio_bridge: GameplayAudioBridge,
     pub city_tick: CityTickState,
@@ -298,6 +304,75 @@ fn direction_from_yaw(yaw: f32) -> [f32; 3] {
     sanitize_direction([s, 0.0, c])
 }
 
+fn bytes_contain_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_upper.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_upper))
+}
+
+fn trim_nul_and_local_name(name: &[u8]) -> &[u8] {
+    let trimmed = match name.iter().position(|&b| b == 0) {
+        Some(nul) => &name[..nul],
+        None => name,
+    };
+    match trimmed.iter().rposition(|&b| b == b'.') {
+        Some(dot) => &trimmed[dot + 1..],
+        None => trimmed,
+    }
+}
+
+fn frame_name_is_brake_light(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    if local.is_empty() {
+        return false;
+    }
+    bytes_contain_ascii_ci(local, b"STOP") || bytes_contain_ascii_ci(local, b"LIGHTBR")
+}
+
+fn frame_name_is_billboard(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    !local.is_empty() && bytes_contain_ascii_ci(local, b"BILLBOARD")
+}
+
+/// Collect brake-light child frames (`STOP` / `LIGHTBR*`) and any nested
+/// `BILLBOARD*` glow frames under `car_frame` (bounded iterative DFS).
+fn collect_car_brake_light_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey> {
+    let mut result = Vec::new();
+    let mut stack: Vec<(FrameKey, bool)> = Vec::new();
+    if let Ok(links) = arena.links(car_frame) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push((c, false));
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some((key, under_brake_light)) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        let name = arena.frame_name_or_empty(key).unwrap_or(&[]);
+        let is_brake = frame_name_is_brake_light(name);
+        let is_billboard_child = under_brake_light && frame_name_is_billboard(name);
+        if (is_brake || is_billboard_child) && !result.contains(&key) {
+            result.push(key);
+        }
+        let next_under = under_brake_light || is_brake;
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push((c, next_under));
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    result
+}
+
 impl MissionLoadSession {
     /// Read-only view of the live interactive gameplay tick state.
     pub fn gameplay_tick_state(&self) -> &GameplaySessionState {
@@ -456,6 +531,7 @@ impl MissionLoadSession {
         // Ensure `in_car` still names a live car frame if one is stored.
         if let Some(car_actor) = self.gameplay_tick.in_car {
             if self.resolve_live_actor_frame(car_actor).is_none() {
+                self.restore_saved_brake_lights();
                 self.gameplay_tick.in_car = None;
                 self.gameplay_tick.car_speed_mps = 0.0;
                 self.gameplay_tick.car_steer_rad = 0.0;
@@ -859,6 +935,7 @@ impl MissionLoadSession {
                 }
             }
 
+            self.restore_saved_brake_lights();
             self.gameplay_tick.in_car = None;
             self.gameplay_tick.player_yaw = yaw_from_direction(horiz_dir);
             self.gameplay_tick.car_speed_mps = 0.0;
@@ -886,7 +963,8 @@ impl MissionLoadSession {
             return Ok(true);
         }
 
-        // On foot: find nearest visible `ActorVtable::Car` (or `CarEx`) within 4.0m.
+        // On foot: find nearest visible drivable car (primary/static/active mission
+        // `C_car`/`C_car_ex` or active city traffic car) within boarding radius.
         let player_pos = self
             .arena
             .frame_world_position(pframe)
@@ -894,6 +972,33 @@ impl MissionLoadSession {
         let Some((car_actor, car_frame)) = self.find_nearest_boardable_car(player_pos) else {
             return Ok(false);
         };
+
+        // If boarding an active city traffic car, detach it from autonomous
+        // road-graph AI and record its pool index as commandeered so exiting
+        // keeps it parked in place instead of respawning it back on the road
+        // (`city_tick.saved_frames` still restores its original state on teardown).
+        let mut commandeered_pool_indices = Vec::new();
+        self.gameplay_tick.city_tick.traffic_cars.retain(|traffic| {
+            let matched = traffic.frame == car_frame || traffic.car_actor == Some(car_actor);
+            if matched {
+                commandeered_pool_indices.push((traffic.pool_index, car_actor, traffic.frame));
+            }
+            !matched
+        });
+        for entry in commandeered_pool_indices {
+            if !self
+                .gameplay_tick
+                .city_tick
+                .commandeered_traffic_cars
+                .iter()
+                .any(|&(idx, _, _)| idx == entry.0)
+            {
+                self.gameplay_tick
+                    .city_tick
+                    .commandeered_traffic_cars
+                    .push(entry);
+            }
+        }
 
         let seat_local = self
             .loader
@@ -960,11 +1065,18 @@ impl MissionLoadSession {
         let mut candidates: Vec<(ActorReferenceId, FrameKey)> = Vec::new();
         if let Some(loader) = self.loader.as_ref() {
             let world = &loader.content.actors.world;
-            for source in [ActorSource::Primary, ActorSource::Static] {
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
                 for slot in world.source(source) {
                     let Some(actor) = *slot else {
                         continue;
                     };
+                    if candidates.iter().any(|(existing, _)| *existing == actor) {
+                        continue;
+                    }
                     let Ok(state) = world.state(actor) else {
                         continue;
                     };
@@ -979,6 +1091,38 @@ impl MissionLoadSession {
                     }
                     candidates.push((actor, frame));
                 }
+            }
+        }
+
+        // Also admit active pooled city traffic cars and previously commandeered
+        // traffic cars that carry a live `C_car` actor.
+        for traffic in &self.gameplay_tick.city_tick.traffic_cars {
+            let Some(actor) = traffic.car_actor else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|(existing, frame)| *existing == actor || *frame == traffic.frame)
+            {
+                continue;
+            }
+            if self.arena.frame(traffic.frame).is_ok()
+                && self.arena.graph.frame_is_on(traffic.frame).unwrap_or(false)
+            {
+                candidates.push((actor, traffic.frame));
+            }
+        }
+        for &(_, actor, frame) in &self.gameplay_tick.city_tick.commandeered_traffic_cars {
+            if candidates
+                .iter()
+                .any(|(existing, existing_frame)| *existing == actor || *existing_frame == frame)
+            {
+                continue;
+            }
+            if self.arena.frame(frame).is_ok()
+                && self.arena.graph.frame_is_on(frame).unwrap_or(false)
+            {
+                candidates.push((actor, frame));
             }
         }
 
@@ -1002,6 +1146,48 @@ impl MissionLoadSession {
             }
         }
         best.map(|(actor, frame, _)| (actor, frame))
+    }
+
+    fn sync_player_car_brake_lights(&mut self, car_frame: FrameKey, braking: bool) {
+        let frames = match self.gameplay_tick.active_car_brake_lights.as_ref() {
+            Some((cached_root, cached_frames)) if *cached_root == car_frame => {
+                cached_frames.clone()
+            }
+            _ => {
+                let discovered = collect_car_brake_light_frames(&self.arena, car_frame);
+                self.gameplay_tick.active_car_brake_lights = Some((car_frame, discovered.clone()));
+                discovered
+            }
+        };
+        let target_on = u32::from(braking);
+        for frame in frames {
+            if self.arena.frame(frame).is_err() {
+                continue;
+            }
+            let current_on = u32::from(self.arena.graph.frame_is_on(frame).unwrap_or(false));
+            if !self
+                .gameplay_tick
+                .saved_brake_light_states
+                .iter()
+                .any(|(saved, _)| *saved == frame)
+            {
+                self.gameplay_tick
+                    .saved_brake_light_states
+                    .push((frame, current_on));
+            }
+            if current_on != target_on {
+                let _ = self.arena.set_frame_on(frame, target_on);
+            }
+        }
+    }
+
+    fn restore_saved_brake_lights(&mut self) {
+        for (frame, orig_on) in self.gameplay_tick.saved_brake_light_states.drain(..) {
+            if self.arena.frame(frame).is_ok() {
+                let _ = self.arena.set_frame_on(frame, orig_on);
+            }
+        }
+        self.gameplay_tick.active_car_brake_lights = None;
     }
 
     fn tick_on_foot_movement(
@@ -1241,6 +1427,11 @@ impl MissionLoadSession {
                 let _ = self.arena.update_frame(wheel);
             }
         }
+
+        // Toggle player car brake lights (`STOP` / `LIGHTBR*`) while braking or
+        // holding handbrake, saving original frame state for clean exit/teardown.
+        let braking = brake_or_rev > 0.05 || input.sprint_or_handbrake;
+        self.sync_player_car_brake_lights(car_frame, braking);
 
         // Keep Tommy's seated frame world transform synchronized with the car.
         if let Some(pframe) = player_frame {
@@ -1530,6 +1721,8 @@ impl MissionLoadSession {
                 }
             }
         }
+
+        self.restore_saved_brake_lights();
 
         for (child, bits) in self.gameplay_tick.saved_player_callback_flags.drain(..) {
             if self.arena.frame(child).is_ok() {
@@ -2183,6 +2376,322 @@ mod tests {
         );
 
         // Terminal disposal leaves zero leaked frames, animation sets, or cache allocations.
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn extended_radius_car_boarding_and_live_brake_lights_restore_with_zero_leaks() {
+        let fixture = TestFixture::new("brake-lights");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        // Car placed 5.5m away: within new 6.0m boarding radius (> old 4.0m).
+        let (car, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [5.5, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Attach synthetic `STOP`, `LIGHTBR0`, nested `BILLBOARD`, and unrelated `LIGHTLI0` frames (all initially OFF).
+        let mut attach_off = |parent: FrameKey, name: &[u8]| -> FrameKey {
+            let child = session.arena.create_dummy_frame().unwrap();
+            session.arena.set_frame_name(child, Some(name)).unwrap();
+            session.arena.link_frame(child, Some(parent), 0).unwrap();
+            session.arena.set_frame_on(child, 0).unwrap();
+            session.arena.scene_add_frame(scene, child).unwrap();
+            session.arena.release(child).unwrap();
+            child
+        };
+        let stop_frame = attach_off(car_frame, b"taxi.STOP_L");
+        let lightbr_frame = attach_off(car_frame, b"taxi.LIGHTBR0");
+        let lightbr_bb = attach_off(lightbr_frame, b"BILLBOARD");
+        let headlight_frame = attach_off(car_frame, b"taxi.LIGHTLI0");
+
+        // Board the car at 5.5m away.
+        let r_board = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_board.in_car);
+        assert_eq!(session.gameplay_tick_state().in_car, Some(car));
+        assert!(!session.arena.graph.frame_is_on(stop_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+        assert!(!session.arena.graph.frame_is_on(headlight_frame).unwrap());
+
+        // Press brake/reverse: brake lights + billboard turn ON, headlights untouched.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    backward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.graph.frame_is_on(stop_frame).unwrap());
+        assert!(session.arena.graph.frame_is_on(lightbr_frame).unwrap());
+        assert!(session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+        assert!(!session.arena.graph.frame_is_on(headlight_frame).unwrap());
+
+        // Release brake: brake lights turn OFF.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    forward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.arena.graph.frame_is_on(stop_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+
+        // Press handbrake: brake lights turn ON again.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    sprint_or_handbrake: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.graph.frame_is_on(stop_frame).unwrap());
+        assert!(session.arena.graph.frame_is_on(lightbr_frame).unwrap());
+        assert!(session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+
+        // Teardown while braking restores original OFF states cleanly with 0 leaks.
+        session.release_gameplay_tick_host().unwrap();
+        assert!(!session.arena.graph.frame_is_on(stop_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_frame).unwrap());
+        assert!(!session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_mise01_car_boarding_driving_brake_lights_and_zero_leaks() {
+        use crate::game_init_order::{InitStep, PresentedFrame};
+        use crate::game_loadsave_controls::profile_bindings_after_load_save_init;
+        use crate::game_loadsave_lifecycle::ProfileFileIntake;
+        use crate::mission_new_game_order::{
+            NewMissionAttempt, NewMissionRequest, NewMissionResult,
+        };
+        use crate::scene_render::SceneSnapshotSequence;
+        use crate::session_input::KeyboardMouseInput;
+
+        struct RealOpenDevice;
+        impl LoadingScreenDevice for RealOpenDevice {
+            fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn present_loading_screen(&mut self, _: LoadingScreenFrame<'_>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        impl SceneRenderBackend for RealOpenDevice {
+            fn render_scene(
+                &mut self,
+                arena: &ModelArena,
+                scene: SceneKey,
+            ) -> Result<u32, ModelError> {
+                match arena.scene_active_camera(scene)? {
+                    None => Ok(0x8000_0005),
+                    Some(_) => Err(ModelError::Asset("unexpected camera".into())),
+                }
+            }
+        }
+
+        let Some(root_os) = std::env::var_os("LHR_GAME_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root_os);
+        if !root.exists() {
+            return;
+        }
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 12,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.run_startup_prefix().unwrap();
+        session
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap();
+        let bindings =
+            profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
+        let input = KeyboardMouseInput::from_profile(bindings).unwrap();
+        session.adopt_keyboard_mouse_input(input).unwrap();
+
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        let mut open_device = RealOpenDevice;
+        let mut seq = SceneSnapshotSequence::default();
+        let dirs: &[&[u8]] = &[b"Models"];
+        let proj = GameCameraProjection {
+            global_mode: 0,
+            screen_flag_46f4: false,
+        };
+        let mut attempt = NewMissionAttempt::default();
+        let req = NewMissionRequest {
+            mission: "MISE01",
+            model_directories: dirs,
+            projection: proj,
+        };
+        let res = session
+            .start_new_game_mission_presented(
+                &mut attempt,
+                req,
+                &mut screen,
+                &mut open_device,
+                [800, 600],
+                &mut seq,
+                |_: PresentedFrame<'_>| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(res, NewMissionResult::InitReturned);
+        assert_eq!(attempt.init().last(), Some(InitStep::MarkInitialized));
+
+        // Diagnostic telemetry: inspect Tommy's spawn position & nearest cars.
+        let p_actor = session.resolve_gameplay_player_actor();
+        let p_frame = session.resolve_gameplay_player_frame(p_actor);
+        let p_pos = p_frame
+            .and_then(|f| session.arena.frame_world_position(f).ok())
+            .unwrap_or([0.0; 3]);
+        eprintln!("MISE01 spawn player={p_actor:?} pos={p_pos:?}");
+        if let Some(loader) = session.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            let mut cars_info = Vec::new();
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Static,
+                ActorSource::Active,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else { continue };
+                    let Ok(st) = world.state(actor) else { continue };
+                    if !matches!(st.vtable, ActorVtable::Car | ActorVtable::CarEx) {
+                        continue;
+                    }
+                    let frame = session.resolve_live_actor_frame(actor);
+                    let on = frame
+                        .and_then(|f| session.arena.graph.frame_is_on(f).ok())
+                        .unwrap_or(false);
+                    let pos = frame.and_then(|f| session.arena.frame_world_position(f).ok());
+                    let name = frame
+                        .and_then(|f| session.arena.frame_name_or_empty(f).ok())
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    let dist = pos.map(|cp| {
+                        ((cp[0] - p_pos[0]).powi(2)
+                            + (cp[1] - p_pos[1]).powi(2)
+                            + (cp[2] - p_pos[2]).powi(2))
+                        .sqrt()
+                    });
+                    cars_info.push((dist.unwrap_or(f32::INFINITY), source, actor, name, on, pos));
+                }
+            }
+            cars_info.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for entry in cars_info.iter().take(8) {
+                eprintln!(
+                    "  car dist={:.2}m src={:?} actor={:?} name='{}' on={} pos={:?}",
+                    entry.0, entry.1, entry.2, entry.3, entry.4, entry.5
+                );
+            }
+        }
+
+        // Tick 0: press E to board nearby taxi/car.
+        let r0 = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        eprintln!(
+            "MISE01 after E: in_car={} pos={:?} kmh={:.1}",
+            r0.in_car, r0.player_pos, r0.car_speed_kmh
+        );
+        assert!(r0.in_car, "expected MISE01 E press to board nearby car");
+
+        // Drive forward for 30 ticks, then brake for 10 ticks, then exit car.
+        let mut last = r0;
+        for _ in 0..30 {
+            last = session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        eprintln!(
+            "MISE01 after driving: in_car={} kmh={:.1} gear={}",
+            last.in_car, last.car_speed_kmh, last.car_gear
+        );
+        assert!(last.in_car);
+        assert!(last.car_speed_kmh > 1.0, "kmh={}", last.car_speed_kmh);
+
+        let r_brake = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    backward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        let brake_lights_count = session
+            .gameplay_tick_state()
+            .active_car_brake_lights
+            .as_ref()
+            .map_or(0, |(_, v)| v.len());
+        eprintln!(
+            "MISE01 braking: in_car={} brake_lights={brake_lights_count} kmh={:.1}",
+            r_brake.in_car, r_brake.car_speed_kmh
+        );
+
+        let r_exit = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!r_exit.in_car);
+        assert_eq!(r_exit.mission_scripts.total_isolated_actors, 0);
+
+        session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

@@ -838,19 +838,89 @@ pub fn show_progress_gate(has_progress_screen: bool) -> bool {
     has_progress_screen
 }
 
-/// Explicit-unsupported boundary for `PrepareBaseBlocks`:
-/// GAME RVA 0x1a3990, VA 0x5a3990 (`game.cpp:1040-1043`).
-/// The original only logs the stub marker; the base-block owner that would
-/// give this a behavior does not exist in this tree.
+/// Bounding-box corners of the city cheat-car detector (`AddCheatCarDetector`,
+/// GAME RVA `0x1a3990`, VA `0x5a3990`, `game.cpp:1058`).
+pub const CHEAT_CAR_DETECTOR_BBOX_MIN: [f32; 3] = [-0.5, -0.5, -0.5];
+pub const CHEAT_CAR_DETECTOR_BBOX_MAX: [f32; 3] = [0.5, 0.5, 0.5];
+/// World position of the city cheat-car detector (`game.cpp:1059`).
+pub const CHEAT_CAR_DETECTOR_POS: [f32; 3] = [-1517.0, 9.5, -294.7];
+/// Forward direction and roll of the city cheat-car detector (`game.cpp:1060`).
+pub const CHEAT_CAR_DETECTOR_DIR: [f32; 3] = [0.0, 0.0, 1.0];
+pub const CHEAT_CAR_DETECTOR_ROLL: f32 = 0.0;
+/// Scale of the city cheat-car detector (`game.cpp:1061`).
+pub const CHEAT_CAR_DETECTOR_SCALE: [f32; 3] = [1.0, 1.0, 1.0];
+/// Embedded script source of the city cheat-car detector (`STRING: GAME 0x6376f0`,
+/// `game.cpp:1065`).
+pub const CHEAT_CAR_DETECTOR_SCRIPT: &str =
+    "Detector_WaitForHit\r\nZatmySe 0, 500\r\nDan_Internal_1\r\nEnd\r\n";
+
+/// Result of [`add_cheat_car_detector`] (`GAME RVA 0x1a3990`, `VA 0x5a3990`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GameStartupUnsupported {
-    PrepareBaseBlocks,
+pub enum CheatCarDetectorOutcome {
+    /// `driver->CreateFrame(FRAME_DUMMY)` returned `NULL`.
+    FrameCreationFailed,
+    /// `new C_detector` returned `NULL`; the created dummy frame was released.
+    DetectorAllocationFailed { released_frame: FrameId },
+    /// Dummy frame configured, detector initialized with script and registered
+    /// via `act_mission->GetGame()->InternTempActAdd(det)`.
+    Added { frame: FrameId, detector: ActorId },
 }
 
-/// STUB: GAME RVA 0x1a3990, VA 0x5a3990 (`game.cpp:1040-1043`,
-/// `PrepareBaseBlocks`). Always reports the unsupported boundary.
-pub fn prepare_base_blocks() -> Result<(), GameStartupUnsupported> {
-    Err(GameStartupUnsupported::PrepareBaseBlocks)
+/// Driver, dummy-frame, detector, and temporary-actor operations reached by
+/// `AddCheatCarDetector` (GAME RVA `0x1a3990`, VA `0x5a3990`,
+/// `game/mission/game.cpp:1046-1069`).
+pub trait CheatCarDetectorBackend {
+    fn create_dummy_frame(&mut self) -> Option<FrameId>;
+    fn release_frame(&mut self, frame: FrameId);
+    fn allocate_detector(&mut self) -> Option<ActorId>;
+    fn set_dummy_bbox(&mut self, frame: FrameId, min: [f32; 3], max: [f32; 3]);
+    fn set_frame_pos(&mut self, frame: FrameId, pos: [f32; 3]);
+    fn set_frame_dir(&mut self, frame: FrameId, dir: [f32; 3], roll: f32);
+    fn set_frame_scale(&mut self, frame: FrameId, scale: [f32; 3]);
+    fn update_frame(&mut self, frame: FrameId);
+    fn detector_init(&mut self, detector: ActorId, frame: FrameId);
+    fn detector_set_source_code(&mut self, detector: ActorId, source: &str);
+    fn detector_game_init(&mut self, detector: ActorId);
+    fn detector_set_own_frame(&mut self, detector: ActorId, own_frame: bool);
+    fn intern_temp_act_add(&mut self, detector: ActorId);
+}
+
+/// FUNCTION: GAME RVA 0x1a3990, VA 0x5a3990 (`game/mission/game.cpp:1046-1069`,
+/// `AddCheatCarDetector`; formerly placeholder-named `C_game::PrepareBaseBlocks`
+/// in older reverse-engineering pins).
+///
+/// Creates a `FRAME_DUMMY` box of 1x1x1 centered at `[-1517.0, 9.5, -294.7]`,
+/// attaches a newly allocated `C_detector` whose script runs
+/// `Detector_WaitForHit` / `ZatmySe 0, 500` / `Dan_Internal_1` / `End`, marks
+/// the detector as owning its frame, and registers it with
+/// `InternTempActAdd`. Releases the frame if detector allocation fails.
+pub fn add_cheat_car_detector(
+    backend: &mut impl CheatCarDetectorBackend,
+) -> CheatCarDetectorOutcome {
+    let Some(frame) = backend.create_dummy_frame() else {
+        return CheatCarDetectorOutcome::FrameCreationFailed;
+    };
+    let Some(detector) = backend.allocate_detector() else {
+        backend.release_frame(frame);
+        return CheatCarDetectorOutcome::DetectorAllocationFailed {
+            released_frame: frame,
+        };
+    };
+    backend.set_dummy_bbox(
+        frame,
+        CHEAT_CAR_DETECTOR_BBOX_MIN,
+        CHEAT_CAR_DETECTOR_BBOX_MAX,
+    );
+    backend.set_frame_pos(frame, CHEAT_CAR_DETECTOR_POS);
+    backend.set_frame_dir(frame, CHEAT_CAR_DETECTOR_DIR, CHEAT_CAR_DETECTOR_ROLL);
+    backend.set_frame_scale(frame, CHEAT_CAR_DETECTOR_SCALE);
+    backend.update_frame(frame);
+    backend.detector_init(detector, frame);
+    backend.detector_set_source_code(detector, CHEAT_CAR_DETECTOR_SCRIPT);
+    backend.detector_game_init(detector);
+    backend.detector_set_own_frame(detector, true);
+    backend.intern_temp_act_add(detector);
+    CheatCarDetectorOutcome::Added { frame, detector }
 }
 
 /// Scalar mission counters behind the `C_mission` inline accessors
@@ -1396,10 +1466,114 @@ mod tests {
     }
 
     #[test]
-    fn prepare_base_blocks_rva_1a3990_is_explicitly_unsupported() {
+    fn add_cheat_car_detector_rva_1a3990_configures_dummy_and_registers_detector() {
+        // GAME RVA 0x1a3990, VA 0x5a3990 (AddCheatCarDetector).
+        struct Probe {
+            frame: Option<FrameId>,
+            detector: Option<ActorId>,
+            events: Vec<String>,
+        }
+        impl CheatCarDetectorBackend for Probe {
+            fn create_dummy_frame(&mut self) -> Option<FrameId> {
+                self.events.push("create_dummy".to_string());
+                self.frame
+            }
+            fn release_frame(&mut self, frame: FrameId) {
+                self.events.push(format!("release_frame({frame})"));
+            }
+            fn allocate_detector(&mut self) -> Option<ActorId> {
+                self.events.push("alloc_detector".to_string());
+                self.detector
+            }
+            fn set_dummy_bbox(&mut self, frame: FrameId, min: [f32; 3], max: [f32; 3]) {
+                self.events.push(format!("bbox({frame},{min:?},{max:?})"));
+            }
+            fn set_frame_pos(&mut self, frame: FrameId, pos: [f32; 3]) {
+                self.events.push(format!("pos({frame},{pos:?})"));
+            }
+            fn set_frame_dir(&mut self, frame: FrameId, dir: [f32; 3], roll: f32) {
+                self.events.push(format!("dir({frame},{dir:?},{roll})"));
+            }
+            fn set_frame_scale(&mut self, frame: FrameId, scale: [f32; 3]) {
+                self.events.push(format!("scale({frame},{scale:?})"));
+            }
+            fn update_frame(&mut self, frame: FrameId) {
+                self.events.push(format!("update({frame})"));
+            }
+            fn detector_init(&mut self, detector: ActorId, frame: FrameId) {
+                self.events.push(format!("init({detector},{frame})"));
+            }
+            fn detector_set_source_code(&mut self, detector: ActorId, source: &str) {
+                self.events.push(format!("source({detector},{source:?})"));
+            }
+            fn detector_game_init(&mut self, detector: ActorId) {
+                self.events.push(format!("game_init({detector})"));
+            }
+            fn detector_set_own_frame(&mut self, detector: ActorId, own_frame: bool) {
+                self.events
+                    .push(format!("own_frame({detector},{own_frame})"));
+            }
+            fn intern_temp_act_add(&mut self, detector: ActorId) {
+                self.events.push(format!("temp_add({detector})"));
+            }
+        }
+
+        // 1. Frame creation failure returns immediately without allocating detector.
+        let mut no_frame = Probe {
+            frame: None,
+            detector: Some(9),
+            events: Vec::new(),
+        };
         assert_eq!(
-            prepare_base_blocks(),
-            Err(GameStartupUnsupported::PrepareBaseBlocks)
+            add_cheat_car_detector(&mut no_frame),
+            CheatCarDetectorOutcome::FrameCreationFailed
+        );
+        assert_eq!(no_frame.events, vec!["create_dummy"]);
+
+        // 2. Detector allocation failure releases the dummy frame and returns.
+        let mut no_det = Probe {
+            frame: Some(11),
+            detector: None,
+            events: Vec::new(),
+        };
+        assert_eq!(
+            add_cheat_car_detector(&mut no_det),
+            CheatCarDetectorOutcome::DetectorAllocationFailed { released_frame: 11 }
+        );
+        assert_eq!(
+            no_det.events,
+            vec!["create_dummy", "alloc_detector", "release_frame(11)"]
+        );
+
+        // 3. Full success executes every setup step in exact Game.exe order.
+        let mut ok = Probe {
+            frame: Some(21),
+            detector: Some(33),
+            events: Vec::new(),
+        };
+        assert_eq!(
+            add_cheat_car_detector(&mut ok),
+            CheatCarDetectorOutcome::Added {
+                frame: 21,
+                detector: 33
+            }
+        );
+        assert_eq!(
+            ok.events,
+            vec![
+                "create_dummy",
+                "alloc_detector",
+                "bbox(21,[-0.5, -0.5, -0.5],[0.5, 0.5, 0.5])",
+                "pos(21,[-1517.0, 9.5, -294.7])",
+                "dir(21,[0.0, 0.0, 1.0],0)",
+                "scale(21,[1.0, 1.0, 1.0])",
+                "update(21)",
+                "init(33,21)",
+                "source(33,\"Detector_WaitForHit\\r\\nZatmySe 0, 500\\r\\nDan_Internal_1\\r\\nEnd\\r\\n\")",
+                "game_init(33)",
+                "own_frame(33,true)",
+                "temp_add(33)",
+            ]
         );
     }
 

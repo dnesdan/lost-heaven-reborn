@@ -798,15 +798,53 @@ pub fn destroy_shadow_visual_order(log: &mut Vec<ShadowDtorStep>) {
     log.push(ShadowDtorStep::BaseDtor);
 }
 
-/// 0x52f80 `m_AddFGroups` (upstream working name) — CONTRACT: Ghidra formed
-/// no body (gap `0x10052f21–0x1005305f`; entry `PUSH EDI`/mid `JNZ` decode
-/// unowned). Boundary marker only; always reports, no parity credit.
-pub fn queue_shadow_visual_contract(
-    _num_verts: u32,
-    _lock: u32,
-    _flags: u32,
-) -> Result<(), ShadowPassError> {
-    Err(ShadowPassError::UnresolvedBoundary)
+/// Outcome of [`queue_shadow_visual`] (`0x52f80` `I3D_shadow_visual::m_AddFGroups`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowVisualQueueOutcome {
+    /// `I3DLOCK_RECEIVERS` + `SHDF_RECEIVERS_VALID` with `num_verts == 0`: early return.
+    EmptyLocked,
+    /// `I3DLOCK_RECEIVERS` + `SHDF_RECEIVERS_VALID` + live VB: queued face groups directly.
+    QueuedFaceGroups,
+    /// Pushed onto `ShadowVisualQueue` for `ProcessShadows` clipping because `SHDF_TEXTURE_VALID` is set.
+    QueuedForClip,
+    /// `SHDF_TEXTURE_VALID` clear: skipped without queueing.
+    SkippedNoTexture,
+}
+
+/// 0x52f80 `I3D_shadow_visual::m_AddFGroups` (mafia-re `I3d_shadow.cpp:831-844`):
+/// When receivers are locked (`I3DLOCK_RECEIVERS`) and valid
+/// (`SHDF_RECEIVERS_VALID`), returns immediately if `num_verts == 0`, queues
+/// face groups directly via [`queue_shadow_face_groups`] if a VB is live, or
+/// clears `SHDF_RECEIVERS_VALID` and falls through. Otherwise queues the visual
+/// for clipping onto `shadow_visual_queue` when `SHDF_TEXTURE_VALID` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn queue_shadow_visual(
+    visual_id: u32,
+    shadow_lock: u32,
+    shd_flags: &mut u32,
+    num_verts: u32,
+    num_faces: u32,
+    num_faces_t: u32,
+    has_vb: bool,
+    sort: &ShadowSortWords,
+    queue: &mut dyn ShadowQueueBackend,
+    shadow_visual_queue: &mut Vec<u32>,
+) -> ShadowVisualQueueOutcome {
+    if shadow_lock == ShadowLock::Receivers as u32 && (*shd_flags & SHDF_RECEIVERS_VALID) != 0 {
+        if num_verts == 0 {
+            return ShadowVisualQueueOutcome::EmptyLocked;
+        }
+        if has_vb {
+            queue_shadow_face_groups(num_verts, num_faces, num_faces_t, sort, queue);
+            return ShadowVisualQueueOutcome::QueuedFaceGroups;
+        }
+        *shd_flags &= !SHDF_RECEIVERS_VALID;
+    }
+    if (*shd_flags & SHDF_TEXTURE_VALID) != 0 {
+        shadow_visual_queue.push(visual_id);
+        return ShadowVisualQueueOutcome::QueuedForClip;
+    }
+    ShadowVisualQueueOutcome::SkippedNoTexture
 }
 
 /// 0x53060 `AddFGroups` (upstream working name): verts-guard → opaque arm →
@@ -982,15 +1020,96 @@ pub fn pack_shadow_vertex(
     ))
 }
 
-/// 0x53ee0 `m_RenderFGroup` (upstream working name) — CONTRACT: no Ghidra
-/// body (post-`0x53ed0` tail gap; entry/mid probes unowned) and every effect
-/// is a device call. Boundary marker only; the pure arm selector above is
-/// the only CPU order claimed.
-pub fn render_shadow_face_group_contract(
-    _buffered: bool,
-    _opaque: bool,
-) -> Result<(), ShadowPassError> {
-    Err(ShadowPassError::UnresolvedBoundary)
+/// Inputs to [`render_shadow_face_group`] (`0x53ee0` `I3D_shadow_visual::m_RenderFGroup`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowRenderGroupInput {
+    pub shadow_lock: u32,
+    pub help_has_texture: bool,
+    pub texture_id: u32,
+    pub world_matrix: [f32; 16],
+    pub zbias: i32,
+    pub vb_base: u32,
+    pub ib_base: u32,
+    pub num_verts: u32,
+    pub num_faces: u32,
+    pub num_faces_t: u32,
+}
+
+/// Ordered D3D/IGraph device boundary for `I3D_shadow_visual::m_RenderFGroup`.
+pub trait ShadowRenderBackend {
+    type Error;
+    fn set_blend_and_cull_states(&mut self);
+    fn set_texture(&mut self, texture_id: u32);
+    fn set_world_matrix(&mut self, matrix: &[f32; 16]);
+    fn set_address_clamp(&mut self, clamp: bool);
+    fn set_zbias(&mut self, zbias: i32);
+    fn set_zwrite(&mut self, enable: bool);
+    fn set_vertex_format_lvertex(&mut self);
+    fn draw_buffered(
+        &mut self,
+        base_vertex_index: u32,
+        start_index: u32,
+        num_verts: u32,
+        prim_count: u32,
+    ) -> Result<(), Self::Error>;
+    fn draw_system_list(
+        &mut self,
+        index_offset: u32,
+        num_verts: u32,
+        prim_count: u32,
+    ) -> Result<(), Self::Error>;
+}
+
+/// 0x53ee0 `I3D_shadow_visual::m_RenderFGroup` (mafia-re `I3d_shadow.cpp:1133-1170`):
+/// Configures modulate/alpha-blend/CCW/clipping states, binds the shadow texture
+/// and world matrix, enables U/V clamp, applies `RsZBiasShadow`, disables Z
+/// writes, dispatches the buffered (`I3DLOCK_RECEIVERS`) or system-list draw
+/// for opaque (`help->texture != NULL`) or transparent (`help->texture == NULL`,
+/// offset by `num_faces * 3`), then restores U/V wrap and Z writes.
+pub fn render_shadow_face_group<B>(
+    input: &ShadowRenderGroupInput,
+    backend: &mut B,
+) -> Result<ShadowDrawArm, B::Error>
+where
+    B: ShadowRenderBackend,
+{
+    backend.set_blend_and_cull_states();
+    backend.set_texture(input.texture_id);
+    backend.set_world_matrix(&input.world_matrix);
+    backend.set_address_clamp(true);
+    backend.set_zbias(input.zbias);
+    backend.set_zwrite(false);
+    let buffered = input.shadow_lock == ShadowLock::Receivers as u32;
+    let arm = select_shadow_draw_arm(buffered, input.help_has_texture);
+    let draw_result = match arm {
+        ShadowDrawArm::BufferedOpaque => {
+            backend.set_vertex_format_lvertex();
+            backend.draw_buffered(
+                input.vb_base,
+                input.ib_base,
+                input.num_verts,
+                input.num_faces,
+            )
+        }
+        ShadowDrawArm::BufferedTransparent => {
+            backend.set_vertex_format_lvertex();
+            let base = input
+                .vb_base
+                .saturating_add(input.num_faces.saturating_mul(3));
+            backend.draw_buffered(base, input.ib_base, input.num_verts, input.num_faces_t)
+        }
+        ShadowDrawArm::SystemOpaque => {
+            backend.draw_system_list(0, input.num_verts, input.num_faces)
+        }
+        ShadowDrawArm::SystemTransparent => {
+            let offset = input.num_faces.saturating_mul(3);
+            backend.draw_system_list(offset, input.num_verts, input.num_faces_t)
+        }
+    };
+    backend.set_address_clamp(false);
+    backend.set_zwrite(true);
+    draw_result?;
+    Ok(arm)
 }
 
 /// PC-only driver rasterizer working names (mafia-re I3D.h:4380 notes the
@@ -2114,31 +2233,206 @@ mod tests {
     }
 
     #[test]
-    fn contracts_report_boundaries_and_arms() {
+    fn queue_shadow_visual_0x52f80_and_render_shadow_face_group_0x53ee0_follow_native_order() {
+        let sort = ShadowSortWords {
+            alpha: 0x8000_0000,
+            dist_mask: 0x00ff_ffff,
+        };
+        let mut q = Q {
+            sorts: Vec::new(),
+            n: 0,
+        };
+        let mut vis_queue = Vec::new();
+
+        // Locked + valid + num_verts == 0 -> EmptyLocked, no queue pushes.
+        let mut flags = SHDF_RECEIVERS_VALID | SHDF_TEXTURE_VALID;
         assert_eq!(
-            queue_shadow_visual_contract(1, 3, 0x400),
-            Err(ShadowPassError::UnresolvedBoundary)
+            queue_shadow_visual(
+                7,
+                ShadowLock::Receivers as u32,
+                &mut flags,
+                0,
+                4,
+                2,
+                true,
+                &sort,
+                &mut q,
+                &mut vis_queue
+            ),
+            ShadowVisualQueueOutcome::EmptyLocked
         );
+        assert!(q.sorts.is_empty() && vis_queue.is_empty());
+
+        // Locked + valid + live VB -> direct AddFGroups push without ShadowVisualQueue.
         assert_eq!(
-            render_shadow_face_group_contract(true, true),
-            Err(ShadowPassError::UnresolvedBoundary)
+            queue_shadow_visual(
+                7,
+                ShadowLock::Receivers as u32,
+                &mut flags,
+                12,
+                4,
+                2,
+                true,
+                &sort,
+                &mut q,
+                &mut vis_queue
+            ),
+            ShadowVisualQueueOutcome::QueuedFaceGroups
         );
+        assert_eq!(q.sorts.len(), 2);
+        assert!(vis_queue.is_empty());
+
+        // Locked + valid + no VB -> clears SHDF_RECEIVERS_VALID and falls through to ShadowVisualQueue.
+        q.sorts.clear();
         assert_eq!(
-            select_shadow_draw_arm(true, true),
+            queue_shadow_visual(
+                9,
+                ShadowLock::Receivers as u32,
+                &mut flags,
+                12,
+                4,
+                2,
+                false,
+                &sort,
+                &mut q,
+                &mut vis_queue
+            ),
+            ShadowVisualQueueOutcome::QueuedForClip
+        );
+        assert_eq!(flags & SHDF_RECEIVERS_VALID, 0);
+        assert_eq!(vis_queue, vec![9]);
+
+        // Without SHDF_TEXTURE_VALID -> skipped.
+        let mut flags_no_tex = 0u32;
+        assert_eq!(
+            queue_shadow_visual(
+                10,
+                0,
+                &mut flags_no_tex,
+                12,
+                4,
+                0,
+                false,
+                &sort,
+                &mut q,
+                &mut vis_queue
+            ),
+            ShadowVisualQueueOutcome::SkippedNoTexture
+        );
+        assert_eq!(vis_queue, vec![9]);
+
+        // Test render_shadow_face_group (0x53ee0) across all 4 arms and verify state order.
+        #[derive(Default)]
+        struct RenderLog {
+            events: Vec<String>,
+        }
+        impl ShadowRenderBackend for RenderLog {
+            type Error = ShadowPassError;
+            fn set_blend_and_cull_states(&mut self) {
+                self.events.push("states".into());
+            }
+            fn set_texture(&mut self, texture_id: u32) {
+                self.events.push(format!("tex({texture_id})"));
+            }
+            fn set_world_matrix(&mut self, _matrix: &[f32; 16]) {
+                self.events.push("world".into());
+            }
+            fn set_address_clamp(&mut self, clamp: bool) {
+                self.events.push(format!("clamp({clamp})"));
+            }
+            fn set_zbias(&mut self, zbias: i32) {
+                self.events.push(format!("zbias({zbias})"));
+            }
+            fn set_zwrite(&mut self, enable: bool) {
+                self.events.push(format!("zwrite({enable})"));
+            }
+            fn set_vertex_format_lvertex(&mut self) {
+                self.events.push("vf".into());
+            }
+            fn draw_buffered(
+                &mut self,
+                base_vertex_index: u32,
+                start_index: u32,
+                num_verts: u32,
+                prim_count: u32,
+            ) -> Result<(), Self::Error> {
+                self.events.push(format!(
+                    "buf({base_vertex_index},{start_index},{num_verts},{prim_count})"
+                ));
+                Ok(())
+            }
+            fn draw_system_list(
+                &mut self,
+                index_offset: u32,
+                num_verts: u32,
+                prim_count: u32,
+            ) -> Result<(), Self::Error> {
+                self.events
+                    .push(format!("sys({index_offset},{num_verts},{prim_count})"));
+                Ok(())
+            }
+        }
+
+        let mut input = ShadowRenderGroupInput {
+            shadow_lock: ShadowLock::Receivers as u32,
+            help_has_texture: true,
+            texture_id: 55,
+            world_matrix: [0.0; 16],
+            zbias: 4,
+            vb_base: 100,
+            ib_base: 20,
+            num_verts: 16,
+            num_faces: 5,
+            num_faces_t: 3,
+        };
+        let mut log = RenderLog::default();
+        assert_eq!(
+            render_shadow_face_group(&input, &mut log).unwrap(),
             ShadowDrawArm::BufferedOpaque
         );
         assert_eq!(
-            select_shadow_draw_arm(true, false),
+            log.events,
+            vec![
+                "states",
+                "tex(55)",
+                "world",
+                "clamp(true)",
+                "zbias(4)",
+                "zwrite(false)",
+                "vf",
+                "buf(100,20,16,5)",
+                "clamp(false)",
+                "zwrite(true)"
+            ]
+        );
+
+        // Buffered transparent shifts vb_base by num_faces * 3 (100 + 15 = 115)
+        input.help_has_texture = false;
+        log.events.clear();
+        assert_eq!(
+            render_shadow_face_group(&input, &mut log).unwrap(),
             ShadowDrawArm::BufferedTransparent
         );
+        assert!(log.events.contains(&"buf(115,20,16,3)".to_string()));
+
+        // System opaque and transparent arms
+        input.shadow_lock = 0;
+        input.help_has_texture = true;
+        log.events.clear();
         assert_eq!(
-            select_shadow_draw_arm(false, true),
+            render_shadow_face_group(&input, &mut log).unwrap(),
             ShadowDrawArm::SystemOpaque
         );
+        assert!(log.events.contains(&"sys(0,16,5)".to_string()));
+
+        input.help_has_texture = false;
+        log.events.clear();
         assert_eq!(
-            select_shadow_draw_arm(false, false),
+            render_shadow_face_group(&input, &mut log).unwrap(),
             ShadowDrawArm::SystemTransparent
         );
+        assert!(log.events.contains(&"sys(15,16,3)".to_string()));
+
         assert_eq!(ShadowLock::from_word(3), Some(ShadowLock::Receivers));
         assert_eq!(ShadowLock::from_word(9), None);
     }

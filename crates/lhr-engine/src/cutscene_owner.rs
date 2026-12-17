@@ -144,12 +144,19 @@ impl CutsceneResourceEntry {
     }
 }
 
-// Constructor-only element domains. No populated value is admitted until its
-// actual producer/ownership contract exists; these vectors genuinely start empty.
+// Constructor-only element domain for `C_recorder::anims` (+0x34).
 #[derive(Debug)]
 enum RetainedCutsceneObject {}
-#[derive(Debug)]
-enum RecordedAuxiliaryEntry {}
+
+/// Named actor binding queued in `C_cutscene_recording::rec_actors`
+/// (`S_cutscene_rec_actor`, 0x28 bytes, `C_recorder.h:215-219`):
+/// `char name[0x24]` (+0x0, records' name in the `RecLoad` file) and
+/// `C_actor *actor` (+0x24).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutsceneRecActor {
+    pub name: Vec<u8>,
+    pub actor: Option<ActorReferenceId>,
+}
 
 /// Constructor-established part of the original singleton. Fields outside
 /// this projection stay unavailable; no full-object layout/function credit.
@@ -158,7 +165,9 @@ pub struct CutsceneOwner {
     seed: CutsceneConstructorSeed,
     auxiliary_words: Vec<u32>,
     retained_objects: Vec<RetainedCutsceneObject>,
-    manager_auxiliary: Vec<RecordedAuxiliaryEntry>,
+    /// `C_cutscene_recording::rec_actors` (`recording + 0x14`, `C_recorder.h:261`):
+    /// actors named by `RECADDACTOR` for `RECLOAD` and cleared by `RECCLEAR`.
+    rec_actors: Vec<CutsceneRecActor>,
     phase: CutscenePrefixPhase,
     state: i32,
     previous_state: i32,
@@ -202,7 +211,7 @@ impl CutsceneOwner {
             seed,
             auxiliary_words: Vec::new(),
             retained_objects: Vec::new(),
-            manager_auxiliary: Vec::new(),
+            rec_actors: Vec::new(),
             phase: CutscenePrefixPhase::ConstructedStopped,
             state: 4,
             previous_state: 0,
@@ -251,8 +260,20 @@ impl CutsceneOwner {
             self.auxiliary_words.len(),
             self.retained_objects.len(),
             world.manager.associations.len(),
-            self.manager_auxiliary.len(),
+            self.rec_actors.len(),
         ]
+    }
+    /// Actors currently queued in `C_cutscene_recording::rec_actors`.
+    pub fn rec_actors(&self) -> &[CutsceneRecActor] {
+        &self.rec_actors
+    }
+    /// Stages a named actor into `C_cutscene_recording::rec_actors` (host
+    /// staging helper for `RECADDACTOR` / `RECCLEAR` testing).
+    pub fn stage_rec_actor(&mut self, name: &[u8], actor: Option<ActorReferenceId>) {
+        self.rec_actors.push(CutsceneRecActor {
+            name: name.to_vec(),
+            actor,
+        });
     }
     pub fn resource_count(&self) -> Option<i32> {
         self.resource_count
@@ -1176,13 +1197,33 @@ mod tests {
     }
 
     #[test]
-    fn rva_19c620_rec_clear_reports_missing_recording_owner() {
-        // C_recorder::RecClear GAME RVA 0x19c620 (VA 0x59c620): explicit
-        // unsupported boundary, recording owner outside this prefix.
-        assert_eq!(
-            recorder_rec_clear_unavailable(),
-            Err(RecorderPassError::RecordingOwnerUnavailable)
-        );
+    fn rva_19c620_rec_clear_empties_rec_actors_and_preserves_other_state() {
+        // C_recorder::RecClear GAME RVA 0x19c620 (VA 0x59c620): delegates to
+        // C_cutscene_recording::RecClear (GAME 0x59d4d0), clearing rec_actors.
+        let world = empty_world();
+        let mut rec = owner();
+        assert!(rec.rec_actors().is_empty());
+        assert_eq!(rec.constructor_collection_counts(&world)[5], 0);
+        // Clearing an already-empty list is a safe no-op.
+        rec.recorder_rec_clear();
+        assert!(rec.rec_actors().is_empty());
+
+        rec.stage_play_ticks(4);
+        rec.recorder_set_state(CUTSCENE_STATE_1, &mut [], &mut []);
+        rec.stage_rec_actor(b"tommy", None);
+        rec.stage_rec_actor(b"paulie", None);
+        assert_eq!(rec.rec_actors().len(), 2);
+        assert_eq!(rec.rec_actors()[0].name, b"tommy");
+        assert_eq!(rec.rec_actors()[1].name, b"paulie");
+        assert_eq!(rec.constructor_collection_counts(&world)[5], 2);
+
+        rec.recorder_rec_clear();
+        assert!(rec.rec_actors().is_empty());
+        assert_eq!(rec.constructor_collection_counts(&world)[5], 0);
+        // Other recorder state stays untouched.
+        assert_eq!(rec.recorder_get_state(), CUTSCENE_STATE_1);
+        assert_eq!(rec.previous_state(), CUTSCENE_STOPPED);
+        assert_eq!(rec.play_ticks(), 4);
     }
 
     #[test]
@@ -1434,23 +1475,6 @@ impl RecorderSpeedKeys {
     }
 }
 
-/// Explicit unsupported boundary for `C_recorder::RecClear`, GAME RVA
-/// 0x19c620, VA 0x59c620 (mafia-re `game/mission/C_recorder.cpp:475-479` at
-/// pin `fe7e746`): passes through to `C_cutscene_recording::RecClear` (GAME
-/// 0x59d4d0), which is a `StubLog` stub in the reference
-/// (`C_recorder.cpp:653-657`). The recording owner is outside this prefix
-/// contract, so no rows are touched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecorderPassError {
-    RecordingOwnerUnavailable,
-}
-
-/// `C_recorder::RecClear` boundary: always reports the missing recording
-/// owner; no state is changed.
-pub fn recorder_rec_clear_unavailable() -> Result<(), RecorderPassError> {
-    Err(RecorderPassError::RecordingOwnerUnavailable)
-}
-
 /// `C_recorder::vfunc_46`, GAME RVA 0x19e100, VA 0x59e100 (mafia-re
 /// `game/mission/C_recorder.cpp:689-693` at pin `fe7e746`): constant 5.
 pub fn recorder_vfunc_46() -> i32 {
@@ -1528,6 +1552,14 @@ impl CutsceneOwner {
             return false;
         }
         self.state != CUTSCENE_STOPPED
+    }
+
+    /// `C_recorder::RecClear`, GAME RVA 0x19c620, VA 0x59c620 (mafia-re
+    /// `game/mission/C_recorder.cpp:1868-1872`): forwards to
+    /// `C_cutscene_recording::RecClear` (GAME 0x59d4d0, `C_recorder.cpp:2252-2255`),
+    /// clearing `recording.rec_actors` (`RECCLEAR`: no actors named for `RecLoad`).
+    pub fn recorder_rec_clear(&mut self) {
+        self.rec_actors.clear();
     }
 
     /// `C_recorder::SetState`, GAME RVA 0x1989a0, VA 0x5989a0 (mafia-re

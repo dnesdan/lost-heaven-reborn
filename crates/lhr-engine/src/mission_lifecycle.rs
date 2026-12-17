@@ -117,14 +117,6 @@ pub enum MissionLifecycleError {
     TerminalDiscardEntered,
 }
 
-/// Explicit unsupported boundary for `C_mission::Init`, GAME RVA 0x13f230, VA
-/// 0x53f230 (mafia-re `game/mission/Mission.cpp:91-111` at pin `fe7e746`):
-/// the scene driver/device owner is outside this lifecycle contract.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MissionInitError {
-    SceneDriverUnavailable,
-}
-
 pub struct MissionLifecycle {
     identity: u32,
     bytes: [u8; MISSION_BYTES],
@@ -634,9 +626,14 @@ impl MissionLifecycle {
         self.domains = Some(domains);
         Ok(())
     }
-    /// Actual Init53f230 over the existing type13 SceneDriver/resources. The
-    /// outer scene member is published only when its real factory returns.
-    /// Unsupported work retains the executed prefix and its owned allocations.
+    /// FUNCTION: GAME RVA 0x13f230, VA 0x53f230 (`C_mission::Init`, mafia-re
+    /// `game/mission/Mission.cpp:99-119`): returns early if `scene` (`+0x10`)
+    /// is already non-null; otherwise creates the scene via the driver, allocates
+    /// and constructs each missing member (`tshift`, `web_path(50)`, `roads`,
+    /// `effects`), clears `t_transparent` (`+0x88 = +0x84`), and allocates and
+    /// binds `game` (`game->SetMission(this)` at `+0x44`).
+    /// The outer scene member is published only when its real factory returns;
+    /// interrupted work retains the executed prefix and its owned allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn init<S: DriverSceneScreen, A: MissionAllocator>(
         &mut self,
@@ -1088,16 +1085,6 @@ impl MissionLifecycle {
         self.close()?;
         self.destructed = true;
         Ok(())
-    }
-    /// Explicit unsupported boundary for `C_mission::Init`, GAME RVA 0x13f230,
-    /// VA 0x53f230 (mafia-re `game/mission/Mission.cpp:91-111` at pin
-    /// `fe7e746`): creates the scene through the driver (`CreateFrame`), the
-    /// `C_tshift`/`C_web_path`/`C_roads`/`C_effects` members and the
-    /// mission-owned `C_game`. The driver scene/device owner is outside this
-    /// lifecycle contract, so no state is changed and no credit beyond the
-    /// boundary is claimed.
-    pub fn init_unavailable(&self) -> Result<(), MissionInitError> {
-        Err(MissionInitError::SceneDriverUnavailable)
     }
     fn word(&self, offset: usize) -> u32 {
         u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
@@ -2884,14 +2871,150 @@ mod tests {
     }
 
     #[test]
-    fn rva_13f230_init_reports_scene_driver_unavailable() {
-        // C_mission::Init GAME RVA 0x13f230 (VA 0x53f230): explicit
-        // unsupported boundary, no state change.
-        let mission = MissionLifecycle::construct(0, [0; MISSION_BYTES]);
-        assert_eq!(
-            mission.init_unavailable(),
-            Err(MissionInitError::SceneDriverUnavailable)
-        );
-        assert!(!mission.is_destructed());
+    fn rva_13f230_init_clears_t_transparent_and_skips_populated_members() {
+        // C_mission::Init GAME RVA 0x13f230 (VA 0x53f230): clears t_transparent
+        // (+0x88 = +0x84), skips already-populated support pointers, and binds
+        // game->SetMission(this).
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let mut arena = crate::model_loading::ModelArena::default();
+            let mut resources = crate::scene_resources::SceneResources::default();
+            let mut textures = crate::itexture::TextureResources::new().unwrap();
+            let mut storage = crate::itexture::CpuTextureStorage::default();
+            let mut context = DriverSceneContext {
+                arena: &mut arena,
+                resources: &mut resources,
+                textures: &mut textures,
+                storage: &mut storage,
+            };
+            let mut driver = DriverSceneOwner::default();
+            let mut heap = Heap {
+                next: 0x6d00_0000,
+                frees: Vec::new(),
+                present: false,
+                allocations: 0,
+                domain: crate::mission_components::MissionMemoryDomainId::fresh(),
+            };
+            let mut globals = GameConstructorGlobals {
+                word_6d4b1c: 0x2222_3333,
+                word_6bdb10: 5,
+            };
+            let inputs = MissionInitInputs {
+                scene_identity: 0x6e00_0000,
+                effects_stack_control: 0x39,
+                game: GameConstructorInputs {
+                    vector_control: 0x48,
+                    embedded_4c_control: 0x57,
+                },
+            };
+            let mut mission = MissionLifecycle::construct(0x6c00_0000, [0; MISSION_BYTES]);
+            // Pre-populate tshift, web_path, roads, effects and a non-empty t_transparent range.
+            mission.put_word(0x28, 0x1001);
+            mission.put_word(0x2c, 0x1002);
+            mission.put_word(0x30, 0x1003);
+            mission.put_word(0x6c, 0x1004);
+            mission.put_word(0x84, 0x1122_3344);
+            mission.put_word(0x88, 0x5566_7788);
+
+            mission
+                .init(
+                    &mut driver,
+                    &mut context,
+                    &mut Screen,
+                    &mut MissingImages,
+                    NativeSceneSoundDriver::Absent,
+                    &mut heap,
+                    inputs,
+                    &mut globals,
+                )
+                .unwrap();
+
+            assert_eq!(mission.get_scene(), 0x6e00_0000);
+            assert_eq!(heap.allocations, 1);
+            assert_eq!(mission.get_tshift(), 0x1001);
+            assert_eq!(mission.web_path_word(), 0x1002);
+            assert_eq!(mission.roads_word(), 0x1003);
+            assert_eq!(mission.effects_word(), 0x1004);
+            // t_transparent.clear(): end pointer (+0x88) becomes begin pointer (+0x84).
+            assert_eq!(mission.word(0x88), 0x1122_3344);
+            assert_eq!(mission.get_game(), 0x6d00_0000);
+            let game = mission
+                .components()
+                .find(|(c, _)| c.kind() == MissionComponentKind::Game)
+                .unwrap()
+                .0;
+            assert_eq!(game.word(0x44), 0x6c00_0000);
+        });
+    }
+
+    #[test]
+    fn rva_13f230_init_early_returns_when_scene_present_and_rejects_destructed() {
+        // C_mission::Init GAME RVA 0x13f230 (VA 0x53f230): nonzero scene (+0x10)
+        // returns before touching driver/allocator; destructed mission fails.
+        let mut arena = crate::model_loading::ModelArena::default();
+        let mut resources = crate::scene_resources::SceneResources::default();
+        let mut textures = crate::itexture::TextureResources::new().unwrap();
+        let mut storage = crate::itexture::CpuTextureStorage::default();
+        let mut context = DriverSceneContext {
+            arena: &mut arena,
+            resources: &mut resources,
+            textures: &mut textures,
+            storage: &mut storage,
+        };
+        let mut driver = DriverSceneOwner::default();
+        let mut heap = Heap {
+            next: 0x6d00_0000,
+            frees: Vec::new(),
+            present: false,
+            allocations: 0,
+            domain: crate::mission_components::MissionMemoryDomainId::fresh(),
+        };
+        let mut globals = GameConstructorGlobals {
+            word_6d4b1c: 0,
+            word_6bdb10: 0,
+        };
+        let inputs = MissionInitInputs {
+            scene_identity: 0x6e00_0000,
+            effects_stack_control: 0,
+            game: GameConstructorInputs {
+                vector_control: 0,
+                embedded_4c_control: 0,
+            },
+        };
+
+        let mut mission = MissionLifecycle::construct(0x6c00_0000, [0; MISSION_BYTES]);
+        mission.put_word(0x10, 0xaaaa_bbbb);
+        mission.put_word(0x84, 0x1111_1111);
+        mission.put_word(0x88, 0x2222_2222);
+        mission
+            .init(
+                &mut driver,
+                &mut context,
+                &mut Screen,
+                &mut MissingImages,
+                NativeSceneSoundDriver::Absent,
+                &mut heap,
+                inputs,
+                &mut globals,
+            )
+            .unwrap();
+        assert_eq!(heap.allocations, 0);
+        assert!(driver.scenes().is_empty());
+        assert_eq!(mission.word(0x88), 0x2222_2222);
+
+        let mut dead = MissionLifecycle::construct(0x6c00_0000, [0; MISSION_BYTES]);
+        dead.destructor_runs_uninit().unwrap();
+        assert!(dead
+            .init(
+                &mut driver,
+                &mut context,
+                &mut Screen,
+                &mut MissingImages,
+                NativeSceneSoundDriver::Absent,
+                &mut heap,
+                inputs,
+                &mut globals,
+            )
+            .is_err());
+        assert_eq!(heap.allocations, 0);
     }
 }

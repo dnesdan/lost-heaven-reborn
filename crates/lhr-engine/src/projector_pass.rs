@@ -339,16 +339,106 @@ pub trait ProjectorStoreBackend {
     fn ensure_rfg(&mut self) -> Result<(), Self::Error>;
 }
 
-/// 0x46780 `m_AddFGroups` — CONTRACT: no Ghidra entry (mid-fold address of
-/// `FUN_100045f0`; entry/mid/RET probes unowned). Order per mafia-re :302-333
-/// (ON → texture/material → sector walk → squared range → RECEIVERS_VALID fast
-/// path → queue push) is recorded here as upstream order, not claimed body.
-pub fn queue_projector_groups_contract(
-    _num_verts: u32,
-    _lock: u32,
-    _flags: u32,
-) -> Result<(), ProjectorError> {
-    Err(ProjectorError::UnresolvedBoundary)
+/// Native `I3DLOCK_RECEIVERS` lock word (`I3d_projector.cpp:773`).
+pub const I3DLOCK_RECEIVERS: u32 = 3;
+/// Native `I3DERR_FILECORRUPTED` result word set by `I3D_projector::LoadImage`.
+pub const I3DERR_FILECORRUPTED: u32 = 0x8000_0005;
+
+/// Input to [`queue_projector_groups`] (`0x46780` `I3D_projector::m_AddFGroups`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QueueProjectorGroupsInput<'a> {
+    pub projector_id: usize,
+    pub frame_flags: u32,
+    pub texture_id: Option<u32>,
+    pub material_texture_id: Option<u32>,
+    /// Ancestor chain `(frame_id, frame_type)` from immediate parent upward.
+    pub ancestors: &'a [(usize, u32)],
+    pub fov_dist_correction: f32,
+    pub visible_range: f32,
+    pub world_pos: [f32; 3],
+    pub camera_pos: [f32; 3],
+    pub num_verts: u32,
+    pub num_faces: u32,
+    pub num_faces_t: u32,
+    pub has_vb: bool,
+    pub center_t: [f32; 3],
+    pub view_plane0: [f32; 4],
+    pub sort: ProjectorSortWords,
+}
+
+/// Outcome of [`queue_projector_groups`] (`0x46780` `I3D_projector::m_AddFGroups`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueProjectorOutcome {
+    SkippedOff,
+    SkippedNoTexture,
+    SkippedNoSector,
+    SkippedOutOfRange,
+    EmptyValidReceivers,
+    QueuedFaceGroups(ProjectorAddFGroupsOutcome),
+    QueuedForRender,
+}
+
+/// 0x46780 `I3D_projector::m_AddFGroups` (mafia-re `I3d_projector.cpp:299-330`):
+/// Checks `FRMFLAGS_ON`, texture/material availability, resolves the owning
+/// sector by walking ancestors when unset, tests squared camera distance
+/// against `(FOVDistCorrection * visible_range)^2`, and either returns on
+/// empty valid receivers, directly queues face groups when a live VB exists,
+/// or clears `PROJF_RECEIVERS_VALID` and pushes onto `projectors_to_render`.
+pub fn queue_projector_groups(
+    input: &QueueProjectorGroupsInput<'_>,
+    sector: &mut Option<usize>,
+    proj_flags: &mut u32,
+    queue: &mut dyn ProjectorQueueBackend,
+    projectors_to_render: &mut Vec<usize>,
+) -> Result<QueueProjectorOutcome, ProjectorError> {
+    if input.frame_flags & FRM_IS_ON == 0 {
+        return Ok(QueueProjectorOutcome::SkippedOff);
+    }
+    if input.texture_id.is_none() && input.material_texture_id.is_none() {
+        return Ok(QueueProjectorOutcome::SkippedNoTexture);
+    }
+    if sector.is_none() {
+        let found = input
+            .ancestors
+            .iter()
+            .find_map(|&(id, ftype)| (ftype == MTYPE_SECTOR).then_some(id));
+        match found {
+            Some(id) => *sector = Some(id),
+            None => return Ok(QueueProjectorOutcome::SkippedNoSector),
+        }
+    }
+    let sector_id = sector.unwrap();
+    let r = fmul(input.fov_dist_correction, input.visible_range)?;
+    let r2 = fmul(r, r)?;
+    let dx = fsub(input.world_pos[0], input.camera_pos[0])?;
+    let dy = fsub(input.world_pos[1], input.camera_pos[1])?;
+    let dz = fsub(input.world_pos[2], input.camera_pos[2])?;
+    let d2 = fadd(fadd(fmul(dx, dx)?, fmul(dy, dy)?)?, fmul(dz, dz)?)?;
+    if d2 > r2 {
+        return Ok(QueueProjectorOutcome::SkippedOutOfRange);
+    }
+    if *proj_flags & PROJF_RECEIVERS_VALID != 0 {
+        if input.num_verts == 0 {
+            return Ok(QueueProjectorOutcome::EmptyValidReceivers);
+        }
+        if input.has_vb {
+            let fg_input = ProjectorAddFGroupsInput {
+                num_faces: input.num_faces,
+                num_faces_t: input.num_faces_t,
+                sector_id: sector_id as u32,
+                texture_id: input.texture_id,
+                material_texture_id: input.material_texture_id,
+                center_t: input.center_t,
+                view_plane0: input.view_plane0,
+                sort: input.sort,
+            };
+            let out = projector_add_fgroups_visual(&fg_input, queue)?;
+            return Ok(QueueProjectorOutcome::QueuedFaceGroups(out));
+        }
+        *proj_flags &= !PROJF_RECEIVERS_VALID;
+    }
+    projectors_to_render.push(input.projector_id);
+    Ok(QueueProjectorOutcome::QueuedForRender)
 }
 
 /// 0x46960 `ProcessRecList` input. `lift` is the `RS_LIFT_PROJECTOR` word as
@@ -544,12 +634,124 @@ pub fn process_projector_shadow(
     Ok(ShadowScanOutcome::Rebuilt { faces, faces_t })
 }
 
-/// 0x482c0 `MakeProjection` — CONTRACT: gap `0x100482b5–0x100483df`, no entry.
-/// Order per mafia-re :763-803 (sector walk → RECEIVERS lock/flag → projection
-/// globals → frame?recursion : OWN_SECTOR?sector : primary(+omni) → RecList,
-/// notably with NO queue call) is upstream order, not claimed body.
-pub fn make_projection_contract(_flags: u32) -> Result<(), ProjectorError> {
-    Err(ProjectorError::UnresolvedBoundary)
+/// Input to [`make_projection`] (`0x482c0` `I3D_projector::MakeProjection`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MakeProjectionInput<'a> {
+    pub flags: u32,
+    pub target_frame: Option<usize>,
+    /// Ancestor chain `(frame_id, frame_type)` from immediate parent upward.
+    pub ancestors: &'a [(usize, u32)],
+    /// `(primary_sector, omni_sector)` of the owning scene, if bound.
+    pub scene_sectors: Option<(usize, usize)>,
+    pub projection_bbox: [[f32; 3]; 2],
+    pub mode: u32,
+    pub orthogonal: bool,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    pub reverse_factor: f32,
+    pub lift: f32,
+}
+
+/// Outcome of [`make_projection`] (`0x482c0` `I3D_projector::MakeProjection`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MakeProjectionOutcome {
+    NoSector,
+    NoScene,
+    NoReceivers {
+        overflow_reports: u32,
+    },
+    Built {
+        receivers: usize,
+        overflow_reports: u32,
+        reclist: RecListOutcome,
+    },
+}
+
+/// 0x482c0 `I3D_projector::MakeProjection` (mafia-re `I3d_projector.cpp:759-799`):
+/// Resolves the projector's owning sector (walking ancestors if unset), locks
+/// receivers (`I3DLOCK_RECEIVERS`) and sets `PROJF_RECEIVERS_VALID`, collects
+/// candidate receivers from `target_frame`, `PROJF_OWN_SECTOR`, or the scene's
+/// primary (+ optional `PROJF_OMNI_SECTOR`) sector via
+/// [`collect_projector_receivers`], and runs [`process_projector_reclist`] with
+/// NO face-group queue call.
+#[allow(clippy::too_many_arguments)]
+pub fn make_projection<B, S>(
+    input: &MakeProjectionInput<'_>,
+    forest: &dyn ProjectorForest,
+    sector: &mut Option<usize>,
+    projector_lock: &mut u32,
+    proj_flags: &mut u32,
+    num_verts: &mut u32,
+    clip: &mut B,
+    store: &mut S,
+    center_out: &mut Option<[f32; 3]>,
+    filled: &mut Vec<(f32, ProjectorV, u32)>,
+) -> Result<MakeProjectionOutcome, ProjectorError>
+where
+    B: ProjectorClipBackend<Error = ProjectorError>,
+    S: ProjectorStoreBackend<Error = ProjectorError>,
+{
+    if sector.is_none() {
+        let found = input
+            .ancestors
+            .iter()
+            .find_map(|&(id, ftype)| (ftype == MTYPE_SECTOR).then_some(id));
+        match found {
+            Some(id) => *sector = Some(id),
+            None => return Ok(MakeProjectionOutcome::NoSector),
+        }
+    }
+    let sector_id = sector.unwrap();
+    *projector_lock = I3DLOCK_RECEIVERS;
+    *proj_flags |= PROJF_RECEIVERS_VALID;
+
+    let mut ctx = CollectCtx {
+        projection_bbox: input.projection_bbox,
+        projection_bits: forest.sector_group_bits(sector_id),
+        projection_sector: sector_id,
+        mode_flags: input.flags,
+        receivers: Vec::new(),
+        overflow_reports: 0,
+    };
+
+    if let Some(frame_id) = input.target_frame {
+        collect_projector_receivers(forest, frame_id, &mut ctx);
+    } else if input.flags & PROJF_OWN_SECTOR != 0 {
+        collect_projector_receivers(forest, sector_id, &mut ctx);
+    } else {
+        let Some((primary, omni)) = input.scene_sectors else {
+            *num_verts = 0;
+            return Ok(MakeProjectionOutcome::NoScene);
+        };
+        collect_projector_receivers(forest, primary, &mut ctx);
+        if input.flags & PROJF_OMNI_SECTOR != 0 {
+            collect_projector_receivers(forest, omni, &mut ctx);
+        }
+    }
+
+    if ctx.receivers.is_empty() {
+        *num_verts = 0;
+        return Ok(MakeProjectionOutcome::NoReceivers {
+            overflow_reports: ctx.overflow_reports,
+        });
+    }
+
+    let rec_input = RecListInput {
+        receivers: &ctx.receivers,
+        mode: input.mode,
+        orthogonal: input.orthogonal,
+        alpha: input.alpha,
+        color: input.color,
+        reverse_factor: input.reverse_factor,
+        lift: input.lift,
+    };
+    let reclist = process_projector_reclist(&rec_input, clip, store, center_out, filled)?;
+    *num_verts = reclist.verts;
+    Ok(MakeProjectionOutcome::Built {
+        receivers: ctx.receivers.len(),
+        overflow_reports: ctx.overflow_reports,
+        reclist,
+    })
 }
 
 /// 0x483e0 forest view (Y3/frame owner implements; tests use doubles).
@@ -700,28 +902,131 @@ where
     Ok(out)
 }
 
-/// 0x48960 `LoadImage` — CONTRACT: 4 B past `FUN_100485f0` RET, no entry.
-/// Parse order + failure words per mafia-re :913-928 (upstream-reported):
-/// base → orthogonal:1B → mode:1B → material id:2B → `id > LoadMaterialu` ⇒
-/// `"!! Invalid material ID:%d  materialu:%d  I3D_projector::LoadImage() %s"`
-/// + `I3DERR_FILECORRUPTED`, else `LoadMaterialy[id-1]` + `AddRef`.
-pub fn load_projector_image_contract() -> Result<(), ProjectorError> {
-    Err(ProjectorError::UnresolvedBoundary)
+/// Decoded payload produced by [`load_projector_image`] (`0x48960`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectorLoadedImage {
+    pub orthogonal: bool,
+    pub mode: u8,
+    pub material_id: u16,
+    pub material_handle: u32,
+}
+
+/// Failure outcomes for [`load_projector_image`] (`I3D_projector::LoadImage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectorImageError {
+    TruncatedStream,
+    InvalidMaterialId {
+        id: u16,
+        material_count: usize,
+        err_code: u32,
+    },
+}
+
+/// Host callbacks for [`load_projector_image`] (base `I3D_frame::LoadImage`,
+/// `material->AddRef()`, and invalid-material diagnostic reporting).
+pub trait ProjectorImageBackend {
+    fn load_frame_base(&mut self);
+    fn add_ref_material(&mut self, material_handle: u32);
+    fn report_invalid_material(&mut self, id: u16, material_count: usize);
+}
+
+/// 0x48960 `I3D_projector::LoadImage` (mafia-re `I3d_projector.cpp:906-921`):
+/// Runs base `I3D_frame::LoadImage()`, reads `orthogonal: 1B`, `mode: 1B`, and
+/// little-endian `material_id: 2B` from the 4ds image stream. Rejects `id == 0`
+/// or `id > materials.len()` with `report_invalid_material` +
+/// `I3DERR_FILECORRUPTED`; otherwise binds `materials[id - 1]` and calls
+/// `AddRef`.
+pub fn load_projector_image(
+    bytes: &[u8],
+    materials: &[u32],
+    backend: &mut impl ProjectorImageBackend,
+) -> Result<ProjectorLoadedImage, ProjectorImageError> {
+    backend.load_frame_base();
+    if bytes.len() < 4 {
+        return Err(ProjectorImageError::TruncatedStream);
+    }
+    let orthogonal = bytes[0] != 0;
+    let mode = bytes[1];
+    let material_id = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if material_id == 0 || usize::from(material_id) > materials.len() {
+        backend.report_invalid_material(material_id, materials.len());
+        return Err(ProjectorImageError::InvalidMaterialId {
+            id: material_id,
+            material_count: materials.len(),
+            err_code: I3DERR_FILECORRUPTED,
+        });
+    }
+    let material_handle = materials[usize::from(material_id) - 1];
+    backend.add_ref_material(material_handle);
+    Ok(ProjectorLoadedImage {
+        orthogonal,
+        mode,
+        material_id,
+        material_handle,
+    })
+}
+
+/// Input to [`projector_add_fgroups_visual`] (`0x464d0` `I3D_projector::AddFGroups`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectorAddFGroupsInput {
+    pub num_faces: u32,
+    pub num_faces_t: u32,
+    pub sector_id: u32,
+    pub texture_id: Option<u32>,
+    pub material_texture_id: Option<u32>,
+    pub center_t: [f32; 3],
+    pub view_plane0: [f32; 4],
+    pub sort: ProjectorSortWords,
+}
+
+/// Result of [`projector_add_fgroups_visual`] (`0x464d0` `I3D_projector::AddFGroups`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectorAddFGroupsOutcome {
+    pub sector_id: u32,
+    pub resolved_texture: Option<u32>,
+    pub opaque_sort: Option<u32>,
+    pub transparent_sort: Option<u32>,
 }
 
 /// LS3DF RVA 0x464d0 (`VA 0x100464d0`) `I3D_projector::AddFGroups` (mafia-re
-/// `ls3df/I3D/visuals/I3d_projector.cpp:269-290`): queues the opaque
-/// receivers' faces (`num_faces`, farthest-first sort word
-/// `PRIM_SORT_ALPHA | PRIM_SORT_DIST_MASK`) and the transparent receivers'
-/// faces (`num_faces_t`, view-distance sort word scaled by 100 from the
-/// camera frustum plane) into the shared `AddFGHlpStruct` face-group queue
-/// with the projector/world texture select. The face-group, vertex-buffer and
-/// camera-frustum owners live in the projector visual / `Y3` frame state
-/// (`frame_projector.rs`, owned by another workstream and untouched here),
-/// so this entry stays an explicit `UnresolvedBoundary` contract like its
-/// `m_AddFGroups` neighbor above.
-pub fn projector_add_fgroups_visual_contract() -> Result<(), ProjectorError> {
-    Err(ProjectorError::UnresolvedBoundary)
+/// `ls3df/I3D/visuals/I3d_projector.cpp:268-287`): queues the opaque receivers'
+/// faces (`num_faces`, farthest-first sort word `alpha | dist_mask`) and the
+/// transparent receivers' faces (`num_faces_t`, view-plane distance of
+/// `center_t` scaled by `100.0`, truncated via `FloatToInt`, masked with
+/// `dist_mask | alpha`), resolving `texture ? texture : material->GetTexture()`.
+pub fn projector_add_fgroups_visual(
+    input: &ProjectorAddFGroupsInput,
+    queue: &mut dyn ProjectorQueueBackend,
+) -> Result<ProjectorAddFGroupsOutcome, ProjectorError> {
+    let resolved_texture = input.texture_id.or(input.material_texture_id);
+    let mut opaque_sort = None;
+    let mut transparent_sort = None;
+    if input.num_faces != 0 {
+        let sort_value = input.sort.alpha | input.sort.dist_mask;
+        queue.push_opaque(sort_value);
+        opaque_sort = Some(sort_value);
+    }
+    if input.num_faces_t != 0 {
+        let dot = fadd(
+            fadd(
+                fmul(input.center_t[0], input.view_plane0[0])?,
+                fmul(input.center_t[1], input.view_plane0[1])?,
+            )?,
+            fmul(input.center_t[2], input.view_plane0[2])?,
+        )?;
+        let plane_dist = fadd(dot, input.view_plane0[3])?;
+        let scaled = fmul(plane_dist, SORT_SCALE)?;
+        let dist_int = float_to_int(scaled)? as u32;
+        let sort_value = (dist_int & input.sort.dist_mask) | input.sort.alpha;
+        queue.push_transparent(sort_value);
+        transparent_sort = Some(sort_value);
+    }
+    Ok(ProjectorAddFGroupsOutcome {
+        sector_id: input.sector_id,
+        resolved_texture,
+        opaque_sort,
+        transparent_sort,
+    })
 }
 
 #[cfg(test)]
@@ -1062,22 +1367,285 @@ mod tests {
         assert_eq!(d.log.iter().filter(|o| **o == "draw").count(), 1);
     }
     #[test]
-    fn contracts_report_unresolved_boundary() {
+    fn projector_add_fgroups_0x464d0_and_queue_groups_0x46780_follow_native_guards() {
+        let sort = ProjectorSortWords {
+            alpha: SORT_ALPHA,
+            dist_mask: SORT_DIST_MASK,
+        };
+        let mut q = Q {
+            sorts: Vec::new(),
+            n: 0,
+        };
+        let fg_in = ProjectorAddFGroupsInput {
+            num_faces: 3,
+            num_faces_t: 2,
+            sector_id: 5,
+            texture_id: None,
+            material_texture_id: Some(77),
+            center_t: [0.0, 0.0, 12.5],
+            view_plane0: [0.0, 0.0, 1.0, 0.0],
+            sort,
+        };
+        let fg_out = projector_add_fgroups_visual(&fg_in, &mut q).unwrap();
+        assert_eq!(fg_out.resolved_texture, Some(77));
+        assert_eq!(fg_out.opaque_sort, Some(SORT_OPAQUE));
         assert_eq!(
-            queue_projector_groups_contract(1, 0, 0),
-            Err(ProjectorError::UnresolvedBoundary)
+            fg_out.transparent_sort,
+            Some((1250 & SORT_DIST_MASK) | SORT_ALPHA)
         );
+        assert_eq!(q.n, 2);
+
+        // m_AddFGroups (0x46780): off -> skipped, out of range -> skipped, valid+vb -> direct queue, valid+no vb -> clears flag & queues for render
+        let mut render_list = Vec::new();
+        let mut sector = None;
+        let mut pflags = PROJF_RECEIVERS_VALID;
+        let mut base_in = QueueProjectorGroupsInput {
+            projector_id: 11,
+            frame_flags: 0,
+            texture_id: Some(9),
+            material_texture_id: None,
+            ancestors: &[(1, MTYPE_MODEL), (2, MTYPE_SECTOR)],
+            fov_dist_correction: 1.0,
+            visible_range: 10.0,
+            world_pos: [0.0, 0.0, 5.0],
+            camera_pos: [0.0, 0.0, 0.0],
+            num_verts: 6,
+            num_faces: 2,
+            num_faces_t: 0,
+            has_vb: true,
+            center_t: [0.0; 3],
+            view_plane0: [0.0, 0.0, 1.0, 0.0],
+            sort,
+        };
         assert_eq!(
-            make_projection_contract(0),
-            Err(ProjectorError::UnresolvedBoundary)
+            queue_projector_groups(&base_in, &mut sector, &mut pflags, &mut q, &mut render_list)
+                .unwrap(),
+            QueueProjectorOutcome::SkippedOff
         );
+        base_in.frame_flags = FRM_IS_ON;
+        let res =
+            queue_projector_groups(&base_in, &mut sector, &mut pflags, &mut q, &mut render_list)
+                .unwrap();
+        assert_eq!(sector, Some(2));
+        assert!(matches!(res, QueueProjectorOutcome::QueuedFaceGroups(_)));
+        assert!(render_list.is_empty());
+
+        // Missing VB clears PROJF_RECEIVERS_VALID and pushes to ProjectorsToRender
+        base_in.has_vb = false;
         assert_eq!(
-            load_projector_image_contract(),
-            Err(ProjectorError::UnresolvedBoundary)
+            queue_projector_groups(&base_in, &mut sector, &mut pflags, &mut q, &mut render_list)
+                .unwrap(),
+            QueueProjectorOutcome::QueuedForRender
         );
+        assert_eq!(pflags & PROJF_RECEIVERS_VALID, 0);
+        assert_eq!(render_list, vec![11]);
+
+        // Out of range skips
+        base_in.world_pos = [0.0, 0.0, 20.0];
         assert_eq!(
-            projector_add_fgroups_visual_contract(),
-            Err(ProjectorError::UnresolvedBoundary)
+            queue_projector_groups(&base_in, &mut sector, &mut pflags, &mut q, &mut render_list)
+                .unwrap(),
+            QueueProjectorOutcome::SkippedOutOfRange
         );
+    }
+
+    #[test]
+    fn make_projection_0x482c0_and_load_projector_image_0x48960_behave_faithfully() {
+        // Minimal forest: 0 = primary sector, 1 = visual receiver
+        struct MiniForest;
+        impl ProjectorForest for MiniForest {
+            fn is_on(&self, _id: usize) -> bool {
+                true
+            }
+            fn hr_bbox(&self, _id: usize) -> [[f32; 3]; 2] {
+                [[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]]
+            }
+            fn frame_type(&self, id: usize) -> u32 {
+                if id == 0 {
+                    MTYPE_SECTOR
+                } else {
+                    MTYPE_VISUAL
+                }
+            }
+            fn visual_type(&self, _id: usize) -> u32 {
+                VTYPE_OBJ
+            }
+            fn vis_flags(&self, _id: usize) -> u32 {
+                VISF_PROJECTOR
+            }
+            fn wbound_bbox(&self, _id: usize) -> [[f32; 3]; 2] {
+                [[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]]
+            }
+            fn sector_group_bits(&self, _id: usize) -> u32 {
+                1
+            }
+            fn children(&self, id: usize) -> &[usize] {
+                if id == 0 {
+                    &[1]
+                } else {
+                    &[]
+                }
+            }
+        }
+        struct MiniClip {
+            pos: Vec<[f32; 3]>,
+            faces: Vec<u16>,
+        }
+        impl ProjectorClipBackend for MiniClip {
+            type Error = ProjectorError;
+            fn reset_clip_arrays(&mut self) {}
+            fn set_clip_params(
+                &mut self,
+                _: bool,
+                _: f32,
+                _: f32,
+                _: f32,
+            ) -> Result<(), ProjectorError> {
+                Ok(())
+            }
+            fn clip_receiver(&mut self, _: usize) -> Result<bool, ProjectorError> {
+                Ok(true)
+            }
+            fn clipped_positions(&self) -> &[[f32; 3]] {
+                &self.pos
+            }
+            fn clipped_faces(&self) -> &[u16] {
+                &self.faces
+            }
+            fn clipped_faces_t(&self) -> &[u16] {
+                &[]
+            }
+            fn clipped_transparent_samples(&self) -> u32 {
+                0
+            }
+            fn clipped_transparent_center_sum(&self) -> [f32; 3] {
+                [0.0; 3]
+            }
+        }
+        struct MiniStore {
+            verts: u32,
+            faces: u32,
+            rfg: bool,
+        }
+        impl ProjectorStoreBackend for MiniStore {
+            type Error = ProjectorError;
+            fn alloc_vertices(&mut self, count: u32) -> Result<(), ProjectorError> {
+                self.verts = count;
+                Ok(())
+            }
+            fn alloc_faces(&mut self, faces: u32, _: u32) -> Result<(), ProjectorError> {
+                self.faces = faces;
+                Ok(())
+            }
+            fn ensure_rfg(&mut self) -> Result<(), ProjectorError> {
+                self.rfg = true;
+                Ok(())
+            }
+        }
+
+        let input = MakeProjectionInput {
+            flags: PROJF_OWN_SECTOR,
+            target_frame: None,
+            ancestors: &[(0, MTYPE_SECTOR)],
+            scene_sectors: Some((0, 0)),
+            projection_bbox: [[-1.0; 3], [1.0; 3]],
+            mode: 0,
+            orthogonal: true,
+            alpha: 1.0,
+            color: [1.0, 1.0, 1.0],
+            reverse_factor: 1.0,
+            lift: 0.01,
+        };
+        let mut sector = None;
+        let mut lock = 0;
+        let mut pflags = 0;
+        let mut num_verts = 0;
+        let mut clip = MiniClip {
+            pos: vec![[0.0, 0.0, 0.5], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+            faces: vec![0, 1, 2],
+        };
+        let mut store = MiniStore {
+            verts: 0,
+            faces: 0,
+            rfg: false,
+        };
+        let mut center_out = None;
+        let mut filled = Vec::new();
+        let outcome = make_projection(
+            &input,
+            &MiniForest,
+            &mut sector,
+            &mut lock,
+            &mut pflags,
+            &mut num_verts,
+            &mut clip,
+            &mut store,
+            &mut center_out,
+            &mut filled,
+        )
+        .unwrap();
+        assert_eq!(sector, Some(0));
+        assert_eq!(lock, I3DLOCK_RECEIVERS);
+        assert_ne!(pflags & PROJF_RECEIVERS_VALID, 0);
+        assert_eq!(num_verts, 3);
+        assert!(store.rfg);
+        assert!(matches!(
+            outcome,
+            MakeProjectionOutcome::Built { receivers: 1, .. }
+        ));
+
+        // LoadImage (0x48960): valid 1-based material ID binds & AddRefs; 0 or >len reports invalid
+        #[derive(Default)]
+        struct ImgLog {
+            base_calls: u32,
+            refs: Vec<u32>,
+            invalid: Vec<(u16, usize)>,
+        }
+        impl ProjectorImageBackend for ImgLog {
+            fn load_frame_base(&mut self) {
+                self.base_calls += 1;
+            }
+            fn add_ref_material(&mut self, material_handle: u32) {
+                self.refs.push(material_handle);
+            }
+            fn report_invalid_material(&mut self, id: u16, material_count: usize) {
+                self.invalid.push((id, material_count));
+            }
+        }
+        let mats = [101u32, 202, 303];
+        let mut log = ImgLog::default();
+        let loaded = load_projector_image(&[1, 4, 2, 0], &mats, &mut log).unwrap();
+        assert_eq!(
+            loaded,
+            ProjectorLoadedImage {
+                orthogonal: true,
+                mode: 4,
+                material_id: 2,
+                material_handle: 202,
+            }
+        );
+        assert_eq!(log.base_calls, 1);
+        assert_eq!(log.refs, vec![202]);
+
+        // Out-of-range ID 4 > 3 reports invalid and returns I3DERR_FILECORRUPTED
+        assert_eq!(
+            load_projector_image(&[0, 1, 4, 0], &mats, &mut log),
+            Err(ProjectorImageError::InvalidMaterialId {
+                id: 4,
+                material_count: 3,
+                err_code: I3DERR_FILECORRUPTED,
+            })
+        );
+        // Zero ID is also safely rejected instead of underflowing index - 1
+        assert!(matches!(
+            load_projector_image(&[0, 1, 0, 0], &mats, &mut log),
+            Err(ProjectorImageError::InvalidMaterialId { id: 0, .. })
+        ));
+        // Truncated stream fails cleanly
+        assert_eq!(
+            load_projector_image(&[0, 1], &mats, &mut log),
+            Err(ProjectorImageError::TruncatedStream)
+        );
+        assert_eq!(log.invalid, vec![(4, 3), (0, 3)]);
     }
 }

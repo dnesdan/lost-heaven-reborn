@@ -636,3 +636,37 @@ fn freeride_score_hud_timer_interval_and_save_meta_opcodes_update_session() {
     assert_eq!(&floats[..3], &[1250.0, 7.0, 15.0]);
     finish(&mut session);
 }
+
+#[test]
+fn cp1250_findframe_and_human_set8slot_execute_cleanly_in_session() {
+    let source = b"commandblock 1\ndim_frm 2\ndim_act 1\ndim_flt 4\nfindframe 0,\"alpha\"\nfindframe 1,\"ALPHA\"\nfindactor 0,\"alpha\"\nhuman_set8slot 0,1\nhuman_holster 0\ngetmissionnumber 0\nfrm_setpos 0,1\ncommandblock 0";
+    let input = scene2(
+        &[
+            chunk(0xae20, &actor_record(b"alpha", 1, b"")),
+            chunk(0xae50, &program_record(b"main", source)),
+        ]
+        .concat(),
+    );
+    let fixture = Fixture::new(
+        Some(&world(&[dummy(0, b"M\xecsto_A"), dummy(0, b"alpha")])),
+        Some(&input),
+        None,
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+    let frames = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap()
+        .fields
+        .frames
+        .as_deref()
+        .unwrap();
+    assert!(matches!(
+        frames[0],
+        crate::original_program::RuntimeReferenceSlot::Reference(_)
+    ));
+    assert_eq!(frames[0], frames[1]);
+    finish(&mut session);
+}

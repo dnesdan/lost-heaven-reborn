@@ -1256,6 +1256,9 @@ mod tests {
         }
         let mut arena = ModelArena::default();
         let key = arena.create_area().unwrap();
+        arena
+            .set_frame_name(key.frame(), Some(b"city_area"))
+            .unwrap();
         let before_calls = arena.area_storage().allocation_calls();
         let mut rec = Rec {
             calls: 0,
@@ -1264,8 +1267,20 @@ mod tests {
         };
         arena.area_load_image(key, &mut rec).unwrap();
         assert_eq!((rec.calls, rec.ty), (1, 14));
+        assert_eq!(rec.name, b"city_area");
         assert_eq!(arena.area_storage().allocation_calls(), before_calls);
         assert_eq!(arena.area(key).unwrap().vertex_count, 0);
+
+        // Foreign arena rejects the area handle without emitting diagnostics.
+        let foreign = ModelArena::default();
+        let mut foreign_rec = Rec {
+            calls: 0,
+            ty: 0,
+            name: Vec::new(),
+        };
+        assert!(foreign.area_load_image(key, &mut foreign_rec).is_err());
+        assert_eq!(foreign_rec.calls, 0);
+
         arena.release(key.frame()).unwrap();
     }
 }

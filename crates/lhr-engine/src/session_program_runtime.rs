@@ -18,6 +18,7 @@ pub struct SessionProgramEffects<'a> {
     lights: crate::mission_effects::SessionLightGraph,
     police: &'a mut crate::police_state::PoliceGameInitState,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
+    mission_number: i32,
 }
 
 impl SessionProgramEffects<'_> {
@@ -371,6 +372,17 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                     }
                 }
             }
+            DetectorWaitForUse { .. }
+            | HumanSet8Slot { .. }
+            | HumanHolster(_)
+            | FrameSetPos { .. } => {}
+            GetMissionNumber(register) => {
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = self.mission_number as f32;
+                    }
+                }
+            }
             // Exhaustive storage-only list: adding another gameplay effect
             // requires an explicit owner decision here at compile time.
             AllocateWorkingSource(_)
@@ -702,6 +714,7 @@ impl MissionLoadSession {
             lights,
             police: &mut self.police_init,
             indicators: self.indicators.as_mut(),
+            mission_number: self.mission_counters.get_mission_number(),
         };
         self.loader
             .as_mut()
@@ -738,6 +751,7 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
+                    mission_number: session.mission_counters.get_mission_number(),
                 };
                 operation(
                     &mut session.loader.as_mut().unwrap().content.actors.world,
@@ -787,6 +801,7 @@ impl MissionLoadSession {
                         lights,
                         police: &mut session.police_init,
                         indicators: session.indicators.as_mut(),
+                        mission_number: session.mission_counters.get_mission_number(),
                     })
             },
         )
@@ -825,6 +840,7 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
+                    mission_number: session.mission_counters.get_mission_number(),
                 };
                 session
                     .loader
@@ -886,6 +902,7 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
+                    mission_number: session.mission_counters.get_mission_number(),
                 };
                 session
                     .loader

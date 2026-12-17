@@ -322,29 +322,406 @@ pub fn test_visibility_sphere(
     Ok(true)
 }
 
+/// Native sector projection flags (`I3d_sector.h:84, 86`).
+pub const SCTF_BACKDROP: u32 = 0x1000;
+pub const SCTF_NEAR: u32 = 0x4000;
+
+const CTP_MAX_DEPTH: usize = 64;
+
+/// Occluder entry attached to a sector for `CTP_EnumProcFirst`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtpOccluder {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub dist: f32,
+    pub flags: u32,
+}
+
+/// Frame node walked by [`ctp_enum_proc_first`] and [`cull_thru_portal`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtpFrameNode {
+    pub is_visual: bool,
+    pub is_sector: bool,
+    pub flags: u32,
+    pub bounds: MeshBoundVolume,
+    pub sort_dist: f32,
+    pub render_number: u32,
+    pub children: Vec<usize>,
+    pub occluders: Vec<CtpOccluder>,
+}
+
+/// Frustum and pass globals for [`ctp_enum_proc_first`] (`CTP_VFnormals`/`CTP_VFds`,
+/// `CTP_Near`/`CTP_Far`, `CTP_pPortalW`, `RenderNumber`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtpFrustumState {
+    pub planes: [Plane; 5],
+    pub near: f32,
+    pub far: f32,
+    pub thru_portal: bool,
+    pub render_number: u32,
+    pub camera_planes: [Plane; 5],
+    pub camera_near: f32,
+    pub camera_far: f32,
+}
+
+fn ctp_enum_proc_first_inner(
+    root: usize,
+    depth: usize,
+    nodes: &mut [CtpFrameNode],
+    state: &CtpFrustumState,
+    visible_visuals: &mut Vec<usize>,
+) -> Result<()> {
+    if depth >= CTP_MAX_DEPTH || root >= nodes.len() {
+        return Ok(());
+    }
+    let children = nodes[root].children.clone();
+    for frm in children {
+        if frm >= nodes.len() {
+            continue;
+        }
+        nodes[frm].flags &= !(CLIP | IN_VIEW);
+        let flags = nodes[frm].flags;
+        if flags & NO_CULL != 0 || flags & ON == 0 {
+            continue;
+        }
+        let bounds = nodes[frm].bounds;
+        let r = number(bounds.radius)?;
+        for value in bounds
+            .center
+            .into_iter()
+            .chain(bounds.bbox.into_iter().flatten())
+        {
+            number(value)?;
+        }
+        let d = distance_zyx(state.planes[0], bounds.center)?;
+        if nodes[frm].is_visual {
+            let f = math::add(d, 10000.0)?;
+            nodes[frm].sort_dist = if f < 0.0 { 0.0 } else { math::mul(f, 1000.0)? };
+        }
+        if math::add(d, r)? < state.near {
+            continue;
+        }
+        if math::sub(d, state.near)? <= r {
+            nodes[frm].flags |= CLIP;
+        }
+        if math::sub(d, r)? > state.far {
+            continue;
+        }
+        if math::sub(state.far, d)? <= r {
+            nodes[frm].flags |= CLIP;
+        }
+        if !state.thru_portal {
+            let (visible, side_clip) =
+                bounds_visible(bounds, &state.planes, state.near, state.far, true)?;
+            if !visible {
+                continue;
+            }
+            if side_clip {
+                nodes[frm].flags |= CLIP;
+            }
+            nodes[frm].render_number = state.render_number;
+            if nodes[frm].is_visual {
+                append(visible_visuals, frm)?;
+            }
+        } else {
+            nodes[frm].flags |= IN_VIEW;
+        }
+        if !nodes[frm].children.is_empty() {
+            ctp_enum_proc_first_inner(frm, depth + 1, nodes, state, visible_visuals)?;
+        }
+    }
+    if nodes[root].is_sector {
+        for occluder in &mut nodes[root].occluders {
+            let radius = number(occluder.radius)?;
+            for coord in occluder.center {
+                number(coord)?;
+            }
+            let dist = distance_zyx(state.camera_planes[0], occluder.center)?;
+            occluder.dist = dist;
+            if math::add(dist, radius)? > state.camera_near
+                && math::sub(dist, radius)? < state.camera_far
+            {
+                let neg_r = number(-radius)?;
+                let mut inside = true;
+                for &plane in &state.camera_planes[1..5] {
+                    if distance_zyx(plane, occluder.center)? <= neg_r {
+                        inside = false;
+                        break;
+                    }
+                }
+                if inside {
+                    occluder.flags |= IN_VIEW;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// LS3DF RVA 0x41df0, VA 0x10041df0. `CTP_EnumProcFirst` (mafia-re pin
-/// 113b5b6 `ls3df/I3D/frames/I3d_portal.cpp:211`; LS3DF11 RVA 0x3fe70).
-/// Explicit unsupported boundary: clears `FRMFLAGS_CLIP`/`FRMFLAGS_IN_VIEW`
-/// across the subtree, culls each on frame against `CTP_Near`/`CTP_Far` and
-/// the portal frustum globals, and stamps `sort_dist` on visuals. Needs the
-/// renderer's CTP clip-plane globals, live hierarchy world volumes and the
-/// D3D device; none has a host carrier, so the host executes nothing.
-pub fn ctp_enum_proc_first_stub() -> Result<()> {
-    Err(SceneVisibilityError::Unsupported(
-        "CTP_EnumProcFirst needs the CTP clip globals and the render device",
-    ))
+/// 113b5b6 `ls3df/I3D/frames/I3d_portal.cpp:210-737`; LS3DF11 RVA 0x3fe70).
+/// Clears `FRMFLAGS_CLIP | FRMFLAGS_IN_VIEW` on each child, skips `NO_CULL` or
+/// disabled frames, computes `sort_dist = max(0, (d + 10000) * 1000)` on
+/// visuals, tests near/far depth and (when not culling through a portal) the
+/// four side planes plus 8-corner AABB refinement, stamps `render_number`,
+/// queues visible visuals, recurses into children, and tests sector occluders
+/// against the camera frustum.
+pub fn ctp_enum_proc_first(
+    root: usize,
+    nodes: &mut [CtpFrameNode],
+    state: &CtpFrustumState,
+    visible_visuals: &mut Vec<usize>,
+) -> Result<()> {
+    number(state.near)?;
+    number(state.far)?;
+    number(state.camera_near)?;
+    number(state.camera_far)?;
+    for plane in state.planes.iter().chain(state.camera_planes.iter()) {
+        for value in *plane {
+            number(value)?;
+        }
+    }
+    ctp_enum_proc_first_inner(root, 0, nodes, state, visible_visuals)
+}
+
+fn ctp_enum_proc_portal_inner(
+    root: usize,
+    depth: usize,
+    nodes: &mut [CtpFrameNode],
+    planes: &[Plane; 5],
+    near: f32,
+    far: f32,
+    render_number: u32,
+    visible_visuals: &mut Vec<usize>,
+) -> Result<()> {
+    if depth >= CTP_MAX_DEPTH || root >= nodes.len() {
+        return Ok(());
+    }
+    let children = nodes[root].children.clone();
+    for frm in children {
+        if frm >= nodes.len() {
+            continue;
+        }
+        if nodes[frm].render_number != render_number {
+            if nodes[frm].flags & IN_VIEW == 0 {
+                continue;
+            }
+            let bounds = nodes[frm].bounds;
+            let (visible, side_clip) = bounds_visible(bounds, planes, near, far, true)?;
+            if !visible {
+                continue;
+            }
+            if side_clip {
+                nodes[frm].flags |= CLIP;
+            }
+            nodes[frm].render_number = render_number;
+            if nodes[frm].is_visual {
+                append(visible_visuals, frm)?;
+            }
+        }
+        if !nodes[frm].children.is_empty() {
+            ctp_enum_proc_portal_inner(
+                frm,
+                depth + 1,
+                nodes,
+                planes,
+                near,
+                far,
+                render_number,
+                visible_visuals,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Camera inputs to [`cull_thru_portal`] (`CullThruPortal`, RVA `0x437f0`).
+#[derive(Clone, Copy, Debug)]
+pub struct CtpCameraInput {
+    pub view_inv: SMatrix,
+    pub backdrop_view_inv: SMatrix,
+    pub world_pos: [f32; 3],
+    pub ncp_x: f32,
+    pub ncp_y: f32,
+    pub ncp: f32,
+    pub fcp: f32,
+    pub near_ncp: f32,
+    pub near_fcp: f32,
+    pub backdrop_ncp: f32,
+    pub backdrop_fcp: f32,
+    pub view_plane0: Plane,
+    pub near_plane0: Plane,
+    pub backdrop_plane0: Plane,
+    pub screen_size: [u32; 2],
+}
+
+/// Output produced by [`cull_thru_portal`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtpCullOutcome {
+    pub planes: [Plane; 5],
+    pub near: f32,
+    pub far: f32,
+    pub partly_off_portal: bool,
+    pub visible_visuals: Vec<usize>,
+}
+
+fn build_ctp_planes(
+    inv: &SMatrix,
+    cpos: [f32; 3],
+    plane0: Plane,
+    ncp_x: f32,
+    ncp_y: f32,
+    ncp: f32,
+    clip: [[f32; 2]; 2],
+) -> Result<[Plane; 5]> {
+    let x = math::mul(number(ncp_x)?, 100.0)?;
+    let y = math::mul(number(ncp_y)?, 100.0)?;
+    let z = math::mul(number(ncp)?, 100.0)?;
+    for value in cpos.into_iter().chain(plane0).chain(inv.elements) {
+        number(value)?;
+    }
+    for coord in clip.into_iter().flatten() {
+        number(coord)?;
+    }
+    let m = inv.elements;
+    let mut corners = [[0.0f32; 3]; 4];
+    for (i, xy) in [
+        [clip[0][0], clip[1][1]], // v0 = (x0, y1)
+        [clip[0][0], clip[0][1]], // v1 = (x0, y0)
+        [clip[1][0], clip[1][1]], // v2 = (x1, y1)
+        [clip[1][0], clip[0][1]], // v3 = (x1, y0)
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for axis in 0..3 {
+            let center = math::add(math::mul(m[8 + axis], z)?, m[12 + axis])?;
+            let a = math::mul(m[axis], x)?;
+            let b = math::mul(m[4 + axis], y)?;
+            corners[i][axis] = math::add(
+                math::add(center, math::mul(xy[1], b)?)?,
+                math::mul(xy[0], a)?,
+            )?;
+        }
+    }
+    Ok([
+        plane0,
+        math::plane(cpos, corners[0], corners[1])?,
+        math::plane(cpos, corners[3], corners[2])?,
+        math::plane(cpos, corners[2], corners[0])?,
+        math::plane(cpos, corners[1], corners[3])?,
+    ])
 }
 
 /// LS3DF RVA 0x437f0, VA 0x100437f0. `CullThruPortal` (mafia-re pin 113b5b6
-/// `ls3df/I3D/frames/I3d_portal.cpp:1240`; LS3DF11 RVA 0x41870). Explicit
-/// unsupported boundary: builds the portal frustum from the current camera
-/// (`view_inv`/`frustums`, backdrop/near/view branch) and culls the frame
-/// subtree through it. Needs the live camera matrices and the CTP globals;
-/// none has a host carrier, so the host executes nothing.
-pub fn cull_thru_portal_stub() -> Result<()> {
-    Err(SceneVisibilityError::Unsupported(
-        "CullThruPortal needs the live camera matrices and the CTP globals",
-    ))
+/// `ls3df/I3D/frames/I3d_portal.cpp:1238-1357`; LS3DF11 RVA 0x41870).
+/// Builds the four side planes through the camera origin and the near-plane
+/// corners (full `[-1, 1]` or clipped to `portal_clip`), selects the
+/// backdrop/near/view projection plane and depth range, detects sub-10px
+/// `CTP_PartlyOffPortal` portals, runs [`ctp_enum_proc_first`] once per sector
+/// (`!sector_culled`), and performs the portal-side pass (`CTP_EnumProc`) when
+/// culling through a portal.
+#[allow(clippy::too_many_arguments)]
+pub fn cull_thru_portal(
+    root: usize,
+    portal_clip: Option<[[f32; 2]; 2]>,
+    sector_flags: u32,
+    render_number: u32,
+    camera: &CtpCameraInput,
+    sector_culled: &mut bool,
+    nodes: &mut [CtpFrameNode],
+) -> Result<CtpCullOutcome> {
+    let partly_off_portal = match portal_clip {
+        Some([min, max]) => {
+            if camera.screen_size[0] == 0 || camera.screen_size[1] == 0 {
+                return Err(SceneVisibilityError::InvalidViewport);
+            }
+            let min_w = 10.0 * (2.0 / (camera.screen_size[0] as f32));
+            let min_h = 10.0 * (2.0 / (camera.screen_size[1] as f32));
+            (number(max[0])? - number(min[0])?) < min_w
+                && (number(max[1])? - number(min[1])?) < min_h
+        }
+        None => false,
+    };
+    let inv = if sector_flags == SCTF_BACKDROP {
+        &camera.backdrop_view_inv
+    } else {
+        &camera.view_inv
+    };
+    let (cpos, plane0, near, far) = match sector_flags {
+        SCTF_BACKDROP => (
+            [0.0, 0.0, 0.0],
+            camera.backdrop_plane0,
+            number(camera.backdrop_ncp)?,
+            number(camera.backdrop_fcp)?,
+        ),
+        SCTF_NEAR => (
+            camera.world_pos,
+            camera.near_plane0,
+            number(camera.near_ncp)?,
+            number(camera.near_fcp)?,
+        ),
+        _ => (
+            camera.world_pos,
+            camera.view_plane0,
+            number(camera.ncp)?,
+            number(camera.fcp)?,
+        ),
+    };
+    let clip = portal_clip.unwrap_or([[-1.0, -1.0], [1.0, 1.0]]);
+    let planes = build_ctp_planes(
+        inv,
+        cpos,
+        plane0,
+        camera.ncp_x,
+        camera.ncp_y,
+        camera.ncp,
+        clip,
+    )?;
+    let camera_planes = build_ctp_planes(
+        &camera.view_inv,
+        camera.world_pos,
+        camera.view_plane0,
+        camera.ncp_x,
+        camera.ncp_y,
+        camera.ncp,
+        [[-1.0, -1.0], [1.0, 1.0]],
+    )?;
+
+    let mut visible_visuals = Vec::new();
+    if !*sector_culled {
+        let state = CtpFrustumState {
+            planes,
+            near,
+            far,
+            thru_portal: portal_clip.is_some(),
+            render_number,
+            camera_planes,
+            camera_near: number(camera.ncp)?,
+            camera_far: number(camera.fcp)?,
+        };
+        ctp_enum_proc_first(root, nodes, &state, &mut visible_visuals)?;
+        *sector_culled = true;
+    }
+    if portal_clip.is_some() {
+        ctp_enum_proc_portal_inner(
+            root,
+            0,
+            nodes,
+            &planes,
+            near,
+            far,
+            render_number,
+            &mut visible_visuals,
+        )?;
+    }
+    Ok(CtpCullOutcome {
+        planes,
+        near,
+        far,
+        partly_off_portal,
+        visible_visuals,
+    })
 }
 
 /// Source sphere rejection followed by the eight-corner AABB refinement for
@@ -1168,14 +1545,154 @@ mod tests {
     }
 
     #[test]
-    fn portal_culling_0x41df0_and_0x437f0_stay_explicitly_unsupported() {
-        assert!(matches!(
-            ctp_enum_proc_first_stub(),
-            Err(SceneVisibilityError::Unsupported(_))
-        ));
-        assert!(matches!(
-            cull_thru_portal_stub(),
-            Err(SceneVisibilityError::Unsupported(_))
-        ));
+    fn portal_culling_0x41df0_and_0x437f0_cull_visuals_occluders_and_portals() {
+        let identity = SMatrix::identity();
+        let camera = CtpCameraInput {
+            view_inv: identity,
+            backdrop_view_inv: identity,
+            world_pos: [0.0, 0.0, 0.0],
+            ncp_x: 1.0,
+            ncp_y: 1.0,
+            ncp: 1.0,
+            fcp: 100.0,
+            near_ncp: 0.1,
+            near_fcp: 5.0,
+            backdrop_ncp: 0.5,
+            backdrop_fcp: 500.0,
+            view_plane0: [0.0, 0.0, 1.0, 0.0],
+            near_plane0: [0.0, 0.0, 1.0, 0.0],
+            backdrop_plane0: [0.0, 0.0, 1.0, 0.0],
+            screen_size: [640, 480],
+        };
+        let make_bound = |c: [f32; 3], r: f32| MeshBoundVolume {
+            bbox: [
+                [c[0] - r, c[1] - r, c[2] - r],
+                [c[0] + r, c[1] + r, c[2] + r],
+            ],
+            center: c,
+            radius: r,
+        };
+        let mut nodes = vec![
+            // 0: sector root with 2 occluders (one in view, one behind camera)
+            CtpFrameNode {
+                is_visual: false,
+                is_sector: true,
+                flags: ON,
+                bounds: make_bound([0.0, 0.0, 10.0], 50.0),
+                sort_dist: 0.0,
+                render_number: 0,
+                children: vec![1, 2, 3, 4],
+                occluders: vec![
+                    CtpOccluder {
+                        center: [0.0, 0.0, 15.0],
+                        radius: 2.0,
+                        dist: 0.0,
+                        flags: 0,
+                    },
+                    CtpOccluder {
+                        center: [0.0, 0.0, -20.0],
+                        radius: 1.0,
+                        dist: 0.0,
+                        flags: 0,
+                    },
+                ],
+            },
+            // 1: visible visual centered at z=10
+            CtpFrameNode {
+                is_visual: true,
+                is_sector: false,
+                flags: ON | CLIP | IN_VIEW,
+                bounds: make_bound([0.0, 0.0, 10.0], 1.0),
+                sort_dist: 0.0,
+                render_number: 0,
+                children: vec![],
+                occluders: vec![],
+            },
+            // 2: visual behind camera (culled by near plane)
+            CtpFrameNode {
+                is_visual: true,
+                is_sector: false,
+                flags: ON,
+                bounds: make_bound([0.0, 0.0, -10.0], 1.0),
+                sort_dist: 0.0,
+                render_number: 0,
+                children: vec![],
+                occluders: vec![],
+            },
+            // 3: visual off to the right (visible in full frustum, rejected by left-half portal)
+            CtpFrameNode {
+                is_visual: true,
+                is_sector: false,
+                flags: ON,
+                bounds: make_bound([5.0, 0.0, 10.0], 0.5),
+                sort_dist: 0.0,
+                render_number: 0,
+                children: vec![],
+                occluders: vec![],
+            },
+            // 4: disabled visual (OFF)
+            CtpFrameNode {
+                is_visual: true,
+                is_sector: false,
+                flags: 0,
+                bounds: make_bound([0.0, 0.0, 10.0], 1.0),
+                sort_dist: 0.0,
+                render_number: 0,
+                children: vec![],
+                occluders: vec![],
+            },
+        ];
+
+        // Direct camera cull (no portal)
+        let mut culled = false;
+        let out = cull_thru_portal(0, None, 0, 7, &camera, &mut culled, &mut nodes).unwrap();
+        assert!(culled);
+        assert!(!out.partly_off_portal);
+        assert_eq!(out.visible_visuals, vec![1, 3]);
+        assert_eq!(nodes[1].render_number, 7);
+        assert!((nodes[1].sort_dist - (10.0 + 10000.0) * 1000.0).abs() < 1.0);
+        // Occluder 0 marked IN_VIEW, occluder 1 stays clear
+        assert_ne!(nodes[0].occluders[0].flags & IN_VIEW, 0);
+        assert_eq!(nodes[0].occluders[1].flags & IN_VIEW, 0);
+
+        // Portal cull narrowed to left half [-1, 0] x [-1, 1]: node 1 passes, node 3 rejected
+        let mut culled_portal = false;
+        let out_portal = cull_thru_portal(
+            0,
+            Some([[-1.0, -1.0], [0.0, 1.0]]),
+            0,
+            8,
+            &camera,
+            &mut culled_portal,
+            &mut nodes,
+        )
+        .unwrap();
+        assert!(culled_portal);
+        assert!(!out_portal.partly_off_portal);
+        assert_eq!(out_portal.visible_visuals, vec![1]);
+        assert_eq!(nodes[1].render_number, 8);
+        assert_ne!(nodes[3].flags & IN_VIEW, 0);
+        assert_eq!(nodes[3].render_number, 7);
+
+        // Tiny portal (< 10px both axes) sets partly_off_portal
+        let mut culled_tiny = false;
+        let out_tiny = cull_thru_portal(
+            0,
+            Some([[0.0, 0.0], [0.005, 0.005]]),
+            SCTF_NEAR,
+            9,
+            &camera,
+            &mut culled_tiny,
+            &mut nodes,
+        )
+        .unwrap();
+        assert!(out_tiny.partly_off_portal);
+        assert_eq!((out_tiny.near, out_tiny.far), (0.1, 5.0));
+
+        // Non-finite camera input fails cleanly
+        let mut bad_cam = camera;
+        bad_cam.ncp = f32::NAN;
+        let mut culled_bad = false;
+        assert!(cull_thru_portal(0, None, 0, 10, &bad_cam, &mut culled_bad, &mut nodes).is_err());
     }
 }

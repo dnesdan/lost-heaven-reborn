@@ -4104,11 +4104,23 @@ mod scene_group_bits_and_trivial_rva_tests {
     fn scene_link_to_rva_0x4e9a0_always_returns_code() {
         let mut arena = ModelArena::default();
         let scene = arena.construct_scene_owner_prefix().unwrap();
+        let links_before = arena.links(scene.root()).unwrap();
         assert_eq!(arena.scene_link_to(scene, None, 0).unwrap(), 0x8000_000e);
         assert_eq!(
             arena.scene_link_to(scene, Some(scene.root()), 7).unwrap(),
             0x8000_000e
         );
+        assert_eq!(
+            arena
+                .scene_link_to(scene, Some(scene.root()), u32::MAX)
+                .unwrap(),
+            0x8000_000e
+        );
+        assert_eq!(arena.links(scene.root()).unwrap(), links_before);
+
+        // Foreign arena must reject the scene handle rather than returning OK.
+        let foreign = ModelArena::default();
+        assert!(foreign.scene_link_to(scene, None, 0).is_err());
     }
 }
 

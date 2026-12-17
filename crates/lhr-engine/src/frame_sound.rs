@@ -248,16 +248,19 @@ impl ModelArena {
     }
     /// LS3DF.dll SHA-256 e211c85009440d6c032f2074d79184f074a9a046574648745c2594b4cef178a6,
     /// RVA 0x59420, VA 0x10059420.
-    /// I3D_sound::SetOn(bool) one-argument forward (mafia-re ls3df/I3D/I3D.h:779-784),
-    /// evidenced original symbol. The native body only forwards to the
-    /// two-argument `SetOn(on, false)`; that callee owns the voice/ISND state
-    /// and `m_UpdateSound` scheduling, which have no host owner here.
-    /// Explicit Unsupported stub: the handle is validated read-only, no
-    /// state changes, and every known handle reports the missing device
-    /// backend. Tier contract (boundary, not a behavioral port).
-    pub fn sound_set_on_single_arg(&self, key: SoundKey, _on: bool) -> Result<(), ModelError> {
-        self.sound(key)?;
-        Err(SoundError::BackendUnavailable.into())
+    /// `I3D_sound::SetOn(bool)` one-argument virtual forward
+    /// (mafia-re `ls3df/I3D/frames/I3d_sound.h:83-88`). The native body
+    /// forwards directly to `SetOn(on, false)` (without an immediate
+    /// `m_UpdateSound` call). Validates the sound handle against this arena,
+    /// resolves the bound host audio backend, and forwards to
+    /// `RuntimeAudio::set_sound_playback(&audio_id, on, false)`.
+    pub fn sound_set_on_single_arg(&self, key: SoundKey, on: bool) -> Result<(), ModelError> {
+        let sound = self.sound(key)?;
+        self.host_sound_backend()?
+            .audio
+            .set_sound_playback(&sound.audio_id, on, false)
+            .map_err(SoundError::from)?;
+        Ok(())
     }
     /// Reached common I3D_frame::Duplicate 0x1c5b0 after the derived sound
     /// copy. Scene2 sound records have constructor-null properties/callbacks.
@@ -746,21 +749,38 @@ mod sound_set_on_single_arg_rva_0x59420_tests {
     use super::*;
 
     #[test]
-    fn sound_set_on_single_arg_rva_0x59420_validates_then_reports_missing_backend() {
+    fn sound_set_on_single_arg_rva_0x59420_forwards_to_two_arg_set_on_without_immediate_update() {
         let mut arena = ModelArena::default();
         let audio = RuntimeAudio::default();
         arena
             .bind_host_sound_backend(HostSoundBackend::new(1, &audio))
             .unwrap();
         let sound = arena.create_owned_sound_frame().unwrap();
-        for on in [false, true] {
-            assert!(matches!(
-                arena.sound_set_on_single_arg(sound, on),
-                Err(ModelError::Sound(SoundError::BackendUnavailable))
-            ));
-        }
-        assert!(arena.sound(sound).is_ok());
+        assert!(!audio.sound(sound.frame().0).unwrap().on);
+
+        arena.sound_set_on_single_arg(sound, true).unwrap();
+        assert!(audio.sound(sound.frame().0).unwrap().on);
+
+        arena.sound_set_on_single_arg(sound, false).unwrap();
+        assert!(!audio.sound(sound.frame().0).unwrap().on);
+    }
+
+    #[test]
+    fn sound_set_on_single_arg_rva_0x59420_rejects_foreign_or_released_sound() {
+        let mut arena = ModelArena::default();
+        let audio = RuntimeAudio::default();
+        arena
+            .bind_host_sound_backend(HostSoundBackend::new(1, &audio))
+            .unwrap();
+        let sound = arena.create_owned_sound_frame().unwrap();
+
         let foreign = ModelArena::default();
-        assert!(foreign.sound_set_on_single_arg(sound, true).is_err());
+        assert!(matches!(
+            foreign.sound_set_on_single_arg(sound, true),
+            Err(ModelError::Sound(SoundError::ForeignArena))
+        ));
+
+        arena.release(sound.frame()).unwrap();
+        assert!(arena.sound_set_on_single_arg(sound, true).is_err());
     }
 }

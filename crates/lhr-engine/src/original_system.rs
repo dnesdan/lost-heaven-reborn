@@ -1481,19 +1481,36 @@ impl GraphWindowState {
     }
 }
 
+/// Texture descriptor passed to [`set_device_texture`] (native `ITexture`
+/// carrying its inner `IDirect3DTexture8` handle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceTextureBinding {
+    pub texture_handle: SystemHandle,
+    pub d3d_texture: Option<SystemHandle>,
+}
+
+/// Host device boundary for `IGraph::SetTexture` (stage 0 binding).
+/// Returns an HRESULT-style `i32` (`>= 0` succeeds, `< 0` fails), matching
+/// `IDirect3DDevice8::SetTexture(0, ptr) >= 0`.
+pub trait DeviceTextureBackend {
+    fn set_stage_texture(&mut self, stage: u32, d3d_texture: Option<SystemHandle>) -> i32;
+}
+
 /// PC LS3DF.dll SHA-256 e211c85009440d6c032f2074d79184f074a9a046574648745c2594b4cef178a6.
 /// LS3DF RVA 0x6c7c0, VA 0x1006c7c0, `IGraph::SetTexture`
-/// (mafia-re ls3df/IGraph/IGraph.cpp:630-638 at pin 113b5b6).
-/// Explicit unsupported boundary: both native arms (null texture clears
-/// stage 0, otherwise the texture's `IDirect3DTexture8` is bound) end in an
-/// `IDirect3DDevice8::SetTexture` virtual call
-/// (REA raw-bytes walk ev_aa9c613fe3061d75b7178204756eebb7f004e3b3fa5d6b0300d1ba110e3aa359),
-/// and no Direct3D8 device owner exists on this host. The texture argument
-/// is opaque on purpose: nothing about it is consulted.
-pub fn set_device_texture(_texture: Option<SystemHandle>) -> Result<(), SystemError> {
-    Err(SystemError::Unsupported(
-        "IGraph::SetTexture needs the IDirect3DDevice8 owner",
-    ))
+/// (mafia-re ls3df/IGraph/IGraph.cpp:640-648 at pin 113b5b6).
+/// Null texture clears stage 0 (`SetTexture(0, NULL)`); otherwise binds the
+/// texture's inner `IDirect3DTexture8` handle to stage 0 and returns whether
+/// the device HRESULT is non-negative (`>= 0`).
+pub fn set_device_texture(
+    texture: Option<&DeviceTextureBinding>,
+    device: &mut impl DeviceTextureBackend,
+) -> bool {
+    let d3d_texture = match texture {
+        None => None,
+        Some(binding) => binding.d3d_texture,
+    };
+    device.set_stage_texture(0, d3d_texture) >= 0
 }
 
 #[cfg(test)]
@@ -1677,18 +1694,47 @@ mod igraph_global_tests {
     }
 
     #[test]
-    fn set_device_texture_is_unsupported_rva_0x6c7c0() {
+    fn set_device_texture_binds_stage_zero_and_checks_hresult_rva_0x6c7c0() {
+        struct MockDevice {
+            calls: Vec<(u32, Option<SystemHandle>)>,
+            hresult: i32,
+        }
+        impl DeviceTextureBackend for MockDevice {
+            fn set_stage_texture(&mut self, stage: u32, d3d_texture: Option<SystemHandle>) -> i32 {
+                self.calls.push((stage, d3d_texture));
+                self.hresult
+            }
+        }
+
+        let mut dev = MockDevice {
+            calls: Vec::new(),
+            hresult: 0,
+        };
+        assert!(set_device_texture(None, &mut dev));
+        let binding = DeviceTextureBinding {
+            texture_handle: SystemHandle(4),
+            d3d_texture: Some(SystemHandle(0x400)),
+        };
+        assert!(set_device_texture(Some(&binding), &mut dev));
+        let empty_surface = DeviceTextureBinding {
+            texture_handle: SystemHandle(5),
+            d3d_texture: None,
+        };
+        assert!(set_device_texture(Some(&empty_surface), &mut dev));
+
+        dev.hresult = -2147467259; // E_FAIL (< 0)
+        assert!(!set_device_texture(Some(&binding), &mut dev));
+        assert!(!set_device_texture(None, &mut dev));
+
         assert_eq!(
-            set_device_texture(None),
-            Err(SystemError::Unsupported(
-                "IGraph::SetTexture needs the IDirect3DDevice8 owner"
-            ))
-        );
-        assert_eq!(
-            set_device_texture(Some(SystemHandle(4))),
-            Err(SystemError::Unsupported(
-                "IGraph::SetTexture needs the IDirect3DDevice8 owner"
-            ))
+            dev.calls,
+            vec![
+                (0, None),
+                (0, Some(SystemHandle(0x400))),
+                (0, None),
+                (0, Some(SystemHandle(0x400))),
+                (0, None),
+            ]
         );
     }
 }

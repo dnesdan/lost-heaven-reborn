@@ -206,6 +206,10 @@ pub struct CityTickState {
     /// Cached headlight/taillight frame lists per inspected car root so
     /// nighttime headlight activation avoids walking car hierarchies every tick.
     pub lit_car_headlights: Vec<(FrameKey, Vec<FrameKey>)>,
+    /// Traffic pool cars commandeered by the player `(pool_index, car_actor, frame)`
+    /// so exiting the vehicle keeps it parked in place instead of letting the
+    /// autonomous road-pool respawner teleport it away, and allows re-boarding.
+    pub commandeered_traffic_cars: Vec<(usize, ActorReferenceId, FrameKey)>,
     pub initialized: bool,
 }
 
@@ -1339,6 +1343,10 @@ fn tick_traffic_cars(
                         .traffic_cars
                         .iter()
                         .any(|active| active.pool_index == pool_idx)
+                        || state
+                            .commandeered_traffic_cars
+                            .iter()
+                            .any(|&(idx, _, _)| idx == pool_idx)
                     {
                         continue;
                     }

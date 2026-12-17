@@ -1011,6 +1011,34 @@ pub enum RuntimeEffect {
     /// GETLASTSAVENUM (388): writes `SaveGameGetSelectedNumber()` into
     /// `float_register` (`C_program.cpp:7887-7894`).
     GetLastSaveNum(usize),
+    /// DETECTOR_WAITFORUSE (32) (`C_detector.cpp:453-459`, `CreateUO` `0x433b80`):
+    /// registers a detector waiting for player use `(actor, action, in_sector)`.
+    /// Leaving `fields.scheduler.program_counter` unchanged parks the detector
+    /// (`ACTSTATE_INACTIVE`); advancing it consumes a fired use trigger.
+    DetectorWaitForUse {
+        actor: ActorReferenceId,
+        action: i32,
+        in_sector: bool,
+    },
+    /// HUMAN_SET8SLOT (99) (`C_program.cpp:4396-4409`): toggles whether a
+    /// resolved human actor may carry a big weapon in slot 8
+    /// (`inventory.SetCanHaveBigWeapon(enabled, &items)`).
+    HumanSet8Slot {
+        human: u32,
+        enabled: bool,
+    },
+    /// HUMAN_HOLSTER (118) (`C_program.cpp:4800-4807`): holsters the resolved
+    /// human actor's active weapon (`C_human::Do_Holster`).
+    HumanHolster(u32),
+    /// GETMISSIONNUMBER (84) (`C_program.cpp:4153-4160`): writes
+    /// `act_mission->GetMissionNumber()` into `float_register`.
+    GetMissionNumber(usize),
+    /// FRM_SETPOS (250) (`C_program.cpp:6312-6325`): updates the resolved
+    /// frame's local position from three consecutive float registers.
+    FrameSetPos {
+        frame: FrameReferenceId,
+        pos_bits: [u32; 3],
+    },
     /// mafiaIndicators.FadeInOut(fade to dark, time ms, colour 0) (ZATMYSE).
     HudFadeInOut(bool, u32),
     /// mafiaIndicators.PlayerSetLives(lives).
@@ -3649,13 +3677,10 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 Ok(Advance::DetectorNext)
             }
             32 => {
-                // CMD_DETECTOR_WAITFORUSE (C_detector.cpp:229-235): waits until
-                // the player uses it. The previous use object leaves the game
-                // registry and CreateUO(first, second == 0) arms the new one;
-                // the arm stays on the command (no NextCommand). No
-                // using-object owner exists yet (the C_game registry plus the
-                // detector 0xe0 item; CreateUO itself is a STUB, GAME 0x433b80),
-                // so the world refuses loudly below; never a silent no-op.
+                // CMD_DETECTOR_WAITFORUSE (C_detector.cpp:453-459, CreateUO 0x433b80):
+                // waits until the player uses it. Drops any prior use object and
+                // arms CreateUO(first, second == 0), parking in ACTSTATE_INACTIVE
+                // on the command until UseDetector() advances past it.
                 let values = self
                     .instructions
                     .active()
@@ -3669,12 +3694,39 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 let wait = DetectorWaitForUseParameter::from_words(values)
                     .ok_or(RuntimeError::Domain("current waitforuse words unavailable"))?;
                 let owner = self.detector_owner()?;
-                self.backend
-                    .lookup_world()
-                    .map_err(RuntimeError::Lookup)?
-                    .detector_create_use_object(owner, wait.first, wait.second_negated)
-                    .map_err(RuntimeError::Lookup)?;
-                Ok(Advance::Stay)
+                let create_result = self.backend.lookup_world().and_then(|world| {
+                    world.detector_create_use_object(owner, wait.first, wait.second_negated)
+                });
+                match create_result {
+                    Ok(()) => Ok(Advance::Stay),
+                    Err(crate::script_lookup::LookupError::UnsupportedWorldBackend)
+                        if self.game_clock.is_some() =>
+                    {
+                        let pc_before = state.program_counter;
+                        self.effect(
+                            state,
+                            RuntimeEffect::DetectorWaitForUse {
+                                actor: owner,
+                                action: wait.first,
+                                in_sector: wait.second_negated,
+                            },
+                        )?;
+                        if state.program_counter != pc_before {
+                            state.program_counter = pc_before;
+                            Ok(Advance::DetectorNext)
+                        } else {
+                            match self.backend.set_actor_act_state(owner, 1) {
+                                Ok(())
+                                | Err(crate::script_lookup::LookupError::UnsupportedWorldBackend) =>
+                                    {}
+                                Err(error) => return Err(RuntimeError::Lookup(error)),
+                            }
+                            state.continuation = 0;
+                            Ok(Advance::Stay)
+                        }
+                    }
+                    Err(error) => Err(RuntimeError::Lookup(error)),
+                }
             }
             33 => {
                 // CMD_DETECTOR_WAITFORHIT (C_detector.cpp:238-247): waits for
@@ -5277,6 +5329,95 @@ impl<B: RuntimeBackend> Process<'_, B> {
                         message: message != 0,
                     },
                 )?;
+            }
+            84 => {
+                // GETMISSIONNUMBER (84, mafia-re C_program.cpp:4153-4160):
+                // `float_regs[reg] = (float)act_mission->GetMissionNumber()`.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::GetMissionNumber(reg as usize))?;
+                }
+            }
+            99 => {
+                // HUMAN_SET8SLOT (99, mafia-re C_program.cpp:4396-4409):
+                // `((C_human *)actor_regs[p[0]])->inventory.SetCanHaveBigWeapon(p[1] != 0, &items)`.
+                // Bounds-checked safely in Rust; PLAYER/ENTITY type gate via `human_car`.
+                let [actor_reg, enabled] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                        {
+                            self.effect(
+                                state,
+                                RuntimeEffect::HumanSet8Slot {
+                                    human: actor.identity(),
+                                    enabled: enabled != 0,
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            118 => {
+                // HUMAN_HOLSTER (118, mafia-re C_program.cpp:4800-4807):
+                // `((C_human *)actor_regs[reg])->Do_Holster()`.
+                // Bounds-checked safely; PLAYER/ENTITY type gate via `human_car`.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(actor) = self.actor_register(reg) {
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                        {
+                            self.effect(state, RuntimeEffect::HumanHolster(actor.identity()))?;
+                        }
+                    }
+                }
+            }
+            250 => {
+                // FRM_SETPOS (250, mafia-re C_program.cpp:6312-6325):
+                // moves `frame_regs[p[0]]` to `(flt[p[1]], flt[p[1]+1], flt[p[1]+2])`.
+                let [frame_reg, float_reg] = self.pair_ints(state)?;
+                if frame_reg >= 0
+                    && (*self.frame_count as i32) > frame_reg
+                    && float_reg >= 0
+                    && float_reg
+                        .checked_add(2)
+                        .is_some_and(|last| (*self.float_count as i32) > last)
+                {
+                    let frame = self
+                        .frames
+                        .as_deref()
+                        .and_then(|slots| slots.get(frame_reg as usize))
+                        .and_then(|slot| match slot {
+                            RuntimeReferenceSlot::Reference(frame) => Some(*frame),
+                            _ => None,
+                        });
+                    if let Some(frame) = frame {
+                        let floats = self.floats.as_deref().unwrap_or(&[]);
+                        let idx = float_reg as usize;
+                        let x = floats.get(idx).copied().unwrap_or(0.0);
+                        let y = floats.get(idx + 1).copied().unwrap_or(0.0);
+                        let z = floats.get(idx + 2).copied().unwrap_or(0.0);
+                        self.effect(
+                            state,
+                            RuntimeEffect::FrameSetPos {
+                                frame,
+                                pos_bits: [x.to_bits(), y.to_bits(), z.to_bits()],
+                            },
+                        )?;
+                    }
+                }
             }
             101 => {
                 // COMPAREOWNERWITHEX (mafia-re fe7e746

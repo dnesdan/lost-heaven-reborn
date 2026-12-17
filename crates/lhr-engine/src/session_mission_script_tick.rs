@@ -86,6 +86,15 @@ impl ScriptActorFrontier {
     }
 }
 
+/// One detector parked on `DETECTOR_WAITFORUSE` (`C_detector::CreateUO`
+/// `0x433b80`) awaiting player interaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectorWaitForUseEntry {
+    pub actor: ActorReferenceId,
+    pub action: i32,
+    pub in_sector: bool,
+}
+
 /// Persistent host tracking for live in-gameplay mission script execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MissionScriptTickState {
@@ -103,6 +112,12 @@ pub struct MissionScriptTickState {
     pub global_init_frontier: Option<String>,
     /// Whether this live gameplay host freshly compiled any program runtimes.
     pub initialized_runtimes_in_gameplay: bool,
+    /// Active detectors parked on `DETECTOR_WAITFORUSE` waiting for player use.
+    pub waiting_for_use: Vec<DetectorWaitForUseEntry>,
+    /// Queued player-use triggers consumed by parked detectors on the next tick.
+    pub pending_detector_uses: Vec<ActorReferenceId>,
+    /// Recorded `HUMAN_SET8SLOT` big-weapon overrides `(actor_identity, enabled)`.
+    pub human_8slot_overrides: Vec<(u32, bool)>,
 }
 
 impl MissionScriptTickState {
@@ -115,6 +130,22 @@ impl MissionScriptTickState {
         self.frontiers
             .iter()
             .any(|entry| entry.actor == actor && entry.kind == kind)
+    }
+
+    /// Returns `true` if `actor` is currently parked waiting for player use.
+    pub fn is_waiting_for_use(&self, actor: ActorReferenceId) -> bool {
+        self.waiting_for_use
+            .iter()
+            .any(|entry| entry.actor == actor)
+    }
+
+    /// Queue a player-use trigger (`C_detector::UseDetector` `0x433c60`) for
+    /// `actor` so it wakes and advances past `DETECTOR_WAITFORUSE` on the next
+    /// script tick.
+    pub fn trigger_detector_use(&mut self, actor: ActorReferenceId) {
+        if !self.pending_detector_uses.contains(&actor) {
+            self.pending_detector_uses.push(actor);
+        }
     }
 
     /// Record a frontier once per `(actor, kind)` pair. Returns `true` when
@@ -191,6 +222,11 @@ struct LiveScriptProgramEffects<'a> {
     lights: crate::mission_effects::SessionLightGraph,
     police: &'a mut crate::police_state::PoliceGameInitState,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
+    mission_number: i32,
+    waiting_for_use: &'a mut Vec<DetectorWaitForUseEntry>,
+    pending_detector_uses: &'a mut Vec<ActorReferenceId>,
+    human_8slot_overrides: &'a mut Vec<(u32, bool)>,
+    pending_frame_positions: &'a mut Vec<(FrameReferenceId, [f32; 3])>,
 }
 
 impl LiveScriptProgramEffects<'_> {
@@ -216,7 +252,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
 
     fn effect(
         &mut self,
-        fields: RuntimeView<'_>,
+        mut fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         _published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
@@ -500,6 +536,66 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     }
                 }
             }
+            DetectorWaitForUse {
+                actor,
+                action,
+                in_sector,
+            } => {
+                if let Some(pos) = self
+                    .pending_detector_uses
+                    .iter()
+                    .position(|&pending| pending == actor)
+                {
+                    self.pending_detector_uses.swap_remove(pos);
+                    self.waiting_for_use.retain(|entry| entry.actor != actor);
+                    let next_pc = fields.program_counter().wrapping_add(1);
+                    fields.set_program_counter(next_pc);
+                } else {
+                    self.waiting_for_use.retain(|entry| entry.actor != actor);
+                    self.waiting_for_use.push(DetectorWaitForUseEntry {
+                        actor,
+                        action,
+                        in_sector,
+                    });
+                }
+            }
+            HumanSet8Slot { human, enabled } => {
+                if let Some(existing) = self
+                    .human_8slot_overrides
+                    .iter_mut()
+                    .find(|(id, _)| *id == human)
+                {
+                    existing.1 = enabled;
+                } else {
+                    self.human_8slot_overrides.push((human, enabled));
+                }
+            }
+            HumanHolster(_) => {}
+            GetMissionNumber(register) => {
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = self.mission_number as f32;
+                    }
+                }
+            }
+            FrameSetPos { frame, pos_bits } => {
+                let sanitize = |bits: u32| -> f32 {
+                    let v = f32::from_bits(bits);
+                    if !v.is_finite() || v.abs() < 1e-12 {
+                        0.0
+                    } else {
+                        v
+                    }
+                };
+                self.pending_frame_positions.push((
+                    frame,
+                    [
+                        sanitize(pos_bits[0]),
+                        sanitize(pos_bits[1]),
+                        sanitize(pos_bits[2]),
+                    ],
+                ));
+            }
             // Exhaustive storage-only list matching `SessionProgramEffects`.
             AllocateWorkingSource(_)
             | ReleaseWorkingSource
@@ -748,48 +844,97 @@ fn tick_actor_scripts_inner(
         .ok_or_else(|| "mission script tick: mission loader unavailable".to_string())?;
     let world = &mut loader.content.actors.world;
 
-    let mut effects = LiveScriptProgramEffects {
-        game: &mut session.game_inline,
-        lights,
-        police: &mut session.police_init,
-        indicators: session.indicators.as_mut(),
-    };
-    let mut context = MissionProgramWorldContext::new(
-        &mut session.arena,
-        scene_ref,
-        &mut effects,
-        diagnostic,
-        GAME_INIT_PROGRAM_LOCALES,
-    )
-    .with_vehicle_sectors(&mut session.vehicle_sectors)
-    .with_freeride_traffic(
-        session.freeride_profile.as_ref(),
-        &session.freeride,
-        &mut session.load_save_progress.steal_cars,
-        &mut session.traffic_ratios,
-    );
+    // Wake any parked `DETECTOR_WAITFORUSE` detectors whose use trigger fired.
+    for &triggered in &state.pending_detector_uses {
+        if state.is_waiting_for_use(triggered) && world.detector(triggered).is_ok() {
+            let _ = world.set_actor_act_state(
+                triggered,
+                ACTSTATE_ACTIVE,
+                Some(session.game_inline.act_state_changed_mut()),
+            );
+        }
+    }
 
-    let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
-    step_actor_kind_pass(
-        world,
-        &mut context,
-        &actors,
-        ActorProgramKind::Entity,
-        dt_ms as i32,
-        &mut remaining_budget,
-        state,
-        report,
-    );
-    step_actor_kind_pass(
-        world,
-        &mut context,
-        &actors,
-        ActorProgramKind::Detector,
-        dt_ms as i32,
-        &mut remaining_budget,
-        state,
-        report,
-    );
+    let mut waiting_for_use = std::mem::take(&mut state.waiting_for_use);
+    let mut pending_detector_uses = std::mem::take(&mut state.pending_detector_uses);
+    let mut human_8slot_overrides = std::mem::take(&mut state.human_8slot_overrides);
+    let mut pending_frame_positions = Vec::new();
+    let mission_number = session.mission_counters.get_mission_number();
+
+    {
+        let mut effects = LiveScriptProgramEffects {
+            game: &mut session.game_inline,
+            lights,
+            police: &mut session.police_init,
+            indicators: session.indicators.as_mut(),
+            mission_number,
+            waiting_for_use: &mut waiting_for_use,
+            pending_detector_uses: &mut pending_detector_uses,
+            human_8slot_overrides: &mut human_8slot_overrides,
+            pending_frame_positions: &mut pending_frame_positions,
+        };
+        let mut context = MissionProgramWorldContext::new(
+            &mut session.arena,
+            scene_ref,
+            &mut effects,
+            diagnostic,
+            GAME_INIT_PROGRAM_LOCALES,
+        )
+        .with_vehicle_sectors(&mut session.vehicle_sectors)
+        .with_freeride_traffic(
+            session.freeride_profile.as_ref(),
+            &session.freeride,
+            &mut session.load_save_progress.steal_cars,
+            &mut session.traffic_ratios,
+        );
+
+        let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+        step_actor_kind_pass(
+            world,
+            &mut context,
+            &actors,
+            ActorProgramKind::Entity,
+            dt_ms as i32,
+            &mut remaining_budget,
+            state,
+            report,
+        );
+        step_actor_kind_pass(
+            world,
+            &mut context,
+            &actors,
+            ActorProgramKind::Detector,
+            dt_ms as i32,
+            &mut remaining_budget,
+            state,
+            report,
+        );
+    }
+
+    // Apply any `HUMAN_SET8SLOT` big-weapon flags onto live humans.
+    for &(human_id, enabled) in &human_8slot_overrides {
+        let target = world
+            .owned_actor_references()
+            .find(|actor| actor.identity() == human_id);
+        if let Some(actor) = target {
+            if let Ok(human) = world.human_mut(actor) {
+                human.inventory_mut().set_can_have_big_weapon(enabled);
+            }
+        }
+    }
+
+    // Apply any `FRM_SETPOS` frame moves against the live arena.
+    for (frame_ref, pos) in pending_frame_positions {
+        let key = crate::frame_transform::FrameKey(frame_ref.identity());
+        if session.arena.lookup_reference(key) == frame_ref && session.arena.frame(key).is_ok() {
+            let _ = session.arena.set_frame_position(key, pos);
+            let _ = session.arena.update_frame(key);
+        }
+    }
+
+    state.waiting_for_use = waiting_for_use;
+    state.pending_detector_uses = pending_detector_uses;
+    state.human_8slot_overrides = human_8slot_overrides;
 
     // Step 4: Synchronize `C_game::ChangeActState` if any script toggled an
     // actor's `ACTSTATE_*` word during this tick.
@@ -841,11 +986,21 @@ fn bootstrap_actor_programs(
     let world = &mut loader.content.actors.world;
     let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
 
+    let mut scratch_waiting = Vec::new();
+    let mut scratch_pending = Vec::new();
+    let mut scratch_8slot = Vec::new();
+    let mut scratch_frame_pos = Vec::new();
+    let mission_number = session.mission_counters.get_mission_number();
     let mut effects = LiveScriptProgramEffects {
         game: &mut session.game_inline,
         lights,
         police: &mut session.police_init,
         indicators: session.indicators.as_mut(),
+        mission_number,
+        waiting_for_use: &mut scratch_waiting,
+        pending_detector_uses: &mut scratch_pending,
+        human_8slot_overrides: &mut scratch_8slot,
+        pending_frame_positions: &mut scratch_frame_pos,
     };
 
     for kind in [ActorProgramKind::Entity, ActorProgramKind::Detector] {
@@ -1353,13 +1508,13 @@ mod tests {
             b"entity_a_prog",
             b"commandblock 1\ndim_flt 2\ngetgametime 0\ncommandblock 0\ncommandblock 1\ngetgametime 1\ncommandblock 0",
         ));
-        // Detector 1 (placed FIRST) reaches an unavailable using-object frontier
-        // (`detector_waitforuse`) during live gameplay and MUST be isolated
+        // Detector 1 (placed FIRST) reaches an unavailable dynamic-collision frontier
+        // (`detector_waitforhit`) during live gameplay and MUST be isolated
         // without aborting healthy sibling detectors.
         body.extend(detector_actor_chunk(
             b"det_frontier",
             b"det_frontier_prog",
-            b"detector_waitforuse 4, 0",
+            b"detector_waitforhit",
         ));
         // Detector 2 (placed AFTER the failing detector) stages MISE01-style
         // autosave, music stream, subtitle 7200, objective 1960001, and reads
@@ -1498,7 +1653,7 @@ mod tests {
         body_a.extend(detector_actor_chunk(
             b"det_a_frontier",
             b"det_a_frontier_prog",
-            b"detector_waitforuse 4, 0",
+            b"detector_waitforhit",
         ));
         body_a.extend(detector_actor_chunk(
             b"det_a_intro",
@@ -1771,6 +1926,237 @@ mod tests {
         );
         assert!(session.police_init().active());
         assert_eq!(session.police_init().record_count(), 5);
+
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn detector_waitforuse_parks_wakes_on_trigger_and_cp1250_human_set8slot_succeed() {
+        let fixture = ScriptTestFixture::new("waitforuse-cp1250-set8slot");
+        let mut body = Vec::new();
+        body.extend(entity_actor_chunks(
+            b"TommyNpc",
+            b"tommy_npc_prog",
+            b"commandblock 1\ndim_act 1\nfindactor 0,\"TommyNpc\"\nhuman_set8slot 0,1\ncommandblock 0",
+        ));
+        body.extend(detector_actor_chunk(
+            b"det_use",
+            b"det_use_prog",
+            b"commandblock 1\ndim_frm 1\ndim_flt 4\nfindframe 0,\"target_after_cp1250\"\ngetmissionnumber 1\nlet flt[2] = 5\nlet flt[3] = 6\nfrm_setpos 0,1\ndetector_waitforuse 4, 0\nlet flt[0] = 42\ncommandblock 0",
+        ));
+        fixture.write_mission(
+            "mise01",
+            &four_ds(&[
+                dummy_frame(b"M\xecsto_1"),
+                dummy_frame(b"det_use"),
+                dummy_frame(b"target_after_cp1250"),
+            ]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise01");
+        let mut script_state = MissionScriptTickState::new();
+
+        // Tick 1: CP1250 findframe succeeds, human_set8slot records override,
+        // and detector_waitforuse parks cleanly with 0 frontiers.
+        let r1 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r1.total_isolated_actors, 0);
+        assert!(script_state.frontiers.is_empty());
+        assert_eq!(script_state.waiting_for_use.len(), 1);
+        assert_eq!(script_state.human_8slot_overrides.len(), 1);
+        assert!(script_state.human_8slot_overrides[0].1);
+
+        let det_actor = script_state.waiting_for_use[0].actor;
+        assert_eq!(script_state.waiting_for_use[0].action, 4);
+        assert!(script_state.waiting_for_use[0].in_sector);
+        assert!(script_state.is_waiting_for_use(det_actor));
+        {
+            let world = &session.loader().unwrap().content.actors.world;
+            assert_eq!(world.state(det_actor).unwrap().act_state(), 1);
+            let floats = world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .floats
+                .as_deref()
+                .unwrap();
+            assert_eq!(floats, &[0.0, 0.0, 5.0, 6.0]);
+        }
+
+        // Tick 2 without trigger: stays parked cleanly with 0 frontiers.
+        let r2 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r2.total_isolated_actors, 0);
+        assert!(script_state.is_waiting_for_use(det_actor));
+
+        // Trigger player use: Tick 3 wakes detector and advances past
+        // `detector_waitforuse`; Tick 4 executes `let flt[0] = 42`.
+        script_state.trigger_detector_use(det_actor);
+        let r3 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r3.total_isolated_actors, 0);
+        assert!(!script_state.is_waiting_for_use(det_actor));
+        let r4 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r4.total_isolated_actors, 0);
+        {
+            let world = &session.loader().unwrap().content.actors.world;
+            let floats = world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .floats
+                .as_deref()
+                .unwrap();
+            assert_eq!(floats, &[42.0, 0.0, 5.0, 6.0]);
+        }
+
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_freeride_120_ticks_has_zero_frontiers_and_zero_leaks() {
+        use crate::game_init_order::{InitStep, PresentedFrame};
+        use crate::game_loadsave_controls::profile_bindings_after_load_save_init;
+        use crate::game_loadsave_lifecycle::ProfileFileIntake;
+        use crate::host_message_pump::HostMessagePumpMode;
+        use crate::mission_load_session::{
+            FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult,
+            FreerideRunError, FreerideStep,
+        };
+        use crate::scene_render::SceneSnapshotSequence;
+        use crate::session_input::KeyboardMouseInput;
+
+        struct RealOpenDevice;
+        impl LoadingScreenDevice for RealOpenDevice {
+            fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn present_loading_screen(&mut self, _: LoadingScreenFrame<'_>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        impl SceneRenderBackend for RealOpenDevice {
+            fn render_scene(
+                &mut self,
+                arena: &ModelArena,
+                scene: SceneKey,
+            ) -> Result<u32, ModelError> {
+                match arena.scene_active_camera(scene)? {
+                    None => Ok(0x8000_0005),
+                    Some(_) => Err(ModelError::Asset("unexpected camera".into())),
+                }
+            }
+        }
+
+        let Some(root_os) = std::env::var_os("LHR_GAME_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root_os);
+        if !root.exists() {
+            return;
+        }
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+        session.read_car_database_for_startup().unwrap();
+        session
+            .adopt_freeride_selection_host(1, 0, 1, 1.0, 1.0, 1.0)
+            .unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 12,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.run_startup_prefix().unwrap();
+        session
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap();
+        let bindings =
+            profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
+        let input = KeyboardMouseInput::from_profile(bindings).unwrap();
+        session.adopt_keyboard_mouse_input(input).unwrap();
+
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        let mut open_device = RealOpenDevice;
+        let mut seq = SceneSnapshotSequence::default();
+        let dirs: &[&[u8]] = &[b"Models"];
+        let proj = GameCameraProjection {
+            global_mode: 0,
+            screen_flag_46f4: false,
+        };
+        let mut attempt = FreerideAttempt::default();
+        let req = FreerideRequest {
+            model_directories: dirs,
+            projection: proj,
+        };
+        let mut present = |_frame: PresentedFrame<'_>| Ok(());
+        let res = session.start_freeride_presented(
+            &mut attempt,
+            req,
+            &mut screen,
+            &mut open_device,
+            FreeridePresentation {
+                target: [800, 600],
+                sequence: &mut seq,
+                present: &mut present,
+            },
+        );
+        assert_eq!(attempt.init().last(), Some(InitStep::MarkInitialized));
+        match res {
+            Ok(FreerideResult::Returned) => {}
+            Err(FreerideRunError::Callback(failure))
+                if failure.step == FreerideStep::GameLoopSingle => {}
+            other => panic!("unexpected Freeride startup result: {other:?}"),
+        }
+
+        let mut script_state = MissionScriptTickState::new();
+        for _ in 0..120 {
+            tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        }
+        eprintln!(
+            "FREERIDE 120 ticks: global_init_frontier={:?} frontiers={} waiting_for_use={} human_8slot={:?}",
+            script_state.global_init_frontier,
+            script_state.frontiers.len(),
+            script_state.waiting_for_use.len(),
+            script_state.human_8slot_overrides,
+        );
+        for f in &script_state.frontiers {
+            eprintln!("  frontier: {f:?}");
+        }
+        assert_eq!(script_state.global_init_frontier, None);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "unexpected Freeride frontiers ({}): {:?}",
+            script_state.frontiers.len(),
+            script_state.frontiers
+        );
 
         release_mission_script_tick_state(&mut session, &mut script_state);
         session.discard_terminal().unwrap();

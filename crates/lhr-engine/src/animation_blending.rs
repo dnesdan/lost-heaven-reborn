@@ -5,12 +5,10 @@
 //! `RVA`/`VA` (`VA = RVA + 0x400000`); the quoted `C_animations.cpp` line
 //! numbers are from that pin. No original-runtime validation is claimed here.
 //!
-//! Scope: the two-slot stage blend, `SetAnim` (`0x40e950`), `LoadTrack`
-//! (`0x40e020`), the slot-2 extended animation and the shared `.tck` track
-//! helpers. Per-frame `C_animations_machine_de_luxe::Tick` (`0x40f1b0`)
-//! stays DEFERRED and surfaces as an explicit [`AnimationUnsupported`] error.
-//! `GetTrack` (GAME 0x40e4a0) already lives in `actor_animation` and is not
-//! re-claimed here.
+//! Scope: the two-slot stage blend, `SetAnim` (`0x40e950`), `Tick`
+//! (`0x40f1b0`), `LoadTrack` (`0x40e020`), the slot-2 extended animation and
+//! the shared `.tck` track helpers. `GetTrack` (GAME 0x40e4a0) already lives
+//! in `actor_animation` and is not re-claimed here.
 #![forbid(unsafe_code)]
 
 /// Version word accepted by `LoadTrack` (`C_animations.h:14`).
@@ -30,24 +28,6 @@ const SET_ANIM_BLEND_LOW: f32 = f32::from_bits(0x3d4c_cccd);
 pub const ANIMTICK_END: u32 = 1;
 /// `Tick` result bit for a missing model (`C_animations.h:19`).
 pub const ANIMTICK_NO_MODEL: u32 = 2;
-
-/// Explicit unsupported boundary: file/device/decoder owners live elsewhere.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AnimationUnsupported {
-    /// Needs the `C_chunk` file backend and the animation-cache owner.
-    TrackDeviceMissing,
-    /// Needs the `I3D_model` animation slots and the actor/element owners.
-    ModelDeviceMissing,
-}
-
-impl core::fmt::Display for AnimationUnsupported {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::TrackDeviceMissing => write!(f, "track file/device owner missing"),
-            Self::ModelDeviceMissing => write!(f, "model animation device missing"),
-        }
-    }
-}
 
 /// Typed projection of `C_animations_machine_de_luxe` blend/extended state.
 ///
@@ -101,6 +81,8 @@ pub struct AnimationMachine {
     pub anim0_id: u32,
     pub anim1_id: u32,
     pub land_height: f32,
+    pub land_reverse: bool,
+    pub land_slot: u8,
 }
 
 impl AnimationMachine {
@@ -148,6 +130,8 @@ impl AnimationMachine {
             anim0_id: u32::MAX,
             anim1_id: u32::MAX,
             land_height: 0.0,
+            land_reverse: false,
+            land_slot: 0,
         }
     }
 }
@@ -933,14 +917,437 @@ pub fn is_active(machine: &AnimationMachine) -> bool {
             || (machine.ext_fading || machine.ext_once) && machine.ext_on)
 }
 
-/// FUNCTION: GAME 0x40f1b0, RVA 0x00f1b0 (`C_animations.cpp:494-742`,
-/// `Tick`).
+/// Placement target updated by [`animation_tick`]: native dispatch checks
+/// `actor`, then `element`, otherwise `model` (with `model->Update()`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnimationTickTarget {
+    Actor(u32),
+    Element(u32),
+    Model(u32),
+}
+
+/// Host failure from [`animation_tick`]: invalid track index/key table or
+/// backend error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnimationTickError<E> {
+    Track(String),
+    Backend(E),
+}
+
+/// Model, actor, and traffic-element operations reached by
+/// `C_animations_machine_de_luxe::Tick` (GAME `0x40f1b0`).
+pub trait AnimationTickBackend {
+    type Error;
+
+    fn model_anim_is_on(&self, slot: u32) -> Result<bool, Self::Error>;
+    fn model_stop_animation(&mut self, slot: u32) -> Result<(), Self::Error>;
+    fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), Self::Error>;
+    fn model_animation_set_end_time(&self, slot: u32) -> Result<Option<u32>, Self::Error>;
+    fn model_anim_time(&self, slot: u32) -> Result<u32, Self::Error>;
+
+    fn get_pos(&self, target: AnimationTickTarget) -> Result<[f32; 3], Self::Error>;
+    fn set_pos(&mut self, target: AnimationTickTarget, pos: [f32; 3]) -> Result<(), Self::Error>;
+    /// For [`AnimationTickTarget::Model`], native passes roll `0.0f`.
+    fn set_dir(&mut self, target: AnimationTickTarget, dir: [f32; 3]) -> Result<(), Self::Error>;
+    /// Native `model->Update()`, called after `set_pos` only when targeting
+    /// [`AnimationTickTarget::Model`].
+    fn model_update(&mut self) -> Result<(), Self::Error>;
+
+    /// Called when a slot-2 extended animation fade-out completes on an actor:
+    /// native repairs a displaced weapon on `ACTOR_ENTITY` / `ACTOR_PLAYER`.
+    fn repair_displaced_weapon_if_needed(&mut self, actor: u32) -> Result<(), Self::Error>;
+}
+
+fn add_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn set_pos_and_update<B: AnimationTickBackend>(
+    target: AnimationTickTarget,
+    pos: [f32; 3],
+    backend: &mut B,
+) -> Result<(), AnimationTickError<B::Error>> {
+    backend
+        .set_pos(target, pos)
+        .map_err(AnimationTickError::Backend)?;
+    if matches!(target, AnimationTickTarget::Model(_)) {
+        backend
+            .model_update()
+            .map_err(AnimationTickError::Backend)?;
+    }
+    Ok(())
+}
+
+/// Inline `C_animations_machine_de_luxe::GetLandOffset` (`C_animations.cpp:466-480`).
+fn get_land_offset<B: AnimationTickBackend>(
+    machine: &AnimationMachine,
+    backend: &B,
+) -> Result<f32, B::Error> {
+    if machine.model.is_none() {
+        return Ok(0.0);
+    }
+    let slot = u32::from(machine.land_slot);
+    let Some(end_time) = backend.model_animation_set_end_time(slot)? else {
+        return Ok(0.0);
+    };
+    let length = end_time.wrapping_sub(240);
+    let anim_time = backend.model_anim_time(slot)?;
+    let mut f = if length == 0 {
+        1.0
+    } else {
+        (anim_time as f32) / (length as f32)
+    };
+    if f > 1.0 {
+        f = 1.0;
+    }
+    if machine.land_reverse {
+        f = 1.0 - f;
+    }
+    Ok(f * machine.land_height)
+}
+
+fn lookup_track<'a, E>(
+    tracks: &'a [AnimTrack],
+    index: i32,
+    label: &str,
+) -> Result<&'a AnimTrack, AnimationTickError<E>> {
+    let idx = usize::try_from(index)
+        .ok()
+        .filter(|&i| i < tracks.len())
+        .ok_or_else(|| {
+            AnimationTickError::Track(format!("Tick: {label} index {index} out of range"))
+        })?;
+    let track = &tracks[idx];
+    if track.key_time <= 0 {
+        return Err(AnimationTickError::Track(format!(
+            "Tick: {label} index {index} has nonpositive key_time {}",
+            track.key_time
+        )));
+    }
+    Ok(track)
+}
+
+fn sample_track_position<E>(
+    track: &AnimTrack,
+    track_time: u32,
+    label: &str,
+) -> Result<[f32; 3], AnimationTickError<E>> {
+    let key = (track_time / (track.key_time as u32)) as usize;
+    let next = key + 1;
+    if next < track.positions.len() {
+        let rest = (track_time as i32).wrapping_sub((key as i32).wrapping_mul(track.key_time));
+        let left = track.key_time.wrapping_sub(rest);
+        let left_f = left as f32;
+        let rest_f = rest as f32;
+        let inv_key_time = 1.0f32 / (track.key_time as f32);
+        let p0 = track.positions[key];
+        let p1 = track.positions[next];
+        Ok([
+            (p0[0] * left_f + p1[0] * rest_f) * inv_key_time,
+            (p0[1] * left_f + p1[1] * rest_f) * inv_key_time,
+            (p0[2] * left_f + p1[2] * rest_f) * inv_key_time,
+        ])
+    } else {
+        track.positions.get(key).copied().ok_or_else(|| {
+            AnimationTickError::Track(format!(
+                "Tick: {label} position key {key} out of range (len {})",
+                track.positions.len()
+            ))
+        })
+    }
+}
+
+/// FUNCTION: GAME 0x40f1b0, RVA 0x00f1b0 (`C_animations.cpp:490-739`,
+/// `C_animations_machine_de_luxe::Tick`).
 ///
-/// Explicit unsupported stub: per-key track interpolation, actor/element
-/// setters, correction spreading and extended-animation fading need the
-/// model/actor owners and the key decoder.
-pub fn animation_tick_stub(_time: u32) -> Result<u32, AnimationUnsupported> {
-    Err(AnimationUnsupported::ModelDeviceMissing)
+/// Advances the animation machine by `time` milliseconds:
+/// 1. Stops finished once-mode animations in slots 0 and 1.
+/// 2. Advances two-slot stage blending (without `model->Tick(0)`).
+/// 3. Interpolates `track` (and `prev_track` blend) or `prev_track` alone,
+///    applying `track_matrix`, `track_pos`, `track_offset`, and jump
+///    `GetLandOffset`, then dispatches `SetDir`/`SetPos` (`+ Update` for bare
+///    models) and sets `ANIMTICK_END` in the track's last 250 ms.
+/// 4. Spreads `correction_offset` over `correction_speed` while `correcting`.
+/// 5. Fades the slot-2 extended animation (calling weapon repair on actor
+///    fade-out completion) and triggers `DelExtendedAnim(4.0f)` when
+///    `ext_once` counts down to `<= 0`.
+pub fn animation_tick<B: AnimationTickBackend>(
+    machine: &mut AnimationMachine,
+    time: u32,
+    tracks: &[AnimTrack],
+    backend: &mut B,
+) -> Result<u32, AnimationTickError<B::Error>> {
+    if machine.disabled {
+        return Ok(0);
+    }
+    let mut flags: u32 = 0;
+    let Some(model_id) = machine.model else {
+        return Ok(ANIMTICK_NO_MODEL);
+    };
+    let target = if let Some(actor) = machine.actor {
+        AnimationTickTarget::Actor(actor)
+    } else if let Some(element) = machine.element {
+        AnimationTickTarget::Element(element)
+    } else {
+        AnimationTickTarget::Model(model_id)
+    };
+
+    if machine.anim0_on && machine.anim0_once {
+        let on = backend
+            .model_anim_is_on(0)
+            .map_err(AnimationTickError::Backend)?;
+        if !on {
+            backend
+                .model_stop_animation(0)
+                .map_err(AnimationTickError::Backend)?;
+            machine.anim0_on = false;
+            machine.stage_blending = false;
+            machine.prev_track = -1;
+            machine.anim0_once = false;
+        }
+    }
+    if machine.anim1_on && machine.anim1_once {
+        let on = backend
+            .model_anim_is_on(1)
+            .map_err(AnimationTickError::Backend)?;
+        if !on {
+            backend
+                .model_stop_animation(1)
+                .map_err(AnimationTickError::Backend)?;
+            machine.anim1_on = false;
+            machine.stage_blending = false;
+            machine.prev_track = -1;
+            machine.anim1_once = false;
+        }
+    }
+
+    if machine.stage_blending {
+        machine.blend += (time as f32 * 0.001f32) * machine.blend_speed;
+        if machine.blend >= 1.0 {
+            machine.blend = 1.0;
+            machine.stage_blending = false;
+            machine.prev_track = -1;
+            if machine.anim1_on {
+                backend
+                    .model_stop_animation(1)
+                    .map_err(AnimationTickError::Backend)?;
+                machine.anim1_on = false;
+            }
+            if machine.anim0_on && machine.anim0_stop_blended {
+                backend
+                    .model_stop_animation(0)
+                    .map_err(AnimationTickError::Backend)?;
+                machine.anim0_on = false;
+            }
+        } else if machine.blend <= 0.0 {
+            machine.blend = 0.0;
+            machine.stage_blending = false;
+            machine.prev_track = -1;
+            if machine.anim0_on {
+                backend
+                    .model_stop_animation(0)
+                    .map_err(AnimationTickError::Backend)?;
+                machine.anim0_on = false;
+            }
+            if machine.anim1_on && machine.anim1_stop_blended {
+                backend
+                    .model_stop_animation(1)
+                    .map_err(AnimationTickError::Backend)?;
+                machine.anim1_on = false;
+            }
+        }
+        let blend1 = 1.0 - machine.blend;
+        backend
+            .model_set_anim_blend(0, machine.blend)
+            .map_err(AnimationTickError::Backend)?;
+        backend
+            .model_set_anim_blend(1, blend1)
+            .map_err(AnimationTickError::Backend)?;
+    }
+
+    if machine.track != -1 {
+        let track = lookup_track(tracks, machine.track, "track")?;
+        machine.track_time = machine.track_time.wrapping_add(time);
+        if machine.track_time > (track.length as u32) {
+            machine.track_time = track.length as u32;
+        }
+        let key = (machine.track_time / (track.key_time as u32)) as usize;
+        let next = key + 1;
+        let mut dir = None;
+        let mut pos = if next < track.positions.len() {
+            let rest =
+                (machine.track_time as i32).wrapping_sub((key as i32).wrapping_mul(track.key_time));
+            let left = track.key_time.wrapping_sub(rest);
+            let left_f = left as f32;
+            let rest_f = rest as f32;
+            let inv_key_time = 1.0f32 / (track.key_time as f32);
+            let p0 = track.positions[key];
+            let p1 = track.positions[next];
+            if track.has_directions {
+                let d0 = *track.directions.get(key).ok_or_else(|| {
+                    AnimationTickError::Track(format!(
+                        "Tick: track direction key {key} out of range (len {})",
+                        track.directions.len()
+                    ))
+                })?;
+                let d1 = *track.directions.get(next).ok_or_else(|| {
+                    AnimationTickError::Track(format!(
+                        "Tick: track direction key {next} out of range (len {})",
+                        track.directions.len()
+                    ))
+                })?;
+                let d = [
+                    (d0[0] * left_f + d1[0] * rest_f) * inv_key_time,
+                    (d0[1] * left_f + d1[1] * rest_f) * inv_key_time,
+                    (d0[2] * left_f + d1[2] * rest_f) * inv_key_time,
+                ];
+                dir = Some(transform_point_inplace_0x2e920(d, &machine.track_matrix));
+            }
+            [
+                (p0[0] * left_f + p1[0] * rest_f) * inv_key_time,
+                (p0[1] * left_f + p1[1] * rest_f) * inv_key_time,
+                (p0[2] * left_f + p1[2] * rest_f) * inv_key_time,
+            ]
+        } else {
+            let p = track.positions.get(key).copied().ok_or_else(|| {
+                AnimationTickError::Track(format!(
+                    "Tick: track position key {key} out of range (len {})",
+                    track.positions.len()
+                ))
+            })?;
+            if track.has_directions {
+                let d = *track.directions.get(key).ok_or_else(|| {
+                    AnimationTickError::Track(format!(
+                        "Tick: track direction key {key} out of range (len {})",
+                        track.directions.len()
+                    ))
+                })?;
+                dir = Some(transform_point_inplace_0x2e920(d, &machine.track_matrix));
+            }
+            p
+        };
+
+        pos = transform_point_inplace_0x2e920(pos, &machine.track_matrix);
+        pos = add_vec3(pos, machine.track_pos);
+        pos = add_vec3(pos, machine.track_offset);
+        if machine.land_height != 0.0 {
+            pos[1] += get_land_offset(machine, backend).map_err(AnimationTickError::Backend)?;
+        }
+
+        if machine.prev_track != -1 {
+            let prev = lookup_track(tracks, machine.prev_track, "prev_track")?;
+            let mut prev_ended = false;
+            machine.prev_blend += (time as f32) * machine.prev_blend_speed;
+            if machine.prev_blend >= 1.0 {
+                prev_ended = true;
+                machine.prev_blend = 1.0;
+            }
+            let prev_weight = 1.0 - machine.prev_blend;
+            machine.prev_track_time = machine.prev_track_time.wrapping_add(time);
+            if machine.prev_track_time > (prev.length as u32) {
+                machine.prev_track_time = prev.length as u32;
+            }
+            let mut prev_pos = sample_track_position(prev, machine.prev_track_time, "prev_track")?;
+            prev_pos = transform_point_inplace_0x2e920(prev_pos, &machine.prev_track_matrix);
+            prev_pos = add_vec3(prev_pos, machine.prev_track_pos);
+            prev_pos = add_vec3(prev_pos, machine.track_offset);
+            if machine.land_height != 0.0 {
+                prev_pos[1] +=
+                    get_land_offset(machine, backend).map_err(AnimationTickError::Backend)?;
+            }
+            pos = [
+                pos[0] * machine.prev_blend + prev_pos[0] * prev_weight,
+                pos[1] * machine.prev_blend + prev_pos[1] * prev_weight,
+                pos[2] * machine.prev_blend + prev_pos[2] * prev_weight,
+            ];
+            if prev_ended {
+                machine.prev_track = -1;
+            }
+        }
+
+        if let Some(d) = dir {
+            backend
+                .set_dir(target, d)
+                .map_err(AnimationTickError::Backend)?;
+        }
+        set_pos_and_update(target, pos, backend)?;
+        if machine.track_time > (track.length.wrapping_sub(250) as u32) {
+            flags |= ANIMTICK_END;
+        }
+    } else if machine.prev_track != -1 {
+        let prev = lookup_track(tracks, machine.prev_track, "prev_track")?;
+        machine.prev_track_time = machine.prev_track_time.wrapping_add(time);
+        let mut prev_ended = false;
+        if machine.prev_track_time > (prev.length as u32) {
+            machine.prev_track_time = prev.length as u32;
+            prev_ended = true;
+        }
+        let mut pos = sample_track_position(prev, machine.prev_track_time, "prev_track")?;
+        pos = transform_point_inplace_0x2e920(pos, &machine.prev_track_matrix);
+        pos = add_vec3(pos, machine.prev_track_pos);
+        pos = add_vec3(pos, machine.track_offset);
+        if prev_ended {
+            machine.prev_track = -1;
+        }
+        set_pos_and_update(target, pos, backend)?;
+    }
+
+    if machine.correcting {
+        machine.correction += (time as f32) * machine.correction_speed;
+        if machine.correction >= 1.0 {
+            machine.correction = 1.0;
+            machine.track_pos = add_vec3(machine.track_pos, machine.correction_offset);
+            machine.correcting = false;
+            // Native tests `!track` (track == 0, not -1; PS2 tests 0 too).
+            if machine.track == 0 {
+                machine.prev_track = -1;
+            }
+        }
+        let mut corrected = backend
+            .get_pos(target)
+            .map_err(AnimationTickError::Backend)?;
+        corrected[0] += machine.correction_offset[0] * machine.correction;
+        corrected[1] += machine.correction_offset[1] * machine.correction;
+        corrected[2] += machine.correction_offset[2] * machine.correction;
+        set_pos_and_update(target, corrected, backend)?;
+    }
+
+    if machine.ext_fading && machine.ext_on {
+        let mut set_blend = true;
+        machine.ext_blend += (time as f32 * 0.001f32) * machine.ext_speed;
+        if machine.ext_speed < 0.0 {
+            if machine.ext_blend <= machine.ext_target {
+                machine.ext_on = false;
+                machine.ext_fading = false;
+                backend
+                    .model_stop_animation(2)
+                    .map_err(AnimationTickError::Backend)?;
+                set_blend = false;
+                if let Some(actor_id) = machine.actor {
+                    backend
+                        .repair_displaced_weapon_if_needed(actor_id)
+                        .map_err(AnimationTickError::Backend)?;
+                }
+            }
+        } else if machine.ext_blend >= machine.ext_target {
+            machine.ext_blend = machine.ext_target;
+            machine.ext_fading = false;
+        }
+        if set_blend {
+            backend
+                .model_set_anim_blend(2, machine.ext_blend)
+                .map_err(AnimationTickError::Backend)?;
+        }
+    }
+
+    if machine.ext_once && machine.ext_on {
+        machine.ext_end = machine.ext_end.wrapping_sub(time as i32);
+        if machine.ext_end <= 0 {
+            del_extended_anim(machine, 4.0);
+        }
+    }
+
+    Ok(flags)
 }
 
 /// FUNCTION: GAME 0x410060, RVA 0x010060 (`C_animations.cpp:745-777`,
@@ -2009,13 +2416,318 @@ mod tests {
         assert!(!is_active(&machine));
     }
 
+    struct TickProbe {
+        anim_on: [bool; 3],
+        end_times: [Option<u32>; 3],
+        anim_times: [u32; 3],
+        pos: [f32; 3],
+        events: Vec<String>,
+    }
+
+    impl TickProbe {
+        fn new() -> Self {
+            Self {
+                anim_on: [true, true, true],
+                end_times: [Some(1000), Some(1000), Some(1000)],
+                anim_times: [0, 0, 0],
+                pos: [0.0; 3],
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl AnimationTickBackend for TickProbe {
+        type Error = &'static str;
+
+        fn model_anim_is_on(&self, slot: u32) -> Result<bool, Self::Error> {
+            Ok(self.anim_on[slot as usize])
+        }
+        fn model_stop_animation(&mut self, slot: u32) -> Result<(), Self::Error> {
+            self.anim_on[slot as usize] = false;
+            self.events.push(format!("stop({slot})"));
+            Ok(())
+        }
+        fn model_set_anim_blend(&mut self, slot: u32, blend: f32) -> Result<(), Self::Error> {
+            self.events.push(format!("blend({slot},{blend:.3})"));
+            Ok(())
+        }
+        fn model_animation_set_end_time(&self, slot: u32) -> Result<Option<u32>, Self::Error> {
+            Ok(self.end_times[slot as usize])
+        }
+        fn model_anim_time(&self, slot: u32) -> Result<u32, Self::Error> {
+            Ok(self.anim_times[slot as usize])
+        }
+        fn get_pos(&self, _target: AnimationTickTarget) -> Result<[f32; 3], Self::Error> {
+            Ok(self.pos)
+        }
+        fn set_pos(
+            &mut self,
+            target: AnimationTickTarget,
+            pos: [f32; 3],
+        ) -> Result<(), Self::Error> {
+            self.pos = pos;
+            self.events.push(format!(
+                "set_pos({target:?},{:.2},{:.2},{:.2})",
+                pos[0], pos[1], pos[2]
+            ));
+            Ok(())
+        }
+        fn set_dir(
+            &mut self,
+            target: AnimationTickTarget,
+            dir: [f32; 3],
+        ) -> Result<(), Self::Error> {
+            self.events.push(format!(
+                "set_dir({target:?},{:.2},{:.2},{:.2})",
+                dir[0], dir[1], dir[2]
+            ));
+            Ok(())
+        }
+        fn model_update(&mut self) -> Result<(), Self::Error> {
+            self.events.push("update".to_string());
+            Ok(())
+        }
+        fn repair_displaced_weapon_if_needed(&mut self, actor: u32) -> Result<(), Self::Error> {
+            self.events.push(format!("repair_weapon({actor})"));
+            Ok(())
+        }
+    }
+
     #[test]
-    fn rva_00f1b0_animation_tick_stub_needs_model_device() {
-        // RVA 0x00f1b0.
+    fn rva_00f1b0_animation_tick_disabled_and_no_model_gates() {
+        // RVA 0x00f1b0: disabled returns 0; missing model returns ANIMTICK_NO_MODEL.
+        let mut probe = TickProbe::new();
+        let mut disabled = init_model_machine(None);
+        disabled.disabled = true;
+        assert_eq!(animation_tick(&mut disabled, 16, &[], &mut probe), Ok(0));
+        assert!(probe.events.is_empty());
+
+        let mut no_model = init_model_machine(None);
         assert_eq!(
-            animation_tick_stub(16),
-            Err(AnimationUnsupported::ModelDeviceMissing)
+            animation_tick(&mut no_model, 16, &[], &mut probe),
+            Ok(ANIMTICK_NO_MODEL)
         );
+        assert!(probe.events.is_empty());
+    }
+
+    #[test]
+    fn rva_00f1b0_animation_tick_stops_finished_once_slots_and_stage_blends() {
+        // RVA 0x00f1b0: finished once-mode slots stop and clear stage_blending/prev_track;
+        // stage blending clamps at [0, 1], honours stop_blended, and sets slot 0/1 blends.
+        let mut probe = TickProbe::new();
+        probe.anim_on[0] = false;
+        let mut machine = init_model_machine(Some(1));
+        machine.anim0_on = true;
+        machine.anim0_once = true;
+        machine.stage_blending = true;
+        machine.prev_track = 0;
+        assert_eq!(animation_tick(&mut machine, 16, &[], &mut probe), Ok(0));
+        assert!(!machine.anim0_on && !machine.anim0_once && !machine.stage_blending);
+        assert_eq!(machine.prev_track, -1);
+        assert_eq!(probe.events, vec!["stop(0)"]);
+
+        // Positive blend reaching >= 1.0 stops slot 1 and respects anim0_stop_blended.
+        let mut probe2 = TickProbe::new();
+        let mut m2 = init_model_machine(Some(1));
+        m2.anim0_on = true;
+        m2.anim0_stop_blended = true;
+        m2.anim1_on = true;
+        m2.stage_blending = true;
+        m2.blend = 0.8;
+        m2.blend_speed = 4.0;
+        m2.prev_track = 1;
+        assert_eq!(animation_tick(&mut m2, 100, &[], &mut probe2), Ok(0));
+        assert_eq!(m2.blend, 1.0);
+        assert!(!m2.stage_blending && !m2.anim0_on && !m2.anim1_on);
+        assert_eq!(m2.prev_track, -1);
+        assert_eq!(
+            probe2.events,
+            vec!["stop(1)", "stop(0)", "blend(0,1.000)", "blend(1,0.000)"]
+        );
+
+        // Negative blend reaching <= 0.0 stops slot 0 and respects anim1_stop_blended.
+        let mut probe3 = TickProbe::new();
+        let mut m3 = init_model_machine(Some(1));
+        m3.anim0_on = true;
+        m3.anim1_on = true;
+        m3.anim1_stop_blended = true;
+        m3.stage_blending = true;
+        m3.blend = 0.1;
+        m3.blend_speed = -5.0;
+        assert_eq!(animation_tick(&mut m3, 50, &[], &mut probe3), Ok(0));
+        assert_eq!(m3.blend, 0.0);
+        assert!(!m3.stage_blending && !m3.anim0_on && !m3.anim1_on);
+        assert_eq!(
+            probe3.events,
+            vec!["stop(0)", "stop(1)", "blend(0,0.000)", "blend(1,1.000)"]
+        );
+    }
+
+    #[test]
+    fn rva_00f1b0_animation_tick_interpolates_track_dir_land_and_end_flag() {
+        // RVA 0x00f1b0: interpolates track pos + dir, adds track_pos + track_offset + land_offset,
+        // updates bare model with Update(), and signals ANIMTICK_END in the final 250 ms.
+        let tracks = vec![AnimTrack {
+            name: "step.tck".to_string(),
+            length: 400,
+            key_time: 100,
+            start_pos: [0.0; 3],
+            end_pos: [4.0, 0.0, 0.0],
+            has_directions: true,
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+            ],
+            directions: vec![
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+        }];
+        let mut probe = TickProbe::new();
+        // Land offset: end_time = 1000 -> length = 760, anim_time = 380 -> f = 0.5 -> +1.0 y.
+        probe.end_times[0] = Some(1000);
+        probe.anim_times[0] = 380;
+
+        let mut machine = init_model_machine(Some(7));
+        machine.track = 0;
+        machine.track_time = 100;
+        machine.track_pos = [10.0, 0.0, 0.0];
+        machine.track_offset = [0.0, 0.0, 2.0];
+        machine.land_height = 2.0;
+        machine.land_reverse = false;
+        machine.land_slot = 0;
+
+        // Step 50 ms -> track_time = 150 (exact midpoint between key 1 and key 2).
+        // 150 <= 400 - 250 (150), so ANIMTICK_END is NOT set yet.
+        let flags = animation_tick(&mut machine, 50, &tracks, &mut probe).unwrap();
+        assert_eq!(flags, 0);
+        assert_eq!(machine.track_time, 150);
+        assert_eq!(
+            probe.events,
+            vec![
+                "set_dir(Model(7),0.50,0.00,0.50)",
+                "set_pos(Model(7),11.50,1.00,2.00)",
+                "update",
+            ]
+        );
+
+        // Step 1 ms -> track_time = 151 > 150 -> ANIMTICK_END set!
+        probe.events.clear();
+        machine.land_reverse = true; // 1.0 - 0.5 = 0.5, still +1.0 y.
+        let flags2 = animation_tick(&mut machine, 1, &tracks, &mut probe).unwrap();
+        assert_eq!(flags2, ANIMTICK_END);
+        assert_eq!(machine.track_time, 151);
+    }
+
+    #[test]
+    fn rva_00f1b0_animation_tick_blends_prev_track_and_prev_only_path() {
+        // RVA 0x00f1b0: track + prev_track blend and prev_track-only path on actor/element targets.
+        let tracks = vec![
+            AnimTrack {
+                name: "old.tck".to_string(),
+                length: 200,
+                key_time: 100,
+                start_pos: [0.0; 3],
+                end_pos: [2.0, 0.0, 0.0],
+                has_directions: false,
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                directions: vec![],
+            },
+            AnimTrack {
+                name: "new.tck".to_string(),
+                length: 400,
+                key_time: 100,
+                start_pos: [0.0; 3],
+                end_pos: [4.0, 0.0, 0.0],
+                has_directions: false,
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                    [20.0, 0.0, 0.0],
+                    [30.0, 0.0, 0.0],
+                    [40.0, 0.0, 0.0],
+                ],
+                directions: vec![],
+            },
+        ];
+
+        // Blended track + prev_track on an Actor (no model->Update).
+        let mut probe = TickProbe::new();
+        let mut machine = init_actor_machine(Some(42), Some(9));
+        machine.track = 1;
+        machine.track_time = 0;
+        machine.prev_track = 0;
+        machine.prev_track_time = 0;
+        machine.prev_blend = 0.0;
+        machine.prev_blend_speed = 0.005; // 100 ms -> prev_blend = 0.5
+        let flags = animation_tick(&mut machine, 100, &tracks, &mut probe).unwrap();
+        assert_eq!(flags, 0);
+        assert_eq!(machine.prev_track, 0);
+        // track pos = 10.0, prev pos = 1.0, blend 0.5 -> 5.5
+        assert_eq!(probe.events, vec!["set_pos(Actor(42),5.50,0.00,0.00)"]);
+
+        // Next 100 ms -> prev_blend reaches 1.0 -> prev_track cleared to -1.
+        probe.events.clear();
+        let flags2 = animation_tick(&mut machine, 100, &tracks, &mut probe).unwrap();
+        assert_eq!(flags2, ANIMTICK_END); // track_time = 200 > 400 - 250 = 150
+        assert_eq!(machine.prev_track, -1);
+        assert_eq!(probe.events, vec!["set_pos(Actor(42),20.00,0.00,0.00)"]);
+
+        // prev_track-only path (track == -1) on a traffic Element, finishing at length.
+        let mut probe3 = TickProbe::new();
+        let mut elem = init_traffic_machine(Some(77), Some(9));
+        elem.track = -1;
+        elem.prev_track = 0;
+        elem.prev_track_time = 150;
+        elem.prev_track_pos = [1.0, 2.0, 3.0];
+        let flags3 = animation_tick(&mut elem, 100, &tracks, &mut probe3).unwrap();
+        assert_eq!(flags3, 0);
+        assert_eq!(elem.prev_track, -1);
+        assert_eq!(elem.prev_track_time, 200);
+        assert_eq!(probe3.events, vec!["set_pos(Element(77),3.00,2.00,3.00)"]);
+    }
+
+    #[test]
+    fn rva_00f1b0_animation_tick_correction_and_extended_fade_and_once() {
+        // RVA 0x00f1b0: correction spreading, track==0 clears prev_track, ext fade-in/out + weapon repair,
+        // and ext_once countdown calling DelExtendedAnim(4.0).
+        let mut probe = TickProbe::new();
+        probe.pos = [10.0, 0.0, 0.0];
+        let mut machine = init_actor_machine(Some(99), Some(3));
+        machine.track = -1;
+        machine.correcting = true;
+        machine.correction = 0.0;
+        machine.correction_speed = 0.01;
+        machine.correction_offset = [4.0, 0.0, 0.0];
+        machine.track_pos = [1.0, 0.0, 0.0];
+        // Also test ext_once triggering DelExtendedAnim(4.0).
+        set_extended_anim(&mut machine, Some(300), 1.0, 2.0, true);
+        assert_eq!(machine.ext_end, 50);
+
+        // 50 ms: correction = 0.5 -> corrected = 10 + 2 = 12; ext_blend = 0.1; ext_end = 0 -> DelExtendedAnim(4.0).
+        animation_tick(&mut machine, 50, &[], &mut probe).unwrap();
+        assert!(machine.correcting);
+        assert_eq!(probe.pos, [12.0, 0.0, 0.0]);
+        assert_eq!(machine.ext_speed, -4.0);
+        assert_eq!(machine.ext_target, 0.0);
+        assert!(!machine.ext_once && machine.ext_fading && machine.ext_on);
+
+        // Next 50 ms: correction hits 1.0 -> track_pos += [4,0,0], correcting = false;
+        // ext_blend = 0.1 - 0.2 = -0.1 <= 0.0 -> stop slot 2 + repair weapon on actor 99!
+        probe.events.clear();
+        animation_tick(&mut machine, 50, &[], &mut probe).unwrap();
+        assert!(!machine.correcting);
+        assert_eq!(machine.track_pos, [5.0, 0.0, 0.0]);
+        assert_eq!(probe.pos, [16.0, 0.0, 0.0]);
+        assert!(!machine.ext_on && !machine.ext_fading);
+        assert!(probe.events.contains(&"stop(2)".to_string()));
+        assert!(probe.events.contains(&"repair_weapon(99)".to_string()));
     }
 
     #[test]

@@ -388,7 +388,7 @@ fn validate<B: FrameLookupBackend + ?Sized>(
     if name.is_empty() && !backend.supports_empty_query() {
         return Err(FrameLookupError::UnsupportedName);
     }
-    if !name.is_ascii() || name.contains(&0) {
+    if name.contains(&0) {
         return Err(FrameLookupError::UnsupportedName);
     }
     Ok(())
@@ -400,9 +400,7 @@ fn traverse<B: FrameLookupBackend + ?Sized>(
     remaining: &mut usize,
 ) -> Result<Option<FrameReferenceId>, FrameLookupError> {
     traverse_matching(backend, root, remaining, |_, stored| match stored {
-        Some(stored) if !stored.is_ascii() || stored.contains(&0) => {
-            Err(FrameLookupError::UnsupportedName)
-        }
+        Some(stored) if stored.contains(&0) => Err(FrameLookupError::UnsupportedName),
         Some(stored) => Ok(stored.eq_ignore_ascii_case(name)),
         None => Ok(false),
     })
@@ -509,7 +507,9 @@ fn traverse_matching<B: FrameLookupBackend + ?Sized>(
 /// Covered subset only: case-insensitive exact matching under
 /// SCRIPT_FIND_FLAGS against the name supplied by the live backend.
 /// This entry point does not admit type-specific or wildcard flags;
-/// embedded NUL and non-ASCII inputs are explicit host errors. The
+/// embedded NUL inputs are explicit host errors while high bytes `0x80..=0xff`
+/// (e.g. Czech CP1250 frame names) compare byte-for-byte under the default C
+/// locale (`__strcmpi` RVA `0x98830`). The
 /// primary-sector lookup uses a separate type and full-name predicate.
 pub fn get_child_frame<B: FrameLookupBackend + ?Sized>(
     backend: &B,
@@ -1246,22 +1246,72 @@ mod tests {
         );
     }
     #[test]
-    fn locale_and_non_ascii_domains_stay_explicit() {
-        let id = FrameLifetime::for_existing(0);
-        let frames = [LiveFrame {
-            lifetime: &id,
-            name: Some(b"\xff"),
-            child: None,
-            next: None,
-        }];
+    fn locale_nul_and_cp1250_high_byte_domains_match_c_locale() {
+        let ids = [
+            FrameLifetime::for_existing(0),
+            FrameLifetime::for_existing(1),
+            FrameLifetime::for_existing(2),
+        ];
+        let frames = [
+            LiveFrame {
+                lifetime: &ids[0],
+                name: Some(b"M\xecsto_A"),
+                child: Some(ids[1].reference()),
+                next: None,
+            },
+            LiveFrame {
+                lifetime: &ids[1],
+                name: Some(b"target"),
+                child: None,
+                next: None,
+            },
+            LiveFrame {
+                lifetime: &ids[2],
+                name: Some(b"bad\0name"),
+                child: None,
+                next: None,
+            },
+        ];
         let tree = LiveFrameTree::borrow(&frames, false).unwrap();
         assert_eq!(
-            get_child_frame(&tree, id.reference(), b"name", SCRIPT_FIND_FLAGS, 1),
+            get_child_frame(&tree, ids[0].reference(), b"target", SCRIPT_FIND_FLAGS, 2),
             Err(FrameLookupError::UnsupportedLocale)
         );
         let tree = LiveFrameTree::borrow(&frames, true).unwrap();
+        // High-bit CP1250 bytes match byte-for-byte while ASCII folds case.
         assert_eq!(
-            get_child_frame(&tree, id.reference(), b"name", SCRIPT_FIND_FLAGS, 1),
+            get_child_frame(
+                &tree,
+                ids[0].reference(),
+                b"m\xecsto_a",
+                SCRIPT_FIND_FLAGS,
+                2
+            ),
+            Ok(Some(ids[0].reference()))
+        );
+        // Different high bytes do not fold under the default C locale.
+        assert_eq!(
+            get_child_frame(
+                &tree,
+                ids[0].reference(),
+                b"M\xccsto_A",
+                SCRIPT_FIND_FLAGS,
+                2
+            ),
+            Ok(None)
+        );
+        // Traversing past a CP1250 frame resolves ASCII descendants cleanly.
+        assert_eq!(
+            get_child_frame(&tree, ids[0].reference(), b"TARGET", SCRIPT_FIND_FLAGS, 2),
+            Ok(Some(ids[1].reference()))
+        );
+        // Embedded NUL in query or stored name remains an explicit error.
+        assert_eq!(
+            get_child_frame(&tree, ids[0].reference(), b"a\0b", SCRIPT_FIND_FLAGS, 2),
+            Err(FrameLookupError::UnsupportedName)
+        );
+        assert_eq!(
+            get_child_frame(&tree, ids[2].reference(), b"target", SCRIPT_FIND_FLAGS, 2),
             Err(FrameLookupError::UnsupportedName)
         );
     }

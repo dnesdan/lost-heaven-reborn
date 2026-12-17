@@ -347,34 +347,536 @@ pub fn colf_first_face_hit(flags: u32) -> bool {
     flags & COLF_FIRST_FACE != 0
 }
 
-/// LS3DF RVA 0xe780, VA 0x1000e780. PDB-evidenced static `testVisual`
-/// (mafia-re pin 113b5b6 `ls3df/I3D/I3D.h:1673-1675`; body at
-/// `ls3df/I3D/i3d_collision.cpp:232ff`; LS3DF11 RVA 0xe320). Explicit
-/// Unsupported STUB: the body walks mesh LOD face groups through live
-/// vertex-buffer locks (I3d_collision.cpp:10 notes testVisual inlines
-/// `C_VBuffer::Lock`) plus material/texel backends, none of which exists on
-/// this host. The credited `test_subtree` walker takes a caller-side
-/// backend for the face test instead; this symbol only pins the address
-/// and the missing-owner reason. Tier: explicit unsupported boundary, no
-/// function credit claimed.
-pub fn test_visual_unsupported() -> Result<(), SceneColError> {
-    Err(SceneColError::Unsupported(
-        "testVisual needs a live C_VBuffer lock owner",
-    ))
+/// One face group inside a [`VisualCollisionMesh`] (`I3D_face_group`).
+#[derive(Clone, Copy, Debug)]
+pub struct VisualFaceGroup<'a> {
+    pub faces: &'a [[u16; 3]],
+    pub two_sided: bool,
+    pub needs_texel_test: bool,
 }
 
+/// Geometry and transform view of a visual passed to [`test_visual`] (`0xe780`)
+/// and [`sphere_test_visual`] (`0x12520`).
+#[derive(Clone, Copy, Debug)]
+pub struct VisualCollisionMesh<'a> {
+    pub frame_id: usize,
+    pub world_space: bool,
+    pub is_mirror: bool,
+    pub bbox: [[f32; 3]; 2],
+    pub inv_matrix: [[f32; 4]; 4],
+    pub world_matrix: [[f32; 4]; 4],
+    pub vertices: &'a [[f32; 3]],
+    pub uvs: Option<&'a [[f32; 2]]>,
+    pub face_groups: &'a [VisualFaceGroup<'a>],
+}
+
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn transform_point(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0] + m[3][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1] + m[3][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2] + m[3][2],
+    ]
+}
+
+fn rotate_vec(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
+    ]
+}
+
+fn finite3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn finite_mat(m: &[[f32; 4]; 4]) -> bool {
+    m.iter().all(|row| row.iter().all(|x| x.is_finite()))
+}
+
+/// Slab ray-AABB intersection matching native `LineBoxIntersect(base, dir, bb, normal)`.
+/// Returns `Some((t, normal))` for the nearest non-negative hit along the ray.
+fn line_box_intersect(base: [f32; 3], dir: [f32; 3], bb: [[f32; 3]; 2]) -> Option<(f32, [f32; 3])> {
+    if base[0] >= bb[0][0]
+        && base[0] <= bb[1][0]
+        && base[1] >= bb[0][1]
+        && base[1] <= bb[1][1]
+        && base[2] >= bb[0][2]
+        && base[2] <= bb[1][2]
+    {
+        return Some((0.0, [0.0, 1.0, 0.0]));
+    }
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    let mut hit_normal = [0.0f32; 3];
+    for axis in 0..3 {
+        let d = dir[axis];
+        if d.abs() < 1e-8 {
+            if base[axis] < bb[0][axis] || base[axis] > bb[1][axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bb[0][axis] - base[axis]) * inv;
+            let mut t2 = (bb[1][axis] - base[axis]) * inv;
+            let mut n_sign = -1.0f32;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+                n_sign = 1.0;
+            }
+            if t1 > tmin {
+                tmin = t1;
+                hit_normal = [0.0; 3];
+                hit_normal[axis] = n_sign;
+            }
+            if t2 < tmax {
+                tmax = t2;
+            }
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, hit_normal))
+}
+
+fn wrap_uv(x: f32) -> f32 {
+    let mut r = x % 1.0;
+    if r < 0.0 {
+        r += 1.0;
+    }
+    r
+}
+
+/// LS3DF RVA 0xe780, VA 0x1000e780. PDB-evidenced static `testVisual`
+/// (mafia-re pin 113b5b6 `ls3df/I3D/i3d_collision.cpp:234-711`; LS3DF11 RVA
+/// 0xe320). Transforms the ray into visual local space (unless
+/// `VISF_WORLD_SPACE`), tests the visual AABB (early-out on distance/miss or
+/// completing directly for `COLF_BOX`), then executes Möller-Trumbore ray-
+/// triangle intersection across the visual's face groups (one-sided and
+/// two-sided paths, optional texel callback, `COLF_FIRST_HIT`,
+/// `COLF_FIRST_FACE`, scaled-edge normal computation, and `geo_cb` filtering).
+/// Returns `Ok(true)` if the visual recorded a closer/accepted hit.
+pub fn test_visual(
+    st: &mut RayState,
+    vis: &VisualCollisionMesh<'_>,
+    geo_cb: Option<&mut dyn FnMut([f32; 3], f32, usize) -> i32>,
+    mut texel_cb: Option<&mut dyn FnMut(f32, f32, f32, usize, usize) -> i32>,
+) -> Result<bool, SceneColError> {
+    if !finite3(st.base)
+        || !finite3(st.dir)
+        || !st.len2.is_finite()
+        || !st.best2.is_finite()
+        || !finite3(vis.bbox[0])
+        || !finite3(vis.bbox[1])
+        || !finite_mat(&vis.inv_matrix)
+        || !finite_mat(&vis.world_matrix)
+    {
+        return Err(SceneColError::Nonfinite);
+    }
+
+    let (base, dir) = if vis.world_space {
+        (st.base, st.dir)
+    } else {
+        (
+            transform_point(st.base, &vis.inv_matrix),
+            rotate_vec(st.dir, &vis.inv_matrix),
+        )
+    };
+
+    let Some((d, mut normal)) = line_box_intersect(base, dir, vis.bbox) else {
+        return Ok(false);
+    };
+    let mut dist2 = d * d;
+    if vis.world_space {
+        dist2 *= dot(dir, dir);
+    }
+    if st.flags & COLF_INFINITE == 0 && st.len2 < dist2 {
+        return Ok(false);
+    }
+    if st.flags & COLF_ACCEPT_ANY == 0 && st.best2 < dist2 {
+        return Ok(false);
+    }
+
+    if st.flags & COLF_BOX != 0 {
+        if let Some(cb) = geo_cb {
+            st.cb_result = cb(normal, dist2.sqrt(), vis.frame_id);
+            if st.cb_result >= COLL_IGNORE {
+                return Ok(false);
+            }
+        }
+        if st.best2 > dist2 {
+            st.best2 = dist2;
+            st.nearest = Some(vis.frame_id);
+            st.v = [0, 0, 0];
+            st.normal = if vis.world_space {
+                normal
+            } else {
+                rotate_vec(normal, &vis.world_matrix)
+            };
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let mut best_dist2 = 1e16f32;
+    let mut front = true;
+    let mut best_v = [0usize; 3];
+    let mut found_any = false;
+
+    'groups: for (fg_idx, fg) in vis.face_groups.iter().enumerate() {
+        let two_sided = !vis.is_mirror && (st.flags & COLF_TWO_SIDED != 0 || fg.two_sided);
+        for face in fg.faces {
+            let i0 = face[0] as usize;
+            let i1 = face[1] as usize;
+            let i2 = face[2] as usize;
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                vis.vertices.get(i0),
+                vis.vertices.get(i1),
+                vis.vertices.get(i2),
+            ) else {
+                continue;
+            };
+            let edge1 = sub3(v1, v0);
+            let edge2 = sub3(v2, v0);
+            let pvec = cross3(dir, edge2);
+            let det = dot(edge1, pvec);
+            let (t, u_bary, v_bary, inv_det) = if !two_sided {
+                if det < 1e-6 {
+                    continue;
+                }
+                let tvec = sub3(base, v0);
+                let u = dot(tvec, pvec);
+                if u < 0.0 || u > det {
+                    continue;
+                }
+                let qvec = cross3(tvec, edge1);
+                let v = dot(qvec, dir);
+                if v < 0.0 || u + v > det {
+                    continue;
+                }
+                let t_raw = dot(edge2, qvec);
+                if t_raw < 0.0 {
+                    continue;
+                }
+                let inv = 1.0 / det;
+                (t_raw * inv, u * inv, v * inv, inv)
+            } else {
+                if det > -1e-6 && det < 1e-6 {
+                    continue;
+                }
+                let inv = 1.0 / det;
+                let tvec = sub3(base, v0);
+                let u = dot(tvec, pvec) * inv;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let qvec = cross3(tvec, edge1);
+                let v = dot(qvec, dir) * inv;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = dot(edge2, qvec) * inv;
+                if t < 0.0 {
+                    continue;
+                }
+                (t, u, v, inv)
+            };
+
+            let hit_vec = if vis.world_space {
+                scale3(dir, t)
+            } else {
+                rotate_vec(scale3(dir, t), &vis.world_matrix)
+            };
+            let hit_dist2 = dot(hit_vec, hit_vec);
+            if st.flags & COLF_INFINITE == 0 && st.len2 < hit_dist2 {
+                continue;
+            }
+
+            if let Some(tcb) = texel_cb.as_deref_mut() {
+                if fg.needs_texel_test {
+                    let (tu, tv) = if let Some(uvs) = vis.uvs {
+                        if let (Some(&uv0), Some(&uv1), Some(&uv2)) =
+                            (uvs.get(i0), uvs.get(i1), uvs.get(i2))
+                        {
+                            let w = 1.0 - u_bary - v_bary;
+                            (
+                                wrap_uv(uv0[0] * w + uv1[0] * u_bary + uv2[0] * v_bary),
+                                wrap_uv(uv0[1] * w + uv1[1] * u_bary + uv2[1] * v_bary),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    match tcb(tu, tv, t, vis.frame_id, fg_idx) {
+                        TEXEL_TRANSPARENT => continue,
+                        TEXEL_OPAQUE if st.flags & COLF_FIRST_HIT != 0 => {
+                            st.nearest = Some(vis.frame_id);
+                            st.break_tests = true;
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                } else if st.flags & COLF_FIRST_HIT != 0 {
+                    st.nearest = Some(vis.frame_id);
+                    st.break_tests = true;
+                    return Ok(true);
+                }
+            } else if st.flags & COLF_FIRST_HIT != 0 {
+                st.nearest = Some(vis.frame_id);
+                st.break_tests = true;
+                return Ok(true);
+            }
+
+            if best_dist2 > hit_dist2 {
+                front = !(two_sided && inv_det < 0.0);
+                best_dist2 = hit_dist2;
+                let a = scale3(sub3(v2, v1), 10000.0);
+                let b = scale3(sub3(v0, v1), 10000.0);
+                normal = cross3(a, b);
+                if two_sided && inv_det < 0.0 && fg.two_sided {
+                    normal = [-normal[0], -normal[1], -normal[2]];
+                }
+                best_v = [i0, i1, i2];
+                found_any = true;
+                if st.flags & COLF_FIRST_FACE != 0 {
+                    break 'groups;
+                }
+            }
+        }
+    }
+
+    if !found_any || best_dist2 >= 1e16 {
+        return Ok(false);
+    }
+    if st.flags & COLF_INFINITE == 0 && st.len2 < best_dist2 {
+        return Ok(false);
+    }
+    if let Some(cb) = geo_cb {
+        let world_n = if vis.world_space {
+            normal
+        } else {
+            rotate_vec(normal, &vis.world_matrix)
+        };
+        st.cb_result = cb(world_n, best_dist2.sqrt(), vis.frame_id);
+        if st.cb_result >= COLL_IGNORE {
+            return Ok(false);
+        }
+    }
+    if st.best2 > best_dist2 {
+        st.best2 = if !front {
+            best_dist2 + 0.001
+        } else {
+            best_dist2
+        };
+        st.nearest = Some(vis.frame_id);
+        st.normal = normal;
+        st.v = best_v;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn sphere_point_in_triangle_or_edges(
+    pt: [f32; 3],
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    r: f32,
+    r2: f32,
+) -> Option<[f32; 3]> {
+    let mn = [
+        v0[0].min(v1[0]).min(v2[0]) - r,
+        v0[1].min(v1[1]).min(v2[1]) - r,
+        v0[2].min(v1[2]).min(v2[2]) - r,
+    ];
+    let mx = [
+        v0[0].max(v1[0]).max(v2[0]) + r,
+        v0[1].max(v1[1]).max(v2[1]) + r,
+        v0[2].max(v1[2]).max(v2[2]) + r,
+    ];
+    if pt[0] < mn[0]
+        || pt[0] > mx[0]
+        || pt[1] < mn[1]
+        || pt[1] > mx[1]
+        || pt[2] < mn[2]
+        || pt[2] > mx[2]
+    {
+        return None;
+    }
+    let e1 = sub3(v1, v0);
+    let e2 = sub3(v2, v0);
+    let d11 = dot(e1, e1);
+    let d12 = dot(e1, e2);
+    let d22 = dot(e2, e2);
+    let pw = sub3(pt, v0);
+    let d1w = dot(pw, e1);
+    let d2w = dot(pw, e2);
+    let u = d1w * d22 - d2w * d12;
+    let v = d2w * d11 - d1w * d12;
+    if u >= 0.0 && v >= 0.0 && u + v <= (d11 * d22 - d12 * d12).abs() {
+        return Some(pt);
+    }
+    for (a, b) in [(v0, v1), (v2, v1), (v0, v2)] {
+        let edge = sub3(b, a);
+        let edge_sq = dot(edge, edge);
+        if edge_sq <= 1e-12 {
+            continue;
+        }
+        let edge_len = edge_sq.sqrt();
+        let dir = scale3(edge, 1.0 / edge_len);
+        let proj = dot(dir, sub3(pt, a)).clamp(0.0, edge_len);
+        let closest = add3(a, scale3(dir, proj));
+        let delta = sub3(pt, closest);
+        if dot(delta, delta) <= r2 {
+            return Some(closest);
+        }
+    }
+    None
+}
+
+/// 3D world-space coordinate returned by [`sphere_test_visual`].
+pub type CollisionVec3 = [f32; 3];
+
 /// LS3DF RVA 0x12520, VA 0x10012520. PDB-evidenced static `sphTestVisual`
-/// (mafia-re pin 113b5b6 `ls3df/I3D/I3D.h:1681-1683`; body at
-/// `ls3df/I3D/i3d_collision.cpp:1062ff`; LS3DF11 RVA 0x12040). Explicit
-/// Unsupported STUB, same missing owners as `test_visual_unsupported`
-/// (vertex-buffer locks, mesh face groups, texel backends). The credited
-/// `sph_test_subtree` walker takes a caller-side backend instead; this
-/// symbol only pins the address and the missing-owner reason. Tier:
-/// explicit unsupported boundary, no function credit claimed.
-pub fn sphere_test_visual_unsupported() -> Result<(), SceneColError> {
-    Err(SceneColError::Unsupported(
-        "sphTestVisual needs a live C_VBuffer lock owner",
-    ))
+/// (mafia-re pin 113b5b6 `ls3df/I3D/i3d_collision.cpp:1064-1365`; LS3DF11 RVA
+/// 0x12040). Transforms the swept sphere segment `(st.base -> dest, radius)`
+/// into visual space (unless `VISF_WORLD_SPACE`), tests every triangle face
+/// for both initial-overlap (`|d0| <= r`) and swept plane arrival (`d0 > r &&
+/// d1 < r`) against the triangle interior and its three edges, runs optional
+/// `geo_cb`, and updates `st.best2`/`st.nearest`. Returns `Ok(Some(world_pt))`
+/// when a closer sphere collision point is recorded.
+pub fn sphere_test_visual(
+    st: &mut RayState,
+    dest: [f32; 3],
+    radius: f32,
+    vis: &VisualCollisionMesh<'_>,
+    geo_cb: Option<&mut dyn FnMut([f32; 3], f32, usize) -> i32>,
+) -> Result<Option<CollisionVec3>, SceneColError> {
+    if !finite3(st.base)
+        || !finite3(dest)
+        || !radius.is_finite()
+        || radius < 0.0
+        || !st.best2.is_finite()
+        || !finite_mat(&vis.inv_matrix)
+        || !finite_mat(&vis.world_matrix)
+    {
+        return Err(SceneColError::Nonfinite);
+    }
+
+    let (lb, ld, r) = if vis.world_space {
+        (st.base, dest, radius)
+    } else {
+        let row0 = [
+            vis.inv_matrix[0][0],
+            vis.inv_matrix[0][1],
+            vis.inv_matrix[0][2],
+        ];
+        let u_scale = dot(row0, row0).sqrt();
+        if !u_scale.is_finite() || u_scale <= 1e-6 {
+            return Err(SceneColError::Nonfinite);
+        }
+        (
+            transform_point(st.base, &vis.inv_matrix),
+            transform_point(dest, &vis.inv_matrix),
+            radius / u_scale,
+        )
+    };
+    let r2 = r * r;
+
+    let mut best = 1e16f32;
+    let mut kol_bod = [0.0f32; 3];
+
+    'groups: for fg in vis.face_groups {
+        for face in fg.faces {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                vis.vertices.get(face[0] as usize),
+                vis.vertices.get(face[1] as usize),
+                vis.vertices.get(face[2] as usize),
+            ) else {
+                continue;
+            };
+            let n_raw = cross3(sub3(v2, v1), sub3(v0, v1));
+            let n_len2 = dot(n_raw, n_raw);
+            if n_len2 <= 1e-12 {
+                continue;
+            }
+            let n = scale3(n_raw, 1.0 / n_len2.sqrt());
+            let d0 = dot(sub3(lb, v0), n);
+            let d1 = dot(sub3(ld, v0), n);
+
+            if d0.abs() <= r {
+                let p = sub3(lb, scale3(n, d0));
+                if let Some(hit) = sphere_point_in_triangle_or_edges(p, v0, v1, v2, r, r2) {
+                    best = 0.0;
+                    kol_bod = hit;
+                    if st.flags & COLF_FIRST_FACE != 0 {
+                        break 'groups;
+                    }
+                }
+            }
+            if d0 > r && d1 < r {
+                let denom = d0 - d1;
+                if denom > 1e-12 {
+                    let t = (d0 - r) / denom;
+                    let p = add3(scale3(lb, 1.0 - t), scale3(ld, t));
+                    let q = sub3(p, scale3(n, r));
+                    if let Some(hit) = sphere_point_in_triangle_or_edges(q, v0, v1, v2, r, r2) {
+                        if best > t {
+                            best = t;
+                            kol_bod = hit;
+                            if st.flags & COLF_FIRST_FACE != 0 {
+                                break 'groups;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best >= 1e16 {
+        return Ok(None);
+    }
+    if !vis.world_space {
+        kol_bod = transform_point(kol_bod, &vis.world_matrix);
+    }
+    let delta = sub3(kol_bod, st.base);
+    let d2 = dot(delta, delta);
+    if let Some(cb) = geo_cb {
+        st.cb_result = cb([0.0, 0.0, 0.0], d2.sqrt(), vis.frame_id);
+        if st.cb_result >= COLL_IGNORE {
+            return Ok(None);
+        }
+    }
+    if st.best2 > d2 {
+        st.best2 = d2;
+        st.nearest = Some(vis.frame_id);
+        return Ok(Some(kol_bod));
+    }
+    Ok(None)
 }
 
 /// C1 testSubtree (:761-798, 1031B/294insn/44BB). Order: pWSubTree → ON/
@@ -1305,25 +1807,169 @@ mod collision_scene_tests {
         }
     }
     #[test]
-    fn test_visual_0xe780_is_explicitly_unsupported() {
-        // Verified RVA 0xe780 / VA 0x1000e780 (PDB testVisual): no live
-        // vertex-buffer lock owner on this host.
+    fn test_visual_0xe780_intersects_triangles_boxes_two_sided_and_texels() {
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Clockwise (left-handed D3D) front-facing triangle at z = 5 facing -Z (det = +16 > 0).
+        let verts = [[-2.0, -2.0, 5.0], [2.0, -2.0, 5.0], [0.0, 2.0, 5.0]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        let faces = [[0u16, 2, 1]];
+        let fg = [VisualFaceGroup {
+            faces: &faces,
+            two_sided: false,
+            needs_texel_test: true,
+        }];
+        let mesh = VisualCollisionMesh {
+            frame_id: 42,
+            world_space: true,
+            is_mirror: false,
+            bbox: [[-2.0, -2.0, 4.9], [2.0, 2.0, 5.1]],
+            inv_matrix: id,
+            world_matrix: id,
+            vertices: &verts,
+            uvs: Some(&uvs),
+            face_groups: &fg,
+        };
+        let mut st = RayState {
+            base: [0.0, 0.0, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            len: 10.0,
+            len2: 100.0,
+            flags: 0,
+            best2: 1e16,
+            nearest: None,
+            break_tests: false,
+            cb_result: COLL_ACCEPT,
+            normal: [0.0; 3],
+            v: [0; 3],
+        };
+        assert!(test_visual(&mut st, &mesh, None, None).unwrap());
+        assert_eq!(st.nearest, Some(42));
+        assert!((st.best2 - 25.0).abs() < 1e-4);
+        assert_eq!(st.v, [0, 2, 1]);
+
+        // Transparent texel callback skips the hit.
+        let mut st_trans = RayState {
+            best2: 1e16,
+            nearest: None,
+            ..st.clone()
+        };
+        let mut tcb = |_u: f32, _v: f32, _t: f32, _id: usize, _fg: usize| TEXEL_TRANSPARENT;
+        assert!(!test_visual(&mut st_trans, &mesh, None, Some(&mut tcb)).unwrap());
+        assert_eq!(st_trans.nearest, None);
+
+        // COLF_BOX hits the AABB directly at z = 4.9.
+        let mut st_box = RayState {
+            flags: COLF_BOX,
+            best2: 1e16,
+            nearest: None,
+            ..st.clone()
+        };
+        assert!(test_visual(&mut st_box, &mesh, None, None).unwrap());
+        assert!((st_box.best2 - 4.9 * 4.9).abs() < 1e-3);
+
+        // One-sided ray from behind (z=10 along -Z) misses; COLF_TWO_SIDED hits with +0.001 tie-break.
+        let mut st_back = RayState {
+            base: [0.0, 0.0, 10.0],
+            dir: [0.0, 0.0, -1.0],
+            best2: 1e16,
+            nearest: None,
+            flags: 0,
+            ..st.clone()
+        };
+        assert!(!test_visual(&mut st_back, &mesh, None, None).unwrap());
+        st_back.flags = COLF_TWO_SIDED;
+        assert!(test_visual(&mut st_back, &mesh, None, None).unwrap());
+        assert!((st_back.best2 - 25.001).abs() < 1e-3);
+
+        // Non-finite ray returns Err(Nonfinite).
+        st.base[0] = f32::NAN;
         assert_eq!(
-            test_visual_unsupported(),
-            Err(SceneColError::Unsupported(
-                "testVisual needs a live C_VBuffer lock owner"
-            ))
+            test_visual(&mut st, &mesh, None, None),
+            Err(SceneColError::Nonfinite)
         );
     }
+
     #[test]
-    fn sphere_test_visual_0x12520_is_explicitly_unsupported() {
-        // Verified RVA 0x12520 / VA 0x10012520 (PDB sphTestVisual): same
-        // missing owners as the ray half.
+    fn sphere_test_visual_0x12520_detects_swept_and_overlapping_triangle_hits() {
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Horizontal floor triangle at y = 0 with +Y normal: (v2-v1)x(v0-v1) = (0, +16, 0).
+        let verts = [[-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [0.0, 0.0, 2.0]];
+        let faces = [[0u16, 2, 1]];
+        let fg = [VisualFaceGroup {
+            faces: &faces,
+            two_sided: false,
+            needs_texel_test: false,
+        }];
+        let mesh = VisualCollisionMesh {
+            frame_id: 99,
+            world_space: true,
+            is_mirror: false,
+            bbox: [[-2.0, 0.0, -2.0], [2.0, 0.0, 2.0]],
+            inv_matrix: id,
+            world_matrix: id,
+            vertices: &verts,
+            uvs: None,
+            face_groups: &fg,
+        };
+        let mut st = RayState {
+            base: [0.0, 3.0, 0.0],
+            dir: [0.0, -1.0, 0.0],
+            len: 5.0,
+            len2: 25.0,
+            flags: 0,
+            best2: 1e16,
+            nearest: None,
+            break_tests: false,
+            cb_result: COLL_ACCEPT,
+            normal: [0.0; 3],
+            v: [0; 3],
+        };
+        // Swept sphere radius 1.0 from y=3 to y=-2 contacts plane y=0 at (0, 0, 0).
+        let hit = sphere_test_visual(&mut st, [0.0, -2.0, 0.0], 1.0, &mesh, None)
+            .unwrap()
+            .expect("swept sphere should hit triangle");
+        assert_eq!(st.nearest, Some(99));
+        assert!(hit[0].abs() < 1e-4 && hit[1].abs() < 1e-4 && hit[2].abs() < 1e-4);
+        assert!((st.best2 - 9.0).abs() < 1e-4);
+
+        // Already overlapping at start (y = 0.5, radius = 1.0)
+        let mut st_start = RayState {
+            base: [0.0, 0.5, 0.0],
+            best2: 1e16,
+            nearest: None,
+            ..st.clone()
+        };
+        let hit2 = sphere_test_visual(&mut st_start, [0.0, 0.5, 0.0], 1.0, &mesh, None)
+            .unwrap()
+            .expect("overlapping sphere should hit");
+        assert!(hit2[1].abs() < 1e-4);
+
+        // Sphere far off to the side misses cleanly
+        let mut st_miss = RayState {
+            base: [20.0, 3.0, 0.0],
+            best2: 1e16,
+            nearest: None,
+            ..st.clone()
+        };
         assert_eq!(
-            sphere_test_visual_unsupported(),
-            Err(SceneColError::Unsupported(
-                "sphTestVisual needs a live C_VBuffer lock owner"
-            ))
+            sphere_test_visual(&mut st_miss, [20.0, -2.0, 0.0], 1.0, &mesh, None).unwrap(),
+            None
+        );
+
+        // Negative radius or NaN returns Err(Nonfinite)
+        assert_eq!(
+            sphere_test_visual(&mut st_miss, [0.0, -2.0, 0.0], -1.0, &mesh, None),
+            Err(SceneColError::Nonfinite)
         );
     }
 }

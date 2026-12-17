@@ -538,13 +538,199 @@ pub fn render_scene(
     I3D_OK
 }
 
+/// Native landscape constants (`I3d_landscape.h:11-13`, `I3d_landscape.cpp:24`).
+pub const LAND_MAP_SIZE: usize = 1024;
+pub const LAND_PATCH_SIZE: usize = 64;
+pub const LAND_DETAIL_REPEAT: usize = 40;
+const LAND_RECURS_MAX_DEPTH: usize = 32;
+
+/// One node in a ROAM binary triangle tree (`TriTreeNode`, `I3d_landscape.h:20`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LandTriNode {
+    pub left_child: Option<usize>,
+    pub right_child: Option<usize>,
+}
+
+/// Packed landscape vertex emitted by `I3D_landpatch::RecursRender` (`LVERTEX2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LandVertex {
+    pub pos: [f32; 3],
+    pub color: u32,
+    pub uv: [f32; 2],
+    pub uv2: [f32; 2],
+}
+
+/// Inputs to [`landpatch_render`] (`I3D_landpatch::Render`, RVA `0x1fac0`).
+#[derive(Clone, Copy, Debug)]
+pub struct LandpatchRenderInput<'a> {
+    pub base_left: usize,
+    pub base_right: usize,
+    pub nodes: &'a [LandTriNode],
+    pub height_map: &'a [u8],
+    pub height_stride: usize,
+    pub patch_size: usize,
+    pub world_matrix: [f32; 16],
+    pub texture_id: Option<u32>,
+}
+
+/// Device backend boundary for `I3D_landpatch::Render` (`gLandVB`, `IGraph`, `IDirect3DDevice8`).
+pub trait LandpatchRenderBackend {
+    /// Lock the shared landscape vertex buffer; returns vertex capacity on success.
+    fn lock_vb(&mut self) -> Result<usize, i32>;
+    /// Diagnostic emitted on lock failure (`dbgPrintf("nepodaril se LOCK !")`).
+    fn report_lock_failure(&mut self);
+    fn push_vertex(&mut self, vertex: LandVertex);
+    fn unlock_vb(&mut self);
+    fn set_world_matrix(&mut self, matrix: &[f32; 16]);
+    fn set_texture(&mut self, stage: u32, texture: Option<u32>);
+    fn draw_triangle_list(&mut self, start_vertex: u32, primitive_count: u32);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn landpatch_recurs_render(
+    patch: &LandpatchRenderInput<'_>,
+    node_idx: usize,
+    left_x: usize,
+    left_y: usize,
+    right_x: usize,
+    right_y: usize,
+    apex_x: usize,
+    apex_y: usize,
+    tex_scale: f32,
+    depth: usize,
+    max_verts: usize,
+    verts_written: &mut usize,
+    backend: &mut impl LandpatchRenderBackend,
+) {
+    if verts_written.saturating_add(3) > max_verts {
+        return;
+    }
+    let Some(node) = patch.nodes.get(node_idx) else {
+        return;
+    };
+    if let (Some(lc), Some(rc)) = (node.left_child, node.right_child) {
+        if depth < LAND_RECURS_MAX_DEPTH {
+            let center_x = (left_x / 2) + (right_x / 2) + ((left_x & right_x) & 1);
+            let center_y = (left_y / 2) + (right_y / 2) + ((left_y & right_y) & 1);
+            landpatch_recurs_render(
+                patch,
+                lc,
+                apex_x,
+                apex_y,
+                left_x,
+                left_y,
+                center_x,
+                center_y,
+                tex_scale,
+                depth + 1,
+                max_verts,
+                verts_written,
+                backend,
+            );
+            landpatch_recurs_render(
+                patch,
+                rc,
+                right_x,
+                right_y,
+                apex_x,
+                apex_y,
+                center_x,
+                center_y,
+                tex_scale,
+                depth + 1,
+                max_verts,
+                verts_written,
+                backend,
+            );
+            return;
+        }
+    }
+    let sample = |x: usize, y: usize| -> f32 {
+        y.checked_mul(patch.height_stride)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|idx| patch.height_map.get(idx).copied())
+            .map(f32::from)
+            .unwrap_or(0.0)
+    };
+    let make_vertex = |x: usize, y: usize| -> LandVertex {
+        let xf = x as f32;
+        let yf = y as f32;
+        let detail_x = (x.saturating_mul(LAND_DETAIL_REPEAT)) as f32;
+        let detail_y = (y.saturating_mul(LAND_DETAIL_REPEAT)) as f32;
+        LandVertex {
+            pos: [xf, sample(x, y), yf],
+            color: 0xffff_ffff,
+            uv: [xf * tex_scale, yf * tex_scale],
+            uv2: [detail_x * tex_scale, detail_y * tex_scale],
+        }
+    };
+    backend.push_vertex(make_vertex(left_x, left_y));
+    backend.push_vertex(make_vertex(right_x, right_y));
+    backend.push_vertex(make_vertex(apex_x, apex_y));
+    *verts_written += 3;
+}
+
 /// LS3DF RVA 0x1fac0, VA 0x1001fac0. `I3D_landpatch::Render` (mafia-re pin
-/// 113b5b6 `ls3df/I3D/visuals/I3d_landscape.cpp:308`; LS3DF11 RVA 0x1f5e0).
-/// Explicit unsupported boundary: locks `gLandVB`, recurses both base trees,
-/// unlocks, then pushes the world matrix and texture and issues the
-/// `DrawPrimitive` call. Needs the D3D vertex-buffer/texture device owners;
-/// none has a host carrier, so the host executes nothing.
-pub fn landpatch_render_stub() {}
+/// 113b5b6 `ls3df/I3D/visuals/I3d_landscape.cpp:302-313`; LS3DF11 RVA 0x1f5e0).
+/// Resets the shared vertex count, locks `gLandVB` (reporting lock failure on
+/// error without writing to an unlocked buffer), recursively emits leaf
+/// triangles for `m_BaseLeft` and `m_BaseRight`, unlocks `gLandVB`, binds the
+/// world matrix and stage-0 texture, and issues `DrawPrimitive(TRIANGLELIST,
+/// 0, num_verts / 3)`. Returns the submitted triangle count.
+pub fn landpatch_render(
+    patch: &LandpatchRenderInput<'_>,
+    backend: &mut impl LandpatchRenderBackend,
+) -> u32 {
+    if patch.patch_size == 0 || patch.height_stride == 0 {
+        return 0;
+    }
+    let max_verts = match backend.lock_vb() {
+        Ok(cap) => cap,
+        Err(_) => {
+            backend.report_lock_failure();
+            return 0;
+        }
+    };
+    let ps = patch.patch_size;
+    let tex_scale = 1.0f32 / (ps as f32);
+    let mut verts_written = 0usize;
+    landpatch_recurs_render(
+        patch,
+        patch.base_left,
+        0,
+        ps,
+        ps,
+        0,
+        0,
+        0,
+        tex_scale,
+        0,
+        max_verts,
+        &mut verts_written,
+        backend,
+    );
+    landpatch_recurs_render(
+        patch,
+        patch.base_right,
+        ps,
+        0,
+        0,
+        ps,
+        ps,
+        ps,
+        tex_scale,
+        0,
+        max_verts,
+        &mut verts_written,
+        backend,
+    );
+    backend.unlock_vb();
+    backend.set_world_matrix(&patch.world_matrix);
+    backend.set_texture(0, patch.texture_id);
+    let prim_count = (verts_written / 3) as u32;
+    backend.draw_triangle_list(0, prim_count);
+    prim_count
+}
 
 #[cfg(test)]
 mod tests {
@@ -583,10 +769,123 @@ mod tests {
     }
 
     #[test]
-    fn landpatch_render_0x1fac0_executes_no_host_device_call() {
-        // Explicit unsupported boundary: the D3D vertex-buffer/texture pass
-        // has no host carrier, so the stub performs no observable work.
-        landpatch_render_stub();
+    fn landpatch_render_0x1fac0_locks_tessellates_and_submits_in_native_order() {
+        #[derive(Default)]
+        struct MockLandBackend {
+            events: Vec<&'static str>,
+            verts: Vec<LandVertex>,
+            world: Option<[f32; 16]>,
+            texture: Option<(u32, Option<u32>)>,
+            draw: Option<(u32, u32)>,
+            lock_err: Option<i32>,
+            cap: usize,
+        }
+        impl LandpatchRenderBackend for MockLandBackend {
+            fn lock_vb(&mut self) -> Result<usize, i32> {
+                self.events.push("lock");
+                match self.lock_err {
+                    Some(e) => Err(e),
+                    None => Ok(self.cap),
+                }
+            }
+            fn report_lock_failure(&mut self) {
+                self.events.push("lock_fail");
+            }
+            fn push_vertex(&mut self, vertex: LandVertex) {
+                self.verts.push(vertex);
+            }
+            fn unlock_vb(&mut self) {
+                self.events.push("unlock");
+            }
+            fn set_world_matrix(&mut self, matrix: &[f32; 16]) {
+                self.events.push("world");
+                self.world = Some(*matrix);
+            }
+            fn set_texture(&mut self, stage: u32, texture: Option<u32>) {
+                self.events.push("texture");
+                self.texture = Some((stage, texture));
+            }
+            fn draw_triangle_list(&mut self, start_vertex: u32, primitive_count: u32) {
+                self.events.push("draw");
+                self.draw = Some((start_vertex, primitive_count));
+            }
+        }
+
+        // 4x4 patch (5x5 height grid): base_left split once into 2 leaves, base_right unsplit (1 leaf) => 3 tris / 9 verts.
+        let ps = 4usize;
+        let stride = 5usize;
+        let mut hmap = vec![10u8; stride * stride];
+        hmap[ps * stride] = 20; // (0, 4)
+        hmap[ps] = 30; // (4, 0)
+        hmap[0] = 40; // (0, 0)
+        hmap[2 * stride + 2] = 55; // center (2, 2)
+        hmap[ps * stride + ps] = 60; // (4, 4)
+
+        let nodes = [
+            LandTriNode {
+                left_child: Some(2),
+                right_child: Some(3),
+            }, // 0: base_left
+            LandTriNode::default(), // 1: base_right
+            LandTriNode::default(), // 2: base_left.left
+            LandTriNode::default(), // 3: base_left.right
+        ];
+        let mut world = [0.0f32; 16];
+        world[0] = 1.0;
+        world[5] = 1.0;
+        world[10] = 1.0;
+        world[15] = 1.0;
+        let input = LandpatchRenderInput {
+            base_left: 0,
+            base_right: 1,
+            nodes: &nodes,
+            height_map: &hmap,
+            height_stride: stride,
+            patch_size: ps,
+            world_matrix: world,
+            texture_id: Some(7),
+        };
+        let mut backend = MockLandBackend {
+            cap: 30_000,
+            ..Default::default()
+        };
+        let tris = landpatch_render(&input, &mut backend);
+        assert_eq!(tris, 3);
+        assert_eq!(backend.verts.len(), 9);
+        assert_eq!(
+            backend.events,
+            vec!["lock", "unlock", "world", "texture", "draw"]
+        );
+        assert_eq!(backend.world, Some(world));
+        assert_eq!(backend.texture, Some((0, Some(7))));
+        assert_eq!(backend.draw, Some((0, 3)));
+        // First leaf of base_left: apex=(0,0), left=(0,4), center=(2,2)
+        assert_eq!(backend.verts[0].pos, [0.0, 40.0, 0.0]);
+        assert_eq!(backend.verts[1].pos, [0.0, 20.0, 4.0]);
+        assert_eq!(backend.verts[2].pos, [2.0, 55.0, 2.0]);
+        assert_eq!(backend.verts[2].uv, [0.5, 0.5]);
+        assert_eq!(backend.verts[2].uv2, [20.0, 20.0]);
+        assert_eq!(backend.verts[2].color, 0xffff_ffff);
+
+        // Lock failure reports diagnostic and skips vertex emission / draw.
+        let mut failing = MockLandBackend {
+            lock_err: Some(-1),
+            cap: 30_000,
+            ..Default::default()
+        };
+        assert_eq!(landpatch_render(&input, &mut failing), 0);
+        assert_eq!(failing.events, vec!["lock", "lock_fail"]);
+        assert!(failing.verts.is_empty());
+
+        // Zero patch_size returns safely without division by zero.
+        let mut zero_patch = input;
+        zero_patch.patch_size = 0;
+        let mut empty_b = MockLandBackend {
+            cap: 30_000,
+            ..Default::default()
+        };
+        assert_eq!(landpatch_render(&zero_patch, &mut empty_b), 0);
+        assert!(empty_b.events.is_empty());
     }
 
     struct VisualLog {

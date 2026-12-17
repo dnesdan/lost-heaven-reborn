@@ -608,9 +608,11 @@ class RewriteProgressTests(unittest.TestCase):
         # 15 C_traffic_generator, 5 C_don_ocas, 1 C_pumper::ScriptCanPump) in M12,
         # plus -129 stubs graduated to real ports (35 C_Vehicle/C_car, 39 C_game,
         # 12 C_ai_driver, 7 C_airplane, 4 C_car_ex, 3 C_rail_generator, 3 C_turnout,
-        # 2 C_door, 11 Menu, 5 C_player, 4 IShow, 2 C_Vehicle engine, 2 Police) in M13.
-        self.assertEqual(game["stubs"], 80)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 80,
+        # 2 C_door, 11 Menu, 5 C_player, 4 IShow, 2 C_Vehicle engine, 2 Police) in M13,
+        # plus -51 stubs graduated to real ports (29 C_human Batch 1, 8 actor_world,
+        # 5 C_traffic_generator/C_game, 5 C_program, 4 single-stub modules) in M14.
+        self.assertEqual(game["stubs"], 29)
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 29,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")
@@ -794,8 +796,12 @@ class RewriteProgressTests(unittest.TestCase):
         # 11 working-name uncredited; marker-only, tests green).
         # emitor Duplicate 0x3f6b0 stub replaced by the arena port (contract;
         # same overlay count, one stub fewer; pin tests frame_emitor 28).
-        self.assertEqual(ls3df["stubs"], 32)
-        self.assertEqual(ls3df["ported"], 145 + 887 - 32)
+        # M14 graduated all remaining 32 LS3DF.dll stubs (11 I3D_driver::Draw*,
+        # 5 particle emitor/elements, 2 shadow_pass, 4 projector_pass,
+        # 2 scene_visibility, 2 collision_scene, frame_sound, scene_ownership,
+        # frame_area, update_sound, landpatch_render, set_device_texture) -> 0 stubs.
+        self.assertEqual(ls3df["stubs"], 0)
+        self.assertEqual(ls3df["ported"], 145 + 887)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):
@@ -855,23 +861,24 @@ class RewriteProgressTests(unittest.TestCase):
         libraries, ports = script.load_ledger()
         overlay = script.load_overlay()
         by_sha = script.ledger_ports_by_binary(ports)
-        # A required flag (bare Err body) without STUB evidence, and a real
-        # body without STUB evidence: neither flag may be flipped.
-        stub = next(i for i, e in enumerate(overlay["functions"])
-                    if e.get("stub") and "STUB" not in e["evidence"]
-                    and not script.STUB_NAME_RE.search(e["symbol"]))
+        # Neither a remaining stub's flag nor a real port's flag may be flipped.
+        stub = next((i for i, e in enumerate(overlay["functions"]) if e.get("stub")), None)
         real = next(i for i, e in enumerate(overlay["functions"])
                     if not e.get("stub") and not e.get("construction_covered")
                     and "STUB" not in e["evidence"])
-        for index, flag in ((stub, False), (real, True)):
+        cases = [(real, True)]
+        if stub is not None:
+            cases.insert(0, (stub, False))
+        for index, flag in cases:
             bad = json.loads(json.dumps(overlay))
             bad["functions"] = [bad["functions"][index]]
             bad["functions"][0]["stub"] = flag
             with self.assertRaisesRegex(ValueError, "stub flag mismatch"):
                 script.validate_overlay(bad, libraries, by_sha)
-        cards = script.aggregate(libraries, ports, {"functions": [overlay["functions"][stub]]})
-        card = next(c for c in cards if c["name"] == overlay["functions"][stub]["binary"])
-        self.assertEqual(card["stubs"], 1)
+        if stub is not None:
+            cards = script.aggregate(libraries, ports, {"functions": [overlay["functions"][stub]]})
+            card = next(c for c in cards if c["name"] == overlay["functions"][stub]["binary"])
+            self.assertEqual(card["stubs"], 1)
 
     def test_rw_data_card_counts_own_functions_without_crt(self):
         script = load_script()

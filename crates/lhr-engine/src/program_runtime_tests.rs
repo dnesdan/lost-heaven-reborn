@@ -1881,23 +1881,72 @@ fn detector_create_and_erase_colls_latch_around_unavailable_collisions() {
     );
 }
 #[test]
-fn detector_waitforuse_reaches_unavailable_use_object() {
-    // WAITFORUSE always arms a new use object, so with no using-object owner
-    // it refuses loudly and stays on the command.
+fn detector_waitforuse_parks_and_advances_when_triggered() {
+    // With a live game clock owner (`Memory`), WAITFORUSE emits
+    // `DetectorWaitForUse`, parks the detector in ACTSTATE_INACTIVE on PC 0,
+    // and clears continuation so command blocks yield cleanly.
     let mut memory = Memory::default();
-    let mut p = program(b"detector_waitforuse 4, 0", &mut memory);
-    p.set_detector_vtable();
-    p.set_owner(Some(ActorReferenceId::from_existing(7)))
-        .unwrap();
-    p.init_fresh_runtime(&mut memory).unwrap();
-    let error = p
-        .call_owned_process(5, &mut DispatchBudget::new(8).unwrap(), &mut memory)
-        .unwrap_err();
-    assert_eq!(
-        error,
-        RuntimeError::Lookup(LookupError::UnsupportedWorldBackend)
+    let owner = ActorReferenceId::from_existing(7);
+    let mut p = program(
+        b"commandblock 1\ndetector_waitforuse 4, 0\nend\ncommandblock 0",
+        &mut memory,
     );
-    assert_eq!(p.runtime().unwrap().fields.program_counter(), 0);
+    p.set_detector_vtable();
+    p.set_owner(Some(owner)).unwrap();
+    p.init_fresh_runtime(&mut memory).unwrap();
+    p.call_owned_process(5, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
+    assert!(!p.runtime().unwrap().fields.continuation());
+    assert_eq!(memory.entity_world.act_states.get(&owner), Some(&1));
+    assert!(memory.events.iter().any(|(effect, ..)| {
+        *effect
+            == RuntimeEffect::DetectorWaitForUse {
+                actor: owner,
+                action: 4,
+                in_sector: true,
+            }
+    }));
+
+    // When a backend consumes a use trigger (advancing PC in `effect`),
+    // WAITFORUSE advances cleanly via DetectorNext to the next instruction.
+    struct TriggerBackend {
+        clock: crate::game_housekeeping::GameClock,
+        world: FakeEntityWorld,
+        triggered: bool,
+    }
+    impl RuntimeBackend for TriggerBackend {
+        fn game_clock(&self) -> Option<crate::game_housekeeping::GameClockSource> {
+            Some(self.clock.reader())
+        }
+        fn effect(
+            &mut self,
+            mut fields: RuntimeView<'_>,
+            effect: RuntimeEffect,
+            _: Option<&ScalarParameter>,
+        ) -> Result<(), String> {
+            if let RuntimeEffect::DetectorWaitForUse { .. } = effect {
+                if self.triggered {
+                    self.triggered = false;
+                    fields.set_program_counter(fields.program_counter() + 1);
+                }
+            }
+            Ok(())
+        }
+        fn lookup_world(&mut self) -> Result<&mut dyn LookupWorldBackend, LookupError> {
+            Ok(&mut self.world)
+        }
+    }
+    let mut trigger = TriggerBackend {
+        clock: crate::game_housekeeping::GameClock::default(),
+        world: FakeEntityWorld::default(),
+        triggered: true,
+    };
+    p.call_owned_process(7, &mut DispatchBudget::new(8).unwrap(), &mut trigger)
+        .unwrap();
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 2);
+    assert_eq!(p.runtime().unwrap().fields.command_time, 7);
+    p.discard_runtime_host().unwrap();
 }
 #[test]
 fn event_use_cb_toggles_top_flag_and_needs_stack() {
@@ -4812,6 +4861,81 @@ fn police_queries_math_compare_null_score_and_hud_opcodes_execute_faithfully() {
         float_register: 3,
     }));
     p3.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn human_set8slot_emits_effect_for_human_and_skips_non_human() {
+    let mut memory = Memory::default();
+    let human = ActorReferenceId::from_existing(51);
+    let non_human = ActorReferenceId::from_existing(52);
+    memory.entity_world.human_cars.insert(human, None);
+    memory.entity_world.non_humans.insert(non_human);
+
+    let source = b"commandblock 1\nhuman_set8slot 0, 1\nhuman_set8slot 0, 0\nhuman_set8slot 1, 1\nhuman_set8slot 9, 1\nhuman_holster 0\nhuman_holster 1\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    p.init_fresh_runtime(&mut memory).unwrap();
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(human),
+                RuntimeReferenceSlot::Reference(non_human),
+            ]
+            .into_boxed_slice(),
+        );
+    }
+    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap();
+    let slot_effects: Vec<RuntimeEffect> = memory
+        .events
+        .iter()
+        .map(|e| e.0)
+        .filter(|e| {
+            matches!(
+                e,
+                RuntimeEffect::HumanSet8Slot { .. } | RuntimeEffect::HumanHolster(_)
+            )
+        })
+        .collect();
+    assert_eq!(
+        slot_effects,
+        vec![
+            RuntimeEffect::HumanSet8Slot {
+                human: 51,
+                enabled: true,
+            },
+            RuntimeEffect::HumanSet8Slot {
+                human: 51,
+                enabled: false,
+            },
+            RuntimeEffect::HumanHolster(51),
+        ]
+    );
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn getmissionnumber_and_frm_setpos_emit_exact_effects() {
+    let mut memory = Memory::default();
+    let frame = FrameReferenceId::from_existing(77);
+    let source = b"commandblock 1\ndim_flt 4\ngetmissionnumber 0\nlet flt[1] = 10.5\nlet flt[2] = 2.0\nlet flt[3] = -3.25\nfrm_setpos 0, 1\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    p.init_fresh_runtime(&mut memory).unwrap();
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.frame_count = 1;
+        fields.frames = Some(vec![RuntimeReferenceSlot::Reference(frame)].into_boxed_slice());
+    }
+    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap();
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::GetMissionNumber(0)));
+    assert!(effects.contains(&RuntimeEffect::FrameSetPos {
+        frame,
+        pos_bits: [10.5f32.to_bits(), 2.0f32.to_bits(), (-3.25f32).to_bits()],
+    }));
+    p.discard_runtime_host().unwrap();
 }
 
 #[path = "program_flow_register_guards_tests.rs"]

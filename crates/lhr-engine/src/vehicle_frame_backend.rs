@@ -2007,6 +2007,560 @@ impl<B: VehicleSourceParametersBackend + VehicleComponentTailBackend> VehicleSou
     }
 }
 
+/// Native `I3D_sound` flag bits (`I3d_sound.h:18-31`).
+pub const SOUNDF_POS: u32 = 0x1;
+pub const SOUNDF_DIR: u32 = 0x2;
+pub const SOUNDF_RANGE: u32 = 0x4;
+pub const SOUNDF_VOLUME: u32 = 0x8;
+pub const SOUNDF_OUTVOL: u32 = 0x10;
+pub const SOUNDF_FREQUENCY: u32 = 0x20;
+pub const SOUNDF_CONE: u32 = 0x40;
+pub const SOUNDF_SCALE: u32 = 0x80;
+pub const SOUNDF_TYPE: u32 = 0x100;
+pub const SOUNDF_CAMERA_SECTOR: u32 = 0x200;
+pub const SOUNDF_FADE_IN: u32 = 0x400;
+pub const SOUNDF_FADE_OUT: u32 = 0x800;
+pub const SOUNDF_PLAY: u32 = 0x1000;
+pub const SOUNDF_VELOCITY: u32 = 0x2000;
+
+/// Native `I3D_sound` playback state enum (`I3d_sound.h:34-40`).
+pub const SOUNDSTATE_STOP: u8 = 1;
+pub const SOUNDSTATE_PLAY: u8 = 2;
+pub const SOUNDSTATE_PAUSE: u8 = 3;
+pub const SOUNDSTATE_RESUME: u8 = 4;
+pub const SOUNDSTATE_NOCAMERA: u8 = 5;
+
+/// Native `ISND_*` open/play flags used by `m_UpdateSound`.
+pub const ISND_3DBUFFER: u32 = 0x4;
+pub const ISND_NOREWIND: u32 = 0x200;
+
+const SOUND_MRG_ZERO: f32 = 1.0e-5;
+
+/// Native `I3D_SOUNDTYPE` (`I3d_sound.h:7-12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundUpdateType {
+    Null = 0,
+    Point = 1,
+    Spot = 2,
+    Ambient = 3,
+}
+
+/// Active sector sound-blend snapshot for `m_UpdateSound`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundFadeSectorState {
+    pub fade_in: bool,
+    pub sound_blend: f32,
+}
+
+/// Mutable state of an `I3D_sound` updated by [`update_sound`] (RVA `0x58540`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundUpdateState {
+    pub frame_on: bool,
+    pub has_voice: bool,
+    pub snd_flags: u32,
+    pub state: u8,
+    pub snd_type: SoundUpdateType,
+    pub open_flags: u32,
+    pub priority: u32,
+    pub pause_pos: u32,
+    pub world_scale: f32,
+    pub world_pos: [f32; 3],
+    pub world_dir: [f32; 3],
+    pub velocity: [f32; 3],
+    pub range_n: f32,
+    pub range_f: f32,
+    pub range_mid: f32,
+    pub range_mid_vol: f32,
+    pub scaled_range_n: f32,
+    pub scaled_range_f: f32,
+    pub scaled_range_f_2: f32,
+    pub scaled_range_mid: f32,
+    pub volume: f32,
+    pub volume_out: f32,
+    pub virtual_volume: f32,
+    pub frequency: f32,
+    pub cos_cone_in: f32,
+    pub cos_cone_out: f32,
+    pub fade_sector: Option<SoundFadeSectorState>,
+    pub fade: f32,
+    pub fade_time: u32,
+    pub fade_length: u32,
+    pub sector_count: usize,
+    pub area_count: usize,
+}
+
+/// Device/voice/clock callbacks invoked by [`update_sound`] (`I3D_sound::m_UpdateSound`).
+pub trait SoundUpdateBackend {
+    fn set_on(&mut self, state: &mut SoundUpdateState, on: bool);
+    fn set_3d_mode(&mut self, enabled: bool);
+    fn is_playing(&self, state: &SoundUpdateState) -> bool;
+    fn pause(&mut self, state: &mut SoundUpdateState);
+    fn set_volume(&mut self, volume: f32);
+    fn set_frequency(&mut self, frequency: f32);
+    fn set_pos(&mut self, pos: [f32; 3]);
+    fn set_dir(&mut self, dir: [f32; 3]);
+    fn set_velocity(&mut self, velocity: [f32; 3]);
+    fn play(&mut self, flags: u32, priority: u32);
+    fn now_ms(&self) -> u32;
+}
+
+fn sound_range_volume(state: &SoundUpdateState, dist: f32) -> f32 {
+    if dist <= state.scaled_range_n {
+        return 1.0;
+    }
+    if dist <= state.scaled_range_mid {
+        let span = state.scaled_range_mid - state.scaled_range_n;
+        if span.abs() <= SOUND_MRG_ZERO {
+            return state.range_mid_vol;
+        }
+        return state.range_mid_vol
+            + (1.0 - state.range_mid_vol) * (1.0 - (dist - state.scaled_range_n) / span);
+    }
+    let span = state.scaled_range_f - state.scaled_range_mid;
+    if span.abs() <= SOUND_MRG_ZERO {
+        return 0.0;
+    }
+    state.range_mid_vol * (1.0 - (dist - state.scaled_range_mid) / span)
+}
+
+/// LS3DF RVA 0x58540, VA 0x10058540. `I3D_sound::m_UpdateSound` (mafia-re pin
+/// 113b5b6 `ls3df/I3D/frames/I3d_sound.cpp:448-603`; LS3DF11 RVA 0x55c00).
+/// Grades the voice volume for camera distance and spot cone direction, applies
+/// sector blend and area fading, pauses out-of-range or faded-out voices and
+/// resumes them on return, flushes dirty voice parameters, and starts playback
+/// when `SOUNDF_PLAY` is pending.
+pub fn update_sound(
+    state: &mut SoundUpdateState,
+    camera_pos: Option<[f32; 3]>,
+    backend: &mut impl SoundUpdateBackend,
+) -> Result<(), crate::runtime_audio::AudioError> {
+    if state.state == SOUNDSTATE_STOP || !state.frame_on || !state.has_voice {
+        return Ok(());
+    }
+    let Some(cam_pos) = camera_pos else {
+        return Ok(());
+    };
+    let finite_check = [
+        cam_pos[0],
+        cam_pos[1],
+        cam_pos[2],
+        state.world_pos[0],
+        state.world_pos[1],
+        state.world_pos[2],
+        state.world_dir[0],
+        state.world_dir[1],
+        state.world_dir[2],
+        state.velocity[0],
+        state.velocity[1],
+        state.velocity[2],
+        state.world_scale,
+        state.range_n,
+        state.range_f,
+        state.range_mid,
+        state.range_mid_vol,
+        state.scaled_range_n,
+        state.scaled_range_f,
+        state.scaled_range_f_2,
+        state.scaled_range_mid,
+        state.volume,
+        state.volume_out,
+        state.virtual_volume,
+        state.frequency,
+        state.cos_cone_in,
+        state.cos_cone_out,
+        state.fade,
+    ];
+    if !finite_check.iter().all(|v| v.is_finite()) {
+        return Err(crate::runtime_audio::AudioError(
+            "non-finite input to I3D_sound::m_UpdateSound".into(),
+        ));
+    }
+    if let Some(sec) = state.fade_sector {
+        if !sec.sound_blend.is_finite() {
+            return Err(crate::runtime_audio::AudioError(
+                "non-finite fade_sector.sound_blend in I3D_sound::m_UpdateSound".into(),
+            ));
+        }
+    }
+
+    if state.state == SOUNDSTATE_NOCAMERA {
+        backend.set_on(state, true);
+    }
+    if state.snd_flags & SOUNDF_TYPE != 0 {
+        state.snd_flags &= !SOUNDF_TYPE;
+        match state.snd_type {
+            SoundUpdateType::Null => {
+                if state.open_flags & ISND_3DBUFFER != 0 {
+                    backend.set_3d_mode(false);
+                }
+                backend.set_on(state, false);
+                return Ok(());
+            }
+            SoundUpdateType::Ambient => {
+                if state.open_flags & ISND_3DBUFFER != 0 {
+                    backend.set_3d_mode(false);
+                }
+            }
+            SoundUpdateType::Point | SoundUpdateType::Spot => {
+                backend.set_3d_mode(true);
+            }
+        }
+    }
+    if state.snd_type == SoundUpdateType::Null {
+        backend.set_on(state, false);
+        return Ok(());
+    }
+    if !backend.is_playing(state) {
+        state.state = SOUNDSTATE_STOP;
+        state.snd_flags &= !SOUNDF_PLAY;
+        return Ok(());
+    }
+    if state.snd_flags & (SOUNDF_RANGE | SOUNDF_SCALE) != 0 {
+        state.scaled_range_n = state.range_n * state.world_scale;
+        state.scaled_range_f = state.range_f * state.world_scale;
+        state.scaled_range_f_2 = state.scaled_range_f * state.scaled_range_f;
+        if state.scaled_range_n >= state.scaled_range_f - SOUND_MRG_ZERO {
+            state.scaled_range_n = state.scaled_range_f - SOUND_MRG_ZERO;
+        }
+        state.scaled_range_mid =
+            state.scaled_range_n + state.range_mid * (state.scaled_range_f - state.scaled_range_n);
+        state.snd_flags &= !(SOUNDF_RANGE | SOUNDF_SCALE);
+    }
+
+    let dx = cam_pos[0] - state.world_pos[0];
+    let dy = cam_pos[1] - state.world_pos[1];
+    let dz = cam_pos[2] - state.world_pos[2];
+    let dist_2 = dx * dx + dy * dy + dz * dz;
+    if !dist_2.is_finite() {
+        return Err(crate::runtime_audio::AudioError(
+            "distance overflow in I3D_sound::m_UpdateSound".into(),
+        ));
+    }
+    if state.snd_type != SoundUpdateType::Ambient && dist_2 >= state.scaled_range_f_2 {
+        backend.pause(state);
+        return Ok(());
+    }
+    if state.state == SOUNDSTATE_PAUSE
+        && (state.snd_flags & SOUNDF_CAMERA_SECTOR != 0 || state.sector_count == 0)
+        && (state.snd_flags & SOUNDF_FADE_IN != 0
+            || (state.snd_flags & SOUNDF_FADE_OUT != 0 && state.fade > SOUND_MRG_ZERO)
+            || state.area_count == 0)
+    {
+        state.state = SOUNDSTATE_RESUME;
+    }
+    if state.state == SOUNDSTATE_PAUSE {
+        return Ok(());
+    }
+
+    let dist = dist_2.sqrt();
+    let mut vol = match state.snd_type {
+        SoundUpdateType::Point => sound_range_volume(state, dist),
+        SoundUpdateType::Spot => {
+            let dir_len2 = state.world_dir[0] * state.world_dir[0]
+                + state.world_dir[1] * state.world_dir[1]
+                + state.world_dir[2] * state.world_dir[2];
+            let a = if dist > SOUND_MRG_ZERO && dir_len2 > SOUND_MRG_ZERO * SOUND_MRG_ZERO {
+                let dir_len = dir_len2.sqrt();
+                (dx / dist) * (state.world_dir[0] / dir_len)
+                    + (dy / dist) * (state.world_dir[1] / dir_len)
+                    + (dz / dist) * (state.world_dir[2] / dir_len)
+            } else {
+                1.0
+            };
+            let cone_vol = if a <= state.cos_cone_out {
+                if state.volume_out.abs() <= SOUND_MRG_ZERO {
+                    backend.pause(state);
+                    return Ok(());
+                }
+                state.volume_out
+            } else if a > state.cos_cone_in {
+                1.0
+            } else {
+                let denom = state.cos_cone_out - state.cos_cone_in;
+                if denom.abs() <= SOUND_MRG_ZERO {
+                    state.volume_out
+                } else {
+                    state.volume_out
+                        + (1.0 - state.volume_out) * (1.0 - (a - state.cos_cone_in) / denom)
+                }
+            };
+            cone_vol * sound_range_volume(state, dist)
+        }
+        SoundUpdateType::Ambient => 1.0,
+        SoundUpdateType::Null => 0.0,
+    };
+    vol *= state.volume;
+
+    if let Some(sec) = state.fade_sector {
+        if sec.fade_in && sec.sound_blend <= SOUND_MRG_ZERO {
+            state.fade_sector = None;
+            backend.pause(state);
+            return Ok(());
+        }
+        if !sec.fade_in && (1.0 - sec.sound_blend) <= SOUND_MRG_ZERO {
+            state.fade_sector = None;
+            return Ok(());
+        }
+        vol *= sec.sound_blend;
+    }
+
+    if state.area_count > 0 {
+        if state.fade >= 0.0 {
+            if state.snd_flags & SOUNDF_FADE_IN != 0 && (1.0 - state.fade) > SOUND_MRG_ZERO {
+                let time = backend.now_ms();
+                let elapsed = time.wrapping_sub(state.fade_time) as f32;
+                state.fade = if state.fade_length == 0 {
+                    1.0
+                } else {
+                    (state.fade + elapsed / (state.fade_length as f32)).min(1.0)
+                };
+                state.fade_time = time;
+                vol *= state.fade;
+            } else if state.snd_flags & SOUNDF_FADE_OUT != 0 && state.fade > SOUND_MRG_ZERO {
+                let time = backend.now_ms();
+                let elapsed = time.wrapping_sub(state.fade_time) as f32;
+                state.fade = if state.fade_length == 0 {
+                    0.0
+                } else {
+                    (state.fade - elapsed / (state.fade_length as f32)).max(0.0)
+                };
+                state.fade_time = time;
+                vol *= state.fade;
+            }
+        }
+        if state.snd_flags & SOUNDF_FADE_IN == 0 && state.fade <= SOUND_MRG_ZERO {
+            state.snd_flags &= !SOUNDF_FADE_OUT;
+            state.fade = -1.0;
+            backend.pause(state);
+            return Ok(());
+        }
+        if state.snd_flags & SOUNDF_FADE_OUT == 0 && (1.0 - state.fade) <= SOUND_MRG_ZERO {
+            state.fade = -1.0;
+        }
+    }
+
+    if state.snd_flags & SOUNDF_VOLUME != 0 || (state.virtual_volume - vol).abs() > 0.01 {
+        state.virtual_volume = vol;
+        backend.set_volume(vol);
+    }
+    if state.snd_flags & SOUNDF_FREQUENCY != 0 {
+        backend.set_frequency(state.frequency);
+    }
+    if state.snd_flags & SOUNDF_POS != 0 {
+        backend.set_pos(state.world_pos);
+    }
+    if state.snd_flags & SOUNDF_DIR != 0 {
+        backend.set_dir(state.world_dir);
+    }
+    if state.snd_flags & SOUNDF_VELOCITY != 0 {
+        backend.set_velocity(state.velocity);
+    }
+    state.snd_flags &= !(SOUNDF_POS
+        | SOUNDF_DIR
+        | SOUNDF_RANGE
+        | SOUNDF_VOLUME
+        | SOUNDF_OUTVOL
+        | SOUNDF_FREQUENCY
+        | SOUNDF_CONE
+        | SOUNDF_VELOCITY);
+
+    if state.state == SOUNDSTATE_RESUME {
+        backend.set_on(state, true);
+    }
+    if state.snd_flags & SOUNDF_PLAY != 0 {
+        backend.set_volume(state.virtual_volume);
+        let play_flags = if state.pause_pos > 0 {
+            state.open_flags | ISND_NOREWIND
+        } else {
+            state.open_flags
+        };
+        backend.play(play_flags, state.priority);
+        state.snd_flags &= !SOUNDF_PLAY;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "vehicle_actor_record_tests.rs"]
 mod actor_record_tests;
+
+#[cfg(test)]
+mod update_sound_rva_0x58540_tests {
+    use super::*;
+
+    struct MockSoundBackend {
+        playing: bool,
+        now: u32,
+        events: Vec<String>,
+    }
+    impl Default for MockSoundBackend {
+        fn default() -> Self {
+            Self {
+                playing: true,
+                now: 1000,
+                events: Vec::new(),
+            }
+        }
+    }
+    impl SoundUpdateBackend for MockSoundBackend {
+        fn set_on(&mut self, state: &mut SoundUpdateState, on: bool) {
+            self.events.push(format!("set_on({on})"));
+            if on {
+                state.state = SOUNDSTATE_PLAY;
+                state.snd_flags |= SOUNDF_PLAY;
+            } else {
+                state.state = SOUNDSTATE_STOP;
+                state.snd_flags &= !SOUNDF_PLAY;
+            }
+        }
+        fn set_3d_mode(&mut self, enabled: bool) {
+            self.events.push(format!("3d({enabled})"));
+        }
+        fn is_playing(&self, _state: &SoundUpdateState) -> bool {
+            self.playing
+        }
+        fn pause(&mut self, state: &mut SoundUpdateState) {
+            self.events.push("pause".into());
+            state.state = SOUNDSTATE_PAUSE;
+            state.snd_flags &= !SOUNDF_PLAY;
+        }
+        fn set_volume(&mut self, volume: f32) {
+            self.events.push(format!("vol({volume:.3})"));
+        }
+        fn set_frequency(&mut self, frequency: f32) {
+            self.events.push(format!("freq({frequency:.2})"));
+        }
+        fn set_pos(&mut self, pos: [f32; 3]) {
+            self.events
+                .push(format!("pos({:.1},{:.1},{:.1})", pos[0], pos[1], pos[2]));
+        }
+        fn set_dir(&mut self, dir: [f32; 3]) {
+            self.events
+                .push(format!("dir({:.1},{:.1},{:.1})", dir[0], dir[1], dir[2]));
+        }
+        fn set_velocity(&mut self, vel: [f32; 3]) {
+            self.events
+                .push(format!("vel({:.1},{:.1},{:.1})", vel[0], vel[1], vel[2]));
+        }
+        fn play(&mut self, flags: u32, priority: u32) {
+            self.events.push(format!("play({flags:#x},{priority})"));
+        }
+        fn now_ms(&self) -> u32 {
+            self.now
+        }
+    }
+
+    fn base_state() -> SoundUpdateState {
+        SoundUpdateState {
+            frame_on: true,
+            has_voice: true,
+            snd_flags: SOUNDF_RANGE | SOUNDF_VOLUME | SOUNDF_POS | SOUNDF_PLAY,
+            state: SOUNDSTATE_PLAY,
+            snd_type: SoundUpdateType::Point,
+            open_flags: ISND_3DBUFFER,
+            priority: 3,
+            pause_pos: 0,
+            world_scale: 1.0,
+            world_pos: [0.0, 0.0, 0.0],
+            world_dir: [0.0, 0.0, 1.0],
+            velocity: [1.0, 0.0, 0.0],
+            range_n: 2.0,
+            range_f: 10.0,
+            range_mid: 0.5,
+            range_mid_vol: 0.5,
+            scaled_range_n: 0.0,
+            scaled_range_f: 0.0,
+            scaled_range_f_2: 0.0,
+            scaled_range_mid: 0.0,
+            volume: 0.8,
+            volume_out: 0.2,
+            virtual_volume: -1.0,
+            frequency: 1.5,
+            cos_cone_in: 0.8,
+            cos_cone_out: 0.2,
+            fade_sector: None,
+            fade: -1.0,
+            fade_time: 0,
+            fade_length: 500,
+            sector_count: 0,
+            area_count: 0,
+        }
+    }
+
+    #[test]
+    fn update_sound_point_distance_and_dirty_flush_and_play() {
+        let mut st = base_state();
+        st.snd_flags |= SOUNDF_TYPE | SOUNDF_FREQUENCY | SOUNDF_DIR | SOUNDF_VELOCITY;
+        let mut b = MockSoundBackend::default();
+        // dist = 6.0 == scaled_range_mid (2 + 0.5*(10-2) = 6) => range_vol = 0.5 => vol = 0.4
+        update_sound(&mut st, Some([0.0, 0.0, 6.0]), &mut b).unwrap();
+        assert!((st.virtual_volume - 0.4).abs() < 1e-5);
+        assert_eq!(st.snd_flags, 0);
+        assert!(b.events.contains(&"3d(true)".to_string()));
+        assert!(b.events.contains(&"vol(0.400)".to_string()));
+        assert!(b.events.contains(&"freq(1.50)".to_string()));
+        assert!(b.events.contains(&"pos(0.0,0.0,0.0)".to_string()));
+        assert!(b.events.contains(&"dir(0.0,0.0,1.0)".to_string()));
+        assert!(b.events.contains(&"vel(1.0,0.0,0.0)".to_string()));
+        assert!(b.events.contains(&"play(0x4,3)".to_string()));
+    }
+
+    #[test]
+    fn update_sound_pauses_out_of_range_and_resumes_on_return() {
+        let mut st = base_state();
+        let mut b = MockSoundBackend::default();
+        // Beyond far range (12 >= 10) -> pauses
+        update_sound(&mut st, Some([12.0, 0.0, 0.0]), &mut b).unwrap();
+        assert_eq!(st.state, SOUNDSTATE_PAUSE);
+        assert_eq!(b.events, vec!["pause"]);
+
+        // Return inside near range with nonzero pause_pos -> resumes with ISND_NOREWIND
+        st.pause_pos = 250;
+        b.events.clear();
+        update_sound(&mut st, Some([1.0, 0.0, 0.0]), &mut b).unwrap();
+        assert_eq!(st.state, SOUNDSTATE_PLAY);
+        assert!(b.events.contains(&"set_on(true)".to_string()));
+        assert!(b.events.contains(&"play(0x204,3)".to_string()));
+    }
+
+    #[test]
+    fn update_sound_spot_cone_and_area_fade_and_null_and_nan_guard() {
+        // Spot outside cone with volume_out == 0 pauses immediately
+        let mut st = base_state();
+        st.snd_type = SoundUpdateType::Spot;
+        st.volume_out = 0.0;
+        let mut b = MockSoundBackend::default();
+        // Camera behind spot (-Z vs +Z dir => dot = -1 <= cos_cone_out)
+        update_sound(&mut st, Some([0.0, 0.0, -3.0]), &mut b).unwrap();
+        assert_eq!(st.state, SOUNDSTATE_PAUSE);
+
+        // Area fade-in advances by elapsed / fade_length
+        let mut st2 = base_state();
+        st2.snd_type = SoundUpdateType::Ambient;
+        st2.area_count = 1;
+        st2.fade = 0.0;
+        st2.fade_time = 1000;
+        st2.fade_length = 400;
+        st2.snd_flags = SOUNDF_FADE_IN | SOUNDF_VOLUME;
+        let mut b2 = MockSoundBackend {
+            now: 1200,
+            ..Default::default()
+        };
+        update_sound(&mut st2, Some([50.0, 0.0, 0.0]), &mut b2).unwrap();
+        assert!((st2.fade - 0.5).abs() < 1e-5);
+        assert!((st2.virtual_volume - 0.4).abs() < 1e-5);
+
+        // Null type switches off
+        let mut st3 = base_state();
+        st3.snd_type = SoundUpdateType::Null;
+        st3.snd_flags = SOUNDF_TYPE;
+        let mut b3 = MockSoundBackend::default();
+        update_sound(&mut st3, Some([0.0, 0.0, 1.0]), &mut b3).unwrap();
+        assert_eq!(st3.state, SOUNDSTATE_STOP);
+        assert_eq!(b3.events, vec!["3d(false)", "set_on(false)"]);
+
+        // Non-finite camera pos returns Err
+        let mut st4 = base_state();
+        assert!(update_sound(&mut st4, Some([f32::NAN, 0.0, 0.0]), &mut b3).is_err());
+    }
+}

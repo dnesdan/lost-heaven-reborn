@@ -247,6 +247,11 @@ impl HumanInventory {
     pub fn set_can_have_big_weapon_true(&mut self) {
         self.cycle_state = 1;
     }
+    /// Set `can_have_big_weapon` (+0x0) to `enabled` (`1` or `0`), used by
+    /// `CMD_HUMAN_SET8SLOT` (`99`).
+    pub fn set_can_have_big_weapon(&mut self, enabled: bool) {
+        self.cycle_state = u32::from(enabled);
+    }
     /// Whether `can_have_big_weapon` (+0x0) is enabled.
     pub fn can_have_big_weapon(&self) -> bool {
         self.cycle_state != 0
@@ -344,6 +349,11 @@ impl HumanInventory {
     /// DEFERRED).
     pub fn set_right_hand(&mut self, item: HumanInventoryItem) {
         self.right_hand = item;
+    }
+    /// Mutable right-hand item staging (used by `StartWeaponEffect` to latch
+    /// `clip_out = 1`).
+    pub fn right_hand_mut(&mut self) -> &mut HumanInventoryItem {
+        &mut self.right_hand
     }
     /// Test/host setter for the big-weapon staging (placement writers stay
     /// DEFERRED).
@@ -1049,6 +1059,8 @@ pub struct HumanGameInitRuntime {
     pub pose_back2_dir: [f32; 3],
     pub pose_neck_dir: [f32; 3],
     pub pose_flags: u32,
+    pub pose_moving: bool,
+    pub pose_pos: [f32; 3],
     pub step_sound: Option<SoundKey>,
     pub weapon_sound: Option<SoundKey>,
     pub reload_sound: Option<SoundKey>,
@@ -1075,6 +1087,1058 @@ pub struct HumanGameInitRuntime {
     pub tck_on: bool,
     pub ground_material: u8,
     pub tilt: f32,
+    pub dead: bool,
+    pub rendered: bool,
+    pub act_state: i32,
+    pub pos: [f32; 3],
+    pub move_pos: [f32; 3],
+    pub last_velocity: [f32; 3],
+    pub velocity_ramp: f32,
+    pub fall: f32,
+    pub action_time: i32,
+    pub idle_time: i32,
+    pub breath_time: i32,
+    pub throw_swung: bool,
+    pub striking: bool,
+    pub dead_time: i32,
+    pub last_fire_time: u32,
+    pub track_test: u32,
+    pub bleed_count: i32,
+    pub human_flags: u32,
+    pub move_time: u32,
+    pub move_ratio: f32,
+    pub step_time: u32,
+    pub move_coll: i32,
+    pub anim_set: i32,
+    pub anim_left: bool,
+    pub car_stance: i32,
+    pub car_stance_time: i32,
+    pub car_anim_index: i32,
+    pub car_anim_length: i32,
+    pub car_aim: f32,
+    pub last_hit_time: u32,
+    pub shots: f32,
+    pub hits: f32,
+    pub prev_shots: f32,
+    pub prev_hits: f32,
+    pub last_hit_render: u32,
+    pub dead_body_human: u32,
+    pub dead_body_time: i32,
+    pub lower_coll_off: bool,
+    pub death_pos_set: bool,
+    pub stealing_car: Option<ActorReferenceId>,
+    pub freeze_time: i32,
+    pub effect_step: i32,
+    pub effect_pos: f32,
+    pub effect_speed: f32,
+    pub effect_frame: Option<FrameKey>,
+    pub pump_time: i32,
+    pub hand_clip: Option<FrameKey>,
+    pub killer: Option<ActorReferenceId>,
+    pub scream_areas: u16,
+    pub no_fuel_car: u32,
+    pub next_car_action: i32,
+    pub car_action_time: i32,
+    pub temp_driver: bool,
+    pub last_car: Option<ActorReferenceId>,
+    pub ab_created: bool,
+    pub strike_time: u32,
+    pub locked_car: Option<ActorReferenceId>,
+    pub locked_vehicle: Option<ActorReferenceId>,
+    pub orig_model: Option<String>,
+    pub move_anims: Vec<MoveAnimSlot>,
+    pub using_objects: [Option<HumanDeadBodyUsingObject>; 2],
+    pub loc: Option<AiLoc>,
+    pub blob_log: AiBlobLog,
+}
+
+/// Staged dead-body `using_objects[0..2]` record built by `C_human::ChangeState`
+/// (`ACTSTATE_NONE` while `dead`, `C_human.cpp:3146-3171`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanDeadBodyUsingObject {
+    pub pos: [f32; 3],
+    pub radius_sq: f32,
+    pub flags: u32,
+    pub item_id: u16,
+    pub ammo_loaded: u32,
+}
+
+/// Collision exclusion mask skipping dynamic objects (`g_colls.h:39`).
+pub const COLF_ALL: u32 = 0xffff_ffff;
+/// Human dynamic-collision flag (`g_colls.h:84`).
+pub const DYNCOLLF_HUMAN: u32 = 0x100;
+/// Dropped-item dynamic-collision flag (`g_colls.h:103`).
+pub const DYNCOLLF_DROPPED: u32 = 0x80000;
+/// Dynamic-collision sphere height offsets above `coll_frames[0..2]` (`C_human.cpp:3688`).
+pub const DYN_COLLS_OFFSET: [f32; 2] = [0.8, -0.3];
+
+/// `I3D_frame::m_FrmFlags` bits modified by `SettleOnGround` (`I3d_common.h:266-293`).
+pub const FRMFLAGS_ROT_VALID: u32 = 0x4;
+pub const FRMFLAGS_QUAT_VALID: u32 = 0x8;
+pub const FRMFLAGS_MAT_VALID: u32 = 0x10;
+pub const FRMFLAGS_WMAT_VALID: u32 = 0x20;
+pub const FRMFLAGS_HR_BOUND_W_VALID: u32 = 0x100;
+pub const FRMFLAGS_UPDATE: u32 = 0x4000_0000;
+
+/// Force-feedback effect type enum values (`ijoy.h:133-144`).
+pub const FF_CONSTANT_FORCE: u32 = 0;
+pub const FF_RAMP_FORCE: u32 = 1;
+pub const FF_SINE: u32 = 3;
+
+/// Actor states (`C_actor.h:66-68`).
+pub const ACTSTATE_ACTIVE: i32 = 0;
+pub const ACTSTATE_INACTIVE: i32 = 1;
+pub const ACTSTATE_NONE: i32 = 2;
+
+/// Actor types used by `Use_Actor` / `UpdateDynColl` (`C_actor.h:21-43`).
+pub const ACTOR_DOOR: u32 = 6;
+pub const ACTOR_RAILWAY: u32 = 8;
+pub const ACTOR_TURNOUT: u32 = 0x18;
+
+/// Door states (`C_door.h:50-53`).
+pub const DOOR_STATE_OPEN: i32 = 0;
+pub const DOOR_STATE_CLOSED: i32 = 1;
+pub const DOOR_STATE_OPENING: i32 = 2;
+pub const DOOR_STATE_CLOSING: i32 = 3;
+
+/// Human vehicle action selectors (`C_human.h:158-163`).
+pub const HUMAN_VEHICLE_CAR_IN: i32 = 1;
+pub const HUMAN_VEHICLE_CAR_OUT: i32 = 2;
+pub const HUMAN_VEHICLE_RAILWAY_IN: i32 = 3;
+pub const HUMAN_VEHICLE_RAILWAY_OUT: i32 = 4;
+pub const HUMAN_VEHICLE_CAR_THROWN_OUT: i32 = 5;
+pub const HUMAN_VEHICLE_SEAT_CHANGE: i32 = 6;
+
+/// Deferred car action selectors (`C_human.h:168-170`).
+pub const HUMAN_CAR_ACTION_CLIMB_OVER: i32 = 1;
+pub const HUMAN_CAR_ACTION_GET_OUT: i32 = 2;
+pub const HUMAN_CAR_ACTION_DUE: i32 = 100;
+
+/// Car stances (`C_human.h:325-327`).
+pub const HUMAN_CARSTANCE_SEATED: i32 = 0;
+pub const HUMAN_CARSTANCE_STEERING: i32 = 1;
+pub const HUMAN_CARSTANCE_AIMED: i32 = 2;
+
+/// `Use_Actor` direction selectors (`C_human.h:335-336`).
+pub const HUMAN_USE_IN: i32 = 1;
+pub const HUMAN_USE_OUT: i32 = 2;
+
+/// Dead action state (`C_human.h:150`).
+pub const HUMAN_ACTION_DEAD: i32 = 8;
+
+/// Mass property index (`C_human.h:88`).
+pub const HUMAN_PROPERTY_MASS: usize = 14;
+
+/// Animation note for skipping car-door opening (`C_human.h:1497`).
+pub const NOTE_SKIP_DOOR: i32 = 0x56;
+
+/// Medium effects option threshold (`settings.h:23`).
+pub const OPTION_MEDIUM: u32 = 1;
+
+/// Weapon effect selectors (`C_human.h:210-216`).
+pub const WEAPON_EFFECT_OPEN: i32 = 0x49;
+pub const WEAPON_EFFECT_CLOSE: i32 = 0x4a;
+pub const WEAPON_EFFECT_PUMP: i32 = 0x4b;
+pub const WEAPON_EFFECT_SHELLS: i32 = 0x4c;
+pub const WEAPON_EFFECT_NEW_CLIP: i32 = 0x4d;
+pub const WEAPON_EFFECT_SHOT: i32 = 0x50;
+pub const WEAPON_EFFECT_LAST_SHOT: i32 = 0x51;
+
+/// Dropped-item hit sound indices (`C_human.cpp:6180-6186`).
+pub const HITSOUND_GRENADE: i32 = 0;
+pub const HITSOUND_BUCKET: i32 = 3;
+pub const HITSOUND_FLASHLIGHT: i32 = 8;
+pub const HITSOUND_PISTOL: i32 = 9;
+pub const HITSOUND_WOODEN: i32 = 10;
+pub const HITSOUND_MELEE: i32 = 11;
+pub const HITSOUND_LONG_GUN: i32 = 12;
+
+/// Game item IDs referenced by `DropOutItems` / `StartWeaponEffect` / `ChangeState` (`g_material.h:144-174`).
+pub const GAMEITEM_SPECIAL_ACTION: u16 = 1;
+pub const GAMEITEM_KNUCKLEDUSTER: u16 = 2;
+pub const GAMEITEM_KNIFE: u16 = 3;
+pub const GAMEITEM_BASEBALL_BAT: u16 = 4;
+pub const GAMEITEM_COLT_DETECTIVE: u16 = 6;
+pub const GAMEITEM_SW_MP: u16 = 8;
+pub const GAMEITEM_THOMPSON: u16 = 10;
+pub const GAMEITEM_BUCKET: u16 = 17;
+pub const GAMEITEM_FLASHLIGHT: u16 = 18;
+pub const GAMEITEM_BAR: u16 = 20;
+pub const GAMEITEM_CROWBAR: u16 = 25;
+pub const GAMEITEM_BOARD: u16 = 28;
+pub const GAMEITEM_BOTTLE: u16 = 29;
+pub const GAMEITEM_SWORD: u16 = 31;
+
+/// HUD indicator bitmasks cleared on car entry/exit/item drop (`g_indicators.h:36-59`).
+pub const INDF_TACHOMETR: u32 = 0x2;
+pub const INDF_CROSSHAIR: u32 = 0x20;
+pub const INDF_SPEED_LIMITER: u32 = 0x100;
+pub const INDF_THIEF: u32 = 0x1000;
+pub const INDF_MAP: u32 = 0x2000;
+pub const INDF_CAR_DAMAGE: u32 = 0x10000;
+pub const INDF_RADAR: u32 = 0x80000;
+
+/// Car death / wreck-exit / throw-out / rail animation IDs (`C_actor.h:766-789`).
+pub const ANIM_SMRT_AUTO_RIDIC01: i32 = 0x10a;
+pub const ANIM_SMRT_AUTO_SPOL_IN01: i32 = 0x10b;
+pub const ANIM_SMRT_AUTO_SPOL_IN02: i32 = 0x10c;
+pub const ANIM_SMRT_AUTO_SPOL_OUTL: i32 = 0x10d;
+pub const ANIM_SMRT_AUTO_SPOL_OUTR: i32 = 0x10e;
+pub const ANIM_AUTO_LEZENI_Z_VRAKU: i32 = 0x12f;
+pub const ANIM_VYHOZ_FRONT_L: i32 = 0x134;
+pub const ANIM_VYHOZ_FRONT_R: i32 = 0x135;
+pub const ANIM_VYHOZ_BACK_L: i32 = 0x136;
+pub const ANIM_VYHOZ_BACK_R: i32 = 0x137;
+pub const ANIM_VYHOZ_MRT_FRONT_L: i32 = 0x138;
+pub const ANIM_VYHOZ_MRT_FRONT_R: i32 = 0x139;
+pub const ANIM_VYHOZ_MRT_BACK_L: i32 = 0x13a;
+pub const ANIM_VYHOZ_MRT_BACK_R: i32 = 0x13b;
+pub const ANIM_SALINA_NASTUP: i32 = 0x140;
+pub const ANIM_SALINA_VYSTUP: i32 = 0x141;
+
+/// `GetAnimIDForUseCar` bit offsets (`C_human.cpp:5574-5577`).
+const USECAR_ANIM_RIGHT: i32 = 0x1;
+const USECAR_ANIM_BACK: i32 = 0x2;
+const USECAR_ANIM_BIG: i32 = 0x4;
+const USECAR_ANIM_OUT: i32 = 0x10;
+
+/// Safe 3D math helpers mirroring LS3DF `S_vector` / `S_matrix` / `S_quat`.
+const MATH_MRG_ZERO: f32 = 1e-8;
+
+#[inline]
+fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn vec3_scale(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[inline]
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn vec3_square(v: [f32; 3]) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+#[inline]
+fn vec3_magnitude(v: [f32; 3]) -> f32 {
+    let sq = vec3_square(v);
+    if !sq.is_finite() || sq < MATH_MRG_ZERO {
+        return 0.0;
+    }
+    if (sq - 1.0).abs() < MATH_MRG_ZERO {
+        return 1.0;
+    }
+    sq.sqrt()
+}
+
+#[inline]
+fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
+    let sq = vec3_square(v);
+    if !sq.is_finite() {
+        return [0.0, 1.0, 0.0];
+    }
+    if (sq - 1.0).abs() < MATH_MRG_ZERO {
+        return v;
+    }
+    if sq < MATH_MRG_ZERO {
+        if v[0] != 0.0 {
+            return [if v[0] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0];
+        }
+        if v[2] != 0.0 {
+            return [0.0, 0.0, if v[2] < 0.0 { -1.0 } else { 1.0 }];
+        }
+        return [0.0, if v[1] < 0.0 { -1.0 } else { 1.0 }, 0.0];
+    }
+    let inv = 1.0 / sq.sqrt();
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+#[inline]
+fn vec3_angle_to(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let len_a = vec3_magnitude(a);
+    let len_b = vec3_magnitude(b);
+    let denom = len_a * len_b;
+    if denom <= 0.0 || !denom.is_finite() {
+        return f32::NAN;
+    }
+    let cos = vec3_dot(a, b) / denom;
+    if !cos.is_finite() {
+        return f32::NAN;
+    }
+    cos.clamp(-1.0, 1.0).acos()
+}
+
+#[inline]
+fn mat4_identity() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+#[inline]
+fn mat4_mul_point(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0] + m[3][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1] + m[3][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2] + m[3][2],
+    ]
+}
+
+#[inline]
+fn mat4_mul_dir(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
+    ]
+}
+
+fn mat4_inverse(mat: &[[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    let m00 = mat[1][1] * mat[2][2] - mat[2][1] * mat[1][2];
+    let m10 = mat[2][2] * mat[1][0] - mat[2][0] * mat[1][2];
+    let m20 = mat[2][1] * mat[1][0] - mat[1][1] * mat[2][0];
+    let det = mat[0][0] * m00 - m10 * mat[0][1] + m20 * mat[0][2];
+    if !det.is_finite() || det.abs() < MATH_MRG_ZERO {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let r00 = m00 * inv_det;
+    let r01 = -(mat[2][2] * mat[0][1] - mat[2][1] * mat[0][2]) * inv_det;
+    let r02 = (mat[1][2] * mat[0][1] - mat[0][2] * mat[1][1]) * inv_det;
+    let r10 = -m10 * inv_det;
+    let r11 = (mat[2][2] * mat[0][0] - mat[2][0] * mat[0][2]) * inv_det;
+    let r12 = -(mat[1][2] * mat[0][0] - mat[0][2] * mat[1][0]) * inv_det;
+    let r20 = m20 * inv_det;
+    let r21 = -(mat[2][1] * mat[0][0] - mat[2][0] * mat[0][1]) * inv_det;
+    let r22 = (mat[1][1] * mat[0][0] - mat[1][0] * mat[0][1]) * inv_det;
+    let t0 = -(mat[3][0] * r00 + mat[3][1] * r10 + mat[3][2] * r20);
+    let t1 = -(mat[3][0] * r01 + mat[3][1] * r11 + mat[3][2] * r21);
+    let t2 = -(mat[3][0] * r02 + mat[3][1] * r12 + mat[3][2] * r22);
+    Some([
+        [r00, r01, r02, 0.0],
+        [r10, r11, r12, 0.0],
+        [r20, r21, r22, 0.0],
+        [t0, t1, t2, 1.0],
+    ])
+}
+
+/// LS3DF `S_matrix::SetDir3(dir, up)` (`I3d_math.cpp:654-668`).
+fn mat4_set_dir3(m: &mut [[f32; 4]; 4], dir: [f32; 3], up: [f32; 3]) {
+    let z = vec3_normalize(dir);
+    let mut u = vec3_sub(up, vec3_scale(z, vec3_dot(up, z)));
+    if vec3_dot(u, u) < MATH_MRG_ZERO {
+        u = vec3_sub([0.0, 0.0, 1.0], vec3_scale(z, z[2]));
+        if vec3_dot(u, u) < MATH_MRG_ZERO {
+            u = vec3_sub([0.0, 1.0, 0.0], vec3_scale(z, z[1]));
+            if vec3_dot(u, u) < MATH_MRG_ZERO {
+                u = [0.0, 1.0, 0.0];
+            }
+        }
+    }
+    let y = vec3_normalize(u);
+    let x = vec3_normalize(vec3_cross(u, dir));
+    m[0][0] = x[0];
+    m[0][1] = x[1];
+    m[0][2] = x[2];
+    m[1][0] = y[0];
+    m[1][1] = y[1];
+    m[1][2] = y[2];
+    m[2][0] = z[0];
+    m[2][1] = z[1];
+    m[2][2] = z[2];
+}
+
+/// LS3DF `S_quat::Make(axis, angle)` returning `[s, x, y, z]` (`I3d_math.cpp:1020-1035`).
+fn quat_make_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    if !angle.is_finite() {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let half = angle * 0.5;
+    let s = half.cos();
+    let sin_h = half.sin();
+    let x = axis[0] * sin_h;
+    let y = axis[1] * sin_h;
+    let z = axis[2] * sin_h;
+    let sq = x * x + y * y + z * z + s * s;
+    if !sq.is_finite() || sq < MATH_MRG_ZERO {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    if (sq - 1.0).abs() < MATH_MRG_ZERO {
+        return [s, x, y, z];
+    }
+    let inv = 1.0 / sq.sqrt();
+    [s * inv, x * inv, y * inv, z * inv]
+}
+
+/// LS3DF `S_quat::RotationMatrix()(2)` (`I3d_math.cpp:960-997`), quaternion `[s, x, y, z]`.
+fn quat_rotation_matrix_z(q: [f32; 4]) -> [f32; 3] {
+    let [s, vx, vy, vz] = q;
+    if !s.is_finite() || s.abs() >= 1.0 {
+        return [0.0, 0.0, 1.0];
+    }
+    let x2 = vx + vx;
+    let y2 = vy + vy;
+    let z2 = vz + vz;
+    let xx = vx * x2;
+    let xz = vx * z2;
+    let yy = vy * y2;
+    let yz = vy * z2;
+    let wx = s * x2;
+    let wy = s * y2;
+    [xz - wy, yz + wx, 1.0 - (xx + yy)]
+}
+
+/// Pure `C_human::GetAnimIDForUseCar` (`C_human.cpp:5580-5601`).
+fn compute_anim_id_for_use_car(
+    right: bool,
+    front: bool,
+    big: bool,
+    _door_open: bool,
+    leaving: bool,
+    formula: bool,
+) -> i32 {
+    if formula {
+        let mut id = if leaving {
+            ANIM_FORMULE_VYSTUP_L
+        } else {
+            ANIM_FORMULE_NASTUP_L
+        };
+        if right {
+            id += 2;
+        }
+        return id;
+    }
+    let mut id = 0;
+    if right {
+        id = USECAR_ANIM_RIGHT;
+    }
+    if !front {
+        id |= USECAR_ANIM_BACK;
+    }
+    if big {
+        id |= USECAR_ANIM_BIG;
+    }
+    if leaving {
+        id |= USECAR_ANIM_OUT;
+    }
+    id + ANIM_AUTO_SM_NAS_FL
+}
+
+/// Pure `DropOutItems` item-id to hit-sound switch (`C_human.cpp:6236-6276`).
+pub fn dropped_item_hit_sound(item_id: u16) -> i32 {
+    match item_id {
+        GAMEITEM_KNUCKLEDUSTER
+        | GAMEITEM_KNIFE
+        | GAMEITEM_BAR
+        | GAMEITEM_CROWBAR
+        | GAMEITEM_BOTTLE
+        | GAMEITEM_SWORD => HITSOUND_MELEE,
+        GAMEITEM_BASEBALL_BAT | GAMEITEM_BOARD => HITSOUND_WOODEN,
+        GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MAGNUM | GAMEITEM_SW_MP => HITSOUND_PISTOL,
+        id if i32::from(id) == GAMEITEM_COLT_1911 => HITSOUND_PISTOL,
+        GAMEITEM_THOMPSON | GAMEITEM_SAWED_OFF | GAMEITEM_SPRINGFIELD | GAMEITEM_MOSIN_NAGANT => {
+            HITSOUND_LONG_GUN
+        }
+        id if i32::from(id) == GAMEITEM_MOLOTOV || i32::from(id) == GAMEITEM_SHOTGUN => {
+            HITSOUND_LONG_GUN
+        }
+        id if i32::from(id) == GAMEITEM_GRENADE => HITSOUND_GRENADE,
+        GAMEITEM_BUCKET => HITSOUND_BUCKET,
+        GAMEITEM_FLASHLIGHT => HITSOUND_FLASHLIGHT,
+        _ => -1,
+    }
+}
+
+/// Replace extension with `.tck` matching `strrchr(name, '.')` + `strcat(name, ".tck")`.
+fn anim_name_to_tck(anim_name: &str) -> String {
+    match anim_name.rfind('.') {
+        Some(idx) => format!("{}.tck", &anim_name[..idx]),
+        None => format!("{anim_name}.tck"),
+    }
+}
+
+/// Collision line probe result used by `ground_delta*_y`, `settle_on_ground`,
+/// `push_out_of_walls`, `slide_off_edge`, `can_drop_out_from_car*`, and car exits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollisionLineHit {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub material: u8,
+}
+
+/// Safe collision query boundary mirroring `gifCollision` vertical/horizontal line
+/// and sphere-sweep probes plus dynamic-collision owner exclusion.
+pub trait HumanCollisionProbe {
+    fn test_line_v(
+        &mut self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        dyn_flags: u32,
+        flags2: u32,
+    ) -> Option<CollisionLineHit>;
+
+    fn test_line_h(
+        &mut self,
+        _from: [f32; 3],
+        _dir: [f32; 3],
+        _dyn_flags: u32,
+        _flags2: u32,
+    ) -> Option<CollisionLineHit> {
+        None
+    }
+
+    fn test_sphere_b(
+        &mut self,
+        _from: [f32; 3],
+        _dir: [f32; 3],
+        _radius: f32,
+        _dyn_flags: u32,
+        _flags2: u32,
+    ) -> bool {
+        false
+    }
+
+    fn set_next_coll_owners(&mut self, _owners: &[HumanDynCollId]) {}
+
+    fn clear_next_coll_owner(&mut self) {}
+}
+
+/// Frame transform state mutated by `SettleOnGround`, `PushOutOfWalls`, and `SlideOffEdge`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeathFrameState {
+    pub pos: [f32; 3],
+    pub world_pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub world_matrix: [[f32; 4]; 4],
+    pub parent_matrix: [[f32; 4]; 4],
+    pub local_matrix: [[f32; 4]; 4],
+    pub frm_flags: u32,
+    pub updated: bool,
+}
+
+impl Default for DeathFrameState {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            world_pos: [0.0; 3],
+            dir: [0.0, 0.0, 1.0],
+            world_matrix: mat4_identity(),
+            parent_matrix: mat4_identity(),
+            local_matrix: mat4_identity(),
+            frm_flags: 0,
+            updated: false,
+        }
+    }
+}
+
+/// Sound-control backend for `C_human::SoundsChange` (GAME `0x5706a0`).
+pub trait HumanSoundControlBackend {
+    fn set_sound_on(&mut self, key: SoundKey, on: bool, immediately: bool);
+}
+
+/// Force-feedback effect handle set created by `InitFFEffects` and freed by `DoneFFEffects`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HumanForceFeedbackHandles {
+    pub shot: i32,
+    pub jump: i32,
+    pub hit: i32,
+    pub fall: i32,
+}
+
+/// Force-feedback backend for `C_human::InitFFEffects` / `DoneFFEffects`.
+pub trait HumanForceFeedbackBackend {
+    fn create_effect(
+        &mut self,
+        effect_type: u32,
+        direction: f32,
+        duration: u32,
+        gain: f32,
+        priority: u16,
+        human: bool,
+    ) -> i32;
+    fn set_constant_force(&mut self, handle: i32, magnitude: f32);
+    fn set_periodic_force(
+        &mut self,
+        handle: i32,
+        magnitude: f32,
+        offset: f32,
+        phase: u32,
+        period: u32,
+    );
+    fn set_ramp_force(&mut self, handle: i32, start: f32, end: f32);
+    fn delete_effect(&mut self, handle: i32);
+}
+
+/// Pose-frame backend for `C_human::PoseInterpolate` (GAME `0x578ee0`).
+pub trait HumanPoseInterpolateBackend {
+    /// Current `GetRot1()` quaternion `[s, x, y, z]` for pose slot (`0=back1, 1=back2, 2=neck`).
+    fn pose_rot1(&self, slot: usize) -> Option<[f32; 4]>;
+    fn set_pose_dir(&mut self, slot: usize, dir: [f32; 3], roll: f32);
+    fn detach_pose(&mut self, bone_name: &str);
+}
+
+/// Frame/car context for `C_human::PoseSetPoseNormal` and `PoseSetPoseAimed`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanPoseTargetContext {
+    pub car_is_car: bool,
+    pub neck_world_pos: Option<[f32; 3]>,
+    pub frame_world_dir: [f32; 3],
+    pub frame_matrix: [[f32; 4]; 4],
+}
+
+/// Car context for `C_human::Can_DropOutFromCar_Free` (GAME `0x5802f0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarDropOutFreeContext {
+    pub seat_valid: bool,
+    pub seat_right: bool,
+    pub car_matrix: [[f32; 4]; 4],
+    pub car_dyn_coll: HumanDynCollId,
+    pub seat_local_pos: [f32; 3],
+}
+
+/// Car/frame context for `C_human::Can_DropOutFromCar` (GAME `0x5805c0`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarDropOutContext<'a> {
+    pub seat_right_for_seat: &'a [Option<bool>],
+    pub frame_matrix: [[f32; 4]; 4],
+    pub frame_world_pos: [f32; 3],
+    pub human_colls: &'a [HumanDynCollId],
+    pub car_dyn_coll: HumanDynCollId,
+}
+
+/// Backend for `C_human::ShiftAnimation` (GAME `0x5747d0`).
+pub trait HumanShiftAnimationBackend {
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn note_keys_for_anim(
+        &mut self,
+        resolved_name: &str,
+        link_name: &str,
+    ) -> Option<Vec<(i32, i16)>>;
+    fn tick_anim_machine_and_frame(&mut self, time: i32);
+}
+
+/// Backend for `C_human::ChangeState` (GAME `0x5748f0`).
+pub trait HumanChangeStateBackend {
+    fn is_entity(&self) -> bool;
+    fn has_event_use_ab(&self) -> bool;
+    fn activate_colls(&mut self, mode: i32);
+    fn deactivate_colls(&mut self, keep_upper: bool);
+    fn add_entity_using_object(&mut self);
+    fn del_entity_using_object(&mut self);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn del_human_shadow(&mut self);
+    /// `(end_time, anim_time, blend)` for model animation channel `0` or `1`.
+    fn channel_anim_state(&self, channel: usize) -> Option<(u32, u32, f32)>;
+    fn tick_frame(&mut self, delta_ms: u32);
+    fn find_back1_world_pos(&self) -> Option<[f32; 3]>;
+    fn add_dead_body_using_object(&mut self, obj: HumanDeadBodyUsingObject);
+    fn pose_validate(&mut self, valid: bool);
+}
+
+/// One dynamic collision sphere slot updated by `C_human::UpdateDynColl` (GAME `0x576040`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynCollUpdateSlot {
+    pub flags: u32,
+    pub frame_world_pos: [f32; 3],
+    pub sphere_pos: [f32; 3],
+}
+
+/// Spawn specification emitted for each dropped item by `C_human::DropOutItems` (GAME `0x57faa0`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DroppedWeaponSpawn {
+    pub model_name: String,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub scale: [f32; 3],
+    pub hit_sound: i32,
+    pub weight: f32,
+    pub velocity: [f32; 3],
+    pub friction: f32,
+    pub item: HumanInventoryItem,
+    pub fake_weapon_effect: bool,
+    pub bez_zasobniku_effect: bool,
+}
+
+/// Backend for `C_human::DropOutItems` (GAME `0x57faa0`).
+pub trait HumanDropOutItemsBackend {
+    fn rnd(&mut self, max: u32) -> u32;
+    fn is_player(&self) -> bool;
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn right_hand_world_pos(&self) -> [f32; 3];
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn item_model_name(&self, item_id: u16) -> Option<String>;
+    fn item_ammo_limits(&self, item_id: u16) -> Option<(u32, u32)>;
+    fn num_game_items(&self) -> u32;
+    fn spawn_dropped_weapon(&mut self, spawn: DroppedWeaponSpawn) -> bool;
+}
+
+/// Car/world context for `ZasrateLezeniZAuta_ve2rano` and `ZasrateVybliknutiZAuta_ve3rano`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarEmergencyExitContext {
+    pub is_car: bool,
+    pub car_matrix: [[f32; 4]; 4],
+    pub car_world_pos: [f32; 3],
+    pub car_world_dir: [f32; 3],
+    pub ai_front: [f32; 3],
+    pub ai_back: [f32; 3],
+    pub seat_local_pos: [f32; 3],
+    pub seat_left: bool,
+    pub shvestky_active: bool,
+    pub game_initialized: bool,
+    pub is_player: bool,
+}
+
+/// Backend for `ZasrateLezeniZAuta_ve2rano` (GAME `0x580ca0`) and `ZasrateVybliknutiZAuta_ve3rano` (GAME `0x581220`).
+pub trait HumanCarEmergencyExitBackend {
+    fn set_car_engine_on(&mut self, on: bool, immediate: bool);
+    fn shvestky_drive_car_none(&mut self);
+    fn police_human_car_exit(&mut self, car: Option<ActorReferenceId>);
+    fn set_frame_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn link_frame_to_primary_sector(&mut self, flags: u32);
+    fn set_frame_sector_pos_from_base(&mut self);
+    fn set_car_owner_none(&mut self, seat: i32, mass: f32);
+    fn activate_colls(&mut self, mode: i32);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn indicator_set_aimed(&mut self);
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn camera_push_mode_and_look_to_frame(&mut self);
+    fn camera_set_car_none(&mut self);
+    fn inventory_set_in_car_false_dropped(&mut self) -> Vec<HumanInventoryItem>;
+    fn drop_out_items(&mut self, items: &[HumanInventoryItem]);
+    fn change_weapon_model(&mut self);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+    fn set_stage_blending_dir(&mut self);
+    fn active_anim_length(&self) -> u32;
+}
+
+/// Backend for `C_human::_intern_ForceDeath` (GAME `0x5878d0`).
+pub trait HumanForceDeathBackend {
+    fn rnd(&mut self, max: u32) -> u32;
+    fn rnd_float(&mut self) -> f32;
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn play_anim_to_last_frame(&mut self, anim_name: &str);
+    fn set_anim_machine_disabled(&mut self, disabled: bool);
+    fn call_death(&mut self);
+    fn set_act_state(&mut self, state: i32);
+    fn pose_validate(&mut self, valid: bool);
+    fn inventory_truncate(&mut self);
+    fn do_weapon_drop(&mut self);
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn game_effects_level(&self) -> u32;
+    fn add_blood(&mut self, pos: [f32; 3], dir: [f32; 3], size: f32, kind: i32, flag: bool);
+}
+
+/// Context for `C_human::_intern_ThrowMeFromCar` (GAME `0x588b40`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThrowFromCarContext {
+    pub is_car: bool,
+    pub seat_valid: bool,
+    pub seat_right: bool,
+    pub seat_front: bool,
+    pub car_matrix: [[f32; 4]; 4],
+    pub frame_local_pos: [f32; 3],
+    pub frame_local_dir: [f32; 3],
+    pub frame_world_matrix_after: [[f32; 4]; 4],
+    pub shvestky_active: bool,
+    pub game_initialized: bool,
+    pub is_player: bool,
+}
+
+/// Backend for `C_human::_intern_ThrowMeFromCar` (GAME `0x588b40`).
+pub trait HumanThrowFromCarBackend {
+    fn set_car_power(&mut self, power: f32, flag: bool);
+    fn set_car_brake(&mut self, brake: f32);
+    fn shvestky_drive_car_none(&mut self);
+    fn set_car_owner_none(&mut self, seat: i32, mass: f32);
+    fn set_car_door_lock_time(&mut self, time_ms: u32);
+    fn set_frame_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn link_frame_to_primary_sector(&mut self, flags: u32);
+    fn set_frame_sector_pos_from_base(&mut self);
+    fn activate_colls(&mut self, mode: i32);
+    fn add_dead_human_for_tick(&mut self);
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn get_tck_end_point(&self, tck_name: &str, start_pos: [f32; 3]) -> [f32; 3];
+    fn set_land_height(&mut self, height: f32);
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn camera_set_car_none(&mut self);
+    fn set_car_free_look(&mut self, on: bool);
+    fn camera_enable_free_look(&mut self, enable: bool, flag: bool);
+    fn police_human_car_exit(&mut self, car: Option<ActorReferenceId>);
+    fn inventory_set_in_car_false_dropped(&mut self) -> Vec<HumanInventoryItem>;
+    fn drop_out_items(&mut self, items: &[HumanInventoryItem]);
+    fn change_weapon_model(&mut self);
+}
+
+/// Backend for `C_human::Activate` (GAME `0x58ac90`).
+pub trait HumanActivateBackend {
+    fn actor_id(&self) -> u32;
+    fn set_frame_on(&mut self, on: bool);
+    fn frame_pos(&self) -> [f32; 3];
+    fn frame_dir(&self) -> [f32; 3];
+    fn init_anim_machine(&mut self);
+    fn create_dyn_colls(&mut self) -> Vec<HumanDynCollId>;
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn change_weapon_model(&mut self);
+    fn pose_validate(&mut self, valid: bool);
+    fn lightness_add(&mut self, dir: [f32; 3]);
+}
+
+/// Backend for `C_human::Deactivate` (GAME `0x58b330`).
+pub trait HumanDeactivateBackend {
+    fn set_frame_on(&mut self, on: bool);
+    fn del_using_object(&mut self, slot: usize);
+    fn restore_orig_model(&mut self, orig_model: &str);
+    fn lightness_del(&mut self);
+    fn del_human_shadow(&mut self);
+    fn stop_anims(&mut self);
+    fn erase_dyn_colls(&mut self);
+    fn reset_weapon_effects(&mut self);
+    fn unlink_and_release_hand_clip(&mut self, clip: FrameKey);
+}
+
+/// Backend for `C_human::FreeHand` (GAME `0x58d020`).
+pub trait HumanFreeHandBackend {
+    fn do_holster(&mut self, requires_carry_drop: bool);
+    /// Direct child model frames of `child_name` (`"r_hand"` or `"l_hand"`), in forward child order.
+    fn hand_child_models(&self, child_name: &str) -> Vec<FrameKey>;
+    fn add_frame_placement(&mut self, frame: FrameKey);
+    fn link_to_primary_sector(&mut self, frame: FrameKey, flags: u32);
+    fn set_frame_sector(&mut self, frame: FrameKey);
+    fn init_public_physics(
+        &mut self,
+        frame: FrameKey,
+        weight: f32,
+        friction: f32,
+        velocity: [f32; 3],
+        coll_flags: u32,
+    ) -> bool;
+    fn set_frame_on(&mut self, frame: FrameKey, on: bool);
+}
+
+/// Clip drop physics descriptor emitted by `C_human::StartWeaponEffect` (`WEAPON_EFFECT_OPEN`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponClipDropSpec {
+    pub clip_frame: FrameKey,
+    pub hit_sound: i32,
+    pub weight: f32,
+    pub friction: f32,
+    pub velocity: [f32; 3],
+    pub unknown_6d: bool,
+    pub coll_flags: u32,
+}
+
+/// Left-hand replacement clip placement emitted by `C_human::StartWeaponEffect` (`WEAPON_EFFECT_NEW_CLIP`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NewHandClipPose {
+    Thompson {
+        pos: [f32; 3],
+        rot: [f32; 4],
+    },
+    Colt1911 {
+        pos: [f32; 3],
+        dir: [f32; 3],
+        roll: f32,
+    },
+}
+
+/// Backend for `C_human::StartWeaponEffect` (GAME `0x58d2c0`).
+pub trait HumanStartWeaponEffectBackend {
+    fn find_weapon_child(&self, name: &str) -> Option<(FrameKey, bool)>;
+    fn set_frame_on(&mut self, frame: FrameKey, on: bool);
+    fn spawn_dropped_clip(&mut self, spec: WeaponClipDropSpec) -> bool;
+    fn unlink_and_release_hand_clip(&mut self, clip: FrameKey);
+    fn set_sound_on(&mut self, sound: SoundKey, on: bool);
+    fn frame_matrix_row1(&self, frame: FrameKey) -> [f32; 3];
+    fn new_cartridge(&mut self, frame: FrameKey, dir: [f32; 3], flag1: bool, flag2: bool);
+    fn create_left_hand_clip(
+        &mut self,
+        source_clip: FrameKey,
+        left_hand: Option<FrameKey>,
+        pose: NewHandClipPose,
+    ) -> Option<FrameKey>;
+}
+
+/// Backend for `C_human::TickWeaponEffect` (GAME `0x58da70`).
+pub trait HumanTickWeaponEffectBackend {
+    fn set_frame_rot_and_update(&mut self, frame: FrameKey, rot: [f32; 4]);
+    fn set_frame_pos_and_update(&mut self, frame: FrameKey, pos: [f32; 3]);
+}
+
+/// Context for `C_human::EineMeineKleineAutoInLuft` (GAME `0x58a5a0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarExplosionContext {
+    pub in_car_is_car: bool,
+    pub wreck_actor: ActorReferenceId,
+    pub wreck_has_frame: bool,
+    pub seat_left: bool,
+    pub is_player: bool,
+}
+
+/// Backend for `C_human::EineMeineKleineAutoInLuft` (GAME `0x58a5a0`).
+pub trait HumanCarExplosionBackend {
+    fn link_frame_to_wreck(&mut self, wreck: ActorReferenceId);
+    fn death_human_talk(&mut self);
+    fn intern_change_model(&mut self, model_name: &str, restore: bool);
+    fn set_anim_machine_disabled(&mut self, disabled: bool);
+    fn call_death(&mut self);
+    fn set_act_state(&mut self, state: i32);
+    fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32);
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn play_anim_to_last_frame(&mut self, anim_name: &str);
+    fn player_set_lives(&mut self, lives: i32);
+}
+
+/// Backend for `C_human::_intern_ChangeModel` (GAME `0x587190`).
+pub trait HumanChangeModelBackend {
+    fn has_frame(&self) -> bool;
+    fn frame_is_model(&self) -> bool;
+    fn current_model_filename(&self) -> String;
+    fn is_player(&self) -> bool;
+    fn is_entity(&self) -> bool;
+    fn invalidate_actor(&mut self, flag: bool);
+    fn restore_player_pointer(&mut self);
+    fn del_human_shadow(&mut self);
+    fn stop_anims(&mut self);
+    fn erase_dyn_colls(&mut self);
+    fn detach_and_release_pose(&mut self, bone_name: &str, pose: PoseId);
+    fn find_child_frame(&self, name: &str) -> Option<FrameKey>;
+    fn clear_notify_callback(&mut self, notify: FrameKey);
+    fn install_notify_callback(&mut self, notify: FrameKey);
+    fn release_frame(&mut self, frame: FrameKey);
+    fn disable_and_link_target(&mut self, target: FrameReferenceId);
+    fn stop_model_animation_0(&mut self);
+    fn lightness_del(&mut self);
+    fn invalidate_frame(&mut self);
+    fn open_model(&mut self, name: &str) -> bool;
+    fn player_intern_change_model(&mut self);
+    fn entity_invalidate_self(&mut self);
+    fn find_target_frame(&self, name: &str) -> Option<FrameReferenceId>;
+    fn set_target_frame_on(&mut self, target: FrameReferenceId, on: bool);
+    fn clear_projector_flags_on_visual_children(&mut self);
+    fn init_anim_machine(&mut self);
+    fn create_and_set_pose(&mut self, bone_name: &str) -> Option<PoseId>;
+    fn create_dyn_colls(&mut self);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn create_hand_target(&mut self, hand: FrameKey) -> Option<FrameKey>;
+    fn lightness_add(&mut self, dir: [f32; 3]);
+    fn change_weapon_model(&mut self);
+}
+
+/// Target actor description passed to `C_human::Use_Actor` (GAME `0x582180`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UseActorTarget {
+    Door {
+        state: i32,
+    },
+    Turnout,
+    Car {
+        actor: Option<ActorReferenceId>,
+        current_car_is_car: bool,
+    },
+    Railway {
+        actor: ActorReferenceId,
+        is_metro: bool,
+    },
+}
+
+/// Seat properties returned by `C_car::GetSeatProperty`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CarSeatProperties {
+    pub right: bool,
+    pub front: bool,
+    pub big: bool,
+    pub door_open: bool,
+}
+
+/// Backend for `C_human::Use_Actor` (GAME `0x582180`).
+pub trait HumanUseActorBackend {
+    fn is_player(&self) -> bool;
+    fn is_entity(&self) -> bool;
+    fn game_initialized(&self) -> bool;
+    fn shvestky_active(&self) -> bool;
+    fn player_is_manual_gearing(&self) -> bool;
+    fn set_door_state(&mut self, state: i32, flag1: bool, flag2: bool);
+    fn turnout_start(&mut self);
+    fn player_set_sniper_mode(&mut self, on: bool);
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn can_enter_to_car(&mut self, car: ActorReferenceId, seat: i32) -> bool;
+    fn get_seat_property(&self, car: ActorReferenceId, seat: i32) -> Option<CarSeatProperties>;
+    fn claim_traffic_car(&mut self, car: ActorReferenceId) -> Option<ActorReferenceId>;
+    fn open_car_door(&mut self, car: ActorReferenceId, seat: i32, ratio: f32, flag: bool);
+    fn shvestky_dezo_car(&mut self, car: ActorReferenceId);
+    fn shvestky_rename_police_car(&mut self, car: ActorReferenceId);
+    fn car_is_formula(&self, car: ActorReferenceId) -> bool;
+    fn get_placement_from_tck(
+        &self,
+        car: ActorReferenceId,
+        seat: i32,
+        anim_id: i32,
+    ) -> Option<([f32; 3], [f32; 3])>;
+    fn player_in_taxi(&mut self, car: Option<ActorReferenceId>);
+    fn console_add_car_name(&mut self, car: ActorReferenceId, color: u32);
+    fn traffic_vyfun(&mut self, car: ActorReferenceId);
+    fn pose_interpolate_1000(&mut self);
+    fn deactivate_colls(&mut self, keep_upper: bool);
+    fn set_frame_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn shift_animation_skip_door(&mut self, note: i32);
+    fn set_land_height(&mut self, height: f32, snap: bool);
+    fn set_car_owner(&mut self, car: ActorReferenceId, seat: i32, occupied: bool, mass: f32);
+    fn lock_vehicle(&mut self, car: ActorReferenceId, locked: bool);
+    fn set_enter_protect1(&mut self, car: ActorReferenceId, seat: i32, protect: bool);
+    fn del_human_shadow(&mut self);
+    fn player_enter_car_hooks(&mut self, car: ActorReferenceId);
+    fn inventory_set_in_car(&mut self, in_car: bool);
+    fn car_is_seat_left(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn change_weapon_model(&mut self);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+    fn set_auto_gearing(&mut self, car: ActorReferenceId, auto: bool);
+    fn shvestky_drive_car(&mut self, car: Option<ActorReferenceId>);
+    fn on_high_bridge(&self) -> bool;
+    fn set_car_free_look(&mut self, on: bool);
+    fn camera_enable_free_look(&mut self, enable: bool, flag: bool);
+    fn try_zasrate_lezeni(&mut self) -> bool;
+    fn can_drop_out_from_car(&mut self, seat_override: i32) -> bool;
+    fn set_car_engine_on(&mut self, car: ActorReferenceId, on: bool, immediate: bool);
+    fn set_car_door_lock_time(&mut self, car: ActorReferenceId, time_ms: u32);
+    fn police_human_car_exit(&mut self, car: ActorReferenceId);
+    fn car_matrix(&self, car: ActorReferenceId) -> [[f32; 4]; 4];
+    fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]);
+    fn frame_world_matrix(&self) -> [[f32; 4]; 4];
+    fn link_frame_to_primary_sector(&mut self, flags: u32);
+    fn set_frame_sector_pos_from_base(&mut self);
+    fn activate_colls(&mut self, mode: i32);
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn get_tck_end_point(&self, tck_name: &str, start_pos: [f32; 3]) -> [f32; 3];
+    fn camera_leze_do_toyoty(&mut self, on: bool);
+    fn car_num_seats(&self, car: ActorReferenceId) -> i32;
+    fn car_seat_occupied(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn do_climb_in_car_lr(&mut self);
+    fn call_zasrate_vybliknuti(&mut self);
+    fn railway_get_entry(&self, rail: ActorReferenceId) -> Option<([f32; 3], [f32; 3], i32)>;
+    fn railway_lock(&mut self, rail: ActorReferenceId);
 }
 /// No-seat sentinel for the seat latch (descriptive working name: the
 /// upstream field name `seat` is itself a guess per mafia-re 113b5b6
@@ -4411,47 +5475,161 @@ impl HumanState {
     /// verdict is produced and no owner is filed; the stub exists only to
     /// pin the address while the frame owner stays DEFERRED.
     pub fn pose_validate_unsupported(_valid: bool) {}
-    /// GAME 0x5802f0 (RVA 0x1802f0) C_human::Can_DropOutFromCar_Free
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:6284): the verdict is a collision-probe
-    /// program (seat-side offset through the car matrix, ground TestLineV,
-    /// two room TestSphereB sweeps around DynSetNextCollOwnerMult
-    /// plumbing). The seat-property, matrix, ground and room probes all
-    /// belong to the car/collision owners, which do not exist here, so no
-    /// verdict is produced and no owner is filed; the stub exists only to
-    /// pin the address while those owners stay DEFERRED.
-    pub fn can_drop_out_from_car_free_unsupported() {}
-    /// GAME 0x5805c0 (RVA 0x1805c0) C_human::Can_DropOutFromCar EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:6326):
-    /// same boundary as Can_DropOutFromCar_Free (seat defaulting plus the
-    /// frame-relative side offset and the colls/ghost probe program). The
-    /// seat, frame and collision owners do not exist here, so no verdict
-    /// is produced and no owner is filed; the stub exists only to pin the
-    /// address while those owners stay DEFERRED.
-    pub fn can_drop_out_from_car_unsupported() {}
-    /// GAME 0x5706a0 (RVA 0x1706a0) C_human::SoundsChange EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1710):
-    /// the body switches six sounds off (step, weapon, reload, pump and
-    /// voice, plus the player's). Every handle belongs to the
-    /// sound/voice/player owners, which do not exist here, so no state is
-    /// touched and no owner is filed; the stub exists only to pin the
-    /// address while those owners stay DEFERRED.
-    pub fn apply_sounds_change_unsupported() {}
-    /// GAME 0x5877a0 (RVA 0x1877a0) C_human::InitFFEffects EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:8037):
-    /// the body creates four joystick force-feedback effects (shot, jump,
-    /// hit, fall) through the global FF manager. The joystick device owner
-    /// does not exist here, so no state is touched and no owner is filed;
-    /// the stub exists only to pin the address while that owner stays
-    /// DEFERRED.
-    pub fn init_ff_effects_unsupported() {}
-    /// GAME 0x587880 (RVA 0x187880) C_human::DoneFFEffects EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:8050):
-    /// the body deletes the four joystick force-feedback effects through
-    /// the global FF manager. Same device boundary as InitFFEffects: no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while that owner stays DEFERRED.
-    pub fn done_ff_effects_unsupported() {}
+    /// GAME 0x5802f0 (RVA 0x1802f0) `C_human::Can_DropOutFromCar_Free`
+    /// (`C_human.cpp:6330-6365`): checks whether the human can exit `car` on
+    /// `seat`'s free side (2.5 m offset along car-local `+x`/`-x`, ground
+    /// `TestLineV` probe, and two `TestSphereB` room checks with the car's
+    /// own dynamic collision excluded).
+    pub fn can_drop_out_from_car_free(
+        &mut self,
+        ctx: Option<&CarDropOutFreeContext>,
+        collision: &mut dyn HumanCollisionProbe,
+    ) -> bool {
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        if !ctx.seat_valid {
+            return false;
+        }
+        let mut off = [if ctx.seat_right { 2.5 } else { -2.5 }, 0.0, 0.0];
+        off = mat4_mul_dir(off, &ctx.car_matrix);
+        off[1] = 0.0;
+        self.next_coll_owners.clear();
+        self.next_coll_owners.push(ctx.car_dyn_coll);
+        collision.set_next_coll_owners(&self.next_coll_owners);
+        let mut pos = mat4_mul_point(ctx.seat_local_pos, &ctx.car_matrix);
+        let flags = DYNCOLLF_HUMAN | DYNCOLLF_UPPER;
+        let line_from = vec3_add(vec3_add(pos, off), [0.0, 1.0, 0.0]);
+        if let Some(hit) = collision.test_line_v(line_from, [0.0, -2.0, 0.0], flags, 0) {
+            pos[1] = hit.pos[1] + 0.7;
+        } else {
+            pos[1] += 1.0;
+        }
+        if collision.test_sphere_b(pos, off, 0.3, flags, 0) {
+            collision.clear_next_coll_owner();
+            return false;
+        }
+        if collision.test_sphere_b(vec3_add(pos, off), [0.0, 0.3, 0.0], 0.3, flags, 0) {
+            collision.clear_next_coll_owner();
+            return false;
+        }
+        collision.clear_next_coll_owner();
+        true
+    }
+    /// GAME 0x5805c0 (RVA 0x1805c0) `C_human::Can_DropOutFromCar`
+    /// (`C_human.cpp:6372-6412`): checks whether the human can exit the car
+    /// they currently occupy from `seat_override` (defaulting to `self.seat`
+    /// when negative), using a 1.2 m frame-relative side offset and excluding
+    /// both the human's and the car's dynamic collisions.
+    pub fn can_drop_out_from_car(
+        &mut self,
+        seat_override: i32,
+        ctx: &CarDropOutContext<'_>,
+        collision: &mut dyn HumanCollisionProbe,
+    ) -> bool {
+        let effective_seat = if seat_override < 0 {
+            self.seat
+        } else {
+            seat_override
+        };
+        if self.car.is_none() || effective_seat < 0 {
+            return false;
+        }
+        let seat_idx = effective_seat as usize;
+        let seat_right = match ctx.seat_right_for_seat.get(seat_idx) {
+            Some(Some(right)) => *right,
+            _ => return false,
+        };
+        let mut off = [if seat_right { 1.2 } else { -1.2 }, 0.0, 0.0];
+        off = mat4_mul_dir(off, &ctx.frame_matrix);
+        off[1] = 0.0;
+        self.next_coll_owners.clear();
+        for &coll_id in ctx.human_colls.iter().rev() {
+            self.next_coll_owners.push(coll_id);
+        }
+        self.next_coll_owners.push(ctx.car_dyn_coll);
+        collision.set_next_coll_owners(&self.next_coll_owners);
+        let mut pos = ctx.frame_world_pos;
+        let flags = DYNCOLLF_HUMAN | DYNCOLLF_UPPER;
+        let line_from = vec3_add(vec3_add(pos, off), [0.0, 1.0, 0.0]);
+        if let Some(hit) = collision.test_line_v(line_from, [0.0, -2.0, 0.0], flags, 0) {
+            pos[1] = hit.pos[1] + 0.7;
+        } else {
+            pos[1] += 1.0;
+        }
+        if collision.test_sphere_b(pos, off, 0.3, flags, 0) {
+            collision.clear_next_coll_owner();
+            return false;
+        }
+        if collision.test_sphere_b(vec3_add(pos, off), [0.0, 0.3, 0.0], 0.3, flags, 0) {
+            collision.clear_next_coll_owner();
+            return false;
+        }
+        collision.clear_next_coll_owner();
+        true
+    }
+    /// GAME 0x5706a0 (RVA 0x1706a0) `C_human::SoundsChange`
+    /// (`C_human.cpp:1732-1746`): turns off all active human sounds (step,
+    /// weapon, reload, pump, voice) immediately, plus the player's horn sound
+    /// when `is_player` holds. Returns the number of sounds turned off.
+    pub fn apply_sounds_change(
+        &self,
+        _mode: i32,
+        is_player: bool,
+        player_horn_sound: Option<SoundKey>,
+        backend: &mut dyn HumanSoundControlBackend,
+    ) -> usize {
+        let mut count = 0usize;
+        let handles = [
+            self.runtime.step_sound,
+            self.runtime.weapon_sound,
+            self.runtime.reload_sound,
+            self.runtime.pump_sound,
+            self.runtime.voice,
+        ];
+        for handle in handles.into_iter().flatten() {
+            backend.set_sound_on(handle, false, true);
+            count += 1;
+        }
+        if is_player {
+            if let Some(horn) = player_horn_sound {
+                backend.set_sound_on(horn, false, true);
+                count += 1;
+            }
+        }
+        count
+    }
+    /// GAME 0x5877a0 (RVA 0x1877a0) `C_human::InitFFEffects`
+    /// (`C_human.cpp:8084-8094`): creates and configures the four human
+    /// force-feedback effects (`shot`, `jump`, `hit`, `fall`).
+    pub fn init_ff_effects(ff: &mut dyn HumanForceFeedbackBackend) -> HumanForceFeedbackHandles {
+        let shot = ff.create_effect(FF_CONSTANT_FORCE, 0.0, 120_000, 1.0, 30, true);
+        ff.set_constant_force(shot, 1.0);
+        let jump = ff.create_effect(FF_SINE, std::f32::consts::PI, 500_000, 1.0, 20, true);
+        ff.set_periodic_force(jump, 1.0, 0.0, 0, 500_000);
+        let hit = ff.create_effect(FF_CONSTANT_FORCE, 0.0, 200_000, 1.0, 50, true);
+        ff.set_constant_force(hit, 1.0);
+        let fall = ff.create_effect(FF_RAMP_FORCE, 0.0, 400_000, 1.0, 40, true);
+        ff.set_ramp_force(fall, 1.0, -1.0);
+        HumanForceFeedbackHandles {
+            shot,
+            jump,
+            hit,
+            fall,
+        }
+    }
+    /// GAME 0x587880 (RVA 0x187880) `C_human::DoneFFEffects`
+    /// (`C_human.cpp:8097-8103`): deletes the four human force-feedback
+    /// effects in creation order (`shot`, `jump`, `hit`, `fall`).
+    pub fn done_ff_effects(
+        handles: HumanForceFeedbackHandles,
+        ff: &mut dyn HumanForceFeedbackBackend,
+    ) {
+        ff.delete_effect(handles.shot);
+        ff.delete_effect(handles.jump);
+        ff.delete_effect(handles.hit);
+        ff.delete_effect(handles.fall);
+    }
     /// GAME 0x570570 (RVA 0x170570) C_human::Death EXPLICIT UNSUPPORTED STUB
     /// (mafia-re 113b5b6 game/actors/C_human.cpp:1671-1697): the body zeroes
     /// the velocities and the ramp, drops the shadow, null-rotates the pose,
@@ -4558,16 +5736,45 @@ impl HumanState {
     /// touched and no owner is filed; the stub exists only to pin the address
     /// while those owners stay DEFERRED.
     pub fn dump_records_unsupported() {}
-    /// GAME 0x578ee0 (RVA 0x178ee0) C_human::PoseInterpolate EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.h:537,
-    /// game/actors/C_human.cpp:4557-4622): the body eases the three staged
-    /// pose frames (back1, back2, neck) toward their target directions by
-    /// `time / 1000 * PI` radians (at least 0.03) and detaches them once a
-    /// dead human settles. Every read and write belongs to the pose/frame
-    /// owners, which do not exist here, so no state is touched and no owner
-    /// is filed; the stub exists only to pin the address while those owners
-    /// stay DEFERRED.
-    pub fn pose_interpolate_unsupported(_time: u32) {}
+    /// GAME 0x578ee0 (RVA 0x178ee0) `C_human::PoseInterpolate`
+    /// (`C_human.cpp:4588-4653`): eases the three pose frames (`back1`,
+    /// `back2`, `neck`) toward their target directions at `time / 1000 * PI`
+    /// rad (minimum threshold 0.03 rad), and detaches all present poses once
+    /// a dead human finishes settling.
+    pub fn pose_interpolate(&mut self, time: u32, backend: &mut dyn HumanPoseInterpolateBackend) {
+        self.runtime.pose_moving = false;
+        let speed = (time as f32 / 1000.0) * std::f32::consts::PI;
+        let max_angle = 0.03f32.max(speed);
+
+        let targets = [
+            (0usize, self.runtime.pose_back1_dir),
+            (1usize, self.runtime.pose_back2_dir),
+            (2usize, self.runtime.pose_neck_dir),
+        ];
+        for (slot, target_dir) in targets {
+            if let Some(rot) = backend.pose_rot1(slot) {
+                let dir = quat_rotation_matrix_z(rot);
+                let angle = vec3_angle_to(dir, target_dir);
+                if angle.is_finite() && angle > max_angle {
+                    let t = (speed / angle).clamp(0.0, 1.0);
+                    let blended = vec3_add(vec3_scale(dir, 1.0 - t), vec3_scale(target_dir, t));
+                    backend.set_pose_dir(slot, vec3_normalize(blended), 0.0);
+                    self.runtime.pose_moving = true;
+                } else {
+                    backend.set_pose_dir(slot, target_dir, 0.0);
+                }
+            }
+        }
+
+        if self.runtime.dead && !self.runtime.pose_moving {
+            let names = ["back1", "back2", "neck"];
+            for (slot, name) in names.iter().enumerate() {
+                if self.runtime.poses[slot].is_some() {
+                    backend.detach_pose(name);
+                }
+            }
+        }
+    }
     /// GAME 0x585c60 (RVA 0x185c60) C_human::Do_Holster carry guard
     /// (mafia-re 113b5b6 game/actors/C_human.h:610,
     /// game/actors/C_human.cpp:7557-7561): a carried box or dead body diverts
@@ -4610,23 +5817,119 @@ impl HumanState {
             BoxDropNext::StageSceneDrop
         }
     }
-    /// GAME 0x5747d0 (RVA 0x1747d0, VA 0x5747d0) C_human::ShiftAnimation
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:3033): the body looks the current animation up
-    /// in the global table, creates its set through the animation cache, and
-    /// ticks the animation machine and the frame at each matching notify key.
-    /// The animation-cache, table and frame owners do not exist here, so no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while those owners stay DEFERRED.
-    pub fn shift_animation_unsupported(_note: i32) {}
-    /// GAME 0x5748f0 (RVA 0x1748f0, VA 0x5748f0) C_human::ChangeState
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:3085): the body switches on the actor state and
-    /// drives collision sets, using-object filing, shadow frames and dead-body
-    /// pickup records. The collision, mission, shadow and frame owners do not
-    /// exist here, so no state is touched and no owner is filed; the stub
-    /// exists only to pin the address while those owners stay DEFERRED.
-    pub fn change_state_unsupported() {}
+    /// GAME 0x5747d0 (RVA 0x1747d0) `C_human::ShiftAnimation`
+    /// (`C_human.cpp:3060-3089`): resolves the current `anim_id` name
+    /// (substituting `'?'` with `'L'`/`'R'` from `runtime.anim_left`),
+    /// scans the `"notify"` note keys of its animation set, and ticks the
+    /// animation machine and frame for every key matching `note`. Returns the
+    /// number of matching ticks applied.
+    pub fn shift_animation(
+        &self,
+        note: i32,
+        backend: &mut dyn HumanShiftAnimationBackend,
+    ) -> usize {
+        let Some(raw_name) = backend.lookup_anim_name(self.anim_id) else {
+            return 0;
+        };
+        let resolved_name = if let Some(idx) = raw_name.find('?') {
+            let mut s = raw_name;
+            let side = if self.runtime.anim_left { "L" } else { "R" };
+            s.replace_range(idx..=idx, side);
+            s
+        } else {
+            raw_name
+        };
+        let Some(keys) = backend.note_keys_for_anim(&resolved_name, "notify") else {
+            return 0;
+        };
+        let mut ticks = 0usize;
+        for (time, value) in keys {
+            if i32::from(value) == note {
+                backend.tick_anim_machine_and_frame(time);
+                ticks += 1;
+            }
+        }
+        ticks
+    }
+    /// GAME 0x5748f0 (RVA 0x1748f0) `C_human::ChangeState`
+    /// (`C_human.cpp:3111-3185`): applies actor-state transitions across
+    /// `ACTSTATE_ACTIVE`, `ACTSTATE_NONE` (including dead-body animation
+    /// finish, search/move using-object staging, pose invalidation, and
+    /// fallthrough), and `ACTSTATE_INACTIVE`.
+    pub fn change_state(&mut self, backend: &mut dyn HumanChangeStateBackend) {
+        match self.runtime.act_state {
+            ACTSTATE_ACTIVE => {
+                if self.car.is_none() {
+                    self.colls_active = true;
+                }
+                backend.activate_colls(HUMAN_COLLS_ALL);
+                if backend.is_entity() && backend.has_event_use_ab() && self.runtime.ab_created {
+                    backend.add_entity_using_object();
+                }
+                if self.runtime.shadow_frame.is_none() && self.car.is_none() {
+                    self.runtime.shadow_frame = backend.add_human_shadow();
+                }
+            }
+            ACTSTATE_NONE => {
+                if self.runtime.dead {
+                    if self.car.is_none() && self.using_car.is_none() {
+                        for channel in [0usize, 1usize] {
+                            if let Some((end, time, blend)) = backend.channel_anim_state(channel) {
+                                if blend > 0.5 && time < end {
+                                    backend.tick_frame(end - time);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(back_pos) = backend.find_back1_world_pos() {
+                        let pos = [back_pos[0], back_pos[1] + 0.5, back_pos[2]];
+                        let search = HumanDeadBodyUsingObject {
+                            pos,
+                            radius_sq: 0.7,
+                            flags: 0,
+                            item_id: GAMEITEM_SPECIAL_ACTION,
+                            ammo_loaded: USING_ACTION_SEARCH_DEAD_BODY,
+                        };
+                        self.runtime.using_objects[0] = Some(search);
+                        if self.car.is_none() {
+                            backend.add_dead_body_using_object(search);
+                        }
+                        let move_body = HumanDeadBodyUsingObject {
+                            pos,
+                            radius_sq: 0.7,
+                            flags: 0,
+                            item_id: GAMEITEM_SPECIAL_ACTION,
+                            ammo_loaded: USING_ACTION_MOVE_DEAD_BODY,
+                        };
+                        self.runtime.using_objects[1] = Some(move_body);
+                    }
+                    backend.pose_validate(false);
+                }
+                // Intentional fallthrough into ACTSTATE_INACTIVE matching C_human.cpp:3174.
+                self.colls_active = false;
+                backend.deactivate_colls(self.runtime.dead);
+                if backend.is_entity() {
+                    backend.del_entity_using_object();
+                }
+                if self.runtime.shadow_frame.is_some() {
+                    backend.del_human_shadow();
+                    self.runtime.shadow_frame = None;
+                }
+            }
+            ACTSTATE_INACTIVE => {
+                self.colls_active = false;
+                backend.deactivate_colls(self.runtime.dead);
+                if backend.is_entity() {
+                    backend.del_entity_using_object();
+                }
+                if self.runtime.shadow_frame.is_some() {
+                    backend.del_human_shadow();
+                    self.runtime.shadow_frame = None;
+                }
+            }
+            _ => {}
+        }
+    }
     /// GAME 0x575ca0 (RVA 0x175ca0, VA 0x575ca0) C_human::CreateDynColls
     /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
     /// game/actors/C_human.cpp:3561): the body allocates the two dynamic
@@ -4643,38 +5946,133 @@ impl HumanState {
     /// owner is filed; the stub exists only to pin the address while that
     /// owner stays DEFERRED.
     pub fn erase_dyn_colls_unsupported() {}
-    /// GAME 0x576040 (RVA 0x176040, VA 0x576040) C_human::UpdateDynColl
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:3667): the body re-poses the dynamic collision
-    /// spheres from the model's frames while they are active. The
-    /// frame/collision owners do not exist here, so no state is touched and
-    /// no owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED.
-    pub fn update_dyn_coll_unsupported() {}
-    /// GAME 0x579630 (RVA 0x179630, VA 0x579630) C_human::PoseSetPoseNormal
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:4626): the verdict needs the neck child frame,
-    /// the world-direction math and the base frame (pose flag/latch writes).
-    /// The frame owner does not exist here, so no verdict is produced and no
-    /// owner is filed; the stub exists only to pin the address while that
-    /// owner stays DEFERRED. The native `bool` answer is preserved in the
-    /// return type.
-    pub fn pose_set_pose_normal_unsupported() -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: POSE_SET_POSE_NORMAL_ENTRY,
-        })
+    /// GAME 0x576040 (RVA 0x176040) `C_human::UpdateDynColl`
+    /// (`C_human.cpp:3691-3736`): updates dynamic collision sphere positions
+    /// from their attached model frames using `DYN_COLLS_OFFSET` (`[0.8, -0.3]`),
+    /// handling on-foot active spheres (respecting `lower_coll_off`), train or
+    /// truck-back local-space spheres, and a dead on-foot human's upper sphere.
+    pub fn update_dyn_coll(
+        &self,
+        colls: &mut [Option<DynCollUpdateSlot>],
+        car_type: Option<u32>,
+        parent_matrix: Option<[[f32; 4]; 4]>,
+        on_dyn_update: &mut dyn FnMut(usize, [f32; 3]),
+    ) {
+        let count = colls.len().min(DYN_COLLS_OFFSET.len());
+        if self.colls_active {
+            if self.car.is_none() {
+                for i in (0..count).rev() {
+                    let Some(slot) = colls[i].as_mut() else {
+                        continue;
+                    };
+                    if self.runtime.lower_coll_off && (slot.flags & DYNCOLLF_LOWER) != 0 {
+                        continue;
+                    }
+                    let mut p = slot.frame_world_pos;
+                    p[1] += DYN_COLLS_OFFSET[i];
+                    slot.sphere_pos = p;
+                    on_dyn_update(i, p);
+                }
+            } else if car_type == Some(ACTOR_RAILWAY)
+                || (car_type == Some(ACTOR_CAR) && self.seat == HUMAN_SEAT_NONE)
+            {
+                let inv = parent_matrix
+                    .and_then(|m| mat4_inverse(&m))
+                    .unwrap_or_else(mat4_identity);
+                for i in (0..count).rev() {
+                    let Some(slot) = colls[i].as_mut() else {
+                        continue;
+                    };
+                    let mut p = slot.frame_world_pos;
+                    p[1] += DYN_COLLS_OFFSET[i];
+                    p = mat4_mul_point(p, &inv);
+                    slot.sphere_pos = p;
+                }
+            }
+        } else if self.car.is_none() {
+            for i in (0..count).rev() {
+                if let Some(slot) = colls[i].as_mut() {
+                    if self.runtime.dead && (slot.flags & DYNCOLLF_UPPER) != 0 {
+                        let mut p = slot.frame_world_pos;
+                        p[1] += DYN_COLLS_OFFSET[i];
+                        slot.sphere_pos = p;
+                        on_dyn_update(i, p);
+                    }
+                }
+            }
+        }
     }
-    /// GAME 0x579ea0 (RVA 0x179ea0, VA 0x579ea0) C_human::PoseSetPoseAimed
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:4667): same frame/matrix boundary as
-    /// PoseSetPoseNormal with the narrower aimed cone (PI/3). The frame owner
-    /// does not exist here, so no verdict is produced and no owner is filed;
-    /// the stub exists only to pin the address while that owner stays
-    /// DEFERRED. The native `bool` answer is preserved in the return type.
-    pub fn pose_set_pose_aimed_unsupported() -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: POSE_SET_POSE_AIMED_ENTRY,
-        })
+    /// GAME 0x579630 (RVA 0x179630) `C_human::PoseSetPoseNormal`
+    /// (`C_human.cpp:4657-4693`): turns back1/back2 (`4*fdir + d`) and neck
+    /// (`2*fdir + 3*d`) into model space toward `pos` within a `PI/2` cone.
+    pub fn pose_set_pose_normal(&mut self, pos: [f32; 3], ctx: &HumanPoseTargetContext) -> bool {
+        if self.using_car.is_some() {
+            return false;
+        }
+        if self.car.is_some() && ctx.car_is_car && self.seat != HUMAN_SEAT_NONE {
+            return false;
+        }
+        let Some(neck_pos) = ctx.neck_world_pos else {
+            return false;
+        };
+        let d_raw = vec3_sub(pos, neck_pos);
+        let angle = vec3_angle_to(d_raw, self.dir);
+        if !angle.is_finite() || angle > std::f32::consts::FRAC_PI_2 {
+            return false;
+        }
+        let fdir = vec3_normalize(ctx.frame_world_dir);
+        let d = vec3_normalize(d_raw);
+        let back = vec3_normalize(vec3_add(vec3_scale(fdir, 4.0), d));
+        let head = vec3_normalize(vec3_add(vec3_scale(fdir, 2.0), vec3_scale(d, 3.0)));
+        if self.base_frame.is_none() && self.runtime.base_frame_key.is_none() {
+            return false;
+        }
+        let inv = mat4_inverse(&ctx.frame_matrix).unwrap_or_else(mat4_identity);
+        let back_local = mat4_mul_dir(back, &inv);
+        let head_local = mat4_mul_dir(head, &inv);
+        self.runtime.pose_back1_dir = back_local;
+        self.runtime.pose_back2_dir = back_local;
+        self.runtime.pose_neck_dir = head_local;
+        self.runtime.pose_flags &= !(HUMAN_POSEF_AIMED | HUMAN_POSEF_NULL_ROTATE);
+        self.runtime.pose_flags |= HUMAN_POSEF_NEW;
+        self.runtime.pose_pos = pos;
+        self.runtime.pose_moving = true;
+        true
+    }
+    /// GAME 0x579ea0 (RVA 0x179ea0) `C_human::PoseSetPoseAimed`
+    /// (`C_human.cpp:4698-4731`): turns back1/back2 (`fdir + d`) into model
+    /// space while keeping neck straight (`[0, 0, 1]`) within a `PI/3` cone.
+    pub fn pose_set_pose_aimed(&mut self, pos: [f32; 3], ctx: &HumanPoseTargetContext) -> bool {
+        if self.using_car.is_some() {
+            return false;
+        }
+        if self.car.is_some() && ctx.car_is_car && self.seat != HUMAN_SEAT_NONE {
+            return false;
+        }
+        let Some(neck_pos) = ctx.neck_world_pos else {
+            return false;
+        };
+        let d_raw = vec3_sub(pos, neck_pos);
+        let angle = vec3_angle_to(d_raw, self.dir);
+        if !angle.is_finite() || angle > std::f32::consts::FRAC_PI_3 {
+            return false;
+        }
+        let fdir = vec3_normalize(ctx.frame_world_dir);
+        let d = vec3_normalize(d_raw);
+        let back = vec3_normalize(vec3_add(fdir, d));
+        if self.base_frame.is_none() && self.runtime.base_frame_key.is_none() {
+            return false;
+        }
+        let inv = mat4_inverse(&ctx.frame_matrix).unwrap_or_else(mat4_identity);
+        let back_local = mat4_mul_dir(back, &inv);
+        self.runtime.pose_back1_dir = back_local;
+        self.runtime.pose_back2_dir = back_local;
+        self.runtime.pose_neck_dir = [0.0, 0.0, 1.0];
+        self.runtime.pose_flags &= !HUMAN_POSEF_NULL_ROTATE;
+        self.runtime.pose_flags |= HUMAN_POSEF_NEW | HUMAN_POSEF_AIMED;
+        self.runtime.pose_pos = pos;
+        self.runtime.pose_moving = true;
+        true
     }
     /// GAME 0x57ec20 (RVA 0x17ec20, VA 0x57ec20) C_human::ChangeWeaponModel
     /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
@@ -4684,139 +6082,1470 @@ impl HumanState {
     /// no owner is filed; the stub exists only to pin the address while those
     /// owners stay DEFERRED.
     pub fn change_weapon_model_unsupported() {}
-    /// GAME 0x57faa0 (RVA 0x17faa0, VA 0x57faa0) C_human::DropOutItems
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:6146): the entry gate (both hand frames present
-    /// plus a non-empty staged list, see `drop_out_items_gate`) is pure, but
-    /// the drop program creates model frames, opens them through the model
-    /// cache and files physical weapon actors through the mission/scene
-    /// owners. Those owners do not exist here, so no verdict is produced and
-    /// no owner is filed; the stub exists only to pin the address while they
-    /// stay DEFERRED. The native `bool` answer is preserved in the return
-    /// type.
-    pub fn drop_out_items_unsupported() -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: DROP_OUT_ITEMS_ENTRY,
-        })
+    /// GAME 0x57faa0 (RVA 0x17faa0) `C_human::DropOutItems`
+    /// (`C_human.cpp:6191-6300`): drops each carried item as a physical weapon
+    /// with hit-sound classification, crouching/standing placement, ammo
+    /// truncation, dry-fire/clip-out effects, and thief-indicator clear.
+    pub fn drop_out_items(
+        &mut self,
+        items: &[HumanInventoryItem],
+        backend: &mut dyn HumanDropOutItemsBackend,
+    ) -> bool {
+        if self.runtime.right_hand.is_none() || self.runtime.left_hand.is_none() {
+            return false;
+        }
+        if items.is_empty() {
+            return false;
+        }
+        self.runtime.idle_time = (backend.rnd(5000) as i32).saturating_add(5000);
+        self.runtime.breath_time = -1;
+        self.aimed = false;
+        self.fire_held = false;
+        self.runtime.throw_swung = false;
+        if backend.is_player() {
+            backend.clear_indicator_flags(INDF_THIEF);
+        }
+        let mut dropped = false;
+        let num_game_items = backend.num_game_items();
+        for item_src in items.iter().rev() {
+            let item_id = item_src.item_id();
+            let Some(model_name) = backend.item_model_name(item_id) else {
+                continue;
+            };
+            if model_name.is_empty() {
+                continue;
+            }
+            let pos = if !self.crouching {
+                backend.right_hand_world_pos()
+            } else {
+                let fp = backend.frame_world_pos();
+                [fp[0], fp[1] + 0.6, fp[2]]
+            };
+            let mut item = *item_src;
+            if item_id > 1 && u32::from(item_id) < num_game_items {
+                if let Some((ammo_max, spare_max)) = backend.item_ammo_limits(item_id) {
+                    truncate_item_ammo(&mut item, ammo_max, spare_max);
+                }
+            }
+            let spawn = DroppedWeaponSpawn {
+                model_name,
+                pos,
+                dir: self.dir,
+                scale: [1.0, 1.0, 1.0],
+                hit_sound: dropped_item_hit_sound(item_id),
+                weight: 10.0,
+                velocity: [self.dir[2], 0.2, -self.dir[0]],
+                friction: 0.45,
+                item,
+                fake_weapon_effect: item_src.ammo_loaded() == 0,
+                bez_zasobniku_effect: item_src.clip_out() != 0,
+            };
+            if backend.spawn_dropped_weapon(spawn) {
+                dropped = true;
+            }
+        }
+        dropped
     }
-    /// GAME 0x580ca0 (RVA 0x180ca0, VA 0x580ca0)
-    /// C_human::ZasrateLezeniZAuta_ve2rano EXPLICIT UNSUPPORTED STUB (mafia-re
-    /// 113b5b6 game/actors/C_human.cpp:6427; the name is the upstream working
-    /// name for the wreck-climb exit, NOT original): the verdict runs the
-    /// seat-side matrix exit, the ground/room collision probes and the
-    /// car/scene handoff (owner clear, shadow, indicators, camera, inventory
-    /// drop, weapon remodel, climb animation). The car, collision, scene and
-    /// animation owners do not exist here, so no verdict is produced and no
-    /// owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED. The native `bool` answer is preserved in the
-    /// return type.
-    pub fn zasrate_lezeni_ve2rano_unsupported() -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: ZASRATE_LEZENI_VE2RANO_ENTRY,
-        })
+    /// GAME 0x580ca0 (RVA 0x180ca0) `C_human::ZasrateLezeniZAuta_ve2rano`
+    /// (`C_human.cpp:6474-6558`): emergency crawl exit from an overturned car
+    /// (falling back to `zasrate_vybliknuti_ve3rano` when tilted > 0.7 rad or
+    /// blocked by a wall beside the seat).
+    pub fn zasrate_lezeni_ve2rano(
+        &mut self,
+        ctx: &CarEmergencyExitContext,
+        collision: &mut dyn HumanCollisionProbe,
+        backend: &mut dyn HumanCarEmergencyExitBackend,
+    ) -> bool {
+        if self.car.is_none() || !ctx.is_car || self.seat == HUMAN_SEAT_NONE {
+            return false;
+        }
+        let up = mat4_mul_dir([0.0, 1.0, 0.0], &ctx.car_matrix);
+        let angle_down = vec3_angle_to(up, [0.0, -1.0, 0.0]);
+        if !angle_down.is_finite() || angle_down > 0.55 {
+            let angle_up = vec3_angle_to(up, [0.0, 1.0, 0.0]);
+            if angle_up.is_finite() && angle_up > 0.7 {
+                self.zasrate_vybliknuti_ve3rano(ctx, collision, backend);
+                return true;
+            }
+            return false;
+        }
+        let mut v_pos = ctx.seat_local_pos;
+        let mut exit_pos = ctx.seat_local_pos;
+        let mut exit_dir = if exit_pos[0] < 0.0 {
+            exit_pos[0] = -2.5;
+            [-1.0, 0.0, 0.0]
+        } else {
+            exit_pos[0] = 2.5;
+            [1.0, 0.0, 0.0]
+        };
+        v_pos = mat4_mul_point(v_pos, &ctx.car_matrix);
+        exit_pos = mat4_mul_point(exit_pos, &ctx.car_matrix);
+        exit_dir = mat4_mul_dir(exit_dir, &ctx.car_matrix);
+        exit_pos[1] += ground_delta_y(exit_pos, collision);
+        let mut d = vec3_sub(exit_pos, v_pos);
+        d[1] = 0.0;
+        v_pos[1] = exit_pos[1] + 0.5;
+        if collision.test_line_h(v_pos, d, 0, 0).is_some() {
+            self.zasrate_vybliknuti_ve3rano(ctx, collision, backend);
+            return true;
+        }
+        if self.seat == 0 {
+            backend.set_car_engine_on(false, false);
+            if ctx.shvestky_active {
+                backend.shvestky_drive_car_none();
+            }
+        }
+        let old_car = self.car;
+        self.car = None;
+        self.using_car = None;
+        backend.police_human_car_exit(old_car);
+        self.runtime.pos = exit_pos;
+        self.dir = exit_dir;
+        backend.set_frame_pos_dir_update(exit_pos, exit_dir);
+        backend.link_frame_to_primary_sector(0);
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.set_frame_sector_pos_from_base();
+        }
+        backend.set_car_owner_none(self.seat, 0.0);
+        if ctx.game_initialized {
+            self.colls_active = true;
+            backend.activate_colls(HUMAN_COLLS_ALL);
+            self.runtime.shadow_frame = backend.add_human_shadow();
+        }
+        if ctx.is_player {
+            backend.indicator_set_aimed();
+            backend.clear_indicator_flags(
+                INDF_RADAR | INDF_TACHOMETR | INDF_SPEED_LIMITER | INDF_CAR_DAMAGE | INDF_MAP,
+            );
+            backend.camera_push_mode_and_look_to_frame();
+        }
+        let dropped = backend.inventory_set_in_car_false_dropped();
+        if !dropped.is_empty() {
+            backend.drop_out_items(&dropped);
+        }
+        self.change_weapon_model_calls = self.change_weapon_model_calls.saturating_add(1);
+        backend.change_weapon_model();
+        if let Some(m) = self.runtime.weapon_model {
+            backend.set_weapon_model_on(m, true);
+        }
+        if let Some(m2) = self.runtime.weapon_model2 {
+            backend.set_weapon_model_on(m2, true);
+        }
+        self.next_anim_id = ANIM_AUTO_LEZENI_Z_VRAKU;
+        self.person_anim_request = Some(HumanPersonAnimRequest {
+            blend: 0.0,
+            stance: true,
+            play_once: false,
+        });
+        backend.set_stage_blending_dir();
+        let length = backend.active_anim_length();
+        if length > 250 {
+            self.runtime.action_time = (length - 250) as i32;
+            self.runtime.last_velocity = [0.0; 3];
+            self.runtime.velocity_ramp = 0.0;
+            self.action_state = HUMAN_ACTION_WAIT;
+        }
+        Self::hide_legs_empty(false);
+        true
     }
-    /// GAME 0x581220 (RVA 0x181220, VA 0x581220)
-    /// C_human::ZasrateVybliknutiZAuta_ve3rano EXPLICIT UNSUPPORTED STUB
-    /// (mafia-re 113b5b6 game/actors/C_human.cpp:6519; the name is the
-    /// upstream working name for the wreck-throw exit, NOT original): the body
-    /// places the human beside the car's front AI point through the car
-    /// matrix and runs the same car/scene handoff as the Lezeni exit. The
-    /// car, collision, scene and animation owners do not exist here, so no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while those owners stay DEFERRED.
-    pub fn zasrate_vybliknuti_ve3rano_unsupported() {}
-    /// GAME 0x5878d0 (RVA 0x1878d0, VA 0x5878d0) C_human::_intern_ForceDeath
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:8061): the body picks a random death animation
-    /// through the animation cache, stops and replays the model channels, and
-    /// then writes the energy/alive/disabled words. The animation-cache and
-    /// model owners do not exist here, so no state is touched (not even the
-    /// trailing words, which the cache run owns) and no owner is filed; the
-    /// stub exists only to pin the address while those owners stay DEFERRED.
-    pub fn intern_force_death_unsupported() {}
-    /// GAME 0x588b40 (RVA 0x188b40, VA 0x588b40)
-    /// C_human::_intern_ThrowMeFromCar EXPLICIT UNSUPPORTED STUB (mafia-re
-    /// 113b5b6 game/actors/C_human.cpp:8374): the body reads the seat
-    /// properties through the car, clears the driver seat and re-links the
-    /// frame through the car matrix. The car, seat-property and frame owners
-    /// do not exist here, so no state is touched and no owner is filed; the
-    /// stub exists only to pin the address while those owners stay DEFERRED.
-    pub fn intern_throw_me_from_car_unsupported() {}
-    /// GAME 0x58ac90 (RVA 0x18ac90, VA 0x58ac90) C_human::Activate EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:9043): the
-    /// body re-arms the human (alive/render/act-state words) through the
-    /// frame SetOn and the animation-machine Init plus the property-bank
-    /// copy. The frame and animation-machine owners do not exist here, so no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while those owners stay DEFERRED.
-    pub fn activate_unsupported() {}
-    /// GAME 0x58b330 (RVA 0x18b330, VA 0x58b330) C_human::Deactivate EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:9177): the
-    /// body unlinks the using objects and the shadow through the mission,
-    /// restores the pre-cutscene model and releases the animation machine.
-    /// The mission, model and animation owners do not exist here, so no state
-    /// is touched and no owner is filed; the stub exists only to pin the
-    /// address while those owners stay DEFERRED.
-    pub fn deactivate_unsupported() {}
-    /// GAME 0x58d020 (RVA 0x18d020, VA 0x58d020) C_human::FreeHand EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:9626):
-    /// the body runs the Do_Holster carry gate (owned separately as
-    /// `holster_requires_carry_drop`), then harvests the hand frames into a
-    /// vector and files each as a physical thing through the
-    /// scene/physics/mission owners. The frame, scene and physics owners do
-    /// not exist here, so no state is touched and no owner is filed; the
-    /// stub exists only to pin the address while those owners stay DEFERRED.
-    pub fn free_hand_unsupported() {}
-    /// GAME 0x58d2c0 (RVA 0x18d2c0, VA 0x58d2c0) C_human::StartWeaponEffect
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:9673): the body arms the reload/shot effect
-    /// moves (cylinder slide, clip drop, shells, left-hand clip) through the
-    /// weapon-model frames, the driver visuals and the physics/mission
-    /// owners. The inventory, frame, driver and physics owners do not exist
-    /// here, so no state is touched (not even the leading `effect_step = 0`,
-    /// which the effect program owns) and no owner is filed; the stub exists
-    /// only to pin the address while those owners stay DEFERRED.
-    pub fn start_weapon_effect_unsupported(_effect: i32) {}
-    /// GAME 0x58da70 (RVA 0x18da70, VA 0x58da70) C_human::TickWeaponEffect
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:9872): the body advances `effect_pos` by
-    /// `time * effect_speed` and poses the effect frame (cylinder/slide/
-    /// foregrip) per the right-hand item. The effect-frame and inventory
-    /// owners do not exist here, so no state is touched and no owner is
-    /// filed; the stub exists only to pin the address while those owners
-    /// stay DEFERRED.
-    pub fn tick_weapon_effect_unsupported(_time_ms: u32) {}
-    /// GAME 0x58a5a0 (RVA 0x18a5a0, VA 0x58a5a0)
-    /// C_human::EineMeineKleineAutoInLuft EXPLICIT UNSUPPORTED STUB
-    /// (mafia-re 113b5b6 game/actors/C_human.cpp:8852; the name is the
-    /// upstream PS2 working name for the burning-wreck ride, NOT original):
-    /// the body links the frame to the wreck, swaps the model to the burnt
-    /// one, kills the human through Death and stages the death animation at
-    /// its last frame. The frame, model-change, death, animation and
-    /// indicator owners do not exist here, so no state is touched and no
-    /// owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED.
-    pub fn eine_meine_kleine_auto_in_luft_unsupported() {}
-    /// GAME 0x587190 (RVA 0x187190, VA 0x587190)
-    /// C_human::_intern_ChangeModel EXPLICIT UNSUPPORTED STUB (mafia-re
-    /// 113b5b6 game/actors/C_human.cpp:7883): the body keeps the original
-    /// model name, invalidates the actor, drops the shadow, stops the
-    /// animations, erases the dynamic collisions and rebuilds poses, hand
-    /// targets and shadow for the new model. The frame, model-cache,
-    /// collision, shadow and mission owners do not exist here, so no state
-    /// is touched and no owner is filed; the stub exists only to pin the
-    /// address while those owners stay DEFERRED.
-    pub fn intern_change_model_unsupported() {}
-    /// GAME 0x582180 (RVA 0x182180, VA 0x582180) C_human::Use_Actor EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:6681): the
-    /// body dispatches the use action over doors, turnouts, cars, railway
-    /// wagons and trucks (seat checks through Can_EnterToCar and
-    /// GetSeatProperty, traffic/police handoffs, climb animations). The
-    /// door/turnout/car/rail actors plus the scene, police and animation
-    /// owners do not exist here, so no state is touched and no owner is
-    /// filed; the stub exists only to pin the address while those owners
-    /// stay DEFERRED.
-    pub fn use_actor_unsupported() {}
+    /// GAME 0x581220 (RVA 0x181220) `C_human::ZasrateVybliknutiZAuta_ve3rano`
+    /// (`C_human.cpp:6566-6658`): fallback emergency ejection beside the car's
+    /// front AI point, then back AI point on the opposite side, then on the
+    /// roof above the seat.
+    pub fn zasrate_vybliknuti_ve3rano(
+        &mut self,
+        ctx: &CarEmergencyExitContext,
+        collision: &mut dyn HumanCollisionProbe,
+        backend: &mut dyn HumanCarEmergencyExitBackend,
+    ) {
+        if self.car.is_none() || !ctx.is_car || self.seat == HUMAN_SEAT_NONE {
+            return;
+        }
+        let wpos = ctx.car_world_pos;
+        let car_dir = ctx.car_world_dir;
+        self.dir = car_dir;
+
+        // First candidate: beside front AI point on seat's side
+        let d_raw = vec3_sub(ctx.ai_front, wpos);
+        let len = vec3_magnitude(d_raw);
+        let d_norm = vec3_normalize(d_raw);
+        let mut exit_pos = vec3_add(wpos, vec3_scale(d_norm, len + 0.5));
+        let d_side = vec3_scale(d_norm, 0.4);
+        let mut side = [-d_side[2], 0.0, d_side[0]];
+        if !ctx.seat_left {
+            side = vec3_scale(side, -1.0);
+        }
+        exit_pos = vec3_add(exit_pos, side);
+        exit_pos[1] += ground_delta_y(exit_pos, collision);
+        let from1 = vec3_sub(
+            vec3_add(exit_pos, [0.0, 0.5, 0.0]),
+            vec3_scale(car_dir, 1.3),
+        );
+        let coll1 =
+            collision.test_sphere_b(from1, vec3_scale(car_dir, 1.6), 0.25, DYNCOLLF_UPPER, 0);
+        let coll2 = collision.test_sphere_b(
+            vec3_add(exit_pos, [0.0, 0.5, 0.0]),
+            [0.0, 0.5, 0.0],
+            0.3,
+            DYNCOLLF_UPPER,
+            0,
+        );
+        if coll1 || coll2 {
+            // Second candidate: beside back AI point on opposite side
+            let d_raw = vec3_sub(ctx.ai_back, wpos);
+            let len = vec3_magnitude(d_raw);
+            let d_norm = vec3_normalize(d_raw);
+            exit_pos = vec3_add(wpos, vec3_scale(d_norm, len + 0.5));
+            let d_side = vec3_scale(d_norm, 0.4);
+            let mut side = [-d_side[2], 0.0, d_side[0]];
+            if ctx.seat_left {
+                side = vec3_scale(side, -1.0);
+            }
+            exit_pos = vec3_add(exit_pos, side);
+            exit_pos[1] += ground_delta_y(exit_pos, collision);
+            let from2 = vec3_add(
+                vec3_add(exit_pos, [0.0, 0.5, 0.0]),
+                vec3_scale(car_dir, 1.3),
+            );
+            let coll1 =
+                collision.test_sphere_b(from2, vec3_scale(car_dir, -1.6), 0.25, DYNCOLLF_UPPER, 0);
+            let coll2 = collision.test_sphere_b(
+                vec3_add(exit_pos, [0.0, 0.5, 0.0]),
+                [0.0, 0.5, 0.0],
+                0.3,
+                DYNCOLLF_UPPER,
+                0,
+            );
+            if coll1 || coll2 {
+                // Final fallback: on the roof above the seat
+                exit_pos = mat4_mul_point(ctx.seat_local_pos, &ctx.car_matrix);
+                exit_pos[1] += 1.5;
+                exit_pos[1] += ground_delta_y(exit_pos, collision);
+            }
+        }
+        if self.seat == 0 {
+            backend.set_car_engine_on(false, false);
+            if ctx.shvestky_active {
+                backend.shvestky_drive_car_none();
+            }
+        }
+        let old_car = self.car;
+        self.car = None;
+        self.using_car = None;
+        backend.police_human_car_exit(old_car);
+        self.runtime.pos = exit_pos;
+        backend.set_frame_pos_dir_update(exit_pos, car_dir);
+        backend.link_frame_to_primary_sector(0);
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.set_frame_sector_pos_from_base();
+        }
+        if ctx.is_player {
+            backend.clear_indicator_flags(
+                INDF_TACHOMETR | INDF_SPEED_LIMITER | INDF_CAR_DAMAGE | INDF_MAP,
+            );
+        }
+        backend.set_car_owner_none(self.seat, 0.0);
+        if ctx.game_initialized {
+            self.colls_active = true;
+            backend.activate_colls(HUMAN_COLLS_ALL);
+            self.runtime.shadow_frame = backend.add_human_shadow();
+        }
+        if ctx.is_player {
+            backend.indicator_set_aimed();
+            backend.camera_set_car_none();
+            backend.clear_indicator_flags(
+                INDF_RADAR | INDF_TACHOMETR | INDF_SPEED_LIMITER | INDF_CAR_DAMAGE | INDF_MAP,
+            );
+        }
+        let dropped = backend.inventory_set_in_car_false_dropped();
+        if !dropped.is_empty() {
+            backend.drop_out_items(&dropped);
+        }
+        self.change_weapon_model_calls = self.change_weapon_model_calls.saturating_add(1);
+        backend.change_weapon_model();
+        if let Some(m) = self.runtime.weapon_model {
+            backend.set_weapon_model_on(m, true);
+        }
+        if let Some(m2) = self.runtime.weapon_model2 {
+            backend.set_weapon_model_on(m2, true);
+        }
+        self.action_state = HUMAN_ACTION_STAND;
+        self.apply_do_breath();
+        self.person_anim_request = Some(HumanPersonAnimRequest {
+            blend: 0.0,
+            stance: true,
+            play_once: false,
+        });
+        backend.set_stage_blending_dir();
+        Self::hide_legs_empty(false);
+    }
+    /// GAME 0x5878d0 (RVA 0x1878d0) `C_human::_intern_ForceDeath`
+    /// (`C_human.cpp:8108-8151`): selects one of 9 standing death animations
+    /// (`ANIM_SMRT_STOJ_ZADA_A + rnd(9)`), snaps it to its last frame, zeroes
+    /// energy and liveness, disables the animation machine, runs `Death`,
+    /// `ACTSTATE_NONE`, `PoseValidate(false)`, `InventoryTruncate`,
+    /// `Do_WeaponDrop`, and spawns 1..=3 blood splatters when effects >= MEDIUM.
+    pub fn intern_force_death(&mut self, backend: &mut dyn HumanForceDeathBackend) {
+        let chosen = (backend.rnd(9) as i32).wrapping_add(ANIM_SMRT_STOJ_ZADA_A);
+        self.anim_id = chosen;
+        self.next_anim_id = chosen;
+        if let Some(name) = backend.lookup_anim_name(chosen) {
+            backend.play_anim_to_last_frame(&name);
+        }
+        self.current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+        self.alive = false;
+        self.runtime.dead = true;
+        backend.set_anim_machine_disabled(true);
+        backend.call_death();
+        self.runtime.act_state = ACTSTATE_NONE;
+        backend.set_act_state(ACTSTATE_NONE);
+        backend.pose_validate(false);
+        backend.inventory_truncate();
+        backend.do_weapon_drop();
+        let p = vec3_add(backend.frame_world_pos(), [0.0, 1.0, 0.0]);
+        let count = backend.rnd(3).saturating_add(1);
+        for _ in 0..count {
+            let d = vec3_normalize([
+                backend.rnd_float() + 0.001,
+                backend.rnd_float(),
+                backend.rnd_float(),
+            ]);
+            if backend.game_effects_level() >= OPTION_MEDIUM {
+                backend.add_blood(p, d, 1.0, 0, false);
+            }
+        }
+    }
+    /// GAME 0x588b40 (RVA 0x188b40) `C_human::_intern_ThrowMeFromCar`
+    /// (`C_human.cpp:8425-8507`): ejects the human from the current car seat,
+    /// transforms frame pos/dir out of car space, selects alive/dead throw
+    /// animation by `(right, front)`, computes TCK landing height via
+    /// `ground_delta_nodyn_y`, clears player indicators/camera/aim, notifies
+    /// police, drops car-held items, and refreshes weapon model.
+    pub fn intern_throw_me_from_car(
+        &mut self,
+        ctx: &ThrowFromCarContext,
+        collision: &mut dyn HumanCollisionProbe,
+        backend: &mut dyn HumanThrowFromCarBackend,
+    ) {
+        let Some(car_id) = self.car else {
+            return;
+        };
+        if !ctx.is_car || self.seat == HUMAN_SEAT_NONE || !ctx.seat_valid {
+            return;
+        }
+        self.action_state = HUMAN_ACTION_STAND;
+        if self.seat == 0 {
+            backend.set_car_power(0.0, true);
+            backend.set_car_brake(0.0);
+            if ctx.shvestky_active {
+                backend.shvestky_drive_car_none();
+            }
+        }
+        backend.set_car_owner_none(self.seat, 0.0);
+        backend.set_car_door_lock_time(2500);
+        self.using_car = Some(car_id);
+        self.car = None;
+        let world_pos = mat4_mul_point(ctx.frame_local_pos, &ctx.car_matrix);
+        let world_dir = mat4_mul_dir(ctx.frame_local_dir, &ctx.car_matrix);
+        self.runtime.pos = world_pos;
+        self.dir = world_dir;
+        backend.set_frame_pos_dir_update(world_pos, world_dir);
+        backend.link_frame_to_primary_sector(0);
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.set_frame_sector_pos_from_base();
+        }
+        self.anim_id = 0;
+        if self.alive {
+            if ctx.game_initialized {
+                self.colls_active = true;
+                backend.activate_colls(HUMAN_COLLS_ALL);
+            }
+            self.next_anim_id = match (ctx.seat_right, ctx.seat_front) {
+                (true, true) => ANIM_VYHOZ_FRONT_R,
+                (true, false) => ANIM_VYHOZ_BACK_R,
+                (false, true) => ANIM_VYHOZ_FRONT_L,
+                (false, false) => ANIM_VYHOZ_BACK_L,
+            };
+        } else {
+            backend.add_dead_human_for_tick();
+            backend.set_car_owner_none(self.seat, 0.0);
+            self.car = None;
+            self.next_anim_id = match (ctx.seat_right, ctx.seat_front) {
+                (true, true) => ANIM_VYHOZ_MRT_FRONT_R,
+                (true, false) => ANIM_VYHOZ_MRT_BACK_R,
+                (false, true) => ANIM_VYHOZ_MRT_FRONT_L,
+                (false, false) => ANIM_VYHOZ_MRT_BACK_L,
+            };
+        }
+        self.person_anim_request = Some(HumanPersonAnimRequest {
+            blend: 0.0,
+            stance: true,
+            play_once: false,
+        });
+        self.vehicle_action = HUMAN_VEHICLE_CAR_THROWN_OUT;
+        if let Some(anim_name) = backend.lookup_anim_name(self.next_anim_id) {
+            let tck_name = anim_name_to_tck(&anim_name);
+            let tck_end = backend.get_tck_end_point(&tck_name, world_pos);
+            let world_end = mat4_mul_point(tck_end, &ctx.frame_world_matrix_after);
+            let land_h = ground_delta_nodyn_y(world_end, collision);
+            backend.set_land_height(land_h);
+        }
+        if ctx.is_player {
+            backend.clear_indicator_flags(
+                INDF_TACHOMETR | INDF_SPEED_LIMITER | INDF_MAP | INDF_CAR_DAMAGE | INDF_RADAR,
+            );
+            backend.camera_set_car_none();
+            if self.aimed {
+                self.apply_do_aimed(false);
+                backend.set_car_free_look(false);
+                backend.camera_enable_free_look(false, false);
+            }
+        }
+        backend.police_human_car_exit(Some(car_id));
+        Self::hide_legs_empty(false);
+        let dropped = backend.inventory_set_in_car_false_dropped();
+        if !dropped.is_empty() {
+            backend.drop_out_items(&dropped);
+        }
+        self.change_weapon_model_calls = self.change_weapon_model_calls.saturating_add(1);
+        backend.change_weapon_model();
+    }
+    /// GAME 0x58ac90 (RVA 0x18ac90) `C_human::Activate`
+    /// (`C_human.cpp:9094-9225`): re-arms every runtime latch, copies
+    /// `properties` (`max_properties`) into `current_properties`, rebuilds
+    /// dynamic collisions/inventory/shadow/weapon model, snaps to ground via
+    /// `TestLineV`, adds base-frame lightness, and resets `loc` and `blob_log`.
+    pub fn activate(
+        &mut self,
+        collision: &mut dyn HumanCollisionProbe,
+        backend: &mut dyn HumanActivateBackend,
+    ) {
+        self.runtime.dead = false;
+        self.alive = true;
+        self.runtime.rendered = false;
+        backend.set_frame_on(true);
+        let pos = backend.frame_pos();
+        let dir = backend.frame_dir();
+        self.runtime.pos = pos;
+        self.dir = dir;
+        self.runtime.act_state = ACTSTATE_ACTIVE;
+        self.vehicle_action = 0;
+        self.action_state = HUMAN_ACTION_STAND;
+        backend.init_anim_machine();
+        self.next_anim_id = ANIM_BREATH01A;
+        self.current_properties = self.properties.clone();
+        self.anim_id = 0;
+        self.runtime.anim_set = 0;
+        self.car = None;
+        self.using_car = None;
+        self.velocity = [0.0; 3];
+        self.runtime.last_velocity = [0.0; 3];
+        self.turn_speed = 0.0;
+        self.runtime.fall = 0.0;
+        self.runtime.velocity_ramp = 0.0;
+        self.runtime.idle_time = -1;
+        self.runtime.move_pos = pos;
+        self.runtime.breath_time = -1;
+        self.guarding = false;
+        self.runtime.striking = false;
+        self.sniper_mode = false;
+        self.runtime.dead_time = 1500;
+        self.agony_anim = -1;
+        self.wingman = -1;
+        self.runtime.last_fire_time = 0;
+        self.fire_target = None;
+        self.runtime.track_test = 0;
+        self.runtime.bleed_count = 0;
+        self.track_steps = 0;
+        self.carried_box = HumanCarriedFrame::Absent;
+        self.runtime.human_flags = 0;
+        self.runtime.move_time = 0;
+        self.runtime.move_ratio = 1.0;
+        self.runtime.step_time = 0;
+        self.runtime.move_coll = 0;
+        self.no_anim_hit = false;
+        self.note_fire = false;
+        self.reloading = false;
+        self.reload_forced = false;
+        self.loading_shells = false;
+        self.runtime.car_stance = HUMAN_CARSTANCE_SEATED;
+        self.runtime.car_stance_time = 0;
+        self.runtime.car_anim_index = 0;
+        self.runtime.car_anim_length = 0;
+        self.runtime.car_aim = 0.5;
+        self.runtime.pose_moving = false;
+        self.anim_step = 0;
+        self.anim_steps[0].step_type = HUMAN_STEP_END;
+        self.runtime.last_hit_time = 0;
+        self.runtime.shots = 1.0;
+        self.runtime.hits = 1.0;
+        self.runtime.prev_shots = 1.0;
+        self.runtime.prev_hits = 1.0;
+        self.runtime.last_hit_render = 0;
+        self.idle_anims = false;
+        self.test_ground = true;
+        self.voice_priority = -1;
+        self.carried_dead_body = HumanCarriedFrame::Absent;
+        self.runtime.dead_body_human = 0;
+        self.runtime.dead_body_time = -1;
+        self.runtime.lower_coll_off = false;
+        self.killed_by_shot = false;
+        self.runtime.death_pos_set = false;
+        self.runtime.stealing_car = None;
+        self.runtime.freeze_time = -1;
+        self.runtime.effect_step = 0;
+        self.runtime.pump_time = -1;
+        self.runtime.hand_clip = None;
+        self.runtime.killer = None;
+        self.drowned = false;
+        self.changing_weapon = false;
+        self.runtime.scream_areas = 1;
+        self.runtime.no_fuel_car = 0;
+        self.runtime.next_car_action = 0;
+        self.runtime.car_action_time = -1;
+        self.speed_limiter = false;
+        self.strike_anim_time = -1;
+        self.score_bonus = false;
+        self.runtime.temp_driver = false;
+        self.runtime.last_car = None;
+        self.weapon_displaced = false;
+        self.reload_effects = false;
+        self.shut_up = false;
+        self.runtime.ab_created = true;
+        self.runtime.strike_time = 0;
+        self.runtime.locked_car = None;
+        self.runtime.locked_vehicle = None;
+
+        let coll_ids = backend.create_dyn_colls();
+        self.runtime.move_anims.clear();
+        self.aimed = false;
+        self.runtime.throw_swung = false;
+        self.fire_held = false;
+        self.crouching = false;
+        self.strike_index = 0;
+        self.weapon_kind = WEAPON_KIND_FISTS;
+        self.runtime.ground_material = 0;
+        self.tilt = 0.5;
+        self.runtime.tilt = 0.5;
+        self.runtime.shadow_frame = backend.add_human_shadow();
+        self.runtime.pose_flags = 0;
+        self.fire_action = FireActionTable::Ready;
+        self.fire_step = 0;
+        self.fire_time = 0;
+        self.inventory.reset_for_game_init();
+        self.inventory.set_can_have_big_weapon_true();
+        self.change_weapon_model_calls = self.change_weapon_model_calls.saturating_add(1);
+        backend.change_weapon_model();
+        backend.pose_validate(true);
+
+        collision.set_next_coll_owners(&coll_ids);
+        let probe_from = [
+            self.runtime.pos[0],
+            self.runtime.pos[1] + 1.0,
+            self.runtime.pos[2],
+        ];
+        let hit = collision.test_line_v(probe_from, [0.0, -5.0, 0.0], DYNCOLLF_UPPER, 0);
+        collision.clear_next_coll_owner();
+        if let Some(hit) = hit {
+            self.runtime.pos = hit.pos;
+            self.runtime.ground_material = hit.material;
+        }
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.lightness_add([0.0, 1.0, 0.0]);
+        }
+        self.runtime.loc = Some(ai_loc_init(backend.actor_id(), self.runtime.pos));
+        blob_log_clear(&mut self.runtime.blob_log);
+    }
+    /// GAME 0x58b330 (RVA 0x18b330) `C_human::Deactivate`
+    /// (`C_human.cpp:9228-9253`): hides the frame, unregisters both dead-body
+    /// using objects, restores `orig_model` if changed, removes lightness and
+    /// shadow, stops animations, null-rotates poses, erases dynamic collisions,
+    /// resets weapon effects, clears `move_anims` and car latches.
+    pub fn deactivate(&mut self, backend: &mut dyn HumanDeactivateBackend) {
+        backend.set_frame_on(false);
+        backend.del_using_object(0);
+        backend.del_using_object(1);
+        if let Some(orig) = self.runtime.orig_model.take() {
+            backend.restore_orig_model(&orig);
+        }
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.lightness_del();
+        }
+        backend.del_human_shadow();
+        self.runtime.shadow_frame = None;
+        backend.stop_anims();
+        self.pose_null_rotate_inline();
+        backend.erase_dyn_colls();
+        self.apply_reset_weapon_effects();
+        self.runtime.effect_step = 0;
+        self.runtime.effect_frame = None;
+        self.runtime.pump_time = -1;
+        if let Some(clip) = self.runtime.hand_clip.take() {
+            backend.unlink_and_release_hand_clip(clip);
+        }
+        backend.reset_weapon_effects();
+        self.reload_effects = false;
+        self.runtime.move_anims.clear();
+        self.car = None;
+        self.using_car = None;
+        Self::hide_legs_empty(false);
+    }
+    /// GAME 0x58d020 (RVA 0x18d020) `C_human::FreeHand`
+    /// (`C_human.cpp:9681-9710`): runs `Do_Holster`, collects all `FRAME_MODEL`
+    /// children of `"r_hand"` then `"l_hand"` in reverse child order, and
+    /// detaches each into the primary sector as a physical object (`weight=5.0`,
+    /// `friction=0.45`, `velocity=(0, -0.1, 0)`, `DYNCOLLF_DROPPED`), hiding
+    /// any whose physics init fails. Returns how many models were processed.
+    pub fn free_hand(&self, backend: &mut dyn HumanFreeHandBackend) -> usize {
+        backend.do_holster(self.holster_requires_carry_drop());
+        let mut models = Vec::new();
+        let r_models = backend.hand_child_models("r_hand");
+        for m in r_models.into_iter().rev() {
+            models.push(m);
+        }
+        let l_models = backend.hand_child_models("l_hand");
+        for m in l_models.into_iter().rev() {
+            models.push(m);
+        }
+        let count = models.len();
+        for model in models.into_iter().rev() {
+            backend.add_frame_placement(model);
+            backend.link_to_primary_sector(model, 1);
+            backend.set_frame_sector(model);
+            let ok =
+                backend.init_public_physics(model, 5.0, 0.45, [0.0, -0.1, 0.0], DYNCOLLF_DROPPED);
+            if !ok {
+                backend.set_frame_on(model, false);
+            }
+        }
+        count
+    }
+    /// GAME 0x58d2c0 (RVA 0x18d2c0) `C_human::StartWeaponEffect`
+    /// (`C_human.cpp:9728-9921`): starts reload/shot weapon part animation,
+    /// physical clip ejection, revolver shell ejection (6 cartridges), left-hand
+    /// replacement clip attachment, or shotgun/rifle pump sound.
+    pub fn start_weapon_effect(
+        &mut self,
+        effect: i32,
+        backend: &mut dyn HumanStartWeaponEffectBackend,
+    ) {
+        self.runtime.effect_step = 0;
+        let item_id = self.inventory.right_hand().item_id();
+        match effect {
+            WEAPON_EFFECT_OPEN => match item_id {
+                GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MAGNUM | GAMEITEM_SW_MP => {
+                    if let Some((frame, _)) = backend.find_weapon_child("cylinder") {
+                        self.runtime.effect_frame = Some(frame);
+                        self.runtime.effect_pos = 0.0;
+                        self.runtime.effect_speed = 0.01;
+                        self.runtime.effect_step = WEAPON_EFFECT_OPEN;
+                    } else {
+                        self.runtime.effect_frame = None;
+                    }
+                }
+                id if i32::from(id) == GAMEITEM_COLT_1911 || id == GAMEITEM_THOMPSON => {
+                    if self.inventory.right_hand().clip_out() == 0 {
+                        if let Some((clip, is_visual)) = backend.find_weapon_child("clip") {
+                            if is_visual {
+                                backend.set_frame_on(clip, false);
+                                let spec = WeaponClipDropSpec {
+                                    clip_frame: clip,
+                                    hit_sound: 8,
+                                    weight: 0.5,
+                                    friction: 0.45,
+                                    velocity: [0.0, -1.0, 0.0],
+                                    unknown_6d: false,
+                                    coll_flags: DYNCOLLF_DROPPED,
+                                };
+                                if backend.spawn_dropped_clip(spec) {
+                                    self.inventory.right_hand_mut().set_clip_out(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                GAMEITEM_SAWED_OFF => {
+                    if let Some((frame, _)) = backend.find_weapon_child("hlavne") {
+                        self.runtime.effect_frame = Some(frame);
+                        self.runtime.effect_pos = 0.0;
+                        self.runtime.effect_speed = 0.01;
+                        self.runtime.effect_step = WEAPON_EFFECT_OPEN;
+                    } else {
+                        self.runtime.effect_frame = None;
+                    }
+                }
+                _ => {}
+            },
+            WEAPON_EFFECT_CLOSE => {
+                match item_id {
+                    GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MAGNUM | GAMEITEM_SW_MP => {
+                        if let Some((frame, _)) = backend.find_weapon_child("cylinder") {
+                            self.runtime.effect_frame = Some(frame);
+                            self.runtime.effect_pos = 1.0;
+                            self.runtime.effect_speed = -0.01;
+                            self.runtime.effect_step = WEAPON_EFFECT_CLOSE;
+                        } else {
+                            self.runtime.effect_frame = None;
+                        }
+                    }
+                    id if i32::from(id) == GAMEITEM_COLT_1911 => {
+                        if let Some((frame, _)) = backend.find_weapon_child("zaver1") {
+                            self.runtime.effect_frame = Some(frame);
+                            self.runtime.effect_pos = 1.0;
+                            self.runtime.effect_speed = -0.05;
+                            self.runtime.effect_step = WEAPON_EFFECT_CLOSE;
+                        } else {
+                            self.runtime.effect_frame = None;
+                        }
+                    }
+                    GAMEITEM_THOMPSON => {
+                        if let Some((clip, _)) = backend.find_weapon_child("clip") {
+                            backend.set_frame_on(clip, true);
+                        }
+                    }
+                    GAMEITEM_SAWED_OFF => {
+                        if let Some((frame, _)) = backend.find_weapon_child("hlavne") {
+                            self.runtime.effect_frame = Some(frame);
+                            self.runtime.effect_pos = 1.0;
+                            self.runtime.effect_speed = -0.01;
+                            self.runtime.effect_step = WEAPON_EFFECT_CLOSE;
+                        } else {
+                            self.runtime.effect_frame = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(hc) = self.runtime.hand_clip.take() {
+                    backend.unlink_and_release_hand_clip(hc);
+                }
+            }
+            WEAPON_EFFECT_PUMP => match item_id {
+                id if i32::from(id) == GAMEITEM_SHOTGUN => {
+                    if let Some((frame, _)) = backend.find_weapon_child("foregrip") {
+                        self.runtime.effect_frame = Some(frame);
+                        self.runtime.effect_pos = 0.0;
+                        self.runtime.effect_speed = 0.01;
+                        self.runtime.effect_step = WEAPON_EFFECT_PUMP;
+                    } else {
+                        self.runtime.effect_frame = None;
+                    }
+                    if let Some(snd) = self.runtime.pump_sound {
+                        backend.set_sound_on(snd, true);
+                    }
+                }
+                GAMEITEM_SPRINGFIELD | GAMEITEM_MOSIN_NAGANT => {
+                    if let Some(snd) = self.runtime.pump_sound {
+                        backend.set_sound_on(snd, true);
+                    }
+                }
+                _ => {}
+            },
+            WEAPON_EFFECT_SHELLS => {
+                if (GAMEITEM_COLT_DETECTIVE..=GAMEITEM_SW_MP).contains(&item_id)
+                    && self.inventory.right_hand().clip_out() == 0
+                {
+                    self.inventory.right_hand_mut().set_clip_out(1);
+                    if let Some((frame, _)) = backend.find_weapon_child("cylinder") {
+                        self.runtime.effect_frame = Some(frame);
+                        let dir = vec3_scale(backend.frame_matrix_row1(frame), 0.1);
+                        for _ in 0..6 {
+                            backend.new_cartridge(frame, dir, false, true);
+                        }
+                    } else {
+                        self.runtime.effect_frame = None;
+                    }
+                }
+            }
+            WEAPON_EFFECT_NEW_CLIP => {
+                if i32::from(item_id) == GAMEITEM_COLT_1911 || item_id == GAMEITEM_THOMPSON {
+                    if let Some((clip, is_visual)) = backend.find_weapon_child("clip") {
+                        if is_visual {
+                            backend.set_frame_on(clip, false);
+                            let pose = if item_id == GAMEITEM_THOMPSON {
+                                NewHandClipPose::Thompson {
+                                    pos: [0.01, 0.068, 0.071],
+                                    rot: [-0.7, 0.5, -0.509, 1.185],
+                                }
+                            } else {
+                                NewHandClipPose::Colt1911 {
+                                    pos: [0.0, 0.0, 0.0],
+                                    dir: [0.0, 0.0, 1.0],
+                                    roll: 0.0,
+                                }
+                            };
+                            if let Some(old) = self.runtime.hand_clip.take() {
+                                backend.unlink_and_release_hand_clip(old);
+                            }
+                            self.runtime.hand_clip =
+                                backend.create_left_hand_clip(clip, self.runtime.left_hand, pose);
+                        }
+                    }
+                }
+            }
+            WEAPON_EFFECT_SHOT => {
+                if i32::from(item_id) == GAMEITEM_COLT_1911 {
+                    if let Some((frame, _)) = backend.find_weapon_child("zaver1") {
+                        self.runtime.effect_frame = Some(frame);
+                        self.runtime.effect_pos = 0.0;
+                        self.runtime.effect_speed = 0.03;
+                        self.runtime.effect_step = WEAPON_EFFECT_SHOT;
+                    } else {
+                        self.runtime.effect_frame = None;
+                    }
+                }
+            }
+            WEAPON_EFFECT_LAST_SHOT if i32::from(item_id) == GAMEITEM_COLT_1911 => {
+                if let Some((frame, _)) = backend.find_weapon_child("zaver1") {
+                    self.runtime.effect_frame = Some(frame);
+                    self.runtime.effect_pos = 0.0;
+                    self.runtime.effect_speed = 0.05;
+                    self.runtime.effect_step = WEAPON_EFFECT_OPEN;
+                } else {
+                    self.runtime.effect_frame = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    /// GAME 0x58da70 (RVA 0x18da70) `C_human::TickWeaponEffect`
+    /// (`C_human.cpp:9927-10048`): advances `effect_pos` by `time_ms *
+    /// effect_speed` and poses the weapon's cylinder, slide, barrels, or
+    /// foregrip according to the right-hand item and active `effect_step`.
+    pub fn tick_weapon_effect(
+        &mut self,
+        time_ms: u32,
+        backend: &mut dyn HumanTickWeaponEffectBackend,
+    ) {
+        let item_id = self.inventory.right_hand().item_id();
+        match self.runtime.effect_step {
+            WEAPON_EFFECT_OPEN => {
+                self.runtime.effect_pos += (time_ms as f32) * self.runtime.effect_speed;
+                if !self.runtime.effect_pos.is_finite() || self.runtime.effect_pos >= 1.0 {
+                    self.runtime.effect_pos = 1.0;
+                    self.runtime.effect_step = 0;
+                }
+                self.apply_open_close_weapon_pose(item_id, backend);
+            }
+            WEAPON_EFFECT_CLOSE => {
+                self.runtime.effect_pos += (time_ms as f32) * self.runtime.effect_speed;
+                if !self.runtime.effect_pos.is_finite() || self.runtime.effect_pos <= 0.0 {
+                    self.runtime.effect_pos = 0.0;
+                    self.runtime.effect_step = 0;
+                }
+                self.apply_open_close_weapon_pose(item_id, backend);
+            }
+            WEAPON_EFFECT_PUMP => {
+                if i32::from(item_id) == GAMEITEM_SHOTGUN {
+                    if let Some(frame) = self.runtime.effect_frame {
+                        self.runtime.effect_pos += (time_ms as f32) * self.runtime.effect_speed;
+                        if !self.runtime.effect_pos.is_finite() || self.runtime.effect_pos >= 2.0 {
+                            self.runtime.effect_pos = 2.0;
+                            self.runtime.effect_step = 0;
+                        }
+                        let mut p = self.runtime.effect_pos;
+                        if p > 1.0 {
+                            p = 2.0 - p;
+                        }
+                        backend.set_frame_pos_and_update(frame, [0.0, 0.0, -p * 0.1]);
+                    } else {
+                        self.runtime.effect_step = 0;
+                    }
+                } else {
+                    self.runtime.effect_step = 0;
+                }
+            }
+            WEAPON_EFFECT_SHOT => {
+                if i32::from(item_id) == GAMEITEM_COLT_1911 {
+                    if let Some(frame) = self.runtime.effect_frame {
+                        let mut step = (time_ms as f32) * self.runtime.effect_speed;
+                        if !step.is_finite() || step > 1.0 {
+                            step = 1.0;
+                        }
+                        self.runtime.effect_pos += step;
+                        if !self.runtime.effect_pos.is_finite() || self.runtime.effect_pos >= 2.0 {
+                            self.runtime.effect_pos = 2.0;
+                            self.runtime.effect_step = 0;
+                        }
+                        let mut p = self.runtime.effect_pos;
+                        if p > 1.0 {
+                            p = 2.0 - p;
+                        }
+                        backend.set_frame_pos_and_update(frame, [0.0, 0.0, -p * 0.04]);
+                    } else {
+                        self.runtime.effect_step = 0;
+                    }
+                } else {
+                    self.runtime.effect_step = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn apply_open_close_weapon_pose(
+        &mut self,
+        item_id: u16,
+        backend: &mut dyn HumanTickWeaponEffectBackend,
+    ) {
+        match item_id {
+            GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MAGNUM | GAMEITEM_SW_MP => {
+                if let Some(frame) = self.runtime.effect_frame {
+                    let q = quat_make_axis_angle([0.0, 0.0, 1.0], self.runtime.effect_pos * -0.6);
+                    backend.set_frame_rot_and_update(frame, q);
+                } else {
+                    self.runtime.effect_step = 0;
+                }
+            }
+            id if i32::from(id) == GAMEITEM_COLT_1911 => {
+                if let Some(frame) = self.runtime.effect_frame {
+                    backend.set_frame_pos_and_update(
+                        frame,
+                        [0.0, 0.0, self.runtime.effect_pos * -0.04],
+                    );
+                } else {
+                    self.runtime.effect_step = 0;
+                }
+            }
+            GAMEITEM_SAWED_OFF => {
+                if let Some(frame) = self.runtime.effect_frame {
+                    let q = quat_make_axis_angle([1.0, 0.0, 0.0], self.runtime.effect_pos * -1.57);
+                    backend.set_frame_rot_and_update(frame, q);
+                } else {
+                    self.runtime.effect_step = 0;
+                }
+            }
+            _ => {
+                self.runtime.effect_step = 0;
+            }
+        }
+    }
+    /// GAME 0x58a5a0 (RVA 0x18a5a0) `C_human::EineMeineKleineAutoInLuft`
+    /// (`C_human.cpp:8903-8959`): links the seated human to the exploded car
+    /// wreck, swaps to `"ohorelec01.i3d"`, kills the human if alive, zeroes
+    /// wingman/player lives, snaps the matching in-car death animation to its
+    /// last frame, and sets `HUMAN_ACTION_DEAD`.
+    pub fn eine_meine_kleine_auto_in_luft(
+        &mut self,
+        ctx: &CarExplosionContext,
+        backend: &mut dyn HumanCarExplosionBackend,
+    ) {
+        if self.car.is_none() || !ctx.in_car_is_car {
+            return;
+        }
+        if ctx.wreck_has_frame {
+            backend.link_frame_to_wreck(ctx.wreck_actor);
+        }
+        self.car = Some(ctx.wreck_actor);
+        backend.death_human_talk();
+        backend.intern_change_model("ohorelec01.i3d", false);
+        if self.alive {
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+            self.alive = false;
+            self.runtime.dead = true;
+            backend.set_anim_machine_disabled(true);
+            backend.call_death();
+            self.runtime.act_state = ACTSTATE_NONE;
+            backend.set_act_state(ACTSTATE_NONE);
+        }
+        if self.wingman > -1 {
+            backend.player_set_wingman_lives(self.wingman, 0);
+        }
+        self.next_anim_id = if self.runtime.car_stance == HUMAN_CARSTANCE_AIMED {
+            if ctx.seat_left {
+                ANIM_SMRT_AUTO_SPOL_OUTL
+            } else {
+                ANIM_SMRT_AUTO_SPOL_OUTR
+            }
+        } else if self.seat == 0 {
+            ANIM_SMRT_AUTO_RIDIC01
+        } else if self.weapon_kind == WEAPON_KIND_RIFLE || self.weapon_kind == WEAPON_KIND_SMG {
+            ANIM_SMRT_AUTO_SPOL_IN02
+        } else {
+            ANIM_SMRT_AUTO_SPOL_IN01
+        };
+        if let Some(anim_name) = backend.lookup_anim_name(self.next_anim_id) {
+            backend.play_anim_to_last_frame(&anim_name);
+        }
+        if ctx.is_player {
+            backend.player_set_lives(0);
+        }
+        self.action_state = HUMAN_ACTION_DEAD;
+    }
+    /// GAME 0x587190 (RVA 0x187190) `C_human::_intern_ChangeModel`
+    /// (`C_human.cpp:7930-8080`): preserves the original model basename on
+    /// first swap, tears down shadow/anims/dyn-colls/poses/notify/hand targets/
+    /// lightness, opens `name`, and rebuilds targets, poses, dyn-colls,
+    /// `shot_skeleton`, notify callback, shadow, hand targets, lightness,
+    /// weapon model, and cutscene/TCK latches. Returns `true` if opened.
+    pub fn intern_change_model(
+        &mut self,
+        name: &str,
+        restore: bool,
+        backend: &mut dyn HumanChangeModelBackend,
+    ) -> bool {
+        if !backend.has_frame() {
+            return false;
+        }
+        if self.runtime.orig_model.is_none() {
+            let full = backend.current_model_filename();
+            let base = match full.rfind('\\') {
+                Some(idx) => &full[idx + 1..],
+                None => full.as_str(),
+            };
+            self.runtime.orig_model = Some(base.to_string());
+        }
+        if !restore {
+            let was_player = backend.is_player();
+            backend.invalidate_actor(true);
+            if was_player {
+                backend.restore_player_pointer();
+            }
+        }
+        backend.del_human_shadow();
+        self.runtime.shadow_frame = None;
+        backend.stop_anims();
+        backend.erase_dyn_colls();
+        let pose_names = ["back1", "back2", "neck"];
+        for (slot, bone_name) in pose_names.iter().enumerate() {
+            if let Some(pose) = self.runtime.poses[slot].take() {
+                backend.detach_and_release_pose(bone_name, pose);
+            }
+        }
+        if let Some(notify) = backend.find_child_frame("notify") {
+            backend.clear_notify_callback(notify);
+        }
+        if let Some(lht) = self.runtime.left_hand_target.take() {
+            backend.release_frame(lht);
+        }
+        if let Some(rht) = self.runtime.right_hand_target.take() {
+            backend.release_frame(rht);
+        }
+        if let Some(te) = self.target_e {
+            backend.disable_and_link_target(te);
+        }
+        if let Some(tn) = self.target_n {
+            backend.disable_and_link_target(tn);
+        }
+        if backend.frame_is_model() {
+            backend.stop_model_animation_0();
+        }
+        if self.base_frame.is_some() || self.runtime.base_frame_key.is_some() {
+            backend.lightness_del();
+        }
+        backend.invalidate_frame();
+        if !backend.open_model(name) {
+            return false;
+        }
+        if backend.is_player() {
+            backend.player_intern_change_model();
+        }
+        if backend.is_entity() {
+            backend.entity_invalidate_self();
+        }
+        self.target_e = backend.find_target_frame("targetE");
+        self.target_n = backend.find_target_frame("targetN");
+        if let Some(te) = self.target_e {
+            backend.set_target_frame_on(te, false);
+        }
+        if let Some(tn) = self.target_n {
+            backend.set_target_frame_on(tn, false);
+        }
+        backend.clear_projector_flags_on_visual_children();
+        backend.init_anim_machine();
+        if self.alive {
+            self.anim_id = 0;
+            self.next_anim_id = ANIM_BREATH01A;
+        }
+        self.runtime.pose_moving = false;
+        for (slot, bone_name) in pose_names.iter().enumerate() {
+            self.runtime.poses[slot] = backend.create_and_set_pose(bone_name);
+        }
+        self.look_frame = None;
+        self.runtime.base_frame_key = backend.find_child_frame("base");
+        if self.alive {
+            backend.create_dyn_colls();
+        }
+        self.runtime
+            .shot_skeleton
+            .init(|joint_name| backend.find_child_frame(joint_name));
+        let notify = backend.find_child_frame("notify");
+        self.runtime.notify_frame = notify;
+        if let Some(n) = notify {
+            backend.install_notify_callback(n);
+        }
+        self.runtime.shadow_frame = backend.add_human_shadow();
+        let mut right_hand = backend.find_child_frame("gun1");
+        let mut left_hand = backend.find_child_frame("gun2");
+        self.runtime.left_hand_target = left_hand.and_then(|h| backend.create_hand_target(h));
+        self.runtime.right_hand_target = right_hand.and_then(|h| backend.create_hand_target(h));
+        if right_hand.is_none() {
+            right_hand = backend.find_child_frame("r_hand");
+        }
+        if left_hand.is_none() {
+            left_hand = backend.find_child_frame("l_hand");
+        }
+        self.runtime.right_hand = right_hand;
+        self.runtime.left_hand = left_hand;
+        if self.runtime.base_frame_key.is_some() {
+            backend.lightness_add([0.0, 1.0, 0.0]);
+        }
+        if !restore {
+            self.change_weapon_model_calls = self.change_weapon_model_calls.saturating_add(1);
+            backend.change_weapon_model();
+        }
+        self.runtime.cutscene_channel_0 = true;
+        self.runtime.cutscene_blending = false;
+        self.runtime.cutscene_blend = 1.0;
+        self.runtime.tck_time = 0;
+        self.runtime.tck_on = false;
+        true
+    }
+    /// GAME 0x582180 (RVA 0x182180) `C_human::Use_Actor`
+    /// (`C_human.cpp:6726-7000`): dispatches actor interaction across doors,
+    /// turnouts, cars (`HUMAN_USE_IN` boarding and `HUMAN_USE_OUT` exiting /
+    /// seat-climb / emergency ejection), and railways/metros.
+    pub fn use_actor(
+        &mut self,
+        target: UseActorTarget,
+        how: i32,
+        new_seat: i32,
+        climb_over: i32,
+        collision: &mut dyn HumanCollisionProbe,
+        backend: &mut dyn HumanUseActorBackend,
+    ) {
+        // Leading PoseNullRotate
+        self.pose_null_rotate_inline();
+        match target {
+            UseActorTarget::Door { state } => {
+                match state {
+                    DOOR_STATE_CLOSED => {
+                        backend.set_door_state(DOOR_STATE_OPENING, true, true);
+                        Self::universal_use_empty();
+                    }
+                    DOOR_STATE_OPEN => {
+                        backend.set_door_state(DOOR_STATE_CLOSING, true, true);
+                        Self::universal_use_empty();
+                    }
+                    _ => {}
+                }
+                self.car = None;
+            }
+            UseActorTarget::Turnout => {
+                backend.turnout_start();
+                Self::universal_use_empty();
+            }
+            UseActorTarget::Car {
+                actor,
+                current_car_is_car,
+            } => {
+                if backend.is_player() {
+                    self.sniper_mode = false;
+                    backend.player_set_sniper_mode(false);
+                }
+                self.runtime.throw_swung = false;
+                if backend.is_player() {
+                    backend.clear_indicator_flags(INDF_THIEF);
+                }
+                if how == HUMAN_USE_IN {
+                    let Some(initial_vehicle) = actor else {
+                        return;
+                    };
+                    if self.carrying_box() || self.carrying_dead_body() {
+                        return;
+                    }
+                    if !backend.is_entity() && !backend.can_enter_to_car(initial_vehicle, new_seat)
+                    {
+                        return;
+                    }
+                    let door_before = backend
+                        .get_seat_property(initial_vehicle, new_seat)
+                        .map(|p| p.door_open)
+                        .unwrap_or(false);
+                    let Some(c2) = backend.claim_traffic_car(initial_vehicle) else {
+                        return;
+                    };
+                    if c2 != initial_vehicle {
+                        if door_before {
+                            backend.open_car_door(c2, new_seat, 1.0, true);
+                        }
+                        backend.shvestky_dezo_car(c2);
+                    }
+                    backend.shvestky_rename_police_car(c2);
+                    let door = backend
+                        .get_seat_property(c2, new_seat)
+                        .map(|p| p.door_open)
+                        .unwrap_or(false);
+                    self.seat = new_seat;
+                    let Some(sp) = backend.get_seat_property(c2, self.seat) else {
+                        return;
+                    };
+                    let id = compute_anim_id_for_use_car(
+                        sp.right,
+                        sp.front,
+                        sp.big,
+                        sp.door_open,
+                        false,
+                        backend.car_is_formula(c2),
+                    );
+                    let Some((p, d)) = backend.get_placement_from_tck(c2, self.seat, id) else {
+                        return;
+                    };
+                    if backend.is_player() {
+                        backend.player_in_taxi(Some(c2));
+                        backend.console_add_car_name(c2, 0x00ff_ffff);
+                    }
+                    self.runtime.next_car_action = i32::from(climb_over != 0);
+                    backend.traffic_vyfun(c2);
+                    self.del_extended_anim_calls = self.del_extended_anim_calls.saturating_add(1);
+                    self.del_extended_anim_blend = Some(4.0);
+                    self.apply_do_aimed(false);
+                    self.pose_null_rotate_inline();
+                    backend.pose_interpolate_1000();
+                    self.colls_active = false;
+                    backend.deactivate_colls(false);
+                    self.fire_held = false;
+                    self.using_car = Some(c2);
+                    self.runtime.last_car = Some(c2);
+                    self.runtime.pos = p;
+                    self.dir = d;
+                    backend.set_frame_pos_dir_update(p, d);
+                    self.next_anim_id = id;
+                    self.person_anim_request = Some(HumanPersonAnimRequest {
+                        blend: 0.0,
+                        stance: true,
+                        play_once: false,
+                    });
+                    if door {
+                        backend.shift_animation_skip_door(NOTE_SKIP_DOOR);
+                    }
+                    let land_h = ground_delta_nodyn_y(p, collision);
+                    backend.set_land_height(land_h, true);
+                    let mass = self.current_properties.float_component(HUMAN_PROPERTY_MASS);
+                    backend.set_car_owner(c2, self.seat, true, mass);
+                    backend.lock_vehicle(c2, true);
+                    backend.set_enter_protect1(c2, self.seat, false);
+                    self.vehicle_action = HUMAN_VEHICLE_CAR_IN;
+                    if backend.game_initialized() {
+                        backend.del_human_shadow();
+                        self.runtime.shadow_frame = None;
+                    }
+                    if backend.is_player() {
+                        backend.clear_indicator_flags(INDF_CROSSHAIR);
+                        backend.player_enter_car_hooks(c2);
+                    }
+                    backend.inventory_set_in_car(true);
+                    if (self.weapon_kind == WEAPON_KIND_RIFLE
+                        || self.weapon_kind == WEAPON_KIND_SMG)
+                        && !backend.car_is_seat_left(c2, self.seat)
+                    {
+                        self.change_weapon_model_calls =
+                            self.change_weapon_model_calls.saturating_add(1);
+                        backend.change_weapon_model();
+                    }
+                    if self.seat == 0
+                        && self.weapon_kind == WEAPON_KIND_PISTOL
+                        && backend.car_is_seat_left(c2, 0)
+                    {
+                        self.change_weapon_model_calls =
+                            self.change_weapon_model_calls.saturating_add(1);
+                        backend.change_weapon_model();
+                    }
+                    if let Some(m) = self.runtime.weapon_model {
+                        backend.set_weapon_model_on(m, false);
+                    }
+                    if let Some(m2) = self.runtime.weapon_model2 {
+                        backend.set_weapon_model_on(m2, false);
+                    }
+                    if self.seat == 0 {
+                        let auto = if backend.is_player() {
+                            !backend.player_is_manual_gearing()
+                        } else {
+                            true
+                        };
+                        backend.set_auto_gearing(c2, auto);
+                        if backend.shvestky_active() {
+                            backend.shvestky_drive_car(Some(c2));
+                        }
+                    }
+                } else {
+                    if backend.is_player() {
+                        backend.player_in_taxi(None);
+                    }
+                    let Some(c3) = self.car else {
+                        return;
+                    };
+                    if !current_car_is_car || self.seat == HUMAN_SEAT_NONE {
+                        return;
+                    }
+                    if backend.on_high_bridge() {
+                        return;
+                    }
+                    if backend.is_player() && self.aimed {
+                        self.apply_do_aimed(false);
+                        backend.set_car_free_look(false);
+                        backend.camera_enable_free_look(false, false);
+                    }
+                    if backend.try_zasrate_lezeni() {
+                        return;
+                    }
+                    let vehicle = actor.unwrap_or(c3);
+                    if backend.can_drop_out_from_car(-1) {
+                        let Some(sp) = backend.get_seat_property(vehicle, self.seat) else {
+                            return;
+                        };
+                        self.action_state = HUMAN_ACTION_STAND;
+                        if self.seat == 0 {
+                            backend.set_car_engine_on(vehicle, false, false);
+                            if backend.shvestky_active() {
+                                backend.shvestky_drive_car(None);
+                            }
+                        }
+                        backend.set_car_owner(vehicle, self.seat, false, 0.0);
+                        backend.set_car_door_lock_time(vehicle, 2000);
+                        backend.set_enter_protect1(vehicle, self.seat, false);
+                        self.car = None;
+                        backend.police_human_car_exit(vehicle);
+                        self.using_car = Some(vehicle);
+                        let car_mat = backend.car_matrix(vehicle);
+                        let (local_pos, local_dir) = backend.frame_local_pos_dir();
+                        let world_pos = mat4_mul_point(local_pos, &car_mat);
+                        let world_dir = mat4_mul_dir(local_dir, &car_mat);
+                        self.runtime.pos = world_pos;
+                        self.dir = world_dir;
+                        backend.set_frame_pos_dir_update(world_pos, world_dir);
+                        backend.link_frame_to_primary_sector(0);
+                        backend.set_frame_sector_pos_from_base();
+                        self.next_anim_id = compute_anim_id_for_use_car(
+                            sp.right,
+                            sp.front,
+                            sp.big,
+                            sp.door_open,
+                            true,
+                            backend.car_is_formula(vehicle),
+                        );
+                        self.person_anim_request = Some(HumanPersonAnimRequest {
+                            blend: 0.0,
+                            stance: true,
+                            play_once: false,
+                        });
+                        self.vehicle_action = HUMAN_VEHICLE_CAR_OUT;
+                        if backend.game_initialized() {
+                            self.colls_active = true;
+                            backend.activate_colls(HUMAN_COLLS_UPPER);
+                            self.runtime.lower_coll_off = true;
+                        }
+                        if let Some(anim_name) = backend.lookup_anim_name(self.next_anim_id) {
+                            let tck_name = anim_name_to_tck(&anim_name);
+                            let tck_end = backend.get_tck_end_point(&tck_name, world_pos);
+                            let fmat = backend.frame_world_matrix();
+                            let world_end = mat4_mul_point(tck_end, &fmat);
+                            let land_h = ground_delta_nodyn_y(world_end, collision);
+                            backend.set_land_height(land_h, false);
+                        }
+                        if backend.is_player() {
+                            backend.clear_indicator_flags(
+                                INDF_RADAR
+                                    | INDF_TACHOMETR
+                                    | INDF_SPEED_LIMITER
+                                    | INDF_CAR_DAMAGE
+                                    | INDF_MAP,
+                            );
+                            backend.camera_leze_do_toyoty(true);
+                        }
+                        Self::hide_legs_empty(false);
+                    } else {
+                        let other = if (self.seat & 1) != 0 {
+                            self.seat - 1
+                        } else {
+                            self.seat + 1
+                        };
+                        if other >= 0
+                            && backend.car_num_seats(c3) > other
+                            && !backend.car_seat_occupied(c3, other)
+                            && backend.can_drop_out_from_car(other)
+                        {
+                            backend.do_climb_in_car_lr();
+                            self.runtime.next_car_action = HUMAN_CAR_ACTION_GET_OUT;
+                            return;
+                        }
+                        backend.call_zasrate_vybliknuti();
+                    }
+                }
+            }
+            UseActorTarget::Railway {
+                actor: rail,
+                is_metro,
+            } => {
+                if backend.is_player() {
+                    self.sniper_mode = false;
+                    backend.player_set_sniper_mode(false);
+                }
+                self.runtime.throw_swung = false;
+                if backend.is_player() {
+                    backend.clear_indicator_flags(INDF_THIEF);
+                }
+                let Some((p, mut d, wagon)) = backend.railway_get_entry(rail) else {
+                    return;
+                };
+                self.wagon = wagon;
+                d[1] = 0.0;
+                d = vec3_normalize(d);
+                if how == HUMAN_USE_IN {
+                    self.pose_null_rotate_inline();
+                    self.del_extended_anim_calls = self.del_extended_anim_calls.saturating_add(1);
+                    self.del_extended_anim_blend = Some(4.0);
+                    self.aimed = false;
+                    backend.railway_lock(rail);
+                    self.using_car = Some(rail);
+                    self.runtime.pos = p;
+                    self.dir = d;
+                    backend.set_frame_pos_dir_update(p, d);
+                    if backend.game_initialized() {
+                        backend.del_human_shadow();
+                        self.runtime.shadow_frame = None;
+                    }
+                    if is_metro {
+                        self.next_anim_id = ANIM_WALK1;
+                        self.runtime.last_velocity = vec3_scale(d, 1.5);
+                        self.runtime.action_time = 800;
+                        self.action_state = HUMAN_ACTION_WAIT;
+                    } else {
+                        self.next_anim_id = ANIM_SALINA_NASTUP;
+                    }
+                    self.person_anim_request = Some(HumanPersonAnimRequest {
+                        blend: 0.0,
+                        stance: true,
+                        play_once: false,
+                    });
+                    self.vehicle_action = HUMAN_VEHICLE_RAILWAY_IN;
+                } else {
+                    backend.railway_lock(rail);
+                    self.runtime.pos = p;
+                    self.dir = d;
+                    backend.set_frame_pos_dir_update(p, d);
+                    if is_metro {
+                        self.next_anim_id = ANIM_WALK1;
+                        self.runtime.last_velocity = vec3_scale(d, 1.5);
+                        self.runtime.action_time = 800;
+                        self.action_state = HUMAN_ACTION_WAIT;
+                    } else {
+                        self.next_anim_id = ANIM_SALINA_VYSTUP;
+                    }
+                    self.person_anim_request = Some(HumanPersonAnimRequest {
+                        blend: 0.0,
+                        stance: true,
+                        play_once: false,
+                    });
+                    self.vehicle_action = HUMAN_VEHICLE_RAILWAY_OUT;
+                }
+            }
+        }
+    }
+    fn pose_null_rotate_inline(&mut self) {
+        self.pose_null_rotate();
+        self.runtime.pose_moving = true;
+    }
     /// GAME 0x56b1a0 (RVA 0x16b1a0, VA 0x56b1a0) C_human::RecordKey EXPLICIT
     /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:54): the
     /// body decides from the record cursor, the last key time, the pose flags
@@ -7150,48 +9879,333 @@ mod human_state_flags_tests {
         HumanState::pose_validate_unsupported(true);
         HumanState::pose_validate_unsupported(false);
     }
+    type SphereProbeArgs = ([f32; 3], [f32; 3], f32, u32, u32);
+
+    #[derive(Default)]
+    struct MockCollisionProbe {
+        line_v_hit: Option<CollisionLineHit>,
+        line_h_hit: Option<CollisionLineHit>,
+        sphere_hits: Vec<bool>,
+        sphere_calls: usize,
+        recorded_owners: Vec<Vec<HumanDynCollId>>,
+        cleared_owners: usize,
+        line_v_calls: Vec<([f32; 3], [f32; 3], u32, u32)>,
+        line_h_calls: Vec<([f32; 3], [f32; 3], u32, u32)>,
+        sphere_args: Vec<SphereProbeArgs>,
+    }
+    impl HumanCollisionProbe for MockCollisionProbe {
+        fn test_line_v(
+            &mut self,
+            from: [f32; 3],
+            dir: [f32; 3],
+            dyn_flags: u32,
+            flags2: u32,
+        ) -> Option<CollisionLineHit> {
+            self.line_v_calls.push((from, dir, dyn_flags, flags2));
+            self.line_v_hit
+        }
+        fn test_line_h(
+            &mut self,
+            from: [f32; 3],
+            dir: [f32; 3],
+            dyn_flags: u32,
+            flags2: u32,
+        ) -> Option<CollisionLineHit> {
+            self.line_h_calls.push((from, dir, dyn_flags, flags2));
+            self.line_h_hit
+        }
+        fn test_sphere_b(
+            &mut self,
+            from: [f32; 3],
+            dir: [f32; 3],
+            radius: f32,
+            dyn_flags: u32,
+            flags2: u32,
+        ) -> bool {
+            self.sphere_args
+                .push((from, dir, radius, dyn_flags, flags2));
+            let idx = self.sphere_calls;
+            self.sphere_calls += 1;
+            self.sphere_hits.get(idx).copied().unwrap_or(false)
+        }
+        fn set_next_coll_owners(&mut self, owners: &[HumanDynCollId]) {
+            self.recorded_owners.push(owners.to_vec());
+        }
+        fn clear_next_coll_owner(&mut self) {
+            self.cleared_owners += 1;
+        }
+    }
+
     #[test]
-    // GAME 0x5802f0 (RVA 0x1802f0) C_human::Can_DropOutFromCar_Free (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:6284): explicit unsupported stub,
-    // collision-probe program; invoking it produces no verdict.
-    fn drop_out_free_rva_1802f0_stub_runs_without_verdict() {
-        HumanState::can_drop_out_from_car_free_unsupported();
+    // GAME 0x5802f0 (RVA 0x1802f0) C_human::Can_DropOutFromCar_Free
+    fn drop_out_free_rva_1802f0_probes_ground_and_spheres_and_clears_owners() {
+        let mut human = HumanState::construct(seed());
+        let mut coll = MockCollisionProbe::default();
+        assert!(!human.can_drop_out_from_car_free(None, &mut coll));
+
+        let invalid = CarDropOutFreeContext {
+            seat_valid: false,
+            seat_right: true,
+            car_matrix: mat4_identity(),
+            car_dyn_coll: HumanDynCollId(99),
+            seat_local_pos: [0.5, 0.2, 0.0],
+        };
+        assert!(!human.can_drop_out_from_car_free(Some(&invalid), &mut coll));
+
+        let ctx = CarDropOutFreeContext {
+            seat_valid: true,
+            seat_right: false,
+            car_matrix: mat4_identity(),
+            car_dyn_coll: HumanDynCollId(42),
+            seat_local_pos: [-0.5, 0.5, 1.0],
+        };
+        coll.line_v_hit = Some(CollisionLineHit {
+            pos: [-3.0, 0.2, 1.0],
+            normal: [0.0, 1.0, 0.0],
+            material: 0,
+        });
+        assert!(human.can_drop_out_from_car_free(Some(&ctx), &mut coll));
+        assert_eq!(coll.recorded_owners, vec![vec![HumanDynCollId(42)]]);
+        assert_eq!(coll.cleared_owners, 1);
+        assert_eq!(coll.sphere_args.len(), 2);
+        // First sphere starts at seat pos with y = hit.y + 0.7 = 0.9, swept by off = [-2.5, 0, 0]
+        assert!((coll.sphere_args[0].0[1] - 0.9).abs() < 1e-5);
+        assert_eq!(coll.sphere_args[0].1, [-2.5, 0.0, 0.0]);
+        assert_eq!(coll.sphere_args[0].2, 0.3);
+        assert_eq!(coll.sphere_args[0].3, DYNCOLLF_HUMAN | DYNCOLLF_UPPER);
+
+        // Blocked on first sphere still clears collision owners
+        let mut blocked = MockCollisionProbe {
+            sphere_hits: vec![true],
+            ..Default::default()
+        };
+        assert!(!human.can_drop_out_from_car_free(Some(&ctx), &mut blocked));
+        assert_eq!(blocked.cleared_owners, 1);
+        assert_eq!(blocked.sphere_args.len(), 1);
+        // Missed ground probe falls back to pos.y + 1.0 = 1.5
+        assert!((blocked.sphere_args[0].0[1] - 1.5).abs() < 1e-5);
+
+        // Blocked on second sphere
+        let mut blocked2 = MockCollisionProbe {
+            sphere_hits: vec![false, true],
+            ..Default::default()
+        };
+        assert!(!human.can_drop_out_from_car_free(Some(&ctx), &mut blocked2));
+        assert_eq!(blocked2.cleared_owners, 1);
+        assert_eq!(blocked2.sphere_args.len(), 2);
     }
     #[test]
-    // GAME 0x5805c0 (RVA 0x1805c0) C_human::Can_DropOutFromCar (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:6326): explicit unsupported stub,
-    // same collision boundary as the _Free probe; no verdict produced.
-    fn drop_out_rva_1805c0_stub_runs_without_verdict() {
-        HumanState::can_drop_out_from_car_unsupported();
+    // GAME 0x5805c0 (RVA 0x1805c0) C_human::Can_DropOutFromCar
+    fn drop_out_rva_1805c0_defaults_seat_and_excludes_human_and_car_colls() {
+        let mut human = HumanState::construct(seed());
+        let seats = [Some(false), Some(true)];
+        let human_colls = [HumanDynCollId(10), HumanDynCollId(11)];
+        let ctx = CarDropOutContext {
+            seat_right_for_seat: &seats,
+            frame_matrix: mat4_identity(),
+            frame_world_pos: [2.0, 1.0, 3.0],
+            human_colls: &human_colls,
+            car_dyn_coll: HumanDynCollId(77),
+        };
+        let mut coll = MockCollisionProbe::default();
+        // Not in a car -> false
+        assert!(!human.can_drop_out_from_car(-1, &ctx, &mut coll));
+
+        human.car = Some(ActorReferenceId::from_existing(5));
+        human.seat = 1;
+        assert!(human.can_drop_out_from_car(-1, &ctx, &mut coll));
+        // Human colls pushed in reverse order followed by car coll
+        assert_eq!(
+            coll.recorded_owners,
+            vec![vec![
+                HumanDynCollId(11),
+                HumanDynCollId(10),
+                HumanDynCollId(77)
+            ]]
+        );
+        assert_eq!(coll.cleared_owners, 1);
+        assert_eq!(coll.sphere_args[0].1, [1.2, 0.0, 0.0]);
+
+        // Explicit seat override to seat 0 (left side -> -1.2)
+        let mut coll_left = MockCollisionProbe {
+            sphere_hits: vec![false, true],
+            ..Default::default()
+        };
+        assert!(!human.can_drop_out_from_car(0, &ctx, &mut coll_left));
+        assert_eq!(coll_left.sphere_args[0].1, [-1.2, 0.0, 0.0]);
+        assert_eq!(coll_left.cleared_owners, 1);
+
+        // Out of range seat -> false
+        assert!(!human.can_drop_out_from_car(5, &ctx, &mut coll_left));
+    }
+    fn test_sound_key(id: u32) -> SoundKey {
+        SoundKey::for_test(FrameKey(id), FrameReferenceId::from_existing(id))
+    }
+
+    #[test]
+    // GAME 0x5706a0 (RVA 0x1706a0) C_human::SoundsChange
+    fn sounds_change_rva_1706a0_turns_off_all_present_sounds_and_player_horn() {
+        struct SoundRec(Vec<(SoundKey, bool, bool)>);
+        impl HumanSoundControlBackend for SoundRec {
+            fn set_sound_on(&mut self, key: SoundKey, on: bool, immediately: bool) {
+                self.0.push((key, on, immediately));
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.step_sound = Some(test_sound_key(1));
+        human.runtime.weapon_sound = Some(test_sound_key(2));
+        human.runtime.reload_sound = None;
+        human.runtime.pump_sound = Some(test_sound_key(4));
+        human.runtime.voice = Some(test_sound_key(5));
+
+        let mut rec = SoundRec(Vec::new());
+        assert_eq!(
+            human.apply_sounds_change(0, false, Some(test_sound_key(9)), &mut rec),
+            4
+        );
+        assert_eq!(
+            rec.0,
+            vec![
+                (test_sound_key(1), false, true),
+                (test_sound_key(2), false, true),
+                (test_sound_key(4), false, true),
+                (test_sound_key(5), false, true),
+            ]
+        );
+
+        let mut rec_player = SoundRec(Vec::new());
+        assert_eq!(
+            human.apply_sounds_change(1, true, Some(test_sound_key(9)), &mut rec_player),
+            5
+        );
+        assert_eq!(rec_player.0.last(), Some(&(test_sound_key(9), false, true)));
     }
     #[test]
-    // GAME 0x5706a0 (RVA 0x1706a0) C_human::SoundsChange (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1710): explicit unsupported stub, sound
-    // owners; invoking it touches no staged words.
-    fn sounds_change_rva_1706a0_stub_runs_without_state() {
-        HumanState::apply_sounds_change_unsupported();
+    // GAME 0x5877a0 (RVA 0x1877a0) C_human::InitFFEffects & 0x587880 DoneFFEffects
+    fn init_and_done_ff_effects_rva_1877a0_187880_configure_and_delete_four_effects() {
+        #[derive(Default)]
+        struct FfRec {
+            next: i32,
+            created: Vec<(u32, f32, u32, f32, u16, bool)>,
+            constants: Vec<(i32, f32)>,
+            periodics: Vec<(i32, f32, f32, u32, u32)>,
+            ramps: Vec<(i32, f32, f32)>,
+            deleted: Vec<i32>,
+        }
+        impl HumanForceFeedbackBackend for FfRec {
+            fn create_effect(
+                &mut self,
+                effect_type: u32,
+                direction: f32,
+                duration: u32,
+                gain: f32,
+                priority: u16,
+                human: bool,
+            ) -> i32 {
+                self.next += 1;
+                self.created
+                    .push((effect_type, direction, duration, gain, priority, human));
+                self.next
+            }
+            fn set_constant_force(&mut self, handle: i32, magnitude: f32) {
+                self.constants.push((handle, magnitude));
+            }
+            fn set_periodic_force(
+                &mut self,
+                handle: i32,
+                magnitude: f32,
+                offset: f32,
+                phase: u32,
+                period: u32,
+            ) {
+                self.periodics
+                    .push((handle, magnitude, offset, phase, period));
+            }
+            fn set_ramp_force(&mut self, handle: i32, start: f32, end: f32) {
+                self.ramps.push((handle, start, end));
+            }
+            fn delete_effect(&mut self, handle: i32) {
+                self.deleted.push(handle);
+            }
+        }
+        let mut ff = FfRec::default();
+        let handles = HumanState::init_ff_effects(&mut ff);
+        assert_eq!(
+            handles,
+            HumanForceFeedbackHandles {
+                shot: 1,
+                jump: 2,
+                hit: 3,
+                fall: 4,
+            }
+        );
+        assert_eq!(ff.created.len(), 4);
+        assert_eq!(
+            ff.created[0],
+            (FF_CONSTANT_FORCE, 0.0, 120_000, 1.0, 30, true)
+        );
+        assert_eq!(ff.created[1].0, FF_SINE);
+        assert_eq!(ff.created[1].2, 500_000);
+        assert_eq!(
+            ff.created[2],
+            (FF_CONSTANT_FORCE, 0.0, 200_000, 1.0, 50, true)
+        );
+        assert_eq!(ff.created[3], (FF_RAMP_FORCE, 0.0, 400_000, 1.0, 40, true));
+        assert_eq!(ff.constants, vec![(1, 1.0), (3, 1.0)]);
+        assert_eq!(ff.periodics, vec![(2, 1.0, 0.0, 0, 500_000)]);
+        assert_eq!(ff.ramps, vec![(4, 1.0, -1.0)]);
+
+        HumanState::done_ff_effects(handles, &mut ff);
+        assert_eq!(ff.deleted, vec![1, 2, 3, 4]);
     }
     #[test]
-    // GAME 0x5877a0 (RVA 0x1877a0) C_human::InitFFEffects (mafia-re 113b5b6
-    // game/actors/C_human.cpp:8037): explicit unsupported stub, joystick
-    // device owner; invoking it touches no staged words.
-    fn init_ff_effects_rva_1877a0_stub_runs_without_state() {
-        HumanState::init_ff_effects_unsupported();
-    }
-    #[test]
-    // GAME 0x587880 (RVA 0x187880) C_human::DoneFFEffects (mafia-re 113b5b6
-    // game/actors/C_human.cpp:8050): explicit unsupported stub, joystick
-    // device owner; invoking it touches no staged words.
-    fn done_ff_effects_rva_187880_stub_runs_without_state() {
-        HumanState::done_ff_effects_unsupported();
-    }
-    #[test]
-    // GAME 0x578ee0 (RVA 0x178ee0) C_human::PoseInterpolate (mafia-re 113b5b6
-    // game/actors/C_human.cpp:4557-4562): explicit unsupported stub,
-    // pose/frame owners; invoking it touches no staged words.
-    fn pose_interpolate_rva_178ee0_stub_runs_without_state() {
-        HumanState::pose_interpolate_unsupported(0);
-        HumanState::pose_interpolate_unsupported(1000);
+    // GAME 0x578ee0 (RVA 0x178ee0) C_human::PoseInterpolate
+    fn pose_interpolate_rva_178ee0_eases_towards_target_and_detaches_when_dead_settled() {
+        struct PoseRec {
+            rots: [Option<[f32; 4]>; 3],
+            set_dirs: Vec<(usize, [f32; 3], f32)>,
+            detached: Vec<String>,
+        }
+        impl HumanPoseInterpolateBackend for PoseRec {
+            fn pose_rot1(&self, slot: usize) -> Option<[f32; 4]> {
+                self.rots[slot]
+            }
+            fn set_pose_dir(&mut self, slot: usize, dir: [f32; 3], roll: f32) {
+                self.set_dirs.push((slot, dir, roll));
+            }
+            fn detach_pose(&mut self, bone_name: &str) {
+                self.detached.push(bone_name.to_string());
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.poses = [Some(PoseId(1)), Some(PoseId(2)), Some(PoseId(3))];
+        human.runtime.pose_back1_dir = [1.0, 0.0, 0.0];
+        human.runtime.pose_back2_dir = [0.0, 0.0, 1.0];
+        human.runtime.pose_neck_dir = [0.0, 0.0, 1.0];
+        human.runtime.dead = true;
+
+        // Identity quat has z-dir = [0, 0, 1]; angle to [1, 0, 0] is PI/2 (> max for 100ms)
+        let mut rec = PoseRec {
+            rots: [
+                Some([1.0, 0.0, 0.0, 0.0]),
+                Some([1.0, 0.0, 0.0, 0.0]),
+                Some([1.0, 0.0, 0.0, 0.0]),
+            ],
+            set_dirs: Vec::new(),
+            detached: Vec::new(),
+        };
+        human.pose_interpolate(100, &mut rec);
+        assert!(human.runtime.pose_moving);
+        assert!(rec.detached.is_empty());
+        assert_eq!(rec.set_dirs.len(), 3);
+        assert!(rec.set_dirs[0].1[0] > 0.0 && rec.set_dirs[0].1[2] > 0.0);
+
+        // Large step (1000ms -> PI rad) snaps all poses and detaches dead human's poses
+        rec.set_dirs.clear();
+        human.pose_interpolate(1000, &mut rec);
+        assert!(!human.runtime.pose_moving);
+        assert_eq!(rec.set_dirs[0].1, [1.0, 0.0, 0.0]);
+        assert_eq!(rec.detached, vec!["back1", "back2", "neck"]);
     }
     #[test]
     // GAME 0x570570 (RVA 0x170570) C_human::Death (mafia-re 113b5b6
@@ -7353,19 +10367,149 @@ mod human_state_flags_tests {
         );
     }
     #[test]
-    // GAME 0x5747d0 (RVA 0x1747d0) C_human::ShiftAnimation (mafia-re 113b5b6
-    // game/actors/C_human.cpp:3033): explicit unsupported stub, animation
-    // cache/table/frame owners; invoking it touches no staged words.
-    fn rva_1747d0_shift_animation_stub_runs_without_state() {
-        HumanState::shift_animation_unsupported(0);
-        HumanState::shift_animation_unsupported(1);
+    // GAME 0x5747d0 (RVA 0x1747d0) C_human::ShiftAnimation
+    fn rva_1747d0_shift_animation_substitutes_side_and_ticks_matching_notes() {
+        struct ShiftRec {
+            resolved_names: Vec<String>,
+            ticks: Vec<i32>,
+        }
+        impl HumanShiftAnimationBackend for ShiftRec {
+            fn lookup_anim_name(&self, anim_id: i32) -> Option<String> {
+                if anim_id == 42 {
+                    Some("AutoSmNas F?.i3d".to_string())
+                } else {
+                    None
+                }
+            }
+            fn note_keys_for_anim(
+                &mut self,
+                resolved_name: &str,
+                link_name: &str,
+            ) -> Option<Vec<(i32, i16)>> {
+                assert_eq!(link_name, "notify");
+                self.resolved_names.push(resolved_name.to_string());
+                Some(vec![(120, 0x56), (300, 0x10), (450, 0x56)])
+            }
+            fn tick_anim_machine_and_frame(&mut self, time: i32) {
+                self.ticks.push(time);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        let mut rec = ShiftRec {
+            resolved_names: Vec::new(),
+            ticks: Vec::new(),
+        };
+        // Unknown anim_id -> 0 ticks
+        assert_eq!(human.shift_animation(NOTE_SKIP_DOOR, &mut rec), 0);
+
+        human.anim_id = 42;
+        human.runtime.anim_left = true;
+        assert_eq!(human.shift_animation(NOTE_SKIP_DOOR, &mut rec), 2);
+        assert_eq!(rec.resolved_names, vec!["AutoSmNas FL.i3d"]);
+        assert_eq!(rec.ticks, vec![120, 450]);
+
+        human.runtime.anim_left = false;
+        rec.ticks.clear();
+        assert_eq!(human.shift_animation(0x10, &mut rec), 1);
+        assert_eq!(rec.resolved_names[1], "AutoSmNas FR.i3d");
+        assert_eq!(rec.ticks, vec![300]);
     }
     #[test]
-    // GAME 0x5748f0 (RVA 0x1748f0) C_human::ChangeState (mafia-re 113b5b6
-    // game/actors/C_human.cpp:3085): explicit unsupported stub, collision/
-    // mission/shadow/frame owners; invoking it touches no staged words.
-    fn rva_1748f0_change_state_stub_runs_without_state() {
-        HumanState::change_state_unsupported();
+    // GAME 0x5748f0 (RVA 0x1748f0) C_human::ChangeState
+    fn rva_1748f0_change_state_handles_active_dead_none_fallthrough_and_inactive() {
+        #[derive(Default)]
+        struct StateRec {
+            is_entity: bool,
+            has_use_ab: bool,
+            activated: Vec<i32>,
+            deactivated: Vec<bool>,
+            added_entity_uo: usize,
+            deleted_entity_uo: usize,
+            added_shadows: usize,
+            deleted_shadows: usize,
+            frame_ticks: Vec<u32>,
+            dead_uos: Vec<HumanDeadBodyUsingObject>,
+            pose_validates: Vec<bool>,
+        }
+        impl HumanChangeStateBackend for StateRec {
+            fn is_entity(&self) -> bool {
+                self.is_entity
+            }
+            fn has_event_use_ab(&self) -> bool {
+                self.has_use_ab
+            }
+            fn activate_colls(&mut self, mode: i32) {
+                self.activated.push(mode);
+            }
+            fn deactivate_colls(&mut self, keep_upper: bool) {
+                self.deactivated.push(keep_upper);
+            }
+            fn add_entity_using_object(&mut self) {
+                self.added_entity_uo += 1;
+            }
+            fn del_entity_using_object(&mut self) {
+                self.deleted_entity_uo += 1;
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                self.added_shadows += 1;
+                Some(FrameKey(700))
+            }
+            fn del_human_shadow(&mut self) {
+                self.deleted_shadows += 1;
+            }
+            fn channel_anim_state(&self, channel: usize) -> Option<(u32, u32, f32)> {
+                match channel {
+                    0 => Some((1000, 400, 0.8)),
+                    1 => Some((500, 200, 0.3)), // blend <= 0.5 skipped
+                    _ => None,
+                }
+            }
+            fn tick_frame(&mut self, delta_ms: u32) {
+                self.frame_ticks.push(delta_ms);
+            }
+            fn find_back1_world_pos(&self) -> Option<[f32; 3]> {
+                Some([1.0, 2.0, 3.0])
+            }
+            fn add_dead_body_using_object(&mut self, obj: HumanDeadBodyUsingObject) {
+                self.dead_uos.push(obj);
+            }
+            fn pose_validate(&mut self, valid: bool) {
+                self.pose_validates.push(valid);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.act_state = ACTSTATE_ACTIVE;
+        human.runtime.ab_created = true;
+        let mut rec = StateRec {
+            is_entity: true,
+            has_use_ab: true,
+            ..Default::default()
+        };
+        human.change_state(&mut rec);
+        assert!(human.colls_active);
+        assert_eq!(rec.activated, vec![HUMAN_COLLS_ALL]);
+        assert_eq!(rec.added_entity_uo, 1);
+        assert_eq!(human.runtime.shadow_frame, Some(FrameKey(700)));
+
+        // ACTSTATE_NONE while dead finishes channel 0, stages both dead-body using objects,
+        // calls PoseValidate(false), and falls through into ACTSTATE_INACTIVE cleanup.
+        human.runtime.dead = true;
+        human.runtime.act_state = ACTSTATE_NONE;
+        human.change_state(&mut rec);
+        assert_eq!(rec.frame_ticks, vec![600]);
+        assert_eq!(rec.dead_uos.len(), 1);
+        assert_eq!(rec.dead_uos[0].pos, [1.0, 2.5, 3.0]);
+        assert_eq!(rec.dead_uos[0].ammo_loaded, USING_ACTION_SEARCH_DEAD_BODY);
+        assert_eq!(
+            human.runtime.using_objects[1].unwrap().ammo_loaded,
+            USING_ACTION_MOVE_DEAD_BODY
+        );
+        assert_eq!(rec.pose_validates, vec![false]);
+        assert!(!human.colls_active);
+        assert_eq!(rec.deactivated, vec![true]);
+        assert_eq!(rec.deleted_entity_uo, 1);
+        assert_eq!(rec.deleted_shadows, 1);
+        assert_eq!(human.runtime.shadow_frame, None);
     }
     #[test]
     // GAME 0x575ca0 (RVA 0x175ca0) C_human::CreateDynColls (mafia-re 113b5b6
@@ -7382,33 +10526,99 @@ mod human_state_flags_tests {
         HumanState::erase_dyn_colls_unsupported();
     }
     #[test]
-    // GAME 0x576040 (RVA 0x176040) C_human::UpdateDynColl (mafia-re 113b5b6
-    // game/actors/C_human.cpp:3667): explicit unsupported stub, frame/
-    // collision owners; invoking it touches no staged words.
-    fn rva_176040_update_dyn_coll_stub_runs_without_state() {
-        HumanState::update_dyn_coll_unsupported();
+    // GAME 0x576040 (RVA 0x176040) C_human::UpdateDynColl
+    fn rva_176040_update_dyn_coll_handles_on_foot_rail_and_dead_upper() {
+        let mut human = HumanState::construct(seed());
+        human.colls_active = true;
+        let mut slots = [
+            Some(DynCollUpdateSlot {
+                flags: DYNCOLLF_LOWER,
+                frame_world_pos: [1.0, 2.0, 3.0],
+                sphere_pos: [0.0; 3],
+            }),
+            Some(DynCollUpdateSlot {
+                flags: DYNCOLLF_UPPER,
+                frame_world_pos: [4.0, 5.0, 6.0],
+                sphere_pos: [0.0; 3],
+            }),
+        ];
+        // On foot with lower_coll_off -> only upper updated
+        human.runtime.lower_coll_off = true;
+        let mut updates = Vec::new();
+        human.update_dyn_coll(&mut slots, None, None, &mut |i, p| updates.push((i, p)));
+        assert_eq!(updates, vec![(1, [4.0, 4.7, 6.0])]);
+        assert_eq!(slots[0].unwrap().sphere_pos, [0.0; 3]);
+
+        // On train: transforms into inverse parent matrix without calling DynUpdate
+        human.car = Some(ActorReferenceId::from_existing(9));
+        let mut parent = mat4_identity();
+        parent[3] = [10.0, 0.0, 0.0, 1.0];
+        updates.clear();
+        human.update_dyn_coll(
+            &mut slots,
+            Some(ACTOR_RAILWAY),
+            Some(parent),
+            &mut |i, p| updates.push((i, p)),
+        );
+        assert!(updates.is_empty());
+        assert!((slots[0].unwrap().sphere_pos[0] - (-9.0)).abs() < 1e-5);
+        assert!((slots[0].unwrap().sphere_pos[1] - 2.8).abs() < 1e-5);
+        assert!((slots[1].unwrap().sphere_pos[0] - (-6.0)).abs() < 1e-5);
+
+        // Inactive & dead on foot -> updates only upper sphere
+        human.car = None;
+        human.colls_active = false;
+        human.runtime.dead = true;
+        human.update_dyn_coll(&mut slots, None, None, &mut |i, p| updates.push((i, p)));
+        assert_eq!(updates, vec![(1, [4.0, 4.7, 6.0])]);
     }
     #[test]
-    // GAME 0x579630 (RVA 0x179630) C_human::PoseSetPoseNormal (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:4626): explicit unsupported stub, frame
-    // owner; the native bool verdict is preserved as Err.
-    fn rva_179630_pose_set_pose_normal_reports_unsupported() {
-        assert_eq!(POSE_SET_POSE_NORMAL_ENTRY, 0x579630);
-        assert_eq!(
-            HumanState::pose_set_pose_normal_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x579630 })
-        );
+    // GAME 0x579630 (RVA 0x179630) C_human::PoseSetPoseNormal
+    fn rva_179630_pose_set_pose_normal_blends_back_and_head_within_half_pi() {
+        let mut human = HumanState::construct(seed());
+        human.dir = [0.0, 0.0, 1.0];
+        human.base_frame = Some(FrameReferenceId::from_existing(1));
+        human.runtime.pose_flags = HUMAN_POSEF_AIMED | HUMAN_POSEF_NULL_ROTATE;
+        let ctx = HumanPoseTargetContext {
+            car_is_car: false,
+            neck_world_pos: Some([0.0, 1.5, 0.0]),
+            frame_world_dir: [0.0, 0.0, 1.0],
+            frame_matrix: mat4_identity(),
+        };
+        // Behind human (> PI/2) -> rejected
+        assert!(!human.pose_set_pose_normal([0.0, 1.5, -5.0], &ctx));
+        // Ahead and to the right (45 deg <= PI/2) -> accepted
+        assert!(human.pose_set_pose_normal([1.0, 1.5, 1.0], &ctx));
+        assert_eq!(human.runtime.pose_back1_dir, human.runtime.pose_back2_dir);
+        assert!(human.runtime.pose_neck_dir[0] > human.runtime.pose_back1_dir[0]);
+        assert_eq!(human.runtime.pose_flags & HUMAN_POSEF_AIMED, 0);
+        assert_eq!(human.runtime.pose_flags & HUMAN_POSEF_NULL_ROTATE, 0);
+        assert_eq!(human.runtime.pose_flags & HUMAN_POSEF_NEW, HUMAN_POSEF_NEW);
+        assert!(human.runtime.pose_moving);
+        assert_eq!(human.runtime.pose_pos, [1.0, 1.5, 1.0]);
     }
     #[test]
-    // GAME 0x579ea0 (RVA 0x179ea0) C_human::PoseSetPoseAimed (mafia-re 113b5b6
-    // game/actors/C_human.cpp:4667): explicit unsupported stub, frame owner;
-    // the native bool verdict is preserved as Err.
-    fn rva_179ea0_pose_set_pose_aimed_reports_unsupported() {
-        assert_eq!(POSE_SET_POSE_AIMED_ENTRY, 0x579ea0);
+    // GAME 0x579ea0 (RVA 0x179ea0) C_human::PoseSetPoseAimed
+    fn rva_179ea0_pose_set_pose_aimed_enforces_pi_over_3_and_keeps_neck_straight() {
+        let mut human = HumanState::construct(seed());
+        human.dir = [0.0, 0.0, 1.0];
+        human.base_frame = Some(FrameReferenceId::from_existing(1));
+        let ctx = HumanPoseTargetContext {
+            car_is_car: false,
+            neck_world_pos: Some([0.0, 1.5, 0.0]),
+            frame_world_dir: [0.0, 0.0, 1.0],
+            frame_matrix: mat4_identity(),
+        };
+        // 75 deg (> PI/3) -> rejected
+        assert!(!human.pose_set_pose_aimed([3.732, 1.5, 1.0], &ctx));
+        // 30 deg (<= PI/3) -> accepted
+        assert!(human.pose_set_pose_aimed([0.5, 1.5, 1.0], &ctx));
+        assert_eq!(human.runtime.pose_neck_dir, [0.0, 0.0, 1.0]);
         assert_eq!(
-            HumanState::pose_set_pose_aimed_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x579ea0 })
+            human.runtime.pose_flags & (HUMAN_POSEF_NEW | HUMAN_POSEF_AIMED),
+            HUMAN_POSEF_NEW | HUMAN_POSEF_AIMED
         );
+        assert_eq!(human.runtime.pose_flags & HUMAN_POSEF_NULL_ROTATE, 0);
     }
     #[test]
     // GAME 0x57ec20 (RVA 0x17ec20) C_human::ChangeWeaponModel (mafia-re
@@ -7418,37 +10628,230 @@ mod human_state_flags_tests {
         HumanState::change_weapon_model_unsupported();
     }
     #[test]
-    // GAME 0x57faa0 (RVA 0x17faa0) C_human::DropOutItems (mafia-re 113b5b6
-    // game/actors/C_human.cpp:6146): explicit unsupported stub, model-cache/
-    // driver/scene owners past the pure `drop_out_items_gate`; the native
-    // bool verdict is preserved as Err.
-    fn rva_17faa0_drop_out_items_reports_unsupported() {
-        assert_eq!(DROP_OUT_ITEMS_ENTRY, 0x57faa0);
-        assert!(drop_out_items_gate(true, true, 1));
-        assert_eq!(
-            HumanState::drop_out_items_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x57faa0 })
-        );
+    // GAME 0x57faa0 (RVA 0x17faa0) C_human::DropOutItems
+    fn rva_17faa0_drop_out_items_spawns_truncated_weapons_with_hit_sounds() {
+        #[derive(Default)]
+        struct DropRec {
+            cleared_ind: u32,
+            spawns: Vec<DroppedWeaponSpawn>,
+        }
+        impl HumanDropOutItemsBackend for DropRec {
+            fn rnd(&mut self, _max: u32) -> u32 {
+                1234
+            }
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn clear_indicator_flags(&mut self, mask: u32) {
+                self.cleared_ind |= mask;
+            }
+            fn right_hand_world_pos(&self) -> [f32; 3] {
+                [1.0, 1.4, 2.0]
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [1.0, 0.0, 2.0]
+            }
+            fn item_model_name(&self, item_id: u16) -> Option<String> {
+                match item_id {
+                    9 => Some("colt1911.i3d".to_string()),
+                    11 => Some("shotgun.i3d".to_string()),
+                    _ => None,
+                }
+            }
+            fn item_ammo_limits(&self, item_id: u16) -> Option<(u32, u32)> {
+                match item_id {
+                    9 => Some((7, 28)),
+                    11 => Some((8, 24)),
+                    _ => None,
+                }
+            }
+            fn num_game_items(&self) -> u32 {
+                40
+            }
+            fn spawn_dropped_weapon(&mut self, spawn: DroppedWeaponSpawn) -> bool {
+                self.spawns.push(spawn);
+                true
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.dir = [0.0, 0.0, 1.0];
+        let mut rec = DropRec::default();
+        let mut colt = HumanInventoryItem::from_weapon_parts(9, 0, 99);
+        colt.set_clip_out(1);
+        let shotgun = HumanInventoryItem::from_weapon_parts(11, 20, 50);
+        // Missing hands -> false
+        assert!(!human.drop_out_items(&[colt, shotgun], &mut rec));
+
+        human.runtime.right_hand = Some(FrameKey(1));
+        human.runtime.left_hand = Some(FrameKey(2));
+        human.crouching = true;
+        human.aimed = true;
+        human.fire_held = true;
+        assert!(human.drop_out_items(&[colt, shotgun], &mut rec));
+        assert_eq!(human.runtime.idle_time, 6234);
+        assert_eq!(human.runtime.breath_time, -1);
+        assert!(!human.aimed);
+        assert!(!human.fire_held);
+        assert_eq!(rec.cleared_ind, INDF_THIEF);
+        assert_eq!(rec.spawns.len(), 2);
+        // Reverse iteration: shotgun first, then colt
+        assert_eq!(rec.spawns[0].hit_sound, HITSOUND_LONG_GUN);
+        assert_eq!(rec.spawns[0].item.ammo_loaded(), 8);
+        assert_eq!(rec.spawns[0].item.ammo_spare(), 24);
+        assert_eq!(rec.spawns[0].pos, [1.0, 0.6, 2.0]);
+        assert_eq!(rec.spawns[1].hit_sound, HITSOUND_PISTOL);
+        assert_eq!(rec.spawns[1].item.ammo_spare(), 28);
+        assert!(rec.spawns[1].fake_weapon_effect);
+        assert!(rec.spawns[1].bez_zasobniku_effect);
+        assert_eq!(rec.spawns[1].velocity, [1.0, 0.2, 0.0]);
     }
+
+    #[derive(Default)]
+    struct EmergencyExitRec {
+        engine_off: usize,
+        shvestky_cleared: usize,
+        police_exits: usize,
+        set_pos: Option<[f32; 3]>,
+        linked: usize,
+        owner_cleared: Vec<i32>,
+        colls_activated: usize,
+        cleared_ind: u32,
+        camera_pushed: usize,
+        camera_car_cleared: usize,
+        weapon_changed: usize,
+        stage_blending: usize,
+        anim_len: u32,
+    }
+    impl HumanCarEmergencyExitBackend for EmergencyExitRec {
+        fn set_car_engine_on(&mut self, _on: bool, _immediate: bool) {
+            self.engine_off += 1;
+        }
+        fn shvestky_drive_car_none(&mut self) {
+            self.shvestky_cleared += 1;
+        }
+        fn police_human_car_exit(&mut self, _car: Option<ActorReferenceId>) {
+            self.police_exits += 1;
+        }
+        fn set_frame_pos_dir_update(&mut self, pos: [f32; 3], _dir: [f32; 3]) {
+            self.set_pos = Some(pos);
+        }
+        fn link_frame_to_primary_sector(&mut self, _flags: u32) {
+            self.linked += 1;
+        }
+        fn set_frame_sector_pos_from_base(&mut self) {}
+        fn set_car_owner_none(&mut self, seat: i32, _mass: f32) {
+            self.owner_cleared.push(seat);
+        }
+        fn activate_colls(&mut self, _mode: i32) {
+            self.colls_activated += 1;
+        }
+        fn add_human_shadow(&mut self) -> Option<FrameKey> {
+            Some(FrameKey(88))
+        }
+        fn indicator_set_aimed(&mut self) {}
+        fn clear_indicator_flags(&mut self, mask: u32) {
+            self.cleared_ind |= mask;
+        }
+        fn camera_push_mode_and_look_to_frame(&mut self) {
+            self.camera_pushed += 1;
+        }
+        fn camera_set_car_none(&mut self) {
+            self.camera_car_cleared += 1;
+        }
+        fn inventory_set_in_car_false_dropped(&mut self) -> Vec<HumanInventoryItem> {
+            Vec::new()
+        }
+        fn drop_out_items(&mut self, _items: &[HumanInventoryItem]) {}
+        fn change_weapon_model(&mut self) {
+            self.weapon_changed += 1;
+        }
+        fn set_weapon_model_on(&mut self, _key: ModelKey, _on: bool) {}
+        fn set_stage_blending_dir(&mut self) {
+            self.stage_blending += 1;
+        }
+        fn active_anim_length(&self) -> u32 {
+            self.anim_len
+        }
+    }
+
     #[test]
     // GAME 0x580ca0 (RVA 0x180ca0) C_human::ZasrateLezeniZAuta_ve2rano
-    // (mafia-re 113b5b6 game/actors/C_human.cpp:6427): explicit unsupported
-    // stub, car/collision/scene/animation owners; the native bool verdict is
-    // preserved as Err.
-    fn rva_180ca0_zasrate_lezeni_reports_unsupported() {
-        assert_eq!(ZASRATE_LEZENI_VE2RANO_ENTRY, 0x580ca0);
-        assert_eq!(
-            HumanState::zasrate_lezeni_ve2rano_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x580ca0 })
-        );
+    fn rva_180ca0_zasrate_lezeni_crawls_out_of_upside_down_car() {
+        let mut human = HumanState::construct(seed());
+        human.car = Some(ActorReferenceId::from_existing(3));
+        human.seat = 0;
+
+        // Upright car -> returns false (normal exit path applies)
+        let upright_ctx = CarEmergencyExitContext {
+            is_car: true,
+            car_matrix: mat4_identity(),
+            car_world_pos: [0.0, 0.0, 0.0],
+            car_world_dir: [0.0, 0.0, 1.0],
+            ai_front: [0.0, 0.0, 3.0],
+            ai_back: [0.0, 0.0, -3.0],
+            seat_local_pos: [-0.5, 0.5, 0.0],
+            seat_left: true,
+            shvestky_active: true,
+            game_initialized: true,
+            is_player: true,
+        };
+        let mut coll = MockCollisionProbe::default();
+        let mut rec = EmergencyExitRec {
+            anim_len: 1000,
+            ..Default::default()
+        };
+        assert!(!human.zasrate_lezeni_ve2rano(&upright_ctx, &mut coll, &mut rec));
+        assert!(human.car.is_some());
+
+        // Upside-down car (180 deg around Z -> row 1 is [0, -1, 0]) -> crawls out!
+        let mut upside_down = mat4_identity();
+        upside_down[0][0] = -1.0;
+        upside_down[1][1] = -1.0;
+        let inverted_ctx = CarEmergencyExitContext {
+            car_matrix: upside_down,
+            ..upright_ctx
+        };
+        assert!(human.zasrate_lezeni_ve2rano(&inverted_ctx, &mut coll, &mut rec));
+        assert_eq!(human.car, None);
+        assert_eq!(human.next_anim_id, ANIM_AUTO_LEZENI_Z_VRAKU);
+        assert_eq!(human.action_state, HUMAN_ACTION_WAIT);
+        assert_eq!(human.runtime.action_time, 750);
+        assert_eq!(rec.engine_off, 1);
+        assert_eq!(rec.shvestky_cleared, 1);
+        assert_eq!(rec.camera_pushed, 1);
+        assert_eq!(rec.weapon_changed, 1);
     }
     #[test]
     // GAME 0x581220 (RVA 0x181220) C_human::ZasrateVybliknutiZAuta_ve3rano
-    // (mafia-re 113b5b6 game/actors/C_human.cpp:6519): explicit unsupported
-    // stub, car/collision/scene/animation owners; invoking it touches no
-    // staged words.
-    fn rva_181220_zasrate_vybliknuti_stub_runs_without_state() {
-        HumanState::zasrate_vybliknuti_ve3rano_unsupported();
+    fn rva_181220_zasrate_vybliknuti_falls_back_from_front_to_back_to_roof() {
+        let mut human = HumanState::construct(seed());
+        human.car = Some(ActorReferenceId::from_existing(4));
+        human.seat = 0;
+        let ctx = CarEmergencyExitContext {
+            is_car: true,
+            car_matrix: mat4_identity(),
+            car_world_pos: [0.0, 0.0, 0.0],
+            car_world_dir: [0.0, 0.0, 1.0],
+            ai_front: [0.0, 0.0, 2.0],
+            ai_back: [0.0, 0.0, -2.0],
+            seat_local_pos: [-0.5, 0.5, 0.0],
+            seat_left: true,
+            shvestky_active: false,
+            game_initialized: true,
+            is_player: true,
+        };
+        // Both front and back sphere checks blocked -> falls back to roof (seat_y + 1.5 = 2.0)
+        let mut coll = MockCollisionProbe {
+            sphere_hits: vec![true, false, true, false],
+            ..Default::default()
+        };
+        let mut rec = EmergencyExitRec::default();
+        human.zasrate_vybliknuti_ve3rano(&ctx, &mut coll, &mut rec);
+        assert_eq!(human.car, None);
+        assert_eq!(human.action_state, HUMAN_ACTION_STAND);
+        assert_eq!(rec.camera_car_cleared, 1);
+        assert!((rec.set_pos.unwrap()[1] - 2.0).abs() < 1e-5);
+        assert_eq!(rec.owner_cleared, vec![0]);
     }
     #[test]
     // GAME 0x56b1a0 (RVA 0x16b1a0) C_human::RecordKey (mafia-re 113b5b6
@@ -7627,99 +11030,1048 @@ mod human_state_flags_tests {
         );
     }
     #[test]
-    // GAME 0x5878d0 (RVA 0x1878d0) C_human::_intern_ForceDeath (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:8061): explicit unsupported stub,
-    // animation-cache/model owners; invoking it touches no staged words.
-    fn rva_1878d0_intern_force_death_stub_runs_without_state() {
-        HumanState::intern_force_death_unsupported();
+    // GAME 0x5878d0 (RVA 0x1878d0) C_human::_intern_ForceDeath
+    fn rva_1878d0_intern_force_death_kills_plays_last_frame_and_spawns_blood() {
+        #[derive(Default)]
+        struct DeathRec {
+            played: Vec<String>,
+            disabled: Vec<bool>,
+            death_calls: usize,
+            act_states: Vec<i32>,
+            pose_valid: Vec<bool>,
+            truncated: usize,
+            dropped: usize,
+            blood: Vec<([f32; 3], [f32; 3])>,
+        }
+        impl HumanForceDeathBackend for DeathRec {
+            fn rnd(&mut self, max: u32) -> u32 {
+                if max == 9 {
+                    4
+                } else {
+                    2
+                }
+            }
+            fn rnd_float(&mut self) -> f32 {
+                0.5
+            }
+            fn lookup_anim_name(&self, anim_id: i32) -> Option<String> {
+                Some(format!("death_{anim_id}.i3d"))
+            }
+            fn play_anim_to_last_frame(&mut self, anim_name: &str) {
+                self.played.push(anim_name.to_string());
+            }
+            fn set_anim_machine_disabled(&mut self, disabled: bool) {
+                self.disabled.push(disabled);
+            }
+            fn call_death(&mut self) {
+                self.death_calls += 1;
+            }
+            fn set_act_state(&mut self, state: i32) {
+                self.act_states.push(state);
+            }
+            fn pose_validate(&mut self, valid: bool) {
+                self.pose_valid.push(valid);
+            }
+            fn inventory_truncate(&mut self) {
+                self.truncated += 1;
+            }
+            fn do_weapon_drop(&mut self) {
+                self.dropped += 1;
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [5.0, 1.0, 2.0]
+            }
+            fn game_effects_level(&self) -> u32 {
+                OPTION_MEDIUM
+            }
+            fn add_blood(
+                &mut self,
+                pos: [f32; 3],
+                dir: [f32; 3],
+                _size: f32,
+                _kind: i32,
+                _flag: bool,
+            ) {
+                self.blood.push((pos, dir));
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.alive = true;
+        human
+            .current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 100.0f32.to_bits());
+        let mut rec = DeathRec::default();
+        human.intern_force_death(&mut rec);
+        assert_eq!(human.anim_id, ANIM_SMRT_STOJ_ZADA_A + 4);
+        assert_eq!(human.next_anim_id, ANIM_SMRT_STOJ_ZADA_A + 4);
+        assert!(!human.alive);
+        assert!(human.runtime.dead);
+        assert_eq!(
+            human
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY),
+            0.0
+        );
+        assert_eq!(
+            rec.played,
+            vec![format!("death_{}.i3d", ANIM_SMRT_STOJ_ZADA_A + 4)]
+        );
+        assert_eq!(rec.disabled, vec![true]);
+        assert_eq!(rec.death_calls, 1);
+        assert_eq!(rec.act_states, vec![ACTSTATE_NONE]);
+        assert_eq!(rec.pose_valid, vec![false]);
+        assert_eq!(rec.truncated, 1);
+        assert_eq!(rec.dropped, 1);
+        assert_eq!(rec.blood.len(), 3);
+        assert_eq!(rec.blood[0].0, [5.0, 2.0, 2.0]);
     }
     #[test]
-    // GAME 0x588b40 (RVA 0x188b40) C_human::_intern_ThrowMeFromCar (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:8374): explicit unsupported stub, car/
-    // seat-property/frame owners; invoking it touches no staged words.
-    fn rva_188b40_intern_throw_me_from_car_stub_runs_without_state() {
-        HumanState::intern_throw_me_from_car_unsupported();
+    // GAME 0x588b40 (RVA 0x188b40) C_human::_intern_ThrowMeFromCar
+    fn rva_188b40_intern_throw_me_from_car_selects_anim_and_land_height() {
+        #[derive(Default)]
+        struct ThrowRec {
+            power_zeroed: bool,
+            brake_zeroed: bool,
+            door_lock_ms: u32,
+            land_heights: Vec<f32>,
+            cleared_ind: u32,
+            free_look_off: bool,
+            dead_ticks: usize,
+        }
+        impl HumanThrowFromCarBackend for ThrowRec {
+            fn set_car_power(&mut self, power: f32, _flag: bool) {
+                self.power_zeroed = power == 0.0;
+            }
+            fn set_car_brake(&mut self, brake: f32) {
+                self.brake_zeroed = brake == 0.0;
+            }
+            fn shvestky_drive_car_none(&mut self) {}
+            fn set_car_owner_none(&mut self, _seat: i32, _mass: f32) {}
+            fn set_car_door_lock_time(&mut self, time_ms: u32) {
+                self.door_lock_ms = time_ms;
+            }
+            fn set_frame_pos_dir_update(&mut self, _pos: [f32; 3], _dir: [f32; 3]) {}
+            fn link_frame_to_primary_sector(&mut self, _flags: u32) {}
+            fn set_frame_sector_pos_from_base(&mut self) {}
+            fn activate_colls(&mut self, _mode: i32) {}
+            fn add_dead_human_for_tick(&mut self) {
+                self.dead_ticks += 1;
+            }
+            fn lookup_anim_name(&self, _anim_id: i32) -> Option<String> {
+                Some("VyhozFrontL.i3d".to_string())
+            }
+            fn get_tck_end_point(&self, tck_name: &str, _start_pos: [f32; 3]) -> [f32; 3] {
+                assert_eq!(tck_name, "VyhozFrontL.tck");
+                [0.0, 2.0, 0.0]
+            }
+            fn set_land_height(&mut self, height: f32) {
+                self.land_heights.push(height);
+            }
+            fn clear_indicator_flags(&mut self, mask: u32) {
+                self.cleared_ind |= mask;
+            }
+            fn camera_set_car_none(&mut self) {}
+            fn set_car_free_look(&mut self, on: bool) {
+                self.free_look_off = !on;
+            }
+            fn camera_enable_free_look(&mut self, _enable: bool, _flag: bool) {}
+            fn police_human_car_exit(&mut self, _car: Option<ActorReferenceId>) {}
+            fn inventory_set_in_car_false_dropped(&mut self) -> Vec<HumanInventoryItem> {
+                Vec::new()
+            }
+            fn drop_out_items(&mut self, _items: &[HumanInventoryItem]) {}
+            fn change_weapon_model(&mut self) {}
+        }
+        let mut human = HumanState::construct(seed());
+        human.car = Some(ActorReferenceId::from_existing(7));
+        human.seat = 0;
+        human.alive = true;
+        human.aimed = true;
+        let ctx = ThrowFromCarContext {
+            is_car: true,
+            seat_valid: true,
+            seat_right: false,
+            seat_front: true,
+            car_matrix: mat4_identity(),
+            frame_local_pos: [1.0, 0.5, 2.0],
+            frame_local_dir: [0.0, 0.0, 1.0],
+            frame_world_matrix_after: mat4_identity(),
+            shvestky_active: false,
+            game_initialized: true,
+            is_player: true,
+        };
+        let mut coll = MockCollisionProbe {
+            line_v_hit: Some(CollisionLineHit {
+                pos: [0.0, 0.5, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 0,
+            }),
+            ..Default::default()
+        };
+        let mut rec = ThrowRec::default();
+        human.intern_throw_me_from_car(&ctx, &mut coll, &mut rec);
+        assert_eq!(human.car, None);
+        assert_eq!(human.using_car, Some(ActorReferenceId::from_existing(7)));
+        assert_eq!(human.next_anim_id, ANIM_VYHOZ_FRONT_L);
+        assert_eq!(human.vehicle_action, HUMAN_VEHICLE_CAR_THROWN_OUT);
+        assert!(rec.power_zeroed && rec.brake_zeroed);
+        assert_eq!(rec.door_lock_ms, 2500);
+        assert!(rec.free_look_off);
+        assert!(!human.aimed);
+        assert_eq!(rec.land_heights, vec![-1.5]);
+
+        // Dead passenger back-right -> ANIM_VYHOZ_MRT_BACK_R and dead tick queued
+        human.car = Some(ActorReferenceId::from_existing(8));
+        human.seat = 3;
+        human.alive = false;
+        let ctx_dead = ThrowFromCarContext {
+            seat_right: true,
+            seat_front: false,
+            is_player: false,
+            ..ctx
+        };
+        human.intern_throw_me_from_car(&ctx_dead, &mut coll, &mut rec);
+        assert_eq!(human.next_anim_id, ANIM_VYHOZ_MRT_BACK_R);
+        assert_eq!(rec.dead_ticks, 1);
     }
     #[test]
-    // GAME 0x58ac90 (RVA 0x18ac90) C_human::Activate (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9043): explicit unsupported stub, frame/
-    // animation-machine owners; invoking it touches no staged words.
-    fn rva_18ac90_activate_stub_runs_without_state() {
-        HumanState::activate_unsupported();
+    // GAME 0x58ac90 (RVA 0x18ac90) C_human::Activate
+    fn rva_18ac90_activate_resets_state_and_snaps_to_ground() {
+        #[derive(Default)]
+        struct ActRec {
+            frame_on: Vec<bool>,
+            init_anim: usize,
+            pose_valid: Vec<bool>,
+            lightness_added: usize,
+        }
+        impl HumanActivateBackend for ActRec {
+            fn actor_id(&self) -> u32 {
+                77
+            }
+            fn set_frame_on(&mut self, on: bool) {
+                self.frame_on.push(on);
+            }
+            fn frame_pos(&self) -> [f32; 3] {
+                [10.0, 5.0, 20.0]
+            }
+            fn frame_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn init_anim_machine(&mut self) {
+                self.init_anim += 1;
+            }
+            fn create_dyn_colls(&mut self) -> Vec<HumanDynCollId> {
+                vec![HumanDynCollId(1), HumanDynCollId(2)]
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(55))
+            }
+            fn change_weapon_model(&mut self) {}
+            fn pose_validate(&mut self, valid: bool) {
+                self.pose_valid.push(valid);
+            }
+            fn lightness_add(&mut self, _dir: [f32; 3]) {
+                self.lightness_added += 1;
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.base_frame = Some(FrameReferenceId::from_existing(2));
+        human.runtime.dead = true;
+        human.alive = false;
+        human.crouching = true;
+        human.drowned = true;
+        human.runtime.move_anims.push(MoveAnimSlot {
+            id: 1,
+            name: "x".to_string(),
+        });
+        let mut coll = MockCollisionProbe {
+            line_v_hit: Some(CollisionLineHit {
+                pos: [10.0, 3.25, 20.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 7,
+            }),
+            ..Default::default()
+        };
+        let mut rec = ActRec::default();
+        human.activate(&mut coll, &mut rec);
+        assert!(human.alive);
+        assert!(!human.runtime.dead);
+        assert_eq!(human.runtime.act_state, ACTSTATE_ACTIVE);
+        assert_eq!(human.action_state, HUMAN_ACTION_STAND);
+        assert_eq!(human.next_anim_id, ANIM_BREATH01A);
+        assert_eq!(human.runtime.dead_time, 1500);
+        assert_eq!(human.tilt, 0.5);
+        assert_eq!(human.runtime.pos, [10.0, 3.25, 20.0]);
+        assert_eq!(human.runtime.ground_material, 7);
+        assert!(human.runtime.move_anims.is_empty());
+        assert_eq!(human.current_properties, human.properties);
+        assert_eq!(human.runtime.loc.unwrap().actor, 77);
+        assert_eq!(human.runtime.blob_log.last, -1);
+        assert_eq!(rec.frame_on, vec![true]);
+        assert_eq!(rec.pose_valid, vec![true]);
+        assert_eq!(rec.lightness_added, 1);
     }
     #[test]
-    // GAME 0x58b330 (RVA 0x18b330) C_human::Deactivate (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9177): explicit unsupported stub, mission/model/
-    // animation owners; invoking it touches no staged words.
-    fn rva_18b330_deactivate_stub_runs_without_state() {
-        HumanState::deactivate_unsupported();
+    // GAME 0x58b330 (RVA 0x18b330) C_human::Deactivate
+    fn rva_18b330_deactivate_tears_down_model_shadow_poses_and_weapons() {
+        #[derive(Default)]
+        struct DeactRec {
+            frame_on: Vec<bool>,
+            del_uo: Vec<usize>,
+            restored: Vec<String>,
+            lightness_del: usize,
+            shadow_del: usize,
+            stop_anims: usize,
+            erase_colls: usize,
+            reset_weapons: usize,
+            released_clips: Vec<FrameKey>,
+        }
+        impl HumanDeactivateBackend for DeactRec {
+            fn set_frame_on(&mut self, on: bool) {
+                self.frame_on.push(on);
+            }
+            fn del_using_object(&mut self, slot: usize) {
+                self.del_uo.push(slot);
+            }
+            fn restore_orig_model(&mut self, orig_model: &str) {
+                self.restored.push(orig_model.to_string());
+            }
+            fn lightness_del(&mut self) {
+                self.lightness_del += 1;
+            }
+            fn del_human_shadow(&mut self) {
+                self.shadow_del += 1;
+            }
+            fn stop_anims(&mut self) {
+                self.stop_anims += 1;
+            }
+            fn erase_dyn_colls(&mut self) {
+                self.erase_colls += 1;
+            }
+            fn reset_weapon_effects(&mut self) {
+                self.reset_weapons += 1;
+            }
+            fn unlink_and_release_hand_clip(&mut self, clip: FrameKey) {
+                self.released_clips.push(clip);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.base_frame = Some(FrameReferenceId::from_existing(1));
+        human.runtime.orig_model = Some("tommy.i3d".to_string());
+        human.runtime.hand_clip = Some(FrameKey(33));
+        human.car = Some(ActorReferenceId::from_existing(5));
+        human.reload_effects = true;
+        let mut rec = DeactRec::default();
+        human.deactivate(&mut rec);
+        assert_eq!(rec.frame_on, vec![false]);
+        assert_eq!(rec.del_uo, vec![0, 1]);
+        assert_eq!(rec.restored, vec!["tommy.i3d"]);
+        assert_eq!(human.runtime.orig_model, None);
+        assert_eq!(rec.lightness_del, 1);
+        assert_eq!(rec.shadow_del, 1);
+        assert_eq!(rec.stop_anims, 1);
+        assert_eq!(rec.erase_colls, 1);
+        assert_eq!(rec.reset_weapons, 1);
+        assert_eq!(rec.released_clips, vec![FrameKey(33)]);
+        assert!(!human.reload_effects);
+        assert_eq!(human.car, None);
+        assert_eq!(human.using_car, None);
+        assert_eq!(
+            human.runtime.pose_flags & (HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW),
+            HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW
+        );
     }
     #[test]
-    // GAME 0x58d020 (RVA 0x18d020) C_human::FreeHand (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9626): explicit unsupported stub, frame/scene/
-    // physics owners past the Do_Holster carry gate; invoking it touches no
-    // staged words.
-    fn rva_18d020_free_hand_stub_runs_without_state() {
-        HumanState::free_hand_unsupported();
+    // GAME 0x58d020 (RVA 0x18d020) C_human::FreeHand
+    fn rva_18d020_free_hand_drops_hand_models_and_hides_failed_physics() {
+        #[derive(Default)]
+        struct FreeRec {
+            holstered: Vec<bool>,
+            placed: Vec<FrameKey>,
+            hidden: Vec<FrameKey>,
+        }
+        impl HumanFreeHandBackend for FreeRec {
+            fn do_holster(&mut self, requires_carry_drop: bool) {
+                self.holstered.push(requires_carry_drop);
+            }
+            fn hand_child_models(&self, child_name: &str) -> Vec<FrameKey> {
+                match child_name {
+                    "r_hand" => vec![FrameKey(1), FrameKey(2)],
+                    "l_hand" => vec![FrameKey(3)],
+                    _ => Vec::new(),
+                }
+            }
+            fn add_frame_placement(&mut self, frame: FrameKey) {
+                self.placed.push(frame);
+            }
+            fn link_to_primary_sector(&mut self, _frame: FrameKey, _flags: u32) {}
+            fn set_frame_sector(&mut self, _frame: FrameKey) {}
+            fn init_public_physics(
+                &mut self,
+                frame: FrameKey,
+                weight: f32,
+                friction: f32,
+                velocity: [f32; 3],
+                coll_flags: u32,
+            ) -> bool {
+                assert_eq!(weight, 5.0);
+                assert_eq!(friction, 0.45);
+                assert_eq!(velocity, [0.0, -0.1, 0.0]);
+                assert_eq!(coll_flags, DYNCOLLF_DROPPED);
+                frame != FrameKey(2)
+            }
+            fn set_frame_on(&mut self, frame: FrameKey, on: bool) {
+                if !on {
+                    self.hidden.push(frame);
+                }
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.set_carrying_box(true);
+        let mut rec = FreeRec::default();
+        assert_eq!(human.free_hand(&mut rec), 3);
+        assert_eq!(rec.holstered, vec![true]);
+        // r_hand rev = [2, 1], l_hand rev = [3], then loop rev -> [3, 1, 2]
+        assert_eq!(rec.placed, vec![FrameKey(3), FrameKey(1), FrameKey(2)]);
+        assert_eq!(rec.hidden, vec![FrameKey(2)]);
     }
     #[test]
-    // GAME 0x58d2c0 (RVA 0x18d2c0) C_human::StartWeaponEffect (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9673): explicit unsupported stub, inventory/
-    // frame/driver/physics owners; invoking it touches no staged words.
-    fn rva_18d2c0_start_weapon_effect_stub_runs_without_state() {
-        HumanState::start_weapon_effect_unsupported(0);
-        HumanState::start_weapon_effect_unsupported(1);
-    }
-    #[test]
-    // GAME 0x58da70 (RVA 0x18da70) C_human::TickWeaponEffect (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9872): explicit unsupported stub, effect-frame/
-    // inventory owners; invoking it touches no staged words.
-    fn rva_18da70_tick_weapon_effect_stub_runs_without_state() {
-        HumanState::tick_weapon_effect_unsupported(0);
-        HumanState::tick_weapon_effect_unsupported(16);
+    // GAME 0x58d2c0 (RVA 0x18d2c0) C_human::StartWeaponEffect & 0x58da70 TickWeaponEffect
+    fn rva_18d2c0_18da70_weapon_effects_start_and_tick_all_weapons() {
+        #[derive(Default)]
+        struct WepRec {
+            dropped_clips: Vec<WeaponClipDropSpec>,
+            released_clips: Vec<FrameKey>,
+            sounds_on: Vec<SoundKey>,
+            cartridges: usize,
+            new_clip_poses: Vec<NewHandClipPose>,
+            rots: Vec<(FrameKey, [f32; 4])>,
+            poss: Vec<(FrameKey, [f32; 3])>,
+        }
+        impl HumanStartWeaponEffectBackend for WepRec {
+            fn find_weapon_child(&self, name: &str) -> Option<(FrameKey, bool)> {
+                match name {
+                    "cylinder" => Some((FrameKey(10), false)),
+                    "clip" => Some((FrameKey(11), true)),
+                    "zaver1" => Some((FrameKey(12), false)),
+                    "foregrip" => Some((FrameKey(13), false)),
+                    "hlavne" => Some((FrameKey(14), false)),
+                    _ => None,
+                }
+            }
+            fn set_frame_on(&mut self, _frame: FrameKey, _on: bool) {}
+            fn spawn_dropped_clip(&mut self, spec: WeaponClipDropSpec) -> bool {
+                self.dropped_clips.push(spec);
+                true
+            }
+            fn unlink_and_release_hand_clip(&mut self, clip: FrameKey) {
+                self.released_clips.push(clip);
+            }
+            fn set_sound_on(&mut self, sound: SoundKey, on: bool) {
+                if on {
+                    self.sounds_on.push(sound);
+                }
+            }
+            fn frame_matrix_row1(&self, _frame: FrameKey) -> [f32; 3] {
+                [0.0, 1.0, 0.0]
+            }
+            fn new_cartridge(&mut self, _frame: FrameKey, dir: [f32; 3], f1: bool, f2: bool) {
+                assert!((dir[1] - 0.1).abs() < 1e-6);
+                assert!(!f1 && f2);
+                self.cartridges += 1;
+            }
+            fn create_left_hand_clip(
+                &mut self,
+                _source_clip: FrameKey,
+                _left_hand: Option<FrameKey>,
+                pose: NewHandClipPose,
+            ) -> Option<FrameKey> {
+                self.new_clip_poses.push(pose);
+                Some(FrameKey(99))
+            }
+        }
+        impl HumanTickWeaponEffectBackend for WepRec {
+            fn set_frame_rot_and_update(&mut self, frame: FrameKey, rot: [f32; 4]) {
+                self.rots.push((frame, rot));
+            }
+            fn set_frame_pos_and_update(&mut self, frame: FrameKey, pos: [f32; 3]) {
+                self.poss.push((frame, pos));
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        let mut rec = WepRec::default();
+
+        // Colt 1911: clip drop sets clip_out=1, second OPEN is ignored, NEW_CLIP attaches hand_clip,
+        // SHOT cycles 0..1..2 and resets step to 0.
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(9, 7, 14));
+        human.start_weapon_effect(WEAPON_EFFECT_OPEN, &mut rec);
+        assert_eq!(rec.dropped_clips.len(), 1);
+        assert_eq!(human.inventory.right_hand().clip_out(), 1);
+        human.start_weapon_effect(WEAPON_EFFECT_OPEN, &mut rec);
+        assert_eq!(rec.dropped_clips.len(), 1);
+
+        human.start_weapon_effect(WEAPON_EFFECT_NEW_CLIP, &mut rec);
+        assert_eq!(human.runtime.hand_clip, Some(FrameKey(99)));
+        human.start_weapon_effect(WEAPON_EFFECT_CLOSE, &mut rec);
+        assert_eq!(rec.released_clips, vec![FrameKey(99)]);
+        assert_eq!(human.runtime.effect_step, WEAPON_EFFECT_CLOSE);
+        human.tick_weapon_effect(100, &mut rec);
+        assert_eq!(human.runtime.effect_step, 0);
+        assert_eq!(rec.poss.last().unwrap().1, [0.0, 0.0, 0.0]);
+
+        human.start_weapon_effect(WEAPON_EFFECT_SHOT, &mut rec);
+        human.tick_weapon_effect(50, &mut rec); // step clamped to 1.0 -> z = -0.04
+        assert!((rec.poss.last().unwrap().1[2] - (-0.04)).abs() < 1e-6);
+        human.tick_weapon_effect(50, &mut rec); // reaches 2.0 -> z = 0.0, step = 0
+        assert_eq!(human.runtime.effect_step, 0);
+        assert!((rec.poss.last().unwrap().1[2]).abs() < 1e-6);
+
+        // Revolver shells & cylinder open
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(
+                GAMEITEM_SW_MAGNUM,
+                6,
+                12,
+            ));
+        human.start_weapon_effect(WEAPON_EFFECT_SHELLS, &mut rec);
+        assert_eq!(rec.cartridges, 6);
+        human.start_weapon_effect(WEAPON_EFFECT_OPEN, &mut rec);
+        human.tick_weapon_effect(100, &mut rec);
+        assert_eq!(human.runtime.effect_step, 0);
+        assert_eq!(rec.rots.len(), 1);
+
+        // Shotgun pump: both foregrip move and pump sound
+        human.runtime.pump_sound = Some(test_sound_key(50));
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(11, 5, 10));
+        human.start_weapon_effect(WEAPON_EFFECT_PUMP, &mut rec);
+        assert_eq!(rec.sounds_on, vec![test_sound_key(50)]);
+        human.tick_weapon_effect(100, &mut rec); // effect_pos=1.0 -> z = -0.1
+        assert!((rec.poss.last().unwrap().1[2] - (-0.1)).abs() < 1e-6);
+        human.tick_weapon_effect(100, &mut rec); // effect_pos=2.0 -> z = 0.0, step=0
+        assert_eq!(human.runtime.effect_step, 0);
     }
     #[test]
     // GAME 0x58a5a0 (RVA 0x18a5a0) C_human::EineMeineKleineAutoInLuft
-    // (mafia-re 113b5b6 game/actors/C_human.cpp:8852): explicit unsupported
-    // stub, frame/model-change/death/animation/indicator owners; invoking it
-    // touches no staged words.
-    fn rva_18a5a0_eine_meine_stub_runs_without_state() {
-        HumanState::eine_meine_kleine_auto_in_luft_unsupported();
+    fn rva_18a5a0_eine_meine_burns_and_kills_seated_human() {
+        #[derive(Default)]
+        struct ExpRec {
+            linked_wreck: Option<ActorReferenceId>,
+            talk: usize,
+            models: Vec<(String, bool)>,
+            death: usize,
+            wingman_lives: Vec<(i32, i32)>,
+            player_lives: Vec<i32>,
+            played: Vec<String>,
+        }
+        impl HumanCarExplosionBackend for ExpRec {
+            fn link_frame_to_wreck(&mut self, wreck: ActorReferenceId) {
+                self.linked_wreck = Some(wreck);
+            }
+            fn death_human_talk(&mut self) {
+                self.talk += 1;
+            }
+            fn intern_change_model(&mut self, model_name: &str, restore: bool) {
+                self.models.push((model_name.to_string(), restore));
+            }
+            fn set_anim_machine_disabled(&mut self, _disabled: bool) {}
+            fn call_death(&mut self) {
+                self.death += 1;
+            }
+            fn set_act_state(&mut self, _state: i32) {}
+            fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32) {
+                self.wingman_lives.push((wingman, lives));
+            }
+            fn lookup_anim_name(&self, anim_id: i32) -> Option<String> {
+                Some(format!("car_death_{anim_id}.i3d"))
+            }
+            fn play_anim_to_last_frame(&mut self, anim_name: &str) {
+                self.played.push(anim_name.to_string());
+            }
+            fn player_set_lives(&mut self, lives: i32) {
+                self.player_lives.push(lives);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.car = Some(ActorReferenceId::from_existing(10));
+        human.seat = 0;
+        human.alive = true;
+        human.wingman = 2;
+        let ctx = CarExplosionContext {
+            in_car_is_car: true,
+            wreck_actor: ActorReferenceId::from_existing(99),
+            wreck_has_frame: true,
+            seat_left: true,
+            is_player: true,
+        };
+        let mut rec = ExpRec::default();
+        human.eine_meine_kleine_auto_in_luft(&ctx, &mut rec);
+        assert_eq!(human.car, Some(ActorReferenceId::from_existing(99)));
+        assert_eq!(rec.linked_wreck, Some(ActorReferenceId::from_existing(99)));
+        assert_eq!(rec.models, vec![("ohorelec01.i3d".to_string(), false)]);
+        assert!(!human.alive);
+        assert_eq!(human.action_state, HUMAN_ACTION_DEAD);
+        assert_eq!(human.next_anim_id, ANIM_SMRT_AUTO_RIDIC01);
+        assert_eq!(rec.wingman_lives, vec![(2, 0)]);
+        assert_eq!(rec.player_lives, vec![0]);
     }
     #[test]
-    // GAME 0x587190 (RVA 0x187190) C_human::_intern_ChangeModel (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:7883): explicit unsupported stub,
-    // frame/model-cache/collision/shadow/mission owners; invoking it touches
-    // no staged words.
-    fn rva_187190_intern_change_model_stub_runs_without_state() {
-        HumanState::intern_change_model_unsupported();
+    // GAME 0x587190 (RVA 0x187190) C_human::_intern_ChangeModel
+    fn rva_187190_intern_change_model_preserves_orig_and_rebuilds_handles() {
+        #[derive(Default)]
+        struct ModelRec {
+            open_ok: bool,
+            invalidated_actor: usize,
+            restored_player: usize,
+            detached_poses: Vec<String>,
+            created_poses: Vec<String>,
+            created_colls: usize,
+            changed_weapon: usize,
+        }
+        impl HumanChangeModelBackend for ModelRec {
+            fn has_frame(&self) -> bool {
+                true
+            }
+            fn frame_is_model(&self) -> bool {
+                true
+            }
+            fn current_model_filename(&self) -> String {
+                "models\\Tommy.i3d".to_string()
+            }
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn is_entity(&self) -> bool {
+                false
+            }
+            fn invalidate_actor(&mut self, _flag: bool) {
+                self.invalidated_actor += 1;
+            }
+            fn restore_player_pointer(&mut self) {
+                self.restored_player += 1;
+            }
+            fn del_human_shadow(&mut self) {}
+            fn stop_anims(&mut self) {}
+            fn erase_dyn_colls(&mut self) {}
+            fn detach_and_release_pose(&mut self, bone_name: &str, _pose: PoseId) {
+                self.detached_poses.push(bone_name.to_string());
+            }
+            fn find_child_frame(&self, name: &str) -> Option<FrameKey> {
+                match name {
+                    "base" => Some(FrameKey(10)),
+                    "notify" => Some(FrameKey(11)),
+                    "gun1" => Some(FrameKey(12)),
+                    "l_hand" => Some(FrameKey(13)),
+                    _ => None,
+                }
+            }
+            fn clear_notify_callback(&mut self, _notify: FrameKey) {}
+            fn install_notify_callback(&mut self, _notify: FrameKey) {}
+            fn release_frame(&mut self, _frame: FrameKey) {}
+            fn disable_and_link_target(&mut self, _target: FrameReferenceId) {}
+            fn stop_model_animation_0(&mut self) {}
+            fn lightness_del(&mut self) {}
+            fn invalidate_frame(&mut self) {}
+            fn open_model(&mut self, _name: &str) -> bool {
+                self.open_ok
+            }
+            fn player_intern_change_model(&mut self) {}
+            fn entity_invalidate_self(&mut self) {}
+            fn find_target_frame(&self, _name: &str) -> Option<FrameReferenceId> {
+                None
+            }
+            fn set_target_frame_on(&mut self, _target: FrameReferenceId, _on: bool) {}
+            fn clear_projector_flags_on_visual_children(&mut self) {}
+            fn init_anim_machine(&mut self) {}
+            fn create_and_set_pose(&mut self, bone_name: &str) -> Option<PoseId> {
+                self.created_poses.push(bone_name.to_string());
+                Some(PoseId(1))
+            }
+            fn create_dyn_colls(&mut self) {
+                self.created_colls += 1;
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(77))
+            }
+            fn create_hand_target(&mut self, hand: FrameKey) -> Option<FrameKey> {
+                Some(FrameKey(hand.0 + 100))
+            }
+            fn lightness_add(&mut self, _dir: [f32; 3]) {}
+            fn change_weapon_model(&mut self) {
+                self.changed_weapon += 1;
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.alive = true;
+        human.runtime.poses = [Some(PoseId(1)), Some(PoseId(2)), Some(PoseId(3))];
+        let mut rec = ModelRec {
+            open_ok: true,
+            ..Default::default()
+        };
+        assert!(human.intern_change_model("ohorelec01.i3d", false, &mut rec));
+        assert_eq!(human.runtime.orig_model.as_deref(), Some("Tommy.i3d"));
+        assert_eq!(rec.invalidated_actor, 1);
+        assert_eq!(rec.restored_player, 1);
+        assert_eq!(rec.detached_poses, vec!["back1", "back2", "neck"]);
+        assert_eq!(rec.created_poses, vec!["back1", "back2", "neck"]);
+        assert_eq!(rec.created_colls, 1);
+        assert_eq!(rec.changed_weapon, 1);
+        assert_eq!(human.runtime.right_hand, Some(FrameKey(12)));
+        assert_eq!(human.runtime.right_hand_target, Some(FrameKey(112)));
+        // gun2 missing -> fell back to l_hand
+        assert_eq!(human.runtime.left_hand, Some(FrameKey(13)));
+        assert_eq!(human.runtime.left_hand_target, None);
+        assert!(human.runtime.cutscene_channel_0);
+        assert_eq!(human.runtime.cutscene_blend, 1.0);
     }
     #[test]
-    // GAME 0x582180 (RVA 0x182180) C_human::Use_Actor (mafia-re 113b5b6
-    // game/actors/C_human.cpp:6681): explicit unsupported stub, door/turnout/
-    // car/rail actors plus scene/police/animation owners; invoking it touches
-    // no staged words.
-    fn rva_182180_use_actor_stub_runs_without_state() {
-        HumanState::use_actor_unsupported();
-    }
-    #[test]
-    // GAME 0x58bf30 (RVA 0x18bf30) SettleOnGround (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9427): explicit unsupported stub, frame/
-    // collision owners; invoking it stages no height.
-    fn rva_18bf30_settle_on_ground_stub_runs_without_state() {
-        assert_eq!(SETTLE_ON_GROUND_ENTRY, 0x58bf30);
-        settle_on_ground_unsupported();
-    }
-    #[test]
-    // GAME 0x58c980 (RVA 0x18c980) SlideOffEdge (mafia-re 113b5b6
-    // game/actors/C_human.cpp:9514): explicit unsupported stub, frame/
-    // collision owners; the native bool verdict is preserved as Err.
-    fn rva_18c980_slide_off_edge_reports_unsupported() {
-        assert_eq!(SLIDE_OFF_EDGE_ENTRY, 0x58c980);
-        assert_eq!(
-            slide_off_edge_unsupported(),
-            Err(WallPushError::Unsupported { entry: 0x58c980 })
+    // GAME 0x582180 (RVA 0x182180) C_human::Use_Actor
+    fn rva_182180_use_actor_dispatches_door_turnout_car_and_railway() {
+        #[derive(Default)]
+        struct UseRec {
+            door_states: Vec<i32>,
+            turnout_starts: usize,
+            sniper_off: usize,
+            skip_door_notes: Vec<i32>,
+            climbs: usize,
+            vyblik: usize,
+            can_drop_seats: Vec<i32>,
+            locked_rails: Vec<ActorReferenceId>,
+        }
+        impl HumanUseActorBackend for UseRec {
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn is_entity(&self) -> bool {
+                false
+            }
+            fn game_initialized(&self) -> bool {
+                true
+            }
+            fn shvestky_active(&self) -> bool {
+                false
+            }
+            fn player_is_manual_gearing(&self) -> bool {
+                false
+            }
+            fn set_door_state(&mut self, state: i32, _f1: bool, _f2: bool) {
+                self.door_states.push(state);
+            }
+            fn turnout_start(&mut self) {
+                self.turnout_starts += 1;
+            }
+            fn player_set_sniper_mode(&mut self, on: bool) {
+                if !on {
+                    self.sniper_off += 1;
+                }
+            }
+            fn clear_indicator_flags(&mut self, _mask: u32) {}
+            fn can_enter_to_car(&mut self, _car: ActorReferenceId, _seat: i32) -> bool {
+                true
+            }
+            fn get_seat_property(
+                &self,
+                _car: ActorReferenceId,
+                _seat: i32,
+            ) -> Option<CarSeatProperties> {
+                Some(CarSeatProperties {
+                    right: false,
+                    front: true,
+                    big: false,
+                    door_open: true,
+                })
+            }
+            fn claim_traffic_car(&mut self, car: ActorReferenceId) -> Option<ActorReferenceId> {
+                Some(car)
+            }
+            fn open_car_door(&mut self, _car: ActorReferenceId, _seat: i32, _r: f32, _f: bool) {}
+            fn shvestky_dezo_car(&mut self, _car: ActorReferenceId) {}
+            fn shvestky_rename_police_car(&mut self, _car: ActorReferenceId) {}
+            fn car_is_formula(&self, _car: ActorReferenceId) -> bool {
+                false
+            }
+            fn get_placement_from_tck(
+                &self,
+                _car: ActorReferenceId,
+                _seat: i32,
+                _anim_id: i32,
+            ) -> Option<([f32; 3], [f32; 3])> {
+                Some(([1.0, 0.0, 2.0], [0.0, 0.0, 1.0]))
+            }
+            fn player_in_taxi(&mut self, _car: Option<ActorReferenceId>) {}
+            fn console_add_car_name(&mut self, _car: ActorReferenceId, _color: u32) {}
+            fn traffic_vyfun(&mut self, _car: ActorReferenceId) {}
+            fn pose_interpolate_1000(&mut self) {}
+            fn deactivate_colls(&mut self, _keep_upper: bool) {}
+            fn set_frame_pos_dir_update(&mut self, _pos: [f32; 3], _dir: [f32; 3]) {}
+            fn shift_animation_skip_door(&mut self, note: i32) {
+                self.skip_door_notes.push(note);
+            }
+            fn set_land_height(&mut self, _height: f32, _snap: bool) {}
+            fn set_car_owner(&mut self, _car: ActorReferenceId, _s: i32, _occ: bool, _m: f32) {}
+            fn lock_vehicle(&mut self, _car: ActorReferenceId, _locked: bool) {}
+            fn set_enter_protect1(&mut self, _car: ActorReferenceId, _s: i32, _p: bool) {}
+            fn del_human_shadow(&mut self) {}
+            fn player_enter_car_hooks(&mut self, _car: ActorReferenceId) {}
+            fn inventory_set_in_car(&mut self, _in_car: bool) {}
+            fn car_is_seat_left(&self, _car: ActorReferenceId, _seat: i32) -> bool {
+                true
+            }
+            fn change_weapon_model(&mut self) {}
+            fn set_weapon_model_on(&mut self, _key: ModelKey, _on: bool) {}
+            fn set_auto_gearing(&mut self, _car: ActorReferenceId, _auto: bool) {}
+            fn shvestky_drive_car(&mut self, _car: Option<ActorReferenceId>) {}
+            fn on_high_bridge(&self) -> bool {
+                false
+            }
+            fn set_car_free_look(&mut self, _on: bool) {}
+            fn camera_enable_free_look(&mut self, _enable: bool, _flag: bool) {}
+            fn try_zasrate_lezeni(&mut self) -> bool {
+                false
+            }
+            fn can_drop_out_from_car(&mut self, seat_override: i32) -> bool {
+                self.can_drop_seats.contains(&seat_override)
+            }
+            fn set_car_engine_on(&mut self, _car: ActorReferenceId, _on: bool, _imm: bool) {}
+            fn set_car_door_lock_time(&mut self, _car: ActorReferenceId, _time_ms: u32) {}
+            fn police_human_car_exit(&mut self, _car: ActorReferenceId) {}
+            fn car_matrix(&self, _car: ActorReferenceId) -> [[f32; 4]; 4] {
+                mat4_identity()
+            }
+            fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]) {
+                ([0.0; 3], [0.0, 0.0, 1.0])
+            }
+            fn frame_world_matrix(&self) -> [[f32; 4]; 4] {
+                mat4_identity()
+            }
+            fn link_frame_to_primary_sector(&mut self, _flags: u32) {}
+            fn set_frame_sector_pos_from_base(&mut self) {}
+            fn activate_colls(&mut self, _mode: i32) {}
+            fn lookup_anim_name(&self, _anim_id: i32) -> Option<String> {
+                None
+            }
+            fn get_tck_end_point(&self, _tck_name: &str, start_pos: [f32; 3]) -> [f32; 3] {
+                start_pos
+            }
+            fn camera_leze_do_toyoty(&mut self, _on: bool) {}
+            fn car_num_seats(&self, _car: ActorReferenceId) -> i32 {
+                2
+            }
+            fn car_seat_occupied(&self, _car: ActorReferenceId, _seat: i32) -> bool {
+                false
+            }
+            fn do_climb_in_car_lr(&mut self) {
+                self.climbs += 1;
+            }
+            fn call_zasrate_vybliknuti(&mut self) {
+                self.vyblik += 1;
+            }
+            fn railway_get_entry(
+                &self,
+                _rail: ActorReferenceId,
+            ) -> Option<([f32; 3], [f32; 3], i32)> {
+                Some(([3.0, 0.0, 4.0], [0.0, 5.0, 1.0], 2))
+            }
+            fn railway_lock(&mut self, rail: ActorReferenceId) {
+                self.locked_rails.push(rail);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        let mut coll = MockCollisionProbe::default();
+        let mut rec = UseRec::default();
+
+        // Door closed -> OPENING
+        human.use_actor(
+            UseActorTarget::Door {
+                state: DOOR_STATE_CLOSED,
+            },
+            0,
+            0,
+            0,
+            &mut coll,
+            &mut rec,
         );
+        assert_eq!(rec.door_states, vec![DOOR_STATE_OPENING]);
+
+        // Turnout
+        human.use_actor(UseActorTarget::Turnout, 0, 0, 0, &mut coll, &mut rec);
+        assert_eq!(rec.turnout_starts, 1);
+
+        // Car IN with open door skips door note
+        let car_id = ActorReferenceId::from_existing(15);
+        human.use_actor(
+            UseActorTarget::Car {
+                actor: Some(car_id),
+                current_car_is_car: false,
+            },
+            HUMAN_USE_IN,
+            0,
+            1,
+            &mut coll,
+            &mut rec,
+        );
+        assert_eq!(human.using_car, Some(car_id));
+        assert_eq!(human.vehicle_action, HUMAN_VEHICLE_CAR_IN);
+        assert_eq!(human.runtime.next_car_action, 1);
+        assert_eq!(rec.skip_door_notes, vec![NOTE_SKIP_DOOR]);
+
+        // Car OUT blocked on seat 0, free on seat 1 -> climb over + GET_OUT
+        human.car = Some(car_id);
+        human.seat = 0;
+        rec.can_drop_seats = vec![1];
+        human.use_actor(
+            UseActorTarget::Car {
+                actor: Some(car_id),
+                current_car_is_car: true,
+            },
+            HUMAN_USE_OUT,
+            0,
+            0,
+            &mut coll,
+            &mut rec,
+        );
+        assert_eq!(rec.climbs, 1);
+        assert_eq!(human.runtime.next_car_action, HUMAN_CAR_ACTION_GET_OUT);
+
+        // Railway metro IN sets WAIT 800ms and WALK1
+        let rail_id = ActorReferenceId::from_existing(22);
+        human.use_actor(
+            UseActorTarget::Railway {
+                actor: rail_id,
+                is_metro: true,
+            },
+            HUMAN_USE_IN,
+            0,
+            0,
+            &mut coll,
+            &mut rec,
+        );
+        assert_eq!(human.wagon, 2);
+        assert_eq!(human.next_anim_id, ANIM_WALK1);
+        assert_eq!(human.action_state, HUMAN_ACTION_WAIT);
+        assert_eq!(human.runtime.action_time, 800);
+        assert_eq!(human.vehicle_action, HUMAN_VEHICLE_RAILWAY_IN);
+        assert_eq!(rec.locked_rails, vec![rail_id]);
+    }
+    #[test]
+    // GAME 0x58bf30 (RVA 0x18bf30) SettleOnGround
+    fn rva_18bf30_settle_on_ground_averages_height_and_aligns_normal() {
+        assert_eq!(SETTLE_ON_GROUND_ENTRY, 0x58bf30);
+        let mut frame = DeathFrameState {
+            pos: [0.0, 2.0, 0.0],
+            world_pos: [0.0, 2.0, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            frm_flags: FRMFLAGS_WMAT_VALID | FRMFLAGS_ROT_VALID,
+            ..Default::default()
+        };
+        let mut coll = MockCollisionProbe {
+            line_v_hit: Some(CollisionLineHit {
+                pos: [0.0, 0.5, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 0,
+            }),
+            ..Default::default()
+        };
+        let pts = [[0.0, 0.2, 0.0], [0.0, 0.4, 1.0]];
+        settle_on_ground(&mut frame, &pts, &mut coll);
+        assert!(frame.updated);
+        // Each point: hit.y (0.5) - world_y (pts[i].y) + pts[i].y = 0.5 -> mean height = 0.5
+        assert!((frame.pos[1] - 2.5).abs() < 1e-5);
+        assert_eq!(frame.frm_flags & FRMFLAGS_UPDATE, FRMFLAGS_UPDATE);
+        assert_eq!(frame.frm_flags & FRMFLAGS_MAT_VALID, FRMFLAGS_MAT_VALID);
+        assert_eq!(frame.frm_flags & FRMFLAGS_WMAT_VALID, 0);
+    }
+    #[test]
+    // GAME 0x58c980 (RVA 0x18c980) SlideOffEdge
+    fn rva_18c980_slide_off_edge_handles_supported_floating_and_overhang() {
+        assert_eq!(SLIDE_OFF_EDGE_ENTRY, 0x58c980);
+        // Supported on all three -> returns false
+        let mut frame = DeathFrameState::default();
+        let mut all_ground = MockCollisionProbe {
+            line_v_hit: Some(CollisionLineHit {
+                pos: [0.0, -0.1, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(!slide_off_edge(
+            &mut frame,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            &mut all_ground,
+        ));
+
+        // Floating above ground at y = -4.0 -> lowers by 4.0
+        struct FloatProbe;
+        impl HumanCollisionProbe for FloatProbe {
+            fn test_line_v(
+                &mut self,
+                from: [f32; 3],
+                dir: [f32; 3],
+                _dyn_flags: u32,
+                _flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                if dir[1] < -1.0 {
+                    Some(CollisionLineHit {
+                        pos: [from[0], -4.0, from[2]],
+                        normal: [0.0, 1.0, 0.0],
+                        material: 0,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        let mut float_frame = DeathFrameState {
+            pos: [0.0, 10.0, 0.0],
+            ..Default::default()
+        };
+        assert!(slide_off_edge(
+            &mut float_frame,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            &mut FloatProbe,
+        ));
+        assert!((float_frame.pos[1] - 6.0).abs() < 1e-5);
+        assert!(float_frame.updated);
+
+        // Overhang: only neck supported -> shifts along neck - feet = [0, 0, 2]
+        struct OverhangProbe;
+        impl HumanCollisionProbe for OverhangProbe {
+            fn test_line_v(
+                &mut self,
+                from: [f32; 3],
+                _dir: [f32; 3],
+                _dyn_flags: u32,
+                _flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                if from[2] > 0.5 {
+                    Some(CollisionLineHit {
+                        pos: from,
+                        normal: [0.0, 1.0, 0.0],
+                        material: 0,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        let mut over_frame = DeathFrameState::default();
+        assert!(slide_off_edge(
+            &mut over_frame,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            &mut OverhangProbe,
+        ));
+        assert_eq!(over_frame.pos, [0.0, 0.0, 2.0]);
     }
     #[test]
     // GAME 0x56d130 (RVA 0x16d130) human_notify_callback (mafia-re 113b5b6
@@ -10723,30 +15075,48 @@ pub enum GroundDeltaError {
     Unsupported { entry: u32 },
 }
 
-/// GAME 0x56eed0 (RVA 0x16eed0, VA 0x56eed0) _get_delta_y_ (mafia-re 113b5b6
-/// game/actors/C_human.cpp:1225-1234) EXPLICIT UNSUPPORTED STUB: the height
-/// of the ground below the staged position needs the global collision owner
-/// (`gifCollision.TestLineV`), so no height is staged.
+/// GAME 0x56eed0 (RVA 0x16eed0, VA 0x56eed0) `_get_delta_y_`
+/// (`C_human.cpp:1249-1257`): probes vertically from `(x, y + 1.0, z)` along
+/// `(0, -6.0, 0)` with dynamic-collision mask `0`, returning `hit.y - pos.y`
+/// on a finite hit or `0.0` on miss.
 pub const GET_DELTA_Y_ENTRY: u32 = 0x56eed0;
 
-/// GAME 0x56eed0 (RVA 0x16eed0, VA 0x56eed0) probe stub.
-pub fn ground_delta_y(_pos: [f32; 3]) -> Result<f32, GroundDeltaError> {
-    Err(GroundDeltaError::Unsupported {
-        entry: GET_DELTA_Y_ENTRY,
-    })
+/// GAME 0x56eed0 (RVA 0x16eed0, VA 0x56eed0) `_get_delta_y_`.
+pub fn ground_delta_y(pos: [f32; 3], collision: &mut dyn HumanCollisionProbe) -> f32 {
+    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+        return 0.0;
+    }
+    let from = [pos[0], pos[1] + 1.0, pos[2]];
+    let dir = [0.0, -6.0, 0.0];
+    if let Some(hit) = collision.test_line_v(from, dir, 0, 0) {
+        let delta = hit.pos[1] - pos[1];
+        if delta.is_finite() {
+            return delta;
+        }
+    }
+    0.0
 }
 
-/// GAME 0x56ef50 (RVA 0x16ef50, VA 0x56ef50) _get_delta_nodyn_y_ (mafia-re
-/// 113b5b6 game/actors/C_human.cpp:1236-1245) EXPLICIT UNSUPPORTED STUB: the
-/// moving-object-excluding variant needs the global collision owner
-/// (`gifCollision.TestLineV` with `COLF_ALL`), so no height is staged.
+/// GAME 0x56ef50 (RVA 0x16ef50, VA 0x56ef50) `_get_delta_nodyn_y_`
+/// (`C_human.cpp:1260-1268`): probes vertically from `(x, y + 1.0, z)` along
+/// `(0, -6.0, 0)` excluding dynamic objects (`COLF_ALL`), returning
+/// `hit.y - pos.y` on a finite hit or `0.0` on miss.
 pub const GET_DELTA_NODYN_Y_ENTRY: u32 = 0x56ef50;
 
-/// GAME 0x56ef50 (RVA 0x16ef50, VA 0x56ef50) probe stub.
-pub fn ground_delta_nodyn_y(_pos: [f32; 3]) -> Result<f32, GroundDeltaError> {
-    Err(GroundDeltaError::Unsupported {
-        entry: GET_DELTA_NODYN_Y_ENTRY,
-    })
+/// GAME 0x56ef50 (RVA 0x16ef50, VA 0x56ef50) `_get_delta_nodyn_y_`.
+pub fn ground_delta_nodyn_y(pos: [f32; 3], collision: &mut dyn HumanCollisionProbe) -> f32 {
+    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+        return 0.0;
+    }
+    let from = [pos[0], pos[1] + 1.0, pos[2]];
+    let dir = [0.0, -6.0, 0.0];
+    if let Some(hit) = collision.test_line_v(from, dir, COLF_ALL, 0) {
+        let delta = hit.pos[1] - pos[1];
+        if delta.is_finite() {
+            return delta;
+        }
+    }
+    0.0
 }
 
 /// GAME 0x56f760 (RVA 0x16f760, VA 0x56f760) _ReadOldCharStruct (mafia-re
@@ -10845,45 +15215,168 @@ pub enum WallPushError {
     Unsupported { entry: u32 },
 }
 
-/// GAME 0x58c4f0 (RVA 0x18c4f0, VA 0x58c4f0) PushOutOfWalls (mafia-re 113b5b6
-/// game/actors/C_human.cpp:9467-9507) EXPLICIT UNSUPPORTED STUB: moving the
-/// frame out of steep walls needs the frame and global collision owners
-/// (`GetMatrix/TestLineH/SetPos/Update`), so no displacement is staged.
+/// GAME 0x58c4f0 (RVA 0x18c4f0, VA 0x58c4f0) `PushOutOfWalls`
+/// (`C_human.cpp:9525-9562`): scans bone points in reverse order for walls
+/// steeper than 45 degrees (`angle > PI * 0.25`) between the frame origin
+/// (raised by 0.1) and each point, then shifts the frame out from the deepest
+/// penetration by its distance plus 0.3.
 pub const PUSH_OUT_OF_WALLS_ENTRY: u32 = 0x58c4f0;
 
-/// GAME 0x58c4f0 (RVA 0x18c4f0, VA 0x58c4f0) egress stub.
-pub fn push_out_of_walls_unsupported() -> Result<bool, WallPushError> {
-    Err(WallPushError::Unsupported {
-        entry: PUSH_OUT_OF_WALLS_ENTRY,
-    })
+/// GAME 0x58c4f0 (RVA 0x18c4f0, VA 0x58c4f0) `PushOutOfWalls`.
+pub fn push_out_of_walls(
+    frame: &mut DeathFrameState,
+    pts: &[[f32; 3]],
+    collision: &mut dyn HumanCollisionProbe,
+) -> bool {
+    let mut best: Option<usize> = None;
+    let mut best_dist = -1.0f32;
+    let mut best_hit = [0.0f32; 3];
+    let steep_limit = std::f32::consts::PI * 0.25;
+    for i in (0..pts.len()).rev() {
+        let p = mat4_mul_point(pts[i], &frame.world_matrix);
+        let mut from = frame.world_pos;
+        let dir = vec3_sub(p, from);
+        from[1] += 0.1;
+        if let Some(hit) = collision.test_line_h(from, dir, COLF_ALL, 0) {
+            let angle = vec3_angle_to(hit.normal, [0.0, 1.0, 0.0]);
+            if angle.is_finite() && angle > steep_limit {
+                let pen = vec3_sub(hit.pos, p);
+                let sq = vec3_square(pen);
+                if sq.is_finite() && sq > best_dist {
+                    best = Some(i);
+                    best_dist = sq;
+                    best_hit = hit.pos;
+                }
+            }
+        }
+    }
+    if let Some(best_idx) = best {
+        let p = mat4_mul_point(pts[best_idx], &frame.world_matrix);
+        let dir = vec3_sub(best_hit, p);
+        let len = vec3_magnitude(dir);
+        let push = vec3_scale(vec3_normalize(dir), len + 0.3);
+        frame.pos = vec3_add(frame.pos, push);
+        frame.updated = true;
+        return true;
+    }
+    false
 }
 
-/// GAME 0x58bf30 (RVA 0x18bf30, VA 0x58bf30) SettleOnGround (mafia-re 113b5b6
-/// game/actors/C_human.cpp:9427) EXPLICIT UNSUPPORTED STUB: lifting/lowering
-/// the frame by the ground mean height under the staged bone points and
-/// turning it to the ground mean normal needs the frame and global collision
-/// owners (`GetMatrix/TestLineV/SetPos/Update`), so no height is staged and
-/// no frame is touched; the stub exists only to pin the address while those
-/// owners stay DEFERRED.
+/// GAME 0x58bf30 (RVA 0x18bf30, VA 0x58bf30) `SettleOnGround`
+/// (`C_human.cpp:9482-9519`): lifts/lowers the frame by the mean ground
+/// offset under the transformed bone points (1 m above to 2 m below) and
+/// aligns `local_matrix` to the mean normal of ground less than 63 degrees
+/// (`PI * 0.35`) steep.
 pub const SETTLE_ON_GROUND_ENTRY: u32 = 0x58bf30;
 
-/// GAME 0x58bf30 (RVA 0x18bf30, VA 0x58bf30) ground-settle stub.
-pub fn settle_on_ground_unsupported() {}
+/// GAME 0x58bf30 (RVA 0x18bf30, VA 0x58bf30) `SettleOnGround`.
+pub fn settle_on_ground(
+    frame: &mut DeathFrameState,
+    pts: &[[f32; 3]],
+    collision: &mut dyn HumanCollisionProbe,
+) {
+    let mut normal = [0.0f32; 3];
+    let mut height = 0.0f32;
+    let mut count = 0.0f32;
+    let slope_limit = std::f32::consts::PI * 0.35;
+    for i in (0..pts.len()).rev() {
+        let mut p = mat4_mul_point(pts[i], &frame.world_matrix);
+        let y = p[1];
+        p[1] += 1.0;
+        if let Some(hit) = collision.test_line_v(p, [0.0, -3.0, 0.0], COLF_ALL, 0) {
+            height += hit.pos[1] - y + pts[i][1];
+            count += 1.0;
+            let angle = vec3_angle_to(hit.normal, [0.0, 1.0, 0.0]);
+            if angle.is_finite() && angle < slope_limit {
+                normal = vec3_add(normal, hit.normal);
+            }
+        }
+    }
+    if vec3_square(normal) >= 1e-16 {
+        let norm_world = vec3_normalize(normal);
+        let inv_parent = mat4_inverse(&frame.parent_matrix).unwrap_or_else(mat4_identity);
+        let norm_local = mat4_mul_dir(norm_world, &inv_parent);
+        let side = vec3_cross(frame.dir, norm_local);
+        let new_dir = vec3_cross(norm_local, side);
+        mat4_set_dir3(&mut frame.local_matrix, new_dir, norm_local);
+        frame.frm_flags = (frame.frm_flags
+            & !(FRMFLAGS_HR_BOUND_W_VALID
+                | FRMFLAGS_WMAT_VALID
+                | FRMFLAGS_QUAT_VALID
+                | FRMFLAGS_ROT_VALID))
+            | FRMFLAGS_UPDATE
+            | FRMFLAGS_MAT_VALID;
+    }
+    if count > 0.0 {
+        height /= count;
+    }
+    frame.pos[1] += height;
+    frame.updated = true;
+}
 
-/// GAME 0x58c980 (RVA 0x18c980, VA 0x58c980) SlideOffEdge (mafia-re 113b5b6
-/// game/actors/C_human.cpp:9514) EXPLICIT UNSUPPORTED STUB: sliding the frame
-/// off a ledge (or lowering it to the nearest ground within 50) needs the
-/// frame and global collision owners (`GetMatrix/TestLineV/TestLineH/SetPos/
-/// Update`), so no displacement is staged; the stub exists only to pin the
-/// address while those owners stay DEFERRED. The native `bool` answer is
-/// preserved in the return type.
+/// GAME 0x58c980 (RVA 0x18c980, VA 0x58c980) `SlideOffEdge`
+/// (`C_human.cpp:9569-9630`): shifts a body hanging over an edge from the
+/// supported side toward the unsupported side (clamped to any wall), or lowers
+/// a floating body to the nearest ground within 50 m (when `0.1 < sq < 9999`).
 pub const SLIDE_OFF_EDGE_ENTRY: u32 = 0x58c980;
 
-/// GAME 0x58c980 (RVA 0x18c980, VA 0x58c980) ledge-slide stub.
-pub fn slide_off_edge_unsupported() -> Result<bool, WallPushError> {
-    Err(WallPushError::Unsupported {
-        entry: SLIDE_OFF_EDGE_ENTRY,
-    })
+/// GAME 0x58c980 (RVA 0x18c980, VA 0x58c980) `SlideOffEdge`.
+pub fn slide_off_edge(
+    frame: &mut DeathFrameState,
+    neck: [f32; 3],
+    base: [f32; 3],
+    feet: [f32; 3],
+    collision: &mut dyn HumanCollisionProbe,
+) -> bool {
+    let neck = mat4_mul_point(neck, &frame.world_matrix);
+    let base = mat4_mul_point(base, &frame.world_matrix);
+    let feet = mat4_mul_point(feet, &frame.world_matrix);
+    let on_neck = collision
+        .test_line_v(neck, [0.0, -0.5, 0.0], COLF_ALL, 0)
+        .is_some();
+    let on_base = collision
+        .test_line_v(base, [0.0, -0.5, 0.0], COLF_ALL, 0)
+        .is_some();
+    let on_feet = collision
+        .test_line_v(feet, [0.0, -0.5, 0.0], COLF_ALL, 0)
+        .is_some();
+    if (on_neck && on_base && on_feet) || (on_neck && on_feet) {
+        return false;
+    }
+    if !on_neck && !on_base && !on_feet {
+        let mut best = 10000.0f32;
+        for pt in [neck, base, feet] {
+            if let Some(hit) = collision.test_line_v(pt, [0.0, -50.0, 0.0], COLF_ALL, 0) {
+                let d = vec3_square(vec3_sub(pt, hit.pos));
+                if d.is_finite() && d < best {
+                    best = d;
+                }
+            }
+        }
+        if best < 9999.0 && best > 0.1 {
+            frame.pos[1] -= best.sqrt();
+            frame.updated = true;
+            return true;
+        }
+        return false;
+    }
+    let (from, mut dir) = if on_neck {
+        if on_base {
+            (neck, vec3_sub(base, feet))
+        } else {
+            (neck, vec3_sub(neck, feet))
+        }
+    } else if on_base {
+        (feet, vec3_sub(base, neck))
+    } else {
+        (feet, vec3_sub(feet, neck))
+    };
+    if let Some(hit) = collision.test_line_h(from, dir, COLF_ALL, 0) {
+        dir = vec3_sub(hit.pos, from);
+    }
+    frame.pos = vec3_add(frame.pos, dir);
+    frame.updated = true;
+    true
 }
 
 /// Animation-note callback boundary.
@@ -11082,23 +15575,80 @@ mod ai_loc_blob_rva_tests {
     }
 
     #[test]
-    fn ground_delta_rva_16eed0_reports_unsupported() {
+    fn ground_delta_rva_16eed0_probes_vertical_line_and_returns_delta() {
         // GAME 0x56eed0 (RVA 0x16eed0).
+        struct Probe {
+            hit: Option<CollisionLineHit>,
+            last_flags: Option<u32>,
+            last_from: Option<[f32; 3]>,
+        }
+        impl HumanCollisionProbe for Probe {
+            fn test_line_v(
+                &mut self,
+                from: [f32; 3],
+                dir: [f32; 3],
+                dyn_flags: u32,
+                flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                assert_eq!(dir, [0.0, -6.0, 0.0]);
+                assert_eq!(flags2, 0);
+                self.last_from = Some(from);
+                self.last_flags = Some(dyn_flags);
+                self.hit
+            }
+        }
         assert_eq!(GET_DELTA_Y_ENTRY, 0x56eed0);
-        assert_eq!(
-            ground_delta_y([0.0, 0.0, 0.0]),
-            Err(GroundDeltaError::Unsupported { entry: 0x56eed0 })
-        );
+        let mut p = Probe {
+            hit: Some(CollisionLineHit {
+                pos: [1.0, 1.25, 3.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 0,
+            }),
+            last_flags: None,
+            last_from: None,
+        };
+        assert_eq!(ground_delta_y([1.0, 2.0, 3.0], &mut p), -0.75);
+        assert_eq!(p.last_from, Some([1.0, 3.0, 3.0]));
+        assert_eq!(p.last_flags, Some(0));
+
+        p.hit = None;
+        assert_eq!(ground_delta_y([1.0, 2.0, 3.0], &mut p), 0.0);
+        assert_eq!(ground_delta_y([f32::NAN, 2.0, 3.0], &mut p), 0.0);
     }
 
     #[test]
-    fn ground_delta_nodyn_rva_16ef50_reports_unsupported() {
+    fn ground_delta_nodyn_rva_16ef50_uses_colf_all_and_returns_delta() {
         // GAME 0x56ef50 (RVA 0x16ef50).
+        struct Probe {
+            hit: Option<CollisionLineHit>,
+            last_flags: Option<u32>,
+        }
+        impl HumanCollisionProbe for Probe {
+            fn test_line_v(
+                &mut self,
+                _from: [f32; 3],
+                dir: [f32; 3],
+                dyn_flags: u32,
+                _flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                assert_eq!(dir, [0.0, -6.0, 0.0]);
+                self.last_flags = Some(dyn_flags);
+                self.hit
+            }
+        }
         assert_eq!(GET_DELTA_NODYN_Y_ENTRY, 0x56ef50);
-        assert_eq!(
-            ground_delta_nodyn_y([1.0, 2.0, 3.0]),
-            Err(GroundDeltaError::Unsupported { entry: 0x56ef50 })
-        );
+        let mut p = Probe {
+            hit: Some(CollisionLineHit {
+                pos: [1.0, 2.5, 3.0],
+                normal: [0.0, 1.0, 0.0],
+                material: 0,
+            }),
+            last_flags: None,
+        };
+        assert_eq!(ground_delta_nodyn_y([1.0, 2.0, 3.0], &mut p), 0.5);
+        assert_eq!(p.last_flags, Some(COLF_ALL));
+        p.hit = None;
+        assert_eq!(ground_delta_nodyn_y([1.0, 2.0, 3.0], &mut p), 0.0);
     }
 
     #[test]
@@ -11150,13 +15700,61 @@ mod ai_loc_blob_rva_tests {
     }
 
     #[test]
-    fn push_out_of_walls_rva_18c4f0_reports_unsupported() {
+    fn push_out_of_walls_rva_18c4f0_pushes_frame_by_deepest_steep_wall_plus_margin() {
         // GAME 0x58c4f0 (RVA 0x18c4f0).
+        struct WallProbe;
+        impl HumanCollisionProbe for WallProbe {
+            fn test_line_v(
+                &mut self,
+                _from: [f32; 3],
+                _dir: [f32; 3],
+                _dyn_flags: u32,
+                _flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                None
+            }
+            fn test_line_h(
+                &mut self,
+                _from: [f32; 3],
+                dir: [f32; 3],
+                dyn_flags: u32,
+                _flags2: u32,
+            ) -> Option<CollisionLineHit> {
+                assert_eq!(dyn_flags, COLF_ALL);
+                if dir[0] > 0.5 {
+                    // Vertical wall at x = 0.5 (normal = [-1, 0, 0], angle 90 deg > 45 deg)
+                    Some(CollisionLineHit {
+                        pos: [0.5, 0.1, 0.0],
+                        normal: [-1.0, 0.0, 0.0],
+                        material: 0,
+                    })
+                } else {
+                    // Gentle slope (angle 0 deg <= 45 deg) ignored
+                    Some(CollisionLineHit {
+                        pos: [0.0, 0.1, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        material: 0,
+                    })
+                }
+            }
+        }
         assert_eq!(PUSH_OUT_OF_WALLS_ENTRY, 0x58c4f0);
-        assert_eq!(
-            push_out_of_walls_unsupported(),
-            Err(WallPushError::Unsupported { entry: 0x58c4f0 })
-        );
+        let mut frame = DeathFrameState::default();
+        // Gentle-slope-only point returns false
+        assert!(!push_out_of_walls(
+            &mut frame,
+            &[[0.2, 0.0, 0.0]],
+            &mut WallProbe
+        ));
+        // Point penetrating x = 1.5 past wall at x = 0.5: hit - p = [-1.0, 0.1, 0.0]
+        assert!(push_out_of_walls(
+            &mut frame,
+            &[[0.8, 0.1, 0.0], [1.5, 0.1, 0.0]],
+            &mut WallProbe,
+        ));
+        assert!(frame.updated);
+        // Deepest point is [1.5, 0.1, 0.0], depth = 1.0 along -x -> push = -(1.0 + 0.3) = -1.3
+        assert!((frame.pos[0] - (-1.3)).abs() < 1e-5);
     }
 
     #[test]

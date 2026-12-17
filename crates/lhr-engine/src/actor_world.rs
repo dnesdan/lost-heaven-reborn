@@ -350,16 +350,89 @@ impl BaseActorState {
     pub fn add_to_cutscene(&self) -> ([u32; 3], bool) {
         ([0x5c, 0, 0], true)
     }
-    /// GAME 0x4075a0 (RVA 0x75a0) C_actor::GetBoundPoints2D EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_actor.cpp:1534-1611): the body projects the frame's
-    /// high-detail bounding volume through its matrix (four padded ground
-    /// corners past a 0.7071 up-facing gate, else eight padded corners with
-    /// the furthest +x/-x/+z/-z selection) into the caller's 2D point list.
-    /// The frame, matrix and bound-volume owners do not exist here, so no
-    /// point is produced and no owner is filed; the stub exists only to pin
-    /// the address while those owners stay DEFERRED.
-    pub fn bound_points_2d_unsupported() {}
+    /// GAME 0x4075a0 (RVA 0x75a0) `C_actor::GetBoundPoints2D` (`mafia-re`
+    /// `game/actors/C_actor.cpp:1542-1619`): projects the frame's hierarchy
+    /// bounding volume seen from above as world `(x, z)` points, appending
+    /// four vertices to `points`. Returns `false` without mutating `points`
+    /// when the actor has no frame (`self.frame.is_none()`) or no bound input
+    /// is supplied.
+    ///
+    /// Upright frames (`m(1).Dot((0, 1, 0)) > 0.7071`) emit the four corners
+    /// of the bbox padded by `0.2` outward in `x`/`z` at mid-height
+    /// `(min.y + max.y) * 0.5`. Tilted frames (`<= 0.7071`) transform all
+    /// eight corners (faithfully preserving the native `min - 0.2` and
+    /// `max - 0.2` quirk on every axis), pick the corners furthest in
+    /// `+x, -x, +z, -z` scanning `6..=0` from corner `7`, and push them in
+    /// reverse index order (`-z, +z, -x, +x`).
+    pub fn get_bound_points_2d(
+        &self,
+        frame_input: Option<ActorFrameBound2DInput>,
+        points: &mut Vec<[f32; 2]>,
+    ) -> bool {
+        if self.frame.is_none() {
+            return false;
+        }
+        let Some(input) = frame_input else {
+            return false;
+        };
+        let m = input.matrix;
+        let min = input.bbox_min;
+        let max = input.bbox_max;
+        let up_dot = m.elements[4] * 0.0_f32 + m.elements[5] * 1.0_f32 + m.elements[6] * 0.0_f32;
+        points.reserve(4);
+        #[allow(clippy::approx_constant)]
+        const UPRIGHT_THRESHOLD: f32 = 0.7071_f32;
+        if up_dot > UPRIGHT_THRESHOLD {
+            let y = (min[1] + max[1]) * 0.5_f32;
+            let corners = [
+                [min[0] - 0.2_f32, y, min[2] - 0.2_f32],
+                [max[0] + 0.2_f32, y, min[2] - 0.2_f32],
+                [max[0] + 0.2_f32, y, max[2] + 0.2_f32],
+                [min[0] - 0.2_f32, y, max[2] + 0.2_f32],
+            ];
+            for corner in corners {
+                let world = m.transform_point(corner);
+                points.push([world[0], world[2]]);
+            }
+        } else {
+            let c = [
+                m.transform_point([min[0] - 0.2_f32, min[1] - 0.2_f32, min[2] - 0.2_f32]),
+                m.transform_point([min[0] - 0.2_f32, max[1] - 0.2_f32, min[2] - 0.2_f32]),
+                m.transform_point([min[0] - 0.2_f32, min[1] - 0.2_f32, max[2] - 0.2_f32]),
+                m.transform_point([min[0] - 0.2_f32, max[1] - 0.2_f32, max[2] - 0.2_f32]),
+                m.transform_point([max[0] - 0.2_f32, min[1] - 0.2_f32, min[2] - 0.2_f32]),
+                m.transform_point([max[0] - 0.2_f32, max[1] - 0.2_f32, min[2] - 0.2_f32]),
+                m.transform_point([max[0] - 0.2_f32, min[1] - 0.2_f32, max[2] - 0.2_f32]),
+                m.transform_point([max[0] - 0.2_f32, max[1] - 0.2_f32, max[2] - 0.2_f32]),
+            ];
+            let mut idx = [7usize; 4];
+            let mut xs = [c[7][0], c[7][0]];
+            let mut zs = [c[7][2], c[7][2]];
+            for i in (0..7).rev() {
+                if c[i][0] > xs[0] {
+                    idx[0] = i;
+                    xs[0] = c[i][0];
+                }
+                if c[i][0] < xs[1] {
+                    idx[1] = i;
+                    xs[1] = c[i][0];
+                }
+                if c[i][2] > zs[0] {
+                    idx[2] = i;
+                    zs[0] = c[i][2];
+                }
+                if c[i][2] < zs[1] {
+                    idx[3] = i;
+                    zs[1] = c[i][2];
+                }
+            }
+            for i in (0..4).rev() {
+                let pt = c[idx[i]];
+                points.push([pt[0], pt[2]]);
+            }
+        }
+        true
+    }
     /// Inline C_actor::GetActState read (mafia-re 113b5b6
     /// game/actors/C_actor.h:281-286; working name, no standalone FUNCTION
     /// and no RVA claimed: C_game::ChangeActState reads the state through
@@ -580,33 +653,226 @@ pub fn load_guid_number_for_version(version: u8, number: i32) -> Option<i32> {
     const ACTOR_SAVEGAME_VERSION: u8 = 3;
     (version == ACTOR_SAVEGAME_VERSION).then_some(number)
 }
-/// RVA 0x32c10, VA 0x432c10 (`C_detector::SaveGameGetSize`, mafia-re fe7e746
-/// `game/actors/C_detector.cpp:83-88`).
-/// STUB: the upstream body logs and returns 0 without touching a buffer; the
-/// save-record owner does not exist here, so the stub literal is returned.
-pub fn detector_savegame_size_stub() -> i32 {
-    0
+/// Frame hierarchy bounding box and world matrix consumed by
+/// [`BaseActorState::get_bound_points_2d`] (`C_actor::GetBoundPoints2D`,
+/// GAME 0x4075a0 / RVA 0x75a0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActorFrameBound2DInput {
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub matrix: crate::native_transform::SMatrix,
 }
-/// RVA 0x32c30, VA 0x432c30 (`C_detector::SaveGameSave`, mafia-re fe7e746
-/// `game/actors/C_detector.cpp:90-95`).
-/// STUB: the upstream body logs and returns false; the save buffer cursor
-/// lives with the deferred record owner, so the stub literal is returned.
-pub fn detector_savegame_save_stub() -> bool {
-    false
+/// `DETECTOR_SAVEGAME_VERSION` (`mafia-re` `game/actors/C_detector.h:24`).
+pub const DETECTOR_SAVEGAME_VERSION: u8 = 1;
+/// Packed `sizeof(S_detector_savegame)` in bytes (`C_detector.h:11-21`):
+/// `version` (1) + `human_types` (4) + `signal` (1) + `wait_for_use` (1) +
+/// `wait_for_hit` (1) + `action` (4) = 12 (`0x0c`).
+pub const DETECTOR_SAVEGAME_RECORD_SIZE: usize = 0x0c;
+/// `CMD_DETECTOR_WAITFORUSE` (`mafia-re` `game/mission/C_program.h:44`).
+pub const CMD_DETECTOR_WAITFORUSE: u32 = 32;
+/// Packed `sizeof(G_RaceCamera)` in bytes (`mafia-re`
+/// `game/camera/g_camera.h:25-35`): `frame` ptr (4) + `unknown_4` (4) +
+/// `unknown_8` (4) + `unknown_c` (4) + `gate_from` (4) + `gate_to` (4) = 24 (`0x18`).
+pub const RACECAM_DATA_RECORD_SIZE: usize = 0x18;
+/// Native entry addresses for graduated `C_detector` and `C_actor` methods.
+pub const ACTOR_GET_BOUND_POINTS_2D_ENTRY: u32 = 0x4075a0;
+pub const DETECTOR_SAVE_GAME_GET_SIZE_ENTRY: u32 = 0x432c10;
+pub const DETECTOR_SAVE_GAME_SAVE_ENTRY: u32 = 0x432c30;
+pub const DETECTOR_SAVE_GAME_LOAD_ENTRY: u32 = 0x432ca0;
+pub const DETECTOR_USE_ENTRY: u32 = 0x433c60;
+/// Loaded `G_RaceCamera` state owned by `C_racecam` (`mafia-re`
+/// `game/camera/g_camera.h:25-35`, `game/camera/c_racecam.cpp:26-55`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RacecamCameraData {
+    pub frame: Option<FrameReferenceId>,
+    pub unknown_4: f32,
+    pub unknown_8: f32,
+    pub unknown_c: f32,
+    pub gate_from: i32,
+    pub gate_to: i32,
 }
-/// RVA 0x32ca0, VA 0x432ca0 (`C_detector::SaveGameLoad`, mafia-re fe7e746
-/// `game/actors/C_detector.cpp:97-102`).
-/// STUB: the upstream body logs and returns false; the load buffer cursor
-/// lives with the deferred record owner, so the stub literal is returned.
-pub fn detector_savegame_load_stub() -> bool {
-    false
+impl Default for RacecamCameraData {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            unknown_4: 70.0,
+            unknown_8: 70.0,
+            unknown_c: 1.0,
+            gate_from: 0,
+            gate_to: 0,
+        }
+    }
 }
-/// RVA 0x33c60, VA 0x433c60 (`C_detector::UseDetector`, mafia-re fe7e746
-/// `game/actors/C_detector.cpp:305-308`).
-/// STUB: explicit Unsupported. Taking the using object away and ending the
-/// script's wait runs through the using-object/script owners, which do not
-/// exist here, so no state is changed.
-pub fn use_detector_unsupported() {}
+/// Loaded `C_rail_generator` parameters (`mafia-re`
+/// `game/vehicles/C_rail_generator.h:64-65`, `C_rail_generator.cpp:41-49, 76-83`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RailGeneratorData {
+    pub version: Option<u8>,
+    pub num_vehicles: u32,
+    pub ai_period: u32,
+}
+impl Default for RailGeneratorData {
+    fn default() -> Self {
+        Self {
+            version: None,
+            num_vehicles: 1,
+            ai_period: 5000,
+        }
+    }
+}
+/// Typed `S_detector_savegame` payload serialized by
+/// [`detector_savegame_save`] and restored by [`detector_savegame_load`]
+/// (`mafia-re` `game/actors/C_detector.h:12-20`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetectorSaveRecord {
+    pub human_types: i32,
+    pub signal: bool,
+    pub wait_for_use: bool,
+    pub wait_for_hit: bool,
+    /// `using_object.item.ammo_loaded` (`S_detector_savegame::action`, +0x8).
+    pub action: i32,
+}
+/// Backend callbacks for [`detector_savegame_save`] (`C_detector.cpp:113-128`).
+pub trait DetectorSaveGameSaveBackend {
+    fn actor_save_game_save(&mut self, out: &mut Vec<u8>) -> bool;
+    fn program_save_game_save(&mut self, out: &mut Vec<u8>) -> bool;
+}
+/// Backend callbacks for [`detector_savegame_load`] (`C_detector.cpp:133-159`).
+pub trait DetectorSaveGameLoadBackend {
+    fn del_using_object(&mut self);
+    fn erase_colls(&mut self);
+    fn actor_save_game_load(&mut self, buf: &[u8], cursor: &mut usize) -> bool;
+    fn program_save_game_load(&mut self, buf: &[u8], cursor: &mut usize) -> bool;
+    fn clear_actor_not_saved(&mut self);
+    fn create_colls(&mut self, dynamic: bool);
+    fn set_act_state(&mut self, state: u32);
+    fn create_uo(&mut self, action: i32, in_sector: bool);
+}
+/// Backend callbacks for [`use_detector`] (`C_detector.cpp:380-389`).
+pub trait DetectorUseBackend {
+    fn set_act_state(&mut self, state: u32);
+    fn del_using_object(&mut self);
+    /// Current instruction opcode if `cur_command < instructions.size()`, else `None`.
+    fn current_command_opcode(&self) -> Option<u32>;
+    /// Advances the script via `C_program::NextCommand(NULL)`.
+    fn next_command(&mut self);
+}
+/// RVA 0x32c10, VA 0x432c10 (`C_detector::SaveGameGetSize`, `mafia-re`
+/// `game/actors/C_detector.cpp:106-110`): returns
+/// `actor_size + program_size + sizeof(S_detector_savegame)` (`0x0c`) using
+/// checked arithmetic; returns `None` on negative inputs or `i32` overflow.
+pub fn detector_savegame_size(actor_size: i32, program_size: i32) -> Option<i32> {
+    if actor_size < 0 || program_size < 0 {
+        return None;
+    }
+    let record_size = i32::try_from(DETECTOR_SAVEGAME_RECORD_SIZE).ok()?;
+    actor_size
+        .checked_add(program_size)?
+        .checked_add(record_size)
+}
+/// RVA 0x32c30, VA 0x432c30 (`C_detector::SaveGameSave`, `mafia-re`
+/// `game/actors/C_detector.cpp:113-128`): writes `C_actor::SaveGameSave`,
+/// `C_program::SaveGameSave`, then the packed 12-byte `S_detector_savegame`
+/// record (`version = 1`). Truncates `out` back to its starting length on
+/// failure so partial writes are never exposed.
+pub fn detector_savegame_save(
+    record: &DetectorSaveRecord,
+    out: &mut Vec<u8>,
+    backend: &mut impl DetectorSaveGameSaveBackend,
+) -> bool {
+    let start_len = out.len();
+    if !backend.actor_save_game_save(out) {
+        out.truncate(start_len);
+        return false;
+    }
+    if !backend.program_save_game_save(out) {
+        out.truncate(start_len);
+        return false;
+    }
+    if out.try_reserve(DETECTOR_SAVEGAME_RECORD_SIZE).is_err() {
+        out.truncate(start_len);
+        return false;
+    }
+    out.push(DETECTOR_SAVEGAME_VERSION);
+    out.extend_from_slice(&record.human_types.to_le_bytes());
+    out.push(u8::from(record.signal));
+    out.push(u8::from(record.wait_for_use));
+    out.push(u8::from(record.wait_for_hit));
+    out.extend_from_slice(&record.action.to_le_bytes());
+    true
+}
+/// RVA 0x32ca0, VA 0x432ca0 (`C_detector::SaveGameLoad`, `mafia-re`
+/// `game/actors/C_detector.cpp:133-159`): removes the using object and erases
+/// collisions first, then reads `C_actor::SaveGameLoad`,
+/// `C_program::SaveGameLoad`, and the packed 12-byte `S_detector_savegame`
+/// record (`version == 1`). Rejects truncated buffers, cursor overflow, or
+/// mismatched versions without advancing past the detector record. On
+/// success, clears `not_saved` when `signal` is set, recreates static
+/// collisions + sets `ACTSTATE_INACTIVE` when `wait_for_hit` is set, and
+/// recreates the using object (`in_sector = true`) when `wait_for_use` is set.
+pub fn detector_savegame_load(
+    record: &mut DetectorSaveRecord,
+    buf: &[u8],
+    cursor: &mut usize,
+    backend: &mut impl DetectorSaveGameLoadBackend,
+) -> bool {
+    backend.del_using_object();
+    backend.erase_colls();
+    if !backend.actor_save_game_load(buf, cursor) {
+        return false;
+    }
+    if !backend.program_save_game_load(buf, cursor) {
+        return false;
+    }
+    let end = match cursor.checked_add(DETECTOR_SAVEGAME_RECORD_SIZE) {
+        Some(end) if end <= buf.len() => end,
+        _ => return false,
+    };
+    let slice = &buf[*cursor..end];
+    if slice[0] != DETECTOR_SAVEGAME_VERSION {
+        return false;
+    }
+    let human_types = i32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]]);
+    let signal = slice[5] != 0;
+    let wait_for_use = slice[6] != 0;
+    let wait_for_hit = slice[7] != 0;
+    let action = i32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+    record.human_types = human_types;
+    record.signal = signal;
+    if signal {
+        backend.clear_actor_not_saved();
+    }
+    record.wait_for_use = wait_for_use;
+    record.wait_for_hit = wait_for_hit;
+    record.action = action;
+    *cursor = end;
+    if wait_for_hit {
+        backend.create_colls(false);
+        backend.set_act_state(ACTSTATE_INACTIVE);
+    }
+    if wait_for_use {
+        backend.create_uo(action, true);
+    }
+    true
+}
+/// RVA 0x33c60, VA 0x433c60 (`C_detector::UseDetector`, `mafia-re`
+/// `game/actors/C_detector.cpp:380-389`): returns `false` with no side
+/// effects if `wait_for_use` is clear; otherwise clears `wait_for_use`, sets
+/// `ACTSTATE_ACTIVE`, removes the detector's using object, and advances the
+/// script via `NextCommand(NULL)` if the active instruction is
+/// `CMD_DETECTOR_WAITFORUSE` (`32`).
+pub fn use_detector(wait_for_use: &mut bool, backend: &mut impl DetectorUseBackend) -> bool {
+    if !*wait_for_use {
+        return false;
+    }
+    *wait_for_use = false;
+    backend.set_act_state(ACTSTATE_ACTIVE);
+    backend.del_using_object();
+    if backend.current_command_opcode() == Some(CMD_DETECTOR_WAITFORUSE) {
+        backend.next_command();
+    }
+    true
+}
 /// Byte offset of the 0x24 pos triplet inside the staged 0x21 window.
 const POS_WINDOW_OFFSET: usize = 0x24 - 0x21;
 /// Byte offset of the 0x30 dir triplet inside the staged 0x21 window.
@@ -839,7 +1105,9 @@ struct OwnedActor {
     clock: Option<ClockState>,
     actor_shot: Option<ActorShotState>,
     rail_generator: Option<RailGeneratorState>,
+    rail_generator_data: Option<RailGeneratorData>,
     racecam: Option<RacecamState>,
+    racecam_camera: Option<RacecamCameraData>,
     traffic: Option<TrafficGeneratorState>,
 }
 
@@ -1009,6 +1277,26 @@ impl DetectorState {
     }
     pub fn data_d8(&self) -> u32 {
         u32::from_le_bytes(self.bytes_d8_ef[..4].try_into().unwrap())
+    }
+    /// Projects live `DetectorState` fields into a [`DetectorSaveRecord`]
+    /// (`using_object.item.ammo_loaded` lives at `+0x10c`, i.e. `words_108_114[1]`).
+    pub fn save_record(&self) -> DetectorSaveRecord {
+        DetectorSaveRecord {
+            human_types: self.data_d8() as i32,
+            signal: self.signal,
+            wait_for_use: self.wait_for_use,
+            wait_for_hit: self.wait_for_hit,
+            action: self.words_108_114[1] as i32,
+        }
+    }
+    /// Applies a loaded [`DetectorSaveRecord`] back onto `DetectorState`
+    /// storage (`+0xd8`, `+0xdc..+0xde`, and `+0x10c`).
+    pub fn apply_save_record(&mut self, record: &DetectorSaveRecord) {
+        self.bytes_d8_ef[..4].copy_from_slice(&(record.human_types as u32).to_le_bytes());
+        self.signal = record.signal;
+        self.wait_for_use = record.wait_for_use;
+        self.wait_for_hit = record.wait_for_hit;
+        self.words_108_114[1] = record.action as u32;
     }
 }
 /// Read actual current actor attachment and frame full name at the replacement
@@ -1862,7 +2150,9 @@ impl ActorWorld {
             clock: None,
             actor_shot: None,
             rail_generator: None,
+            rail_generator_data: None,
             racecam: None,
+            racecam_camera: None,
             traffic: None,
         });
         self.actor_count = self.actor_count.wrapping_add(1);
@@ -2268,11 +2558,13 @@ impl ActorWorld {
                 detail,
             })
     }
-    /// Shared C_car/C_car_ex LoadData owner. Native C_car_ex::LoadData is a
-    /// stub (STUB GAME 0x42f110 falling through to the C_car::LoadData stub,
-    /// mafia-re game/vehicles/C_car_ex.cpp:60-62 + C_car.cpp:523-526, which
-    /// parses nothing): kind 36 takes the zero-consumption skip below while
-    /// kind 4 runs the deep source conversion.
+    /// Shared `C_car::LoadData` (GAME 0x41e070) / `C_car_ex::LoadData`
+    /// (GAME 0x42f110 / RVA 0x2f110, `mafia-re` `game/vehicles/C_car_ex.cpp:226-229`
+    /// and `C_car.cpp:790-814`): `C_car_ex::LoadData` delegates directly to
+    /// `C_car::LoadData(chunk) ? true : false`, reading version (`1`),
+    /// compressed size (bounded against host OOM), `COMP` decoding,
+    /// `ReadSaveStruct`, and `InitCar(&car_init, 0)` for both kind 4 (`Car`)
+    /// and kind 36 (`CarEx`).
     pub fn load_car_data(
         &mut self,
         actor: ActorReferenceId,
@@ -2293,27 +2585,16 @@ impl ActorWorld {
             }
             return Err(ActorWorldError::UnsupportedVtable);
         }
-        // Native C_car_ex does not override LoadData: STUB 0x42f110 falls
-        // through to the C_car::LoadData stub (mafia-re C_car.cpp:523-526),
-        // which parses nothing and returns base-true. The host mirrors the
-        // stub (zero consumption); the deep packed/parameter conversion
-        // stays a post-Init path (it needs primed vehicle init).
-        if self.actors[i].state.vtable == ActorVtable::CarEx {
-            self.actors[i].phase = ActorPhase::Ready;
-            return Ok(true);
-        }
+        let car_services = self
+            .car_services
+            .as_mut()
+            .ok_or(ActorWorldError::InvalidBacking)?;
         self.actors[i].phase = ActorPhase::Loading;
         let result = self.actors[i]
             .car
             .as_mut()
             .unwrap()
-            .load_source(
-                self.car_services
-                    .as_mut()
-                    .ok_or(ActorWorldError::InvalidBacking)?,
-                arena,
-                reader,
-            )
+            .load_source(car_services, arena, reader)
             .map_err(|detail| ActorWorldError::Effect {
                 stage: "car_load_data",
                 detail,
@@ -3960,6 +4241,7 @@ impl ActorWorld {
         let mut state = RailGeneratorState::allocation(seed);
         state.complete_constructor();
         self.actors[i].rail_generator = Some(state);
+        self.actors[i].rail_generator_data = Some(RailGeneratorData::default());
         self.actors[i].state.vtable = ActorVtable::RailGenerator;
         self.actors[i].state.word_10 = 38;
         Ok(actor)
@@ -3973,6 +4255,17 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::NotRailGenerator)
     }
+    /// Loaded `C_rail_generator` parameters (`num_vehicles`, `ai_period`, and
+    /// last read `version` byte).
+    pub fn rail_generator_data(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<&RailGeneratorData, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .rail_generator_data
+            .as_ref()
+            .ok_or(ActorWorldError::NotRailGenerator)
+    }
     pub fn inspect_rail_generator(&self, actor: ActorReferenceId) -> Option<&RailGeneratorState> {
         self.actors
             .iter()
@@ -3980,13 +4273,16 @@ impl ActorWorld {
             .rail_generator
             .as_ref()
     }
-    /// Original C_rail_generator::LoadData (STUB 0x596710, mafia-re game/
-    /// vehicles/C_rail_generator.cpp:40-44) delegates to C_actor::LoadData:
-    /// zero payload bytes are consumed and native success is reported. The
-    /// enclosing chunk reader skips the record by its declared extent.
-    pub fn load_rail_generator_data(
+    /// GAME 0x596710 (RVA 0x196710) `C_rail_generator::LoadData` (`mafia-re`
+    /// `game/vehicles/C_rail_generator.cpp:76-83`): reads `version` (`u8`),
+    /// `num_vehicles` (`u32` LE), and `ai_period` (`u32` LE) via three
+    /// individually bounded `C_chunk::Read` calls (9 bytes total), leaving
+    /// constructor defaults intact on truncated payloads and returning
+    /// consumed byte count.
+    pub fn load_rail_generator_chunk_data(
         &mut self,
         actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
     ) -> Result<usize, ActorWorldError> {
         let i = self.ready(actor)?;
         if self.actors[i].rail_generator.is_none()
@@ -3994,8 +4290,33 @@ impl ActorWorld {
         {
             return Err(ActorWorldError::NotRailGenerator);
         }
+        let start = reader.position();
+        let data = self.actors[i]
+            .rail_generator_data
+            .get_or_insert_with(RailGeneratorData::default);
+        let mut version = [0u8; 1];
+        if reader.read_bounded(&mut version) {
+            data.version = Some(version[0]);
+        }
+        let mut word = [0u8; 4];
+        if reader.read_bounded(&mut word) {
+            data.num_vehicles = u32::from_le_bytes(word);
+        }
+        if reader.read_bounded(&mut word) {
+            data.ai_period = u32::from_le_bytes(word);
+        }
         self.actors[i].phase = ActorPhase::Ready;
-        Ok(0)
+        Ok(reader.position() - start)
+    }
+    /// Zero-payload compatibility entry forwarding to
+    /// [`ActorWorld::load_rail_generator_chunk_data`] for callers without a
+    /// chunk reader.
+    pub fn load_rail_generator_data(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<usize, ActorWorldError> {
+        let mut empty = ActorDataReader::new(&[]);
+        self.load_rail_generator_chunk_data(actor, &mut empty)
     }
     pub fn release_rail_generator<
         F: ActorFrameBackend + ?Sized,
@@ -4204,6 +4525,7 @@ impl ActorWorld {
         let mut state = RacecamState::allocation(seed);
         state.complete_constructor();
         self.actors[i].racecam = Some(state);
+        self.actors[i].racecam_camera = Some(RacecamCameraData::default());
         self.actors[i].state.vtable = ActorVtable::Racecam;
         self.actors[i].state.word_10 = 28;
         Ok(actor)
@@ -4214,6 +4536,16 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::NotRacecam)
     }
+    /// Loaded `G_RaceCamera` state for a `C_racecam` actor.
+    pub fn racecam_camera(
+        &self,
+        actor: ActorReferenceId,
+    ) -> Result<&RacecamCameraData, ActorWorldError> {
+        self.actors[self.index(actor)?]
+            .racecam_camera
+            .as_ref()
+            .ok_or(ActorWorldError::NotRacecam)
+    }
     pub fn inspect_racecam(&self, actor: ActorReferenceId) -> Option<&RacecamState> {
         self.actors
             .iter()
@@ -4221,17 +4553,44 @@ impl ActorWorld {
             .racecam
             .as_ref()
     }
-    /// Original C_racecam::LoadData (STUB 0x5962e0, mafia-re game/camera/
-    /// c_racecam.cpp:46-50) delegates to C_actor::LoadData: zero payload bytes
-    /// are consumed and native success is reported. The enclosing chunk reader
-    /// skips the record by its declared extent.
-    pub fn load_racecam_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+    /// GAME 0x5962e0 (RVA 0x1962e0) `C_racecam::LoadData` (`mafia-re`
+    /// `game/camera/c_racecam.cpp:50-55`, `game/camera/g_camera.h:25-35`):
+    /// reads the 24-byte (`0x18`) `G_RaceCamera` record via a bounded
+    /// `C_chunk::Read`, discards the serialized frame pointer word, restores
+    /// `race_camera.frame = actor.frame`, and returns consumed bytes (24 on
+    /// full read, 0 on truncated payload while still rebinding `frame`).
+    pub fn load_racecam_chunk_data(
+        &mut self,
+        actor: ActorReferenceId,
+        reader: &mut ActorDataReader<'_>,
+    ) -> Result<usize, ActorWorldError> {
         let i = self.ready(actor)?;
         if self.actors[i].racecam.is_none() || self.actors[i].state.vtable != ActorVtable::Racecam {
             return Err(ActorWorldError::NotRacecam);
         }
+        let start = reader.position();
+        let actor_frame = self.actors[i].state.frame;
+        let camera = self.actors[i]
+            .racecam_camera
+            .get_or_insert_with(RacecamCameraData::default);
+        let mut raw = [0u8; RACECAM_DATA_RECORD_SIZE];
+        if reader.read_bounded(&mut raw) {
+            camera.unknown_4 = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            camera.unknown_8 = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            camera.unknown_c = f32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            camera.gate_from = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            camera.gate_to = i32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        }
+        camera.frame = actor_frame;
         self.actors[i].phase = ActorPhase::Ready;
-        Ok(0)
+        Ok(reader.position() - start)
+    }
+    /// Zero-payload compatibility entry forwarding to
+    /// [`ActorWorld::load_racecam_chunk_data`] for callers without a chunk
+    /// reader.
+    pub fn load_racecam_data(&mut self, actor: ActorReferenceId) -> Result<usize, ActorWorldError> {
+        let mut empty = ActorDataReader::new(&[]);
+        self.load_racecam_chunk_data(actor, &mut empty)
     }
     pub fn release_racecam<F: ActorFrameBackend + ?Sized, B: ActorDeallocationBackend + ?Sized>(
         &mut self,
@@ -7403,29 +7762,331 @@ mod tests {
         assert_eq!(w.state(a).unwrap().bytes_64_65, [0x65; 2]);
     }
     #[test]
-    fn detector_savegame_size_rva_32c10_returns_stub_zero() {
-        // STUB: GAME 0x432c10 (VA 0x432c10), mafia-re fe7e746
-        // game/actors/C_detector.cpp:83-88: logs and returns 0.
-        assert_eq!(detector_savegame_size_stub(), 0);
+    fn detector_savegame_size_rva_32c10_sums_actor_program_and_record() {
+        // GAME 0x432c10 (RVA 0x32c10), mafia-re game/actors/C_detector.cpp:106-110.
+        assert_eq!(DETECTOR_SAVE_GAME_GET_SIZE_ENTRY, 0x432c10);
+        assert_eq!(DETECTOR_SAVEGAME_RECORD_SIZE, 12);
+        assert_eq!(detector_savegame_size(0, 0), Some(12));
+        assert_eq!(detector_savegame_size(13, 39), Some(64));
+        assert_eq!(detector_savegame_size(-1, 10), None);
+        assert_eq!(detector_savegame_size(10, -1), None);
+        assert_eq!(detector_savegame_size(i32::MAX, 0), None);
+        assert_eq!(detector_savegame_size(i32::MAX - 11, 0), None);
+        assert_eq!(detector_savegame_size(i32::MAX - 12, 0), Some(i32::MAX));
+        assert_eq!(detector_savegame_size(i32::MAX - 20, 9), None);
     }
     #[test]
-    fn detector_savegame_save_rva_32c30_returns_stub_false() {
-        // STUB: GAME 0x432c30 (VA 0x432c30), mafia-re fe7e746
-        // game/actors/C_detector.cpp:90-95: logs and returns false.
-        assert!(!detector_savegame_save_stub());
+    fn detector_savegame_save_rva_32c30_and_load_rva_32ca0_round_trip_and_order() {
+        // GAME 0x432c30 (SaveGameSave) and 0x432ca0 (SaveGameLoad),
+        // mafia-re game/actors/C_detector.cpp:113-159.
+        assert_eq!(DETECTOR_SAVE_GAME_SAVE_ENTRY, 0x432c30);
+        assert_eq!(DETECTOR_SAVE_GAME_LOAD_ENTRY, 0x432ca0);
+        struct SaveMock {
+            actor_ok: bool,
+            program_ok: bool,
+            events: Vec<&'static str>,
+        }
+        impl DetectorSaveGameSaveBackend for SaveMock {
+            fn actor_save_game_save(&mut self, out: &mut Vec<u8>) -> bool {
+                self.events.push("actor_save");
+                out.extend_from_slice(&[0xaa, 0xbb]);
+                self.actor_ok
+            }
+            fn program_save_game_save(&mut self, out: &mut Vec<u8>) -> bool {
+                self.events.push("program_save");
+                out.extend_from_slice(&[0xcc, 0xdd, 0xee]);
+                self.program_ok
+            }
+        }
+        struct LoadMock {
+            actor_ok: bool,
+            program_ok: bool,
+            events: Vec<String>,
+        }
+        impl DetectorSaveGameLoadBackend for LoadMock {
+            fn del_using_object(&mut self) {
+                self.events.push("del_uo".into());
+            }
+            fn erase_colls(&mut self) {
+                self.events.push("erase_colls".into());
+            }
+            fn actor_save_game_load(&mut self, buf: &[u8], cursor: &mut usize) -> bool {
+                self.events.push("actor_load".into());
+                if !self.actor_ok || *cursor + 2 > buf.len() {
+                    return false;
+                }
+                *cursor += 2;
+                true
+            }
+            fn program_save_game_load(&mut self, buf: &[u8], cursor: &mut usize) -> bool {
+                self.events.push("program_load".into());
+                if !self.program_ok || *cursor + 3 > buf.len() {
+                    return false;
+                }
+                *cursor += 3;
+                true
+            }
+            fn clear_actor_not_saved(&mut self) {
+                self.events.push("clear_not_saved".into());
+            }
+            fn create_colls(&mut self, dynamic: bool) {
+                self.events.push(format!("create_colls({dynamic})"));
+            }
+            fn set_act_state(&mut self, state: u32) {
+                self.events.push(format!("set_act_state({state})"));
+            }
+            fn create_uo(&mut self, action: i32, in_sector: bool) {
+                self.events.push(format!("create_uo({action},{in_sector})"));
+            }
+        }
+
+        let record = DetectorSaveRecord {
+            human_types: 0x1234_5678,
+            signal: true,
+            wait_for_use: true,
+            wait_for_hit: true,
+            action: 2014,
+        };
+        let mut buf = vec![0x99];
+        let mut save_mock = SaveMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(detector_savegame_save(&record, &mut buf, &mut save_mock));
+        assert_eq!(save_mock.events, vec!["actor_save", "program_save"]);
+        // 1 prefix + 2 actor + 3 program + 12 detector = 18 bytes.
+        assert_eq!(buf.len(), 1 + 2 + 3 + DETECTOR_SAVEGAME_RECORD_SIZE);
+        assert_eq!(buf[0], 0x99);
+        assert_eq!(buf[6], DETECTOR_SAVEGAME_VERSION);
+        assert_eq!(&buf[7..11], &0x1234_5678i32.to_le_bytes());
+        assert_eq!(buf[11], 1);
+        assert_eq!(buf[12], 1);
+        assert_eq!(buf[13], 1);
+        assert_eq!(&buf[14..18], &2014i32.to_le_bytes());
+
+        // Round-trip load starting after prefix byte.
+        let mut loaded = DetectorSaveRecord::default();
+        let mut cursor = 1usize;
+        let mut load_mock = LoadMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(detector_savegame_load(
+            &mut loaded,
+            &buf,
+            &mut cursor,
+            &mut load_mock
+        ));
+        assert_eq!(loaded, record);
+        assert_eq!(cursor, buf.len());
+        assert_eq!(
+            load_mock.events,
+            vec![
+                "del_uo",
+                "erase_colls",
+                "actor_load",
+                "program_load",
+                "clear_not_saved",
+                "create_colls(false)",
+                "set_act_state(1)",
+                "create_uo(2014,true)",
+            ]
+        );
+
+        // When signal/wait_for_hit/wait_for_use are all false, no post-load
+        // hooks fire.
+        let quiet = DetectorSaveRecord {
+            human_types: -7,
+            signal: false,
+            wait_for_use: false,
+            wait_for_hit: false,
+            action: 0,
+        };
+        let mut quiet_buf = Vec::new();
+        let mut quiet_save = SaveMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(detector_savegame_save(
+            &quiet,
+            &mut quiet_buf,
+            &mut quiet_save
+        ));
+        let mut quiet_loaded = record;
+        let mut quiet_cursor = 0usize;
+        let mut quiet_load = LoadMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(detector_savegame_load(
+            &mut quiet_loaded,
+            &quiet_buf,
+            &mut quiet_cursor,
+            &mut quiet_load
+        ));
+        assert_eq!(quiet_loaded, quiet);
+        assert_eq!(
+            quiet_load.events,
+            vec!["del_uo", "erase_colls", "actor_load", "program_load"]
+        );
+
+        // Save short-circuits & rolls back out on actor or program failure.
+        let mut rollback = vec![0x55];
+        let mut fail_actor = SaveMock {
+            actor_ok: false,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(!detector_savegame_save(
+            &record,
+            &mut rollback,
+            &mut fail_actor
+        ));
+        assert_eq!(rollback, vec![0x55]);
+        assert_eq!(fail_actor.events, vec!["actor_save"]);
+        let mut fail_program = SaveMock {
+            actor_ok: true,
+            program_ok: false,
+            events: Vec::new(),
+        };
+        assert!(!detector_savegame_save(
+            &record,
+            &mut rollback,
+            &mut fail_program
+        ));
+        assert_eq!(rollback, vec![0x55]);
+        assert_eq!(fail_program.events, vec!["actor_save", "program_save"]);
+
+        // Load rejects bad version, truncation, cursor overflow, and base
+        // failures — always running del_uo + erase_colls first.
+        let mut bad_ver = buf.clone();
+        bad_ver[6] = 2;
+        let mut bad_cursor = 1usize;
+        let mut bad_loaded = quiet;
+        let mut bad_mock = LoadMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(!detector_savegame_load(
+            &mut bad_loaded,
+            &bad_ver,
+            &mut bad_cursor,
+            &mut bad_mock
+        ));
+        assert_eq!(bad_loaded, quiet);
+        assert_eq!(bad_cursor, 6);
+        assert_eq!(
+            bad_mock.events,
+            vec!["del_uo", "erase_colls", "actor_load", "program_load"]
+        );
+
+        let mut trunc_cursor = 1usize;
+        let mut trunc_mock = LoadMock {
+            actor_ok: true,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(!detector_savegame_load(
+            &mut bad_loaded,
+            &buf[..buf.len() - 1],
+            &mut trunc_cursor,
+            &mut trunc_mock
+        ));
+        assert_eq!(trunc_cursor, 6);
+
+        let mut ovf_cursor = usize::MAX;
+        let mut ovf_mock = LoadMock {
+            actor_ok: false,
+            program_ok: true,
+            events: Vec::new(),
+        };
+        assert!(!detector_savegame_load(
+            &mut bad_loaded,
+            &buf,
+            &mut ovf_cursor,
+            &mut ovf_mock
+        ));
+        assert_eq!(ovf_mock.events, vec!["del_uo", "erase_colls", "actor_load"]);
+
+        // DetectorState save_record / apply_save_record live storage check.
+        let mut w = world();
+        let mut e = Effects::default();
+        let a = w
+            .construct_detector(11, seed(), detector_seed(), &mut e)
+            .unwrap();
+        let i = w.index(a).unwrap();
+        w.actors[i]
+            .detector
+            .as_mut()
+            .unwrap()
+            .apply_save_record(&record);
+        assert_eq!(w.detector(a).unwrap().save_record(), record);
+        assert_eq!(w.detector(a).unwrap().words_108_114[1], 2014);
     }
     #[test]
-    fn detector_savegame_load_rva_32ca0_returns_stub_false() {
-        // STUB: GAME 0x432ca0 (VA 0x432ca0), mafia-re fe7e746
-        // game/actors/C_detector.cpp:97-102: logs and returns false.
-        assert!(!detector_savegame_load_stub());
-    }
-    #[test]
-    fn use_detector_rva_33c60_is_unsupported_stub() {
-        // STUB: GAME 0x433c60 (VA 0x433c60), mafia-re fe7e746
-        // game/actors/C_detector.cpp:305-308: using-object/script owners
-        // deferred.
-        use_detector_unsupported();
+    fn use_detector_rva_33c60_clears_wait_reactivates_and_advances_script() {
+        // GAME 0x433c60 (RVA 0x33c60), mafia-re game/actors/C_detector.cpp:380-389.
+        assert_eq!(DETECTOR_USE_ENTRY, 0x433c60);
+        assert_eq!(CMD_DETECTOR_WAITFORUSE, 32);
+        struct UseMock {
+            opcode: Option<u32>,
+            events: Vec<String>,
+        }
+        impl DetectorUseBackend for UseMock {
+            fn set_act_state(&mut self, state: u32) {
+                self.events.push(format!("set_act_state({state})"));
+            }
+            fn del_using_object(&mut self) {
+                self.events.push("del_uo".into());
+            }
+            fn current_command_opcode(&self) -> Option<u32> {
+                self.opcode
+            }
+            fn next_command(&mut self) {
+                self.events.push("next_command".into());
+            }
+        }
+
+        // Not waiting -> early return with zero side effects.
+        let mut waiting = false;
+        let mut idle_mock = UseMock {
+            opcode: Some(CMD_DETECTOR_WAITFORUSE),
+            events: Vec::new(),
+        };
+        assert!(!use_detector(&mut waiting, &mut idle_mock));
+        assert!(!waiting);
+        assert!(idle_mock.events.is_empty());
+
+        // Waiting on CMD_DETECTOR_WAITFORUSE -> clears latch, ACTSTATE_ACTIVE,
+        // DelObject, NextCommand.
+        let mut waiting = true;
+        let mut wait_mock = UseMock {
+            opcode: Some(CMD_DETECTOR_WAITFORUSE),
+            events: Vec::new(),
+        };
+        assert!(use_detector(&mut waiting, &mut wait_mock));
+        assert!(!waiting);
+        assert_eq!(
+            wait_mock.events,
+            vec!["set_act_state(0)", "del_uo", "next_command"]
+        );
+
+        // Waiting on a different opcode or past script end -> no NextCommand.
+        for opcode in [Some(10), None] {
+            let mut waiting = true;
+            let mut other_mock = UseMock {
+                opcode,
+                events: Vec::new(),
+            };
+            assert!(use_detector(&mut waiting, &mut other_mock));
+            assert!(!waiting);
+            assert_eq!(other_mock.events, vec!["set_act_state(0)", "del_uo"]);
+        }
     }
     #[test]
     fn detector_process_owners_default_clear_and_round_trip() {
@@ -9931,19 +10592,83 @@ mod rail_generator_tests {
         assert_eq!(empty.actor_count, 9);
     }
     #[test]
-    fn rail_load_data_consumes_zero_and_reports_success() {
+    fn rail_load_data_parses_version_vehicles_and_period_with_truncation_guards() {
         let mut world = rail_world(8);
         let mut heap = Heap {
             identity: 0x81000000,
             ..Heap::default()
         };
         let actor = actor(&mut world, &mut heap);
+        // Constructor defaults per C_rail_generator.cpp:44-45.
+        assert_eq!(
+            world.rail_generator_data(actor),
+            Ok(&RailGeneratorData {
+                version: None,
+                num_vehicles: 1,
+                ai_period: 5000,
+            })
+        );
+        // Zero-payload compatibility entry keeps defaults.
         assert_eq!(world.load_rail_generator_data(actor), Ok(0));
         assert_eq!(world.phase(actor), Ok(ActorPhase::Ready));
+
+        // Full 9-byte payload (+ trailing byte untouched).
+        let mut payload = vec![0u8];
+        payload.extend_from_slice(&4u32.to_le_bytes());
+        payload.extend_from_slice(&12_500u32.to_le_bytes());
+        payload.push(0xfe);
+        let mut reader = ActorDataReader::new(&payload);
+        assert_eq!(
+            world.load_rail_generator_chunk_data(actor, &mut reader),
+            Ok(9)
+        );
+        assert_eq!(reader.position(), 9);
+        assert_eq!(
+            world.rail_generator_data(actor),
+            Ok(&RailGeneratorData {
+                version: Some(0),
+                num_vehicles: 4,
+                ai_period: 12_500,
+            })
+        );
+
+        // Truncated 1-byte payload updates version only; 4-byte leaves num_vehicles;
+        // 5-byte updates version + num_vehicles and leaves ai_period; 8-byte leaves ai_period.
+        let mut r1 = ActorDataReader::new(&[7u8]);
+        assert_eq!(world.load_rail_generator_chunk_data(actor, &mut r1), Ok(1));
+        assert_eq!(world.rail_generator_data(actor).unwrap().version, Some(7));
+        assert_eq!(world.rail_generator_data(actor).unwrap().num_vehicles, 4);
+        assert_eq!(world.rail_generator_data(actor).unwrap().ai_period, 12_500);
+
+        let mut r4 = ActorDataReader::new(&[2u8, 9, 9, 9]);
+        assert_eq!(world.load_rail_generator_chunk_data(actor, &mut r4), Ok(1));
+        assert_eq!(r4.position(), 1);
+        assert_eq!(world.rail_generator_data(actor).unwrap().num_vehicles, 4);
+
+        let mut p8 = vec![3u8];
+        p8.extend_from_slice(&9u32.to_le_bytes());
+        p8.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+        let mut r8 = ActorDataReader::new(&p8);
+        assert_eq!(world.load_rail_generator_chunk_data(actor, &mut r8), Ok(5));
+        assert_eq!(r8.position(), 5);
+        assert_eq!(
+            world.rail_generator_data(actor),
+            Ok(&RailGeneratorData {
+                version: Some(3),
+                num_vehicles: 9,
+                ai_period: 12_500,
+            })
+        );
+
         let i = world.index(actor).unwrap();
         world.actors[i].rail_generator = None;
         assert_eq!(
             world.load_rail_generator_data(actor),
+            Err(ActorWorldError::NotRailGenerator)
+        );
+        let mut empty = ActorDataReader::new(&[]);
+        assert_eq!(
+            world.load_rail_generator_chunk_data(actor, &mut empty),
             Err(ActorWorldError::NotRailGenerator)
         );
     }
@@ -10112,24 +10837,96 @@ mod car_ex_tests {
         assert_eq!(empty.actor_count, 9);
     }
     #[test]
-    fn car_ex_load_is_native_stub_skip() {
+    fn car_ex_load_data_rva_2f110_delegates_to_car_load_data_with_bounds() {
+        // GAME 0x42f110 (RVA 0x2f110), mafia-re game/vehicles/C_car_ex.cpp:226-229:
+        // C_car_ex::LoadData delegates directly to C_car::LoadData(chunk).
         let mut world = car_ex_world(8);
-        let mut heap = Heap {
-            // Car-compat domain needs small identities (see CarState::allocation):
-            // default Heap starts at 1, unlike the 0x81000000 pattern elsewhere.
-            ..Heap::default()
-        };
-        let actor = actor(&mut world, &mut heap);
-        // Native C_car_ex::LoadData is a stub chain (0x42f110 -> C_car
-        // stub -> base true): zero consumption, Ready, no conversion.
+        let mut heap = Heap::default();
+        let truck1 = actor(&mut world, &mut heap);
+
+        // Version != 1 returns Ok(false) and consumes only the 4-byte version word.
+        let bad_ver = 2u32.to_le_bytes();
+        let mut reader = ActorDataReader::new(&bad_ver);
+        assert_eq!(
+            world.load_car_data(truck1, &mut reader, &mut ModelArena::default()),
+            Ok(false)
+        );
+        assert_eq!(reader.position(), 4);
+        assert_eq!(world.phase(truck1), Ok(ActorPhase::Ready));
+
+        // Non-COMP payload returns Ok(false) cleanly without interrupting.
+        let mut bad_magic = 1u32.to_le_bytes().to_vec();
+        bad_magic.extend_from_slice(&16u32.to_le_bytes());
+        bad_magic.extend_from_slice(&[0u8; 16]);
+        let mut reader = ActorDataReader::new(&bad_magic);
+        assert_eq!(
+            world.load_car_data(truck1, &mut reader, &mut ModelArena::default()),
+            Ok(false)
+        );
+        assert_eq!(reader.position(), bad_magic.len());
+        assert_eq!(world.phase(truck1), Ok(ActorPhase::Ready));
+
+        // Valid COMP payload executes full decode -> ReadSaveStruct -> InitCar;
+        // without prior finish_init, InitCar reports NoContinuation after
+        // consuming the entire payload and converting ReadSaveStruct, matching
+        // base C_car::LoadData identically.
         let payload = car_payload();
         let mut reader = ActorDataReader::new(&payload);
+        let result = world.load_car_data(truck1, &mut reader, &mut ModelArena::default());
+        assert_eq!(reader.position(), payload.len());
         assert_eq!(
-            world.load_car_data(actor, &mut reader, &mut ModelArena::default()),
-            Ok(true)
+            result,
+            Err(ActorWorldError::Effect {
+                stage: "car_load_data",
+                detail: "car LoadData: Effect(\"car source parameters: NoContinuation\")".into(),
+            })
         );
-        assert_eq!(reader.position(), 0);
-        assert_eq!(world.phase(actor), Ok(ActorPhase::Ready));
+        assert_eq!(world.phase(truck1), Ok(ActorPhase::LoadingInterrupted));
+
+        // Anti-OOM: huge declared compressed size (> 16 MiB) is rejected cleanly.
+        let mut world_oom = car_ex_world(8);
+        let mut heap_oom = Heap::default();
+        let truck_oom = actor(&mut world_oom, &mut heap_oom);
+        let mut huge = 1u32.to_le_bytes().to_vec();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut reader = ActorDataReader::new(&huge);
+        assert!(matches!(
+            world_oom.load_car_data(truck_oom, &mut reader, &mut ModelArena::default()),
+            Err(ActorWorldError::Effect {
+                stage: "car_load_data",
+                ..
+            })
+        ));
+        assert_eq!(
+            world_oom.phase(truck_oom),
+            Ok(ActorPhase::LoadingInterrupted)
+        );
+
+        // Truncated payload (< 4 bytes) fails cleanly on a fresh CarEx.
+        let mut world2 = car_ex_world(8);
+        let mut heap2 = Heap::default();
+        let actor2 = actor(&mut world2, &mut heap2);
+        let mut short_reader = ActorDataReader::new(&[1u8, 0]);
+        assert!(matches!(
+            world2.load_car_data(actor2, &mut short_reader, &mut ModelArena::default()),
+            Err(ActorWorldError::Effect {
+                stage: "car_load_data",
+                ..
+            })
+        ));
+        assert_eq!(world2.phase(actor2), Ok(ActorPhase::LoadingInterrupted));
+
+        // CarEx missing its car half reports NotCarEx.
+        let mut world3 = car_ex_world(8);
+        let mut heap3 = Heap::default();
+        let actor3 = actor(&mut world3, &mut heap3);
+        let i3 = world3.index(actor3).unwrap();
+        world3.actors[i3].car = None;
+        let mut reader3 = ActorDataReader::new(&payload);
+        assert_eq!(
+            world3.load_car_data(actor3, &mut reader3, &mut ModelArena::default()),
+            Err(ActorWorldError::NotCarEx)
+        );
     }
     #[test]
     fn car_ex_passengers_add_once_and_remove() {
@@ -10302,20 +11099,82 @@ mod racecam_tests {
         assert_eq!(empty.actor_count, 9);
     }
     #[test]
-    fn racecam_load_data_consumes_zero_and_reports_success() {
+    fn racecam_load_data_parses_24_byte_record_and_rebinds_actor_frame() {
+        // GAME 0x5962e0 (RVA 0x1962e0), mafia-re game/camera/c_racecam.cpp:50-55.
         let mut world = racecam_world(8);
-        let mut heap = Heap {
-            // Car-compat domain needs small identities (see CarState::allocation):
-            // default Heap starts at 1, unlike the 0x81000000 pattern elsewhere.
-            ..Heap::default()
-        };
+        let mut heap = Heap::default();
         let actor = actor(&mut world, &mut heap);
+        let attached_frame = FrameReferenceId::from_existing(0x4242);
+        let i = world.index(actor).unwrap();
+        world.actors[i].state.frame = Some(attached_frame);
+
+        // Zero-payload compatibility entry rebinds frame and consumes 0 bytes.
         assert_eq!(world.load_racecam_data(actor), Ok(0));
         assert_eq!(world.phase(actor), Ok(ActorPhase::Ready));
-        let i = world.index(actor).unwrap();
+        assert_eq!(
+            world.racecam_camera(actor),
+            Ok(&RacecamCameraData {
+                frame: Some(attached_frame),
+                unknown_4: 70.0,
+                unknown_8: 70.0,
+                unknown_c: 1.0,
+                gate_from: 0,
+                gate_to: 0,
+            })
+        );
+
+        // Full 24-byte G_RaceCamera record (+ trailing byte untouched); raw
+        // frame pointer word (0xdeadbeef) is discarded in favor of actor.frame.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+        payload.extend_from_slice(&55.5f32.to_le_bytes());
+        payload.extend_from_slice(&82.25f32.to_le_bytes());
+        payload.extend_from_slice(&2.5f32.to_le_bytes());
+        payload.extend_from_slice(&3i32.to_le_bytes());
+        payload.extend_from_slice(&11i32.to_le_bytes());
+        payload.push(0x99);
+        let mut reader = ActorDataReader::new(&payload);
+        assert_eq!(world.load_racecam_chunk_data(actor, &mut reader), Ok(24));
+        assert_eq!(reader.position(), 24);
+        assert_eq!(
+            world.racecam_camera(actor),
+            Ok(&RacecamCameraData {
+                frame: Some(attached_frame),
+                unknown_4: 55.5,
+                unknown_8: 82.25,
+                unknown_c: 2.5,
+                gate_from: 3,
+                gate_to: 11,
+            })
+        );
+
+        // Truncated 23-byte payload consumes 0 bytes, preserves prior values,
+        // and still rebinds race_camera.frame to current actor.frame.
+        let rebound_frame = FrameReferenceId::from_existing(0x7777);
+        world.actors[i].state.frame = Some(rebound_frame);
+        let mut trunc = ActorDataReader::new(&payload[..23]);
+        assert_eq!(world.load_racecam_chunk_data(actor, &mut trunc), Ok(0));
+        assert_eq!(trunc.position(), 0);
+        assert_eq!(
+            world.racecam_camera(actor),
+            Ok(&RacecamCameraData {
+                frame: Some(rebound_frame),
+                unknown_4: 55.5,
+                unknown_8: 82.25,
+                unknown_c: 2.5,
+                gate_from: 3,
+                gate_to: 11,
+            })
+        );
+
         world.actors[i].racecam = None;
         assert_eq!(
             world.load_racecam_data(actor),
+            Err(ActorWorldError::NotRacecam)
+        );
+        let mut r = ActorDataReader::new(&payload);
+        assert_eq!(
+            world.load_racecam_chunk_data(actor, &mut r),
             Err(ActorWorldError::NotRacecam)
         );
     }
@@ -11368,11 +12227,115 @@ mod human_owner_tests {
         assert_eq!(state.add_to_cutscene(), ([0x5c, 0, 0], true));
     }
     #[test]
-    // GAME 0x4075a0 (RVA 0x75a0) C_actor::GetBoundPoints2D (mafia-re 113b5b6
-    // game/actors/C_actor.cpp:1534): explicit unsupported stub, frame owner
-    // DEFERRED.
-    fn bound_points_2d_rva_75a0_is_unsupported_stub() {
-        BaseActorState::bound_points_2d_unsupported();
+    // GAME 0x4075a0 (RVA 0x75a0) C_actor::GetBoundPoints2D (mafia-re
+    // game/actors/C_actor.cpp:1542-1619): upright 4-corner projection,
+    // tilted 8-corner extreme selection with native -0.2 max quirk and
+    // reverse push order (-z, +z, -x, +x), and no-frame guard.
+    fn bound_points_2d_rva_75a0_projects_upright_tilted_and_no_frame() {
+        use crate::native_transform::SMatrix;
+        assert_eq!(ACTOR_GET_BOUND_POINTS_2D_ENTRY, 0x4075a0);
+
+        let mut state = BaseActorState::construct(base());
+        let mut pts = vec![[99.0, 99.0]];
+        let input = ActorFrameBound2DInput {
+            bbox_min: [-1.0, 0.0, -2.0],
+            bbox_max: [3.0, 4.0, 5.0],
+            matrix: SMatrix::identity(),
+        };
+        // No frame attached -> false, points untouched.
+        assert!(!state.get_bound_points_2d(Some(input), &mut pts));
+        assert_eq!(pts, vec![[99.0, 99.0]]);
+
+        state.frame = Some(FrameReferenceId::from_existing(0x1234));
+        // Missing input -> false, points untouched.
+        assert!(!state.get_bound_points_2d(None, &mut pts));
+        assert_eq!(pts, vec![[99.0, 99.0]]);
+
+        // Upright identity + translation (10, 20, 30): appends 4 padded corners.
+        let mut translated = SMatrix::identity();
+        translated.elements[12] = 10.0;
+        translated.elements[13] = 20.0;
+        translated.elements[14] = 30.0;
+        assert!(state.get_bound_points_2d(
+            Some(ActorFrameBound2DInput {
+                bbox_min: [-1.0, 0.0, -2.0],
+                bbox_max: [3.0, 4.0, 5.0],
+                matrix: translated,
+            }),
+            &mut pts
+        ));
+        assert_eq!(pts.len(), 5);
+        assert_eq!(pts[0], [99.0, 99.0]);
+        let expected_upright = [
+            [-1.2 + 10.0, -2.2 + 30.0],
+            [3.2 + 10.0, -2.2 + 30.0],
+            [3.2 + 10.0, 5.2 + 30.0],
+            [-1.2 + 10.0, 5.2 + 30.0],
+        ];
+        for (actual, expected) in pts[1..].iter().zip(expected_upright.iter()) {
+            assert!((actual[0] - expected[0]).abs() < 1e-5);
+            assert!((actual[1] - expected[1]).abs() < 1e-5);
+        }
+
+        // Exact threshold 0.7071 takes tilted branch (strict `> 0.7071f`).
+        // 90-degree rotation around Z maps (x, y, z) -> (y, -x, z):
+        // row0 = (0, -1, 0), row1 = (1, 0, 0) -> m(1).y == 0.0 <= 0.7071.
+        let tilted = SMatrix {
+            elements: [
+                0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        };
+        let mut tilted_pts = Vec::new();
+        assert!(state.get_bound_points_2d(
+            Some(ActorFrameBound2DInput {
+                bbox_min: [0.0, 1.0, 2.0],
+                bbox_max: [4.0, 5.0, 6.0],
+                matrix: tilted,
+            }),
+            &mut tilted_pts
+        ));
+        // Native quirk: all 8 corners subtract 0.2 from min AND max:
+        // x' = y - 0.2 in {0.8, 4.8}, z' = z - 0.2 in {1.8, 5.8}.
+        // Scanning i = 6..=0 from c[7]=(4.8, -3.8, 5.8):
+        //   +x (idx[0]) stays 7 -> (4.8, 5.8)
+        //   -x (idx[1]) becomes 6 (first < 4.8) -> (0.8, 5.8)
+        //   +z (idx[2]) stays 7 -> (4.8, 5.8)
+        //   -z (idx[3]) becomes 5 (first < 5.8) -> (4.8, 1.8)
+        // Pushed in reverse order: idx[3], idx[2], idx[1], idx[0].
+        let expected_tilted = [[4.8, 1.8], [4.8, 5.8], [0.8, 5.8], [4.8, 5.8]];
+        assert_eq!(tilted_pts.len(), 4);
+        for (actual, expected) in tilted_pts.iter().zip(expected_tilted.iter()) {
+            assert!((actual[0] - expected[0]).abs() < 1e-5);
+            assert!((actual[1] - expected[1]).abs() < 1e-5);
+        }
+
+        // Exact boundary m(1).y == 0.7071 takes tilted branch (max - 0.2 quirk),
+        // while 0.7072 takes upright branch (max + 0.2).
+        #[allow(clippy::approx_constant)]
+        const EXACT_THRESHOLD: f32 = 0.7071_f32;
+        let mut at_thresh = SMatrix::identity();
+        at_thresh.elements[5] = EXACT_THRESHOLD;
+        let mut thresh_pts = Vec::new();
+        assert!(state.get_bound_points_2d(
+            Some(ActorFrameBound2DInput {
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [2.0, 2.0, 2.0],
+                matrix: at_thresh,
+            }),
+            &mut thresh_pts
+        ));
+        assert!((thresh_pts[3][0] - 1.8).abs() < 1e-5);
+        at_thresh.elements[5] = 0.7072_f32;
+        let mut above_pts = Vec::new();
+        assert!(state.get_bound_points_2d(
+            Some(ActorFrameBound2DInput {
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [2.0, 2.0, 2.0],
+                matrix: at_thresh,
+            }),
+            &mut above_pts
+        ));
+        assert!((above_pts[1][0] - 2.2).abs() < 1e-5);
     }
     #[test]
     // Inline C_actor::GetActState (mafia-re 113b5b6

@@ -442,20 +442,10 @@ impl TrafficGameFlags {
     }
 }
 
-/// Game-global city-traffic visibility for SETCITYTRAFFICVISIBLE (mafia-re
-/// 113b5b6 game/mission/C_program.cpp:5677, C_game::SetTrafficVisible GAME
-/// 0x5a8470 STUB). The Rust flag records `p[0] != 0` for the future traffic
-/// tick. Starts visible; the Init default is unevidenced and stays open. No
-/// overlay entry; rides Process 0x6d3b0.
-///
-/// Known duplication: mafia-re c894500 game/mission/game.cpp:2731-2737
-/// gives `SetTrafficVisible` a body that calls
-/// `C_traffic_generator::SetVisible(visible)` (the `all_visible` that
-/// [`TrafficGeneratorStatics`] owns and `C_game::Init` sets), then
-/// `C_traffic_car::Scipni(!visible)` and `C_railway::salina_v_kine`. This
-/// flag is a second model of that visibility, disconnected from the
-/// session's statics; routing the script command to them (and to the
-/// traffic-car and railway owners) is still open.
+/// Game-global city-traffic visibility latch (`SETCITYTRAFFICVISIBLE`).
+/// Kept for lightweight state inspection; the full `C_game::SetTrafficVisible`
+/// (`Game.exe` VA `0x5a8470`, RVA `0x1a8470`) implementation is
+/// [`game_set_traffic_visible`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CityTrafficVisibleState {
     visible: bool,
@@ -473,6 +463,46 @@ impl CityTrafficVisibleState {
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
     }
+}
+
+/// `C_game::SetTrafficVisible` entry (`Game.exe` VA `0x5a8470`, RVA `0x1a8470`,
+/// `mafia-re/game/mission/game.cpp:2731-2737`).
+pub const GAME_SET_TRAFFIC_VISIBLE_ENTRY: u32 = 0x5a8470;
+
+/// Outcome of [`game_set_traffic_visible`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameSetTrafficVisibleOutcome {
+    pub pedestrians_changed: bool,
+    pub updated_cars: usize,
+    pub salina_v_kine: bool,
+}
+
+/// `C_game::SetTrafficVisible(bool visible)` (`Game.exe` VA `0x5a8470`, RVA
+/// `0x1a8470`, `mafia-re/game/mission/game.cpp:2731-2737`):
+/// shows or hides pedestrian traffic via `C_traffic_generator::SetVisible`,
+/// then flips `visible = !visible` to hide/show car traffic via
+/// `C_traffic_car::Scipni(!visible)` and updates `C_railway::salina_v_kine`.
+pub fn game_set_traffic_visible<
+    P: TrafficElementBackend,
+    C: crate::traffic_car_actor::TrafficScipniBackend,
+>(
+    visible: bool,
+    ped_tick: &mut TrafficTickState,
+    ped_elements: &[TrafficElementMarker],
+    ped_backend: &mut P,
+    car_statics: &mut crate::traffic_car_actor::TrafficCarStatics,
+    car_backend: &mut C,
+    railway_globals: &mut crate::railway_actor::RailwayGlobalState,
+) -> Result<GameSetTrafficVisibleOutcome, String> {
+    let pedestrians_changed = ped_tick.set_visible(visible, ped_elements, ped_backend)?;
+    let hidden = !visible;
+    let updated_cars = crate::traffic_car_actor::scipni(car_statics, hidden, car_backend);
+    railway_globals.set_salina_v_kine(hidden);
+    Ok(GameSetTrafficVisibleOutcome {
+        pedestrians_changed,
+        updated_cars,
+        salina_v_kine: railway_globals.salina_v_kine,
+    })
 }
 
 /// Pedestrian-generator runtime slice as a marker-only contract.
@@ -920,6 +950,35 @@ pub const TRAFFIC_GAMEITEM_BASEBALL_BAT: u32 = 4;
 pub const TRAFFIC_OPTION_MEDIUM: u32 = 1;
 /// `SHOTPARTICLE_BODY` (`mafia-re/game/mission/game.h:115`).
 pub const TRAFFIC_SHOTPARTICLE_BODY: u32 = 0;
+/// `WEBF_PEDESTRIAN` (`mafia-re/game/ai/pathweb.h:49`).
+pub const TRAFFIC_WEBF_PEDESTRIAN: u16 = 0x1;
+/// `WEBF_WALK_AREA` (`mafia-re/game/ai/pathweb.h:52`).
+pub const TRAFFIC_WEBF_WALK_AREA: u16 = 0x2;
+/// `POLICEACT_KILL_CAR` (`mafia-re/game/ai/jp_ai_prislusnici.h:51`).
+pub const TRAFFIC_POLICEACT_KILL_CAR: u32 = 0;
+/// Console text ID emitted when a pedestrian reports the player to police
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1685`).
+pub const TRAFFIC_CONSOLE_POLICE_CALLED_TEXT_ID: u32 = 0x836;
+/// Console text color emitted alongside [`TRAFFIC_CONSOLE_POLICE_CALLED_TEXT_ID`]
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1685`).
+pub const TRAFFIC_CONSOLE_POLICE_CALLED_COLOR: u32 = 0xffff_0000;
+/// `VOICE_CALL_POLICE` (`mafia-re/game/actors/C_human.h:127`).
+pub const TRAFFIC_VOICE_CALL_POLICE: i32 = 0xb0;
+/// `HUMAN_VOICE_POLICE` (`mafia-re/game/actors/C_human.h:97`).
+pub const TRAFFIC_HUMAN_VOICE_POLICE: u8 = 10;
+/// `HUMAN_VOICE_TRAFFIC_MALE` (`mafia-re/game/actors/C_human.h:98`).
+pub const TRAFFIC_HUMAN_VOICE_TRAFFIC_MALE: u8 = 0x1a;
+/// `HUMAN_VOICE_TRAFFIC_FEMALE` (`mafia-re/game/actors/C_human.h:99`).
+pub const TRAFFIC_HUMAN_VOICE_TRAFFIC_FEMALE: u8 = 0x1d;
+/// `SHADOW_TYPE_HUMAN` (`mafia-re/game/mission/game.h:54`).
+pub const TRAFFIC_SHADOW_TYPE_HUMAN: u32 = 0;
+/// `SHADOW_MODEL_MAN` (`mafia-re/game/ai/C_person_traffic.cpp:45`).
+pub const TRAFFIC_SHADOW_MODEL_MAN: u32 = 2;
+/// `SHADOW_MODEL_WOMAN` (`mafia-re/game/ai/C_person_traffic.cpp:46`).
+pub const TRAFFIC_SHADOW_MODEL_WOMAN: u32 = 3;
+/// Blend speed passed to `machine->DelExtendedAnim(4.0f)` in
+/// `C_traffic_element::EndMavaniNaTaxi` (`mafia-re/game/ai/C_person_traffic.cpp:1946`).
+pub const TRAFFIC_WAVE_STOP_BLEND_SPEED: f32 = 4.0;
 /// `C_don_ocas::GetBoundPoints2D` diamond half-extent (`0.7f`,
 /// `mafia-re/game/ai/C_person_traffic.cpp:269-272`).
 pub const DON_OCAS_BOUND_HALF_EXTENT: f32 = 0.7;
@@ -972,6 +1031,9 @@ fn vec3_magnitude(v: [f32; 3]) -> f32 {
 /// `S_vector::Normalize` (`mafia-re/ls3df/I3D/I3d_math.h:239-256`).
 fn vec3_normalize(mut v: [f32; 3]) -> [f32; 3] {
     let sq = vec3_square(v);
+    if !sq.is_finite() {
+        return [0.0, 0.0, 1.0];
+    }
     if (sq - 1.0).abs() < TRAFFIC_MRG_ZERO {
         return v;
     }
@@ -992,10 +1054,14 @@ fn vec3_normalize(mut v: [f32; 3]) -> [f32; 3] {
 /// `S_vector::AngleTo` (`mafia-re/ls3df/I3D/I3d_math.cpp:802-809`).
 fn vec3_angle_to(a: [f32; 3], b: [f32; 3]) -> f32 {
     let denom = vec3_magnitude(a) * vec3_magnitude(b);
-    if denom < TRAFFIC_MRG_ZERO {
+    if !denom.is_finite() || denom < TRAFFIC_MRG_ZERO {
         return 0.0;
     }
-    (vec3_dot(a, b) / denom).clamp(-1.0, 1.0).acos()
+    let ratio = vec3_dot(a, b) / denom;
+    if !ratio.is_finite() {
+        return 0.0;
+    }
+    ratio.clamp(-1.0, 1.0).acos()
 }
 
 /// `DistToLine` (`mafia-re/game/ai/C_person_traffic.cpp:940-946`): distance of
@@ -1041,6 +1107,40 @@ pub struct TrafficPedestrian {
     /// Child frame world positions used by `C_traffic_generator::Explosion`
     /// fallback line-of-sight tests.
     pub child_world_positions: Vec<[f32; 3]>,
+    pub machine: Option<u32>,
+    pub dog_head: Option<TrafficFrameId>,
+    pub umbrella: Option<TrafficFrameId>,
+    pub keep_alive: i32,
+    pub invisible_time: i32,
+    pub node: i32,
+    pub node_width: f32,
+    pub fall_speed: f32,
+    pub no_ground_count: i32,
+    pub prev_node: i32,
+    pub alpha_dir: i32,
+    pub coll_wait: i32,
+    pub in_coll: bool,
+    pub anim_next: i32,
+    pub anim_after: i32,
+    pub anim_once: bool,
+    pub anim_after_once: bool,
+    pub ground_timer: i32,
+    pub has_neck_pose: bool,
+    pub neck_reset: bool,
+    pub wait_time: i32,
+    pub line_walk: bool,
+    pub running: bool,
+    pub turning: bool,
+    pub made_human: bool,
+    pub hit_car: Option<TrafficCarId>,
+    pub hit_wait: bool,
+    pub walk: i32,
+    pub target_human: Option<TrafficActorId>,
+    pub web_flags: u16,
+    pub voice: u8,
+    pub greet_timer: i32,
+    pub may_greet: bool,
+    pub greeted: bool,
 }
 
 impl Default for TrafficPedestrian {
@@ -1070,6 +1170,40 @@ impl Default for TrafficPedestrian {
             anim: TRAFFIC_ANIM_WALK1,
             alpha: 1.0,
             child_world_positions: Vec::new(),
+            machine: None,
+            dog_head: None,
+            umbrella: None,
+            keep_alive: 0,
+            invisible_time: 0,
+            node: -1,
+            node_width: 0.0,
+            fall_speed: -1.0,
+            no_ground_count: 0,
+            prev_node: -1,
+            alpha_dir: 0,
+            coll_wait: 0,
+            in_coll: false,
+            anim_next: 0,
+            anim_after: 0,
+            anim_once: false,
+            anim_after_once: false,
+            ground_timer: 0,
+            has_neck_pose: false,
+            neck_reset: false,
+            wait_time: 0,
+            line_walk: false,
+            running: false,
+            turning: false,
+            made_human: false,
+            hit_car: None,
+            hit_wait: false,
+            walk: 0,
+            target_human: None,
+            web_flags: TRAFFIC_WEBF_PEDESTRIAN,
+            voice: 0,
+            greet_timer: 0,
+            may_greet: false,
+            greeted: false,
         }
     }
 }
@@ -1539,25 +1673,21 @@ pub const NEW_PANIC_ENTRY: u32 = 0x4509d0;
 /// (VA 0x44e870; `mafia-re/game/ai/C_person_traffic.cpp:670-675`): the player
 /// talks to the pedestrian of `frame`.
 pub const PLAYER_PROMLUVIL_NA_TEHO_CHUJA_ENTRY: u32 = 0x44e870;
-/// `C_traffic_element::ActivateFree` entry, GAME RVA 0x56fa0 (VA 0x456fa0;
-/// mafia-re game/ai/C_person_traffic.cpp:488-492 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): activates the
-/// pedestrian a human was made of.
+/// `C_traffic_element::ActivateFree` entry (`Game.exe` VA `0x456fa0`, RVA
+/// `0x56fa0`, `mafia-re/game/ai/C_person_traffic.cpp:3135-3256`): activates a
+/// free pedestrian from its current model placement.
 pub const ACTIVATE_FREE_ENTRY: u32 = 0x456fa0;
-/// `C_traffic_element::SetNewNode` entry, GAME RVA 0x51860 (VA 0x451860;
-/// mafia-re game/ai/C_person_traffic.cpp:340-344 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): arms the next
-/// walk node once `TryGoToAssHole` has set the way.
+/// `C_traffic_element::SetNewNode` entry (`Game.exe` VA `0x451860`, RVA
+/// `0x51860`, `mafia-re/game/ai/C_person_traffic.cpp:1671-1802`): advances a
+/// pedestrian along its `way` queue or picks the next walking-web node.
 pub const SET_NEW_NODE_ENTRY: u32 = 0x451860;
-/// `C_traffic_element::EndMavaniNaTaxi` entry, GAME RVA 0x52ca0 (VA 0x452ca0;
-/// mafia-re game/ai/C_person_traffic.cpp:346-350 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): ends the
-/// waving at a taxi.
+/// `C_traffic_element::EndMavaniNaTaxi` entry (`Game.exe` VA `0x452ca0`, RVA
+/// `0x52ca0`, `mafia-re/game/ai/C_person_traffic.cpp:1943-1948`): stops the
+/// taxi-waving extended animation and clears `waving`.
 pub const END_MAVANI_NA_TAXI_ENTRY: u32 = 0x452ca0;
-/// `C_traffic_element::Deactivate` entry, GAME RVA 0x587c0 (VA 0x4587c0;
-/// mafia-re game/ai/C_person_traffic.cpp:358-362 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): takes the
-/// pedestrian out of the game.
+/// `C_traffic_element::Deactivate` entry (`Game.exe` VA `0x4587c0`, RVA
+/// `0x587c0`, `mafia-re/game/ai/C_person_traffic.cpp:3509-3547`): removes the
+/// pedestrian from the active scene, collision grid, shadows, and look-ats.
 pub const DEACTIVATE_TRAFFIC_ELEMENT_ENTRY: u32 = 0x4587c0;
 
 /// Backend boundary for `C_traffic_generator::Explosion`
@@ -1714,48 +1844,570 @@ pub fn player_promluvil_na_teho_chuja<B: TrafficTalkBackend + ?Sized>(
     Some(index)
 }
 
-/// Original `C_traffic_element::ActivateFree` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:488-492 at pin fe7e746; `STUB: GAME` VA
-/// 0x456fa0, RVA 0x56fa0): the original only logs. The human/pedestrian
-/// owners stay outside this contract, so the boundary is explicit.
-pub fn activate_free_traffic_element(
-    _first: bool,
-    _second: bool,
-) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: ACTIVATE_FREE_ENTRY,
-    })
+/// One directed edge in the pedestrian walking web (`C_web_connection`,
+/// `mafia-re/game/ai/pathweb.h:69-111`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficWebConnection {
+    pub node: u16,
+    pub flags: u16,
 }
 
-/// Original `C_traffic_element::SetNewNode` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:340-344 at pin fe7e746; `STUB: GAME` VA
-/// 0x451860, RVA 0x51860): the original only logs. The navigation and
-/// ground-collision owners stay outside this contract, so the boundary is
-/// explicit.
-pub fn set_new_node_traffic_element() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: SET_NEW_NODE_ENTRY,
-    })
+/// One node in the pedestrian walking web (`C_web_node`,
+/// `mafia-re/game/ai/pathweb.h:113-160`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficWebNode {
+    pub pos: [f32; 3],
+    pub flags: u16,
+    /// Width in centimetres in the low 16 bits (`(width & 0xffff) / 100.0`).
+    pub width: u32,
+    pub conns: Vec<TrafficWebConnection>,
 }
 
-/// Original `C_traffic_element::EndMavaniNaTaxi` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:346-350 at pin fe7e746; `STUB: GAME` VA
-/// 0x452ca0, RVA 0x52ca0): the original only logs. The animation owner stays
-/// outside this contract, so the boundary is explicit.
-pub fn end_mavani_na_taxi_element() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: END_MAVANI_NA_TAXI_ENTRY,
-    })
+/// Backend boundary for `C_traffic_element::ActivateFree`
+/// (`Game.exe` VA `0x456fa0`, RVA `0x56fa0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:3135-3256`).
+pub trait TrafficActivateFreeBackend {
+    fn frame_get_pos(&mut self, frame: TrafficFrameId) -> [f32; 3];
+    fn frame_get_dir(&mut self, frame: TrafficFrameId) -> [f32; 3];
+    fn get_near_node(&mut self, pos: [f32; 3], radius: f32, flags: u16) -> i32;
+    fn set_frame_on(&mut self, frame: TrafficFrameId, on: bool);
+    fn frame_set_pos(&mut self, frame: TrafficFrameId, pos: [f32; 3]);
+    fn frame_set_dir(&mut self, frame: TrafficFrameId, dir: [f32; 3], roll: f32);
+    fn frame_update(&mut self, frame: TrafficFrameId);
+    fn frame_get_world_pos(&mut self, frame: TrafficFrameId) -> [f32; 3];
+    fn set_frame_sector_pos(&mut self, frame: TrafficFrameId, world_pos: [f32; 3]);
+    fn frame_tick(&mut self, frame: TrafficFrameId, time_ms: u32);
+    fn add_element(&mut self) -> Option<u32>;
+    fn init_machine(&mut self, machine: u32);
+    fn set_alpha(&mut self, alpha: f32);
+    fn rnd(&mut self, limit: u32) -> u32;
+    fn neck_set_dir(&mut self, dir: [f32; 3], roll: f32);
+    fn dyn_insert_coll(&mut self);
+    fn add_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32, shadow_model: u32);
+    fn add_using_object(&mut self);
+    fn find_child_frame(&mut self, frame: TrafficFrameId, name: &str) -> Option<TrafficFrameId>;
+    fn frame_set_scale(&mut self, frame: TrafficFrameId, scale: [f32; 3]);
 }
 
-/// Original `C_traffic_element::Deactivate` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:358-362 at pin fe7e746; `STUB: GAME` VA
-/// 0x4587c0, RVA 0x587c0): the original only logs. The game/world owners stay
-/// outside this contract, so the boundary is explicit.
-pub fn deactivate_traffic_element() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: DEACTIVATE_TRAFFIC_ELEMENT_ENTRY,
-    })
+/// `C_traffic_element::ActivateFree(bool both_nets, bool look_ahead)`
+/// (`Game.exe` VA `0x456fa0`, RVA `0x56fa0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:3135-3256`):
+/// activates a free pedestrian from its current model placement, finding the
+/// nearest walking-web node (5 m ahead when `look_ahead` is true), picking
+/// `prev_node` as the connected neighbor minimizing the angle to `pos - node`,
+/// positioning/updating the frame and scene sector, attaching the animation
+/// machine, initializing walk/energy/voice/collision/shadow/using-object
+/// state, incrementing `generator->num_active` if owned by a generator, and
+/// resetting the `"neck"` child frame scale to `(1, 1, 1)`.
+pub fn activate_free_traffic_element<B: TrafficActivateFreeBackend + ?Sized>(
+    element: &mut TrafficPedestrian,
+    both_nets: bool,
+    look_ahead: bool,
+    web_nodes: &[TrafficWebNode],
+    generator_num_active: Option<&mut i32>,
+    backend: &mut B,
+) -> bool {
+    let Some(frame) = element.frame else {
+        return false;
+    };
+    if both_nets {
+        element.web_flags = TRAFFIC_WEBF_PEDESTRIAN | TRAFFIC_WEBF_WALK_AREA;
+    }
+    element.pos = backend.frame_get_pos(frame);
+    let mut dir = backend.frame_get_dir(frame);
+    dir[1] = 0.0;
+    element.dir = vec3_normalize(dir);
+
+    let query_pos = if look_ahead {
+        vec3_add(element.pos, vec3_scale(element.dir, 5.0))
+    } else {
+        element.pos
+    };
+    let near = backend.get_near_node(query_pos, -1.0, element.web_flags);
+    element.node = near;
+    if near < 0 {
+        return false;
+    }
+    let Some(node) = web_nodes.get(near as usize) else {
+        return false;
+    };
+    if node.conns.is_empty() {
+        return false;
+    }
+
+    element.dog_head = None;
+    element.umbrella = None;
+    element.waving = false;
+    element.prev_node = -1;
+
+    let mut best = 10.0_f32;
+    let from = node.pos;
+    let me = vec3_sub(element.pos, from);
+    for conn in node.conns.iter().rev() {
+        let Some(other) = web_nodes.get(usize::from(conn.node)) else {
+            continue;
+        };
+        let to = vec3_sub(other.pos, from);
+        let angle = vec3_angle_to(to, me);
+        if angle < best {
+            best = angle;
+            element.prev_node = i32::from(conn.node);
+        }
+    }
+    if element.prev_node == -1 {
+        element.prev_node = i32::from(node.conns[0].node);
+    }
+
+    element.node_width = f32::from((node.width & 0xffff) as u16) / 100.0;
+    element.target = node.pos;
+    element.active = true;
+    element.keep_alive = 2;
+
+    backend.set_frame_on(frame, true);
+    backend.frame_set_pos(frame, element.pos);
+    backend.frame_set_dir(frame, element.dir, 0.0);
+    backend.frame_update(frame);
+    let world_pos = backend.frame_get_world_pos(frame);
+    element.frame_world_pos = world_pos;
+    backend.set_frame_sector_pos(frame, world_pos);
+    backend.frame_tick(frame, 1);
+
+    element.machine = backend.add_element();
+    if let Some(machine) = element.machine {
+        backend.init_machine(machine);
+    }
+
+    element.ground_timer = 0;
+    element.running = false;
+    element.anim_next = TRAFFIC_ANIM_WALK1;
+    element.anim = 0;
+    element.anim_after = 0;
+    element.anim_once = false;
+    element.anim_after_once = true;
+    element.num_way = -1;
+    element.detour = false;
+    element.fall_speed = -1.0;
+    element.no_ground_count = 0;
+    element.alpha = 1.0;
+    backend.set_alpha(1.0);
+    element.alpha_dir = 0;
+    element.energy = backend.rnd(20).saturating_add(60) as f32;
+    element.dead = false;
+    element.look_at = None;
+    element.neck_reset = false;
+    if element.has_neck_pose {
+        backend.neck_set_dir([0.0, 0.0, 1.0], 0.0);
+    }
+    element.wait_time = 0;
+    element.line_walk = false;
+    element.turning = false;
+    element.fleeing = false;
+    element.car = None;
+    element.target_human = None;
+    element.invisible_time = 0;
+    element.made_human = false;
+    let walk_limit = if is_police_kind(element.model_type[2]) {
+        2
+    } else {
+        5
+    };
+    element.walk = backend.rnd(walk_limit) as i32;
+    backend.dyn_insert_coll();
+    element.in_coll = true;
+    element.coll_wait = 0;
+    element.hit_car = None;
+    element.hit_wait = false;
+
+    if !is_police_kind(element.model_type[2]) {
+        let base_voice = if element.model_type[0] == 1 {
+            TRAFFIC_HUMAN_VOICE_TRAFFIC_FEMALE
+        } else {
+            TRAFFIC_HUMAN_VOICE_TRAFFIC_MALE
+        };
+        element.voice = (backend.rnd(3) as u8).wrapping_add(base_voice);
+        element.may_greet = true;
+    } else {
+        element.voice = (backend.rnd(2) as u8).wrapping_add(TRAFFIC_HUMAN_VOICE_POLICE);
+        element.may_greet = false;
+    }
+    element.greet_timer = 0;
+    element.greeted = false;
+
+    let shadow_model = if element.model_type[0] == 1 {
+        TRAFFIC_SHADOW_MODEL_WOMAN
+    } else {
+        TRAFFIC_SHADOW_MODEL_MAN
+    };
+    backend.add_frame_for_shadow(frame, TRAFFIC_SHADOW_TYPE_HUMAN, shadow_model);
+    backend.add_using_object();
+
+    if element.has_generator {
+        if let Some(num_active) = generator_num_active {
+            *num_active = num_active.wrapping_add(1);
+        }
+    }
+
+    if let Some(neck_frame) = backend.find_child_frame(frame, "neck") {
+        backend.frame_set_scale(neck_frame, [1.0, 1.0, 1.0]);
+        backend.frame_update(neck_frame);
+    }
+    true
+}
+
+/// Scream parameters forwarded to `C_traffic_generator::ElementNewScream`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1686-1687`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficScreamCall {
+    pub voice_type: u8,
+    pub voice_id: i32,
+    pub pos: [f32; 3],
+    pub near_range: f32,
+    pub far_range: f32,
+    pub mid: f32,
+    pub mid_vol: f32,
+}
+
+/// Backend boundary for `C_traffic_element::SetNewNode`
+/// (`Game.exe` VA `0x451860`, RVA `0x51860`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:1671-1802`).
+pub trait TrafficSetNewNodeBackend {
+    fn dalsi_chalpi_do_partie(
+        &mut self,
+        target_human: TrafficActorId,
+        action: u32,
+        range: f32,
+    ) -> bool;
+    fn is_player(&mut self, actor: TrafficActorId) -> bool;
+    fn console_add_text_by_id(&mut self, text_id: u32, color: u32);
+    fn element_new_scream(&mut self, call: TrafficScreamCall);
+    fn create_model_frame(&mut self) -> TrafficFrameId;
+    fn set_alpha(&mut self, alpha: f32);
+    fn del_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32);
+    fn duplicate_frame(&mut self, dst: TrafficFrameId, src: TrafficFrameId);
+    fn add_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32, shadow_model: u32);
+    fn link_frame_to_parent_of(&mut self, model: TrafficFrameId, src_frame: TrafficFrameId);
+    fn chod_do_rici(&mut self, model: TrafficFrameId, car: TrafficCarId);
+    fn deactivate(&mut self);
+    fn get_near_node(&mut self, pos: [f32; 3], radius: f32, flags: u16) -> i32;
+    fn rnd(&mut self, limit: u32) -> u32;
+    /// Uniform random float in `[0.0, 1.0]` matching Mafia's 0-arg `rnd()`.
+    fn rnd_unit(&mut self) -> f32;
+}
+
+/// `C_traffic_element::SetNewNode()` (`Game.exe` VA `0x451860`, RVA `0x51860`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:1671-1802`):
+/// advances along `way` while `num_way > -1` (handling completion for
+/// `target_human` police reporting, `car` boarding via `C_traffic_car::ChodDoRici`,
+/// `detour` return to `node`, or nearest web node re-attachment), otherwise
+/// chooses the next walking-web node (turning most away from `last_panic` when
+/// `fleeing`, or picking a random non-backtracking eligible connection, falling
+/// back to reversing `prev_node`/`node`), applies the random lateral offset
+/// `side * rnd() * node_width * 0.9`, and narrows `web_flags` to
+/// `WEBF_PEDESTRIAN` upon entering a pedestrian-net node.
+pub fn set_new_node_traffic_element<B: TrafficSetNewNodeBackend + ?Sized>(
+    element: &mut TrafficPedestrian,
+    last_panic: [f32; 3],
+    web_nodes: &[TrafficWebNode],
+    backend: &mut B,
+) -> bool {
+    if element.num_way > -1 {
+        element.num_way -= 1;
+        if element.num_way < 0 {
+            if let Some(target_human) = element.target_human {
+                element.running = false;
+                element.wait_time = 3000;
+                if backend.dalsi_chalpi_do_partie(target_human, TRAFFIC_POLICEACT_KILL_CAR, 200.0) {
+                    if backend.is_player(target_human) {
+                        backend.console_add_text_by_id(
+                            TRAFFIC_CONSOLE_POLICE_CALLED_TEXT_ID,
+                            TRAFFIC_CONSOLE_POLICE_CALLED_COLOR,
+                        );
+                    }
+                    let voice_id = (backend.rnd(3) as i32).wrapping_add(TRAFFIC_VOICE_CALL_POLICE);
+                    backend.element_new_scream(TrafficScreamCall {
+                        voice_type: element.voice,
+                        voice_id,
+                        pos: element.pos,
+                        near_range: 1.0,
+                        far_range: 30.0,
+                        mid: 0.4,
+                        mid_vol: 0.5,
+                    });
+                }
+                element.target_human = None;
+                return true;
+            }
+            if let Some(car) = element.car {
+                let model = backend.create_model_frame();
+                backend.set_alpha(1.0);
+                if let Some(frame) = element.frame {
+                    backend.del_frame_for_shadow(frame, TRAFFIC_SHADOW_TYPE_HUMAN);
+                    backend.duplicate_frame(model, frame);
+                    let shadow_model = if element.model_type[0] == 1 {
+                        TRAFFIC_SHADOW_MODEL_WOMAN
+                    } else {
+                        TRAFFIC_SHADOW_MODEL_MAN
+                    };
+                    backend.add_frame_for_shadow(frame, TRAFFIC_SHADOW_TYPE_HUMAN, shadow_model);
+                    backend.link_frame_to_parent_of(model, frame);
+                }
+                backend.chod_do_rici(model, car);
+                element.car = None;
+                backend.deactivate();
+                return true;
+            }
+            if element.detour {
+                if let Ok(node_idx) = usize::try_from(element.node) {
+                    if let Some(node) = web_nodes.get(node_idx) {
+                        element.target = node.pos;
+                        element.node_width = f32::from((node.width & 0xffff) as u16) / 100.0;
+                    }
+                }
+                return true;
+            }
+            let near = backend.get_near_node(element.pos, -1.0, element.web_flags);
+            if near != -1 {
+                if let Ok(node_idx) = usize::try_from(near) {
+                    if let Some(node) = web_nodes.get(node_idx) {
+                        element.node = near;
+                        element.target = node.pos;
+                        element.node_width = f32::from((node.width & 0xffff) as u16) / 100.0;
+                        return true;
+                    }
+                }
+            }
+        } else if let Some(&way_point) = element.way.get(element.num_way as usize) {
+            element.target = way_point;
+        }
+        return true;
+    }
+
+    let Ok(cur_idx) = usize::try_from(element.node) else {
+        return false;
+    };
+    let Some(cur_node) = web_nodes.get(cur_idx) else {
+        return false;
+    };
+
+    if element.fleeing {
+        let away = vec3_sub(element.pos, last_panic);
+        let mut best = 10.0_f32;
+        for conn in cur_node.conns.iter().rev() {
+            if (element.web_flags & conn.flags) != 0 {
+                let Some(dest) = web_nodes.get(usize::from(conn.node)) else {
+                    continue;
+                };
+                let angle = vec3_angle_to(vec3_sub(dest.pos, element.pos), away);
+                if angle < best {
+                    best = angle;
+                    element.prev_node = element.node;
+                    element.node = i32::from(conn.node);
+                    element.target = dest.pos;
+                }
+            }
+        }
+        if best > 5.0 {
+            std::mem::swap(&mut element.prev_node, &mut element.node);
+            let Ok(back_idx) = usize::try_from(element.node) else {
+                return false;
+            };
+            let Some(back_node) = web_nodes.get(back_idx) else {
+                return false;
+            };
+            element.target = back_node.pos;
+        }
+    } else {
+        let mut cnt = 0usize;
+        for conn in cur_node.conns.iter().rev() {
+            if (element.web_flags & conn.flags) != 0
+                && i32::from(conn.node) != element.prev_node
+                && usize::from(conn.node) < web_nodes.len()
+            {
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let mut r = (backend.rnd(cnt as u32) as usize) % cnt;
+            for conn in cur_node.conns.iter().rev() {
+                if (element.web_flags & conn.flags) != 0
+                    && i32::from(conn.node) != element.prev_node
+                    && usize::from(conn.node) < web_nodes.len()
+                {
+                    if r == 0 {
+                        element.prev_node = element.node;
+                        element.node = i32::from(conn.node);
+                        element.target = web_nodes[usize::from(conn.node)].pos;
+                        break;
+                    }
+                    r -= 1;
+                }
+            }
+        } else {
+            std::mem::swap(&mut element.prev_node, &mut element.node);
+            let Ok(back_idx) = usize::try_from(element.node) else {
+                return false;
+            };
+            let Some(back_node) = web_nodes.get(back_idx) else {
+                return false;
+            };
+            element.target = back_node.pos;
+        }
+    }
+
+    let Some(dest_node) = usize::try_from(element.node)
+        .ok()
+        .and_then(|idx| web_nodes.get(idx))
+    else {
+        return false;
+    };
+    let Some(prev_node) = usize::try_from(element.prev_node)
+        .ok()
+        .and_then(|idx| web_nodes.get(idx))
+    else {
+        return false;
+    };
+    let d = vec3_sub(dest_node.pos, prev_node.pos);
+    let side = vec3_normalize([-d[2], 0.0, d[0]]);
+    element.node_width = f32::from((dest_node.width & 0xffff) as u16) / 100.0;
+    let unit = backend.rnd_unit();
+    let lateral = if unit.is_finite() {
+        unit * element.node_width * 0.9
+    } else {
+        0.0
+    };
+    element.target = vec3_add(element.target, vec3_scale(side, lateral));
+    if (dest_node.flags & TRAFFIC_WEBF_PEDESTRIAN) != 0 {
+        element.web_flags = TRAFFIC_WEBF_PEDESTRIAN;
+    }
+    true
+}
+
+/// Backend boundary for `C_traffic_element::EndMavaniNaTaxi`
+/// (`Game.exe` VA `0x452ca0`, RVA `0x52ca0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:1943-1948`).
+pub trait TrafficEndWavingBackend {
+    fn get_ext_id(&mut self, machine: u32) -> Option<u32>;
+    fn del_extended_anim(&mut self, machine: u32, blend_speed: f32);
+}
+
+/// `C_traffic_element::EndMavaniNaTaxi()` (`Game.exe` VA `0x452ca0`, RVA
+/// `0x52ca0`, `mafia-re/game/ai/C_person_traffic.cpp:1943-1948`):
+/// if the pedestrian's animation machine currently plays `WAVE_ANIM_ID`
+/// (`0xdca9`), removes the extended animation with blend speed `4.0`, and
+/// unconditionally clears `waving`. Returns `true` when the extended animation
+/// was removed.
+pub fn end_mavani_na_taxi_element<B: TrafficEndWavingBackend + ?Sized>(
+    element: &mut TrafficPedestrian,
+    backend: &mut B,
+) -> bool {
+    let mut removed = false;
+    if let Some(machine) = element.machine {
+        if backend.get_ext_id(machine) == Some(TRAFFIC_WAVE_ANIM_ID) {
+            backend.del_extended_anim(machine, TRAFFIC_WAVE_STOP_BLEND_SPEED);
+            removed = true;
+        }
+    }
+    element.waving = false;
+    removed
+}
+
+/// Backend boundary for `C_traffic_element::Deactivate`
+/// (`Game.exe` VA `0x4587c0`, RVA `0x587c0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:3509-3547`).
+pub trait TrafficDeactivateBackend {
+    fn stop_animation(&mut self, frame: TrafficFrameId, stage: u32);
+    fn set_frame_on(&mut self, frame: TrafficFrameId, on: bool);
+    fn stop_anims(&mut self, machine: u32);
+    fn del_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32);
+    fn del_element(&mut self, element_index: usize);
+    fn dyn_erase_coll(&mut self, element_index: usize);
+    fn del_using_object(&mut self, element_index: usize);
+    fn find_child_frame(&mut self, frame: TrafficFrameId, name: &str) -> Option<TrafficFrameId>;
+    fn release_frame(&mut self, frame: TrafficFrameId);
+    fn destroy_model(&mut self, element_index: usize, frame: Option<TrafficFrameId>);
+    fn delete_free_element(&mut self, element_index: usize);
+}
+
+/// Outcome of [`deactivate_traffic_element`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficDeactivateOutcome {
+    pub stopped_machine: bool,
+    pub cleared_look_ats: usize,
+    pub released_dog_head: bool,
+    pub released_umbrella: bool,
+    pub decremented_generator: bool,
+    pub destroyed_free_element: bool,
+}
+
+/// `C_traffic_element::Deactivate()` (`Game.exe` VA `0x4587c0`, RVA `0x587c0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:3509-3547`):
+/// marks `elements[element_index]` inactive, stops frame animation and turns
+/// the frame off, stops and detaches `machine`, removes shadow, generator list
+/// membership, dynamic collision, and using-object registration, clears any
+/// other pedestrian's `look_at` referencing this element's `"neck"` child
+/// frame (reverse scan), releases `dog_head` and `umbrella`, and either
+/// decrements `generator->num_active` or destroys and deletes a free element.
+pub fn deactivate_traffic_element<B: TrafficDeactivateBackend + ?Sized>(
+    element_index: usize,
+    elements: &mut [TrafficPedestrian],
+    generator_num_active: Option<&mut i32>,
+    backend: &mut B,
+) -> Option<TrafficDeactivateOutcome> {
+    if element_index >= elements.len() {
+        return None;
+    }
+
+    let mut outcome = TrafficDeactivateOutcome::default();
+    let frame = elements[element_index].frame;
+    elements[element_index].active = false;
+    if let Some(frame) = frame {
+        backend.stop_animation(frame, 0);
+        backend.set_frame_on(frame, false);
+    }
+    if let Some(machine) = elements[element_index].machine.take() {
+        backend.stop_anims(machine);
+        outcome.stopped_machine = true;
+    }
+    if let Some(frame) = frame {
+        backend.del_frame_for_shadow(frame, TRAFFIC_SHADOW_TYPE_HUMAN);
+    }
+    backend.del_element(element_index);
+    backend.dyn_erase_coll(element_index);
+    elements[element_index].in_coll = false;
+    backend.del_using_object(element_index);
+
+    let neck_frame = frame.and_then(|f| backend.find_child_frame(f, "neck"));
+    if let Some(neck) = neck_frame {
+        for idx in (0..elements.len()).rev() {
+            if idx != element_index && elements[idx].look_at == Some(neck) {
+                elements[idx].look_at = None;
+                outcome.cleared_look_ats += 1;
+            }
+        }
+    }
+
+    if let Some(dog_head) = elements[element_index].dog_head.take() {
+        backend.release_frame(dog_head);
+        outcome.released_dog_head = true;
+    }
+    if let Some(umbrella) = elements[element_index].umbrella.take() {
+        backend.release_frame(umbrella);
+        outcome.released_umbrella = true;
+    }
+
+    if elements[element_index].has_generator {
+        if let Some(num_active) = generator_num_active {
+            *num_active = num_active.wrapping_sub(1);
+            outcome.decremented_generator = true;
+        }
+    } else {
+        backend.destroy_model(element_index, elements[element_index].frame);
+        elements[element_index].frame = None;
+        backend.delete_free_element(element_index);
+        outcome.destroyed_free_element = true;
+    }
+
+    Some(outcome)
 }
 
 /// `C_don_ocas::Hit` entry, GAME RVA 0x4ccf0 (VA 0x44ccf0;
@@ -2622,46 +3274,927 @@ mod tests {
     }
 
     #[test]
-    fn rva_56fa0_activate_free_reports_unsupported() {
-        // C_traffic_element::ActivateFree GAME RVA 0x56fa0 (VA 0x456fa0).
+    fn rva_1a8470_game_set_traffic_visible_updates_peds_cars_and_railway() {
+        use crate::railway_actor::RailwayGlobalState;
+        use crate::traffic_car_actor::{TrafficCarStatics, TrafficListSlot, TrafficScipniBackend};
+
+        assert_eq!(GAME_SET_TRAFFIC_VISIBLE_ENTRY, 0x5a8470);
+
+        #[derive(Default)]
+        struct PedLog {
+            set_on: Vec<(usize, bool)>,
+            fail: bool,
+        }
+        impl TrafficElementBackend for PedLog {
+            fn set_frame_on(&mut self, index: usize, visible: bool) -> Result<(), String> {
+                if self.fail {
+                    return Err("ped frame failed".into());
+                }
+                self.set_on.push((index, visible));
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct CarLog {
+            night: bool,
+            lights: Vec<(u32, bool)>,
+            colls: Vec<(u32, bool, bool)>,
+            frames: Vec<(u32, bool)>,
+            updates: Vec<(u32, u32)>,
+        }
+        impl TrafficScipniBackend for CarLog {
+            fn is_night_mission(&self) -> bool {
+                self.night
+            }
+            fn get_upper_coll_on(&self, _car: u32) -> bool {
+                true
+            }
+            fn set_main_lights(&mut self, car: u32, on: bool) {
+                self.lights.push((car, on));
+            }
+            fn set_dynamic_colls_on(&mut self, car: u32, lower: bool, upper: bool) {
+                self.colls.push((car, lower, upper));
+            }
+            fn set_frame_on(&mut self, frame: u32, on: bool) {
+                self.frames.push((frame, on));
+            }
+            fn update_frame(&mut self, _frame: u32) {}
+            fn update_car(&mut self, car: u32, time_ms: u32) {
+                self.updates.push((car, time_ms));
+            }
+        }
+
+        let mut ped_tick = TrafficTickState::default();
+        let ped_elems = [
+            TrafficElementMarker {
+                active: true,
+                dead: false,
+                fleeing: false,
+                waving: false,
+                has_frame: true,
+                car: None,
+                pos_x: 0.0,
+                pos_z: 0.0,
+                dist: 0.0,
+            },
+            TrafficElementMarker {
+                active: false,
+                dead: false,
+                fleeing: false,
+                waving: false,
+                has_frame: true,
+                car: None,
+                pos_x: 0.0,
+                pos_z: 0.0,
+                dist: 0.0,
+            },
+        ];
+        let mut ped_log = PedLog::default();
+        let mut car_statics = TrafficCarStatics::default();
+        car_statics
+            .v_elems
+            .push(TrafficListSlot { frame: 10, car: 1 });
+        car_statics
+            .v_elems
+            .push(TrafficListSlot { frame: 20, car: 2 });
+        let mut car_log = CarLog {
+            night: true,
+            ..Default::default()
+        };
+        let mut railway = RailwayGlobalState::new();
+        railway.salina_v_kine = true;
+
+        // visible = true -> pedestrians on, scipni(false) shows cars, salina_v_kine = false.
+        let outcome = game_set_traffic_visible(
+            true,
+            &mut ped_tick,
+            &ped_elems,
+            &mut ped_log,
+            &mut car_statics,
+            &mut car_log,
+            &mut railway,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            GameSetTrafficVisibleOutcome {
+                pedestrians_changed: true,
+                updated_cars: 2,
+                salina_v_kine: false,
+            }
+        );
+        assert!(ped_tick.all_visible());
+        assert!(!car_statics.scipni_vcil);
+        assert!(!railway.salina_v_kine);
+        assert_eq!(ped_log.set_on, vec![(0, true)]);
+        assert_eq!(car_log.lights, vec![(2, true), (1, true)]);
+        assert_eq!(car_log.frames, vec![(20, true), (10, true)]);
+
+        // Calling visible = true again: SetVisible is a no-op, but Scipni and salina_v_kine still run.
+        ped_log.set_on.clear();
+        car_log.frames.clear();
+        let repeat = game_set_traffic_visible(
+            true,
+            &mut ped_tick,
+            &ped_elems,
+            &mut ped_log,
+            &mut car_statics,
+            &mut car_log,
+            &mut railway,
+        )
+        .unwrap();
+        assert!(!repeat.pedestrians_changed);
+        assert_eq!(repeat.updated_cars, 2);
+        assert!(!repeat.salina_v_kine);
+        assert!(ped_log.set_on.is_empty());
+        assert_eq!(car_log.frames, vec![(20, true), (10, true)]);
+
+        // visible = false -> pedestrians off, scipni(true) hides cars (night turns lights off), salina_v_kine = true.
+        ped_log.set_on.clear();
+        car_log.lights.clear();
+        car_log.frames.clear();
+        let hidden = game_set_traffic_visible(
+            false,
+            &mut ped_tick,
+            &ped_elems,
+            &mut ped_log,
+            &mut car_statics,
+            &mut car_log,
+            &mut railway,
+        )
+        .unwrap();
+        assert_eq!(
+            hidden,
+            GameSetTrafficVisibleOutcome {
+                pedestrians_changed: true,
+                updated_cars: 2,
+                salina_v_kine: true,
+            }
+        );
+        assert!(!ped_tick.all_visible());
+        assert!(car_statics.scipni_vcil);
+        assert!(railway.salina_v_kine);
+        assert_eq!(ped_log.set_on, vec![(0, false)]);
+        assert_eq!(car_log.lights, vec![(2, false), (1, false)]);
+        assert_eq!(car_log.frames, vec![(20, false), (10, false)]);
+
+        // Backend error during SetVisible propagates before Scipni or railway store.
+        ped_log.fail = true;
+        car_log.frames.clear();
+        assert!(game_set_traffic_visible(
+            true,
+            &mut ped_tick,
+            &ped_elems,
+            &mut ped_log,
+            &mut car_statics,
+            &mut car_log,
+            &mut railway,
+        )
+        .is_err());
+        assert!(car_log.frames.is_empty());
+        assert!(railway.salina_v_kine);
+    }
+
+    #[test]
+    fn rva_56fa0_activate_free_places_pedestrian_and_handles_guards() {
         assert_eq!(ACTIVATE_FREE_ENTRY, 0x456fa0);
+
+        struct ActivateStub {
+            pos: [f32; 3],
+            dir: [f32; 3],
+            world_pos: [f32; 3],
+            near_node: i32,
+            near_queries: Vec<([f32; 3], f32, u16)>,
+            machine: Option<u32>,
+            neck_frame: Option<TrafficFrameId>,
+            rolls: std::collections::VecDeque<u32>,
+            events: Vec<String>,
+        }
+        impl ActivateStub {
+            fn new() -> Self {
+                Self {
+                    pos: [10.0, 2.0, 0.0],
+                    dir: [0.0, 5.0, 2.0],
+                    world_pos: [10.0, 2.0, 0.0],
+                    near_node: 0,
+                    near_queries: Vec::new(),
+                    machine: Some(77),
+                    neck_frame: Some(501),
+                    rolls: [7, 3, 2].into_iter().collect(),
+                    events: Vec::new(),
+                }
+            }
+        }
+        impl TrafficActivateFreeBackend for ActivateStub {
+            fn frame_get_pos(&mut self, _: TrafficFrameId) -> [f32; 3] {
+                self.pos
+            }
+            fn frame_get_dir(&mut self, _: TrafficFrameId) -> [f32; 3] {
+                self.dir
+            }
+            fn get_near_node(&mut self, pos: [f32; 3], radius: f32, flags: u16) -> i32 {
+                self.near_queries.push((pos, radius, flags));
+                self.near_node
+            }
+            fn set_frame_on(&mut self, frame: TrafficFrameId, on: bool) {
+                self.events.push(format!("set_on:{frame}:{on}"));
+            }
+            fn frame_set_pos(&mut self, frame: TrafficFrameId, _: [f32; 3]) {
+                self.events.push(format!("set_pos:{frame}"));
+            }
+            fn frame_set_dir(&mut self, frame: TrafficFrameId, _: [f32; 3], roll: f32) {
+                assert_eq!(roll, 0.0);
+                self.events.push(format!("set_dir:{frame}"));
+            }
+            fn frame_update(&mut self, frame: TrafficFrameId) {
+                self.events.push(format!("update:{frame}"));
+            }
+            fn frame_get_world_pos(&mut self, _: TrafficFrameId) -> [f32; 3] {
+                self.world_pos
+            }
+            fn set_frame_sector_pos(&mut self, frame: TrafficFrameId, _: [f32; 3]) {
+                self.events.push(format!("sector:{frame}"));
+            }
+            fn frame_tick(&mut self, frame: TrafficFrameId, time_ms: u32) {
+                self.events.push(format!("tick:{frame}:{time_ms}"));
+            }
+            fn add_element(&mut self) -> Option<u32> {
+                self.events.push("add_element".into());
+                self.machine
+            }
+            fn init_machine(&mut self, machine: u32) {
+                self.events.push(format!("init_machine:{machine}"));
+            }
+            fn set_alpha(&mut self, alpha: f32) {
+                self.events.push(format!("alpha:{alpha}"));
+            }
+            fn rnd(&mut self, limit: u32) -> u32 {
+                self.events.push(format!("rnd:{limit}"));
+                self.rolls.pop_front().unwrap_or(0)
+            }
+            fn neck_set_dir(&mut self, dir: [f32; 3], roll: f32) {
+                assert_eq!(dir, [0.0, 0.0, 1.0]);
+                assert_eq!(roll, 0.0);
+                self.events.push("neck_dir".into());
+            }
+            fn dyn_insert_coll(&mut self) {
+                self.events.push("dyn_insert".into());
+            }
+            fn add_frame_for_shadow(
+                &mut self,
+                frame: TrafficFrameId,
+                shadow_type: u32,
+                shadow_model: u32,
+            ) {
+                self.events
+                    .push(format!("shadow:{frame}:{shadow_type}:{shadow_model}"));
+            }
+            fn add_using_object(&mut self) {
+                self.events.push("using_add".into());
+            }
+            fn find_child_frame(
+                &mut self,
+                _: TrafficFrameId,
+                name: &str,
+            ) -> Option<TrafficFrameId> {
+                assert_eq!(name, "neck");
+                self.neck_frame
+            }
+            fn frame_set_scale(&mut self, frame: TrafficFrameId, scale: [f32; 3]) {
+                assert_eq!(scale, [1.0, 1.0, 1.0]);
+                self.events.push(format!("scale:{frame}"));
+            }
+        }
+
+        let nodes = vec![
+            TrafficWebNode {
+                pos: [10.0, 2.0, 5.0],
+                flags: TRAFFIC_WEBF_PEDESTRIAN,
+                width: 0x0002_0096, // low 16 bits = 150 cm = 1.5 m
+                conns: vec![
+                    TrafficWebConnection {
+                        node: 1,
+                        flags: TRAFFIC_WEBF_PEDESTRIAN,
+                    },
+                    TrafficWebConnection {
+                        node: 2,
+                        flags: TRAFFIC_WEBF_PEDESTRIAN,
+                    },
+                ],
+            },
+            TrafficWebNode {
+                pos: [10.0, 2.0, 0.0], // exact direction of me = pos - node[0] = (0,0,-5)
+                flags: TRAFFIC_WEBF_PEDESTRIAN,
+                width: 100,
+                conns: vec![],
+            },
+            TrafficWebNode {
+                pos: [10.0, 2.0, 10.0], // opposite direction
+                flags: TRAFFIC_WEBF_PEDESTRIAN,
+                width: 100,
+                conns: vec![],
+            },
+        ];
+
+        // 1. No frame -> false immediately.
+        let mut ped = TrafficPedestrian::default();
+        let mut stub = ActivateStub::new();
+        assert!(!activate_free_traffic_element(
+            &mut ped, true, true, &nodes, None, &mut stub
+        ));
+        assert!(stub.events.is_empty());
+
+        // 2. GetNearNode returns -1 -> false.
+        ped.frame = Some(42);
+        stub.near_node = -1;
+        assert!(!activate_free_traffic_element(
+            &mut ped, true, true, &nodes, None, &mut stub
+        ));
         assert_eq!(
-            activate_free_traffic_element(true, false),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x456fa0 })
+            ped.web_flags,
+            TRAFFIC_WEBF_PEDESTRIAN | TRAFFIC_WEBF_WALK_AREA
         );
-        assert_eq!(
-            activate_free_traffic_element(false, false),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x456fa0 })
-        );
+        assert_eq!(stub.near_queries.len(), 1);
+        assert_eq!(stub.near_queries[0].0, [10.0, 2.0, 5.0]); // pos + dir*5
+        assert_eq!(stub.near_queries[0].1, -1.0);
+
+        // 3. Node with 0 connections -> false.
+        stub.near_node = 1;
+        assert!(!activate_free_traffic_element(
+            &mut ped, false, false, &nodes, None, &mut stub
+        ));
+
+        // 4. Full civilian woman activation with generator and neck pose + neck child.
+        let mut ped = TrafficPedestrian {
+            frame: Some(42),
+            has_generator: true,
+            has_neck_pose: true,
+            model_type: [1, 0, 0], // woman civilian
+            dog_head: Some(99),
+            umbrella: Some(88),
+            waving: true,
+            dead: true,
+            fleeing: true,
+            car: Some(12),
+            target_human: Some(33),
+            hit_car: Some(44),
+            hit_wait: true,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = ActivateStub::new();
+        let mut gen_active = 4;
+        assert!(activate_free_traffic_element(
+            &mut ped,
+            true,
+            true,
+            &nodes,
+            Some(&mut gen_active),
+            &mut stub
+        ));
+        assert!(ped.active);
+        assert_eq!(ped.keep_alive, 2);
+        assert_eq!(ped.dir, [0.0, 0.0, 1.0]);
+        assert_eq!(ped.node, 0);
+        assert_eq!(ped.prev_node, 1);
+        assert!((ped.node_width - 1.5).abs() < 1e-6);
+        assert_eq!(ped.target, [10.0, 2.0, 5.0]);
+        assert_eq!(ped.dog_head, None);
+        assert_eq!(ped.umbrella, None);
+        assert!(!ped.waving);
+        assert_eq!(ped.machine, Some(77));
+        assert_eq!(ped.anim_next, TRAFFIC_ANIM_WALK1);
+        assert_eq!(ped.anim, 0);
+        assert_eq!(ped.anim_after, 0);
+        assert!(!ped.anim_once);
+        assert!(ped.anim_after_once);
+        assert_eq!(ped.num_way, -1);
+        assert!(!ped.detour);
+        assert_eq!(ped.fall_speed, -1.0);
+        assert_eq!(ped.alpha, 1.0);
+        assert_eq!(ped.energy, 67.0); // 7 + 60
+        assert!(!ped.dead);
+        assert!(!ped.fleeing);
+        assert_eq!(ped.car, None);
+        assert_eq!(ped.target_human, None);
+        assert_eq!(ped.walk, 3);
+        assert!(ped.in_coll);
+        assert_eq!(ped.hit_car, None);
+        assert!(!ped.hit_wait);
+        assert_eq!(ped.voice, TRAFFIC_HUMAN_VOICE_TRAFFIC_FEMALE + 2);
+        assert!(ped.may_greet);
+        assert!(!ped.greeted);
+        assert_eq!(gen_active, 5);
+        assert!(stub.events.contains(&"shadow:42:0:3".to_string())); // WOMAN
+        assert!(stub.events.contains(&"neck_dir".to_string()));
+        assert!(stub.events.contains(&"scale:501".to_string()));
+        assert!(stub.events.contains(&"update:501".to_string()));
+
+        // 5. Police kind uses walk limit 2, police voice, may_greet = false, man shadow, no neck pose.
+        let mut police = TrafficPedestrian {
+            frame: Some(55),
+            has_generator: false,
+            has_neck_pose: false,
+            model_type: [0, 0, TRAFFIC_KIND_POLICE_B],
+            web_flags: TRAFFIC_WEBF_PEDESTRIAN,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = ActivateStub::new();
+        stub.rolls = [0, 1, 1].into_iter().collect();
+        stub.neck_frame = None;
+        let mut gen_active = 10;
+        assert!(activate_free_traffic_element(
+            &mut police,
+            false,
+            false,
+            &nodes,
+            Some(&mut gen_active),
+            &mut stub
+        ));
+        assert_eq!(police.web_flags, TRAFFIC_WEBF_PEDESTRIAN);
+        assert_eq!(police.walk, 1);
+        assert_eq!(police.voice, TRAFFIC_HUMAN_VOICE_POLICE + 1);
+        assert!(!police.may_greet);
+        assert_eq!(gen_active, 10); // not incremented when !has_generator
+        assert!(stub.events.contains(&"rnd:2".to_string()));
+        assert!(stub.events.contains(&"shadow:55:0:2".to_string())); // MAN
+        assert!(!stub.events.contains(&"neck_dir".to_string()));
     }
 
     #[test]
-    fn rva_51860_set_new_node_reports_unsupported() {
-        // C_traffic_element::SetNewNode GAME RVA 0x51860 (VA 0x451860).
+    fn rva_51860_set_new_node_covers_way_queue_fleeing_random_and_backtrack() {
         assert_eq!(SET_NEW_NODE_ENTRY, 0x451860);
+
+        #[derive(Default)]
+        struct NodeStub {
+            dalsi_accept: bool,
+            player_id: Option<TrafficActorId>,
+            near_node: i32,
+            rolls: std::collections::VecDeque<u32>,
+            unit_roll: f32,
+            next_model_frame: TrafficFrameId,
+            console_texts: Vec<(u32, u32)>,
+            screams: Vec<TrafficScreamCall>,
+            car_boards: Vec<(TrafficFrameId, TrafficCarId)>,
+            deactivated: usize,
+            events: Vec<String>,
+        }
+        impl TrafficSetNewNodeBackend for NodeStub {
+            fn dalsi_chalpi_do_partie(
+                &mut self,
+                target_human: TrafficActorId,
+                action: u32,
+                range: f32,
+            ) -> bool {
+                assert_eq!(action, TRAFFIC_POLICEACT_KILL_CAR);
+                assert_eq!(range, 200.0);
+                self.events.push(format!("dalsi:{target_human}"));
+                self.dalsi_accept
+            }
+            fn is_player(&mut self, actor: TrafficActorId) -> bool {
+                self.player_id == Some(actor)
+            }
+            fn console_add_text_by_id(&mut self, text_id: u32, color: u32) {
+                self.console_texts.push((text_id, color));
+            }
+            fn element_new_scream(&mut self, call: TrafficScreamCall) {
+                self.screams.push(call);
+            }
+            fn create_model_frame(&mut self) -> TrafficFrameId {
+                self.next_model_frame += 1;
+                self.events
+                    .push(format!("create_model:{}", self.next_model_frame));
+                self.next_model_frame
+            }
+            fn set_alpha(&mut self, alpha: f32) {
+                self.events.push(format!("set_alpha:{alpha}"));
+            }
+            fn del_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32) {
+                self.events
+                    .push(format!("del_shadow:{frame}:{shadow_type}"));
+            }
+            fn duplicate_frame(&mut self, dst: TrafficFrameId, src: TrafficFrameId) {
+                self.events.push(format!("dup:{dst}:{src}"));
+            }
+            fn add_frame_for_shadow(
+                &mut self,
+                frame: TrafficFrameId,
+                shadow_type: u32,
+                shadow_model: u32,
+            ) {
+                self.events
+                    .push(format!("add_shadow:{frame}:{shadow_type}:{shadow_model}"));
+            }
+            fn link_frame_to_parent_of(&mut self, model: TrafficFrameId, src: TrafficFrameId) {
+                self.events.push(format!("link:{model}:{src}"));
+            }
+            fn chod_do_rici(&mut self, model: TrafficFrameId, car: TrafficCarId) {
+                self.car_boards.push((model, car));
+            }
+            fn deactivate(&mut self) {
+                self.deactivated += 1;
+            }
+            fn get_near_node(&mut self, _: [f32; 3], radius: f32, _: u16) -> i32 {
+                assert_eq!(radius, -1.0);
+                self.near_node
+            }
+            fn rnd(&mut self, _: u32) -> u32 {
+                self.rolls.pop_front().unwrap_or(0)
+            }
+            fn rnd_unit(&mut self) -> f32 {
+                self.unit_roll
+            }
+        }
+
+        let nodes = vec![
+            TrafficWebNode {
+                pos: [0.0, 0.0, 0.0],
+                flags: TRAFFIC_WEBF_WALK_AREA,
+                width: 200, // 2.0 m
+                conns: vec![
+                    TrafficWebConnection {
+                        node: 1,
+                        flags: TRAFFIC_WEBF_PEDESTRIAN | TRAFFIC_WEBF_WALK_AREA,
+                    },
+                    TrafficWebConnection {
+                        node: 2,
+                        flags: TRAFFIC_WEBF_PEDESTRIAN | TRAFFIC_WEBF_WALK_AREA,
+                    },
+                ],
+            },
+            TrafficWebNode {
+                pos: [10.0, 0.0, 0.0],
+                flags: TRAFFIC_WEBF_PEDESTRIAN,
+                width: 100, // 1.0 m
+                conns: vec![TrafficWebConnection {
+                    node: 0,
+                    flags: TRAFFIC_WEBF_PEDESTRIAN,
+                }],
+            },
+            TrafficWebNode {
+                pos: [-10.0, 0.0, 0.0],
+                flags: TRAFFIC_WEBF_WALK_AREA,
+                width: 300, // 3.0 m
+                conns: vec![TrafficWebConnection {
+                    node: 0,
+                    flags: TRAFFIC_WEBF_WALK_AREA,
+                }],
+            },
+        ];
+
+        // 1. Waypoint step while num_way > 0.
+        let mut ped = TrafficPedestrian {
+            num_way: 2,
+            way: [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub::default();
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.num_way, 1);
+        assert_eq!(ped.target, [2.0, 0.0, 0.0]);
+
+        // 2. Waypoint completion with target_human == player -> police call, console text, scream.
+        let mut ped = TrafficPedestrian {
+            num_way: 0,
+            running: true,
+            target_human: Some(9),
+            voice: 0x1a,
+            pos: [5.0, 0.0, 6.0],
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub {
+            dalsi_accept: true,
+            player_id: Some(9),
+            rolls: [2].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.num_way, -1);
+        assert!(!ped.running);
+        assert_eq!(ped.wait_time, 3000);
+        assert_eq!(ped.target_human, None);
         assert_eq!(
-            set_new_node_traffic_element(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x451860 })
+            stub.console_texts,
+            vec![(
+                TRAFFIC_CONSOLE_POLICE_CALLED_TEXT_ID,
+                TRAFFIC_CONSOLE_POLICE_CALLED_COLOR
+            )]
         );
+        assert_eq!(stub.screams.len(), 1);
+        assert_eq!(stub.screams[0].voice_type, 0x1a);
+        assert_eq!(stub.screams[0].voice_id, TRAFFIC_VOICE_CALL_POLICE + 2);
+        assert_eq!(stub.screams[0].far_range, 30.0);
+
+        // 3. Waypoint completion with car -> duplicate model, ChodDoRici, clear car, Deactivate.
+        let mut ped = TrafficPedestrian {
+            num_way: 0,
+            frame: Some(15),
+            model_type: [1, 0, 0], // woman shadow
+            car: Some(88),
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub::default();
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.car, None);
+        assert_eq!(stub.car_boards, vec![(1, 88)]);
+        assert_eq!(stub.deactivated, 1);
+        assert_eq!(
+            stub.events,
+            vec![
+                "create_model:1",
+                "set_alpha:1",
+                "del_shadow:15:0",
+                "dup:1:15",
+                "add_shadow:15:0:3",
+                "link:1:15",
+            ]
+        );
+
+        // 4. Waypoint completion with detour returns to current node.
+        let mut ped = TrafficPedestrian {
+            num_way: 0,
+            detour: true,
+            node: 2,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub::default();
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.target, [-10.0, 0.0, 0.0]);
+        assert!((ped.node_width - 3.0).abs() < 1e-6);
+
+        // 5. Waypoint completion without target_human/car/detour snaps to GetNearNode.
+        let mut ped = TrafficPedestrian {
+            num_way: 0,
+            detour: false,
+            node: 0,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub {
+            near_node: 1,
+            ..Default::default()
+        };
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.node, 1);
+        assert_eq!(ped.target, [10.0, 0.0, 0.0]);
+        assert!((ped.node_width - 1.0).abs() < 1e-6);
+
+        // 6. Web walk (fleeing): picks node most away from last_panic, adds lateral offset, narrows web_flags.
+        let mut ped = TrafficPedestrian {
+            num_way: -1,
+            fleeing: true,
+            node: 0,
+            prev_node: 2,
+            pos: [0.0, 0.0, 0.0],
+            web_flags: TRAFFIC_WEBF_PEDESTRIAN | TRAFFIC_WEBF_WALK_AREA,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub {
+            unit_roll: 0.5,
+            ..Default::default()
+        };
+        // Panic at (-5, 0, 0) -> away = (+5, 0, 0) -> node 1 (+10, 0, 0) wins over node 2 (-10, 0, 0).
+        // Note C++ loop runs in reverse: conn[1] (node 2, angle=PI) matches first (prev=0, node=2),
+        // then conn[0] (node 1, angle=0) beats it (prev=2, node=1)!
+        assert!(set_new_node_traffic_element(
+            &mut ped,
+            [-5.0, 0.0, 0.0],
+            &nodes,
+            &mut stub
+        ));
+        assert_eq!(ped.node, 1);
+        assert_eq!(ped.prev_node, 2);
+        // d = node[1] - node[2] = (+20, 0, 0), side = normalize(0, 0, 20) = (0, 0, 1).
+        // lateral = 0.5 * 1.0 * 0.9 = 0.45 -> target = (10.0, 0.0, 0.45).
+        assert!((ped.target[0] - 10.0).abs() < 1e-5);
+        assert!((ped.target[2] - 0.45).abs() < 1e-5);
+        assert_eq!(ped.web_flags, TRAFFIC_WEBF_PEDESTRIAN);
+
+        // 7. Web walk (normal non-fleeing): skips prev_node, falls back to swap at dead-end.
+        let mut ped = TrafficPedestrian {
+            num_way: -1,
+            fleeing: false,
+            node: 1,
+            prev_node: 0,
+            web_flags: TRAFFIC_WEBF_PEDESTRIAN,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = NodeStub {
+            unit_roll: 0.0,
+            ..Default::default()
+        };
+        assert!(set_new_node_traffic_element(
+            &mut ped, [0.0; 3], &nodes, &mut stub
+        ));
+        assert_eq!(ped.node, 0);
+        assert_eq!(ped.prev_node, 1);
+        assert_eq!(ped.target, [0.0, 0.0, 0.0]);
+
+        // 8. Invalid node index returns false cleanly without panicking.
+        let mut bad = TrafficPedestrian {
+            num_way: -1,
+            node: 99,
+            ..TrafficPedestrian::default()
+        };
+        assert!(!set_new_node_traffic_element(
+            &mut bad, [0.0; 3], &nodes, &mut stub
+        ));
     }
 
     #[test]
-    fn rva_52ca0_end_mavani_reports_unsupported() {
-        // C_traffic_element::EndMavaniNaTaxi GAME RVA 0x52ca0 (VA 0x452ca0).
+    fn rva_52ca0_end_mavani_na_taxi_stops_wave_anim_and_clears_flag() {
         assert_eq!(END_MAVANI_NA_TAXI_ENTRY, 0x452ca0);
-        assert_eq!(
-            end_mavani_na_taxi_element(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x452ca0 })
-        );
+
+        struct WaveStub {
+            ext_id: Option<u32>,
+            deleted: Vec<(u32, f32)>,
+        }
+        impl TrafficEndWavingBackend for WaveStub {
+            fn get_ext_id(&mut self, _: u32) -> Option<u32> {
+                self.ext_id
+            }
+            fn del_extended_anim(&mut self, machine: u32, blend_speed: f32) {
+                self.deleted.push((machine, blend_speed));
+            }
+        }
+
+        // Matching WAVE_ANIM_ID removes extended anim with blend 4.0 and clears waving.
+        let mut ped = TrafficPedestrian {
+            machine: Some(11),
+            waving: true,
+            ..TrafficPedestrian::default()
+        };
+        let mut stub = WaveStub {
+            ext_id: Some(TRAFFIC_WAVE_ANIM_ID),
+            deleted: Vec::new(),
+        };
+        assert!(end_mavani_na_taxi_element(&mut ped, &mut stub));
+        assert!(!ped.waving);
+        assert_eq!(stub.deleted, vec![(11, 4.0)]);
+
+        // Different extended anim ID leaves extended anim alone but still clears waving.
+        ped.waving = true;
+        stub.ext_id = Some(0x000c);
+        stub.deleted.clear();
+        assert!(!end_mavani_na_taxi_element(&mut ped, &mut stub));
+        assert!(!ped.waving);
+        assert!(stub.deleted.is_empty());
+
+        // Missing animation machine safely clears waving without calling backend.
+        ped.machine = None;
+        ped.waving = true;
+        assert!(!end_mavani_na_taxi_element(&mut ped, &mut stub));
+        assert!(!ped.waving);
     }
 
     #[test]
-    fn rva_587c0_deactivate_element_reports_unsupported() {
-        // C_traffic_element::Deactivate GAME RVA 0x587c0 (VA 0x4587c0).
+    fn rva_587c0_deactivate_element_handles_generator_and_free_pedestrians() {
         assert_eq!(DEACTIVATE_TRAFFIC_ELEMENT_ENTRY, 0x4587c0);
+
+        #[derive(Default)]
+        struct DeactStub {
+            neck_frame: Option<TrafficFrameId>,
+            events: Vec<String>,
+        }
+        impl TrafficDeactivateBackend for DeactStub {
+            fn stop_animation(&mut self, frame: TrafficFrameId, stage: u32) {
+                self.events.push(format!("stop_anim:{frame}:{stage}"));
+            }
+            fn set_frame_on(&mut self, frame: TrafficFrameId, on: bool) {
+                self.events.push(format!("set_on:{frame}:{on}"));
+            }
+            fn stop_anims(&mut self, machine: u32) {
+                self.events.push(format!("stop_machine:{machine}"));
+            }
+            fn del_frame_for_shadow(&mut self, frame: TrafficFrameId, shadow_type: u32) {
+                self.events
+                    .push(format!("del_shadow:{frame}:{shadow_type}"));
+            }
+            fn del_element(&mut self, index: usize) {
+                self.events.push(format!("del_elem:{index}"));
+            }
+            fn dyn_erase_coll(&mut self, index: usize) {
+                self.events.push(format!("dyn_erase:{index}"));
+            }
+            fn del_using_object(&mut self, index: usize) {
+                self.events.push(format!("del_using:{index}"));
+            }
+            fn find_child_frame(
+                &mut self,
+                _: TrafficFrameId,
+                name: &str,
+            ) -> Option<TrafficFrameId> {
+                assert_eq!(name, "neck");
+                self.neck_frame
+            }
+            fn release_frame(&mut self, frame: TrafficFrameId) {
+                self.events.push(format!("release:{frame}"));
+            }
+            fn destroy_model(&mut self, index: usize, frame: Option<TrafficFrameId>) {
+                self.events.push(format!("destroy_model:{index}:{frame:?}"));
+            }
+            fn delete_free_element(&mut self, index: usize) {
+                self.events.push(format!("delete_free:{index}"));
+            }
+        }
+
+        // 1. Generator-owned pedestrian with machine, dog_head, umbrella, and look_at peers.
+        let mut peds = [
+            TrafficPedestrian {
+                active: true,
+                has_generator: true,
+                frame: Some(100),
+                machine: Some(5),
+                in_coll: true,
+                dog_head: Some(200),
+                umbrella: Some(300),
+                look_at: Some(999),
+                ..TrafficPedestrian::default()
+            },
+            TrafficPedestrian {
+                active: true,
+                look_at: Some(777), // points at ped 0's neck
+                ..TrafficPedestrian::default()
+            },
+            TrafficPedestrian {
+                active: true,
+                look_at: Some(888), // points elsewhere
+                ..TrafficPedestrian::default()
+            },
+        ];
+        let mut gen_active = 3;
+        let mut stub = DeactStub {
+            neck_frame: Some(777),
+            events: Vec::new(),
+        };
+        let outcome =
+            deactivate_traffic_element(0, &mut peds, Some(&mut gen_active), &mut stub).unwrap();
         assert_eq!(
-            deactivate_traffic_element(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x4587c0 })
+            outcome,
+            TrafficDeactivateOutcome {
+                stopped_machine: true,
+                cleared_look_ats: 1,
+                released_dog_head: true,
+                released_umbrella: true,
+                decremented_generator: true,
+                destroyed_free_element: false,
+            }
+        );
+        assert!(!peds[0].active);
+        assert_eq!(peds[0].machine, None);
+        assert!(!peds[0].in_coll);
+        assert_eq!(peds[0].dog_head, None);
+        assert_eq!(peds[0].umbrella, None);
+        assert_eq!(peds[0].frame, Some(100)); // generator keeps model
+        assert_eq!(peds[1].look_at, None);
+        assert_eq!(peds[2].look_at, Some(888));
+        assert_eq!(gen_active, 2);
+        assert_eq!(
+            stub.events,
+            vec![
+                "stop_anim:100:0",
+                "set_on:100:false",
+                "stop_machine:5",
+                "del_shadow:100:0",
+                "del_elem:0",
+                "dyn_erase:0",
+                "del_using:0",
+                "release:200",
+                "release:300",
+            ]
+        );
+
+        // 2. Free pedestrian (has_generator == false) calls DestroyModel + delete this.
+        let mut free_peds = [TrafficPedestrian {
+            active: true,
+            has_generator: false,
+            frame: Some(404),
+            in_coll: true,
+            ..TrafficPedestrian::default()
+        }];
+        let mut stub = DeactStub::default();
+        let outcome = deactivate_traffic_element(0, &mut free_peds, None, &mut stub).unwrap();
+        assert!(outcome.destroyed_free_element);
+        assert!(!outcome.decremented_generator);
+        assert_eq!(free_peds[0].frame, None);
+        assert!(stub
+            .events
+            .contains(&"destroy_model:0:Some(404)".to_string()));
+        assert!(stub.events.contains(&"delete_free:0".to_string()));
+
+        // 3. Out-of-bounds index returns None safely.
+        assert_eq!(
+            deactivate_traffic_element(5, &mut free_peds, None, &mut stub),
+            None
         );
     }
 
