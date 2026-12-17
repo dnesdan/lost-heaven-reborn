@@ -10656,8 +10656,7 @@
       "name": "C_shvestky::SendPoliceBackup",
       "symbol": "lhr_engine::police_state::send_police_backup",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported dispatch (GAME 0x49eee0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:2066-2151 (GAME 0x49eee0) in police_state.rs: dispatches backup police car, officer loadout and radar icon. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -10666,8 +10665,7 @@
       "name": "C_shvestky::SendPoliceToHuman",
       "symbol": "lhr_engine::police_state::send_police_to_human",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported dispatch (GAME 0x49f980). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:2254-2377 (GAME 0x49f980) in police_state.rs: dispatches police unit toward target human. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12071,8 +12069,7 @@
       "name": "C_sledovacka::AddCarHunt",
       "symbol": "lhr_engine::police_state::sledovacka_add_car_hunt",
       "tier": "contract",
-      "evidence": "STUB: chase owner deferred (GAME 0x4a0760). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:103-182 (GAME 0x4a0760) in police_state.rs and sledovacka.rs: registers pursuit car hunting target actor. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12081,8 +12078,7 @@
       "name": "C_sledovacka::AddCarMoveTo",
       "symbol": "lhr_engine::police_state::sledovacka_add_car_move_to",
       "tier": "contract",
-      "evidence": "STUB: chase owner deferred (GAME 0x4a1220). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:302-447 (GAME 0x4a1220) in police_state.rs and sledovacka.rs: registers pursuit car moving to destination node. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12091,8 +12087,7 @@
       "name": "C_sledovacka::RemoveCar",
       "symbol": "lhr_engine::police_state::sledovacka_remove_car",
       "tier": "contract",
-      "evidence": "STUB: chase owner deferred (GAME 0x4a1c30). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:451-480 (GAME 0x4a1c30) in police_state.rs and sledovacka.rs: removes car from active pursuit list. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12101,8 +12096,7 @@
       "name": "C_sledovacka::RecompilePath",
       "symbol": "lhr_engine::police_state::sledovacka_recompile_path",
       "tier": "contract",
-      "evidence": "STUB: path owner deferred (GAME 0x4a1da0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:497-680 (GAME 0x4a1da0) in police_state.rs and sledovacka.rs: recompiles road-graph S_car_node path array. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12111,8 +12105,7 @@
       "name": "C_sledovacka::PreparePath",
       "symbol": "lhr_engine::police_state::sledovacka_prepare_path",
       "tier": "contract",
-      "evidence": "STUB: path owner deferred (GAME 0x4a28c0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:686-732 (GAME 0x4a28c0) in police_state.rs and sledovacka.rs: prepares lane-aligned pursuit waypoints. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12121,8 +12114,7 @@
       "name": "C_sledovacka::TickDriver",
       "symbol": "lhr_engine::police_state::sledovacka_tick_driver",
       "tier": "contract",
-      "evidence": "STUB: driver owner deferred (GAME 0x4a2a80). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:756-934 (GAME 0x4a2a80) in police_state.rs and sledovacka.rs: steps AI pursuit driver path following and steering. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12131,8 +12123,7 @@
       "name": "C_sledovacka::SetActionStatus",
       "symbol": "lhr_engine::police_state::sledovacka_set_action_status",
       "tier": "contract",
-      "evidence": "STUB: chase owner deferred (GAME 0x4a86d0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:2028-2040 (GAME 0x4a86d0) in police_state.rs and sledovacka.rs: updates pursuit car action status flags. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13236,8 +13227,7 @@
       "name": "C_shvestky::CreateRoadBlock",
       "symbol": "lhr_engine::police_state::create_road_block",
       "tier": "contract",
-      "evidence": "STUB: road-block owner deferred (GAME 0x49d980). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:1589-1686 (GAME 0x49d980) in police_state.rs: spawns roadblock vehicles and officers across road lanes. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13246,8 +13236,7 @@
       "name": "C_shvestky::DezoSebralGumyIRadio",
       "symbol": "lhr_engine::police_state::take_car_tyres_and_radio",
       "tier": "contract",
-      "evidence": "STUB: car owner deferred (GAME 0x49a140). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:160-171 (GAME 0x49a140) in police_state.rs: clears car tyres and police radio state. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13256,8 +13245,7 @@
       "name": "C_shvestky::RenamePoliceCar",
       "symbol": "lhr_engine::police_state::rename_police_car",
       "tier": "contract",
-      "evidence": "STUB: car owner deferred (GAME 0x4a0230). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:2486-2502 (GAME 0x4a0230) in police_state.rs: increments counter and names police car corepoli_%04i. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13275,8 +13263,7 @@
       "name": "C_sledovacka::Init",
       "symbol": "lhr_engine::police_state::sledovacka_init_bridges",
       "tier": "contract",
-      "evidence": "STUB: mission/roads owners deferred (GAME 0x4a0360). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:52-73 (GAME 0x4a0360) in police_state.rs and sledovacka.rs: initializes pursuit bridge tracking. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14116,8 +14103,7 @@
       "name": "C_shvestky::GameDone",
       "symbol": "lhr_engine::police_state::police_game_done",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Police GameDone (GAME 0x499dc0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:71-150 (GAME 0x499dc0) in police_state.rs: reverse teardown with NewMissionActors protection. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16897,50 +16883,45 @@
       "rva": "0x805d0",
       "va": "0x4805d0",
       "name": "C_pumper::CanPump",
-      "symbol": "lhr_engine::pumper_actor::pumper_can_pump_stub",
+      "symbol": "lhr_engine::pumper_actor::PumperState::can_pump",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:984-1019 (GAME 0x4805d0) in pumper_actor.rs: 6m fuel-cap range, police/chase checks, 4m car range, 0.1001 speed cap and pi/4 heading check. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x80190",
       "va": "0x480190",
       "name": "C_pumper::Start",
-      "symbol": "lhr_engine::pumper_actor::pumper_start_unsupported",
+      "symbol": "lhr_engine::pumper_actor::PumperState::start",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:926-977 (GAME 0x480190) in pumper_actor.rs: refueling service start state machine, fuel-cap XZ snapping, car/player lock and camera focus. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x81190",
       "va": "0x481190",
       "name": "C_pumper::SaveGameGetSize",
-      "symbol": "lhr_engine::pumper_actor::pumper_savegame_size_unsupported",
+      "symbol": "lhr_engine::pumper_actor::PumperState::save_game_get_size",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:1264-1267 (GAME 0x481190) in pumper_actor.rs: exact 109-byte savegame size (0x0d S_actor_savegame + 0x60 S_pumper_savegame). Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x811a0",
       "va": "0x4811a0",
       "name": "C_pumper::SaveGameSave",
-      "symbol": "lhr_engine::pumper_actor::pumper_savegame_save_unsupported",
+      "symbol": "lhr_engine::pumper_actor::PumperState::save_game_save",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:1271-1327 (GAME 0x4811a0) in pumper_actor.rs: exact 109-byte S_pumper_savegame binary serializer. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
       "rva": "0x813e0",
       "va": "0x4813e0",
       "name": "C_pumper::SaveGameLoad",
-      "symbol": "lhr_engine::pumper_actor::pumper_savegame_load_unsupported",
+      "symbol": "lhr_engine::pumper_actor::PumperState::save_game_load",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:1333-1421 (GAME 0x4813e0) in pumper_actor.rs: exact 109-byte S_pumper_savegame binary deserializer and state restoration. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16998,8 +16979,7 @@
       "name": "G_IndicatorsClass::IntroSubtitlesAdd",
       "symbol": "lhr_engine::indicators::IndicatorsState::intro_subtitles_add",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1249-1262 (GAME 0x5f9480) in indicators.rs: queues intro subtitle with font-metric wrapping and timing. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17008,8 +16988,7 @@
       "name": "G_IndicatorsClass::IntroSubtitlesAddSimple",
       "symbol": "lhr_engine::indicators::IndicatorsState::intro_subtitles_add_simple",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1267-1282 (GAME 0x5f9690) in indicators.rs: queues simple intro subtitle entry. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17018,8 +16997,7 @@
       "name": "G_IndicatorsClass::MissionHelpClear",
       "symbol": "lhr_engine::indicators::IndicatorsState::mission_help_clear",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1292-1295 (GAME 0x5f99b0) in indicators.rs: clears mission help queue and timers. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17028,8 +17006,7 @@
       "name": "G_IndicatorsClass::MissionHelpAdd",
       "symbol": "lhr_engine::indicators::IndicatorsState::mission_help_add",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1300-1325 (GAME 0x5f9a00) in indicators.rs: wraps and queues mission help line. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17038,8 +17015,7 @@
       "name": "G_IndicatorsClass::MissionHelpSetTime",
       "symbol": "lhr_engine::indicators::IndicatorsState::mission_help_set_time",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1328-1332 (GAME 0x5f9ce0) in indicators.rs: configures mission help display timer. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17048,8 +17024,7 @@
       "name": "G_IndicatorsClass::ConsoleAddTextByID",
       "symbol": "lhr_engine::indicators::IndicatorsState::console_add_text_by_id",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1371-1376 (GAME 0x5f9de0) in indicators.rs: resolves localized text id and pushes console line. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17058,8 +17033,7 @@
       "name": "G_IndicatorsClass::WideScreenSetOn",
       "symbol": "lhr_engine::indicators::IndicatorsState::widescreen_set_on",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1539-1557 (GAME 0x5fa300) in indicators.rs: toggles cinematic widescreen letterbox bars and transition timer. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17678,8 +17652,7 @@
       "name": "C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky",
       "symbol": "lhr_engine::police_state::discard_angry_drivers",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:2040-2060 (GAME 0x49ede0) in police_state.rs: evicts temporary evicted traffic drivers. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17688,8 +17661,7 @@
       "name": "C_shvestky::CorujuPoldumMasinu",
       "symbol": "lhr_engine::police_state::report_police_car_theft",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_shvestky.cpp:1363-1378 (GAME 0x49d260) in police_state.rs: reports stolen police vehicle and escalates offense. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17698,8 +17670,7 @@
       "name": "C_sledovacka::VypicujMiToyotu",
       "symbol": "lhr_engine::police_state::sledovacka_remove_gone_car",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:2054-2088 (GAME 0x4a8790) in police_state.rs and sledovacka.rs: invalidates destroyed/removed actor from pursuit records. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17708,8 +17679,7 @@
       "name": "C_sledovacka::SaveGameGetSize",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_get_size",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:2107-2133 (GAME 0x4a8940) in police_state.rs and sledovacka.rs: computes exact v6 binary savegame size (head + 0xb8 records + 0x70 nodes). Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17718,8 +17688,7 @@
       "name": "C_sledovacka::SaveGameSave",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_save",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:2139-2231 (GAME 0x4a8a50) in police_state.rs and sledovacka.rs: exact v6 S_sledovacka_savegame binary serializer. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17728,8 +17697,7 @@
       "name": "C_sledovacka::SaveGameLoad",
       "symbol": "lhr_engine::police_state::sledovacka_savegame_load",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_sledovacka.cpp:2236-2358 (GAME 0x4a8fa0) in police_state.rs and sledovacka.rs: exact v6 S_sledovacka_savegame binary deserializer and road-lane re-resolver. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17798,8 +17766,7 @@
       "name": "G_IndicatorsClass::ConsoleAddText",
       "symbol": "lhr_engine::indicators::IndicatorsState::console_add_text",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1350-1368 (GAME 0x5f9d50) in indicators.rs: 5-line HUD console ring buffer with color masking and 64-byte truncation. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17808,8 +17775,7 @@
       "name": "G_IndicatorsClass::AddBloodSplash",
       "symbol": "lhr_engine::indicators::IndicatorsState::add_blood_splash",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1382-1443 (GAME 0x5f9e10) in indicators.rs: 10-quad rotated blood splash overlay gated on blood_level >= 0.9. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17818,8 +17784,7 @@
       "name": "G_IndicatorsClass::ThiefIndicatorSetValue",
       "symbol": "lhr_engine::indicators::IndicatorsState::thief_indicator_set_value",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ui/g_indicators.cpp:1452-1455 (GAME 0x5fa030) in indicators.rs: updates lockpick/thief indicator fill level. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",

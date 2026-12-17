@@ -1,0 +1,2177 @@
+//! Horizontal wall, high-curb, step-height, and traffic-car collision & sliding
+//! response for player on-foot locomotion and driven vehicles over
+//! [`MissionLoadSession`].
+//!
+//! Queries static level geometry through [`GameCollision::test_line_v`]
+//! (`selector = -1`, [`NoDynamicCollisionResolver`]) with strictly PC24-clean,
+//! finite normal-or-zero inputs and outputs:
+//! - On-foot ([`resolve_on_foot_move`]): multi-height (`+0.55 m`, `+1.25 m`)
+//!   center + shoulder/whisker swept rays, steep-wall (`|normal.y| < 0.65`)
+//!   tangent projection and slide re-verification, and a vertical step-height
+//!   guard ([`MAX_FOOT_STEP_HEIGHT_M`] = `0.55 m`).
+//! - Vehicle ([`resolve_vehicle_move`]): multi-height (`+0.45 m`, `+0.95 m`)
+//!   bumper & side-corner sweeps against static level geometry, high-curb
+//!   rejection & sidewalk sliding ([`MAX_VEHICLE_CURB_STEP_M`] = `0.28 m`),
+//!   2D SAT OBB separation against active [`ActiveTrafficCarState`] traffic
+//!   cars (skipping the player's own vehicle), and tangential velocity
+//!   projection with angle-proportional damping and head-on stop/rebound.
+#![forbid(unsafe_code)]
+
+use lhr_assets::klz::{PrimitiveId, PrimitiveKind};
+
+use super::city_tick::ActiveTrafficCarState;
+use super::MissionLoadSession;
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
+use crate::frame_transform::FrameKey;
+use crate::game_collision::{GameCollision, NoDynamicCollisionResolver, SessionLineHitTarget};
+use crate::script_scheduler::ActorReferenceId;
+
+/// Default player horizontal collision radius in meters.
+pub const PLAYER_COLLISION_RADIUS_M: f32 = 0.42;
+/// Maximum upward step Tommy may climb in a single horizontal move (meters).
+pub const MAX_FOOT_STEP_HEIGHT_M: f32 = 0.55;
+/// Surface normals with `|normal.y| < WALL_NORMAL_MAX_ABS_Y` are treated as steep walls.
+pub const WALL_NORMAL_MAX_ABS_Y: f32 = 0.65;
+
+/// Default 1930s sedan half-width (`1.70 m` total width) in meters.
+pub const VEHICLE_DEFAULT_HALF_WIDTH_M: f32 = 0.85;
+/// Default 1930s sedan half-length (`4.10 m` total length) in meters.
+pub const VEHICLE_DEFAULT_HALF_LENGTH_M: f32 = 2.05;
+/// Maximum upward curb/ground step a driven vehicle may climb (meters).
+pub const MAX_VEHICLE_CURB_STEP_M: f32 = 0.28;
+
+/// Knee and torso horizontal sweep heights above foot `y` (meters).
+const FOOT_RAY_HEIGHTS_M: [f32; 2] = [0.55, 1.25];
+/// Small wall separation skin margin for on-foot sliding (meters).
+const FOOT_SKIN_WIDTH_M: f32 = 0.02;
+
+/// Bumper and door horizontal sweep heights above vehicle ground `y` (meters).
+const VEHICLE_RAY_HEIGHTS_M: [f32; 2] = [0.45, 0.95];
+/// Small wall & traffic separation margin for vehicles (meters).
+const VEHICLE_SKIN_WIDTH_M: f32 = 0.04;
+/// Default traffic-car half-width & half-length used for 2D OBB separation.
+const TRAFFIC_CAR_HALF_WIDTH_M: f32 = 0.85;
+const TRAFFIC_CAR_HALF_LENGTH_M: f32 = 2.05;
+/// Vertical separation above which traffic cars (e.g. overpass/underpass) do not collide.
+const TRAFFIC_VERTICAL_TOLERANCE_M: f32 = 2.5;
+/// Impact closing speed (`m/s`, ~65 km/h) corresponding to `impact_intensity == 1.0`.
+const IMPACT_MAX_SPEED_MPS: f32 = 18.0;
+/// Head-on threshold above which a vehicle stops cleanly (or rebounds at high speed).
+const VEHICLE_HEAD_ON_STOP_THRESHOLD: f32 = 0.88;
+/// Speed (`m/s`) above which a head-on vehicle crash adds a small damped bumper rebound.
+const VEHICLE_REBOUND_THRESHOLD_MPS: f32 = 10.0;
+/// Maximum bumper rebound speed (`m/s`).
+const VEHICLE_MAX_REBOUND_MPS: f32 = 2.0;
+
+/// Vertical ground-ray envelope matching `session_game_tick` (`pos.y + 1.2` down `4.2 m`).
+const GROUND_RAY_UP_M: f32 = 1.2;
+const GROUND_RAY_SPAN_M: f32 = 4.2;
+
+/// PC24 normal-or-zero bounds well within `collision_query`'s `2^40` domain.
+const PC24_MIN_NORMAL: f32 = 1e-12;
+const PC24_MAX_MAGNITUDE: f32 = 1.0e10;
+
+/// Resolved on-foot target position and contact flags returned by [`resolve_on_foot_move`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OnFootCollisionResolution {
+    pub pos: [f32; 3],
+    pub hit_wall: bool,
+    pub hit_step: bool,
+    pub wall_normal: Option<[f32; 3]>,
+}
+
+/// Resolved vehicle pose, damped/projected longitudinal speed, and collision telemetry
+/// returned by [`resolve_vehicle_move`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleCollisionResolution {
+    pub pos: [f32; 3],
+    pub adjusted_speed_mps: f32,
+    pub hit_wall: bool,
+    pub hit_curb: bool,
+    pub hit_traffic: bool,
+    pub impact_intensity: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StaticRayHit {
+    point: [f32; 3],
+    normal: [f32; 3],
+    fraction: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WallSweepHit {
+    safe_dist: f32,
+    normal_3d: [f32; 3],
+    normal_xz: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrafficSeparation {
+    push_xz: [f32; 2],
+    closing_speed_mps: f32,
+    head_on: f32,
+}
+
+// ============================================================================
+// PC24-safe math helpers
+// ============================================================================
+
+fn flush_pc24(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < PC24_MIN_NORMAL {
+        0.0
+    } else {
+        value.clamp(-PC24_MAX_MAGNITUDE, PC24_MAX_MAGNITUDE)
+    }
+}
+
+fn flush_vec3(v: [f32; 3]) -> [f32; 3] {
+    [flush_pc24(v[0]), flush_pc24(v[1]), flush_pc24(v[2])]
+}
+
+fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    flush_pc24(a[0] * b[0] + a[1] * b[1])
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    flush_pc24(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+}
+
+fn normalize2(v: [f32; 2]) -> Option<[f32; 2]> {
+    let x = flush_pc24(v[0]);
+    let z = flush_pc24(v[1]);
+    let len_sq = x * x + z * z;
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return None;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    Some([flush_pc24(x * inv), flush_pc24(z * inv)])
+}
+
+fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
+    let x = flush_pc24(v[0]);
+    let y = flush_pc24(v[1]);
+    let z = flush_pc24(v[2]);
+    let len_sq = x * x + y * y + z * z;
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return None;
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    Some([
+        flush_pc24(x * inv),
+        flush_pc24(y * inv),
+        flush_pc24(z * inv),
+    ])
+}
+
+fn forward_and_right_from_yaw(yaw_rad: f32) -> ([f32; 2], [f32; 2]) {
+    let yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
+    let (s, c) = yaw.sin_cos();
+    let fwd = normalize2([s, c]).unwrap_or([0.0, 1.0]);
+    // Mafia LH convention: `fwd = [sin(yaw), cos(yaw)]`, `right = [cos(yaw), -sin(yaw)]`.
+    let right = [fwd[1], flush_pc24(-fwd[0])];
+    (fwd, right)
+}
+
+// ============================================================================
+// Static level raycasts & ground sampling over `GameCollision::test_line_v`
+// ============================================================================
+
+fn raycast_static_hit(
+    collision: &GameCollision,
+    origin: [f32; 3],
+    delta: [f32; 3],
+) -> Option<StaticRayHit> {
+    collision.level()?;
+    let origin = flush_vec3(origin);
+    let delta = flush_vec3(delta);
+    let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return None;
+    }
+
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs {
+        point: Some([0.0; 3]),
+        normal: Some([0.0; 3]),
+    };
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+
+    let hit = match collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver) {
+        Ok(Some(hit)) => hit,
+        _ => return None,
+    };
+    if !hit.fraction.is_finite() || hit.fraction < 0.0 || hit.fraction >= 1.0 {
+        return None;
+    }
+
+    let point = outputs
+        .point
+        .and_then(|pt| {
+            if pt[0].is_finite() && pt[1].is_finite() && pt[2].is_finite() {
+                Some(flush_vec3(pt))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            flush_vec3([
+                origin[0] + delta[0] * hit.fraction,
+                origin[1] + delta[1] * hit.fraction,
+                origin[2] + delta[2] * hit.fraction,
+            ])
+        });
+
+    let mut normal = outputs
+        .normal
+        .and_then(normalize3)
+        .or_else(|| triangle_plane_outward_normal(collision, hit.target))
+        .or_else(|| normalize3([-delta[0], -delta[1], -delta[2]]))
+        .unwrap_or([0.0, 1.0, 0.0]);
+
+    // Ensure the outward surface normal opposes the incoming ray direction.
+    if dot3(delta, normal) > 1e-5 {
+        normal = [
+            flush_pc24(-normal[0]),
+            flush_pc24(-normal[1]),
+            flush_pc24(-normal[2]),
+        ];
+    }
+
+    Some(StaticRayHit {
+        point,
+        normal,
+        fraction: flush_pc24(hit.fraction),
+    })
+}
+
+fn triangle_plane_outward_normal(
+    collision: &GameCollision,
+    target: SessionLineHitTarget,
+) -> Option<[f32; 3]> {
+    let index = match target {
+        SessionLineHitTarget::Static(PrimitiveId {
+            kind: PrimitiveKind::Triangle,
+            index,
+        }) => index,
+        _ => return None,
+    };
+    let level = collision.level()?;
+    let plane = level.triangle_plane(index)?;
+    // Stored KLZ triangle planes point inward; outward normal is `-plane[0..3]`.
+    normalize3([-plane[0], -plane[1], -plane[2]])
+}
+
+fn query_ground_height_opt(collision: &GameCollision, x: f32, ref_y: f32, z: f32) -> Option<f32> {
+    let origin = [
+        flush_pc24(x),
+        flush_pc24(ref_y + GROUND_RAY_UP_M),
+        flush_pc24(z),
+    ];
+    let delta = [0.0, -GROUND_RAY_SPAN_M, 0.0];
+    let hit = raycast_static_hit(collision, origin, delta)?;
+    if hit.point[1].is_finite() {
+        Some(flush_pc24(hit.point[1]))
+    } else {
+        None
+    }
+}
+
+fn is_steep_wall(normal: [f32; 3]) -> bool {
+    normal[1].abs() < WALL_NORMAL_MAX_ABS_Y
+}
+
+fn project_onto_wall_tangent(disp_xz: [f32; 2], wall_normal_xz: [f32; 2]) -> [f32; 2] {
+    let into_wall = dot2(disp_xz, wall_normal_xz);
+    if into_wall < 0.0 {
+        [
+            flush_pc24(disp_xz[0] - wall_normal_xz[0] * into_wall),
+            flush_pc24(disp_xz[1] - wall_normal_xz[1] * into_wall),
+        ]
+    } else {
+        [flush_pc24(disp_xz[0]), flush_pc24(disp_xz[1])]
+    }
+}
+
+// ============================================================================
+// On-foot horizontal wall collision, sliding & step-height guard
+// ============================================================================
+
+fn consider_circle_wall_hit(
+    best: &mut Option<WallSweepHit>,
+    start_xz: [f32; 2],
+    move_dir: [f32; 2],
+    disp_len: f32,
+    radius_with_skin: f32,
+    hit: StaticRayHit,
+) {
+    if !is_steep_wall(hit.normal) {
+        return;
+    }
+    let Some(normal_xz) = normalize2([hit.normal[0], hit.normal[2]]) else {
+        return;
+    };
+    let approach_rate = -dot2(move_dir, normal_xz);
+    if approach_rate <= 0.02 {
+        return;
+    }
+    let to_start = [start_xz[0] - hit.point[0], start_xz[1] - hit.point[2]];
+    let signed_dist = dot2(to_start, normal_xz);
+    let safe_dist = ((signed_dist - radius_with_skin) / approach_rate).clamp(0.0, disp_len);
+    if safe_dist < disp_len - 1e-4 {
+        let replace = match best {
+            Some(prev) => safe_dist < prev.safe_dist,
+            None => true,
+        };
+        if replace {
+            *best = Some(WallSweepHit {
+                safe_dist: flush_pc24(safe_dist),
+                normal_3d: hit.normal,
+                normal_xz,
+            });
+        }
+    }
+}
+
+fn sweep_on_foot_segment(
+    collision: &GameCollision,
+    start: [f32; 3],
+    disp_xz: [f32; 2],
+    radius_m: f32,
+) -> Option<WallSweepHit> {
+    let disp_len = (disp_xz[0] * disp_xz[0] + disp_xz[1] * disp_xz[1]).sqrt();
+    if !disp_len.is_finite() || disp_len < 1e-5 {
+        return None;
+    }
+    let move_dir = [disp_xz[0] / disp_len, disp_xz[1] / disp_len];
+    let right = [move_dir[1], -move_dir[0]];
+    let start_xz = [start[0], start[2]];
+    let radius_with_skin = radius_m + FOOT_SKIN_WIDTH_M;
+    let shoulder = radius_m * 0.72;
+    let forward_cap = (radius_m * radius_m - shoulder * shoulder).max(0.0).sqrt();
+    let center_ray_len = disp_len + radius_with_skin;
+    let shoulder_ray_len = disp_len + forward_cap + FOOT_SKIN_WIDTH_M;
+
+    let mut best: Option<WallSweepHit> = None;
+
+    for &height in &FOOT_RAY_HEIGHTS_M {
+        let ray_y = flush_pc24(start[1] + height);
+
+        // 1. Center forward sweep.
+        if let Some(hit) = raycast_static_hit(
+            collision,
+            [start[0], ray_y, start[2]],
+            [
+                move_dir[0] * center_ray_len,
+                0.0,
+                move_dir[1] * center_ray_len,
+            ],
+        ) {
+            consider_circle_wall_hit(
+                &mut best,
+                start_xz,
+                move_dir,
+                disp_len,
+                radius_with_skin,
+                hit,
+            );
+        }
+
+        // 2. Left & right shoulder lateral probe + parallel forward sweep + angled whisker.
+        for &side in &[-1.0_f32, 1.0_f32] {
+            let lat_dx = right[0] * (side * radius_with_skin);
+            let lat_dz = right[1] * (side * radius_with_skin);
+            let lateral_hit = raycast_static_hit(
+                collision,
+                [start[0], ray_y, start[2]],
+                [lat_dx, 0.0, lat_dz],
+            );
+            let shoulder_blocked = if let Some(hit) = lateral_hit {
+                consider_circle_wall_hit(
+                    &mut best,
+                    start_xz,
+                    move_dir,
+                    disp_len,
+                    radius_with_skin,
+                    hit,
+                );
+                hit.fraction * radius_with_skin < shoulder
+            } else {
+                false
+            };
+
+            if !shoulder_blocked {
+                let sh_x = start[0] + right[0] * (side * shoulder);
+                let sh_z = start[2] + right[1] * (side * shoulder);
+                if let Some(hit) = raycast_static_hit(
+                    collision,
+                    [sh_x, ray_y, sh_z],
+                    [
+                        move_dir[0] * shoulder_ray_len,
+                        0.0,
+                        move_dir[1] * shoulder_ray_len,
+                    ],
+                ) {
+                    consider_circle_wall_hit(
+                        &mut best,
+                        start_xz,
+                        move_dir,
+                        disp_len,
+                        radius_with_skin,
+                        hit,
+                    );
+                }
+            }
+
+            // Angled whisker from center toward target + lateral shoulder so
+            // single-sided walls at glancing angles are always struck from outside.
+            let whisk_dx =
+                disp_xz[0] + move_dir[0] * radius_with_skin + right[0] * (side * radius_with_skin);
+            let whisk_dz =
+                disp_xz[1] + move_dir[1] * radius_with_skin + right[1] * (side * radius_with_skin);
+            if let Some(hit) = raycast_static_hit(
+                collision,
+                [start[0], ray_y, start[2]],
+                [whisk_dx, 0.0, whisk_dz],
+            ) {
+                consider_circle_wall_hit(
+                    &mut best,
+                    start_xz,
+                    move_dir,
+                    disp_len,
+                    radius_with_skin,
+                    hit,
+                );
+            }
+        }
+    }
+
+    best
+}
+
+fn accept_foot_ground(collision: &GameCollision, x: f32, base_y: f32, z: f32) -> Result<f32, ()> {
+    match query_ground_height_opt(collision, x, base_y, z) {
+        Some(ground_y) => {
+            if ground_y - base_y > MAX_FOOT_STEP_HEIGHT_M {
+                Err(())
+            } else {
+                Ok(ground_y)
+            }
+        }
+        None => Ok(base_y),
+    }
+}
+
+/// Resolve an on-foot horizontal movement step from `cur_pos` toward `desired_pos`
+/// with collision radius `radius_m` (typically [`PLAYER_COLLISION_RADIUS_M`] = `0.42 m`).
+///
+/// Casts knee (`+0.55 m`) and torso (`+1.25 m`) center, shoulder, and whisker
+/// sweeps against static level geometry, slides cleanly along steep walls
+/// (`|normal.y| < 0.65`) with re-verification so Tommy never clips into
+/// buildings or corners, and rejects vertical step jumps exceeding
+/// [`MAX_FOOT_STEP_HEIGHT_M`] (`0.55 m`).
+pub fn resolve_on_foot_move(
+    collision: &GameCollision,
+    cur_pos: [f32; 3],
+    desired_pos: [f32; 3],
+    radius_m: f32,
+) -> OnFootCollisionResolution {
+    let cur = flush_vec3(cur_pos);
+    let desired = flush_vec3(desired_pos);
+    let radius = if radius_m.is_finite() && radius_m >= 0.05 {
+        radius_m.min(2.0)
+    } else {
+        PLAYER_COLLISION_RADIUS_M
+    };
+
+    let disp_xz = [
+        flush_pc24(desired[0] - cur[0]),
+        flush_pc24(desired[2] - cur[2]),
+    ];
+    let disp_len = (disp_xz[0] * disp_xz[0] + disp_xz[1] * disp_xz[1]).sqrt();
+
+    if !disp_len.is_finite() || disp_len < 1e-5 {
+        let grounded_y = match accept_foot_ground(collision, cur[0], cur[1], cur[2]) {
+            Ok(y) => y,
+            Err(()) => cur[1],
+        };
+        return OnFootCollisionResolution {
+            pos: [cur[0], flush_pc24(grounded_y), cur[2]],
+            hit_wall: false,
+            hit_step: false,
+            wall_normal: None,
+        };
+    }
+
+    let move_dir = [disp_xz[0] / disp_len, disp_xz[1] / disp_len];
+    let mut hit_wall = false;
+    let mut wall_normal = None;
+
+    let (contact_xz, cand_xz) =
+        if let Some(hit) = sweep_on_foot_segment(collision, cur, disp_xz, radius) {
+            hit_wall = true;
+            wall_normal = Some(hit.normal_3d);
+
+            let contact = [
+                flush_pc24(cur[0] + move_dir[0] * hit.safe_dist),
+                flush_pc24(cur[2] + move_dir[1] * hit.safe_dist),
+            ];
+            let rem = [
+                flush_pc24(desired[0] - contact[0]),
+                flush_pc24(desired[2] - contact[1]),
+            ];
+            let slide = project_onto_wall_tangent(rem, hit.normal_xz);
+            let slide_len = (slide[0] * slide[0] + slide[1] * slide[1]).sqrt();
+
+            if slide_len > 1e-4 {
+                let contact_pos = [contact[0], cur[1], contact[1]];
+                let final_xz = if let Some(slide_hit) =
+                    sweep_on_foot_segment(collision, contact_pos, slide, radius)
+                {
+                    let slide_dir = [slide[0] / slide_len, slide[1] / slide_len];
+                    [
+                        flush_pc24(contact[0] + slide_dir[0] * slide_hit.safe_dist),
+                        flush_pc24(contact[1] + slide_dir[1] * slide_hit.safe_dist),
+                    ]
+                } else {
+                    [
+                        flush_pc24(contact[0] + slide[0]),
+                        flush_pc24(contact[1] + slide[1]),
+                    ]
+                };
+                (contact, final_xz)
+            } else {
+                (contact, contact)
+            }
+        } else {
+            ([cur[0], cur[2]], [desired[0], desired[2]])
+        };
+
+    // Enforce the on-foot vertical step-height guard (`<= MAX_FOOT_STEP_HEIGHT_M`).
+    if let Ok(ground_y) = accept_foot_ground(collision, cand_xz[0], cur[1], cand_xz[1]) {
+        return OnFootCollisionResolution {
+            pos: flush_vec3([cand_xz[0], ground_y, cand_xz[1]]),
+            hit_wall,
+            hit_step: false,
+            wall_normal,
+        };
+    }
+
+    // If a slid destination hit an impassable ledge, try keeping the pre-slide contact point.
+    if (contact_xz[0] - cand_xz[0]).abs() > 1e-4 || (contact_xz[1] - cand_xz[1]).abs() > 1e-4 {
+        if let Ok(ground_y) = accept_foot_ground(collision, contact_xz[0], cur[1], contact_xz[1]) {
+            return OnFootCollisionResolution {
+                pos: flush_vec3([contact_xz[0], ground_y, contact_xz[1]]),
+                hit_wall,
+                hit_step: true,
+                wall_normal,
+            };
+        }
+    }
+
+    let stay_y = match accept_foot_ground(collision, cur[0], cur[1], cur[2]) {
+        Ok(y) => y,
+        Err(()) => cur[1],
+    };
+    OnFootCollisionResolution {
+        pos: flush_vec3([cur[0], stay_y, cur[2]]),
+        hit_wall,
+        hit_step: true,
+        wall_normal,
+    }
+}
+
+// ============================================================================
+// Vehicle horizontal wall, high-curb & traffic-car collision response
+// ============================================================================
+
+fn obb_support_radius_xz(
+    normal_xz: [f32; 2],
+    fwd: [f32; 2],
+    right: [f32; 2],
+    half_length: f32,
+    half_width: f32,
+) -> f32 {
+    dot2(normal_xz, fwd).abs() * half_length + dot2(normal_xz, right).abs() * half_width
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consider_vehicle_wall_hit(
+    best: &mut Option<WallSweepHit>,
+    start_xz: [f32; 2],
+    move_dir: [f32; 2],
+    disp_len: f32,
+    fwd: [f32; 2],
+    right: [f32; 2],
+    half_length: f32,
+    half_width: f32,
+    hit: StaticRayHit,
+) {
+    if !is_steep_wall(hit.normal) {
+        return;
+    }
+    let Some(normal_xz) = normalize2([hit.normal[0], hit.normal[2]]) else {
+        return;
+    };
+    let approach_rate = -dot2(move_dir, normal_xz);
+    if approach_rate <= 0.02 {
+        return;
+    }
+    let support = obb_support_radius_xz(normal_xz, fwd, right, half_length, half_width)
+        + VEHICLE_SKIN_WIDTH_M;
+    let to_start = [start_xz[0] - hit.point[0], start_xz[1] - hit.point[2]];
+    let signed_dist = dot2(to_start, normal_xz);
+    let safe_dist = ((signed_dist - support) / approach_rate).clamp(0.0, disp_len);
+    if safe_dist < disp_len - 1e-4 {
+        let replace = match best {
+            Some(prev) => safe_dist < prev.safe_dist,
+            None => true,
+        };
+        if replace {
+            *best = Some(WallSweepHit {
+                safe_dist: flush_pc24(safe_dist),
+                normal_3d: hit.normal,
+                normal_xz,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_vehicle_static_walls(
+    collision: &GameCollision,
+    start: [f32; 3],
+    disp_xz: [f32; 2],
+    fwd: [f32; 2],
+    right: [f32; 2],
+    half_width: f32,
+    half_length: f32,
+) -> Option<WallSweepHit> {
+    let disp_len = (disp_xz[0] * disp_xz[0] + disp_xz[1] * disp_xz[1]).sqrt();
+    if !disp_len.is_finite() || disp_len < 1e-5 {
+        return None;
+    }
+    let move_dir = [disp_xz[0] / disp_len, disp_xz[1] / disp_len];
+    let start_xz = [start[0], start[2]];
+    let travel_sign = if dot2(move_dir, fwd) < 0.0 { -1.0 } else { 1.0 };
+    let reach_l = half_length + VEHICLE_SKIN_WIDTH_M;
+    let reach_w = half_width + VEHICLE_SKIN_WIDTH_M;
+    let forward_ray_len = disp_len + reach_l;
+    let bumper_lat = half_width * 0.78;
+
+    let mut best: Option<WallSweepHit> = None;
+
+    for &height in &VEHICLE_RAY_HEIGHTS_M {
+        let ray_y = flush_pc24(start[1] + height);
+
+        // 1. Center spine sweep along displacement direction.
+        if let Some(hit) = raycast_static_hit(
+            collision,
+            [start[0], ray_y, start[2]],
+            [
+                move_dir[0] * forward_ray_len,
+                0.0,
+                move_dir[1] * forward_ray_len,
+            ],
+        ) {
+            consider_vehicle_wall_hit(
+                &mut best,
+                start_xz,
+                move_dir,
+                disp_len,
+                fwd,
+                right,
+                half_length,
+                half_width,
+                hit,
+            );
+        }
+
+        for &side in &[-1.0_f32, 1.0_f32] {
+            // 2. Leading-corner diagonal sweep from center (always outside walls).
+            let corner_dx =
+                disp_xz[0] + fwd[0] * (travel_sign * reach_l) + right[0] * (side * reach_w);
+            let corner_dz =
+                disp_xz[1] + fwd[1] * (travel_sign * reach_l) + right[1] * (side * reach_w);
+            if let Some(hit) = raycast_static_hit(
+                collision,
+                [start[0], ray_y, start[2]],
+                [corner_dx, 0.0, corner_dz],
+            ) {
+                consider_vehicle_wall_hit(
+                    &mut best,
+                    start_xz,
+                    move_dir,
+                    disp_len,
+                    fwd,
+                    right,
+                    half_length,
+                    half_width,
+                    hit,
+                );
+            }
+
+            // 3. Mid-door lateral sweep from center toward target door edge.
+            let door_dx = disp_xz[0] + right[0] * (side * reach_w);
+            let door_dz = disp_xz[1] + right[1] * (side * reach_w);
+            if let Some(hit) = raycast_static_hit(
+                collision,
+                [start[0], ray_y, start[2]],
+                [door_dx, 0.0, door_dz],
+            ) {
+                consider_vehicle_wall_hit(
+                    &mut best,
+                    start_xz,
+                    move_dir,
+                    disp_len,
+                    fwd,
+                    right,
+                    half_length,
+                    half_width,
+                    hit,
+                );
+            }
+
+            // 4. Lateral clear check + bumper corner parallel forward sweep.
+            let lat_dx = right[0] * (side * reach_w);
+            let lat_dz = right[1] * (side * reach_w);
+            let lateral_hit = raycast_static_hit(
+                collision,
+                [start[0], ray_y, start[2]],
+                [lat_dx, 0.0, lat_dz],
+            );
+            let side_blocked = if let Some(hit) = lateral_hit {
+                consider_vehicle_wall_hit(
+                    &mut best,
+                    start_xz,
+                    move_dir,
+                    disp_len,
+                    fwd,
+                    right,
+                    half_length,
+                    half_width,
+                    hit,
+                );
+                hit.fraction * reach_w < bumper_lat
+            } else {
+                false
+            };
+
+            if !side_blocked {
+                let bx = start[0] + right[0] * (side * bumper_lat);
+                let bz = start[2] + right[1] * (side * bumper_lat);
+                if let Some(hit) = raycast_static_hit(
+                    collision,
+                    [bx, ray_y, bz],
+                    [
+                        move_dir[0] * forward_ray_len,
+                        0.0,
+                        move_dir[1] * forward_ray_len,
+                    ],
+                ) {
+                    consider_vehicle_wall_hit(
+                        &mut best,
+                        start_xz,
+                        move_dir,
+                        disp_len,
+                        fwd,
+                        right,
+                        half_length,
+                        half_width,
+                        hit,
+                    );
+                }
+            }
+        }
+    }
+
+    best
+}
+
+fn ground_is_high_curb(collision: &GameCollision, x: f32, base_y: f32, z: f32) -> (bool, f32) {
+    match query_ground_height_opt(collision, x, base_y, z) {
+        Some(ground_y) => (ground_y - base_y > MAX_VEHICLE_CURB_STEP_M, ground_y),
+        None => (false, base_y),
+    }
+}
+
+/// Estimate the outward horizontal curb normal (pointing back from the raised
+/// sidewalk toward the lower road) by sampling an 8-direction ring around the
+/// curb crossing point.
+fn estimate_curb_normal_xz(
+    collision: &GameCollision,
+    probe_xz: [f32; 2],
+    base_y: f32,
+    fallback_neg_dir: [f32; 2],
+) -> [f32; 2] {
+    const RING_RADIUS_M: f32 = 0.35;
+    const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const OFFSETS: [[f32; 2]; 8] = [
+        [1.0, 0.0],
+        [-1.0, 0.0],
+        [0.0, 1.0],
+        [0.0, -1.0],
+        [DIAG, DIAG],
+        [DIAG, -DIAG],
+        [-DIAG, DIAG],
+        [-DIAG, -DIAG],
+    ];
+
+    let mut sum_x = 0.0_f32;
+    let mut sum_z = 0.0_f32;
+    for dir in OFFSETS {
+        let sx = probe_xz[0] + dir[0] * RING_RADIUS_M;
+        let sz = probe_xz[1] + dir[1] * RING_RADIUS_M;
+        let (is_high, _) = ground_is_high_curb(collision, sx, base_y, sz);
+        let weight = if is_high { -1.0 } else { 1.0 };
+        sum_x += dir[0] * weight;
+        sum_z += dir[1] * weight;
+    }
+
+    normalize2([sum_x, sum_z]).unwrap_or(fallback_neg_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_vehicle_curb(
+    collision: &GameCollision,
+    cur: [f32; 3],
+    cand_xz: [f32; 2],
+    fwd: [f32; 2],
+    right: [f32; 2],
+    half_width: f32,
+    half_length: f32,
+) -> Option<([f32; 3], [f32; 2])> {
+    let (is_curb, _) = ground_is_high_curb(collision, cand_xz[0], cur[1], cand_xz[1]);
+    if !is_curb {
+        return None;
+    }
+
+    // Binary-search along `cur -> cand` to find the furthest safe road point.
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut safe_y = cur[1];
+    for _ in 0..5 {
+        let mid = (lo + hi) * 0.5;
+        let mx = cur[0] + (cand_xz[0] - cur[0]) * mid;
+        let mz = cur[2] + (cand_xz[1] - cur[2]) * mid;
+        let (mid_curb, mid_y) = ground_is_high_curb(collision, mx, cur[1], mz);
+        if mid_curb {
+            hi = mid;
+        } else {
+            lo = mid;
+            safe_y = mid_y;
+        }
+    }
+
+    let contact_xz = [
+        flush_pc24(cur[0] + (cand_xz[0] - cur[0]) * lo),
+        flush_pc24(cur[2] + (cand_xz[1] - cur[2]) * lo),
+    ];
+    let probe_t = (lo + 0.1).min(1.0);
+    let probe_xz = [
+        cur[0] + (cand_xz[0] - cur[0]) * probe_t,
+        cur[2] + (cand_xz[1] - cur[2]) * probe_t,
+    ];
+    let fallback_normal =
+        normalize2([cur[0] - cand_xz[0], cur[2] - cand_xz[1]]).unwrap_or([-fwd[0], -fwd[1]]);
+    let curb_normal = estimate_curb_normal_xz(collision, probe_xz, cur[1], fallback_normal);
+
+    // Project remaining displacement onto the curb tangent so cars slide along sidewalks.
+    let rem = [
+        flush_pc24(cand_xz[0] - contact_xz[0]),
+        flush_pc24(cand_xz[1] - contact_xz[1]),
+    ];
+    let slide = project_onto_wall_tangent(rem, curb_normal);
+    let slide_len = (slide[0] * slide[0] + slide[1] * slide[1]).sqrt();
+
+    if slide_len > 1e-4 {
+        let contact_pos = [contact_xz[0], safe_y, contact_xz[1]];
+        let slid_xz = if let Some(wall_hit) = sweep_vehicle_static_walls(
+            collision,
+            contact_pos,
+            slide,
+            fwd,
+            right,
+            half_width,
+            half_length,
+        ) {
+            let slide_dir = [slide[0] / slide_len, slide[1] / slide_len];
+            [
+                flush_pc24(contact_xz[0] + slide_dir[0] * wall_hit.safe_dist),
+                flush_pc24(contact_xz[1] + slide_dir[1] * wall_hit.safe_dist),
+            ]
+        } else {
+            [
+                flush_pc24(contact_xz[0] + slide[0]),
+                flush_pc24(contact_xz[1] + slide[1]),
+            ]
+        };
+
+        let (slid_is_curb, slid_y) = ground_is_high_curb(collision, slid_xz[0], cur[1], slid_xz[1]);
+        if !slid_is_curb {
+            return Some((flush_vec3([slid_xz[0], slid_y, slid_xz[1]]), curb_normal));
+        }
+    }
+
+    Some((
+        flush_vec3([contact_xz[0], safe_y, contact_xz[1]]),
+        curb_normal,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_obb_overlap_2d(
+    center_a: [f32; 2],
+    u_a: [f32; 2],
+    v_a: [f32; 2],
+    half_l_a: f32,
+    half_w_a: f32,
+    center_b: [f32; 2],
+    u_b: [f32; 2],
+    v_b: [f32; 2],
+    half_l_b: f32,
+    half_w_b: f32,
+    fallback_sep_dir: [f32; 2],
+) -> Option<([f32; 2], f32)> {
+    let d = [center_a[0] - center_b[0], center_a[1] - center_b[1]];
+    let r_a = (half_l_a * half_l_a + half_w_a * half_w_a).sqrt();
+    let r_b = (half_l_b * half_l_b + half_w_b * half_w_b).sqrt();
+    let max_r = r_a + r_b + 0.05;
+    if d[0] * d[0] + d[1] * d[1] >= max_r * max_r {
+        return None;
+    }
+
+    let axes = [u_a, v_a, u_b, v_b];
+    let mut min_overlap = f32::INFINITY;
+    let mut best_axis = fallback_sep_dir;
+
+    for axis in axes {
+        let proj_d = dot2(d, axis);
+        let ext_a = dot2(u_a, axis).abs() * half_l_a + dot2(v_a, axis).abs() * half_w_a;
+        let ext_b = dot2(u_b, axis).abs() * half_l_b + dot2(v_b, axis).abs() * half_w_b;
+        let overlap = (ext_a + ext_b) - proj_d.abs();
+        if overlap <= 0.0 {
+            return None;
+        }
+        if overlap < min_overlap {
+            min_overlap = overlap;
+            if proj_d.abs() < 1e-6 {
+                best_axis = if dot2(axis, fallback_sep_dir) >= 0.0 {
+                    axis
+                } else {
+                    [flush_pc24(-axis[0]), flush_pc24(-axis[1])]
+                };
+            } else if proj_d > 0.0 {
+                best_axis = axis;
+            } else {
+                best_axis = [flush_pc24(-axis[0]), flush_pc24(-axis[1])];
+            }
+        }
+    }
+
+    Some((best_axis, flush_pc24(min_overlap)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_traffic_car_collisions(
+    cand_pos: [f32; 3],
+    fwd: [f32; 2],
+    right: [f32; 2],
+    speed_mps: f32,
+    half_width: f32,
+    half_length: f32,
+    traffic_cars: &[ActiveTrafficCarState],
+    player_car_actor: Option<ActorReferenceId>,
+    player_car_frame: Option<FrameKey>,
+) -> Option<TrafficSeparation> {
+    if traffic_cars.is_empty() {
+        return None;
+    }
+    let travel_dir = if speed_mps < 0.0 {
+        [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
+    } else {
+        fwd
+    };
+    let fallback_sep = [flush_pc24(-travel_dir[0]), flush_pc24(-travel_dir[1])];
+    let player_vel = [
+        flush_pc24(fwd[0] * speed_mps),
+        flush_pc24(fwd[1] * speed_mps),
+    ];
+
+    let mut pos_xz = [cand_pos[0], cand_pos[2]];
+    let mut hit_any = false;
+    let mut max_closing = 0.0_f32;
+    let mut max_head_on = 0.0_f32;
+
+    for traffic in traffic_cars {
+        if let Some(pframe) = player_car_frame {
+            if traffic.frame == pframe {
+                continue;
+            }
+        }
+        if let Some(pactor) = player_car_actor {
+            if traffic.car_actor == Some(pactor) {
+                continue;
+            }
+        }
+        if !traffic.pos[0].is_finite() || !traffic.pos[1].is_finite() || !traffic.pos[2].is_finite()
+        {
+            continue;
+        }
+        if (traffic.pos[1] - cand_pos[1]).abs() > TRAFFIC_VERTICAL_TOLERANCE_M {
+            continue;
+        }
+
+        let u_b = normalize2([traffic.dir[0], traffic.dir[2]]).unwrap_or([0.0, 1.0]);
+        let v_b = [u_b[1], flush_pc24(-u_b[0])];
+        let center_b = [flush_pc24(traffic.pos[0]), flush_pc24(traffic.pos[2])];
+
+        if let Some((sep_normal, overlap)) = test_obb_overlap_2d(
+            pos_xz,
+            fwd,
+            right,
+            half_length,
+            half_width,
+            center_b,
+            u_b,
+            v_b,
+            TRAFFIC_CAR_HALF_LENGTH_M,
+            TRAFFIC_CAR_HALF_WIDTH_M,
+            fallback_sep,
+        ) {
+            hit_any = true;
+            let push = overlap + VEHICLE_SKIN_WIDTH_M;
+            pos_xz[0] = flush_pc24(pos_xz[0] + sep_normal[0] * push);
+            pos_xz[1] = flush_pc24(pos_xz[1] + sep_normal[1] * push);
+
+            let t_speed = if traffic.speed_mps.is_finite() {
+                traffic.speed_mps
+            } else {
+                0.0
+            };
+            let traffic_vel = [flush_pc24(u_b[0] * t_speed), flush_pc24(u_b[1] * t_speed)];
+            let rel_vel = [
+                flush_pc24(player_vel[0] - traffic_vel[0]),
+                flush_pc24(player_vel[1] - traffic_vel[1]),
+            ];
+            let head_on = (-dot2(travel_dir, sep_normal)).clamp(0.0, 1.0);
+            let normal_closing = (-dot2(rel_vel, sep_normal)).max(0.0);
+            let scrape_floor = speed_mps.abs() * (0.15 + 0.35 * head_on);
+            let closing = normal_closing.max(scrape_floor);
+
+            if head_on > max_head_on {
+                max_head_on = head_on;
+            }
+            if closing > max_closing {
+                max_closing = closing;
+            }
+        }
+    }
+
+    if !hit_any {
+        return None;
+    }
+
+    Some(TrafficSeparation {
+        push_xz: [
+            flush_pc24(pos_xz[0] - cand_pos[0]),
+            flush_pc24(pos_xz[1] - cand_pos[2]),
+        ],
+        closing_speed_mps: flush_pc24(max_closing),
+        head_on: flush_pc24(max_head_on),
+    })
+}
+
+fn adjust_vehicle_speed(speed_mps: f32, head_on: f32) -> f32 {
+    let speed = flush_pc24(speed_mps);
+    let abs_speed = speed.abs();
+    if abs_speed < 1e-4 {
+        return 0.0;
+    }
+    let h = head_on.clamp(0.0, 1.0);
+    if h >= VEHICLE_HEAD_ON_STOP_THRESHOLD {
+        // Head-on impact: stop cleanly at city speeds, add a small damped bumper
+        // rebound on high-speed crashes.
+        if abs_speed > VEHICLE_REBOUND_THRESHOLD_MPS {
+            let rebound =
+                ((abs_speed - VEHICLE_REBOUND_THRESHOLD_MPS) * 0.15).min(VEHICLE_MAX_REBOUND_MPS);
+            return flush_pc24(-speed.signum() * rebound);
+        }
+        return 0.0;
+    }
+    // Glancing wall/curb/traffic scrape: project speed onto tangent with mild
+    // angle-proportional scrape friction.
+    let tangential = (1.0 - h * h).max(0.0).sqrt();
+    let friction = 1.0 - 0.25 * h;
+    flush_pc24(speed * tangential * friction)
+}
+
+/// Resolve a driven vehicle's horizontal step from `cur_pos` toward `desired_pos`
+/// against static level walls, high sidewalks/curbs (`> 0.28 m`), and active
+/// city traffic cars.
+///
+/// - Casts bumper (`+0.45 m`) and door (`+0.95 m`) multi-ray sweeps against
+///   static level geometry (`GameCollision::test_line_v`), sliding cleanly
+///   along glancing walls.
+/// - Rejects ground step jumps exceeding [`MAX_VEHICLE_CURB_STEP_M`] (`0.28 m`),
+///   projecting residual motion along the sidewalk curb tangent while allowing
+///   gentle road slopes (`<= 0.28 m`).
+/// - Separates horizontally via 2D OBB SAT against active `traffic_cars`
+///   (skipping `player_car_actor` / `player_car_frame`).
+/// - Projects longitudinal speed onto the glancing tangent with angle-proportional
+///   damping, clean head-on stops/rebounds, and normalized `impact_intensity`
+///   in `[0.0, 1.0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_vehicle_move(
+    collision: &GameCollision,
+    cur_pos: [f32; 3],
+    desired_pos: [f32; 3],
+    yaw_rad: f32,
+    speed_mps: f32,
+    half_width_m: f32,
+    half_length_m: f32,
+    traffic_cars: &[ActiveTrafficCarState],
+    player_car_actor: Option<ActorReferenceId>,
+    player_car_frame: Option<FrameKey>,
+) -> VehicleCollisionResolution {
+    let cur = flush_vec3(cur_pos);
+    let desired = flush_vec3(desired_pos);
+    let speed = flush_pc24(speed_mps);
+    let half_w = if half_width_m.is_finite() && half_width_m >= 0.2 {
+        half_width_m.min(4.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_WIDTH_M
+    };
+    let half_l = if half_length_m.is_finite() && half_length_m >= 0.4 {
+        half_length_m.min(8.0)
+    } else {
+        VEHICLE_DEFAULT_HALF_LENGTH_M
+    };
+
+    let (fwd, right) = forward_and_right_from_yaw(yaw_rad);
+    let travel_dir = if speed < 0.0 {
+        [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
+    } else {
+        fwd
+    };
+
+    let disp_xz = [
+        flush_pc24(desired[0] - cur[0]),
+        flush_pc24(desired[2] - cur[2]),
+    ];
+    let disp_len = (disp_xz[0] * disp_xz[0] + disp_xz[1] * disp_xz[1]).sqrt();
+
+    let mut hit_wall = false;
+    let mut hit_curb = false;
+    let mut hit_traffic = false;
+    let mut max_head_on = 0.0_f32;
+    let mut max_closing_speed = 0.0_f32;
+
+    // 1. Static level wall sweep + tangent slide & re-verification.
+    let mut cand_xz = [desired[0], desired[2]];
+    if disp_len >= 1e-5 {
+        let move_dir = [disp_xz[0] / disp_len, disp_xz[1] / disp_len];
+        if let Some(wall_hit) =
+            sweep_vehicle_static_walls(collision, cur, disp_xz, fwd, right, half_w, half_l)
+        {
+            hit_wall = true;
+            let wall_head_on = (-dot2(travel_dir, wall_hit.normal_xz)).clamp(0.0, 1.0);
+            if wall_head_on > max_head_on {
+                max_head_on = wall_head_on;
+            }
+            let wall_closing = speed.abs() * wall_head_on.max(0.15);
+            if wall_closing > max_closing_speed {
+                max_closing_speed = wall_closing;
+            }
+
+            let contact = [
+                flush_pc24(cur[0] + move_dir[0] * wall_hit.safe_dist),
+                flush_pc24(cur[2] + move_dir[1] * wall_hit.safe_dist),
+            ];
+            let rem = [
+                flush_pc24(desired[0] - contact[0]),
+                flush_pc24(desired[2] - contact[1]),
+            ];
+            let slide = project_onto_wall_tangent(rem, wall_hit.normal_xz);
+            let slide_len = (slide[0] * slide[0] + slide[1] * slide[1]).sqrt();
+            if slide_len > 1e-4 {
+                let contact_pos = [contact[0], cur[1], contact[1]];
+                cand_xz = if let Some(second_hit) = sweep_vehicle_static_walls(
+                    collision,
+                    contact_pos,
+                    slide,
+                    fwd,
+                    right,
+                    half_w,
+                    half_l,
+                ) {
+                    let slide_dir = [slide[0] / slide_len, slide[1] / slide_len];
+                    let second_head_on = (-dot2(travel_dir, second_hit.normal_xz)).clamp(0.0, 1.0);
+                    if second_head_on > max_head_on {
+                        max_head_on = second_head_on;
+                    }
+                    [
+                        flush_pc24(contact[0] + slide_dir[0] * second_hit.safe_dist),
+                        flush_pc24(contact[1] + slide_dir[1] * second_hit.safe_dist),
+                    ]
+                } else {
+                    [
+                        flush_pc24(contact[0] + slide[0]),
+                        flush_pc24(contact[1] + slide[1]),
+                    ]
+                };
+            } else {
+                cand_xz = contact;
+            }
+        }
+    }
+
+    // 2. High-curb check (`> MAX_VEHICLE_CURB_STEP_M`) with sidewalk tangent sliding.
+    let mut cand_pos = if let Some((curb_pos, curb_normal)) =
+        resolve_vehicle_curb(collision, cur, cand_xz, fwd, right, half_w, half_l)
+    {
+        hit_curb = true;
+        let curb_head_on = (-dot2(travel_dir, curb_normal)).clamp(0.0, 1.0);
+        if curb_head_on > max_head_on {
+            max_head_on = curb_head_on;
+        }
+        let curb_closing = speed.abs() * curb_head_on.max(0.15);
+        if curb_closing > max_closing_speed {
+            max_closing_speed = curb_closing;
+        }
+        curb_pos
+    } else {
+        let ground_y =
+            query_ground_height_opt(collision, cand_xz[0], cur[1], cand_xz[1]).unwrap_or(cur[1]);
+        flush_vec3([cand_xz[0], ground_y, cand_xz[1]])
+    };
+
+    // 3. Horizontal 2D OBB separation against active city traffic cars.
+    // For unusually long single-frame steps, test midpoint first to prevent tunneling.
+    let step_dx = cand_pos[0] - cur[0];
+    let step_dz = cand_pos[2] - cur[2];
+    let mut pushed_xz = [cand_pos[0], cand_pos[2]];
+    if step_dx * step_dx + step_dz * step_dz > half_l * half_l {
+        let mid_pos = flush_vec3([
+            cur[0] + step_dx * 0.5,
+            (cur[1] + cand_pos[1]) * 0.5,
+            cur[2] + step_dz * 0.5,
+        ]);
+        if let Some(mid_sep) = resolve_traffic_car_collisions(
+            mid_pos,
+            fwd,
+            right,
+            speed,
+            half_w,
+            half_l,
+            traffic_cars,
+            player_car_actor,
+            player_car_frame,
+        ) {
+            hit_traffic = true;
+            pushed_xz = [
+                flush_pc24(mid_pos[0] + mid_sep.push_xz[0]),
+                flush_pc24(mid_pos[2] + mid_sep.push_xz[1]),
+            ];
+            cand_pos[0] = pushed_xz[0];
+            cand_pos[2] = pushed_xz[1];
+            if mid_sep.head_on > max_head_on {
+                max_head_on = mid_sep.head_on;
+            }
+            if mid_sep.closing_speed_mps > max_closing_speed {
+                max_closing_speed = mid_sep.closing_speed_mps;
+            }
+        }
+    }
+
+    if let Some(sep) = resolve_traffic_car_collisions(
+        cand_pos,
+        fwd,
+        right,
+        speed,
+        half_w,
+        half_l,
+        traffic_cars,
+        player_car_actor,
+        player_car_frame,
+    ) {
+        hit_traffic = true;
+        pushed_xz = [
+            flush_pc24(cand_pos[0] + sep.push_xz[0]),
+            flush_pc24(cand_pos[2] + sep.push_xz[1]),
+        ];
+        if sep.head_on > max_head_on {
+            max_head_on = sep.head_on;
+        }
+        if sep.closing_speed_mps > max_closing_speed {
+            max_closing_speed = sep.closing_speed_mps;
+        }
+    }
+
+    if hit_traffic {
+        // Re-verify that traffic separation (from midpoint or endpoint) never
+        // shoves the player car through a static wall or clips into a high curb.
+        let push_disp = [
+            flush_pc24(pushed_xz[0] - cur[0]),
+            flush_pc24(pushed_xz[1] - cur[2]),
+        ];
+        let push_len = (push_disp[0] * push_disp[0] + push_disp[1] * push_disp[1]).sqrt();
+        let final_xz = if push_len >= 1e-5 {
+            if let Some(wall_hit) =
+                sweep_vehicle_static_walls(collision, cur, push_disp, fwd, right, half_w, half_l)
+            {
+                hit_wall = true;
+                let dir = [push_disp[0] / push_len, push_disp[1] / push_len];
+                [
+                    flush_pc24(cur[0] + dir[0] * wall_hit.safe_dist),
+                    flush_pc24(cur[2] + dir[1] * wall_hit.safe_dist),
+                ]
+            } else {
+                pushed_xz
+            }
+        } else {
+            pushed_xz
+        };
+        if let Some((curb_pos, _)) =
+            resolve_vehicle_curb(collision, cur, final_xz, fwd, right, half_w, half_l)
+        {
+            hit_curb = true;
+            let (still_curb, _) = ground_is_high_curb(collision, curb_pos[0], cur[1], curb_pos[2]);
+            cand_pos = if still_curb { cur } else { curb_pos };
+        } else {
+            let ground_y = query_ground_height_opt(collision, final_xz[0], cur[1], final_xz[1])
+                .unwrap_or(cur[1]);
+            cand_pos = flush_vec3([final_xz[0], ground_y, final_xz[1]]);
+        }
+    }
+
+    let any_hit = hit_wall || hit_curb || hit_traffic;
+    let adjusted_speed_mps = if any_hit {
+        adjust_vehicle_speed(speed, max_head_on)
+    } else {
+        speed
+    };
+    let impact_intensity = if any_hit {
+        flush_pc24((max_closing_speed / IMPACT_MAX_SPEED_MPS).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+
+    VehicleCollisionResolution {
+        pos: flush_vec3(cand_pos),
+        adjusted_speed_mps,
+        hit_wall,
+        hit_curb,
+        hit_traffic,
+        impact_intensity,
+    }
+}
+
+// ============================================================================
+// `MissionLoadSession` convenience wrappers
+// ============================================================================
+
+impl MissionLoadSession {
+    /// Resolve Tommy's on-foot horizontal movement against this session's
+    /// static [`GameCollision`] level.
+    pub(crate) fn resolve_session_on_foot_move(
+        &self,
+        cur_pos: [f32; 3],
+        desired_pos: [f32; 3],
+    ) -> OnFootCollisionResolution {
+        resolve_on_foot_move(
+            &self.collision,
+            cur_pos,
+            desired_pos,
+            PLAYER_COLLISION_RADIUS_M,
+        )
+    }
+
+    /// Resolve the player's driven vehicle movement against this session's
+    /// static [`GameCollision`] level and live [`super::city_tick::CityTickState`]
+    /// traffic cars.
+    pub(crate) fn resolve_session_vehicle_move(
+        &self,
+        cur_pos: [f32; 3],
+        desired_pos: [f32; 3],
+        yaw_rad: f32,
+        speed_mps: f32,
+        car_actor: ActorReferenceId,
+        car_frame: FrameKey,
+    ) -> VehicleCollisionResolution {
+        resolve_vehicle_move(
+            &self.collision,
+            cur_pos,
+            desired_pos,
+            yaw_rad,
+            speed_mps,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &self.gameplay_tick.city_tick.traffic_cars,
+            Some(car_actor),
+            Some(car_frame),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_collision::{
+        CollisionLevelScene, LoadCollisionOutcome, LodVertexBuffer, KLZ_LEVEL_VERTICES, KLZ_MAGIC,
+    };
+    use std::convert::Infallible;
+    use std::f32::consts::FRAC_PI_4;
+
+    struct StaticSourceScene {
+        bytes: Vec<u8>,
+    }
+
+    impl CollisionLevelScene for StaticSourceScene {
+        type Error = Infallible;
+
+        fn read_source(&mut self, _name: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+            Ok(Some(self.bytes.clone()))
+        }
+
+        fn find_frame_fast(&mut self, _name: &[u8]) -> Result<Option<FrameKey>, Self::Error> {
+            Ok(None)
+        }
+
+        fn frame_type(&mut self, _frame: FrameKey) -> Result<u32, Self::Error> {
+            Ok(0)
+        }
+
+        fn set_visual_space_world(&mut self, _frame: FrameKey) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn lock_lod0_vertices(
+            &mut self,
+            _frame: FrameKey,
+        ) -> Result<Option<LodVertexBuffer>, Self::Error> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestTri {
+        verts: [[f32; 3]; 3],
+        outward_normal: [f32; 3],
+    }
+
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_f32(out: &mut Vec<u8>, v: f32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn make_quad_tris(
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        p3: [f32; 3],
+        outward_normal: [f32; 3],
+    ) -> [TestTri; 2] {
+        let n = normalize3(outward_normal).expect("non-zero test normal");
+        [
+            TestTri {
+                verts: [p0, p1, p2],
+                outward_normal: n,
+            },
+            TestTri {
+                verts: [p0, p2, p3],
+                outward_normal: n,
+            },
+        ]
+    }
+
+    /// Build a coherent 1x1-cell (`[-50, 50] x [-50, 50]`) static KLZ collision
+    /// world from arbitrary triangles (automatically sorting each triangle's
+    /// vertices and cell references in ascending-X order for `LineInTreeLevel`).
+    fn build_test_collision(raw_tris: &[TestTri]) -> GameCollision {
+        let mut tris: Vec<TestTri> = raw_tris
+            .iter()
+            .map(|t| {
+                let mut v = t.verts;
+                v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                TestTri {
+                    verts: v,
+                    outward_normal: t.outward_normal,
+                }
+            })
+            .collect();
+        tris.sort_by(|a, b| a.verts[0][0].total_cmp(&b.verts[0][0]));
+
+        let face_count = tris.len() as u32;
+        let vertex_count = face_count * 3;
+        let mut data = Vec::new();
+
+        // tCollisionLevel header (0x68 bytes)
+        push_f32(&mut data, -50.0); // min_x
+        push_f32(&mut data, -50.0); // min_z
+        push_f32(&mut data, 50.0); // max_x
+        push_f32(&mut data, 50.0); // max_z
+        push_f32(&mut data, 100.0); // cell_size_x
+        push_f32(&mut data, 100.0); // cell_size_z
+        push_u32(&mut data, 1); // width
+        push_u32(&mut data, 1); // height
+        push_f32(&mut data, 100.0); // dyn_cell_size
+        push_u32(&mut data, 0); // +0x24
+        push_u32(&mut data, 0); // +0x28
+        push_u32(&mut data, 0); // +0x2c
+        push_u32(&mut data, face_count); // +0x30 face_count
+        push_u32(&mut data, 0); // +0x34
+        push_u32(&mut data, 0); // +0x38 xtobb_count
+        push_u32(&mut data, 0); // +0x3c
+        push_u32(&mut data, 0); // +0x40 aabb_count
+        push_u32(&mut data, 0); // +0x44
+        push_u32(&mut data, 0); // +0x48 sphere_count
+        push_u32(&mut data, 0); // +0x4c
+        push_u32(&mut data, 0); // +0x50 obb_count
+        push_u32(&mut data, 0); // +0x54
+        push_u32(&mut data, 0); // +0x58 cylinder_count
+        push_u32(&mut data, 0); // +0x5c
+        push_u32(&mut data, vertex_count); // +0x60 vertex_count
+        push_u32(&mut data, 0); // +0x64
+        assert_eq!(data.len(), 0x68);
+
+        // Padding arrays: 4*(width+1) + 4*(height+2) = 20 bytes
+        data.resize(data.len() + 20, 0);
+
+        // Faces (32 bytes each)
+        for (idx, tri) in tris.iter().enumerate() {
+            let v_base = (idx * 3) as u32;
+            let stored_n = [
+                -tri.outward_normal[0],
+                -tri.outward_normal[1],
+                -tri.outward_normal[2],
+            ];
+            let p0 = tri.verts[0];
+            let d = -(stored_n[0] * p0[0] + stored_n[1] * p0[1] + stored_n[2] * p0[2]);
+            push_u32(&mut data, 0); // properties (GrantCoherence classifies)
+            push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | v_base);
+            push_u32(&mut data, v_base + 1);
+            push_u32(&mut data, v_base + 2);
+            push_f32(&mut data, stored_n[0]);
+            push_f32(&mut data, stored_n[1]);
+            push_f32(&mut data, stored_n[2]);
+            push_f32(&mut data, d);
+        }
+
+        // Level vertices (12 bytes each)
+        for tri in &tris {
+            for v in tri.verts {
+                push_f32(&mut data, v[0]);
+                push_f32(&mut data, v[1]);
+                push_f32(&mut data, v[2]);
+            }
+        }
+
+        // 4-byte sentinel before cells
+        push_u32(&mut data, 0);
+
+        // Cell 0 header (16 bytes): count, reserved[2], max_y
+        push_u32(&mut data, face_count);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 20.0);
+
+        // Cell 0 triangle references in ascending-X order
+        for idx in 0..tris.len() {
+            let offset = (idx * 32) as u32;
+            push_u32(
+                &mut data,
+                (u32::from(PrimitiveKind::Triangle.tag()) << 24) | offset,
+            );
+        }
+
+        let pad = face_count as usize + (((4 - (face_count & 3)) & 3) as usize);
+        data.resize(data.len() + pad, 0);
+
+        let mut file = Vec::new();
+        push_u32(&mut file, KLZ_MAGIC);
+        push_u32(&mut file, 5);
+        push_u32(&mut file, 0x18); // data_offset
+        push_u32(&mut file, 0); // link_count
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        file.extend_from_slice(&data);
+
+        let mut collision = GameCollision::default();
+        let mut scene = StaticSourceScene { bytes: file };
+        assert_eq!(
+            collision.load_collision("test.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+        collision
+    }
+
+    fn flat_ground_tris(y: f32) -> [TestTri; 2] {
+        make_quad_tris(
+            [-40.0, y, -40.0],
+            [-40.0, y, 40.0],
+            [40.0, y, 40.0],
+            [40.0, y, -40.0],
+            [0.0, 1.0, 0.0],
+        )
+    }
+
+    fn dummy_traffic_car(
+        frame_id: u32,
+        actor_id: Option<u32>,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        speed_mps: f32,
+    ) -> ActiveTrafficCarState {
+        ActiveTrafficCarState {
+            pool_index: 0,
+            frame: FrameKey(frame_id),
+            car_actor: actor_id.map(ActorReferenceId::from_existing),
+            from_id: 0,
+            to_id: 1,
+            seg_progress: 0.0,
+            seg_length: 20.0,
+            pos,
+            dir,
+            speed_mps,
+            target_speed_mps: speed_mps,
+            lane_offset_m: 1.75,
+            wheel_spin_rad: 0.0,
+            wheel_frames: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unobstructed_on_foot_and_vehicle_move_reaches_target_cleanly() {
+        let collision = build_test_collision(&flat_ground_tris(0.0));
+
+        let foot = resolve_on_foot_move(
+            &collision,
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 2.5],
+            PLAYER_COLLISION_RADIUS_M,
+        );
+        assert!(!foot.hit_wall);
+        assert!(!foot.hit_step);
+        assert!(foot.wall_normal.is_none());
+        assert!((foot.pos[0] - 1.5).abs() < 1e-4);
+        assert!(foot.pos[1].abs() < 1e-4);
+        assert!((foot.pos[2] - 2.5).abs() < 1e-4);
+
+        let car = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0],
+            0.0,
+            12.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(!car.hit_wall);
+        assert!(!car.hit_curb);
+        assert!(!car.hit_traffic);
+        assert_eq!(car.impact_intensity, 0.0);
+        assert!((car.adjusted_speed_mps - 12.0).abs() < 1e-4);
+        assert!((car.pos[2] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn head_on_wall_stops_vehicle_before_clipping() {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        // Vertical wall at z = 5.0 facing -Z (outward normal = [0, 0, -1]).
+        tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.0, 5.0],
+            [-10.0, 4.0, 5.0],
+            [10.0, 4.0, 5.0],
+            [10.0, 0.0, 5.0],
+            [0.0, 0.0, -1.0],
+        ));
+        let collision = build_test_collision(&tris);
+
+        let res = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 6.0],
+            0.0,
+            9.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(res.hit_wall);
+        assert!(!res.hit_curb);
+        assert!(!res.hit_traffic);
+        // Front bumper (center.z + 2.05) must remain strictly in front of z = 5.0.
+        assert!(
+            res.pos[2] + VEHICLE_DEFAULT_HALF_LENGTH_M <= 5.0,
+            "car clipped through wall: pos={:?}",
+            res.pos
+        );
+        assert_eq!(res.adjusted_speed_mps, 0.0);
+        assert!(res.impact_intensity > 0.3 && res.impact_intensity <= 1.0);
+    }
+
+    #[test]
+    fn glancing_45_degree_wall_slides_vehicle_and_preserves_tangential_travel() {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        // 45-degree diagonal wall along `x + z = 6.0`, outward normal (-1/sqrt2, 0, -1/sqrt2).
+        tris.extend_from_slice(&make_quad_tris(
+            [-4.0, 0.0, 10.0],
+            [-4.0, 4.0, 10.0],
+            [10.0, 4.0, -4.0],
+            [10.0, 0.0, -4.0],
+            [-1.0, 0.0, -1.0],
+        ));
+        let collision = build_test_collision(&tris);
+
+        // Drive along +Z from (0, 0, 1) toward (0, 0, 6) at 10 m/s (45 deg incidence).
+        let res = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 6.0],
+            0.0,
+            10.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(res.hit_wall);
+        // Sliding along wall `x + z = 6.0` must push car tangentially into -X and +Z.
+        assert!(
+            res.pos[0] < -0.5,
+            "expected tangential slide in -X, got pos={:?}",
+            res.pos
+        );
+        assert!(
+            res.pos[2] > 3.0,
+            "expected forward tangential progress in +Z, got pos={:?}",
+            res.pos
+        );
+        // Front-right corner (pos.x + 0.85, pos.z + 2.05) must stay on valid side `x + z <= 6.0`.
+        let front_right_sum = (res.pos[0] + VEHICLE_DEFAULT_HALF_WIDTH_M)
+            + (res.pos[2] + VEHICLE_DEFAULT_HALF_LENGTH_M);
+        assert!(
+            front_right_sum <= 6.0 + 1e-3,
+            "car corner penetrated 45 deg wall: x+z={front_right_sum}, pos={:?}",
+            res.pos
+        );
+        // Tangential momentum preserved (strictly > 4 m/s, strictly < original 10 m/s).
+        assert!(
+            res.adjusted_speed_mps > 4.0 && res.adjusted_speed_mps < 9.0,
+            "unexpected glancing speed: {}",
+            res.adjusted_speed_mps
+        );
+    }
+
+    #[test]
+    fn high_curb_rejected_while_gentle_road_slope_allowed() {
+        // Scene A: Road at y = 0.0 for x < 2.0, high Downtown sidewalk at y = 0.40 for x >= 2.0.
+        let mut curb_tris = Vec::new();
+        curb_tris.extend_from_slice(&make_quad_tris(
+            [-20.0, 0.0, -20.0],
+            [-20.0, 0.0, 20.0],
+            [2.0, 0.0, 20.0],
+            [2.0, 0.0, -20.0],
+            [0.0, 1.0, 0.0],
+        ));
+        curb_tris.extend_from_slice(&make_quad_tris(
+            [2.0, 0.40, -20.0],
+            [2.0, 0.40, 20.0],
+            [20.0, 0.40, 20.0],
+            [20.0, 0.40, -20.0],
+            [0.0, 1.0, 0.0],
+        ));
+        let curb_collision = build_test_collision(&curb_tris);
+
+        // Drive diagonally toward the high sidewalk (+X, +Z).
+        let curb_res = resolve_vehicle_move(
+            &curb_collision,
+            [1.0, 0.0, 0.0],
+            [3.0, 0.0, 2.0],
+            FRAC_PI_4,
+            10.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(curb_res.hit_curb, "expected high curb rejection");
+        assert!(
+            curb_res.pos[0] <= 2.01,
+            "car climbed onto high sidewalk: pos={:?}",
+            curb_res.pos
+        );
+        assert!(
+            curb_res.pos[1] <= MAX_VEHICLE_CURB_STEP_M,
+            "car y jumped over curb: pos={:?}",
+            curb_res.pos
+        );
+        assert!(
+            curb_res.pos[2] > 0.5,
+            "expected vehicle to slide along sidewalk in +Z: pos={:?}",
+            curb_res.pos
+        );
+
+        // Scene B: Gentle road ramp rising 0.20 m over 2.0 m (<= 0.28 m step).
+        let slope_tris = make_quad_tris(
+            [-10.0, 0.0, 0.0],
+            [-10.0, 0.20, 2.0],
+            [10.0, 0.20, 2.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 2.0, -0.20],
+        );
+        let slope_collision = build_test_collision(&slope_tris);
+        let slope_res = resolve_vehicle_move(
+            &slope_collision,
+            [0.0, 0.0, 0.2],
+            [0.0, 0.0, 1.8],
+            0.0,
+            10.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(!slope_res.hit_curb, "gentle slope should not trigger curb");
+        assert!(!slope_res.hit_wall, "gentle slope should not trigger wall");
+        assert!((slope_res.pos[2] - 1.8).abs() < 1e-3);
+        assert!(
+            (slope_res.pos[1] - 0.18).abs() < 0.02,
+            "expected car to climb gentle slope smoothly: pos={:?}",
+            slope_res.pos
+        );
+        assert!((slope_res.adjusted_speed_mps - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn traffic_car_bumper_collision_separates_and_skips_player_own_car() {
+        let collision = build_test_collision(&flat_ground_tris(0.0));
+        let player_actor = ActorReferenceId::from_existing(77);
+        let player_frame = FrameKey(770);
+
+        let own_car = dummy_traffic_car(770, Some(77), [0.0, 0.0, 0.5], [0.0, 0.0, 1.0], 10.0);
+        let other_car = dummy_traffic_car(880, Some(88), [0.0, 0.0, 4.0], [0.0, 0.0, 1.0], 0.0);
+
+        // Player's own car alone must be skipped cleanly.
+        let self_only = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.8],
+            0.0,
+            10.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            std::slice::from_ref(&own_car),
+            Some(player_actor),
+            Some(player_frame),
+        );
+        assert!(!self_only.hit_traffic);
+        assert!((self_only.pos[2] - 0.8).abs() < 1e-4);
+
+        // Rear-ending `other_car` at z = 4.0 must push player back outside combined length 4.10 m.
+        let hit = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, -0.5],
+            [0.0, 0.0, 0.6],
+            0.0,
+            10.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[own_car, other_car],
+            Some(player_actor),
+            Some(player_frame),
+        );
+        assert!(hit.hit_traffic);
+        assert!(
+            4.0 - hit.pos[2] >= VEHICLE_DEFAULT_HALF_LENGTH_M + TRAFFIC_CAR_HALF_LENGTH_M,
+            "vehicles still overlapping after separation: pos={:?}",
+            hit.pos
+        );
+        assert!(
+            hit.impact_intensity > 0.4 && hit.impact_intensity <= 1.0,
+            "expected strong impact intensity, got {}",
+            hit.impact_intensity
+        );
+        assert_eq!(hit.adjusted_speed_mps, 0.0);
+    }
+
+    #[test]
+    fn on_foot_wall_slide_and_step_height_guard() {
+        // Part 1: 45-degree building wall along `x + z = 3.0`.
+        let mut wall_tris = Vec::new();
+        wall_tris.extend_from_slice(&flat_ground_tris(0.0));
+        wall_tris.extend_from_slice(&make_quad_tris(
+            [-5.0, 0.0, 8.0],
+            [-5.0, 3.0, 8.0],
+            [8.0, 3.0, -5.0],
+            [8.0, 0.0, -5.0],
+            [-1.0, 0.0, -1.0],
+        ));
+        let wall_collision = build_test_collision(&wall_tris);
+
+        let slide = resolve_on_foot_move(
+            &wall_collision,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 4.0],
+            PLAYER_COLLISION_RADIUS_M,
+        );
+        assert!(slide.hit_wall);
+        assert!(!slide.hit_step);
+        assert!(slide.wall_normal.is_some());
+        // Must slide along wall (-X, +Z) and keep perpendicular clearance >= radius.
+        assert!(
+            slide.pos[0] < -0.4,
+            "expected -X wall slide: {:?}",
+            slide.pos
+        );
+        assert!(
+            slide.pos[2] > 2.0,
+            "expected +Z wall slide: {:?}",
+            slide.pos
+        );
+        let perp_dist = (3.0 - (slide.pos[0] + slide.pos[2])) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            perp_dist >= PLAYER_COLLISION_RADIUS_M - 1e-3,
+            "Tommy clipped into wall: perp_dist={perp_dist}, pos={:?}",
+            slide.pos
+        );
+
+        // Part 2: Sheer ledge at z >= 1.5 with height +0.85 m (> MAX_FOOT_STEP_HEIGHT_M = 0.55 m).
+        let mut ledge_tris = Vec::new();
+        ledge_tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.0, -10.0],
+            [-10.0, 0.0, 1.5],
+            [10.0, 0.0, 1.5],
+            [10.0, 0.0, -10.0],
+            [0.0, 1.0, 0.0],
+        ));
+        ledge_tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.85, 1.5],
+            [-10.0, 0.85, 10.0],
+            [10.0, 0.85, 10.0],
+            [10.0, 0.85, 1.5],
+            [0.0, 1.0, 0.0],
+        ));
+        let ledge_collision = build_test_collision(&ledge_tris);
+
+        let blocked = resolve_on_foot_move(
+            &ledge_collision,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 2.0],
+            PLAYER_COLLISION_RADIUS_M,
+        );
+        assert!(blocked.hit_step, "sheer 0.85 m ledge must be rejected");
+        assert!(
+            blocked.pos[1] <= MAX_FOOT_STEP_HEIGHT_M,
+            "Tommy teleported onto sheer ledge: {:?}",
+            blocked.pos
+        );
+        assert!(
+            blocked.pos[2] < 1.5,
+            "Tommy stepped onto rejected ledge: {:?}",
+            blocked.pos
+        );
+
+        // Part 3: Valid low step (+0.35 m <= MAX_FOOT_STEP_HEIGHT_M = 0.55 m) is climbed cleanly.
+        let mut step_tris = Vec::new();
+        step_tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.0, -10.0],
+            [-10.0, 0.0, 1.5],
+            [10.0, 0.0, 1.5],
+            [10.0, 0.0, -10.0],
+            [0.0, 1.0, 0.0],
+        ));
+        step_tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.35, 1.5],
+            [-10.0, 0.35, 10.0],
+            [10.0, 0.35, 10.0],
+            [10.0, 0.35, 1.5],
+            [0.0, 1.0, 0.0],
+        ));
+        let step_collision = build_test_collision(&step_tris);
+        let climbed = resolve_on_foot_move(
+            &step_collision,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 2.0],
+            PLAYER_COLLISION_RADIUS_M,
+        );
+        assert!(!climbed.hit_step, "0.35 m step should be climbable");
+        assert!((climbed.pos[2] - 2.0).abs() < 1e-4);
+        assert!((climbed.pos[1] - 0.35).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inside_corner_slide_reverification_prevents_clipping() {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        // Wall 1 at z = 2.0 (normal -Z) and Wall 2 at x = 2.0 (normal -X).
+        tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.0, 2.0],
+            [-10.0, 3.0, 2.0],
+            [10.0, 3.0, 2.0],
+            [10.0, 0.0, 2.0],
+            [0.0, 0.0, -1.0],
+        ));
+        tris.extend_from_slice(&make_quad_tris(
+            [2.0, 0.0, -10.0],
+            [2.0, 3.0, -10.0],
+            [2.0, 3.0, 10.0],
+            [2.0, 0.0, 10.0],
+            [-1.0, 0.0, 0.0],
+        ));
+        let collision = build_test_collision(&tris);
+
+        let foot = resolve_on_foot_move(
+            &collision,
+            [1.2, 0.0, 1.2],
+            [3.0, 0.0, 3.0],
+            PLAYER_COLLISION_RADIUS_M,
+        );
+        assert!(foot.hit_wall);
+        assert!(
+            foot.pos[0] <= 2.0 - PLAYER_COLLISION_RADIUS_M + 1e-3,
+            "Tommy clipped through X corner wall: {:?}",
+            foot.pos
+        );
+        assert!(
+            foot.pos[2] <= 2.0 - PLAYER_COLLISION_RADIUS_M + 1e-3,
+            "Tommy clipped through Z corner wall: {:?}",
+            foot.pos
+        );
+    }
+
+    #[test]
+    fn vehicle_reverse_wall_high_speed_rebound_and_traffic_sideswipe() {
+        let mut tris = Vec::new();
+        tris.extend_from_slice(&flat_ground_tris(0.0));
+        // Wall behind car at z = -1.0 facing +Z (normal [0, 0, 1]).
+        tris.extend_from_slice(&make_quad_tris(
+            [-10.0, 0.0, -1.0],
+            [-10.0, 4.0, -1.0],
+            [10.0, 4.0, -1.0],
+            [10.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+        ));
+        let collision = build_test_collision(&tris);
+
+        // High-speed reverse crash (-18 m/s) rebounds gently forward and stays clear of z = -1.0.
+        let rev = resolve_vehicle_move(
+            &collision,
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, -2.0],
+            0.0,
+            -18.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[],
+            None,
+            None,
+        );
+        assert!(rev.hit_wall);
+        assert!(
+            rev.pos[2] - VEHICLE_DEFAULT_HALF_LENGTH_M >= -1.0 - 1e-3,
+            "rear bumper clipped wall: {:?}",
+            rev.pos
+        );
+        assert!(
+            rev.adjusted_speed_mps > 0.0 && rev.adjusted_speed_mps <= VEHICLE_MAX_REBOUND_MPS,
+            "expected gentle forward rebound after high-speed reverse crash, got {}",
+            rev.adjusted_speed_mps
+        );
+        assert!((rev.impact_intensity - 1.0).abs() < 1e-4);
+
+        // Adjacent lane pass (x = 2.2 m) and overpass traffic (y = 5.0 m) do not collide.
+        let flat = build_test_collision(&flat_ground_tris(0.0));
+        let adj_car = dummy_traffic_car(10, None, [2.2, 0.0, 1.0], [0.0, 0.0, 1.0], 8.0);
+        let overpass_car = dummy_traffic_car(11, None, [0.0, 5.0, 1.0], [0.0, 0.0, 1.0], 8.0);
+        let clear = resolve_vehicle_move(
+            &flat,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            12.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[adj_car, overpass_car],
+            None,
+            None,
+        );
+        assert!(!clear.hit_traffic);
+        assert!((clear.adjusted_speed_mps - 12.0).abs() < 1e-4);
+
+        // Lateral sideswipe (x = 1.4 m) separates laterally while preserving forward speed.
+        let side_car = dummy_traffic_car(12, None, [1.4, 0.0, 1.0], [0.0, 0.0, 1.0], 8.0);
+        let scrape = resolve_vehicle_move(
+            &flat,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            12.0,
+            VEHICLE_DEFAULT_HALF_WIDTH_M,
+            VEHICLE_DEFAULT_HALF_LENGTH_M,
+            &[side_car],
+            None,
+            None,
+        );
+        assert!(scrape.hit_traffic);
+        assert!(
+            1.4 - scrape.pos[0] >= VEHICLE_DEFAULT_HALF_WIDTH_M + TRAFFIC_CAR_HALF_WIDTH_M,
+            "expected lateral separation on sideswipe: {:?}",
+            scrape.pos
+        );
+        assert!(
+            scrape.adjusted_speed_mps > 10.0,
+            "shallow sideswipe should keep forward momentum: {}",
+            scrape.adjusted_speed_mps
+        );
+        assert!(scrape.impact_intensity > 0.0);
+    }
+
+    #[test]
+    fn non_finite_inputs_stay_pc24_clean_and_finite() {
+        let collision = GameCollision::default();
+        let foot = resolve_on_foot_move(
+            &collision,
+            [f32::NAN, f32::INFINITY, 1e-30],
+            [f32::NEG_INFINITY, 0.0, f32::NAN],
+            f32::NAN,
+        );
+        assert!(foot.pos.iter().all(|c| c.is_finite()));
+
+        let car = resolve_vehicle_move(
+            &collision,
+            [f32::NAN, 0.0, 1e-30],
+            [0.0, f32::INFINITY, 1.0],
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            -1.0,
+            &[],
+            None,
+            None,
+        );
+        assert!(car.pos.iter().all(|c| c.is_finite()));
+        assert!(car.adjusted_speed_mps.is_finite());
+        assert!(car.impact_intensity.is_finite());
+    }
+}

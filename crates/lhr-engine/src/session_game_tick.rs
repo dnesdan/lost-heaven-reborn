@@ -13,7 +13,10 @@
 use std::convert::Infallible;
 use std::f32::consts::{PI, TAU};
 
-use super::{city_tick, CityTickReport, CityTickState, MissionLoadSession};
+use super::{
+    city_tick, mission_script_tick, CityTickReport, CityTickState, MissionLoadSession,
+    MissionScriptTickReport, MissionScriptTickState,
+};
 use crate::actor_world::{ActorSource, ActorVtable};
 use crate::animation_blending::I3DANIMOP_LOOP;
 use crate::animation_catalog::original_anim_info_name;
@@ -83,6 +86,7 @@ pub struct GameplayInputState {
     pub left: f32,
     pub right: f32,
     pub sprint_or_handbrake: bool,
+    pub horn_pressed: bool,
     pub enter_exit_car_pressed: bool,
     pub camera_cycle_pressed: bool,
     pub look_yaw_delta: f32,
@@ -116,6 +120,7 @@ pub struct GameplaySessionState {
     pub vehicle_drive: VehicleDriveState,
     pub audio_bridge: GameplayAudioBridge,
     pub city_tick: CityTickState,
+    pub mission_scripts: MissionScriptTickState,
     pub initialized_from_scene: bool,
 }
 
@@ -138,6 +143,7 @@ pub struct GameTickReport {
     pub debris_active: usize,
     pub light_cache_evaluated: bool,
     pub city_tick: CityTickReport,
+    pub mission_scripts: MissionScriptTickReport,
 }
 
 /// Default profile camera modes for `GameCameraRuntime::set_car`.
@@ -340,6 +346,17 @@ impl MissionLoadSession {
         self.gameplay_tick.city_tick = city_state;
         let city_tick_report = city_res?;
 
+        // Live mission script tick (entity & detector scripts with graceful
+        // per-actor frontier isolation).
+        let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
+        let script_res = mission_script_tick::tick_mission_scripts_in_gameplay(
+            self,
+            &mut script_state,
+            clamped_ms,
+        );
+        self.gameplay_tick.mission_scripts = script_state;
+        let mission_scripts_report = script_res?;
+
         // Synchronize RuntimeAudio listener pose and driving/footstep cues.
         let in_car = self.gameplay_tick.in_car.is_some();
         let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
@@ -363,7 +380,7 @@ impl MissionLoadSession {
             skid_intensity: drive_out.map_or(0.0, |d| d.skid_intensity),
             brake_input: clamp01(input.backward),
             handbrake: input.sprint_or_handbrake,
-            horn_pressed: false,
+            horn_pressed: input.horn_pressed,
             on_foot_speed_mps: if in_car { 0.0 } else { player_speed },
             player_pos: core.player_pos,
             player_velocity: [fwd_x * signed_speed, 0.0, fwd_z * signed_speed],
@@ -392,6 +409,7 @@ impl MissionLoadSession {
             debris_active: core.debris_active,
             light_cache_evaluated,
             city_tick: city_tick_report,
+            mission_scripts: mission_scripts_report,
         })
     }
 
@@ -1032,10 +1050,12 @@ impl MissionLoadSession {
             self.gameplay_tick.camera_yaw_offset =
                 wrap_angle(self.gameplay_tick.camera_yaw_offset - yaw_step);
 
-            let next_x = flush_pc24(cur_pos[0] + dir_x * speed * dt_sec);
-            let next_z = flush_pc24(cur_pos[2] + dir_z * speed * dt_sec);
-            let next_y = self.query_ground_height([next_x, cur_pos[1], next_z]);
-            let next_pos = [next_x, next_y, next_z];
+            let desired_pos = [
+                flush_pc24(cur_pos[0] + dir_x * speed * dt_sec),
+                cur_pos[1],
+                flush_pc24(cur_pos[2] + dir_z * speed * dt_sec),
+            ];
+            let next_pos = self.resolve_session_on_foot_move(cur_pos, desired_pos).pos;
             let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
 
             self.arena
@@ -1158,11 +1178,24 @@ impl MissionLoadSession {
             wrap_angle(self.gameplay_tick.player_yaw + drive.yaw_rate_rad_s * dt_sec);
 
         let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
-        let next_x = flush_pc24(cur_pos[0] + fwd_x * speed * dt_sec);
-        let next_z = flush_pc24(cur_pos[2] + fwd_z * speed * dt_sec);
+        let desired_pos = [
+            flush_pc24(cur_pos[0] + fwd_x * speed * dt_sec),
+            cur_pos[1],
+            flush_pc24(cur_pos[2] + fwd_z * speed * dt_sec),
+        ];
+        let coll = self.resolve_session_vehicle_move(
+            cur_pos,
+            desired_pos,
+            self.gameplay_tick.player_yaw,
+            speed,
+            car_actor,
+            car_frame,
+        );
+        let (next_x, center_y, next_z) = (coll.pos[0], coll.pos[1], coll.pos[2]);
+        let speed = flush_pc24(coll.adjusted_speed_mps);
+        self.gameplay_tick.vehicle_drive.speed_mps = speed;
 
-        // Ground height raycast at center plus front/rear samples for slope pitch.
-        let center_y = self.query_ground_height([next_x, cur_pos[1], next_z]);
+        // Ground height raycast at front/rear samples for slope pitch.
         let front_y = self.query_ground_height([
             next_x + fwd_x * CAR_SLOPE_HALF_SPAN_M,
             center_y,
@@ -1523,6 +1556,9 @@ impl MissionLoadSession {
 
         let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
         city_tick::release_city_tick_state(self, &mut city_state);
+
+        let mut script_state = std::mem::take(&mut self.gameplay_tick.mission_scripts);
+        mission_script_tick::release_mission_script_tick_state(self, &mut script_state);
 
         let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
         if let Err(error) = release_gameplay_audio_bridge(self, &mut audio_bridge) {

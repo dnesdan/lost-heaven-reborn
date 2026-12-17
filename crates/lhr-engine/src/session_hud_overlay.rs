@@ -15,6 +15,7 @@
 
 use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey};
+use crate::game_housekeeping::StagedSubtitle;
 use crate::mission_load_session::MissionLoadSession;
 use std::f32::consts::TAU;
 use std::path::Path;
@@ -22,6 +23,132 @@ use std::sync::Arc;
 
 /// Default world radius (in meters) mapped onto the circular mini-radar disc.
 pub const RADAR_WORLD_RANGE_METERS: f32 = 120.0;
+
+/// Visual classification for a world-space contact drawn on the circular
+/// mini-radar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadarBlipKind {
+    /// Mission-tracked vehicle (`IndicatorsState::radar_cars`).
+    MissionCar,
+    /// Ambient living-city traffic vehicle (`CityTickState::traffic_cars`).
+    TrafficCar,
+}
+
+/// World-space `[x, z]` radar contact rendered on the circular mini-radar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadarBlip {
+    pub world_xz: [f32; 2],
+    pub kind: RadarBlipKind,
+}
+
+/// Read-only localized text lookup abstraction for HUD subtitles and mission
+/// objectives (`G_TextDatabase` / `MenuTextDatabase` / `lhr_assets::TextDb`).
+pub trait HudTextLookup {
+    /// Resolve a localized Mafia text ID into clean display text, or `None`
+    /// when absent or blank.
+    fn lookup_hud_text(&self, id: u32) -> Option<String>;
+}
+
+impl HudTextLookup for lhr_assets::TextDb {
+    fn lookup_hud_text(&self, id: u32) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        let cleaned = clean_hud_localized_text(self.get(id)?);
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+}
+
+impl HudTextLookup for crate::text_database::TextDatabase {
+    fn lookup_hud_text(&self, id: u32) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        let cleaned = clean_hud_localized_text(self.get_text_or_null(id)?);
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+}
+
+impl HudTextLookup for crate::menu_draw_resources::MenuTextDatabase {
+    fn lookup_hud_text(&self, id: u32) -> Option<String> {
+        if id == 0 || !self.is_loaded() {
+            return None;
+        }
+        let bytes = self.get_text(id).ok()?;
+        let decoded = lhr_assets::decode_windows1250(&bytes).ok()?;
+        let cleaned = clean_hud_localized_text(&decoded);
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+}
+
+/// Load the installation's localized `tables/textdb_<lang>.def` database using
+/// Mafia's `tables/version.txt` language routing (with Czech/English fallbacks),
+/// returning `None` if absent or malformed.
+pub fn load_localized_text_db(
+    installation: &lhr_assets::Installation,
+) -> Option<lhr_assets::TextDb> {
+    let version = installation
+        .read_optional("tables/version.txt")
+        .ok()
+        .flatten();
+    let lang_code = crate::original_language::language_code_from_version(
+        version.as_deref().unwrap_or_default(),
+    );
+    let mut candidates = Vec::with_capacity(3);
+    if let Ok(paths) = crate::original_language::language_resource_paths(lang_code) {
+        candidates.push(paths.text_database);
+    }
+    for fallback in ["tables/textdb_cz.def", "tables/textdb_en.def"] {
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(fallback))
+        {
+            candidates.push(fallback.to_string());
+        }
+    }
+    for path in candidates {
+        if let Ok(Some(bytes)) = installation.read_optional(&path) {
+            if let Ok(db) = lhr_assets::parse_text_db(&bytes) {
+                return Some(db);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the most recent staged subtitle in `subtitles` using `text_db`,
+/// falling back cleanly to `None` when empty or unresolved.
+pub fn resolve_staged_subtitle(
+    subtitles: &[StagedSubtitle],
+    text_db: Option<&dyn HudTextLookup>,
+) -> Option<String> {
+    let db = text_db?;
+    for subtitle in subtitles.iter().rev() {
+        let resolved = match *subtitle {
+            StagedSubtitle::Simple(id) => db.lookup_hud_text(id),
+            StagedSubtitle::Intro(first, _second) => db.lookup_hud_text(first),
+        };
+        if let Some(text) = resolved {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Resolve the most recent active mission objective ID in `objectives` using
+/// `text_db`, falling back cleanly to `None` when empty or unresolved.
+pub fn resolve_staged_objective(
+    objectives: &[u32],
+    text_db: Option<&dyn HudTextLookup>,
+) -> Option<String> {
+    let db = text_db?;
+    for &id in objectives.iter().rev() {
+        if let Some(text) = db.lookup_hud_text(id) {
+            return Some(text);
+        }
+    }
+    None
+}
 
 /// Live per-frame gameplay HUD telemetry snapshot.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,8 +172,15 @@ pub struct LiveHudTelemetry {
     /// Player heading yaw in radians (`0.0` = facing world `+Z` / North,
     /// `+PI/2` = facing world `+X` / East).
     pub player_yaw_rad: f32,
-    /// World `[x, z]` coordinates of nearby radar-tracked cars.
+    /// World `[x, z]` coordinates of nearby radar-tracked mission cars.
     pub radar_cars: Vec<[f32; 2]>,
+    /// Nearby active living-city traffic blips rendered as subtle warm-amber
+    /// dots on the circular mini-radar alongside mission `radar_cars`.
+    pub traffic_blips: Vec<RadarBlip>,
+    /// Active localized subtitle text (bottom-center gold-bordered bar), if any.
+    pub subtitle_text: Option<String>,
+    /// Active localized mission objective text (top-right card), if any.
+    pub objective_text: Option<String>,
     /// Active mission / mode label (e.g. `"MISE01"`, `"FREERIDE"`).
     pub mission_label: String,
     /// Active camera mode label (e.g. `"CHASE"`, `"FAR"`, `"HOOD"`).
@@ -73,10 +207,45 @@ pub struct HudQuad {
 }
 
 /// Build a [`LiveHudTelemetry`] snapshot from a live [`MissionLoadSession`],
-/// pulling real health, speedometer unit preference, and radar-tracked car
-/// world positions from `IndicatorsState` and the mission's `ActorWorld`.
+/// pulling real health, speedometer unit preference, radar-tracked mission car
+/// positions, and active living-city traffic blips from `IndicatorsState`,
+/// `ActorWorld`, and `CityTickState`.
+#[allow(clippy::too_many_arguments)]
 pub fn telemetry_from_session(
     session: &MissionLoadSession,
+    in_car: bool,
+    speed_kmh: f32,
+    gear: i32,
+    rpm_norm: f32,
+    player_pos: [f32; 3],
+    player_yaw_rad: f32,
+    mission_label: &str,
+    camera_mode_label: &'static str,
+    tick: u64,
+) -> LiveHudTelemetry {
+    telemetry_from_session_with_text(
+        session,
+        None,
+        in_car,
+        speed_kmh,
+        gear,
+        rpm_norm,
+        player_pos,
+        player_yaw_rad,
+        mission_label,
+        camera_mode_label,
+        tick,
+    )
+}
+
+/// Build a [`LiveHudTelemetry`] snapshot from a live [`MissionLoadSession`]
+/// with optional localized text database lookup for active subtitles
+/// (`session.game_state().subtitles()`) and mission objectives
+/// (`session.game_state().objectives()`).
+#[allow(clippy::too_many_arguments)]
+pub fn telemetry_from_session_with_text(
+    session: &MissionLoadSession,
+    text_db: Option<&dyn HudTextLookup>,
     in_car: bool,
     speed_kmh: f32,
     gear: i32,
@@ -149,6 +318,21 @@ pub fn telemetry_from_session(
         }
     }
 
+    let mut traffic_blips = Vec::new();
+    for car in &session.gameplay_tick_state().city_tick.traffic_cars {
+        let xz = [car.pos[0], car.pos[2]];
+        if xz[0].is_finite() && xz[1].is_finite() {
+            traffic_blips.push(RadarBlip {
+                world_xz: xz,
+                kind: RadarBlipKind::TrafficCar,
+            });
+        }
+    }
+
+    let game_state = session.game_state();
+    let subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
+    let objective_text = resolve_staged_objective(game_state.objectives(), text_db);
+
     LiveHudTelemetry {
         health: health.clamp(0, 100),
         max_health: 100,
@@ -164,6 +348,9 @@ pub fn telemetry_from_session(
         ],
         player_yaw_rad: sanitize_finite(player_yaw_rad),
         radar_cars,
+        traffic_blips,
+        subtitle_text,
+        objective_text,
         mission_label: mission_label.to_string(),
         camera_mode_label,
         fps_or_tick: tick,
@@ -284,8 +471,35 @@ pub fn build_hud_overlay_vertices(
         n_half * 2.0,
         rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
     );
-    // Radar car blips (clipped strictly inside radar circle).
+    // Ambient living-city traffic blips (drawn under mission cars, clipped inside radar circle).
+    let traffic_half = (1.8 * layout.scale).max(0.8);
     let blip_half = (2.6 * layout.scale).max(1.0);
+    for blip in &telemetry.traffic_blips {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            blip.world_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        ) {
+            let (half, color) = match blip.kind {
+                RadarBlipKind::TrafficCar => (traffic_half, COL_RADAR_TRAFFIC_AMBER),
+                RadarBlipKind::MissionCar => (blip_half, COL_RADAR_CAR_GOLD),
+            };
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                layout.radar_cx + ox - half,
+                layout.radar_cy + oy - half,
+                half * 2.0,
+                half * 2.0,
+                rgba_u8_to_f32(color),
+            );
+        }
+    }
+    // Radar mission car blips (clipped strictly inside radar circle).
     for (idx, &car_xz) in telemetry.radar_cars.iter().enumerate() {
         if let Some([ox, oy]) = world_to_radar_offset(
             telemetry.player_pos,
@@ -499,6 +713,69 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
+    // 4. Bottom-center gold-bordered subtitle bar (only when subtitle_text is non-empty).
+    if let Some(sub_rect) = subtitle_bar_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let sb_bw = (1.5 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            sub_rect.x,
+            sub_rect.y,
+            sub_rect.w,
+            sub_rect.h,
+            rgba_u8_to_f32(COL_BRASS_OUTER),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            sub_rect.x + sb_bw,
+            sub_rect.y + sb_bw,
+            (sub_rect.w - 2.0 * sb_bw).max(1.0),
+            (sub_rect.h - 2.0 * sb_bw).max(1.0),
+            rgba_u8_to_f32(COL_SUBTITLE_BG),
+        );
+    }
+
+    // 5. Top-right compact Mission Objective card (only when objective_text is non-empty).
+    if let Some(obj_rect) = objective_card_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let obj_bw = (1.5 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            obj_rect.x,
+            obj_rect.y,
+            obj_rect.w,
+            obj_rect.h,
+            rgba_u8_to_f32(COL_BRASS_OUTER),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            obj_rect.x + obj_bw,
+            obj_rect.y + obj_bw,
+            (obj_rect.w - 2.0 * obj_bw).max(1.0),
+            (obj_rect.h - 2.0 * obj_bw).max(1.0),
+            rgba_u8_to_f32(COL_PANEL_BG),
+        );
+        let rule_y = obj_rect.y + obj_rect.header_h;
+        if rule_y + 1.0 < obj_rect.y + obj_rect.h {
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                obj_rect.x + (8.0 * layout.scale).max(2.0),
+                rule_y,
+                (obj_rect.w - (16.0 * layout.scale).max(4.0)).max(1.0),
+                (1.0 * layout.scale).max(0.8),
+                rgba_u8_to_f32(COL_BRASS_SHADOW),
+            );
+        }
+    }
+
     quads
 }
 
@@ -607,6 +884,8 @@ pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: 
     if telemetry.in_car {
         draw_speedometer_dial(&mut canvas, &layout, telemetry);
     }
+    draw_subtitle_bar(&mut canvas, &layout, telemetry);
+    draw_objective_card(&mut canvas, &layout, telemetry);
 }
 
 /// Load a PNG from `png_path`, alpha-composite the 1930s Mafia HUD onto its
@@ -653,6 +932,8 @@ const COL_RADAR_CROSSHAIR: [u8; 4] = [146, 126, 84, 96];
 const COL_RADAR_RING: [u8; 4] = [146, 126, 84, 76];
 const COL_RADAR_CAR_CYAN: [u8; 4] = [84, 220, 236, 255];
 const COL_RADAR_CAR_GOLD: [u8; 4] = [246, 204, 86, 255];
+const COL_RADAR_TRAFFIC_AMBER: [u8; 4] = [218, 152, 64, 215];
+const COL_SUBTITLE_BG: [u8; 4] = [16, 13, 11, 218];
 const COL_DIAL_FACE: [u8; 4] = [14, 12, 11, 232];
 const COL_SHADOW: [u8; 4] = [0, 0, 0, 165];
 
@@ -1345,9 +1626,31 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
     canvas.stroke_ring_aa(cx, cy, mid_r, hi_r, COL_BRASS_OUTER);
     canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
 
-    // Radar car blips rotated by player_yaw_rad and strictly clipped inside r_in.
+    // Ambient living-city traffic blips (drawn under mission cars, strictly clipped inside r_in).
     let yaw = sanitize_finite(telemetry.player_yaw_rad);
+    let traffic_r = (2.0 * sc).max(0.9);
     let blip_r = (3.0 * sc).max(1.2);
+    for blip in &telemetry.traffic_blips {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            blip.world_xz,
+            RADAR_WORLD_RANGE_METERS,
+            r_in,
+            sc,
+        ) {
+            let bx = cx + ox;
+            let by = cy + oy;
+            let (r, color) = match blip.kind {
+                RadarBlipKind::TrafficCar => (traffic_r, COL_RADAR_TRAFFIC_AMBER),
+                RadarBlipKind::MissionCar => (blip_r, COL_RADAR_CAR_GOLD),
+            };
+            canvas.fill_circle_clipped_aa(bx, by, r + 0.75 * sc, [8, 8, 8, 190], cx, cy, r_in);
+            canvas.fill_circle_clipped_aa(bx, by, r, color, cx, cy, r_in);
+        }
+    }
+
+    // Radar mission car blips rotated by player_yaw_rad and strictly clipped inside r_in.
     for (idx, &car_xz) in telemetry.radar_cars.iter().enumerate() {
         if let Some([ox, oy]) = world_to_radar_offset(
             telemetry.player_pos,
@@ -1755,12 +2058,442 @@ fn draw_speedometer_dial(
     canvas.fill_circle_aa(cx, cy, cap_r * 0.72, COL_BRASS_HIGHLIGHT);
 }
 
+#[derive(Clone, Debug)]
+struct SubtitleBarGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_y: f32,
+    text_scale: i32,
+    line_step: i32,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ObjectiveCardGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    header_h: f32,
+    line_step: i32,
+    lines: Vec<String>,
+}
+
+fn clean_hud_localized_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\r' || ch == '$' {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            pending_space = false;
+        } else if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                pending_space = true;
+            }
+        } else if !ch.is_control() {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_with_ellipsis(line: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= max_chars {
+        return line.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let keep = max_chars - 3;
+    let mut s: String = chars[..keep].iter().collect();
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    s.push_str("...");
+    s
+}
+
+fn force_append_ellipsis(line: &str, max_chars: usize) -> String {
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let keep = chars.len().min(max_chars - 3);
+    let mut s: String = chars[..keep].iter().collect();
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    s.push_str("...");
+    s
+}
+
+/// Word-wrap `text` into at most `max_lines` lines of at most `max_chars`
+/// characters each, honoring explicit newlines and adding `"..."` on overflow.
+fn wrap_hud_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_chars == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let cleaned = clean_hud_localized_text(text);
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut overflowed = false;
+
+    'paragraphs: for paragraph in cleaned.split('\n') {
+        let trimmed = paragraph.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines.len() >= max_lines {
+            overflowed = true;
+            break 'paragraphs;
+        }
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            let word_len = word.chars().count();
+            let cur_len = current.chars().count();
+            if cur_len == 0 {
+                if word_len <= max_chars {
+                    current.push_str(word);
+                } else {
+                    let mut chars = word.chars();
+                    while !chars.as_str().is_empty() {
+                        if lines.len() + 1 >= max_lines {
+                            overflowed = chars.as_str().chars().count() > max_chars;
+                            lines.push(truncate_with_ellipsis(chars.as_str(), max_chars));
+                            break 'paragraphs;
+                        }
+                        let chunk: String = chars.by_ref().take(max_chars).collect();
+                        lines.push(chunk);
+                    }
+                }
+            } else if cur_len + 1 + word_len <= max_chars {
+                current.push(' ');
+                current.push_str(word);
+            } else if lines.len() + 1 >= max_lines {
+                let mut combined = current;
+                combined.push(' ');
+                combined.push_str(word);
+                lines.push(truncate_with_ellipsis(&combined, max_chars));
+                overflowed = true;
+                break 'paragraphs;
+            } else {
+                lines.push(current);
+                if word_len <= max_chars {
+                    current = word.to_string();
+                } else {
+                    let mut chars = word.chars();
+                    let first: String = chars.by_ref().take(max_chars).collect();
+                    if !chars.as_str().is_empty() {
+                        if lines.len() + 1 >= max_lines {
+                            lines.push(truncate_with_ellipsis(word, max_chars));
+                            overflowed = true;
+                            break 'paragraphs;
+                        }
+                        lines.push(first);
+                        current = truncate_with_ellipsis(chars.as_str(), max_chars);
+                    } else {
+                        current = first;
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            if lines.len() >= max_lines {
+                overflowed = true;
+                break 'paragraphs;
+            }
+            lines.push(current);
+        }
+    }
+
+    if overflowed && lines.len() == max_lines {
+        if let Some(last) = lines.last_mut() {
+            if !last.ends_with("...") {
+                *last = force_append_ellipsis(last, max_chars);
+            }
+        }
+    }
+    lines
+}
+
+fn subtitle_bar_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<SubtitleBarGeometry> {
+    let raw = telemetry.subtitle_text.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let max_bar_w = (w * 0.52)
+        .min(620.0 * sc)
+        .max(24.0)
+        .min((w - 2.0 * margin).max(12.0));
+    let pad_x = (14.0 * sc).max(3.0);
+    let pad_y = (8.0 * sc).max(2.0);
+    let text_scale = if width >= 960 && sc >= 0.85 { 2 } else { 1 };
+    let char_adv = (6 * text_scale) as f32;
+    let inner_w = (max_bar_w - 2.0 * pad_x).max(char_adv);
+    let max_chars = ((inner_w / char_adv).floor() as usize).max(6);
+    let lines = wrap_hud_lines(&cleaned, max_chars, 2);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let max_line_px = lines
+        .iter()
+        .map(|line| text_width_px(line, text_scale) as f32)
+        .fold(0.0_f32, f32::max);
+    let bar_w = if sc >= 0.55 {
+        (max_line_px + 2.0 * pad_x)
+            .max((140.0 * sc).min(max_bar_w))
+            .min(max_bar_w)
+    } else {
+        max_bar_w
+    };
+    let line_h = (7 * text_scale) as f32;
+    let line_gap = (4.0 * sc).max(2.0);
+    let line_step = (line_h + line_gap).round() as i32;
+    let text_block_h = if sc >= 0.55 {
+        line_h * (lines.len() as f32) + line_gap * ((lines.len().saturating_sub(1)) as f32)
+    } else {
+        (8.0 * sc).max(4.0)
+    };
+    let bar_h = (text_block_h + 2.0 * pad_y).min((h * 0.25).max(8.0));
+    let x = ((w - bar_w) * 0.5).clamp(0.0, (w - bar_w).max(0.0));
+    let y = (h - margin - bar_h).max(0.0);
+
+    Some(SubtitleBarGeometry {
+        x,
+        y,
+        w: bar_w,
+        h: bar_h,
+        pad_y,
+        text_scale,
+        line_step,
+        lines,
+    })
+}
+
+fn objective_card_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<ObjectiveCardGeometry> {
+    let raw = telemetry.objective_text.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let card_w = (240.0 * sc)
+        .min((w * 0.38).max(16.0))
+        .min((w - 2.0 * margin).max(12.0));
+    let pad_x = (10.0 * sc).max(2.0);
+    let pad_y = (8.0 * sc).max(2.0);
+    let inner_w = (card_w - 2.0 * pad_x).max(6.0);
+    let max_chars = ((inner_w / 6.0).floor() as usize).max(6);
+    let lines = wrap_hud_lines(&cleaned, max_chars, 3);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let header_h = if sc >= 0.55 {
+        pad_y + 7.0 + (6.0 * sc).max(3.0)
+    } else {
+        (6.0 * sc).max(3.0)
+    };
+    let line_step = 10;
+    let body_h = if sc >= 0.55 {
+        7.0 + ((lines.len().saturating_sub(1)) as f32) * (line_step as f32)
+    } else {
+        (6.0 * sc).max(3.0)
+    };
+    let card_h = (header_h + (5.0 * sc).max(2.0) + body_h + pad_y).min((h * 0.34).max(10.0));
+    let x = (w - margin - card_w).max(0.0);
+    let y = margin;
+
+    Some(ObjectiveCardGeometry {
+        x,
+        y,
+        w: card_w,
+        h: card_h,
+        pad_x,
+        pad_y,
+        header_h,
+        line_step,
+        lines,
+    })
+}
+
+fn draw_subtitle_bar(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let Some(geom) =
+        subtitle_bar_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + translucent dark parchment/charcoal backing.
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 120],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_SUBTITLE_BG);
+
+    // Gold hairline frame + subtle inner brass accent.
+    let outer_t = (1.5 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_OUTER);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = outer_t + (1.2 * sc).max(1.0);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.6),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if sc >= 0.55 {
+        let start_y = (geom.y + geom.pad_y).round() as i32;
+        for (idx, line) in geom.lines.iter().enumerate() {
+            let lw = text_width_px(line, geom.text_scale) as f32;
+            let tx = (geom.x + (geom.w - lw) * 0.5).round() as i32;
+            let ty = start_y + (idx as i32) * geom.line_step;
+            canvas.draw_text(tx, ty, line, geom.text_scale, COL_IVORY_BRIGHT, true);
+        }
+    }
+}
+
+fn draw_objective_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let Some(geom) =
+        objective_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + dark translucent card backing.
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 115],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PANEL_BG);
+
+    // Gold hairline frame + inner shadow hairline.
+    let outer_t = (1.5 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_OUTER);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = outer_t + (1.2 * sc).max(1.0);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.6),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    // Horizontal gold hairline rule below header.
+    let rule_y = geom.y + geom.header_h;
+    if rule_y + 1.0 < geom.y + geom.h {
+        canvas.fill_rect(
+            geom.x + geom.pad_x,
+            rule_y,
+            (geom.w - 2.0 * geom.pad_x).max(1.0),
+            (1.0 * sc).max(0.8),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if sc >= 0.55 {
+        let tx = (geom.x + geom.pad_x).round() as i32;
+        let header_y = (geom.y + geom.pad_y).round() as i32;
+        canvas.draw_text(tx, header_y, "OBJECTIVE", 1, COL_BRASS_HIGHLIGHT, true);
+
+        let body_y = (rule_y + (5.0 * sc).max(2.0)).round() as i32;
+        for (idx, line) in geom.lines.iter().enumerate() {
+            let ty = body_y + (idx as i32) * geom.line_step;
+            canvas.draw_text(tx, ty, line, 1, COL_IVORY, true);
+        }
+    }
+}
+
 // ============================================================================
-// Built-in 5x7 Pixel ASCII Bitmap Font
+// Built-in 5x7 Pixel ASCII Bitmap Font (with Latin-1 / Czech Diacritic Folding)
 // ============================================================================
 
+/// Fold Latin-1, Czech, Slovak, Polish, and Central/Western European accented
+/// characters and typographic punctuation into uppercase ASCII for the built-in
+/// 5x7 bitmap HUD font (e.g., `á->A`, `č->C`, `ď->D`, `é/ě->E`, `í->I`, `ň->N`,
+/// `ó->O`, `ř->R`, `š->S`, `ť->T`, `ú/ů->U`, `ý->Y`, `ž->Z`).
+pub fn fold_hud_char(ch: char) -> char {
+    match ch {
+        'a' | 'A' | 'á' | 'Á' | 'à' | 'À' | 'â' | 'Â' | 'ä' | 'Ä' | 'ã' | 'Ã' | 'å' | 'Å' | 'ă'
+        | 'Ă' | 'ą' | 'Ą' | 'ā' | 'Ā' => 'A',
+        'c' | 'C' | 'č' | 'Č' | 'ć' | 'Ć' | 'ç' | 'Ç' | 'ĉ' | 'Ĉ' => 'C',
+        'd' | 'D' | 'ď' | 'Ď' | 'đ' | 'Đ' => 'D',
+        'e' | 'E' | 'é' | 'É' | 'ě' | 'Ě' | 'è' | 'È' | 'ê' | 'Ê' | 'ë' | 'Ë' | 'ę' | 'Ę' | 'ē'
+        | 'Ē' => 'E',
+        'g' | 'G' | 'ğ' | 'Ğ' | 'ĝ' | 'Ĝ' => 'G',
+        'i' | 'I' | 'í' | 'Í' | 'ì' | 'Ì' | 'î' | 'Î' | 'ï' | 'Ï' | 'ī' | 'Ī' | 'į' | 'Į' => {
+            'I'
+        }
+        'l' | 'L' | 'ł' | 'Ł' | 'ľ' | 'Ľ' | 'ĺ' | 'Ĺ' => 'L',
+        'n' | 'N' | 'ň' | 'Ň' | 'ń' | 'Ń' | 'ñ' | 'Ñ' => 'N',
+        'o' | 'O' | 'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'ö' | 'Ö' | 'õ' | 'Õ' | 'ő' | 'Ő' | 'ø'
+        | 'Ø' => 'O',
+        'r' | 'R' | 'ř' | 'Ř' | 'ŕ' | 'Ŕ' => 'R',
+        's' | 'S' | 'š' | 'Š' | 'ś' | 'Ś' | 'ş' | 'Ş' | 'ș' | 'Ș' | 'ß' => 'S',
+        't' | 'T' | 'ť' | 'Ť' | 'ţ' | 'Ţ' | 'ț' | 'Ț' => 'T',
+        'u' | 'U' | 'ú' | 'Ú' | 'ů' | 'Ů' | 'ù' | 'Ù' | 'û' | 'Û' | 'ü' | 'Ü' | 'ű' | 'Ű' | 'ū'
+        | 'Ū' => 'U',
+        'y' | 'Y' | 'ý' | 'Ý' | 'ÿ' | 'Ÿ' => 'Y',
+        'z' | 'Z' | 'ž' | 'Ž' | 'ź' | 'Ź' | 'ż' | 'Ż' => 'Z',
+        '–' | '—' | '−' => '-',
+        '’' | '‘' | '`' => '\'',
+        '„' | '“' | '”' => '"',
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+    match fold_hud_char(ch) {
         '0' => [
             0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
         ],
@@ -1892,6 +2625,27 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         '!' => [
             0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100,
+        ],
+        '\'' => [
+            0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '"' => [
+            0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        ';' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000,
         ],
         _ => [0; 7],
     }
@@ -2559,6 +3313,9 @@ mod tests {
             player_pos: [0.0, 0.0, 0.0],
             player_yaw_rad: 0.0,
             radar_cars: vec![[0.0, 45.0], [35.0, -20.0]],
+            traffic_blips: Vec::new(),
+            subtitle_text: None,
+            objective_text: None,
             mission_label: "MISE01".to_string(),
             camera_mode_label: "CHASE",
             fps_or_tick: 120,
@@ -2870,6 +3627,269 @@ mod tests {
         assert!(
             err_stored.contains("exceeds expected PNG payload size"),
             "{err_stored}"
+        );
+    }
+
+    #[test]
+    fn czech_and_latin1_diacritics_fold_to_nonempty_5x7_glyphs() {
+        let pairs = [
+            ('á', 'A'),
+            ('Á', 'A'),
+            ('č', 'C'),
+            ('Č', 'C'),
+            ('ď', 'D'),
+            ('Ď', 'D'),
+            ('é', 'E'),
+            ('É', 'E'),
+            ('ě', 'E'),
+            ('Ě', 'E'),
+            ('í', 'I'),
+            ('Í', 'I'),
+            ('ň', 'N'),
+            ('Ň', 'N'),
+            ('ó', 'O'),
+            ('Ó', 'O'),
+            ('ř', 'R'),
+            ('Ř', 'R'),
+            ('š', 'S'),
+            ('Š', 'S'),
+            ('ť', 'T'),
+            ('Ť', 'T'),
+            ('ú', 'U'),
+            ('Ú', 'U'),
+            ('ů', 'U'),
+            ('Ů', 'U'),
+            ('ý', 'Y'),
+            ('Ý', 'Y'),
+            ('ž', 'Z'),
+            ('Ž', 'Z'),
+            ('ä', 'A'),
+            ('ö', 'O'),
+            ('ü', 'U'),
+            ('ł', 'L'),
+            ('ñ', 'N'),
+        ];
+        for (diacritic, expected) in pairs {
+            assert_eq!(fold_hud_char(diacritic), expected);
+            assert_eq!(glyph_5x7(diacritic), glyph_5x7(expected));
+            assert_ne!(
+                glyph_5x7(diacritic),
+                [0; 7],
+                "glyph for {diacritic} must not be blank"
+            );
+        }
+
+        // Authentic Czech Mafia subtitles must produce glyphs for every non-space character.
+        for sample in ["Podzim 1930", "Přijď k baru, Tommy!", "Co se děje?"] {
+            for ch in sample.chars() {
+                if !ch.is_whitespace() {
+                    assert_ne!(
+                        glyph_5x7(ch),
+                        [0; 7],
+                        "character '{ch}' in '{sample}' rendered as missing glyph"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subtitle_bar_renders_bottom_center_and_wraps_two_lines() {
+        let base = sample_telemetry(true);
+        let mut with_sub = base.clone();
+        with_sub.subtitle_text = Some(
+            "Podzim 1930 — Přijď k baru u Salieriho, Tommy, čeká tě nová zakázka v Little Italy!"
+                .into(),
+        );
+
+        let wrapped = wrap_hud_lines(with_sub.subtitle_text.as_deref().unwrap(), 32, 2);
+        assert_eq!(wrapped.len(), 2);
+        assert!(wrapped[0].chars().count() <= 32);
+        assert!(wrapped[1].chars().count() <= 32);
+        assert!(wrapped[1].ends_with("..."));
+
+        for (w, h) in [(1280u32, 720u32), (800, 600), (64, 64)] {
+            let mut rgba_none = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut rgba_sub = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba_none, w, h, &base);
+            composite_hud_rgba8(&mut rgba_sub, w, h, &with_sub);
+            assert_ne!(rgba_none, rgba_sub, "subtitle bar missing at {w}x{h}");
+
+            // Bottom-center band must have opaque pixels when subtitle is present
+            // and remain clear when subtitle is absent on standard viewports.
+            if w >= 800 {
+                let cx0 = w / 2 - 40;
+                let cx1 = w / 2 + 40;
+                let by0 = h - 72;
+                let by1 = h - 12;
+                assert_eq!(
+                    count_nonzero_alpha(&rgba_none, w, cx0, by0, cx1, by1),
+                    0,
+                    "bottom-center should stay empty without subtitle"
+                );
+                assert!(
+                    count_nonzero_alpha(&rgba_sub, w, cx0, by0, cx1, by1) > 200,
+                    "bottom-center subtitle bar should render visibly at {w}x{h}"
+                );
+            }
+        }
+
+        // GPU quad builder also emits subtitle bar quads only when present.
+        let quads_none = build_hud_overlay_vertices(&base, [1280, 720]);
+        let quads_sub = build_hud_overlay_vertices(&with_sub, [1280, 720]);
+        assert_eq!(quads_sub.len(), quads_none.len() + 2);
+    }
+
+    #[test]
+    fn objective_card_renders_top_right_only_when_present() {
+        let base = sample_telemetry(false);
+        let mut with_obj = base.clone();
+        with_obj.objective_text = Some("Přijď k baru a promluv si se Salierim.".into());
+
+        for (w, h) in [(1280u32, 720u32), (800, 600), (64, 64)] {
+            let mut rgba_none = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut rgba_obj = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba_none, w, h, &base);
+            composite_hud_rgba8(&mut rgba_obj, w, h, &with_obj);
+
+            let tr_none = count_nonzero_alpha(&rgba_none, w, w / 2, 0, w, h / 2);
+            let tr_obj = count_nonzero_alpha(&rgba_obj, w, w / 2, 0, w, h / 2);
+            assert_eq!(tr_none, 0, "top-right must stay clear without objective");
+            assert!(
+                tr_obj > 0,
+                "top-right objective card must render at {w}x{h}"
+            );
+        }
+
+        let quads_none = build_hud_overlay_vertices(&base, [1280, 720]);
+        let quads_obj = build_hud_overlay_vertices(&with_obj, [1280, 720]);
+        assert!(quads_obj.len() >= quads_none.len() + 2);
+    }
+
+    #[test]
+    fn traffic_blips_render_warm_amber_inside_radar_and_clip_outside() {
+        let (w, h) = (800u32, 600u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut base = sample_telemetry(false);
+        base.radar_cars.clear();
+        let mut with_traffic = base.clone();
+        // One traffic car due East (60m) and one far away (4000m) that must clip.
+        with_traffic.traffic_blips = vec![
+            RadarBlip {
+                world_xz: [60.0, 0.0],
+                kind: RadarBlipKind::TrafficCar,
+            },
+            RadarBlip {
+                world_xz: [4000.0, 0.0],
+                kind: RadarBlipKind::TrafficCar,
+            },
+        ];
+
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_traffic = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_traffic, w, h, &with_traffic);
+
+        let off = world_to_radar_offset(
+            with_traffic.player_pos,
+            with_traffic.player_yaw_rad,
+            [60.0, 0.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("nearby traffic car must project inside radar");
+        let bx = (layout.radar_cx + off[0]).round() as usize;
+        let by = (layout.radar_cy + off[1]).round() as usize;
+        let idx = (by * (w as usize) + bx) * 4;
+        // Warm amber dot: strong red, medium green, lower blue.
+        assert!(
+            rgba_traffic[idx] > 160
+                && rgba_traffic[idx + 1] > 100
+                && rgba_traffic[idx] > rgba_traffic[idx + 2] + 80,
+            "expected warm-amber traffic blip at ({bx}, {by}), got {:?}",
+            &rgba_traffic[idx..idx + 4]
+        );
+        assert_ne!(
+            &rgba_base[idx..idx + 4],
+            &rgba_traffic[idx..idx + 4],
+            "traffic blip must alter radar pixel"
+        );
+
+        // GPU quad builder emits exactly 1 quad for the in-range traffic blip (skipping the 4000m one).
+        let quads_base = build_hud_overlay_vertices(&base, [w, h]);
+        let quads_traffic = build_hud_overlay_vertices(&with_traffic, [w, h]);
+        assert_eq!(quads_traffic.len(), quads_base.len() + 1);
+    }
+
+    #[test]
+    fn resolve_staged_subtitles_and_objectives_decodes_czech_textdb() {
+        // Build a valid binary Mafia textdb image containing Windows-1250 Czech strings:
+        // - 7200: "Podzim 1930"
+        // - 1960001: "Přijď k baru" (CP1250: ř=0xF8, ď=0xEF)
+        let entry_7200: &[u8] = b"Podzim 1930\0";
+        let entry_obj: &[u8] = &[
+            b'P', 0xF8, b'i', b'j', 0xEF, b' ', b'k', b' ', b'b', b'a', b'r', b'u', 0,
+        ];
+        let count = 2u32;
+        let table_end = 8 + (count as usize) * 8;
+        let off_0 = table_end as u32;
+        let off_1 = (table_end + entry_7200.len()) as u32;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&count.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&7200u32.to_le_bytes());
+        raw.extend_from_slice(&off_0.to_le_bytes());
+        raw.extend_from_slice(&1_960_001u32.to_le_bytes());
+        raw.extend_from_slice(&off_1.to_le_bytes());
+        raw.extend_from_slice(entry_7200);
+        raw.extend_from_slice(entry_obj);
+
+        let db = lhr_assets::parse_text_db(&raw).expect("parse Czech textdb");
+        let lookup: &dyn HudTextLookup = &db;
+
+        assert_eq!(
+            resolve_staged_subtitle(&[StagedSubtitle::Simple(7200)], Some(lookup)),
+            Some("Podzim 1930".to_string())
+        );
+        assert_eq!(
+            resolve_staged_objective(&[1_960_001], Some(lookup)),
+            Some("Přijď k baru".to_string())
+        );
+        assert_eq!(resolve_staged_subtitle(&[], Some(lookup)), None);
+        assert_eq!(
+            resolve_staged_subtitle(&[StagedSubtitle::Simple(7200)], None),
+            None
+        );
+        assert_eq!(resolve_staged_objective(&[999_999], Some(lookup)), None);
+    }
+
+    #[test]
+    fn wrap_hud_lines_caps_multi_paragraph_text_and_appends_ellipsis() {
+        // 3+ `$`-delimited subtitle paragraphs must cap strictly at 2 lines with ellipsis.
+        let sub_lines = wrap_hud_lines("First line$Second line$Third line$Fourth line", 28, 2);
+        assert_eq!(sub_lines.len(), 2);
+        assert_eq!(sub_lines[0], "First line");
+        assert!(
+            sub_lines[1].ends_with("...") && sub_lines[1].chars().count() <= 28,
+            "expected ellipsis on capped subtitle line: {:?}",
+            sub_lines
+        );
+
+        // 4+ `$`-delimited objective paragraphs (including a long final paragraph) must cap at 3 lines.
+        let obj_lines = wrap_hud_lines(
+            "Step one$Step two$Step three$VeryLongUnbrokenOverflowParagraphToken",
+            20,
+            3,
+        );
+        assert_eq!(obj_lines.len(), 3);
+        assert_eq!(obj_lines[0], "Step one");
+        assert_eq!(obj_lines[1], "Step two");
+        assert!(
+            obj_lines[2].ends_with("...") && obj_lines[2].chars().count() <= 20,
+            "expected ellipsis on capped objective line: {:?}",
+            obj_lines
         );
     }
 }

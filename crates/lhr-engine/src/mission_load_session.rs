@@ -1092,6 +1092,8 @@ mod car_calm;
 mod car_game_init;
 #[path = "session_city_tick.rs"]
 pub mod city_tick;
+#[path = "session_collision_response.rs"]
+pub mod collision_response;
 #[path = "session_entity_game_init.rs"]
 mod entity_game_init;
 #[path = "session_freeride_setup_after.rs"]
@@ -1104,6 +1106,8 @@ mod human_player_game_init;
 mod init_tail_part1;
 #[path = "session_init_tail_part2.rs"]
 mod init_tail_part2;
+#[path = "session_mission_script_tick.rs"]
+pub mod mission_script_tick;
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
@@ -1119,10 +1123,15 @@ pub use actors_game_init::{
 pub use base_blocks_stream::BaseBlocksStreamReport;
 pub use car_game_init::CarGameInitSessionReport;
 pub use city_tick::{release_city_tick_state, tick_city_actors, CityTickReport, CityTickState};
+pub use collision_response::{OnFootCollisionResolution, VehicleCollisionResolution};
 pub use entity_game_init::EntityGameInitSessionReport;
 pub use freeride_setup_after::FreerideSetupAfterReport;
 pub use game_tick::{GameTickReport, GameplayInputState, GameplaySessionState};
 pub use human_player_game_init::{HumanGameInitSessionReport, PlayerGameInitSessionReport};
+pub use mission_script_tick::{
+    release_mission_script_tick_state, tick_mission_scripts_in_gameplay, MissionScriptTickReport,
+    MissionScriptTickState, ScriptActorFrontier,
+};
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
     SessionActorProgramError, SessionGameDiffPrograms, SessionProgramEffects,

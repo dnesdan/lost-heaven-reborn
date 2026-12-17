@@ -49,6 +49,18 @@
 //! read, both ownerless. Both arms ride the unledgered `C_program::Process`
 //! 0x46d3b0, so no overlay sub-opcode entries arise either way. Arms deferred
 //! for those reasons; the registry behaviors they call are ready here.
+#![forbid(unsafe_code)]
+
+use crate::road_network::{
+    edge_lane, fixup_distance, RoadNetwork, ROAD_INVALID_NODE, ROAD_SUBLANES, ROAD_ZONE_BIT,
+};
+use crate::script_scheduler::ActorReferenceId;
+use crate::sledovacka::{
+    read_road_lane_spec, road_get_pos, SledovackaCarBackend, SledovackaHuntHost,
+    SledovackaHuntTarget, SledovackaLoadHost, SledovackaMoveToHost, SledovackaSaveHost,
+    SledovackaState as ChaseSledovackaState, SledovackaStatus, SledovackaTickDriverHost,
+    ROAD_LANE_TYPE_NONE, ROAD_LANE_TYPE_TRAFFIC,
+};
 
 /// Raw words of one retained native allocation; these are not host addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2211,12 +2223,41 @@ pub type PoliceHumanId = u32;
 
 /// Cleared pursuit state written by `ReleaseWantedHuman` (`SHVSTATE_NONE`).
 pub const SHVSTATE_NONE: u32 = 0;
+/// Fine state (`SHVSTATE_FINE`, mafia-re `game/ai/C_shvestky.h:40`).
+pub const SHVSTATE_FINE: u32 = 1;
 /// Arrest state raised by `ForceArrest` (`SHVSTATE_ARREST`, mafia-re
 /// game/ai/C_shvestky.h:36).
 pub const SHVSTATE_ARREST: u32 = 2;
 /// Kill state raised by the sixth `NextNaSrackySoudruh` run-over
 /// (`SHVSTATE_KILL`, mafia-re game/ai/C_shvestky.h:37, 106-108).
 pub const SHVSTATE_KILL: u32 = 3;
+
+/// Police console text IDs (`C_shvestky.cpp:31-35`).
+pub const SHVTEXT_ALERTED: u32 = 0x898;
+pub const SHVTEXT_COP_JOINED: u32 = 0x899;
+pub const SHVTEXT_CAR_JOINED: u32 = 0x89a;
+pub const SHVTEXT_COP_REASON: u32 = 0x834;
+pub const SHVTEXT_CAR_REASON: u32 = 0x866;
+
+/// Police AI action modes (`jp_ai_prislusnici.h:51-57`).
+pub const POLICEACT_KILL_CAR: u32 = 0;
+pub const POLICEACT_KILL_FOOT: u32 = 1;
+pub const POLICEACT_FINE_CAR: u32 = 2;
+pub const POLICEACT_FINE_FOOT: u32 = 3;
+pub const POLICEACT_ARREST_CAR: u32 = 4;
+pub const POLICEACT_ARREST_FOOT: u32 = 5;
+pub const POLICEACT_BARRICADE: u32 = 6;
+
+/// Game item IDs given to spawned policemen (`g_material.h:150-153`).
+pub const GAMEITEM_SW_MP: u32 = 8;
+pub const GAMEITEM_COLT_1911: u32 = 9;
+pub const GAMEITEM_SHOTGUN: u32 = 11;
+
+/// Vehicle light flags toggled on police cars (`C_Vehicle.h:279-280`).
+pub const VLIGHT_INDICATOR_AUTO: u32 = 0x8;
+pub const VLIGHT_LIGHT: u32 = 0x80;
+/// Radar color passed to `mafiaIndicators.RadarAddCar` (`C_shvestky.cpp:2146,2356`).
+pub const POLICE_RADAR_COLOR: u32 = 0xffff_0000;
 
 /// `SHVF_FIRE` 0x2: `Firing`'s bit, cleared once `fire_time` runs out
 /// (mafia-re game/ai/C_shvestky.h:17).
@@ -2361,102 +2402,734 @@ pub const DISCARD_ANGRY_DRIVERS_ENTRY: u32 = 0x49ede0;
 /// `C_shvestky::CorujuPoldumMasinu` 0x49d260.
 pub const POLICE_CAR_THEFT_ENTRY: u32 = 0x49d260;
 
-pub fn send_police_backup(
-    _human: PoliceHumanId,
-    _unknown: u32,
-    _range: f32,
-) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: SEND_POLICE_BACKUP_ENTRY,
-    })
+/// Weapon item entry installed on spawned police drivers (`S_GameItem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoliceWeaponLoadout {
+    pub item_id: u32,
+    pub ammo_loaded: u32,
+    pub ammo_spare: u32,
 }
 
+/// Road-block descriptor owned by `C_game::road_blocks` (`CreateRoadBlock`
+/// `0x49d980`, `C_shvestky.cpp:1590-1686`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoliceRoadBlockSlot {
+    pub node: u16,
+    pub actors: Vec<PoliceActorId>,
+}
+
+/// Host contract for `C_shvestky::GameDone` (`0x499dc0`, `C_shvestky.cpp:71-150`).
+pub trait PoliceGameDoneHost: DoRiciHost {
+    fn intern_temp_act_del(&mut self, actor: PoliceActorId);
+    fn traffic_car_evict_road_block_car(&mut self, car: PoliceActorId);
+    fn set_frame_name(&mut self, actor: PoliceActorId, name: &str);
+    fn frm_act_buff_store_actor(&mut self, actor: PoliceActorId, flag: bool) -> bool;
+    fn actor_game_done_and_release(&mut self, actor: PoliceActorId);
+}
+
+/// Host contract for `C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky`
+/// (`0x49ede0`, `C_shvestky.cpp:2040-2060`).
+pub trait DiscardAngryDriversHost {
+    fn is_temp_driver_entity(&self, actor: PoliceActorId) -> bool;
+    fn global_del_nasrany(&mut self, actor: PoliceActorId);
+    fn invalidate_actor(&mut self, actor: PoliceActorId);
+    fn remove_temporary_actor(&mut self, actor: PoliceActorId);
+}
+
+/// Host contract for `C_shvestky::CreateRoadBlock` (`0x49d980`,
+/// `C_shvestky.cpp:1589-1686`).
+pub trait PoliceRoadBlockHost {
+    fn rnd_int(&mut self, max: u32) -> u32;
+    fn rnd_unit(&mut self) -> f32;
+    fn create_car(
+        &mut self,
+        state: &mut PoliceGameInitState,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        big: bool,
+    ) -> Option<PoliceActorId>;
+    fn create_iris(
+        &mut self,
+        state: &mut PoliceGameInitState,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> Option<PoliceActorId>;
+    fn create_enemy(
+        &mut self,
+        state: &mut PoliceGameInitState,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> Option<PoliceActorId>;
+    fn dispatch_police_action(
+        &mut self,
+        human: PoliceHumanId,
+        mode: u32,
+        actors: &[PoliceActorId],
+        known: bool,
+        reach: f32,
+    );
+}
+
+/// Host contract for `C_shvestky::DalsiChalpiDoPartie` (`0x49eee0`,
+/// `C_shvestky.cpp:2066-2151`).
+pub trait PoliceBackupHost {
+    fn rnd_int(&mut self, max: u32) -> u32;
+    fn rnd_unit(&mut self) -> f32;
+    fn create_car(
+        &mut self,
+        state: &mut PoliceGameInitState,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        big: bool,
+    ) -> Option<PoliceActorId>;
+    fn setup_policeman(
+        &mut self,
+        actor: PoliceActorId,
+        car: PoliceActorId,
+        seat: u32,
+        items: &[PoliceWeaponLoadout],
+        selected_item_id: u32,
+    );
+    fn activate_police_car(
+        &mut self,
+        car: PoliceActorId,
+        set_lights: u32,
+        clear_lights: u32,
+        radar_color: u32,
+    );
+    fn dispatch_police_action(
+        &mut self,
+        human: PoliceHumanId,
+        mode: u32,
+        actors: &[PoliceActorId],
+        force_arrest: bool,
+        range: f32,
+    );
+}
+
+/// Host contract for `C_shvestky::VasekSelChlastatNaOslavu` (`0x49f980`,
+/// `C_shvestky.cpp:2254-2377`).
+pub trait SendPoliceToHumanHost {
+    fn rnd_int(&mut self, max: u32) -> u32;
+    fn alert_nearby_police(&mut self, human: PoliceHumanId);
+    fn recruit_pedestrian_police(
+        &mut self,
+        human: PoliceHumanId,
+        mode: u32,
+        known: bool,
+        reach: f32,
+        in_front: bool,
+    ) -> Vec<PoliceActorId>;
+    fn recruit_traffic_police_cars(
+        &mut self,
+        human: PoliceHumanId,
+        max_cars: u32,
+        in_front: bool,
+        rammed_car: Option<PoliceActorId>,
+        reach_sq: f32,
+    ) -> Vec<PoliceActorId>;
+    fn setup_policeman(
+        &mut self,
+        actor: PoliceActorId,
+        car: PoliceActorId,
+        seat: u32,
+        items: &[PoliceWeaponLoadout],
+        selected_item_id: u32,
+    );
+    fn activate_police_car(
+        &mut self,
+        car: PoliceActorId,
+        set_lights: u32,
+        clear_lights: u32,
+        radar_color: u32,
+    );
+    fn dispatch_police_action(
+        &mut self,
+        human: PoliceHumanId,
+        mode: u32,
+        actors: &[PoliceActorId],
+        known: bool,
+        radius: f32,
+    );
+    fn console_add_text(&mut self, text_id: u32, color: u32);
+}
+
+fn rotate_dir_no_norm(v: [f32; 3], angle: f32) -> [f32; 3] {
+    let s = angle.sin();
+    let c = angle.cos();
+    [v[0] * c - v[2] * s, v[1], v[0] * s + v[2] * c]
+}
+
+fn rotate_dir_horizontal(v: [f32; 3], angle: f32) -> [f32; 3] {
+    let mut r = rotate_dir_no_norm(v, angle);
+    r[1] = 0.0;
+    let len = (r[0] * r[0] + r[2] * r[2]).sqrt();
+    if len > 1e-8 {
+        r[0] /= len;
+        r[2] /= len;
+    }
+    r
+}
+
+fn normalize_vec3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-8 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        v
+    }
+}
+
+fn push_angry_unique(list: &mut Vec<PoliceActorId>, actor: PoliceActorId) {
+    if !list.iter().rev().any(|&a| a == actor) {
+        list.push(actor);
+    }
+}
+
+/// Original `C_shvestky::DalsiChalpiDoPartie` (`SendPoliceBackup`, GAME VA
+/// `0x49eee0`, RVA `0x9eee0`; mafia-re `game/ai/C_shvestky.cpp:2066-2151`):
+/// spawns a backup police car with up to two free road-block enemies armed
+/// with shotguns and S&W revolvers at a road node at least `0.66 * range`
+/// away (up to 10 random tries), facing the human, and dispatches them via
+/// `MamProVasAkciHosi` with `range + 20.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn send_police_backup(
+    state: &mut PoliceGameInitState,
+    angry_lists: &mut [Vec<PoliceActorId>],
+    roads: &RoadNetwork,
+    human: PoliceHumanId,
+    human_world_pos: [f32; 3],
+    mode: u32,
+    range: f32,
+    host: &mut impl PoliceBackupHost,
+) -> bool {
+    if human == 0 || state.count_free_road_block_enemies() < 2 || roads.links.is_empty() {
+        return false;
+    }
+    let Some(idx) = (0..state.records.len())
+        .rev()
+        .find(|&i| state.records[i].human == human)
+    else {
+        return false;
+    };
+
+    let mut pos = human_world_pos;
+    let near_sq = (range * 0.66) * (range * 0.66);
+    let mut tries = 10i32;
+    while tries > 0 {
+        let offset = rotate_dir_no_norm([0.0, 0.0, range], host.rnd_unit() * std::f32::consts::TAU);
+        pos = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
+        let Some(near_idx) = roads.get_near_node(pos) else {
+            return false;
+        };
+        pos = roads.links[near_idx].position();
+        let dx = pos[0] - human_world_pos[0];
+        let dy = pos[1] - human_world_pos[1];
+        let dz = pos[2] - human_world_pos[2];
+        if dx * dx + dy * dy + dz * dz > near_sq {
+            break;
+        }
+        tries -= 1;
+    }
+    if tries < 1 {
+        return false;
+    }
+
+    let dir = normalize_vec3([
+        human_world_pos[0] - pos[0],
+        human_world_pos[1] - pos[1],
+        human_world_pos[2] - pos[2],
+    ]);
+    let Some(car) = host.create_car(state, pos, dir, true) else {
+        return false;
+    };
+
+    let mut policemen = Vec::with_capacity(2);
+    if let Some(first) = state.take_random_free_road_block_enemy(|n| host.rnd_int(n)) {
+        policemen.push(first);
+    }
+    if let Some(second) = state.take_random_free_road_block_enemy(|n| host.rnd_int(n)) {
+        policemen.push(second);
+    }
+
+    let loadout = [
+        PoliceWeaponLoadout {
+            item_id: GAMEITEM_SHOTGUN,
+            ammo_loaded: 8,
+            ammo_spare: 30,
+        },
+        PoliceWeaponLoadout {
+            item_id: GAMEITEM_SW_MP,
+            ammo_loaded: 6,
+            ammo_spare: 30,
+        },
+    ];
+    for (seat, &officer) in policemen.iter().enumerate() {
+        host.setup_policeman(officer, car, seat as u32, &loadout, GAMEITEM_SHOTGUN);
+        state.admit_do_rici(officer);
+        if let Some(list) = angry_lists.get_mut(idx) {
+            push_angry_unique(list, officer);
+        }
+    }
+    state.admit_do_rici(car);
+    host.activate_police_car(car, VLIGHT_LIGHT, VLIGHT_INDICATOR_AUTO, POLICE_RADAR_COLOR);
+
+    let force_arrest = (state.records[idx].flags & SHVF_FORCE_ARREST) != 0;
+    host.dispatch_police_action(human, mode, &policemen, force_arrest, range + 20.0);
+    true
+}
+
+/// Original `C_shvestky::VasekSelChlastatNaOslavu` (`SendPoliceToHuman`, GAME
+/// VA `0x49f980`, RVA `0x9f980`; mafia-re `game/ai/C_shvestky.cpp:2254-2377`):
+/// dispatches nearby pedestrian police and traffic police cars (each manned by
+/// up to two free road-block enemies) after `human`, emits console alerts for
+/// the player, clears `SHVF_RAM_POLICE_CAR`/`rammed_car`, and resets `reason`
+/// to `-1`.
+#[allow(clippy::too_many_arguments)]
 pub fn send_police_to_human(
-    _human: PoliceHumanId,
+    state: &mut PoliceGameInitState,
+    angry_lists: &mut [Vec<PoliceActorId>],
+    human: PoliceHumanId,
+    player_id: Option<PoliceHumanId>,
     _pos: [f32; 3],
     _range: f32,
-    _unknown: bool,
-    _unknown2: bool,
-) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: SEND_POLICE_TO_HUMAN_ENTRY,
-    })
+    skip_lost: bool,
+    joined: bool,
+    host: &mut impl SendPoliceToHumanHost,
+) -> bool {
+    let Some(idx) = (0..state.records.len())
+        .rev()
+        .find(|&i| state.records[i].human == human)
+    else {
+        return false;
+    };
+
+    if skip_lost && state.records[idx].nevi {
+        state.records[idx].reason = u32::MAX;
+        return true;
+    }
+    if state.unknown_38 && player_id == Some(human) {
+        return true;
+    }
+
+    let (mode, reach) = match state.records[idx].state {
+        SHVSTATE_FINE => (POLICEACT_FINE_CAR, 25.0f32),
+        SHVSTATE_ARREST => (POLICEACT_ARREST_CAR, 45.0f32),
+        SHVSTATE_KILL => (POLICEACT_KILL_CAR, 65.0f32),
+        _ => (POLICEACT_FINE_CAR, 50.0f32),
+    };
+    if state.records[idx].alerted {
+        host.alert_nearby_police(human);
+    }
+    let mut in_front = state.records[idx].state < SHVSTATE_KILL;
+    if in_front && (state.records[idx].flags & SHVF_RAM_POLICE_CAR) != 0 {
+        in_front = false;
+    }
+
+    let ped_actors = host.recruit_pedestrian_police(human, mode, !joined, reach, in_front);
+    if !ped_actors.is_empty() {
+        if let Some(list) = angry_lists.get_mut(idx) {
+            for &actor in ped_actors.iter().rev() {
+                push_angry_unique(list, actor);
+            }
+        }
+        let reason = state.records[idx].reason as i32;
+        if reason > -1 && player_id == Some(human) {
+            if joined {
+                host.console_add_text(SHVTEXT_COP_JOINED, POLICE_RADAR_COLOR);
+            } else {
+                host.console_add_text(
+                    state.records[idx].reason.wrapping_add(SHVTEXT_COP_REASON),
+                    POLICE_RADAR_COLOR,
+                );
+            }
+        }
+    }
+
+    let mut rammed_car = None;
+    if (state.records[idx].flags & SHVF_RAM_POLICE_CAR) != 0 {
+        state.records[idx].flags &= !SHVF_RAM_POLICE_CAR;
+        if state.records[idx].rammed_car != 0 {
+            rammed_car = Some(state.records[idx].rammed_car);
+        }
+        state.records[idx].rammed_car = 0;
+    }
+
+    let free_enemies = state.count_free_road_block_enemies();
+    if free_enemies > 1 {
+        let mut told = false;
+        let cars = host.recruit_traffic_police_cars(
+            human,
+            free_enemies / 2,
+            in_front,
+            rammed_car,
+            reach * reach,
+        );
+        let loadout = [PoliceWeaponLoadout {
+            item_id: GAMEITEM_SW_MP,
+            ammo_loaded: 6,
+            ammo_spare: 30,
+        }];
+        for car in cars.into_iter().rev() {
+            let mut drivers = Vec::with_capacity(2);
+            if let Some(first) = state.take_random_free_road_block_enemy(|n| host.rnd_int(n)) {
+                drivers.push(first);
+            }
+            if let Some(second) = state.take_random_free_road_block_enemy(|n| host.rnd_int(n)) {
+                drivers.push(second);
+            }
+            for (seat, &driver) in drivers.iter().enumerate() {
+                // Native inserts `GAMEITEM_SW_MP` then calls `SelectByID(GAMEITEM_COLT_1911)`.
+                host.setup_policeman(driver, car, seat as u32, &loadout, GAMEITEM_COLT_1911);
+                state.admit_do_rici(driver);
+                if let Some(list) = angry_lists.get_mut(idx) {
+                    push_angry_unique(list, driver);
+                }
+            }
+            state.admit_do_rici(car);
+            host.activate_police_car(car, VLIGHT_LIGHT, VLIGHT_INDICATOR_AUTO, POLICE_RADAR_COLOR);
+            if !drivers.is_empty() {
+                told = true;
+                host.dispatch_police_action(human, mode, &drivers, !joined, 300.0);
+            }
+        }
+        let reason = state.records[idx].reason as i32;
+        if told && reason > -1 && player_id == Some(human) {
+            if joined {
+                host.console_add_text(SHVTEXT_CAR_JOINED, POLICE_RADAR_COLOR);
+            } else {
+                host.console_add_text(
+                    state.records[idx].reason.wrapping_add(SHVTEXT_CAR_REASON),
+                    POLICE_RADAR_COLOR,
+                );
+            }
+        }
+    }
+
+    state.records[idx].reason = u32::MAX;
+    true
 }
 
-/// Original `C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky` 0x49ede0
-/// (GAME VA 0x49ede0, RVA 0x9ede0; mafia-re game/ai/C_shvestky.cpp:962-966
-/// at pin fe7e746; `STUB: GAME` code in Game.exe, not a data offset and not
-/// another binary): the original only logs. It gets rid of all the angry
-/// drivers thrown out of their cars, which needs the actor owners to
-/// enumerate and evict them; those owners stay outside this contract, so
-/// the boundary is explicit.
-pub fn discard_angry_drivers() -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: DISCARD_ANGRY_DRIVERS_ENTRY,
-    })
+/// Original `C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky` (GAME VA
+/// `0x49ede0`, RVA `0x9ede0`; mafia-re `game/ai/C_shvestky.cpp:2040-2060`):
+/// walks `do_rici_actors` forward, evicting every temporary-driver entity via
+/// `GlobalDelNasrany`, `InvalidateActor`, `FreeMyTempActor` (or second
+/// `InvalidateActor` + `RemoveTemporaryActor` when not a police temp actor),
+/// and swap-remove. Returns the number of evicted drivers.
+pub fn discard_angry_drivers(
+    state: &mut PoliceGameInitState,
+    angry_lists: &mut [Vec<PoliceActorId>],
+    host: &mut impl DiscardAngryDriversHost,
+) -> usize {
+    let mut removed = 0usize;
+    let mut i = 0usize;
+    while i < state.do_rici_actors.len() {
+        let actor = state.do_rici_actors[i];
+        if host.is_temp_driver_entity(actor) {
+            remove_angry_actor_everywhere(angry_lists, actor);
+            host.global_del_nasrany(actor);
+            host.invalidate_actor(actor);
+            if !state.free_my_temp_actor(actor) {
+                host.invalidate_actor(actor);
+                host.remove_temporary_actor(actor);
+            }
+            state.do_rici_actors.swap_remove(i);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    removed
 }
 
-/// Original `C_shvestky::CorujuPoldumMasinu` 0x49d260 (GAME VA 0x49d260,
-/// RVA 0x9d260; mafia-re game/ai/C_shvestky.cpp:1005-1009 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another
-/// binary): the original only logs. The human at a police car (roughly "he
-/// steals the police their car"), told via `C_human::Use_Actor`; the
-/// human/car owners stay outside this contract, so the boundary is
-/// explicit.
+/// Original `C_shvestky::CorujuPoldumMasinu` (GAME VA `0x49d260`, RVA
+/// `0x9d260`; mafia-re `game/ai/C_shvestky.cpp:1363-1378`): when the police
+/// manager is active and at least one actor is angry at `human`, scans
+/// `car_seat_owners` from the last seat downward; on the first occupied seat,
+/// notifies police AI (`PanoveKokotPremistujePrdel(human, NULL, true)`) and
+/// returns `true`.
 pub fn report_police_car_theft(
-    _human: PoliceHumanId,
-    _car: PoliceActorId,
-) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: POLICE_CAR_THEFT_ENTRY,
-    })
+    state: &PoliceGameInitState,
+    angry_lists: &[Vec<PoliceActorId>],
+    human: PoliceHumanId,
+    car: PoliceActorId,
+    car_seat_owners: &[Option<PoliceActorId>],
+    on_relocate: impl FnOnce(PoliceHumanId, Option<PoliceActorId>, bool),
+) -> bool {
+    if car == 0 || human == 0 || !state.active {
+        return false;
+    }
+    if state.angry_count_for_human(angry_lists, human) < 1 {
+        return false;
+    }
+    for owner in car_seat_owners.iter().rev() {
+        if owner.is_some() {
+            on_relocate(human, None, true);
+            return true;
+        }
+    }
+    false
 }
 
-/// Original `C_shvestky::CreateRoadBlock` 0x49d980 (GAME VA 0x49d980,
-/// RVA 0x9d980; mafia-re game/ai/C_shvestky.cpp:825-829 at pin 113b5b6 is a
-/// log-only stub; PC-only road-block setup that `Tick` 0x49a300 calls once a
-/// police car comes near a block). The game's road-block set plus the
-/// mission/actor owners stay outside this contract, so the boundary is
-/// explicit.
-pub fn create_road_block(_index: u32, _human: PoliceHumanId) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: CREATE_ROAD_BLOCK_ENTRY,
-    })
+/// Original `C_shvestky::CreateRoadBlock` (GAME VA `0x49d980`, RVA `0x9d980`;
+/// mafia-re `game/ai/C_shvestky.cpp:1589-1686`): resolves both endpoint
+/// crossings and lane indices around `road_blocks[index].node`, populates each
+/// active inner/traffic lane on both sides of the road with cars (at least two
+/// before spike strips) or spike strips plus a policeman enemy, records them
+/// on the road block and `human`'s angry list, and dispatches
+/// `POLICEACT_BARRICADE` (reach `50.0`) when any enemy was spawned.
+#[allow(clippy::too_many_arguments)]
+pub fn create_road_block(
+    state: &mut PoliceGameInitState,
+    angry_lists: &mut [Vec<PoliceActorId>],
+    roads: &RoadNetwork,
+    road_blocks: &mut [PoliceRoadBlockSlot],
+    index: usize,
+    human: PoliceHumanId,
+    host: &mut impl PoliceRoadBlockHost,
+) -> bool {
+    let Some(block_node) = road_blocks.get(index).map(|slot| slot.node) else {
+        return false;
+    };
+    let Some(link) = roads.links.get(usize::from(block_node)) else {
+        return false;
+    };
+    let (conn0, conn1) = link.endpoints();
+    let zoned_node = block_node | ROAD_ZONE_BIT;
+    let Ok((cross0, _)) = fixup_distance(roads, zoned_node, conn0) else {
+        return false;
+    };
+    let Ok((cross1, _)) = fixup_distance(roads, zoned_node, conn1) else {
+        return false;
+    };
+    if cross0 == ROAD_INVALID_NODE || cross1 == ROAD_INVALID_NODE {
+        return false;
+    }
+    let Ok(Some(lane0)) = edge_lane(roads, cross0, cross1, true) else {
+        return false;
+    };
+    let Ok(Some(lane1)) = edge_lane(roads, cross1, cross0, true) else {
+        return false;
+    };
+    let (Some(from_pos), Some(to_pos)) = (road_get_pos(roads, conn0), road_get_pos(roads, conn1))
+    else {
+        return false;
+    };
+    let node_pos = link.position();
+    let dir = normalize_vec3([
+        to_pos[0] - from_pos[0],
+        to_pos[1] - from_pos[1],
+        to_pos[2] - from_pos[2],
+    ]);
+    let mut side = [dir[2], 0.0, -dir[0]];
+    let crosses = [cross0, cross1];
+    let lanes = [lane0, lane1];
+    let record_idx = (0..state.records.len())
+        .rev()
+        .find(|&i| state.records[i].human == human);
+
+    let mut enemies = Vec::new();
+    let mut cars = 0i32;
+    for s in 0..2 {
+        let mut offset = 0.0f32;
+        let mut along = if s == 0 { -1.5f32 } else { 1.5f32 };
+        let Some(spec) = read_road_lane_spec(roads, crosses[s], lanes[s]) else {
+            continue;
+        };
+        for l in 0..ROAD_SUBLANES {
+            let lt = spec.lane_types[l];
+            let width = spec.lane_widths[l];
+            if lt > ROAD_LANE_TYPE_NONE && lt <= ROAD_LANE_TYPE_TRAFFIC {
+                let mut kind = host.rnd_int(3);
+                if cars < 2 && kind == 2 {
+                    kind = 1;
+                }
+                let lateral = width * 0.5 + offset;
+                match kind {
+                    0 | 1 => {
+                        let pos = [
+                            node_pos[0] + side[0] * lateral + dir[0] * along,
+                            node_pos[1] + side[1] * lateral + dir[1] * along,
+                            node_pos[2] + side[2] * lateral + dir[2] * along,
+                        ];
+                        let sign = if host.rnd_int(2) != 0 {
+                            1.0f32
+                        } else {
+                            -1.0f32
+                        };
+                        let d = rotate_dir_horizontal(
+                            [side[0] * sign, side[1] * sign, side[2] * sign],
+                            host.rnd_unit() - 0.5,
+                        );
+                        if let Some(car) = host.create_car(state, pos, d, false) {
+                            road_blocks[index].actors.push(car);
+                            cars += 1;
+                            along *= -1.0;
+                        }
+                    }
+                    2 => {
+                        let pos = [
+                            node_pos[0] + side[0] * lateral + dir[0] * (along * 0.5),
+                            node_pos[1] + side[1] * lateral + dir[1] * (along * 0.5),
+                            node_pos[2] + side[2] * lateral + dir[2] * (along * 0.5),
+                        ];
+                        let sign = if host.rnd_int(2) != 0 {
+                            1.0f32
+                        } else {
+                            -1.0f32
+                        };
+                        let d = rotate_dir_horizontal(
+                            [side[0] * sign, side[1] * sign, side[2] * sign],
+                            host.rnd_unit() * 0.4 - 0.2,
+                        );
+                        if let Some(iris) = host.create_iris(state, pos, d) {
+                            road_blocks[index].actors.push(iris);
+                            along *= -1.0;
+                        }
+                    }
+                    _ => {}
+                }
+                let enemy_pos = [
+                    node_pos[0] + side[0] * lateral,
+                    node_pos[1] + side[1] * lateral,
+                    node_pos[2] + side[2] * lateral,
+                ];
+                if let Some(enemy) = host.create_enemy(state, enemy_pos, dir) {
+                    road_blocks[index].actors.push(enemy);
+                    enemies.push(enemy);
+                    if let Some(r_idx) = record_idx {
+                        if let Some(list) = angry_lists.get_mut(r_idx) {
+                            push_angry_unique(list, enemy);
+                        }
+                    }
+                }
+            }
+            offset += width;
+        }
+        side = [-side[0], -side[1], -side[2]];
+    }
+
+    if !enemies.is_empty() {
+        host.dispatch_police_action(human, POLICEACT_BARRICADE, &enemies, false, 50.0);
+    }
+    true
 }
 
-/// Original `C_shvestky::DezoSebralGumyIRadio` 0x49a140 (GAME VA 0x49a140,
-/// RVA 0x9a140; mafia-re game/ai/C_shvestky.cpp:1006-1010 at pin 113b5b6 is
-/// a log-only stub; the car the human takes from another driver, told via
-/// `C_human::Use_Actor`). The car/wheel owners stay outside this contract,
-/// so the boundary is explicit.
-pub fn take_car_tyres_and_radio(_car: PoliceActorId) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: TAKE_TYRES_RADIO_ENTRY,
-    })
+/// Original `C_shvestky::DezoSebralGumyIRadio` (GAME VA `0x49a140`, RVA
+/// `0x9a140`; mafia-re `game/ai/C_shvestky.cpp:160-171`): tracks `car` among
+/// `temp_cars` unless null (`0`) or already present (reverse scan). Returns
+/// whether the car was newly appended.
+pub fn take_car_tyres_and_radio(state: &mut PoliceGameInitState, car: PoliceActorId) -> bool {
+    if car == 0 {
+        return false;
+    }
+    for &existing in state.temp_cars.iter().rev() {
+        if existing == car {
+            return false;
+        }
+    }
+    state.temp_cars.push(car);
+    true
 }
 
-/// Original `C_shvestky::RenamePoliceCar` 0x4a0230 (GAME VA 0x4a0230,
-/// RVA 0xa0230; mafia-re game/ai/C_shvestky.cpp:1018-1022 at pin 113b5b6 is
-/// a log-only stub; a police car the human gets into, told via
-/// `C_human::Use_Actor`). The car/frame-name owner stays outside this
-/// contract, so the boundary is explicit.
-pub fn rename_police_car(_car: PoliceActorId) -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: RENAME_POLICE_CAR_ENTRY,
-    })
+/// Original `C_shvestky::RenamePoliceCar` (GAME VA `0x4a0230`, RVA `0xa0230`;
+/// mafia-re `game/ai/C_shvestky.cpp:2486-2502`): scans `road_block_cars` from
+/// the back; when `car` matches, formats `"corepoli_{:04}"` using the running
+/// counter (`police_car_count` at GAME `0x63d7f8`), increments it, and returns
+/// the new frame name (`None` if `car` is not a road-block car).
+pub fn rename_police_car(
+    state: &PoliceGameInitState,
+    car: PoliceActorId,
+    police_car_count: &mut u32,
+) -> Option<String> {
+    for entry in state.road_block_cars.iter().rev() {
+        if entry.car == car {
+            let name = format!("corepoli_{:04}", *police_car_count);
+            *police_car_count = police_car_count.wrapping_add(1);
+            return Some(name);
+        }
+    }
+    None
 }
 
-/// Original `C_shvestky::GameDone` 0x499dc0 (GAME VA 0x499dc0,
-/// RVA 0x99dc0; mafia-re game/ai/C_shvestky.cpp:61-139 at pin 113b5b6):
-/// deletes the pursuit records, keeps the next mission's actors out of the
-/// do_rici list, hands the temporary cars back to the game and the radar,
-/// and tears down the road-block cars, policemen and enemies. Every owner
-/// it touches (mission actors, game, radar, road blocks, global actors,
-/// frames) stays outside this contract, so the boundary is explicit.
-pub fn police_game_done() -> Result<(), PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: GAME_DONE_ENTRY,
-    })
+/// Original `C_shvestky::GameDone` (GAME VA `0x499dc0`, RVA `0x99dc0`;
+/// mafia-re `game/ai/C_shvestky.cpp:71-150`): deletes all pursuit records,
+/// protects `new_mission_actors[0..2]` from `do_rici_actors`, hands back all
+/// `temp_cars`, flushes remaining `do_rici_actors` via `TickDoRiciActors(true)`,
+/// and tears down `road_block_cars`, `road_block_irises`, and
+/// `road_block_enemies` in native reverse order.
+pub fn police_game_done(
+    state: &mut PoliceGameInitState,
+    angry_lists: &mut Vec<Vec<PoliceActorId>>,
+    new_mission_actors: [Option<PoliceActorId>; 2],
+    host: &mut impl PoliceGameDoneHost,
+) {
+    state.records.clear();
+    angry_lists.clear();
+
+    for keep in new_mission_actors.into_iter().flatten() {
+        if let Some(pos) = state
+            .do_rici_actors
+            .iter()
+            .rposition(|&listed| listed == keep)
+        {
+            state.do_rici_actors.swap_remove(pos);
+        }
+    }
+
+    for i in (0..state.temp_cars.len()).rev() {
+        let car = state.temp_cars[i];
+        if new_mission_actors[0] == Some(car) {
+            host.intern_temp_act_del(car);
+        } else {
+            host.invalidate_actor(car);
+            host.radar_remove_car(car);
+            host.remove_temporary_actor(car);
+        }
+    }
+    state.temp_cars.clear();
+
+    state.tick_do_rici_actors([0.0; 3], true, host);
+
+    for i in (0..state.road_block_cars.len()).rev() {
+        let entry = state.road_block_cars[i];
+        let car = entry.car;
+        host.traffic_car_evict_road_block_car(car);
+        if car != 0 {
+            let name = format!("road_bl_C_{i}");
+            host.set_frame_name(car, &name);
+        }
+        if !entry.free {
+            host.intern_temp_act_del(car);
+        }
+        if new_mission_actors[0] != Some(car)
+            && new_mission_actors[1] != Some(car)
+            && !host.frm_act_buff_store_actor(car, false)
+        {
+            host.actor_game_done_and_release(car);
+        }
+    }
+    state.road_block_cars.clear();
+
+    for i in (0..state.road_block_irises.len()).rev() {
+        let entry = state.road_block_irises[i];
+        if !entry.free {
+            host.intern_temp_act_del(entry.actor);
+        }
+        host.actor_game_done_and_release(entry.actor);
+    }
+    state.road_block_irises.clear();
+
+    for i in (0..state.road_block_enemies.len()).rev() {
+        let entry = state.road_block_enemies[i];
+        if !entry.free {
+            host.intern_temp_act_del(entry.actor);
+        }
+        if !host.frm_act_buff_store_actor(entry.actor, false) {
+            host.actor_game_done_and_release(entry.actor);
+        }
+    }
+    state.road_block_enemies.clear();
 }
 
 /// Road-block iris release at GAME VA 0x49e5a0 (RVA 0x9e5a0): Ghidra
@@ -2562,139 +3235,160 @@ pub fn sledovacka_action_status_no_chase() -> PursuitChaseStatus {
     PursuitChaseStatus::Done
 }
 
-/// Original `C_sledovacka::AddCarHunt` (mafia-re
-/// game/ai/C_sledovacka.cpp:76-82 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a0760, RVA 0xa0760): the original only logs and returns false. The
-/// chase-list, driver and road owners stay outside this contract, so the
-/// boundary is explicit.
-pub fn sledovacka_add_car_hunt(
-    _car: PoliceActorId,
-    _target: PoliceActorId,
-    _unknown: u32,
-    _unknown2: u32,
-    _pos: [f32; 3],
-    _unknown3: f32,
-) -> Result<bool, SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_ADD_CAR_HUNT_ENTRY,
-    })
+/// Original `C_sledovacka::AddCarHunt` (GAME VA `0x4a0760`, RVA `0xa0760`;
+/// mafia-re `game/ai/C_sledovacka.cpp:104-182`): delegates to
+/// [`crate::sledovacka::SledovackaState::add_car_hunt`].
+#[allow(clippy::too_many_arguments)]
+pub fn sledovacka_add_car_hunt<H: SledovackaHuntHost>(
+    state: &mut ChaseSledovackaState,
+    car: PoliceActorId,
+    target: Option<SledovackaHuntTarget>,
+    flags: u32,
+    time_secs: u32,
+    pos: [f32; 3],
+    factor: f32,
+    host: &mut H,
+) -> bool {
+    state.add_car_hunt(
+        ActorReferenceId::from_existing(car),
+        target,
+        flags,
+        time_secs,
+        pos,
+        factor,
+        host,
+    )
 }
 
-/// Original `C_sledovacka::AddCarMoveTo` (mafia-re
-/// game/ai/C_sledovacka.cpp:84-89 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a1220, RVA 0xa1220): the original only logs and returns false. The
-/// chase-list, driver and road owners stay outside this contract, so the
-/// boundary is explicit.
-pub fn sledovacka_add_car_move_to(
-    _car: PoliceActorId,
-    _pos: [f32; 3],
-    _unknown: bool,
-    _unknown2: bool,
-    _unknown3: u32,
-) -> Result<bool, SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_ADD_CAR_MOVE_TO_ENTRY,
-    })
+/// Original `C_sledovacka::AddCarMoveTo` (GAME VA `0x4a1220`, RVA `0xa1220`;
+/// mafia-re `game/ai/C_sledovacka.cpp:303-447`): delegates to
+/// [`crate::sledovacka::SledovackaState::add_car_move_to`].
+#[allow(clippy::too_many_arguments)]
+pub fn sledovacka_add_car_move_to<H: SledovackaMoveToHost>(
+    state: &mut ChaseSledovackaState,
+    car: PoliceActorId,
+    pos: [f32; 3],
+    backwards: bool,
+    stop: bool,
+    flags: u32,
+    roads: &RoadNetwork,
+    host: &mut H,
+) -> bool {
+    state.add_car_move_to(
+        ActorReferenceId::from_existing(car),
+        pos,
+        backwards,
+        stop,
+        flags,
+        roads,
+        host,
+    )
 }
 
-/// Original `C_sledovacka::RemoveCar` (mafia-re
-/// game/ai/C_sledovacka.cpp:91-95 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a1c30, RVA 0xa1c30; `CAR_REMOVE_DRIVER`'s): the original only logs. The
-/// chase-list and driver owners stay outside this contract, so the boundary
-/// is explicit.
-pub fn sledovacka_remove_car(_car: PoliceActorId) -> Result<(), SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_REMOVE_CAR_ENTRY,
-    })
+/// Original `C_sledovacka::RemoveCar` (GAME VA `0x4a1c30`, RVA `0xa1c30`;
+/// mafia-re `game/ai/C_sledovacka.cpp:452-480`): delegates to
+/// [`crate::sledovacka::SledovackaState::remove_car`].
+pub fn sledovacka_remove_car<B: SledovackaCarBackend>(
+    state: &mut ChaseSledovackaState,
+    car: PoliceActorId,
+    backend: &mut B,
+) -> bool {
+    state.remove_car(ActorReferenceId::from_existing(car), backend)
 }
 
-/// Original `C_sledovacka::RecompilePath` (mafia-re
-/// game/ai/C_sledovacka.cpp:1173-1178 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a1da0, RVA 0xa1da0; `Tick` calls it for a car whose path ran out): the
-/// original only logs and returns false. The chase-list and road owners stay
-/// outside this contract, so the boundary is explicit.
-pub fn sledovacka_recompile_path(_index: u32) -> Result<bool, SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_RECOMPILE_PATH_ENTRY,
-    })
+/// Original `C_sledovacka::RecompilePath` (GAME VA `0x4a1da0`, RVA `0xa1da0`;
+/// mafia-re `game/ai/C_sledovacka.cpp:498-680`): delegates to
+/// [`crate::sledovacka::SledovackaState::recompile_path`].
+pub fn sledovacka_recompile_path(
+    state: &mut ChaseSledovackaState,
+    index: usize,
+    roads: &RoadNetwork,
+) -> bool {
+    state.recompile_path(index, roads)
 }
 
-/// Original `C_sledovacka::PreparePath` (mafia-re
-/// game/ai/C_sledovacka.cpp:1180-1185 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a28c0, RVA 0xa28c0; `Tick` calls it for a car whose path ran out): the
-/// original only logs and returns false. The chase-list and road owners stay
-/// outside this contract, so the boundary is explicit.
-pub fn sledovacka_prepare_path(_index: u32) -> Result<bool, SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_PREPARE_PATH_ENTRY,
-    })
+/// Original `C_sledovacka::PreparePath` (GAME VA `0x4a28c0`, RVA `0xa28c0`;
+/// mafia-re `game/ai/C_sledovacka.cpp:687-732`): delegates to
+/// [`crate::sledovacka::SledovackaState::prepare_path`].
+pub fn sledovacka_prepare_path(
+    state: &mut ChaseSledovackaState,
+    index: usize,
+    roads: &RoadNetwork,
+) -> bool {
+    state.prepare_path(index, roads)
 }
 
-/// Original `C_sledovacka::TickDriver` (mafia-re
-/// game/ai/C_sledovacka.cpp:1187-1191 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a2a80, RVA 0xa2a80; a chase's driving by its element index): the
-/// original only logs. The chase-list and driver owners stay outside this
-/// contract, so the boundary is explicit.
-pub fn sledovacka_tick_driver(_index: u32, _time_ms: u32) -> Result<(), SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_TICK_DRIVER_ENTRY,
-    })
+/// Original `C_sledovacka::TickDriver` (GAME VA `0x4a2a80`, RVA `0xa2a80`;
+/// mafia-re `game/ai/C_sledovacka.cpp:757-934`): delegates to
+/// [`crate::sledovacka::SledovackaState::tick_driver`].
+pub fn sledovacka_tick_driver<H: SledovackaTickDriverHost>(
+    state: &mut ChaseSledovackaState,
+    index: usize,
+    time_ms: u32,
+    host: &mut H,
+) {
+    state.tick_driver(index, time_ms, host);
 }
 
-/// Original `C_sledovacka::SetActionStatus` (mafia-re
-/// game/ai/C_sledovacka.cpp:1201-1205 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4a86d0, RVA 0xa86d0): the original only logs. The chase-list owner stays
-/// outside this contract, so the boundary is explicit.
+/// Original `C_sledovacka::SetActionStatus` (GAME VA `0x4a86d0`, RVA `0xa86d0`;
+/// mafia-re `game/ai/C_sledovacka.cpp:2029-2040`): delegates to
+/// [`crate::sledovacka::SledovackaState::set_action_status`].
 pub fn sledovacka_set_action_status(
-    _car: PoliceActorId,
-    _status: PursuitChaseStatus,
-) -> Result<(), SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_SET_ACTION_STATUS_ENTRY,
-    })
+    state: &mut ChaseSledovackaState,
+    car: PoliceActorId,
+    status: PursuitChaseStatus,
+) -> bool {
+    let mapped = match status {
+        PursuitChaseStatus::Done => SledovackaStatus::Done,
+        PursuitChaseStatus::Failed => SledovackaStatus::Failed,
+        PursuitChaseStatus::DriverDead => SledovackaStatus::DriverDead,
+        PursuitChaseStatus::NoEnergy => SledovackaStatus::NoEnergy,
+    };
+    state.set_action_status(ActorReferenceId::from_existing(car), mapped)
 }
 
-/// Original `C_sledovacka::VypicujMiToyotu` 0x4a8790 (GAME VA 0x4a8790,
-/// RVA 0xa8790; mafia-re game/ai/C_sledovacka.cpp:1207-1211 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another
-/// binary): the original only logs. A car gone, taken from the chases;
-/// the chase-list/driver owners stay outside this contract, so the
-/// boundary is explicit. The tracked-list shape is covered without an RVA
-/// claim by [`SledovackaState::evict_chase_car`].
-pub fn sledovacka_remove_gone_car(_car: PoliceActorId) -> Result<(), SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_REMOVE_GONE_CAR_ENTRY,
-    })
+/// Original `C_sledovacka::VypicujMiToyotu` (GAME VA `0x4a8790`, RVA `0xa8790`;
+/// mafia-re `game/ai/C_sledovacka.cpp:2055-2088`): delegates to
+/// [`crate::sledovacka::SledovackaState::invalidate_actor`].
+pub fn sledovacka_remove_gone_car<B: SledovackaCarBackend>(
+    state: &mut ChaseSledovackaState,
+    actor: PoliceActorId,
+    backend: &mut B,
+) {
+    state.invalidate_actor(ActorReferenceId::from_existing(actor), backend);
 }
 
-/// Original `C_sledovacka::SaveGameGetSize` 0x4a8940 (GAME VA 0x4a8940,
-/// RVA 0xa8940; mafia-re game/ai/C_sledovacka.cpp:1213-1218 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another
-/// binary): the original only logs and returns zero. Marker-only contract:
-/// the chase persistence a real save would cover stays deferred with the
-/// chase owners.
-pub fn sledovacka_savegame_get_size() -> u32 {
-    0
+/// Original `C_sledovacka::SaveGameGetSize` (GAME VA `0x4a8940`, RVA `0xa8940`;
+/// mafia-re `game/ai/C_sledovacka.cpp:2108-2133`): delegates to
+/// [`crate::sledovacka::SledovackaState::savegame_get_size`].
+pub fn sledovacka_savegame_get_size<H: SledovackaSaveHost>(
+    state: &ChaseSledovackaState,
+    host: &H,
+) -> u32 {
+    state.savegame_get_size(host)
 }
 
-/// Original `C_sledovacka::SaveGameSave` 0x4a8a50 (GAME VA 0x4a8a50,
-/// RVA 0xa8a50; mafia-re game/ai/C_sledovacka.cpp:1220-1225 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another
-/// binary): the original only logs and returns true without advancing the
-/// buffer. Marker-only contract: the chase persistence stays deferred with
-/// the chase owners, so no save-buffer owner is resolved here.
-pub fn sledovacka_savegame_save() -> bool {
-    true
+/// Original `C_sledovacka::SaveGameSave` (GAME VA `0x4a8a50`, RVA `0xa8a50`;
+/// mafia-re `game/ai/C_sledovacka.cpp:2140-2231`): delegates to
+/// [`crate::sledovacka::SledovackaState::savegame_save`].
+pub fn sledovacka_savegame_save<H: SledovackaSaveHost>(
+    state: &ChaseSledovackaState,
+    host: &H,
+    out: &mut Vec<u8>,
+) -> bool {
+    state.savegame_save(host, out)
 }
 
-/// Original `C_sledovacka::SaveGameLoad` 0x4a8fa0 (GAME VA 0x4a8fa0,
-/// RVA 0xa8fa0; mafia-re game/ai/C_sledovacka.cpp:1227-1232 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another
-/// binary): the original only logs and returns true without reading the
-/// buffer. Marker-only contract: the chase persistence stays deferred with
-/// the chase owners, so no save-buffer owner is resolved here.
-pub fn sledovacka_savegame_load() -> bool {
-    true
+/// Original `C_sledovacka::SaveGameLoad` (GAME VA `0x4a8fa0`, RVA `0xa8fa0`;
+/// mafia-re `game/ai/C_sledovacka.cpp:2237-2358`): delegates to
+/// [`crate::sledovacka::SledovackaState::savegame_load`].
+pub fn sledovacka_savegame_load<H: SledovackaLoadHost>(
+    state: &mut ChaseSledovackaState,
+    data: &[u8],
+    roads: &RoadNetwork,
+    host: &mut H,
+) -> Option<usize> {
+    state.savegame_load(data, roads, host)
 }
 
 /// Owned subset of `C_sledovacka` chase-manager state written by the
@@ -2850,15 +3544,21 @@ impl SledovackaState {
     }
 }
 
-/// Original `C_sledovacka::Init` 0x4a0360 (GAME VA 0x4a0360, RVA 0xa0360;
-/// mafia-re game/ai/C_sledovacka.cpp:44-64 at pin 113b5b6): collects the
-/// mission's bridge actors with the nearer road node of the link
-/// `GetNearNode` finds. The mission actors/roads owners stay outside this
-/// contract, so the boundary is explicit.
-pub fn sledovacka_init_bridges() -> Result<(), SledovackaError> {
-    Err(SledovackaError::Unsupported {
-        entry: SLEDOVACKA_INIT_ENTRY,
-    })
+/// Original `C_sledovacka::Init` (GAME VA `0x4a0360`, RVA `0xa0360`;
+/// mafia-re `game/ai/C_sledovacka.cpp:53-73`): scans mission bridge actors in
+/// reverse order, binds each to the nearer endpoint crossing of its nearest
+/// road node, and delegates to [`crate::sledovacka::SledovackaState::init`].
+pub fn sledovacka_init_bridges(
+    state: &mut ChaseSledovackaState,
+    roads: &RoadNetwork,
+    bridge_actors: &[(PoliceActorId, [f32; 3])],
+) -> usize {
+    let mapped: Vec<(ActorReferenceId, [f32; 3])> = bridge_actors
+        .iter()
+        .map(|&(id, pos)| (ActorReferenceId::from_existing(id), pos))
+        .collect();
+    state.init(roads, &mapped);
+    state.bridges().len()
 }
 
 /// Original `S_shvestky::RemoveAngryActor` 0x49f780: removes the actor from
@@ -4161,20 +4861,360 @@ mod tests {
         assert!(!release_wanted_human(&mut records, 99, 7, false, true));
     }
 
+    fn make_test_roads() -> RoadNetwork {
+        use crate::road_network::{
+            RoadLink, RoadNode, ROAD_LANE_FLAG_OFFSET, ROAD_LANE_NEIGHBOR_OFFSET, ROAD_LANE_STRIDE,
+            ROAD_LANE_WEIGHT_OFFSET, ROAD_LINK_BACKREF_OFFSET, ROAD_LINK_ENDPOINT_OFFSET,
+            ROAD_LINK_SIZE, ROAD_LINK_SNAP_OFFSET, ROAD_NODE_SEMAPHORE_OFFSET, ROAD_NODE_SIZE,
+            ROAD_NODE_SNAP_OFFSET, ROAD_POSITION_OFFSET, ROAD_SUBLANE_STRIDE,
+        };
+        let make_crossing = |pos: [f32; 3], sem: bool| {
+            let mut bytes = [0u8; ROAD_NODE_SIZE];
+            bytes[ROAD_POSITION_OFFSET..ROAD_POSITION_OFFSET + 4]
+                .copy_from_slice(&pos[0].to_le_bytes());
+            bytes[ROAD_POSITION_OFFSET + 4..ROAD_POSITION_OFFSET + 8]
+                .copy_from_slice(&pos[1].to_le_bytes());
+            bytes[ROAD_POSITION_OFFSET + 8..ROAD_POSITION_OFFSET + 12]
+                .copy_from_slice(&pos[2].to_le_bytes());
+            bytes[ROAD_NODE_SEMAPHORE_OFFSET] = u8::from(sem);
+            bytes[ROAD_NODE_SNAP_OFFSET..ROAD_NODE_SNAP_OFFSET + 4]
+                .copy_from_slice(&13.3f32.to_le_bytes());
+            for lane in 0..4 {
+                let fo = ROAD_LANE_FLAG_OFFSET + lane * 2;
+                bytes[fo..fo + 2].copy_from_slice(&ROAD_INVALID_NODE.to_le_bytes());
+                let no = ROAD_LANE_NEIGHBOR_OFFSET + lane * ROAD_LANE_STRIDE;
+                bytes[no..no + 2].copy_from_slice(&ROAD_INVALID_NODE.to_le_bytes());
+            }
+            RoadNode { bytes }
+        };
+        let set_conn = |node: &mut RoadNode,
+                        conn_idx: usize,
+                        conn_target: u16,
+                        nbr: u16,
+                        weight: f32,
+                        priority: bool,
+                        sublanes: &[(u8, f32)]| {
+            let fo = ROAD_LANE_FLAG_OFFSET + conn_idx * 2;
+            node.bytes[fo..fo + 2].copy_from_slice(&conn_target.to_le_bytes());
+            let no = ROAD_LANE_NEIGHBOR_OFFSET + conn_idx * ROAD_LANE_STRIDE;
+            node.bytes[no..no + 2].copy_from_slice(&nbr.to_le_bytes());
+            let wo = ROAD_LANE_WEIGHT_OFFSET + conn_idx * ROAD_LANE_STRIDE;
+            node.bytes[wo..wo + 4].copy_from_slice(&weight.to_le_bytes());
+            let base = 0x1C + conn_idx * ROAD_LANE_STRIDE;
+            node.bytes[base + 0x0C] = u8::from(priority);
+            for (sub, &(ty, w)) in sublanes.iter().enumerate() {
+                let so = base + 0x14 + sub * ROAD_SUBLANE_STRIDE;
+                node.bytes[so + 2] = ty;
+                node.bytes[so + 4..so + 8].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        let make_link = |pos: [f32; 3], c0: u16, c1: u16, b0: u16, b1: u16| {
+            let mut bytes = [0u8; ROAD_LINK_SIZE];
+            bytes[ROAD_POSITION_OFFSET..ROAD_POSITION_OFFSET + 4]
+                .copy_from_slice(&pos[0].to_le_bytes());
+            bytes[ROAD_POSITION_OFFSET + 4..ROAD_POSITION_OFFSET + 8]
+                .copy_from_slice(&pos[1].to_le_bytes());
+            bytes[ROAD_POSITION_OFFSET + 8..ROAD_POSITION_OFFSET + 12]
+                .copy_from_slice(&pos[2].to_le_bytes());
+            bytes[ROAD_LINK_SNAP_OFFSET..ROAD_LINK_SNAP_OFFSET + 4]
+                .copy_from_slice(&13.3f32.to_le_bytes());
+            bytes[ROAD_LINK_ENDPOINT_OFFSET..ROAD_LINK_ENDPOINT_OFFSET + 2]
+                .copy_from_slice(&c0.to_le_bytes());
+            bytes[ROAD_LINK_ENDPOINT_OFFSET + 2..ROAD_LINK_ENDPOINT_OFFSET + 4]
+                .copy_from_slice(&c1.to_le_bytes());
+            bytes[ROAD_LINK_BACKREF_OFFSET..ROAD_LINK_BACKREF_OFFSET + 2]
+                .copy_from_slice(&b0.to_le_bytes());
+            bytes[ROAD_LINK_BACKREF_OFFSET + 2..ROAD_LINK_BACKREF_OFFSET + 4]
+                .copy_from_slice(&b1.to_le_bytes());
+            RoadLink { bytes }
+        };
+        let mut c0 = make_crossing([0.0, 0.0, 0.0], false);
+        let mut c1 = make_crossing([200.0, 0.0, 0.0], true);
+        set_conn(
+            &mut c0,
+            0,
+            ROAD_ZONE_BIT,
+            1,
+            200.0,
+            true,
+            &[(ROAD_LANE_TYPE_TRAFFIC, 4.0), (ROAD_LANE_TYPE_TRAFFIC, 4.0)],
+        );
+        set_conn(
+            &mut c1,
+            0,
+            ROAD_ZONE_BIT | 1,
+            0,
+            200.0,
+            false,
+            &[(ROAD_LANE_TYPE_TRAFFIC, 4.0), (ROAD_LANE_TYPE_TRAFFIC, 4.0)],
+        );
+        let l0 = make_link([40.0, 0.0, 0.0], 0, ROAD_ZONE_BIT | 1, 0, 1);
+        let l1 = make_link([160.0, 0.0, 0.0], ROAD_ZONE_BIT, 1, 0, 1);
+        RoadNetwork {
+            nodes: vec![c0, c1],
+            links: vec![l0, l1],
+        }
+    }
+
+    struct MockBackupHost {
+        next_car: PoliceActorId,
+        rnd_angle_unit: f32,
+        policemen: Vec<(
+            PoliceActorId,
+            PoliceActorId,
+            u32,
+            Vec<PoliceWeaponLoadout>,
+            u32,
+        )>,
+        activated_cars: Vec<(PoliceActorId, u32, u32, u32)>,
+        dispatched: Vec<(PoliceHumanId, u32, Vec<PoliceActorId>, bool, f32)>,
+    }
+
+    impl PoliceBackupHost for MockBackupHost {
+        fn rnd_int(&mut self, _max: u32) -> u32 {
+            0
+        }
+        fn rnd_unit(&mut self) -> f32 {
+            self.rnd_angle_unit
+        }
+        fn create_car(
+            &mut self,
+            _state: &mut PoliceGameInitState,
+            _pos: [f32; 3],
+            _dir: [f32; 3],
+            _big: bool,
+        ) -> Option<PoliceActorId> {
+            let car = self.next_car;
+            self.next_car += 1;
+            Some(car)
+        }
+        fn setup_policeman(
+            &mut self,
+            actor: PoliceActorId,
+            car: PoliceActorId,
+            seat: u32,
+            items: &[PoliceWeaponLoadout],
+            selected_item_id: u32,
+        ) {
+            self.policemen
+                .push((actor, car, seat, items.to_vec(), selected_item_id));
+        }
+        fn activate_police_car(
+            &mut self,
+            car: PoliceActorId,
+            set_lights: u32,
+            clear_lights: u32,
+            radar_color: u32,
+        ) {
+            self.activated_cars
+                .push((car, set_lights, clear_lights, radar_color));
+        }
+        fn dispatch_police_action(
+            &mut self,
+            human: PoliceHumanId,
+            mode: u32,
+            actors: &[PoliceActorId],
+            force_arrest: bool,
+            range: f32,
+        ) {
+            self.dispatched
+                .push((human, mode, actors.to_vec(), force_arrest, range));
+        }
+    }
+
+    struct MockSendToHumanHost {
+        alerted: Vec<PoliceHumanId>,
+        peds_to_return: Vec<PoliceActorId>,
+        cars_to_return: Vec<PoliceActorId>,
+        console: Vec<(u32, u32)>,
+        dispatched: Vec<(PoliceHumanId, u32, Vec<PoliceActorId>, bool, f32)>,
+        last_in_front: Option<bool>,
+        last_rammed_car: Option<PoliceActorId>,
+    }
+
+    impl SendPoliceToHumanHost for MockSendToHumanHost {
+        fn rnd_int(&mut self, _max: u32) -> u32 {
+            0
+        }
+        fn alert_nearby_police(&mut self, human: PoliceHumanId) {
+            self.alerted.push(human);
+        }
+        fn recruit_pedestrian_police(
+            &mut self,
+            _human: PoliceHumanId,
+            _mode: u32,
+            _known: bool,
+            _reach: f32,
+            in_front: bool,
+        ) -> Vec<PoliceActorId> {
+            self.last_in_front = Some(in_front);
+            self.peds_to_return.clone()
+        }
+        fn recruit_traffic_police_cars(
+            &mut self,
+            _human: PoliceHumanId,
+            _max_cars: u32,
+            _in_front: bool,
+            rammed_car: Option<PoliceActorId>,
+            _reach_sq: f32,
+        ) -> Vec<PoliceActorId> {
+            self.last_rammed_car = rammed_car;
+            self.cars_to_return.clone()
+        }
+        fn setup_policeman(
+            &mut self,
+            _actor: PoliceActorId,
+            _car: PoliceActorId,
+            _seat: u32,
+            _items: &[PoliceWeaponLoadout],
+            _selected_item_id: u32,
+        ) {
+        }
+        fn activate_police_car(
+            &mut self,
+            _car: PoliceActorId,
+            _set_lights: u32,
+            _clear_lights: u32,
+            _radar_color: u32,
+        ) {
+        }
+        fn dispatch_police_action(
+            &mut self,
+            human: PoliceHumanId,
+            mode: u32,
+            actors: &[PoliceActorId],
+            known: bool,
+            radius: f32,
+        ) {
+            self.dispatched
+                .push((human, mode, actors.to_vec(), known, radius));
+        }
+        fn console_add_text(&mut self, text_id: u32, color: u32) {
+            self.console.push((text_id, color));
+        }
+    }
+
     #[test]
-    fn dispatch_stubs_stay_explicit_unsupported() {
+    fn rva_9eee0_and_9f980_send_police_backup_and_to_human() {
+        assert_eq!(SEND_POLICE_BACKUP_ENTRY, 0x49eee0);
+        assert_eq!(SEND_POLICE_TO_HUMAN_ENTRY, 0x49f980);
+        let roads = make_test_roads();
+
+        let mut state = PoliceGameInitState::default();
+        assert!(state.apply_set_active(true, 980000, false));
+        assert!(state.add_person(1, None));
+        state.records[0].flags |= SHVF_FORCE_ARREST;
+        state.records[0].state = SHVSTATE_ARREST;
+        state.records[0].alerted = true;
+        state.records[0].reason = 3;
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 501,
+            free: true,
+        });
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 502,
+            free: true,
+        });
+        let mut angry = vec![Vec::new()];
+
+        // Too-close direction (only hits link at x=40 <= 0.66*150) fails cleanly after 10 tries.
+        let mut close_host = MockBackupHost {
+            next_car: 700,
+            rnd_angle_unit: 0.25,
+            policemen: Vec::new(),
+            activated_cars: Vec::new(),
+            dispatched: Vec::new(),
+        };
+        assert!(!send_police_backup(
+            &mut state,
+            &mut angry,
+            &roads,
+            1,
+            [0.0, 0.0, 0.0],
+            POLICEACT_ARREST_CAR,
+            150.0,
+            &mut close_host
+        ));
+
+        // +X direction (rnd_unit = 0.75 -> 3*PI/2 -> +X) snaps to link at x=160 > 0.66*150.
+        let mut backup_host = MockBackupHost {
+            next_car: 700,
+            rnd_angle_unit: 0.75,
+            policemen: Vec::new(),
+            activated_cars: Vec::new(),
+            dispatched: Vec::new(),
+        };
+        assert!(send_police_backup(
+            &mut state,
+            &mut angry,
+            &roads,
+            1,
+            [0.0, 0.0, 0.0],
+            POLICEACT_ARREST_CAR,
+            150.0,
+            &mut backup_host
+        ));
+        assert_eq!(backup_host.policemen.len(), 2);
+        assert_eq!(backup_host.policemen[0].4, GAMEITEM_SHOTGUN);
+        assert_eq!(backup_host.policemen[0].3[0].item_id, GAMEITEM_SHOTGUN);
+        assert_eq!(backup_host.policemen[0].3[1].item_id, GAMEITEM_SW_MP);
         assert_eq!(
-            send_police_backup(1, 4, 200.0),
-            Err(PoliceDispatchError::Unsupported {
-                entry: SEND_POLICE_BACKUP_ENTRY
-            })
+            backup_host.activated_cars,
+            vec![(700, VLIGHT_LIGHT, VLIGHT_INDICATOR_AUTO, POLICE_RADAR_COLOR)]
         );
+        assert_eq!(backup_host.dispatched.len(), 1);
+        assert!(backup_host.dispatched[0].3); // force_arrest
+        assert_eq!(backup_host.dispatched[0].4, 170.0); // range + 20.0
+        assert!(state.is_do_rici_listed(700));
+        assert_eq!(angry[0].len(), 2);
+
+        // Now test send_police_to_human (0x49f980) with two more free enemies and a rammed car.
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 503,
+            free: true,
+        });
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 504,
+            free: true,
+        });
+        state.records[0].flags |= SHVF_RAM_POLICE_CAR;
+        state.records[0].rammed_car = 888;
+        let mut send_host = MockSendToHumanHost {
+            alerted: Vec::new(),
+            peds_to_return: vec![601],
+            cars_to_return: vec![701],
+            console: Vec::new(),
+            dispatched: Vec::new(),
+            last_in_front: None,
+            last_rammed_car: None,
+        };
+        assert!(send_police_to_human(
+            &mut state,
+            &mut angry,
+            1,
+            Some(1),
+            [0.0; 3],
+            150.0,
+            false,
+            false,
+            &mut send_host
+        ));
+        assert_eq!(send_host.alerted, vec![1]);
+        assert_eq!(send_host.last_in_front, Some(false)); // cleared by SHVF_RAM_POLICE_CAR
+        assert_eq!(send_host.last_rammed_car, Some(888));
+        assert_eq!(state.records[0].flags & SHVF_RAM_POLICE_CAR, 0);
+        assert_eq!(state.records[0].rammed_car, 0);
+        assert_eq!(state.records[0].reason, u32::MAX);
         assert_eq!(
-            send_police_to_human(1, [0.0; 3], 150.0, false, false),
-            Err(PoliceDispatchError::Unsupported {
-                entry: SEND_POLICE_TO_HUMAN_ENTRY
-            })
+            send_host.console,
+            vec![
+                (SHVTEXT_COP_REASON + 3, POLICE_RADAR_COLOR),
+                (SHVTEXT_CAR_REASON + 3, POLICE_RADAR_COLOR),
+            ]
         );
+        assert_eq!(send_host.dispatched.len(), 1);
+        assert_eq!(send_host.dispatched[0].1, POLICEACT_ARREST_CAR);
+        assert_eq!(send_host.dispatched[0].4, 300.0);
     }
 
     #[test]
@@ -5083,73 +6123,296 @@ mod tests {
         assert_eq!(PursuitChaseStatus::NoEnergy.word(), 4);
     }
 
+    struct MockChaseHarness {
+        levels: std::collections::BTreeMap<u32, i32>,
+        ticks: u32,
+        brake: Option<f32>,
+    }
+
+    impl MockChaseHarness {
+        fn new() -> Self {
+            Self {
+                levels: std::collections::BTreeMap::new(),
+                ticks: 0,
+                brake: None,
+            }
+        }
+    }
+
+    impl SledovackaHuntHost for MockChaseHarness {
+        fn set_axis(&mut self, _car: ActorReferenceId, _axis: u32) {}
+        fn set_engine_on(&mut self, _car: ActorReferenceId, _on: bool, _instant: bool) {}
+        fn set_handbrake_lock(&mut self, _car: ActorReferenceId, _locked: bool) {}
+        fn radar_remove_car(&mut self, _car: ActorReferenceId) {}
+        fn radar_add_car(&mut self, _car: ActorReferenceId, _color: u32) {}
+        fn levels_count(&self, _car: ActorReferenceId) -> i32 {
+            3
+        }
+        fn set_actual_level(&mut self, car: ActorReferenceId, level: i32) {
+            self.levels.insert(car.identity(), level);
+        }
+        fn car_vehicle_pos(&self, _car: ActorReferenceId) -> [f32; 3] {
+            [0.0, 0.0, 0.0]
+        }
+        fn test_line_static(&self, _origin: [f32; 3], _delta: [f32; 3]) -> bool {
+            false
+        }
+    }
+
+    impl SledovackaMoveToHost for MockChaseHarness {
+        fn set_axis(&mut self, _car: ActorReferenceId, _axis: u32) {}
+        fn set_engine_on(&mut self, _car: ActorReferenceId, _on: bool, _instant: bool) {}
+        fn car_pos(&self, _car: ActorReferenceId) -> [f32; 3] {
+            [10.0, 0.0, 0.0]
+        }
+        fn car_world_pos(&self, _car: ActorReferenceId) -> [f32; 3] {
+            [10.0, 0.0, 0.0]
+        }
+    }
+
+    impl SledovackaCarBackend for MockChaseHarness {
+        fn set_handbrake_lock(&mut self, _car: ActorReferenceId, _locked: bool) {}
+        fn set_horn(&mut self, _car: ActorReferenceId, _on: bool) {}
+        fn set_invisible(&mut self, _car: ActorReferenceId, _invisible: bool) {}
+        fn set_dynamic_colls_off(&mut self, _car: ActorReferenceId, _off: bool) {}
+        fn set_power(&mut self, _car: ActorReferenceId, _power: f32, _force: bool) {}
+        fn set_brake(&mut self, _car: ActorReferenceId, brake: f32) {
+            self.brake = Some(brake);
+        }
+        fn actual_level(&self, car: ActorReferenceId) -> i32 {
+            *self.levels.get(&car.identity()).unwrap_or(&0)
+        }
+        fn set_actual_level(&mut self, car: ActorReferenceId, level: i32) {
+            self.levels.insert(car.identity(), level);
+        }
+        fn set_axis(&mut self, _car: ActorReferenceId, _axis: u32) {}
+        fn set_max_cut_time(&mut self, _car: ActorReferenceId, _seconds: f32) {}
+    }
+
+    impl SledovackaTickDriverHost for MockChaseHarness {
+        fn car_geometry(&self, _car: ActorReferenceId) -> crate::sledovacka::SledovackaCarGeometry {
+            crate::sledovacka::SledovackaCarGeometry {
+                ai_pos: [0.0, 0.0, 0.0],
+                velocity: [35.0, 0.0, 0.0],
+                vehicle_size_x: 2.0,
+                speed: 35.0,
+            }
+        }
+        fn blocker_geometry(
+            &self,
+            _blocker: ActorReferenceId,
+            _margin: f32,
+        ) -> crate::sledovacka::SledovackaBlockerGeometry {
+            crate::sledovacka::SledovackaBlockerGeometry {
+                nav_points: [
+                    [-2.0, 0.0, 3.0],
+                    [2.0, 0.0, 3.0],
+                    [-2.0, 0.0, -3.0],
+                    [2.0, 0.0, -3.0],
+                ],
+                dir: [1.0, 0.0, 0.0],
+                model_right: [0.0, 0.0, 1.0],
+                inv_model_matrix: crate::native_transform::SMatrix::identity(),
+                world_matrix: crate::native_transform::SMatrix::identity(),
+            }
+        }
+        fn tick_driver(
+            &mut self,
+            _driver: &mut crate::sledovacka::SledovackaDriverRefs,
+            _car: ActorReferenceId,
+            _time_ms: u32,
+        ) {
+            self.ticks += 1;
+        }
+        fn test_line_v(&self, _origin: [f32; 3], _delta: [f32; 3]) -> bool {
+            false
+        }
+        fn set_brake(&mut self, _car: ActorReferenceId, brake: f32) {
+            self.brake = Some(brake);
+        }
+    }
+
+    impl SledovackaSaveHost for MockChaseHarness {
+        fn is_not_saved(&self, _actor: ActorReferenceId) -> bool {
+            false
+        }
+        fn act_state(&self, _actor: ActorReferenceId) -> u32 {
+            1
+        }
+        fn actor_guid(&self, actor: ActorReferenceId) -> i32 {
+            actor.identity() as i32
+        }
+    }
+
+    impl SledovackaLoadHost for MockChaseHarness {
+        fn actor_from_guid(&self, guid: i32) -> Option<ActorReferenceId> {
+            if guid > 0 {
+                Some(ActorReferenceId::from_existing(guid as u32))
+            } else {
+                None
+            }
+        }
+        fn set_detail_flags(&mut self, _car: ActorReferenceId, _flags: i32) {}
+        fn radar_remove_car(&mut self, _car: ActorReferenceId) {}
+        fn radar_add_car(&mut self, _car: ActorReferenceId, _color: u32) {}
+    }
+
     #[test]
-    fn rva_a0760_add_car_hunt_reports_unsupported() {
+    fn rva_a0760_add_car_hunt_enrolls_chase_car() {
         // C_sledovacka::AddCarHunt GAME VA 0x4a0760 (RVA 0xa0760).
         assert_eq!(SLEDOVACKA_ADD_CAR_HUNT_ENTRY, 0x4a0760);
-        assert_eq!(
-            sledovacka_add_car_hunt(3, 7, 0, 0, [0.0; 3], 0.0),
-            Err(SledovackaError::Unsupported { entry: 0x4a0760 })
-        );
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        let target = SledovackaHuntTarget {
+            actor: ActorReferenceId::from_existing(7),
+            kind: crate::sledovacka::SledovackaTargetKind::Player,
+            world_pos: [50.0, 0.0, 0.0],
+            car: None,
+            car_is_actor_car: false,
+            car_power_applied: false,
+        };
+        assert!(sledovacka_add_car_hunt(
+            &mut state,
+            3,
+            Some(target),
+            crate::sledovacka::SLEDF_ROBERTEK,
+            10,
+            [0.0; 3],
+            1.0,
+            &mut host
+        ));
+        assert!(state.has_car(ActorReferenceId::from_existing(3)));
+        assert_eq!(state.elements()[0].limit, 10_000.0);
     }
 
     #[test]
-    fn rva_a1220_add_car_move_to_reports_unsupported() {
+    fn rva_a1220_add_car_move_to_enrolls_road_and_reverse_moves() {
         // C_sledovacka::AddCarMoveTo GAME VA 0x4a1220 (RVA 0xa1220).
         assert_eq!(SLEDOVACKA_ADD_CAR_MOVE_TO_ENTRY, 0x4a1220);
-        assert_eq!(
-            sledovacka_add_car_move_to(3, [1.0, 2.0, 3.0], false, true, 0),
-            Err(SledovackaError::Unsupported { entry: 0x4a1220 })
-        );
+        let roads = make_test_roads();
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        assert!(sledovacka_add_car_move_to(
+            &mut state,
+            3,
+            [180.0, 0.0, 0.0],
+            false,
+            true,
+            0,
+            &roads,
+            &mut host
+        ));
+        assert!(state.has_car(ActorReferenceId::from_existing(3)));
+        assert!(state.elements()[0].driver.path.len() >= 2);
     }
 
     #[test]
-    fn rva_a1c30_remove_car_reports_unsupported() {
+    fn rva_a1c30_remove_car_tears_down_chase_entry() {
         // C_sledovacka::RemoveCar GAME VA 0x4a1c30 (RVA 0xa1c30).
         assert_eq!(SLEDOVACKA_REMOVE_CAR_ENTRY, 0x4a1c30);
-        assert_eq!(
-            sledovacka_remove_car(3),
-            Err(SledovackaError::Unsupported { entry: 0x4a1c30 })
-        );
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        assert!(sledovacka_add_car_hunt(
+            &mut state,
+            3,
+            None,
+            0,
+            5,
+            [100.0, 0.0, 0.0],
+            1.0,
+            &mut host
+        ));
+        assert!(sledovacka_remove_car(&mut state, 3, &mut host));
+        assert!(!state.has_car(ActorReferenceId::from_existing(3)));
+        assert!(!sledovacka_remove_car(&mut state, 3, &mut host));
     }
 
     #[test]
-    fn rva_a1da0_recompile_path_reports_unsupported() {
-        // C_sledovacka::RecompilePath GAME VA 0x4a1da0 (RVA 0xa1da0).
+    fn rva_a1da0_and_a28c0_prepare_and_recompile_path_compile_lanes() {
+        // C_sledovacka::RecompilePath (0x4a1da0) & PreparePath (0x4a28c0).
         assert_eq!(SLEDOVACKA_RECOMPILE_PATH_ENTRY, 0x4a1da0);
-        assert_eq!(
-            sledovacka_recompile_path(2),
-            Err(SledovackaError::Unsupported { entry: 0x4a1da0 })
-        );
-    }
-
-    #[test]
-    fn rva_a28c0_prepare_path_reports_unsupported() {
-        // C_sledovacka::PreparePath GAME VA 0x4a28c0 (RVA 0xa28c0).
         assert_eq!(SLEDOVACKA_PREPARE_PATH_ENTRY, 0x4a28c0);
+        let roads = make_test_roads();
+        let mut state = ChaseSledovackaState::new();
+        let mut elem = crate::sledovacka::SledovackaElement::new(
+            ActorReferenceId::from_existing(9),
+            crate::sledovacka::VOLE_MOVE_TO,
+            crate::sledovacka::SLEDF_MOVE_ROADS,
+        );
+        for rn in [ROAD_ZONE_BIT, ROAD_ZONE_BIT | 1, 1] {
+            elem.driver.path.push(crate::sledovacka::SledovackaCarNode {
+                road_node: rn,
+                ..crate::sledovacka::SledovackaCarNode::default()
+            });
+        }
+        state.add_element(elem);
+        assert!(sledovacka_prepare_path(&mut state, 0, &roads));
+        assert!(sledovacka_recompile_path(&mut state, 0, &roads));
+        assert_eq!(state.elements()[0].driver.path[0].num_lanes, 2);
         assert_eq!(
-            sledovacka_prepare_path(2),
-            Err(SledovackaError::Unsupported { entry: 0x4a28c0 })
+            state.elements()[0].driver.path[1].semaphore,
+            Some(crate::sledovacka::SledovackaSemaphoreRef::AxisX)
         );
     }
 
     #[test]
-    fn rva_a2a80_tick_driver_reports_unsupported() {
+    fn rva_a2a80_tick_driver_handles_blocked_detour_and_brakes() {
         // C_sledovacka::TickDriver GAME VA 0x4a2a80 (RVA 0xa2a80).
         assert_eq!(SLEDOVACKA_TICK_DRIVER_ENTRY, 0x4a2a80);
-        assert_eq!(
-            sledovacka_tick_driver(2, 16),
-            Err(SledovackaError::Unsupported { entry: 0x4a2a80 })
+        let mut state = ChaseSledovackaState::new();
+        let mut elem = crate::sledovacka::SledovackaElement::new(
+            ActorReferenceId::from_existing(9),
+            crate::sledovacka::VOLE_TARGET,
+            crate::sledovacka::SLEDF_ROADS,
         );
+        elem.driver.state = crate::sledovacka::DRIVER_STATE_BLOCKED;
+        elem.driver.blocking_car = Some(ActorReferenceId::from_existing(10));
+        for x in [0.0f32, 20.0] {
+            let mut node = crate::sledovacka::SledovackaCarNode {
+                num_lanes: 1,
+                num_type2: 1,
+                ..crate::sledovacka::SledovackaCarNode::default()
+            };
+            node.pos[0] = [x, 0.0, 0.0];
+            elem.driver.path.push(node);
+        }
+        state.add_element(elem);
+        let mut host = MockChaseHarness::new();
+        sledovacka_tick_driver(&mut state, 0, 16, &mut host);
+        assert_eq!(host.ticks, 1);
+        assert_eq!(host.brake, Some(0.3));
+        assert_eq!(state.elements()[0].driver.path.len(), 2);
     }
 
     #[test]
-    fn rva_a86d0_set_action_status_reports_unsupported() {
+    fn rva_a86d0_set_action_status_updates_element_status() {
         // C_sledovacka::SetActionStatus GAME VA 0x4a86d0 (RVA 0xa86d0).
         assert_eq!(SLEDOVACKA_SET_ACTION_STATUS_ENTRY, 0x4a86d0);
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        assert!(!sledovacka_set_action_status(
+            &mut state,
+            3,
+            PursuitChaseStatus::Failed
+        ));
+        assert!(sledovacka_add_car_hunt(
+            &mut state,
+            3,
+            None,
+            0,
+            5,
+            [100.0, 0.0, 0.0],
+            1.0,
+            &mut host
+        ));
+        assert!(sledovacka_set_action_status(
+            &mut state,
+            3,
+            PursuitChaseStatus::Failed
+        ));
         assert_eq!(
-            sledovacka_set_action_status(3, PursuitChaseStatus::Failed),
-            Err(SledovackaError::Unsupported { entry: 0x4a86d0 })
+            state.action_status(ActorReferenceId::from_existing(3)),
+            PursuitChaseStatus::Failed.word()
         );
     }
 
@@ -5210,45 +6473,241 @@ mod tests {
         assert_eq!(record.human_status() & SHVF_CAR_STEAL, SHVF_CAR_STEAL);
     }
 
+    struct MockRoadBlockHost {
+        next_car: PoliceActorId,
+        next_iris: PoliceActorId,
+        next_enemy: PoliceActorId,
+        dispatched: Vec<(PoliceHumanId, u32, Vec<PoliceActorId>, bool, f32)>,
+    }
+
+    impl PoliceRoadBlockHost for MockRoadBlockHost {
+        fn rnd_int(&mut self, max: u32) -> u32 {
+            // Always returns 2 on rnd_int(3) so the first two lanes force kind=1 (cars)
+            // and subsequent lanes spawn irises!
+            if max == 3 {
+                2
+            } else {
+                0
+            }
+        }
+        fn rnd_unit(&mut self) -> f32 {
+            0.5
+        }
+        fn create_car(
+            &mut self,
+            _state: &mut PoliceGameInitState,
+            _pos: [f32; 3],
+            _dir: [f32; 3],
+            _big: bool,
+        ) -> Option<PoliceActorId> {
+            let id = self.next_car;
+            self.next_car += 1;
+            Some(id)
+        }
+        fn create_iris(
+            &mut self,
+            _state: &mut PoliceGameInitState,
+            _pos: [f32; 3],
+            _dir: [f32; 3],
+        ) -> Option<PoliceActorId> {
+            let id = self.next_iris;
+            self.next_iris += 1;
+            Some(id)
+        }
+        fn create_enemy(
+            &mut self,
+            _state: &mut PoliceGameInitState,
+            _pos: [f32; 3],
+            _dir: [f32; 3],
+        ) -> Option<PoliceActorId> {
+            let id = self.next_enemy;
+            self.next_enemy += 1;
+            Some(id)
+        }
+        fn dispatch_police_action(
+            &mut self,
+            human: PoliceHumanId,
+            mode: u32,
+            actors: &[PoliceActorId],
+            known: bool,
+            reach: f32,
+        ) {
+            self.dispatched
+                .push((human, mode, actors.to_vec(), known, reach));
+        }
+    }
+
     #[test]
-    fn rva_9d980_create_road_block_reports_unsupported() {
+    fn rva_9d980_create_road_block_populates_lanes_and_dispatches_barricade() {
         // C_shvestky::CreateRoadBlock GAME VA 0x49d980 (RVA 0x9d980).
         assert_eq!(CREATE_ROAD_BLOCK_ENTRY, 0x49d980);
+        let roads = make_test_roads();
+        let mut state = PoliceGameInitState::default();
+        assert!(state.apply_set_active(true, 980000, false));
+        assert!(state.add_person(7, None));
+        let mut angry = vec![Vec::new()];
+        let mut blocks = vec![PoliceRoadBlockSlot {
+            node: 0,
+            actors: Vec::new(),
+        }];
+        let mut host = MockRoadBlockHost {
+            next_car: 100,
+            next_iris: 200,
+            next_enemy: 300,
+            dispatched: Vec::new(),
+        };
+        assert!(create_road_block(
+            &mut state,
+            &mut angry,
+            &roads,
+            &mut blocks,
+            0,
+            7,
+            &mut host
+        ));
+        // 2 sides * 2 traffic lanes = 4 lanes: first 2 forced to cars (100, 101), next 2 irises (200, 201), plus 4 enemies (300..303).
         assert_eq!(
-            create_road_block(2, 7),
-            Err(PoliceDispatchError::Unsupported { entry: 0x49d980 })
+            blocks[0].actors,
+            vec![100, 300, 101, 301, 200, 302, 201, 303]
+        );
+        assert_eq!(angry[0], vec![300, 301, 302, 303]);
+        assert_eq!(
+            host.dispatched,
+            vec![(
+                7,
+                POLICEACT_BARRICADE,
+                vec![300, 301, 302, 303],
+                false,
+                50.0
+            )]
         );
     }
 
     #[test]
-    fn rva_9a140_take_tyres_radio_reports_unsupported() {
+    fn rva_9a140_take_tyres_radio_tracks_unique_nonzero_cars() {
         // C_shvestky::DezoSebralGumyIRadio GAME VA 0x49a140 (RVA 0x9a140).
         assert_eq!(TAKE_TYRES_RADIO_ENTRY, 0x49a140);
-        assert_eq!(
-            take_car_tyres_and_radio(9),
-            Err(PoliceDispatchError::Unsupported { entry: 0x49a140 })
-        );
+        let mut state = PoliceGameInitState::default();
+        assert!(!take_car_tyres_and_radio(&mut state, 0));
+        assert!(take_car_tyres_and_radio(&mut state, 9));
+        assert!(!take_car_tyres_and_radio(&mut state, 9));
+        assert!(take_car_tyres_and_radio(&mut state, 12));
+        assert_eq!(state.temp_cars(), &[9, 12]);
     }
 
     #[test]
-    fn rva_a0230_rename_police_car_reports_unsupported() {
+    fn rva_a0230_rename_police_car_formats_and_increments_counter() {
         // C_shvestky::RenamePoliceCar GAME VA 0x4a0230 (RVA 0xa0230).
         assert_eq!(RENAME_POLICE_CAR_ENTRY, 0x4a0230);
+        let mut state = PoliceGameInitState::default();
+        state.road_block_cars.push(PoliceRoadBlockCar {
+            car: 9,
+            free: false,
+        });
+        let mut counter = 0u32;
+        assert_eq!(rename_police_car(&state, 99, &mut counter), None);
+        assert_eq!(counter, 0);
         assert_eq!(
-            rename_police_car(9),
-            Err(PoliceDispatchError::Unsupported { entry: 0x4a0230 })
+            rename_police_car(&state, 9, &mut counter).as_deref(),
+            Some("corepoli_0000")
         );
+        assert_eq!(
+            rename_police_car(&state, 9, &mut counter).as_deref(),
+            Some("corepoli_0001")
+        );
+        assert_eq!(counter, 2);
+    }
+
+    struct MockGameDoneHost {
+        events: Vec<String>,
+        stored_in_buff: Vec<PoliceActorId>,
+    }
+
+    impl DoRiciHost for MockGameDoneHost {
+        fn probe(&self, _actor: PoliceActorId) -> Option<DoRiciMark> {
+            None
+        }
+        fn global_del_nasrany(&mut self, actor: PoliceActorId) {
+            self.events.push(format!("del_nasrany:{actor}"));
+        }
+        fn radar_remove_car(&mut self, car: PoliceActorId) {
+            self.events.push(format!("radar_remove:{car}"));
+        }
+        fn sledovacka_remove_car(&mut self, car: PoliceActorId) {
+            self.events.push(format!("sled_remove:{car}"));
+        }
+        fn traffic_car_release(&mut self) {}
+        fn invalidate_actor(&mut self, actor: PoliceActorId) {
+            self.events.push(format!("invalidate:{actor}"));
+        }
+        fn remove_temporary_actor(&mut self, actor: PoliceActorId) {
+            self.events.push(format!("remove_temp:{actor}"));
+        }
+        fn empty_car_seat(&mut self, _car: PoliceActorId, _seat: u32) {}
+    }
+
+    impl PoliceGameDoneHost for MockGameDoneHost {
+        fn intern_temp_act_del(&mut self, actor: PoliceActorId) {
+            self.events.push(format!("intern_del:{actor}"));
+        }
+        fn traffic_car_evict_road_block_car(&mut self, car: PoliceActorId) {
+            self.events.push(format!("traffic_evict:{car}"));
+        }
+        fn set_frame_name(&mut self, actor: PoliceActorId, name: &str) {
+            self.events.push(format!("rename:{actor}:{name}"));
+        }
+        fn frm_act_buff_store_actor(&mut self, actor: PoliceActorId, _flag: bool) -> bool {
+            self.stored_in_buff.contains(&actor)
+        }
+        fn actor_game_done_and_release(&mut self, actor: PoliceActorId) {
+            self.events.push(format!("done_release:{actor}"));
+        }
     }
 
     #[test]
-    fn rva_99dc0_game_done_reports_unsupported() {
-        // C_shvestky::GameDone GAME VA 0x499dc0 (RVA 0x99dc0): teardown
-        // needs mission/game/radar/actor owners, so it stays a boundary.
+    fn rva_99dc0_game_done_tears_down_lists_protecting_new_mission_actors() {
+        // C_shvestky::GameDone GAME VA 0x499dc0 (RVA 0x99dc0).
         assert_eq!(GAME_DONE_ENTRY, 0x499dc0);
-        assert_eq!(
-            police_game_done(),
-            Err(PoliceDispatchError::Unsupported { entry: 0x499dc0 })
-        );
+        let mut state = PoliceGameInitState::default();
+        assert!(state.apply_set_active(true, 980000, false));
+        assert!(state.add_person(1, None));
+        state.admit_do_rici(10); // protected by new_mission_actors[0]
+        state.admit_do_rici(11); // flushed by TickDoRiciActors(true)
+        state.admit_temp_car(10); // matches new_mission_actors[0] -> intern_del only
+        state.admit_temp_car(20); // normal temp car -> invalidate + radar + remove_temp
+        state.road_block_cars.push(PoliceRoadBlockCar {
+            car: 30,
+            free: false,
+        });
+        state.road_block_irises.push(PoliceRoadBlockIris {
+            actor: 40,
+            free: false,
+        });
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 50,
+            free: true,
+        });
+        let mut angry = vec![vec![99]];
+        let mut host = MockGameDoneHost {
+            events: Vec::new(),
+            stored_in_buff: Vec::new(),
+        };
+        police_game_done(&mut state, &mut angry, [Some(10), None], &mut host);
+        assert_eq!(state.record_count(), 0);
+        assert!(angry.is_empty());
+        assert_eq!(state.do_rici_actor_count(), 0);
+        assert_eq!(state.temp_car_count(), 0);
+        assert_eq!(state.road_block_car_count(), 0);
+        assert_eq!(state.road_block_iris_count(), 0);
+        assert_eq!(state.road_block_enemy_count(), 0);
+        assert!(host.events.contains(&"intern_del:10".to_string()));
+        assert!(host.events.contains(&"radar_remove:20".to_string()));
+        assert!(host.events.contains(&"rename:30:road_bl_C_0".to_string()));
+        assert!(host.events.contains(&"done_release:30".to_string()));
+        assert!(host.events.contains(&"done_release:40".to_string()));
+        assert!(host.events.contains(&"done_release:50".to_string()));
+        // Actor 10 was removed from do_rici before TickDoRiciActors(true), so never invalidated.
+        assert!(!host.events.contains(&"invalidate:10".to_string()));
     }
 
     #[test]
@@ -5263,12 +6722,24 @@ mod tests {
     }
 
     #[test]
-    fn rva_a0360_sledovacka_init_reports_unsupported() {
+    fn rva_a0360_sledovacka_init_binds_bridges_to_nearest_crossings() {
         // C_sledovacka::Init GAME VA 0x4a0360 (RVA 0xa0360).
         assert_eq!(SLEDOVACKA_INIT_ENTRY, 0x4a0360);
+        let roads = make_test_roads();
+        let mut state = ChaseSledovackaState::new();
+        let count = sledovacka_init_bridges(
+            &mut state,
+            &roads,
+            &[(100, [35.0, 0.0, 0.0]), (200, [170.0, 0.0, 0.0])],
+        );
+        assert_eq!(count, 2);
         assert_eq!(
-            sledovacka_init_bridges(),
-            Err(SledovackaError::Unsupported { entry: 0x4a0360 })
+            state.bridge_for_crossing(0),
+            Some(ActorReferenceId::from_existing(100))
+        );
+        assert_eq!(
+            state.bridge_for_crossing(1),
+            Some(ActorReferenceId::from_existing(200))
         );
     }
 
@@ -7386,61 +8857,143 @@ mod tests {
         assert!(!state.has_known_car_for_human(9));
     }
 
+    struct MockDiscardHost {
+        temp_drivers: Vec<PoliceActorId>,
+        invalidated: Vec<PoliceActorId>,
+        removed_temp: Vec<PoliceActorId>,
+    }
+
+    impl DiscardAngryDriversHost for MockDiscardHost {
+        fn is_temp_driver_entity(&self, actor: PoliceActorId) -> bool {
+            self.temp_drivers.contains(&actor)
+        }
+        fn global_del_nasrany(&mut self, _actor: PoliceActorId) {}
+        fn invalidate_actor(&mut self, actor: PoliceActorId) {
+            self.invalidated.push(actor);
+        }
+        fn remove_temporary_actor(&mut self, actor: PoliceActorId) {
+            self.removed_temp.push(actor);
+        }
+    }
+
     #[test]
-    fn rva_9ede0_discard_angry_drivers_reports_unsupported() {
-        // C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky GAME RVA 0x9ede0
-        // (VA 0x49ede0): actor owners deferred.
+    fn rva_9ede0_discard_angry_drivers_evicts_temp_drivers_in_native_order() {
+        // C_shvestky::ZlikvidujVsechnyNasraneVyhozeneCuraky GAME RVA 0x9ede0 (VA 0x49ede0).
         assert_eq!(DISCARD_ANGRY_DRIVERS_ENTRY, 0x49ede0);
-        assert_eq!(
-            discard_angry_drivers(),
-            Err(PoliceDispatchError::Unsupported { entry: 0x49ede0 })
-        );
+        let mut state = PoliceGameInitState::default();
+        state.admit_do_rici(10); // temp driver, not police-owned -> double invalidate + remove_temp
+        state.admit_do_rici(20); // not a temp driver -> kept
+        state.admit_do_rici(30); // temp driver, road-block enemy -> freed without remove_temp
+        state.road_block_enemies.push(PoliceRoadBlockEnemy {
+            actor: 30,
+            free: false,
+        });
+        let mut angry = vec![vec![10, 20, 30]];
+        let mut host = MockDiscardHost {
+            temp_drivers: vec![10, 30],
+            invalidated: Vec::new(),
+            removed_temp: Vec::new(),
+        };
+        let evicted = discard_angry_drivers(&mut state, &mut angry, &mut host);
+        assert_eq!(evicted, 2);
+        assert_eq!(state.do_rici_actor_count(), 1);
+        assert!(state.is_do_rici_listed(20));
+        assert_eq!(angry[0], vec![20]);
+        assert_eq!(host.invalidated, vec![10, 10, 30]);
+        assert_eq!(host.removed_temp, vec![10]);
+        assert!(state.road_block_enemies[0].free);
     }
 
     #[test]
-    fn rva_9d260_report_police_car_theft_reports_unsupported() {
-        // C_shvestky::CorujuPoldumMasinu GAME RVA 0x9d260 (VA 0x49d260):
-        // human/car owners deferred.
+    fn rva_9d260_report_police_car_theft_notifies_when_occupied_and_angry() {
+        // C_shvestky::CorujuPoldumMasinu GAME RVA 0x9d260 (VA 0x49d260).
         assert_eq!(POLICE_CAR_THEFT_ENTRY, 0x49d260);
-        assert_eq!(
-            report_police_car_theft(7, 11),
-            Err(PoliceDispatchError::Unsupported { entry: 0x49d260 })
-        );
+        let mut state = PoliceGameInitState::default();
+        assert!(state.apply_set_active(true, 980000, false));
+        assert!(state.add_person(7, None));
+        let angry = vec![vec![55]];
+        let mut called = None;
+        assert!(!report_police_car_theft(
+            &state,
+            &angry,
+            7,
+            11,
+            &[None, None],
+            |h, c, flag| called = Some((h, c, flag))
+        ));
+        assert!(called.is_none());
+        assert!(report_police_car_theft(
+            &state,
+            &angry,
+            7,
+            11,
+            &[Some(55), None],
+            |h, c, flag| called = Some((h, c, flag))
+        ));
+        assert_eq!(called, Some((7, None, true)));
     }
 
     #[test]
-    fn rva_a8790_remove_gone_chase_car_reports_unsupported() {
-        // C_sledovacka::VypicujMiToyotu GAME RVA 0xa8790 (VA 0x4a8790):
-        // chase-list/driver owners deferred.
+    fn rva_a8790_remove_gone_chase_car_clears_chases_and_refs() {
+        // C_sledovacka::VypicujMiToyotu GAME RVA 0xa8790 (VA 0x4a8790).
         assert_eq!(SLEDOVACKA_REMOVE_GONE_CAR_ENTRY, 0x4a8790);
-        assert_eq!(
-            sledovacka_remove_gone_car(5),
-            Err(SledovackaError::Unsupported { entry: 0x4a8790 })
-        );
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        assert!(sledovacka_add_car_hunt(
+            &mut state,
+            5,
+            None,
+            0,
+            10,
+            [100.0, 0.0, 0.0],
+            1.0,
+            &mut host
+        ));
+        sledovacka_remove_gone_car(&mut state, 5, &mut host);
+        assert!(!state.has_car(ActorReferenceId::from_existing(5)));
     }
 
     #[test]
-    fn rva_a8940_savegame_get_size_reports_zero() {
-        // C_sledovacka::SaveGameGetSize GAME RVA 0xa8940 (VA 0x4a8940):
-        // stub answer, no persistence.
+    fn rva_a8940_a8a50_a8fa0_savegame_roundtrip_via_police_state_wrappers() {
+        // C_sledovacka::SaveGameGetSize (0x4a8940), SaveGameSave (0x4a8a50), SaveGameLoad (0x4a8fa0).
         assert_eq!(SLEDOVACKA_SAVE_SIZE_ENTRY, 0x4a8940);
-        assert_eq!(sledovacka_savegame_get_size(), 0);
-    }
-
-    #[test]
-    fn rva_a8a50_savegame_save_reports_success_without_buffer() {
-        // C_sledovacka::SaveGameSave GAME RVA 0xa8a50 (VA 0x4a8a50): stub
-        // answer, the buffer untouched.
         assert_eq!(SLEDOVACKA_SAVE_SAVE_ENTRY, 0x4a8a50);
-        assert!(sledovacka_savegame_save());
-    }
-
-    #[test]
-    fn rva_a8fa0_savegame_load_reports_success_without_buffer() {
-        // C_sledovacka::SaveGameLoad GAME RVA 0xa8fa0 (VA 0x4a8fa0): stub
-        // answer, the buffer untouched.
         assert_eq!(SLEDOVACKA_SAVE_LOAD_ENTRY, 0x4a8fa0);
-        assert!(sledovacka_savegame_load());
+        let roads = make_test_roads();
+        let mut state = ChaseSledovackaState::new();
+        let mut host = MockChaseHarness::new();
+        assert!(sledovacka_add_car_move_to(
+            &mut state,
+            42,
+            [180.0, 0.0, 0.0],
+            true,
+            true,
+            0,
+            &roads,
+            &mut host
+        ));
+        let expected_size = sledovacka_savegame_get_size(&state, &host);
+        assert_eq!(
+            expected_size as usize,
+            crate::sledovacka::SLEDOVACKA_SAVEGAME_HEAD_SIZE
+                + crate::sledovacka::SLEDOVACKA_SAVEGAME_RECORD_SIZE
+                + 2 * crate::sledovacka::SLEDOVACKA_CAR_NODE_SIZE
+        );
+        let mut buf = Vec::new();
+        assert!(sledovacka_savegame_save(&state, &host, &mut buf));
+        assert_eq!(buf.len(), expected_size as usize);
+
+        let mut loaded = ChaseSledovackaState::new();
+        assert_eq!(
+            sledovacka_savegame_load(&mut loaded, &buf, &roads, &mut host),
+            Some(expected_size as usize)
+        );
+        assert_eq!(loaded.elements().len(), 1);
+        assert_eq!(
+            loaded.elements()[0].car,
+            ActorReferenceId::from_existing(42)
+        );
+        assert_eq!(loaded.elements()[0].driver.path.len(), 2);
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub const INDF_PLAYER: u32 = 4;
 pub const INDF_TIMER: u32 = 8;
 pub const INDF_PROGRESS: u32 = 0x10;
 pub const INDF_CROSSHAIR: u32 = 0x20;
+pub const INDF_SUBTITLES: u32 = 0x40;
 pub const INDF_COMPASS: u32 = 0x80;
 pub const INDF_SPEED_LIMITER: u32 = 0x100;
 pub const INDF_CUTSCENE: u32 = 0x800;
@@ -80,9 +81,17 @@ pub const INDF_WINGMAN4: u32 = 0x80000000;
 pub const BONUS_NONE: i32 = 0x7fffffff;
 /// Wingmen count for `PlayerSetWingmanName/Lives` (`g_indicators.h:21`).
 pub const MAX_WINGMEN: usize = 4;
-/// HUD console ring length (`g_indicators.h:69`).
+/// HUD console ring length (`g_indicators.h:76`).
 pub const CONSOLE_LINES: usize = 5;
-/// `RaceSetStartFlag` hiding values (`g_indicators.h:73-74`).
+/// Per-line fixed buffer length in `console_texts[CONSOLE_LINES][0x40]` (`g_indicators.h:276`).
+pub const CONSOLE_LINE_MAX_LEN: usize = 0x40;
+/// Maximum simultaneous blood splash quads over the screen (`g_indicators.h:79`).
+pub const MAX_CREW_QUADS: usize = 10;
+/// Vertices of the two widescreen letterbox quads (`g_indicators.cpp:97`).
+pub const WIDESCREEN_VERTS: usize = 12;
+/// Subtitle duration sentinel for an indefinite subtitle (`g_indicators.h:143`).
+pub const SUBTITLE_FOREVER: u32 = 0x7fff_ffff;
+/// `RaceSetStartFlag` hiding values (`g_indicators.h:83-84`).
 pub const RACE_START_DONE: u32 = 4;
 pub const RACE_START_NONE: u32 = 0xffffffff;
 
@@ -381,21 +390,152 @@ pub enum RadarEdgeSide {
     Right,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct ConsoleLine {
-    text: String,
-    color: u32,
-    time: f32,
+/// One line of the HUD console ring (`console_texts`/`console_colors`/`console_times`,
+/// `g_indicators.h:276-278`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConsoleLine {
+    pub text: String,
+    pub color: u32,
+    pub time: f32,
 }
 
-impl Default for ConsoleLine {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            color: 0,
-            time: 0.0,
+/// One queued intro subtitle waiting for its delay (`G_MIIntroSubtitlesWaiting`,
+/// `g_indicators.h:169-173`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntroSubtitleWaiting {
+    pub id: u32,
+    pub time: u32,
+}
+
+/// One active intro subtitle entry (`G_MIIntroSubtitles`, `g_indicators.h:157-165`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntroSubtitle {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub text: String,
+    pub alpha_in: f32,
+    pub alpha_out: f32,
+}
+
+/// One wrapped mission-help subtitle line (`G_MISubtitleStruct`, `g_indicators.h:147-153`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissionHelpLine {
+    pub text: String,
+    pub hidden: u32,
+    pub alpha: u32,
+}
+
+/// C `atoi`-equivalent prefix decimal parser: skips ASCII whitespace, reads an
+/// optional `+`/`-` sign and base-10 digits, stopping at the first non-digit
+/// (e.g. `,` or `~` in intro subtitle records).
+fn c_atoi(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() {
+        match bytes[i] {
+            b'-' => {
+                negative = true;
+                i += 1;
+            }
+            b'+' => {
+                i += 1;
+            }
+            _ => {}
         }
     }
+    let mut acc: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        acc = acc.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u32);
+        i += 1;
+    }
+    if negative {
+        acc.wrapping_neg() as i32
+    } else {
+        acc as i32
+    }
+}
+
+/// `G_IndicatorsClass::TextSize` (`g_indicators.cpp:4487-4507`, GAME `0x6036d0`)
+/// width measurement over a borrowed font 0; returns `0.0` when no font metrics
+/// are loaded (matching zeroed `G_Font`).
+fn measure_font_text_width(
+    font: Option<crate::menu_text_drawing::MenuFont<'_>>,
+    text: &[u8],
+    size: f32,
+    stop: Option<usize>,
+) -> f32 {
+    let Some(font) = font else {
+        return 0.0;
+    };
+    let spacing = size * font.metrics.tracking;
+    let char_size = size * font.metrics.width_scale;
+    let mut width = 0.0_f32;
+    for (offset, byte) in text.iter().copied().enumerate() {
+        if byte == 0 || stop.is_some_and(|limit| offset >= limit) {
+            break;
+        }
+        let glyph_idx = (font.translation[usize::from(byte)] & 0xff) as usize;
+        let glyph_w = font
+            .metrics
+            .glyphs
+            .get(glyph_idx)
+            .map_or(0.0, |glyph| glyph.width);
+        if (glyph_w as f64) < 0.001 {
+            width += char_size * 0.3;
+        } else {
+            width += char_size * glyph_w - spacing;
+        }
+    }
+    width + spacing
+}
+
+/// `G_IndicatorsClass::HledejZlom` (`g_indicators.cpp:4511-4544`, GAME `0x603780`)
+/// line-break search returning the byte offset within `text` where the current
+/// line ends (at `'~'`, the last `' '` before exceeding `sx`, the overflowing
+/// byte if there was no space, or `text.len()` at NUL/end).
+fn find_line_break(
+    font: Option<crate::menu_text_drawing::MenuFont<'_>>,
+    text: &[u8],
+    sx: f32,
+    size: f32,
+) -> usize {
+    let mut space: Option<usize> = None;
+    let spacing = font.map_or(0.0, |f| size * f.metrics.tracking);
+    let char_size = font.map_or(0.0, |f| size * f.metrics.width_scale);
+    let limit = sx - spacing;
+    let mut width = 0.0_f32;
+    for (offset, byte) in text.iter().copied().enumerate() {
+        if byte == 0 {
+            return offset;
+        }
+        if byte == b' ' {
+            space = Some(offset);
+        } else if byte == b'~' {
+            return offset;
+        }
+        if let Some(font) = font {
+            let glyph_idx = (font.translation[usize::from(byte)] & 0xff) as usize;
+            let glyph_w = font
+                .metrics
+                .glyphs
+                .get(glyph_idx)
+                .map_or(0.0, |glyph| glyph.width);
+            if (glyph_w as f64) < 0.001 {
+                width += char_size * 0.3;
+            } else {
+                width += char_size * glyph_w - spacing;
+            }
+            if width > limit {
+                return space.unwrap_or(offset);
+            }
+        }
+    }
+    text.len()
 }
 
 /// Owned HUD state. This is a typed owner, not a mirrored `0x4e38`-byte
@@ -443,8 +583,18 @@ pub struct IndicatorsState {
     console_lines: [ConsoleLine; CONSOLE_LINES],
     console_first: u32,
     console_count: u32,
+    mission_help: Vec<MissionHelpLine>,
+    intro_subtitles: Vec<IntroSubtitle>,
+    intro_subtitles_waiting: Vec<IntroSubtitleWaiting>,
+    crew_times: [f32; MAX_CREW_QUADS],
+    crew_verts: [TlVertex; MAX_CREW_QUADS * 6],
     thief_indicator: f32,
     refulling_indicator: f32,
+    widescreen_time: u32,
+    widescreen_length: u32,
+    widescreen_color: u32,
+    widescreen_on: bool,
+    widescreen_verts: [TlVertex; WIDESCREEN_VERTS],
     fade_color: u32,
     fade_length: u32,
     fade_time: u32,
@@ -550,8 +700,18 @@ impl IndicatorsState {
             console_lines: Default::default(),
             console_first: 0,
             console_count: 0,
+            mission_help: Vec::new(),
+            intro_subtitles: Vec::new(),
+            intro_subtitles_waiting: Vec::new(),
+            crew_times: [0.0; MAX_CREW_QUADS],
+            crew_verts: [TlVertex::colored_point(0.0, 0.0, 0, 0.0, 0.0); MAX_CREW_QUADS * 6],
             thief_indicator: 0.0,
             refulling_indicator: 0.0,
+            widescreen_time: 0,
+            widescreen_length: 0,
+            widescreen_color: 0,
+            widescreen_on: false,
+            widescreen_verts: [TlVertex::colored_point(0.0, 0.0, 0, 0.0, 0.0); WIDESCREEN_VERTS],
             fade_color: 0,
             fade_length: 0,
             fade_time: 0,
@@ -946,134 +1106,311 @@ impl IndicatorsState {
     /// deferred text owner), so the clear is trivially complete.
     pub fn clear_subtitles(&mut self) {}
 
-    /// `IntroSubtitlesClear` (GAME 0x5f9940, `g_indicators.cpp:1081-1085`),
-    /// same retention note as `clear_subtitles`.
-    pub fn clear_intro_subtitle_slots(&mut self) {}
-
-    /// `IntroSubtitlesAdd` (GAME RVA 0x1f9480, VA 0x5f9480; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:1076-1080`, cited
-    /// only): explicit-Unsupported STUB. The reference marks the body STUB
-    /// (opaque slot/text arguments, upstream names `a`/`b`); the
-    /// intro-subtitle text owner is missing, so no state changes and the call
-    /// is rejected.
-    pub fn intro_subtitles_add(&self, _a: u32, _b: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported(
-            "intro subtitle text owner",
-        ))
+    /// `IntroSubtitlesClear` (GAME 0x5f9940, `g_indicators.cpp:1285-1289`).
+    pub fn clear_intro_subtitle_slots(&mut self) {
+        self.intro_subtitles.clear();
+        self.intro_subtitles_waiting.clear();
     }
 
-    /// `IntroSubtitlesAddSimple` (GAME RVA 0x1f9690, VA 0x5f9690; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:1082-1086`, cited
-    /// only): explicit-Unsupported STUB, same missing owner as
-    /// `intro_subtitles_add`.
-    pub fn intro_subtitles_add_simple(&self, _id: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported(
-            "intro subtitle text owner",
-        ))
+    /// `IntroSubtitlesAdd` (GAME RVA 0x1f9480, VA 0x5f9480; mafia-re
+    /// `game/ui/g_indicators.cpp:1249-1262`): queues each text database entry
+    /// in `first..=last` that exists (`GetTextOrNULL`) into
+    /// `intro_subtitles_waiting` with its leading decimal delay (`atoi(text)`).
+    pub fn intro_subtitles_add(
+        &mut self,
+        first: u32,
+        last: u32,
+        text_db: &crate::text_database::TextDatabase,
+    ) {
+        for id in first..=last {
+            if let Some(text) = text_db.get_text_or_null(id) {
+                self.intro_subtitles_waiting.push(IntroSubtitleWaiting {
+                    id,
+                    time: c_atoi(text) as u32,
+                });
+            }
+        }
     }
 
-    /// `MissionHelpClear` (GAME RVA 0x1f99b0, VA 0x5f99b0; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:1095-1099`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// mission-help text owner is missing, so no state changes and the call
-    /// is rejected.
-    pub fn mission_help_clear(&self) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("mission help text owner"))
+    /// `IntroSubtitlesAddSimple` (GAME RVA 0x1f9690, VA 0x5f9690; mafia-re
+    /// `game/ui/g_indicators.cpp:1267-1282`): appends a centered 25px intro
+    /// subtitle shown immediately for 4 seconds (`alpha_out = 0.0`,
+    /// `alpha_in = 4.0`) when `id` exists in `textDatabase`.
+    pub fn intro_subtitles_add_simple(
+        &mut self,
+        id: u32,
+        text_db: &crate::text_database::TextDatabase,
+        font0: Option<crate::menu_text_drawing::MenuFont<'_>>,
+    ) {
+        if let Some(text) = text_db.get_text_or_null(id) {
+            let size = 25.0_f32;
+            let text_width = measure_font_text_width(font0, text.as_bytes(), size, None);
+            self.intro_subtitles.push(IntroSubtitle {
+                x: 400.0 - text_width * 0.5,
+                y: 300.0 - size * 0.5,
+                size,
+                text: text.to_string(),
+                alpha_in: 4.0,
+                alpha_out: 0.0,
+            });
+        }
     }
 
-    /// `MissionHelpAdd` (GAME RVA 0x1f9a00, VA 0x5f9a00; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:1101-1105`, cited only):
-    /// explicit-Unsupported STUB, same missing owner as
-    /// `mission_help_clear`.
-    pub fn mission_help_add(&self, _id: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("mission help text owner"))
+    /// `MissionHelpClear` (GAME RVA 0x1f99b0, VA 0x5f99b0; mafia-re
+    /// `game/ui/g_indicators.cpp:1292-1295`): empties `mission_help`.
+    pub fn mission_help_clear(&mut self) {
+        self.mission_help.clear();
     }
 
-    /// `MissionHelpSetTime` (GAME RVA 0x1f9ce0, VA 0x5f9ce0; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:1107-1111`, cited
-    /// only): explicit-Unsupported STUB, same missing owner as
-    /// `mission_help_clear`.
-    pub fn mission_help_set_time(&self, _time: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("mission help text owner"))
+    /// `MissionHelpAdd` (GAME RVA 0x1f9a00, VA 0x5f9a00; mafia-re
+    /// `game/ui/g_indicators.cpp:1300-1325`): looks up `textDatabase.GetText(id)`,
+    /// computes `time = strlen(text) * 40 + 2500`, wraps into lines at
+    /// `hud_size.x * 0.9` using font 0 at `(screen_sy / 600.0) * 22.0`, pushes
+    /// each `MissionHelpLine` with `hidden = 0` and `alpha = time`, sets
+    /// `INDF_MISSION_HELP`, and returns `time`.
+    pub fn mission_help_add(
+        &mut self,
+        id: u32,
+        text_db: &crate::text_database::TextDatabase,
+        font0: Option<crate::menu_text_drawing::MenuFont<'_>>,
+    ) -> u32 {
+        let scale = self.screen_size[1] / 600.0;
+        let full_text = text_db.get_text(id);
+        let time = (full_text.len() as u32).wrapping_mul(40).wrapping_add(2500);
+        let size = scale * 22.0;
+        let max_width = self.hud_size[0] * 0.9;
+        let bytes = full_text.as_bytes();
+        let mut start = 0usize;
+        loop {
+            let tail = &bytes[start..];
+            let end = find_line_break(font0, tail, max_width, size);
+            if end < tail.len() && tail[end] != 0 {
+                self.mission_help.push(MissionHelpLine {
+                    text: String::from_utf8_lossy(&tail[..end]).into_owned(),
+                    hidden: 0,
+                    alpha: time,
+                });
+                start += end + 1;
+            } else {
+                let tail_end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                self.mission_help.push(MissionHelpLine {
+                    text: String::from_utf8_lossy(&tail[..tail_end]).into_owned(),
+                    hidden: 0,
+                    alpha: time,
+                });
+                break;
+            }
+        }
+        self.show_flags |= INDF_MISSION_HELP;
+        time
     }
 
-    /// `MapEnable` (GAME 0x5f9d10, `g_indicators.cpp:1106-1110`): the
+    /// `MissionHelpSetTime` (GAME RVA 0x1f9ce0, VA 0x5f9ce0; mafia-re
+    /// `game/ui/g_indicators.cpp:1328-1332`): sets `alpha = time` on every
+    /// currently staged `mission_help` line.
+    pub fn mission_help_set_time(&mut self, time: u32) {
+        for line in &mut self.mission_help {
+            line.alpha = time;
+        }
+    }
+
+    /// `MapEnable` (GAME 0x5f9d10, `g_indicators.cpp:1335-1339`): the
     /// `textDatabase.GetText(0x5f)` refresh stays with the text owner.
     pub fn map_enable(&mut self, enable: bool) {
         self.map_enabled = enable;
     }
 
-    /// `ThiefIndicatorSetValue` (GAME RVA 0x1fa030, VA 0x5fa030; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:4130-4134`, cited
-    /// only): explicit-Unsupported STUB. The reference marks the body STUB;
-    /// the thief-minigame owner is missing, so the staged indicator keeps
-    /// its reset value and the call is rejected.
-    pub fn thief_indicator_set_value(&self, _value: f32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("thief minigame owner"))
+    /// `ThiefIndicatorSetValue` (GAME RVA 0x1fa030, VA 0x5fa030; mafia-re
+    /// `game/ui/g_indicators.cpp:1452-1455`): stores `thief_indicator` (+0x4458).
+    pub fn thief_indicator_set_value(&mut self, value: f32) {
+        self.thief_indicator = value;
     }
 
-    /// `AddBloodSplash` (GAME RVA 0x1f9e10, VA 0x5f9e10; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:4118-4122`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// blood-quad device owner is missing, so no quad stages and the call
-    /// is rejected.
+    /// `AddBloodSplash` (GAME RVA 0x1f9e10, VA 0x5f9e10; mafia-re
+    /// `game/ui/g_indicators.cpp:1382-1443`): when `blood_level >= 0.9` and
+    /// `crew_quads < MAX_CREW_QUADS`, places a rotated 6-vertex quad of
+    /// `2blood.bmp` centered at `(x, y)` (800x600 space scaled by
+    /// `screen_scale`), sets its lifetime to 5.0 seconds, sets `INDF_CREW`,
+    /// and increments `crew_quads`. Returns whether a splash was added.
     pub fn add_blood_splash(
-        &self,
-        _x: f32,
-        _y: f32,
-        _size: f32,
-    ) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("blood quad device owner"))
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        blood_level: f32,
+        rand_sample: u16,
+    ) -> bool {
+        if blood_level < 0.9 {
+            return false;
+        }
+        if (self.crew_quads as usize) >= MAX_CREW_QUADS {
+            return false;
+        }
+        let mut cx = x * self.screen_scale[0];
+        let mut cy = y * self.screen_scale[1];
+        let scaled_size = size * self.screen_scale[0];
+        let angle = (rand_sample as f32) * (2.0 * core::f32::consts::PI / 32767.0);
+        let slot = self.crew_quads as usize;
+        self.crew_times[slot] = 5.0;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let bx = sin_a * scaled_size;
+        let by = cos_a * scaled_size;
+        let ax = cos_a * scaled_size;
+        let ay = -sin_a * scaled_size;
+        cx -= (ax + bx) * 0.5;
+        cy -= (ay + by) * 0.5;
+        let v0 = TlVertex::colored_point(cx, cy, 0xffff_ffff, 0.0, 0.0);
+        let v1 = TlVertex::colored_point(cx + ax, cy + ay, 0xffff_ffff, 1.0, 0.0);
+        let v2 = TlVertex::colored_point(cx + bx, cy + by, 0xffff_ffff, 0.0, 1.0);
+        let v3 = TlVertex::colored_point(cx + (ax + bx), cy + (ay + by), 0xffff_ffff, 1.0, 1.0);
+        let base = slot * 6;
+        self.crew_verts[base] = v0;
+        self.crew_verts[base + 1] = v1;
+        self.crew_verts[base + 2] = v2;
+        self.crew_verts[base + 3] = v3;
+        self.crew_verts[base + 4] = v2;
+        self.crew_verts[base + 5] = v1;
+        self.show_flags |= INDF_CREW;
+        self.crew_quads += 1;
+        true
     }
 
-    /// `ConsoleClear` (GAME 0x5f9d40, `g_indicators.cpp:1114-1117`): only the
-    /// count clears; retained lines stay. `ConsoleAddText` is an
-    /// explicit-Unsupported STUB (`console_add_text`);
-    /// `ConsoleAddTextByID` is an
-    /// explicit-Unsupported STUB (`console_add_text_by_id`).
+    /// `ConsoleClear` (GAME 0x5f9d40, `g_indicators.cpp:1343-1346`): only the
+    /// count clears; retained ring entries stay.
     pub fn console_clear(&mut self) {
         self.console_count = 0;
     }
 
-    /// `ConsoleAddTextByID` (GAME RVA 0x1f9de0, VA 0x5f9de0; reference
-    /// mafia-re pin fe7e746 `game/ui/g_indicators.cpp:1127-1131`, cited
-    /// only): explicit-Unsupported STUB. The reference marks the body STUB;
-    /// the console text-database owner is missing, so no line stages and the
-    /// call is rejected.
-    pub fn console_add_text_by_id(&self, _id: u32, _color: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("console text owner"))
+    /// `ConsoleAddTextByID` (GAME RVA 0x1f9de0, VA 0x5f9de0; mafia-re
+    /// `game/ui/g_indicators.cpp:1371-1376`): looks up `GetTextOrNULL(id)` and
+    /// forwards non-null text to `ConsoleAddText(text, color)`.
+    pub fn console_add_text_by_id(
+        &mut self,
+        id: u32,
+        color: u32,
+        text_db: &crate::text_database::TextDatabase,
+    ) {
+        if let Some(text) = text_db.get_text_or_null(id) {
+            self.console_add_text(Some(text.as_bytes()), color);
+        }
     }
 
-    /// `ConsoleAddText` (GAME RVA 0x1f9d50, VA 0x5f9d50; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:4136-4140`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// console text owner is missing, so no line stages and the call is
-    /// rejected.
-    pub fn console_add_text(&self, _text: &[u8], _color: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("console text owner"))
+    /// `ConsoleAddText` (GAME RVA 0x1f9d50, VA 0x5f9d50; mafia-re
+    /// `game/ui/g_indicators.cpp:1350-1368`): ignores `None`, inserts into the
+    /// `CONSOLE_LINES`-slot ring (overwriting the oldest line and advancing
+    /// `console_first` once full), masks `color & 0xffffff`, truncates to
+    /// `CONSOLE_LINE_MAX_LEN` bytes (stopping at NUL), and sets `time = 5.0`.
+    pub fn console_add_text(&mut self, text: Option<&[u8]>, color: u32) {
+        let Some(text) = text else {
+            return;
+        };
+        let line = if (self.console_count as usize) >= CONSOLE_LINES {
+            let slot = (self.console_first as usize) % CONSOLE_LINES;
+            self.console_first = (self.console_first + 1) % (CONSOLE_LINES as u32);
+            slot
+        } else {
+            let slot = ((self.console_first + self.console_count) as usize) % CONSOLE_LINES;
+            self.console_count += 1;
+            slot
+        };
+        let nul_end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        let capped = &text[..nul_end.min(CONSOLE_LINE_MAX_LEN)];
+        self.console_lines[line] = ConsoleLine {
+            text: String::from_utf8_lossy(capped).into_owned(),
+            color: color & 0x00ff_ffff,
+            time: 5.0,
+        };
     }
 
-    /// `CompassSetDestination` (GAME 0x5fa020, `g_indicators.cpp:1126-1129`):
+    /// `CompassSetDestination` (GAME 0x5fa020, `g_indicators.cpp:1446-1449`):
     /// the `I3D_frame *` stays with the scene owner; only presence stages.
     pub fn set_compass_destination(&mut self, present: bool) {
         self.compass_destination_present = present;
     }
 
-    /// `WideScreenSetRatio` (GAME 0x5fa050, `g_indicators.cpp:1135-1203`):
-    /// the `_VtxWideScreen` writes stay with the device owner; the ratio
-    /// stages. `WideScreenSetOn` is an explicit-Unsupported STUB
-    /// (`widescreen_set_on`).
+    /// `WideScreenSetRatio` (GAME 0x5fa050, `g_indicators.cpp:1467-1535`):
+    /// stages the ratio and builds the two `_VtxWideScreen` letterbox quads
+    /// (color `0xaf0000ff`).
     pub fn set_widescreen_ratio(&mut self, ratio: f32) {
         self.widescreen_ratio = ratio;
+        let x = self.screen_edges[0][0];
+        let width = self.screen_scale[0] * 801.0;
+        let height = self.screen_scale[1] * 601.0;
+        let pic_h = ratio * width;
+        let top = (height - pic_h) * 0.5;
+        let bottom = pic_h + top;
+        let left = x - 2.0;
+        let right = width + x + 3.0;
+        let color = 0xaf00_00ff;
+        self.widescreen_verts[0] = TlVertex::colored_point(left, -2.0, color, 0.0, 0.0);
+        self.widescreen_verts[1] = TlVertex::colored_point(right, -2.0, color, 1.0, 0.0);
+        self.widescreen_verts[2] = TlVertex::colored_point(left, top, color, 0.0, 1.0);
+        self.widescreen_verts[3] = TlVertex::colored_point(right, top, color, 1.0, 1.0);
+        self.widescreen_verts[4] = self.widescreen_verts[2];
+        self.widescreen_verts[5] = self.widescreen_verts[1];
+        self.widescreen_verts[6] = TlVertex::colored_point(left, bottom, color, 0.0, 0.0);
+        self.widescreen_verts[7] = TlVertex::colored_point(right, bottom, color, 1.0, 0.0);
+        self.widescreen_verts[8] = TlVertex::colored_point(left, height + 3.0, color, 0.0, 1.0);
+        self.widescreen_verts[9] = TlVertex::colored_point(right, height + 3.0, color, 1.0, 1.0);
+        self.widescreen_verts[10] = self.widescreen_verts[8];
+        self.widescreen_verts[11] = self.widescreen_verts[7];
     }
 
-    /// `WideScreenSetOn` (GAME RVA 0x1fa300, VA 0x5fa300; reference mafia-re
-    /// pin fe7e746 `game/ui/g_indicators.cpp:1213-1217`, cited only):
-    /// explicit-Unsupported STUB. The reference marks the body STUB; the
-    /// widescreen vertex/device owner is missing, so the on/time pair stages
-    /// nothing and the call is rejected.
-    pub fn widescreen_set_on(&self, _on: bool, _time: u32) -> Result<(), IndicatorsStubError> {
-        Err(IndicatorsStubError::Unsupported("widescreen device owner"))
+    /// `WideScreenSetOn` (GAME RVA 0x1fa300, VA 0x5fa300; mafia-re
+    /// `game/ui/g_indicators.cpp:1539-1557`): sets widescreen timing and target
+    /// state, turns on `INDF_WIDESCREEN`, and for immediate `time == 0` either
+    /// paints all 12 `_VtxWideScreen` vertices opaque black (`0xff000000`) when
+    /// `on` is true or clears `INDF_WIDESCREEN` when `on` is false.
+    pub fn widescreen_set_on(&mut self, on: bool, time: u32) {
+        self.widescreen_length = time;
+        self.widescreen_time = time;
+        self.widescreen_on = on;
+        self.widescreen_color = 0;
+        self.show_flags |= INDF_WIDESCREEN;
+        if self.widescreen_length == 0 {
+            if on {
+                self.widescreen_color = 0xff00_0000;
+                for vert in &mut self.widescreen_verts {
+                    vert.color = self.widescreen_color;
+                }
+            } else {
+                self.show_flags &= !INDF_WIDESCREEN;
+            }
+        }
+    }
+
+    /// Widescreen animation step from `G_IndicatorsClass::Tick` (mafia-re
+    /// `game/ui/g_indicators.cpp:4378-4404`; no RVA claimed).
+    pub fn tick_widescreen(&mut self, time: u32) {
+        if self.widescreen_time == 0 {
+            return;
+        }
+        if self.widescreen_time > time {
+            self.widescreen_time -= time;
+            let mut share = if self.widescreen_length != 0 {
+                self.widescreen_time as f32 / self.widescreen_length as f32
+            } else {
+                1.0
+            };
+            if self.widescreen_on {
+                share = 1.0 - share;
+            }
+            self.widescreen_color =
+                (self.widescreen_color & 0x00ff_ffff) | (((share * 255.0) as u32) << 24);
+            for vert in &mut self.widescreen_verts {
+                vert.color = self.widescreen_color;
+            }
+        } else {
+            self.widescreen_time = 0;
+            if self.widescreen_on {
+                self.widescreen_color = (self.widescreen_color & 0x00ff_ffff) | 0xff00_0000;
+                for vert in &mut self.widescreen_verts {
+                    vert.color = self.widescreen_color;
+                }
+            } else {
+                self.show_flags &= !INDF_WIDESCREEN;
+            }
+        }
     }
 
     /// `FadeInOutIsDark` (GAME 0x5fa400, `g_indicators.cpp:1225-1228`).
@@ -1606,6 +1943,38 @@ impl IndicatorsState {
     pub fn widescreen_ratio(&self) -> f32 {
         self.widescreen_ratio
     }
+    pub fn widescreen_state(&self) -> (bool, u32, u32, u32) {
+        (
+            self.widescreen_on,
+            self.widescreen_time,
+            self.widescreen_length,
+            self.widescreen_color,
+        )
+    }
+    pub fn widescreen_verts(&self) -> &[TlVertex; WIDESCREEN_VERTS] {
+        &self.widescreen_verts
+    }
+    pub fn intro_subtitles(&self) -> &[IntroSubtitle] {
+        &self.intro_subtitles
+    }
+    pub fn intro_subtitles_waiting(&self) -> &[IntroSubtitleWaiting] {
+        &self.intro_subtitles_waiting
+    }
+    pub fn mission_help(&self) -> &[MissionHelpLine] {
+        &self.mission_help
+    }
+    pub fn console_lines(&self) -> &[ConsoleLine; CONSOLE_LINES] {
+        &self.console_lines
+    }
+    pub fn crew_quads(&self) -> u32 {
+        self.crew_quads
+    }
+    pub fn crew_times(&self) -> &[f32; MAX_CREW_QUADS] {
+        &self.crew_times
+    }
+    pub fn crew_verts(&self) -> &[TlVertex; MAX_CREW_QUADS * 6] {
+        &self.crew_verts
+    }
 }
 
 /// Non-HUD capability requested from the indicator-scoped load/save adapter.
@@ -1627,26 +1996,6 @@ impl std::fmt::Display for IndicatorsEffectError {
 }
 
 impl std::error::Error for IndicatorsEffectError {}
-
-/// Explicit-unsupported HUD call: the reference marks the body STUB or the
-/// device/text owner is missing, so the call changes no state and is
-/// rejected. The payload names the missing owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndicatorsStubError {
-    Unsupported(&'static str),
-}
-
-impl std::fmt::Display for IndicatorsStubError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IndicatorsStubError::Unsupported(what) => {
-                write!(f, "unsupported indicators call: {what}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for IndicatorsStubError {}
 
 /// Partial `LoadSaveEffects` adapter. Create can reach the asset prefix, but
 /// cannot complete ResetValues. Destroy releases the represented startup slots.
@@ -2496,86 +2845,220 @@ mod tests {
         assert_eq!((hour, minute, second), state.timer_hms());
     }
 
-    #[test]
-    fn rva_1f9480_intro_subtitles_add_is_unsupported() {
-        // GAME VA 0x5f9480 (RVA 0x1f9480): reference STUB, no state change.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.intro_subtitles_add(1, 2).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("intro subtitle text owner")
-        );
+    fn make_text_db(entries: &[(u32, &str)]) -> crate::text_database::TextDatabase {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let mut offset = 8 + entries.len() * 8;
+        for &(id, text) in entries {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += text.len() + 1;
+        }
+        for &(_, text) in entries {
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.push(0);
+        }
+        let mut db = crate::text_database::TextDatabase::new();
+        assert!(db.load_from_bytes(&bytes));
+        db
+    }
+
+    fn make_uniform_font_metrics(char_width: f32, tracking: f32) -> lhr_assets::FontMetrics {
+        let glyphs = (0..256)
+            .map(|i| lhr_assets::FontGlyph {
+                u_left: 0.0,
+                v_top: 0.0,
+                u_right: 0.1,
+                width: if i == b' ' as usize { 0.0 } else { char_width },
+            })
+            .collect();
+        lhr_assets::FontMetrics {
+            raw_header: [0; 28],
+            height_scale: 1.0,
+            width_scale: 1.0,
+            uv_height: 0.1,
+            tracking,
+            baseline: 0.0,
+            glyphs,
+        }
+    }
+
+    fn identity_translation() -> [u16; 256] {
+        let mut table = [0u16; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = i as u16;
+        }
+        table
     }
 
     #[test]
-    fn rva_1f9690_intro_subtitles_add_simple_is_unsupported() {
-        // GAME VA 0x5f9690 (RVA 0x1f9690): reference STUB, no state change.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.intro_subtitles_add_simple(7).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("intro subtitle text owner")
-        );
-    }
-
-    #[test]
-    fn rva_1f99b0_mission_help_clear_is_unsupported() {
-        // GAME VA 0x5f99b0 (RVA 0x1f99b0): reference STUB, no state change.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.mission_help_clear().unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("mission help text owner")
-        );
-    }
-
-    #[test]
-    fn rva_1f9a00_mission_help_add_is_unsupported() {
-        // GAME VA 0x5f9a00 (RVA 0x1f9a00): reference STUB, no state change.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.mission_help_add(3).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("mission help text owner")
-        );
-    }
-
-    #[test]
-    fn rva_1f9ce0_mission_help_set_time_is_unsupported() {
-        // GAME VA 0x5f9ce0 (RVA 0x1f9ce0): reference STUB, no state change.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.mission_help_set_time(100).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("mission help text owner")
-        );
-    }
-
-    #[test]
-    fn rva_1f9de0_console_add_text_by_id_is_unsupported() {
-        // GAME VA 0x5f9de0 (RVA 0x1f9de0): reference STUB; the console count
-        // stays 0 and no line stages.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.console_add_text_by_id(5, 0xffffff).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("console text owner")
-        );
-        assert_eq!(state.console_count(), 0);
-    }
-
-    #[test]
-    fn rva_1fa300_widescreen_set_on_is_unsupported() {
-        // GAME VA 0x5fa300 (RVA 0x1fa300): reference STUB; the staged ratio
-        // is untouched.
+    fn rva_1f9480_intro_subtitles_add_queues_present_ids_with_atoi_times() {
+        // GAME VA 0x5f9480 (RVA 0x1f9480): queues waiting entries for present
+        // ids in [first..=last], parsing leading decimal delay via atoi.
+        let db = make_text_db(&[
+            (10, "1500,3000,50,80,C~Opening"),
+            (12, "  4200,2000,10,20,L~Next"),
+            (13, "nonnumeric~ZeroDelay"),
+        ]);
         let mut state = IndicatorsState::constructed(staged_clock());
-        state.set_widescreen_ratio(0.25);
-        let error = state.widescreen_set_on(true, 30).unwrap_err();
+        state.intro_subtitles_add(10, 14, &db);
         assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("widescreen device owner")
+            state.intro_subtitles_waiting(),
+            &[
+                IntroSubtitleWaiting { id: 10, time: 1500 },
+                IntroSubtitleWaiting { id: 12, time: 4200 },
+                IntroSubtitleWaiting { id: 13, time: 0 },
+            ]
         );
-        assert_eq!(state.widescreen_ratio(), 0.25);
+        // Empty range (first > last) leaves queue unchanged.
+        state.intro_subtitles_add(20, 15, &db);
+        assert_eq!(state.intro_subtitles_waiting().len(), 3);
+        // IntroSubtitlesClear empties both waiting and active vectors.
+        state.clear_intro_subtitle_slots();
+        assert!(state.intro_subtitles_waiting().is_empty());
+    }
+
+    #[test]
+    fn rva_1f9690_intro_subtitles_add_simple_centers_text_for_four_seconds() {
+        // GAME VA 0x5f9690 (RVA 0x1f9690): 25px centered at (400, 300),
+        // alpha_out = 0.0, alpha_in = 4.0; missing id is a no-op.
+        let db = make_text_db(&[(7, "ABCD")]);
+        let metrics = make_uniform_font_metrics(0.5, 0.0);
+        let trans = identity_translation();
+        let font0 = crate::menu_text_drawing::MenuFont {
+            index: 0,
+            metrics: &metrics,
+            translation: &trans,
+        };
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.intro_subtitles_add_simple(999, &db, Some(font0));
+        assert!(state.intro_subtitles().is_empty());
+        state.intro_subtitles_add_simple(7, &db, Some(font0));
+        // 4 chars * (25.0 * 0.5) = 50.0 width -> x = 400.0 - 25.0 = 375.0, y = 300.0 - 12.5 = 287.5.
+        assert_eq!(state.intro_subtitles().len(), 1);
+        let sub = &state.intro_subtitles()[0];
+        assert!(approx(sub.x, 375.0));
+        assert!(approx(sub.y, 287.5));
+        assert_eq!(sub.size, 25.0);
+        assert_eq!(sub.text, "ABCD");
+        assert_eq!((sub.alpha_in, sub.alpha_out), (4.0, 0.0));
+    }
+
+    #[test]
+    fn rva_1f99b0_1f9a00_1f9ce0_mission_help_add_set_time_and_clear() {
+        // GAME VA 0x5f9a00 (MissionHelpAdd), 0x5f9ce0 (MissionHelpSetTime),
+        // 0x5f99b0 (MissionHelpClear).
+        let db = make_text_db(&[(3, "Alpha beta~Gamma delta epsilon")]);
+        let metrics = make_uniform_font_metrics(1.0, 0.0);
+        let trans = identity_translation();
+        let font0 = crate::menu_text_drawing::MenuFont {
+            index: 0,
+            metrics: &metrics,
+            translation: &trans,
+        };
+        let mut state = IndicatorsState::constructed(staged_clock());
+        // Small width forces word-wrap after '~' and spaces:
+        // screen_sy = 600 -> scale = 1.0 -> size = 22.0; hud_size.x = 300 -> max_width = 270.0 (~12 chars).
+        state.resolution_changed(300, 600);
+        let returned_time = state.mission_help_add(3, &db, Some(font0));
+        // strlen("Alpha beta~Gamma delta epsilon") = 30 -> 30 * 40 + 2500 = 3700 ms.
+        assert_eq!(returned_time, 3700);
+        assert!(state.is_shown(INDF_MISSION_HELP));
+        assert_eq!(
+            state.mission_help(),
+            &[
+                MissionHelpLine {
+                    text: "Alpha beta".to_string(),
+                    hidden: 0,
+                    alpha: 3700,
+                },
+                MissionHelpLine {
+                    text: "Gamma delta".to_string(),
+                    hidden: 0,
+                    alpha: 3700,
+                },
+                MissionHelpLine {
+                    text: "epsilon".to_string(),
+                    hidden: 0,
+                    alpha: 3700,
+                },
+            ]
+        );
+        // MissionHelpSetTime updates every line's alpha.
+        state.mission_help_set_time(5000);
+        assert!(state.mission_help().iter().all(|l| l.alpha == 5000));
+        // MissionHelpClear empties the list.
+        state.mission_help_clear();
+        assert!(state.mission_help().is_empty());
+    }
+
+    #[test]
+    fn rva_1f9de0_console_add_text_by_id_forwards_present_text_only() {
+        // GAME VA 0x5f9de0 (RVA 0x1f9de0): GetTextOrNULL -> ConsoleAddText.
+        let db = make_text_db(&[(5, "Game saved")]);
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.console_add_text_by_id(99, 0x1234_5678, &db);
+        assert_eq!(state.console_count(), 0);
+        state.console_add_text_by_id(5, 0xff11_2233, &db);
+        assert_eq!(state.console_count(), 1);
+        assert_eq!(state.console_first(), 0);
+        assert_eq!(
+            state.console_lines()[0],
+            ConsoleLine {
+                text: "Game saved".to_string(),
+                color: 0x0011_2233,
+                time: 5.0,
+            }
+        );
+    }
+
+    #[test]
+    fn rva_1fa300_widescreen_set_on_immediate_and_timed_transitions() {
+        // GAME VA 0x5fa300 (RVA 0x1fa300): immediate on paints 12 black verts,
+        // immediate off clears INDF_WIDESCREEN, timed starts transition.
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.resolution_changed(800, 600);
+        state.set_widescreen_ratio(0.5);
+        assert!(state
+            .widescreen_verts()
+            .iter()
+            .all(|v| v.color == 0xaf00_00ff));
+
+        // Immediate ON: opaque black across all 12 vertices + INDF_WIDESCREEN.
+        state.widescreen_set_on(true, 0);
+        assert!(state.is_shown(INDF_WIDESCREEN));
+        assert_eq!(state.widescreen_state(), (true, 0, 0, 0xff00_0000));
+        assert!(state
+            .widescreen_verts()
+            .iter()
+            .all(|v| v.color == 0xff00_0000));
+
+        // Immediate OFF: clears INDF_WIDESCREEN.
+        state.widescreen_set_on(false, 0);
+        assert!(!state.is_shown(INDF_WIDESCREEN));
+        assert_eq!(state.widescreen_state(), (false, 0, 0, 0));
+
+        // Timed ON: sets INDF_WIDESCREEN and ticks alpha up to 0xff.
+        state.widescreen_set_on(true, 1000);
+        assert!(state.is_shown(INDF_WIDESCREEN));
+        assert_eq!(state.widescreen_state(), (true, 1000, 1000, 0));
+        state.tick_widescreen(500);
+        assert_eq!(state.widescreen_state(), (true, 500, 1000, 0x7f00_0000));
+        assert!(state
+            .widescreen_verts()
+            .iter()
+            .all(|v| v.color == 0x7f00_0000));
+        state.tick_widescreen(500);
+        assert_eq!(state.widescreen_state(), (true, 0, 1000, 0xff00_0000));
+        assert!(state.is_shown(INDF_WIDESCREEN));
+
+        // Timed OFF: fades down and clears INDF_WIDESCREEN on completion.
+        state.widescreen_set_on(false, 400);
+        state.tick_widescreen(100);
+        assert_eq!(state.widescreen_state().3 >> 24, 191);
+        state.tick_widescreen(300);
+        assert!(!state.is_shown(INDF_WIDESCREEN));
     }
 
     #[test]
@@ -2614,16 +3097,28 @@ mod tests {
     }
 
     #[test]
-    fn rva_1f9d50_console_add_text_is_unsupported() {
-        // GAME VA 0x5f9d50 (RVA 0x1f9d50): reference STUB; the console count
-        // stays 0 and no line stages.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.console_add_text(b"hello", 0xffffff).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("console text owner")
-        );
+    fn rva_1f9d50_console_add_text_rings_wraps_and_truncates() {
+        // GAME VA 0x5f9d50 (RVA 0x1f9d50): NULL ignored, ring buffer of 5,
+        // color masked to 0xffffff, capped at 0x40 bytes, lifetime 5.0s.
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.console_add_text(None, 0xffaa_bbcc);
         assert_eq!(state.console_count(), 0);
+        for i in 0..CONSOLE_LINES {
+            let msg = format!("line-{i}");
+            state.console_add_text(Some(msg.as_bytes()), 0xaa00_0000 | (i as u32));
+        }
+        assert_eq!((state.console_first(), state.console_count()), (0, 5));
+        assert_eq!(state.console_lines()[0].text, "line-0");
+        assert_eq!(state.console_lines()[0].color, 0x0000_0000);
+        assert_eq!(state.console_lines()[4].color, 0x0000_0004);
+        assert_eq!(state.console_lines()[4].time, 5.0);
+
+        // 6th line overwrites slot 0 and advances console_first to 1.
+        let long = [b'X'; 80];
+        state.console_add_text(Some(&long), 0xffff_1234);
+        assert_eq!((state.console_first(), state.console_count()), (1, 5));
+        assert_eq!(state.console_lines()[0].text.len(), CONSOLE_LINE_MAX_LEN);
+        assert_eq!(state.console_lines()[0].color, 0x00ff_1234);
     }
 
     #[test]
@@ -2674,29 +3169,48 @@ mod tests {
     }
 
     #[test]
-    fn rva_1fa030_thief_indicator_set_value_is_unsupported() {
-        // GAME VA 0x5fa030 (RVA 0x1fa030): reference STUB; the staged
-        // indicator keeps its reset value.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.thief_indicator_set_value(0.9).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("thief minigame owner")
-        );
+    fn rva_1fa030_thief_indicator_set_value_stores_value() {
+        // GAME VA 0x5fa030 (RVA 0x1fa030): stores thief_indicator (+0x4458).
+        let mut state = IndicatorsState::constructed(staged_clock());
         assert_eq!(state.thief_indicator(), 0.5);
+        state.thief_indicator_set_value(0.9);
+        assert_eq!(state.thief_indicator(), 0.9);
+        state.thief_indicator_set_value(0.0);
+        assert_eq!(state.thief_indicator(), 0.0);
     }
 
     #[test]
-    fn rva_1f9e10_add_blood_splash_is_unsupported() {
-        // GAME VA 0x5f9e10 (RVA 0x1f9e10): reference STUB; no quad stages
-        // and the flag word is untouched.
-        let state = IndicatorsState::constructed(staged_clock());
-        let error = state.add_blood_splash(10.0, 20.0, 5.0).unwrap_err();
-        assert_eq!(
-            error,
-            IndicatorsStubError::Unsupported("blood quad device owner")
-        );
-        assert_eq!(state.show_flags(), 0);
+    fn rva_1f9e10_add_blood_splash_gates_level_builds_quad_and_caps_at_ten() {
+        // GAME VA 0x5f9e10 (RVA 0x1f9e10): requires blood_level >= 0.9,
+        // caps at MAX_CREW_QUADS (10), writes 6-vertex rotated quad + 5.0s time.
+        let mut state = IndicatorsState::constructed(staged_clock());
+        state.resolution_changed(800, 600);
+        // Below 0.9 blood level does nothing.
+        assert!(!state.add_blood_splash(100.0, 200.0, 40.0, 0.89, 0));
+        assert_eq!(state.crew_quads(), 0);
+        assert!(!state.is_shown(INDF_CREW));
+
+        // angle = 0 -> sin = 0, cos = 1 -> ax = 40, ay = 0, bx = 0, by = 40
+        // center (100, 200) -> top-left (80, 180), bottom-right (120, 220).
+        assert!(state.add_blood_splash(100.0, 200.0, 40.0, 0.9, 0));
+        assert_eq!(state.crew_quads(), 1);
+        assert!(state.is_shown(INDF_CREW));
+        assert_eq!(state.crew_times()[0], 5.0);
+        let q = &state.crew_verts()[0..6];
+        assert!(approx(q[0].x, 80.0) && approx(q[0].y, 180.0));
+        assert!(approx(q[1].x, 120.0) && approx(q[1].y, 180.0));
+        assert!(approx(q[2].x, 80.0) && approx(q[2].y, 220.0));
+        assert!(approx(q[3].x, 120.0) && approx(q[3].y, 220.0));
+        assert_eq!((q[4], q[5]), (q[2], q[1]));
+        assert!(q.iter().all(|v| v.color == 0xffff_ffff));
+
+        // Fill remaining 9 slots; 11th splash is rejected.
+        for i in 1..MAX_CREW_QUADS {
+            assert!(state.add_blood_splash(10.0, 20.0, 10.0, 1.0, (i * 1000) as u16));
+        }
+        assert_eq!(state.crew_quads(), MAX_CREW_QUADS as u32);
+        assert!(!state.add_blood_splash(10.0, 20.0, 10.0, 1.0, 0));
+        assert_eq!(state.crew_quads(), MAX_CREW_QUADS as u32);
     }
 
     #[test]

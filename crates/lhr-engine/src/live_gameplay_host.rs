@@ -35,14 +35,18 @@ use lhr_engine::{
     mission_new_game_order::{NewMissionAttempt, NewMissionRequest, NewMissionResult},
     model_loading::{ModelArena, ModelError},
     native_precision::Pc24PrecisionState,
+    runtime_audio::DeviceAudioOutput,
     scene_ownership::SceneKey,
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture, composite_hud_on_png,
-        telemetry_from_session, LiveHudTelemetry,
+        load_localized_text_db, telemetry_from_session_with_text, HudTextLookup, LiveHudTelemetry,
     },
     session_input::KeyboardMouseInput,
+    session_vehicle_audio_bridge::{
+        release_gameplay_audio_bridge, GameplayAudioBridge, GameplayAudioSlot,
+    },
 };
 use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Scene, Vertex};
 use std::{
@@ -67,6 +71,11 @@ pub const DEFAULT_CAPTURE_VIEWPORT: [u32; 2] = [1024, 768];
 pub const DEFAULT_WINDOW_VIEWPORT: [u32; 2] = [1280, 720];
 /// Fixed gameplay simulation tick in milliseconds (~60 Hz).
 pub const FIXED_TICK_MS: u32 = 16;
+/// Live CPAL speaker output sample rate in Hz for the interactive gameplay window.
+const INTERACTIVE_AUDIO_SAMPLE_RATE: u32 = 44_100;
+/// Maximum queued live audio latency (~200 ms) before dropping catch-up PCM so
+/// window stalls or drags never hit `DeviceAudioOutput`'s 2-second overflow cap.
+const MAX_QUEUED_AUDIO_FRAMES: usize = (INTERACTIVE_AUDIO_SAMPLE_RATE as usize) / 5;
 /// Pre-streaming radius around the player after mission boot.
 const INITIAL_STREAM_RADIUS: f32 = 170.0;
 /// Maximum initial `cache.bin` base blocks streamed right after mission boot.
@@ -277,6 +286,11 @@ pub struct ScriptedCaptureReport {
     pub final_car_gear: i32,
     pub final_camera_pos: [f32; 3],
     pub final_camera_target: [f32; 3],
+    pub final_traffic_cars_active: usize,
+    pub final_traffic_cars_moved: usize,
+    pub final_pedestrians_moved: usize,
+    pub final_railways_moved: usize,
+    pub final_bridges_updated: usize,
     pub captured_paths: Vec<PathBuf>,
     pub owned_counts_after_disposal: MissionOwnedCounts,
     pub zero_leaks: bool,
@@ -394,6 +408,7 @@ impl InteractiveInputTracker {
             left,
             right,
             sprint_or_handbrake,
+            horn_pressed: self.horn_pressed(),
             enter_exit_car_pressed,
             camera_cycle_pressed,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD,
@@ -404,6 +419,11 @@ impl InteractiveInputTracker {
     /// Consume a pending `F12` live screenshot trigger.
     pub fn take_screenshot_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_screenshot)
+    }
+
+    /// Whether the vehicle horn key (`H`) is currently held down.
+    pub fn horn_pressed(&self) -> bool {
+        self.held.contains(&KeyCode::KeyH)
     }
 }
 
@@ -473,6 +493,11 @@ struct TickSummary {
     car_gear: i32,
     camera_pos: [f32; 3],
     camera_target: [f32; 3],
+    traffic_cars_active: usize,
+    traffic_cars_moved: usize,
+    pedestrians_moved: usize,
+    railways_moved: usize,
+    bridges_updated: usize,
 }
 
 impl TickSummary {
@@ -486,8 +511,108 @@ impl TickSummary {
             car_gear: report.car_gear,
             camera_pos: report.camera_pos,
             camera_target: report.camera_target,
+            traffic_cars_active: report.city_tick.traffic_cars_active,
+            traffic_cars_moved: report.city_tick.traffic_cars_moved,
+            pedestrians_moved: report.city_tick.pedestrians_moved,
+            railways_moved: report.city_tick.railways_moved,
+            bridges_updated: report.city_tick.bridges_updated,
         }
     }
+}
+
+/// Compute the exact drift-free stereo PCM frame count for `dt_ms` at
+/// `sample_rate`, carrying sub-millisecond remainder across ticks.
+fn stereo_frames_for_ms(sample_rate: u32, dt_ms: u32, remainder: &mut u64) -> usize {
+    if sample_rate == 0 || dt_ms == 0 {
+        return 0;
+    }
+    let total = u64::from(sample_rate)
+        .saturating_mul(u64::from(dt_ms))
+        .saturating_add(*remainder);
+    *remainder = total % 1000;
+    (total / 1000) as usize
+}
+
+/// Select ordered `.wav` candidates from `sounds/` (`a0.dta` + loose files)
+/// matching `GameplayAudioBridge`'s slot classification keywords so attached
+/// sounds are also auto-discovered by `session.tick_gameplay`.
+fn select_gameplay_sound_paths(asset_paths: &[String]) -> [(GameplayAudioSlot, Vec<String>); 5] {
+    let mut engine = Vec::new();
+    let mut skid = Vec::new();
+    let mut horn = Vec::new();
+    let mut gear_shift = Vec::new();
+    let mut footstep = Vec::new();
+
+    for path in asset_paths {
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".wav") {
+            continue;
+        }
+        let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+        if base.contains("klakson") || base.contains("horn") {
+            horn.push(path.clone());
+        } else if base.contains("skid") || base.contains("smyk") || base.contains("brzd") {
+            skid.push(path.clone());
+        } else if base.contains("gear") || base.contains("razen") || base.contains("shift") {
+            gear_shift.push(path.clone());
+        } else if base.contains("foot")
+            || base.contains("step")
+            || base.contains("krok")
+            || base.contains("walk")
+        {
+            footstep.push(path.clone());
+        } else if base.contains("motor")
+            || base.contains("engine")
+            || base.contains("mot_")
+            || base.contains("idle")
+        {
+            engine.push(path.clone());
+        }
+    }
+
+    [
+        (GameplayAudioSlot::Engine, engine),
+        (GameplayAudioSlot::Skid, skid),
+        (GameplayAudioSlot::Horn, horn),
+        (GameplayAudioSlot::GearShift, gear_shift),
+        (GameplayAudioSlot::Footstep, footstep),
+    ]
+}
+
+/// Discover and attach real `.wav` sound assets from `installation` (`a0.dta` /
+/// `Sounds/`) into `bridge` on `session.audio()`. Never fails window startup if
+/// sound assets are absent or use an unsupported codec; returns the number of
+/// slots attached.
+fn attach_installation_gameplay_sounds(
+    session: &MissionLoadSession,
+    installation: &lhr_assets::Installation,
+    bridge: &mut GameplayAudioBridge,
+) -> usize {
+    let Ok(sound_paths) = installation.asset_paths("sounds") else {
+        return 0;
+    };
+    let candidates = select_gameplay_sound_paths(&sound_paths);
+    let mut attached = 0usize;
+    for (slot, paths) in candidates {
+        if bridge.has_slot(slot) {
+            continue;
+        }
+        for path in paths {
+            match bridge.attach_owned_sound_from_installation(
+                slot,
+                session.audio(),
+                installation,
+                &path,
+            ) {
+                Ok(true) => {
+                    attached += 1;
+                    break;
+                }
+                Ok(false) | Err(_) => continue,
+            }
+        }
+    }
+    attached
 }
 
 /// Headless `C_mission::Open` render/loading device used during mission boot.
@@ -922,6 +1047,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 
 fn build_live_hud_telemetry(
     session: &MissionLoadSession,
+    text_db: Option<&lhr_assets::TextDb>,
     summary: &TickSummary,
     mission_label: &str,
     fallback_camera_label: &'static str,
@@ -938,8 +1064,9 @@ fn build_live_hud_telemetry(
     } else {
         fallback_camera_label
     };
-    telemetry_from_session(
+    telemetry_from_session_with_text(
         session,
+        text_db.map(|db| db as &dyn HudTextLookup),
         summary.in_car,
         summary.car_speed_kmh,
         summary.car_gear,
@@ -952,8 +1079,10 @@ fn build_live_hud_telemetry(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
+    text_db: Option<&lhr_assets::TextDb>,
     renderer: &mut Renderer,
     gpu_sync: &mut SceneGpuSync,
     viewport: [u32; 2],
@@ -986,7 +1115,8 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    let telemetry = build_live_hud_telemetry(session, summary, mission_label, camera_mode_label);
+    let telemetry =
+        build_live_hud_telemetry(session, text_db, summary, mission_label, camera_mode_label);
     composite_hud_on_png(path, &telemetry)
         .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))
 }
@@ -1018,6 +1148,16 @@ pub fn run_scripted_gameplay_capture(
                     "Scripted gameplay capture leaked session owners after disposal: {counts:?}"
                 ));
             }
+            println!(
+                "Gameplay city summary: mission={} ticks={} traffic_cars={} (moved={}) pedestrians={} railways={} bridges={}",
+                report.mission,
+                report.ticks_executed,
+                report.final_traffic_cars_active,
+                report.final_traffic_cars_moved,
+                report.final_pedestrians_moved,
+                report.final_railways_moved,
+                report.final_bridges_updated,
+            );
             Ok(report)
         }
         (Ok(_), Err(teardown_err)) => Err(format!(
@@ -1054,6 +1194,9 @@ fn execute_scripted_capture(
     ))
     .map_err(|error| format!("Offscreen DX12 renderer initialization failed: {error}"))?;
     let mut gpu_sync = SceneGpuSync::default();
+    let text_db = lhr_assets::Installation::open(&config.root)
+        .ok()
+        .and_then(|installation| load_localized_text_db(&installation));
 
     let mission_label = config.mission.to_ascii_uppercase();
     let camera_mode_label = CAMERA_MODE_LABELS[0];
@@ -1085,6 +1228,7 @@ fn execute_scripted_capture(
             if *target_tick == completed_tick {
                 capture_frame_with_hud(
                     session,
+                    text_db.as_ref(),
                     &mut renderer,
                     &mut gpu_sync,
                     config.viewport,
@@ -1101,6 +1245,7 @@ fn execute_scripted_capture(
 
     capture_frame_with_hud(
         session,
+        text_db.as_ref(),
         &mut renderer,
         &mut gpu_sync,
         config.viewport,
@@ -1128,6 +1273,11 @@ fn execute_scripted_capture(
         final_car_gear: summary.car_gear,
         final_camera_pos: summary.camera_pos,
         final_camera_target: summary.camera_target,
+        final_traffic_cars_active: summary.traffic_cars_active,
+        final_traffic_cars_moved: summary.traffic_cars_moved,
+        final_pedestrians_moved: summary.pedestrians_moved,
+        final_railways_moved: summary.railways_moved,
+        final_bridges_updated: summary.bridges_updated,
         captured_paths,
         owned_counts_after_disposal: MissionOwnedCounts::default(),
         zero_leaks: false,
@@ -1147,13 +1297,32 @@ pub fn run_interactive_gameplay_window(config: InteractiveGameplayConfig) -> Res
         .run_app(&mut app)
         .map_err(|error| format!("Gameplay event loop error: {error}"));
 
+    // Drain and close the live CPAL audio output stream before tearing down the
+    // session so no audio thread or queued PCM outlives the window.
+    if let Some(mut audio_output) = app.audio_output.take() {
+        let _ = audio_output.clear_queue();
+        drop(audio_output);
+    }
+
     let teardown_result = if let Some(mut session) = app.session.take() {
-        match teardown_session(&mut session) {
-            Ok(counts) if counts == MissionOwnedCounts::default() => Ok(()),
-            Ok(counts) => Err(format!(
+        let bridge_release =
+            release_gameplay_audio_bridge(&mut session, &mut app.host_audio_bridge);
+        let session_teardown = teardown_session(&mut session);
+        match (bridge_release, session_teardown) {
+            (Ok(()), Ok(counts)) if counts == MissionOwnedCounts::default() => Ok(()),
+            (Ok(()), Ok(counts)) => Err(format!(
                 "Interactive gameplay session leaked owners after disposal: {counts:?}"
             )),
-            Err(error) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(bridge_err), Ok(counts)) if counts == MissionOwnedCounts::default() => {
+                Err(format!("Host audio bridge release failed: {bridge_err}"))
+            }
+            (Err(bridge_err), Ok(counts)) => Err(format!(
+                "Host audio bridge release failed ({bridge_err}); leaked owners: {counts:?}"
+            )),
+            (Err(bridge_err), Err(teardown_err)) => Err(format!(
+                "Host audio bridge release failed ({bridge_err}); session disposal: {teardown_err}"
+            )),
         }
     } else {
         Ok(())
@@ -1185,6 +1354,11 @@ struct InteractiveGameplayApp {
     renderer: Option<Renderer>,
     gpu_sync: SceneGpuSync,
     session: Option<MissionLoadSession>,
+    text_db: Option<lhr_assets::TextDb>,
+    host_audio_bridge: GameplayAudioBridge,
+    audio_output: Option<DeviceAudioOutput>,
+    audio_pcm_buf: Vec<f32>,
+    audio_frame_remainder: u64,
     sequence: SceneSnapshotSequence,
     input: InteractiveInputTracker,
     summary: TickSummary,
@@ -1208,6 +1382,11 @@ impl InteractiveGameplayApp {
             renderer: None,
             gpu_sync: SceneGpuSync::default(),
             session: None,
+            text_db: None,
+            host_audio_bridge: GameplayAudioBridge::default(),
+            audio_output: None,
+            audio_pcm_buf: Vec::new(),
+            audio_frame_remainder: 0,
             sequence: SceneSnapshotSequence::default(),
             input: InteractiveInputTracker::default(),
             summary: TickSummary::default(),
@@ -1276,7 +1455,7 @@ impl InteractiveGameplayApp {
         swapchain.configure(&surface_config)?;
 
         let target = [surface_config.width, surface_config.height];
-        let (session, boot_info, sequence) = boot_mission_session(
+        let (mut session, boot_info, sequence) = boot_mission_session(
             &self.config.root,
             &self.config.mission,
             &self.config.model_directories,
@@ -1284,14 +1463,44 @@ impl InteractiveGameplayApp {
             target,
             HostMessagePumpMode::NotPumpedOneShotWindow,
         )?;
-        apply_session_visual_environment(
+        let mut attached_sounds = 0usize;
+        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root) {
+            self.text_db = load_localized_text_db(&installation);
+            attached_sounds = attach_installation_gameplay_sounds(
+                &session,
+                &installation,
+                &mut self.host_audio_bridge,
+            );
+        }
+        let audio_device_label =
+            match DeviceAudioOutput::open_default(INTERACTIVE_AUDIO_SAMPLE_RATE) {
+                Ok(output) => {
+                    let label = format!(
+                        "{} ({INTERACTIVE_AUDIO_SAMPLE_RATE} Hz)",
+                        output.device_name()
+                    );
+                    self.audio_output = Some(output);
+                    label
+                }
+                Err(error) => {
+                    self.audio_output = None;
+                    format!("silent ({error})")
+                }
+            };
+        if let Err(error) = apply_session_visual_environment(
             &mut renderer,
             &session,
             &self.config.mission,
             boot_info.initial_player_pos,
             0.0,
-        )
-        .map_err(|error| format!("Initial visual environment setup failed: {error}"))?;
+        ) {
+            if let Some(mut output) = self.audio_output.take() {
+                let _ = output.clear_queue();
+            }
+            let _ = release_gameplay_audio_bridge(&mut session, &mut self.host_audio_bridge);
+            let _ = teardown_session(&mut session);
+            return Err(format!("Initial visual environment setup failed: {error}"));
+        }
         self.summary = TickSummary {
             player_pos: boot_info.initial_player_pos,
             in_car: self.config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
@@ -1305,10 +1514,12 @@ impl InteractiveGameplayApp {
         self.last_redraw = Some(Instant::now());
         self.next_frame_at = Instant::now();
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, Arrows orbit, C camera, F12 screenshot, Esc exit]",
             self.config.mission,
             boot_info.initial_streamed_blocks,
             boot_info.initial_streamed_models,
+            audio_device_label,
+            attached_sounds,
         );
         window.request_redraw();
         self.window = Some(window);
@@ -1355,6 +1566,33 @@ impl InteractiveGameplayApp {
                 .map_err(|error| format!("tick_gameplay failed: {error}"))?;
             self.summary = TickSummary::from_report(&report);
             self.has_ticked = true;
+
+            let frames = stereo_frames_for_ms(
+                INTERACTIVE_AUDIO_SAMPLE_RATE,
+                report.dt_ms,
+                &mut self.audio_frame_remainder,
+            );
+            if frames > 0 {
+                self.audio_pcm_buf.resize(frames * 2, 0.0);
+                if session
+                    .audio()
+                    .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
+                    .is_ok()
+                {
+                    if let Some(output) = self.audio_output.as_mut() {
+                        let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+                        if queued <= MAX_QUEUED_AUDIO_FRAMES {
+                            if let Err(error) = output.push(&self.audio_pcm_buf) {
+                                eprintln!(
+                                    "Live CPAL audio output degraded to silent mode: {error}"
+                                );
+                                let _ = output.clear_queue();
+                                self.audio_output = None;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let snapshot = session
@@ -1377,6 +1615,7 @@ impl InteractiveGameplayApp {
             .sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
         let telemetry = build_live_hud_telemetry(
             session,
+            self.text_db.as_ref(),
             &self.summary,
             &self.mission_label,
             CAMERA_MODE_LABELS[0],
@@ -1648,13 +1887,157 @@ mod tests {
         assert!(tracker.on_key(KeyCode::Escape, ElementState::Pressed, false, false));
 
         // Focus loss clears held keys and unconsumed edge triggers.
+        assert!(!tracker.on_key(KeyCode::KeyH, ElementState::Pressed, false, false));
+        assert!(tracker.horn_pressed());
+        assert!(!tracker.on_key(KeyCode::KeyH, ElementState::Released, false, false));
+        assert!(!tracker.horn_pressed());
+        assert!(!tracker.on_key(KeyCode::KeyH, ElementState::Pressed, false, false));
+        assert!(tracker.horn_pressed());
         assert!(!tracker.on_key(KeyCode::F12, ElementState::Pressed, false, false));
         tracker.on_focus_lost();
+        assert!(!tracker.horn_pressed());
         let after_blur = tracker.take_tick_input();
         assert_eq!(after_blur.forward, 0.0);
         assert_eq!(after_blur.right, 0.0);
         assert!(!after_blur.sprint_or_handbrake);
         assert!(!tracker.take_screenshot_request());
+    }
+
+    #[test]
+    fn stereo_frames_for_ms_tracks_exact_44100hz_without_drift() {
+        let mut rem = 0u64;
+        let mut total_frames = 0usize;
+        // 62 * 16 ms + 8 ms = 1000 ms => exact 44,100 frames.
+        for _ in 0..62 {
+            total_frames += stereo_frames_for_ms(INTERACTIVE_AUDIO_SAMPLE_RATE, 16, &mut rem);
+        }
+        total_frames += stereo_frames_for_ms(INTERACTIVE_AUDIO_SAMPLE_RATE, 8, &mut rem);
+        assert_eq!(total_frames, INTERACTIVE_AUDIO_SAMPLE_RATE as usize);
+        assert_eq!(rem, 0);
+        assert_eq!(stereo_frames_for_ms(0, 16, &mut rem), 0);
+        assert_eq!(stereo_frames_for_ms(44_100, 0, &mut rem), 0);
+    }
+
+    #[test]
+    fn select_gameplay_sound_paths_classifies_czech_and_english_wavs() {
+        let catalog = vec![
+            "sounds/music_theme.ogg".to_string(),
+            "sounds/motor_taxi.wav".to_string(),
+            "sounds/smyk_asphalt.wav".to_string(),
+            "sounds/klakson01.wav".to_string(),
+            "sounds/razeni.wav".to_string(),
+            "sounds/krok_beton.wav".to_string(),
+            "sounds/ambient_wind.wav".to_string(),
+        ];
+        let selected = select_gameplay_sound_paths(&catalog);
+        assert_eq!(
+            selected[0],
+            (
+                GameplayAudioSlot::Engine,
+                vec!["sounds/motor_taxi.wav".into()]
+            )
+        );
+        assert_eq!(
+            selected[1],
+            (
+                GameplayAudioSlot::Skid,
+                vec!["sounds/smyk_asphalt.wav".into()]
+            )
+        );
+        assert_eq!(
+            selected[2],
+            (GameplayAudioSlot::Horn, vec!["sounds/klakson01.wav".into()])
+        );
+        assert_eq!(
+            selected[3],
+            (
+                GameplayAudioSlot::GearShift,
+                vec!["sounds/razeni.wav".into()]
+            )
+        );
+        assert_eq!(
+            selected[4],
+            (
+                GameplayAudioSlot::Footstep,
+                vec!["sounds/krok_beton.wav".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn attach_installation_gameplay_sounds_loads_mixes_and_releases_with_zero_leaks() {
+        let make_pcm_wav = |sample_rate: u32, freq_hz: f32, frames: usize| -> Vec<u8> {
+            let data_len = (frames * 2) as u32;
+            let riff_len = 36 + data_len;
+            let mut wav = Vec::with_capacity((44 + data_len) as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_len.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f32 / sample_rate as f32;
+                let s = ((t * freq_hz * std::f32::consts::TAU).sin() * 12_000.0) as i16;
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            wav
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("lhr-live-host-audio-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Sounds")).unwrap();
+        std::fs::write(
+            root.join("Sounds/motor_bolt.wav"),
+            make_pcm_wav(22_050, 110.0, 2205),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Sounds/klakson_bolt.wav"),
+            make_pcm_wav(22_050, 440.0, 2205),
+        )
+        .unwrap();
+        // Also place a corrupt/non-PCM wav to verify graceful skipping.
+        std::fs::write(root.join("Sounds/skid_bad.wav"), b"NOT_A_WAV").unwrap();
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&root).unwrap(),
+            Pc24PrecisionState::new(false),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        let attached = attach_installation_gameplay_sounds(&session, &installation, &mut bridge);
+        assert_eq!(attached, 2);
+        assert!(bridge.has_slot(GameplayAudioSlot::Engine));
+        assert!(bridge.has_slot(GameplayAudioSlot::Horn));
+        assert!(!bridge.has_slot(GameplayAudioSlot::Skid));
+        assert_eq!(bridge.owned_sound_count(), 2);
+
+        let mut pcm = vec![0.0_f32; 705 * 2];
+        session
+            .audio()
+            .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut pcm)
+            .unwrap();
+        assert_eq!(session.audio().mixed_frames().unwrap(), 705);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert_eq!(session.audio().live_sound_count().unwrap(), 0);
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1854,6 +2237,9 @@ mod tests {
             player_pos: [0.0; 3],
             player_yaw_rad: 0.0,
             radar_cars: vec![[10.0, 20.0]],
+            traffic_blips: Vec::new(),
+            subtitle_text: None,
+            objective_text: None,
             mission_label: "FREERIDE".into(),
             camera_mode_label: "FOLLOW",
             fps_or_tick: 1,

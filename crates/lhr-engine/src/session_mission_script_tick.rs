@@ -1,0 +1,1416 @@
+//! Live in-gameplay mission script execution (`C_game::Tick` `0x5a51c0`
+//! entity & detector script pass + first-tick `GameInitStart` bootstrap) and
+//! leak-free host teardown over [`MissionLoadSession`].
+//!
+//! Verified against pinned PC `Game.exe`
+//! (`08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27`, base
+//! `0x400000`) and `mafia-re` (`c894500`):
+//! - `C_mission::GlobalProgramGameInit` (`GAME 0x540520`, `Mission.cpp:485`)
+//! - `C_mission::GlobalProgramRun` (`GAME 0x540580`, `Mission.cpp:500`)
+//! - `C_mission::Close` (`GAME 0x5405e0`, `Mission.cpp:518`)
+//! - `C_game::Tick` (`GAME 0x5a51c0`, `game.cpp:1965-2035`): game-clock
+//!   advance, active actor script ticks, and `C_game::ChangeActState`
+//!   (`GAME 0x5a5070`) synchronization.
+//!
+//! Execution reuses the session's live [`MissionProgramWorldContext`],
+//! [`GameInlineState`], [`crate::police_state::PoliceGameInitState`],
+//! [`crate::indicators::IndicatorsState`], and [`ModelArena`] owners so real
+//! mission scripts (such as MISE01's `autosave`, `detector_music`, `Podzim
+//! 1930` subtitle `7200`, and objective `1960001`) execute during live
+//! gameplay while gracefully isolating any individual actor script that
+//! reaches an unimplemented VM opcode onto [`MissionScriptTickState::frontiers`].
+//!
+//! Host ownership invariant: [`release_mission_script_tick_state`] retires all
+//! retained actor and global program runtimes before terminal disposal so
+//! `MissionLoadSession::discard_terminal` completes with zero leaks across all
+//! 44 [`super::MissionOwnedCounts`] fields.
+
+#![forbid(unsafe_code)]
+
+use super::{
+    DetectorScheduleFrontier, MissionDiscardPhase, MissionLoadPhase, MissionLoadSession,
+    GAME_INIT_DISPATCH_BUDGET, GAME_INIT_PROGRAM_LOCALES,
+};
+use crate::actor_world::{
+    ActorPhase, ActorProgramKind, ActorWorld, ACTSTATE_ACTIVE, ACTSTATE_NONE,
+};
+use crate::game_actor_lists::ActorStateBackend;
+use crate::game_housekeeping::GameInlineState;
+use crate::mission_content_loading::{MissionProgramDiagnostic, MissionProgramWorldContext};
+use crate::model_loading::ModelArena;
+use crate::native_precision::{self, Pc24PrecisionState};
+use crate::original_program::{CProgram, RuntimeBackend, RuntimeEffect, RuntimeStage, RuntimeView};
+use crate::program_parameters::ScalarParameter;
+use crate::script_lookup::LookupError;
+use crate::script_scheduler::{ActorReferenceId, DispatchBudget, FrameReferenceId};
+
+/// Native Mafia frame-step clamp matching `C_game::Tick` (`1..=83` ms).
+const SCRIPT_TICK_MIN_MS: u32 = 1;
+const SCRIPT_TICK_MAX_MS: u32 = 83;
+
+/// Maximum total VM instruction dispatches across all active actor scripts in
+/// one gameplay frame.
+pub const PER_TICK_SCRIPT_DISPATCH_BUDGET: usize = 65_536;
+
+/// Per-actor VM instruction cap in a single gameplay frame so one runaway
+/// script cannot starve healthy sibling scripts.
+pub const PER_ACTOR_SCRIPT_DISPATCH_BUDGET: usize = 4_096;
+
+/// One actor's embedded script that reached an unimplemented VM opcode or
+/// execution frontier during live gameplay and was isolated so healthy sibling
+/// scripts continue ticking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptActorFrontier {
+    pub actor: ActorReferenceId,
+    pub kind: ActorProgramKind,
+    pub stage: RuntimeStage,
+    pub program_counter: u32,
+    pub opcode: Option<u32>,
+    pub reason: String,
+}
+
+impl ScriptActorFrontier {
+    /// Project a detector frontier into the session's read-only
+    /// [`DetectorScheduleFrontier`] diagnostic record.
+    pub fn as_detector_frontier(&self) -> Option<DetectorScheduleFrontier> {
+        if self.kind == ActorProgramKind::Detector {
+            Some(DetectorScheduleFrontier {
+                identity: self.actor.identity(),
+                stage: self.stage,
+                program_counter: self.program_counter,
+                opcode: self.opcode,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Persistent host tracking for live in-gameplay mission script execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissionScriptTickState {
+    /// Whether the first-tick bootstrap pass has completed for this session.
+    pub bootstrapped: bool,
+    /// Number of live gameplay script ticks executed.
+    pub tick_count: u64,
+    /// Cumulative `MessageBeep` diagnostics observed during live script ticks.
+    pub diagnostic_beeps: usize,
+    /// Actors whose embedded entity or detector script encountered a compile
+    /// or execution frontier and are paused for the rest of the mission.
+    pub frontiers: Vec<ScriptActorFrontier>,
+    /// Optional non-fatal frontier recorded if `GameInitStart` stopped on an
+    /// unimplemented opcode during first-tick bootstrap.
+    pub global_init_frontier: Option<String>,
+    /// Whether this live gameplay host freshly compiled any program runtimes.
+    pub initialized_runtimes_in_gameplay: bool,
+}
+
+impl MissionScriptTickState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `(actor, kind)` is paused on the scheduling frontier.
+    pub fn is_actor_paused(&self, actor: ActorReferenceId, kind: ActorProgramKind) -> bool {
+        self.frontiers
+            .iter()
+            .any(|entry| entry.actor == actor && entry.kind == kind)
+    }
+
+    /// Record a frontier once per `(actor, kind)` pair. Returns `true` when
+    /// newly recorded.
+    fn record_frontier(&mut self, frontier: ScriptActorFrontier) -> bool {
+        if self.is_actor_paused(frontier.actor, frontier.kind) {
+            false
+        } else {
+            self.frontiers.push(frontier);
+            true
+        }
+    }
+}
+
+/// Observable per-frame summary returned by [`tick_mission_scripts_in_gameplay`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissionScriptTickReport {
+    pub bootstrapped_this_tick: bool,
+    pub global_init_ran: bool,
+    pub entity_programs_initialized: usize,
+    pub detector_programs_initialized: usize,
+    pub entity_programs_ticked: usize,
+    pub detector_programs_ticked: usize,
+    pub newly_isolated_actors: usize,
+    pub total_isolated_actors: usize,
+    pub game_time_ms: i32,
+    pub staged_objectives: usize,
+    pub staged_subtitles: usize,
+    pub staged_autosaves: usize,
+    pub diagnostic_beeps: usize,
+    pub budget_remaining: usize,
+}
+
+/// Live gameplay diagnostic boundary: counts `MessageBeep` callbacks from
+/// `FINDACTOR` misses without crashing the live mission script pass.
+#[derive(Default)]
+struct LiveMissionScriptDiagnostic {
+    beeps: usize,
+}
+
+impl MissionProgramDiagnostic for LiveMissionScriptDiagnostic {
+    fn message_beep(
+        &mut self,
+        _: &mut ActorWorld,
+        _: &mut ModelArena,
+        _: RuntimeView<'_>,
+        _: &mut Option<ActorReferenceId>,
+        _: &mut FrameReferenceId,
+        _: i32,
+    ) -> Result<(), LookupError> {
+        self.beeps = self.beeps.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Empty pedestrian set for the timer wave-cancel (`ZrusVsechnyMavajici`),
+/// matching `session_program_runtime::NoPedestrians`.
+struct NoPedestrians;
+impl crate::traffic_generator::TrafficElementBackend for NoPedestrians {}
+
+/// Live [`RuntimeBackend`] over `MissionLoadSession`'s actual owners, matching
+/// [`super::SessionProgramEffects`] exhaustively so every gameplay effect
+/// reaches its authoritative session owner.
+struct LiveScriptProgramEffects<'a> {
+    game: &'a mut GameInlineState,
+    lights: crate::mission_effects::SessionLightGraph,
+    police: &'a mut crate::police_state::PoliceGameInitState,
+    indicators: Option<&'a mut crate::indicators::IndicatorsState>,
+}
+
+impl LiveScriptProgramEffects<'_> {
+    fn hud(&mut self) -> Result<&mut crate::indicators::IndicatorsState, String> {
+        self.indicators
+            .as_deref_mut()
+            .ok_or_else(|| "session mafiaIndicators unavailable".to_string())
+    }
+}
+
+impl RuntimeBackend for LiveScriptProgramEffects<'_> {
+    fn game_act_state_changed(&mut self) -> Option<&mut bool> {
+        Some(self.game.act_state_changed_mut())
+    }
+
+    fn random_source(&self) -> Option<crate::game_housekeeping::GameRandomSource> {
+        Some(self.game.random_source())
+    }
+
+    fn game_clock(&self) -> Option<crate::game_housekeeping::GameClockSource> {
+        Some(self.game.game_clock())
+    }
+
+    fn effect(
+        &mut self,
+        fields: RuntimeView<'_>,
+        effect: RuntimeEffect,
+        _published: Option<&ScalarParameter>,
+    ) -> Result<(), String> {
+        use RuntimeEffect::*;
+        match effect {
+            SetNightMission(value) => self.game.set_night_mission(value),
+            DisableAnimPreload => self.game.set_anim_preload(false),
+            UseLightCache => {
+                let collected = crate::mission_effects::collect_session_lights(&self.lights)?;
+                self.game.light_cache = Some(collected);
+                self.game.set_light_cache_time(-1);
+            }
+            SetCityTrafficVisible(_) => {
+                return Err("session city-traffic visibility owner unavailable".into());
+            }
+            TimerOn(hour, minute, second, interval) => {
+                self.game.timer_on(hour, minute, second, interval);
+                if let Err(error) =
+                    crate::traffic_generator::zrus_vsechny_mavajici(&[], &mut NoPedestrians)
+                {
+                    return Err(format!("timer traffic wave-cancel: {error}"));
+                }
+            }
+            PlayStream(handle) => {
+                self.game.stream_play(handle, 1.0).map_err(str::to_string)?;
+            }
+            CreateStream {
+                register,
+                name,
+                name_len,
+            } => {
+                let show_id = self.game.create_ishow(0, false, 1.0);
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = show_id as f32;
+                    }
+                }
+                let len = (name_len as usize).min(name.len());
+                self.game.open_ishow(&name[..len], show_id);
+            }
+            PauseStream(handle) => {
+                self.game.stream_pause(handle);
+            }
+            StopStream(handle) => {
+                self.game.stream_stop(handle);
+            }
+            DestroyStream(handle) => {
+                self.game.destroy_ishow(handle);
+            }
+            FadeStream {
+                handle,
+                from_bits,
+                to_bits,
+                time_ms,
+            } => {
+                self.game.ishow_fade(
+                    handle,
+                    f32::from_bits(from_bits),
+                    f32::from_bits(to_bits),
+                    time_ms,
+                    1.0,
+                );
+            }
+            LoopStream { handle, looping } => {
+                self.game.ishow_loop(handle, looping);
+            }
+            AutoSaveGame {
+                slot,
+                full,
+                message,
+            } => {
+                self.game.save_game_from_script(slot, full, message);
+            }
+            PoliceManagerOn {
+                arrest_text,
+                unknown2,
+            } => {
+                self.police.apply_set_active(true, arrest_text, unknown2);
+            }
+            TimerOff => {
+                self.game.timer_off();
+                self.hud()?.remove_flags(crate::indicators::INDF_TIMER);
+            }
+            ClearDifferences => {
+                self.game.set_clear_diff_data();
+            }
+            CityMusicPaused(paused) => {
+                self.game.set_city_music_paused(paused);
+            }
+            MissionObjectivesAdd(id) => self.game.mission_objectives_add(id as u32),
+            MissionObjectivesRemove(id) => self.game.mission_objectives_remove(id as u32),
+            MissionObjectivesClear => self.game.mission_objectives_clear(),
+            IntroSubtitleAdd(first, second) => self.game.mission_intro_subtitle_add(first, second),
+            SubtitleAdd(id) => self.game.mission_subtitle_add(id),
+            HudFadeInOut(on, time) => self.hud()?.fade_in_out(on, time, 0),
+            HudPlayerLives(lives) => self.hud()?.player_set_lives(lives),
+            HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
+            HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
+            HudAddFlags(flags) => self.hud()?.add_flags(flags),
+            PoliceManagerAdd => {
+                if self.police.active() {
+                    return Err(
+                        "active police manager: POLICEMANAGER_ADD person registry not wired".into(),
+                    );
+                }
+            }
+            // Exhaustive storage-only list matching `SessionProgramEffects`.
+            AllocateWorkingSource(_)
+            | ReleaseWorkingSource
+            | AllocateScalar
+            | ConvertScalar
+            | AllocateName
+            | ConvertNameRegister
+            | ReleaseName(_)
+            | AllocatePair
+            | ConvertPair(_)
+            | ReleasePair(_)
+            | AllocateQuad
+            | ConvertQuad(_)
+            | ReleaseQuad(_)
+            | AllocateActState
+            | ConvertActStateActor
+            | ConvertActState
+            | ReleaseActState(_)
+            | AllocateBlock
+            | ReleaseBlock(_)
+            | AllocateIfFlt
+            | ConvertIfFlt(_)
+            | ReleaseIfFlt(_)
+            | AllocateEvent
+            | ConvertEventId
+            | ConvertEventExtra
+            | ReleaseEvent(_)
+            | AllocateSetEvent
+            | ConvertSetEventRegister
+            | ConvertSetEventId
+            | ReleaseSetEvent(_)
+            | AllocateDetectorSignal
+            | ConvertDetectorSignalRegister
+            | ReleaseDetectorSignal(_)
+            | AllocateGetActorsDist
+            | ConvertGetActorsDist(_)
+            | AllocateHumanProperty
+            | ConvertHumanProperty(_)
+            | ReleaseHumanProperty(_)
+            | ReleaseGetActorsDist(_)
+            | AllocateHumanTalk
+            | ConvertHumanTalk(_)
+            | ReleaseHumanTalk(_)
+            | AllocateEndOfMission
+            | ConvertEndOfMission(_)
+            | ReleaseEndOfMission(_)
+            | AllocateChangeMission
+            | ReleaseChangeMission(_)
+            | AllocateRemaining(_)
+            | ConvertRemaining(_)
+            | ReleaseRemaining(_)
+            | AllocateFlow
+            | ConvertFlowOperand(_)
+            | ReleaseFlow(_)
+            | AllocateRecords(_)
+            | ReleaseOldRecordBacking
+            | ReleaseScalar(_)
+            | ReleaseActors
+            | ReleaseFrames
+            | AllocateActors(_)
+            | AllocateFrames(_)
+            | AllocateFloats(_)
+            | ReleaseFloats => {}
+        }
+        Ok(())
+    }
+}
+
+/// Read-only `C_actor::GetActState` adapter for `C_game::ChangeActState`.
+struct WorldActStateBackend<'a> {
+    world: &'a ActorWorld,
+}
+
+impl ActorStateBackend for WorldActStateBackend<'_> {
+    fn act_state(&self, actor: ActorReferenceId) -> u32 {
+        self.world
+            .state(actor)
+            .map(|state| state.act_state())
+            .unwrap_or(ACTSTATE_NONE)
+    }
+
+    fn change_state(&mut self, _actor: ActorReferenceId) {}
+}
+
+/// Snapshot the active scene's lights for the script effects owner.
+fn session_light_snapshot(
+    session: &MissionLoadSession,
+) -> Result<crate::mission_effects::SessionLightGraph, String> {
+    let key = session
+        .scene()
+        .map_err(|error| format!("mission script tick scene: {error:?}"))?;
+    Ok(crate::mission_effects::snapshot_session_lights(
+        &session.arena,
+        key,
+    ))
+}
+
+/// Extract `(stage, program_counter, opcode)` from an embedded actor program.
+fn inspect_program_frontier(
+    program: Option<&CProgram>,
+    default_stage: RuntimeStage,
+) -> (RuntimeStage, u32, Option<u32>) {
+    if let Some(program) = program {
+        if let Some(runtime) = program.runtime() {
+            let pc = runtime.fields.program_counter();
+            let opcode = runtime
+                .instructions
+                .active()
+                .get(pc as usize)
+                .map(|instruction| instruction.opcode);
+            return (runtime.stage, pc, opcode);
+        }
+    }
+    (default_stage, 0, None)
+}
+
+/// Borrow an actor's embedded program for read-only inspection.
+fn actor_embedded_program(
+    world: &ActorWorld,
+    actor: ActorReferenceId,
+    kind: ActorProgramKind,
+) -> Option<&CProgram> {
+    match kind {
+        ActorProgramKind::Entity => world.entity(actor).ok().and_then(|e| e.program()),
+        ActorProgramKind::Detector => world.detector(actor).ok().and_then(|d| d.program()),
+    }
+}
+
+/// Execute one live in-gameplay mission script tick over `session`.
+///
+/// - On the first gameplay tick (`!state.bootstrapped`), safely bootstraps
+///   `MissionLoadSession`'s mission-global `GameInitStart` program (if not
+///   already run by `C_game::Init`) and compiles any fresh entity/detector
+///   embedded programs without re-initializing programs already compiled by
+///   `ActorsGameInit`.
+/// - Advances the session game clock (`game_inline.advance_tick_counters`) by
+///   the clamped `dt_ms` (`1..=83` ms), matching `C_game::Tick` (`0x5a51c0`).
+/// - Steps every healthy active entity and detector program under a bounded
+///   per-tick and per-actor instruction budget.
+/// - **Graceful frontier isolation**: if an individual entity or detector
+///   script encounters an unimplemented VM opcode or execution frontier, it is
+///   recorded in [`MissionScriptTickState::frontiers`] and paused while all
+///   remaining healthy sibling scripts continue ticking.
+///
+/// Manages its own [`Pc24PrecisionState`] scope; invoke alongside
+/// `city_tick::tick_city_actors` outside `tick_gameplay_core`.
+pub fn tick_mission_scripts_in_gameplay(
+    session: &mut MissionLoadSession,
+    state: &mut MissionScriptTickState,
+    dt_ms: u32,
+) -> Result<MissionScriptTickReport, String> {
+    session.open_terminal_guard()?;
+    let clamped_ms = dt_ms.clamp(SCRIPT_TICK_MIN_MS, SCRIPT_TICK_MAX_MS);
+
+    if session.phase != MissionLoadPhase::PrefixComplete
+        || session.loader.is_none()
+        || session.scene.is_none()
+    {
+        return Ok(MissionScriptTickReport::default());
+    }
+
+    let mut report = MissionScriptTickReport::default();
+    let mut diagnostic = LiveMissionScriptDiagnostic::default();
+
+    // First-tick global program bootstrap (`GlobalProgramGameInit` +
+    // `GlobalProgramRun("GameInitStart")`). Runs outside any inner PC24 scope
+    // because `run_global_program_start` enters `session.precision` itself.
+    if !state.bootstrapped {
+        report.bootstrapped_this_tick = true;
+        if !session.game_init_programs.entered && !session.game_init_programs.initialized {
+            let has_global_programs = session
+                .loader
+                .as_ref()
+                .is_some_and(|loader| !loader.content.programs().is_empty());
+            if let Ok(mut init_budget) = DispatchBudget::new(GAME_INIT_DISPATCH_BUDGET) {
+                match session.run_global_program_start(&mut init_budget, &mut diagnostic) {
+                    Ok(_) => {
+                        report.global_init_ran = true;
+                        if has_global_programs {
+                            state.initialized_runtimes_in_gameplay = true;
+                        }
+                    }
+                    Err(error) => {
+                        state.global_init_frontier = Some(error);
+                        if has_global_programs {
+                            state.initialized_runtimes_in_gameplay = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if native_precision::current_precision().is_some() {
+        tick_actor_scripts_inner(session, state, &mut report, &mut diagnostic, clamped_ms)?;
+    } else {
+        Pc24PrecisionState::run_owner(
+            session,
+            |s| &mut s.precision,
+            |s| tick_actor_scripts_inner(s, state, &mut report, &mut diagnostic, clamped_ms),
+        )?;
+    }
+
+    Ok(report)
+}
+
+fn tick_actor_scripts_inner(
+    session: &mut MissionLoadSession,
+    state: &mut MissionScriptTickState,
+    report: &mut MissionScriptTickReport,
+    diagnostic: &mut LiveMissionScriptDiagnostic,
+    dt_ms: u32,
+) -> Result<(), String> {
+    let lights = session_light_snapshot(session)?;
+
+    // Step 1: On the first gameplay tick, compile any fresh entity/detector
+    // embedded programs that have not already been initialized by
+    // `ActorsGameInit`, isolating any compile frontier per actor.
+    if !state.bootstrapped {
+        let allow_fresh_detectors = !session.actors_game_init_entered;
+        bootstrap_actor_programs(
+            session,
+            state,
+            report,
+            lights.clone(),
+            allow_fresh_detectors,
+        )?;
+        state.bootstrapped = true;
+    }
+
+    // Step 2: Advance the live session game clock once per gameplay tick
+    // (`C_game::Tick` `0x5a51c0`: `game_time += time; game_frames++; init_frames++;`).
+    let game_time_ms = session.game_inline.advance_tick_counters(dt_ms);
+    state.tick_count = state.tick_count.saturating_add(1);
+
+    // Step 3: Execute one bounded pass over active entity scripts, then active
+    // detector scripts, isolating any actor that reaches an unsupported opcode.
+    let mut remaining_budget = PER_TICK_SCRIPT_DISPATCH_BUDGET;
+    let scene_ref = session
+        .scene
+        .as_mut()
+        .ok_or_else(|| "mission script tick: session Scene unavailable".to_string())?;
+    let loader = session
+        .loader
+        .as_mut()
+        .ok_or_else(|| "mission script tick: mission loader unavailable".to_string())?;
+    let world = &mut loader.content.actors.world;
+
+    let mut effects = LiveScriptProgramEffects {
+        game: &mut session.game_inline,
+        lights,
+        police: &mut session.police_init,
+        indicators: session.indicators.as_mut(),
+    };
+    let mut context = MissionProgramWorldContext::new(
+        &mut session.arena,
+        scene_ref,
+        &mut effects,
+        diagnostic,
+        GAME_INIT_PROGRAM_LOCALES,
+    )
+    .with_vehicle_sectors(&mut session.vehicle_sectors)
+    .with_freeride_traffic(
+        session.freeride_profile.as_ref(),
+        &session.freeride,
+        &mut session.load_save_progress.steal_cars,
+        &mut session.traffic_ratios,
+    );
+
+    let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+    step_actor_kind_pass(
+        world,
+        &mut context,
+        &actors,
+        ActorProgramKind::Entity,
+        dt_ms as i32,
+        &mut remaining_budget,
+        state,
+        report,
+    );
+    step_actor_kind_pass(
+        world,
+        &mut context,
+        &actors,
+        ActorProgramKind::Detector,
+        dt_ms as i32,
+        &mut remaining_budget,
+        state,
+        report,
+    );
+
+    // Step 4: Synchronize `C_game::ChangeActState` if any script toggled an
+    // actor's `ACTSTATE_*` word during this tick.
+    if session.game_inline.act_state_changed() {
+        if !session.actor_lists.active_actors.is_empty()
+            || !session.actor_lists.inactive_actors.is_empty()
+        {
+            if let Some(loader) = session.loader.as_ref() {
+                let mut act_backend = WorldActStateBackend {
+                    world: &loader.content.actors.world,
+                };
+                session.actor_lists.change_act_state(&mut act_backend);
+            }
+        }
+        session.game_inline.set_act_state_changed(false);
+    }
+
+    // Step 5: Snapshot observable telemetry into the report.
+    state.diagnostic_beeps = state.diagnostic_beeps.saturating_add(diagnostic.beeps);
+    report.total_isolated_actors = state.frontiers.len();
+    report.game_time_ms = game_time_ms;
+    report.staged_objectives = session.game_inline.objectives().len();
+    report.staged_subtitles = session.game_inline.subtitles().len();
+    report.staged_autosaves = session.game_inline.autosave_log().saves.len();
+    report.diagnostic_beeps = diagnostic.beeps;
+    report.budget_remaining = remaining_budget;
+
+    Ok(())
+}
+
+/// First-tick bootstrap of embedded entity and detector programs.
+///
+/// Programs already compiled into [`RuntimeStage::Ready`] (e.g., by
+/// `ActorsGameInit`'s `C_detector::GameInit` / `C_entity::GameInit`) are kept
+/// untouched; previously interrupted programs are recorded on the frontier;
+/// fresh source programs are compiled individually so one compile failure
+/// never aborts healthy siblings.
+fn bootstrap_actor_programs(
+    session: &mut MissionLoadSession,
+    state: &mut MissionScriptTickState,
+    report: &mut MissionScriptTickReport,
+    lights: crate::mission_effects::SessionLightGraph,
+    allow_fresh_detectors: bool,
+) -> Result<(), String> {
+    let loader = session
+        .loader
+        .as_mut()
+        .ok_or_else(|| "mission script bootstrap: mission loader unavailable".to_string())?;
+    let world = &mut loader.content.actors.world;
+    let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+
+    let mut effects = LiveScriptProgramEffects {
+        game: &mut session.game_inline,
+        lights,
+        police: &mut session.police_init,
+        indicators: session.indicators.as_mut(),
+    };
+
+    for kind in [ActorProgramKind::Entity, ActorProgramKind::Detector] {
+        let allow_fresh = match kind {
+            ActorProgramKind::Entity => true,
+            ActorProgramKind::Detector => allow_fresh_detectors,
+        };
+        for &actor in &actors {
+            if world.phase(actor) != Ok(ActorPhase::Ready) {
+                continue;
+            }
+            let has_kind = match kind {
+                ActorProgramKind::Entity => world.entity(actor).is_ok(),
+                ActorProgramKind::Detector => world.detector(actor).is_ok(),
+            };
+            if !has_kind {
+                continue;
+            }
+
+            let action = match actor_embedded_program(world, actor, kind) {
+                None => BootstrapAction::Skip,
+                Some(program) => match program.runtime() {
+                    Some(runtime) if runtime.stage == RuntimeStage::Ready => BootstrapAction::Skip,
+                    Some(_) => BootstrapAction::RecordExistingInterrupted,
+                    None if allow_fresh && program.fresh_init_admitted() => {
+                        BootstrapAction::CompileFresh
+                    }
+                    None => BootstrapAction::Skip,
+                },
+            };
+
+            match action {
+                BootstrapAction::Skip => {}
+                BootstrapAction::RecordExistingInterrupted => {
+                    let (stage, pc, opcode) = inspect_program_frontier(
+                        actor_embedded_program(world, actor, kind),
+                        RuntimeStage::CompileInterrupted,
+                    );
+                    if state.record_frontier(ScriptActorFrontier {
+                        actor,
+                        kind,
+                        stage,
+                        program_counter: pc,
+                        opcode,
+                        reason: "program runtime entered gameplay in non-Ready stage".into(),
+                    }) {
+                        report.newly_isolated_actors += 1;
+                    }
+                }
+                BootstrapAction::CompileFresh => {
+                    let lease_res = world.with_program_dispatch_lease(actor, kind, |_, program| {
+                        program.init_fresh_runtime(&mut effects)
+                    });
+                    match lease_res {
+                        Ok(Ok(_)) => {
+                            state.initialized_runtimes_in_gameplay = true;
+                            match kind {
+                                ActorProgramKind::Entity => {
+                                    report.entity_programs_initialized += 1;
+                                }
+                                ActorProgramKind::Detector => {
+                                    report.detector_programs_initialized += 1;
+                                }
+                            }
+                        }
+                        Ok(Err(runtime_err)) => {
+                            state.initialized_runtimes_in_gameplay = true;
+                            let (stage, pc, opcode) = inspect_program_frontier(
+                                actor_embedded_program(world, actor, kind),
+                                RuntimeStage::CompileInterrupted,
+                            );
+                            if state.record_frontier(ScriptActorFrontier {
+                                actor,
+                                kind,
+                                stage,
+                                program_counter: pc,
+                                opcode,
+                                reason: format!("compile frontier: {runtime_err:?}"),
+                            }) {
+                                report.newly_isolated_actors += 1;
+                            }
+                        }
+                        Err(world_err) => {
+                            if state.record_frontier(ScriptActorFrontier {
+                                actor,
+                                kind,
+                                stage: RuntimeStage::CompileInterrupted,
+                                program_counter: 0,
+                                opcode: None,
+                                reason: format!("compile lease frontier: {world_err:?}"),
+                            }) {
+                                report.newly_isolated_actors += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+enum BootstrapAction {
+    Skip,
+    RecordExistingInterrupted,
+    CompileFresh,
+}
+
+/// Step every healthy active actor of `kind` under a bounded per-tick and
+/// per-actor instruction budget, isolating any single actor that hits an
+/// unimplemented opcode or runtime error onto `state.frontiers`.
+fn step_actor_kind_pass(
+    world: &mut ActorWorld,
+    context: &mut MissionProgramWorldContext<
+        '_,
+        LiveScriptProgramEffects<'_>,
+        LiveMissionScriptDiagnostic,
+    >,
+    actors: &[ActorReferenceId],
+    kind: ActorProgramKind,
+    delta_ms: i32,
+    remaining_budget: &mut usize,
+    state: &mut MissionScriptTickState,
+    report: &mut MissionScriptTickReport,
+) {
+    for &actor in actors {
+        if *remaining_budget == 0 {
+            break;
+        }
+        if state.is_actor_paused(actor, kind) {
+            continue;
+        }
+        if world.phase(actor) != Ok(ActorPhase::Ready) {
+            continue;
+        }
+        let is_active = world
+            .state(actor)
+            .is_ok_and(|base| base.act_state() == ACTSTATE_ACTIVE);
+        if !is_active {
+            continue;
+        }
+        let has_kind = match kind {
+            ActorProgramKind::Entity => world.entity(actor).is_ok(),
+            ActorProgramKind::Detector => world.detector(actor).is_ok(),
+        };
+        if !has_kind {
+            continue;
+        }
+
+        // Only step programs currently in `RuntimeStage::Ready`. Uncompiled
+        // programs are skipped; already-interrupted programs are isolated.
+        let ready_to_step = match actor_embedded_program(world, actor, kind) {
+            Some(program) => match program.runtime() {
+                Some(runtime) if runtime.stage == RuntimeStage::Ready => true,
+                Some(_) => {
+                    let (stage, pc, opcode) =
+                        inspect_program_frontier(Some(program), RuntimeStage::ProcessInterrupted);
+                    if state.record_frontier(ScriptActorFrontier {
+                        actor,
+                        kind,
+                        stage,
+                        program_counter: pc,
+                        opcode,
+                        reason: "program runtime not in Ready stage".into(),
+                    }) {
+                        report.newly_isolated_actors += 1;
+                    }
+                    false
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !ready_to_step {
+            continue;
+        }
+
+        let actor_cap = (*remaining_budget).min(PER_ACTOR_SCRIPT_DISPATCH_BUDGET);
+        let Ok(mut actor_budget) = DispatchBudget::new(actor_cap) else {
+            break;
+        };
+
+        let step_result = world.with_program_dispatch_lease(actor, kind, |world, program| {
+            context.call_process(program, world, delta_ms, &mut actor_budget)
+        });
+        let spent = actor_cap.saturating_sub(actor_budget.remaining());
+        *remaining_budget = remaining_budget.saturating_sub(spent);
+
+        match step_result {
+            Ok(Ok(())) => match kind {
+                ActorProgramKind::Entity => {
+                    report.entity_programs_ticked += 1;
+                }
+                ActorProgramKind::Detector => {
+                    report.detector_programs_ticked += 1;
+                }
+            },
+            Ok(Err(runtime_err)) => {
+                let (stage, pc, opcode) = inspect_program_frontier(
+                    actor_embedded_program(world, actor, kind),
+                    RuntimeStage::ProcessInterrupted,
+                );
+                if state.record_frontier(ScriptActorFrontier {
+                    actor,
+                    kind,
+                    stage,
+                    program_counter: pc,
+                    opcode,
+                    reason: format!("{runtime_err:?}"),
+                }) {
+                    report.newly_isolated_actors += 1;
+                }
+            }
+            Err(world_err) => {
+                if state.record_frontier(ScriptActorFrontier {
+                    actor,
+                    kind,
+                    stage: RuntimeStage::ProcessInterrupted,
+                    program_counter: 0,
+                    opcode: None,
+                    reason: format!("dispatch lease error: {world_err:?}"),
+                }) {
+                    report.newly_isolated_actors += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Cleanly release all host-side mission script tick tracking and retire any
+/// retained actor/global program runtimes on `session` so
+/// [`MissionLoadSession::discard_terminal`] completes with zero leaks across
+/// all 44 [`super::MissionOwnedCounts`] fields.
+///
+/// Idempotent and safe whether invoked directly before `discard_terminal`,
+/// inside `release_gameplay_tick_host`, or after
+/// `discard_terminal_after_interrupted_init_host`.
+pub fn release_mission_script_tick_state(
+    session: &mut MissionLoadSession,
+    state: &mut MissionScriptTickState,
+) {
+    if session.discard.phase == MissionDiscardPhase::NotStarted {
+        let has_retained = session
+            .loader
+            .as_ref()
+            .is_some_and(|loader| loader.content.has_retained_program_runtime());
+        if has_retained {
+            let _ = session.discard_actor_program_runtimes_host();
+            let _ = session.discard_global_program_runtimes_host();
+        }
+    }
+    *state = MissionScriptTickState::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_camera_projection::GameCameraProjection;
+    use crate::game_housekeeping::StagedSubtitle;
+    use crate::host_scene_adapters::InspectionScreen;
+    use crate::indicators::{IndicatorsState, TimerClock};
+    use crate::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
+    use crate::mission_load_session::{GameplayInputState, MissionOwnedCounts};
+    use crate::mission_open_order::{OpenAttempt, OpenResult};
+    use crate::model_loading::{ModelArena, ModelError};
+    use crate::scene_ownership::SceneKey;
+    use crate::scene_projection::SceneRenderBackend;
+
+    struct ScriptTestFixture(std::path::PathBuf);
+
+    impl ScriptTestFixture {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lhr-mission-script-tick-{tag}-{}-{}",
+                std::process::id(),
+                crate::frame_lookup::incarnation()
+            ));
+            std::fs::create_dir_all(path.join("Models")).unwrap();
+            std::fs::create_dir_all(path.join("tables")).unwrap();
+            let fixture = Self(path);
+            fixture.write("tables/version.txt", b"en");
+            let mut language = vec![0u8; 56 + 256 * 2];
+            language[..4].copy_from_slice(b"Lang");
+            language[4..6].copy_from_slice(b"en");
+            fixture.write("tables/lang_en.def", &language);
+            fixture
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, bytes).unwrap();
+        }
+
+        fn write_mission(&self, mission: &str, world_4ds: &[u8], scene2_bin: &[u8]) {
+            self.write(&format!("missions/{mission}/scene.4ds"), world_4ds);
+            self.write(&format!("missions/{mission}/scene2.bin"), scene2_bin);
+        }
+    }
+
+    impl Drop for ScriptTestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct DummyDevice;
+
+    impl SceneRenderBackend for DummyDevice {
+        fn render_scene(
+            &mut self,
+            _arena: &ModelArena,
+            _scene: SceneKey,
+        ) -> Result<u32, ModelError> {
+            Ok(0)
+        }
+    }
+
+    impl LoadingScreenDevice for DummyDevice {
+        fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn present_loading_screen(&mut self, _frame: LoadingScreenFrame<'_>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn frame_prefix(kind: u8, parent: u16, name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![kind];
+        bytes.extend(parent.to_le_bytes());
+        for value in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0); // culling
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend(name);
+        bytes.push(0); // properties
+        bytes
+    }
+
+    fn dummy_frame(name: &[u8]) -> Vec<u8> {
+        let mut bytes = frame_prefix(6, 0, name);
+        bytes.extend([0u8; 24]);
+        bytes
+    }
+
+    fn four_ds(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(0u16.to_le_bytes()); // materials
+        bytes.extend(u16::try_from(frames.len()).unwrap().to_le_bytes());
+        for frame in frames {
+            bytes.extend(frame);
+        }
+        bytes.push(0); // LoadAnimCount
+        bytes
+    }
+
+    fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+        [
+            kind.to_le_bytes().as_slice(),
+            &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+            payload,
+        ]
+        .concat()
+    }
+
+    fn scene2(body: &[u8]) -> Vec<u8> {
+        chunk(0x4c53, &[chunk(1, &[5, 0, 1, 0]), body.to_vec()].concat())
+    }
+
+    fn object_chunk(kind: u32, name: &[u8], fields: &[u8]) -> Vec<u8> {
+        let mut zname = name.to_vec();
+        zname.push(0);
+        chunk(
+            0x4010,
+            &[
+                chunk(0x4011, &kind.to_le_bytes()),
+                chunk(0x10, &zname),
+                fields.to_vec(),
+            ]
+            .concat(),
+        )
+    }
+
+    fn program_record(name: &[u8], source: &[u8]) -> Vec<u8> {
+        chunk(
+            0xae51,
+            &[
+                vec![0u8],
+                (name.len() as u32).to_le_bytes().to_vec(),
+                name.to_vec(),
+                (source.len() as u32).to_le_bytes().to_vec(),
+                source.to_vec(),
+            ]
+            .concat(),
+        )
+    }
+
+    fn actor_record(name: &[u8], kind: u32, data: &[u8]) -> Vec<u8> {
+        let mut zname = name.to_vec();
+        zname.push(0);
+        chunk(
+            0xae21,
+            &[
+                chunk(0xae23, &zname),
+                chunk(0xae22, &kind.to_le_bytes()),
+                chunk(0xae24, data),
+            ]
+            .concat(),
+        )
+    }
+
+    fn entity_actor_chunks(frame_name: &[u8], program_name: &[u8], source: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(chunk(0x4000, &object_chunk(9, frame_name, &[])));
+        let prog = program_record(program_name, source);
+        let data = [
+            vec![6u8],
+            1u32.to_le_bytes().to_vec(),
+            0u32.to_le_bytes().to_vec(),
+            vec![0u8; 64],
+            vec![0u8],
+            prog[6..].to_vec(),
+        ]
+        .concat();
+        out.extend(chunk(0xae20, &actor_record(frame_name, 27, &data)));
+        out
+    }
+
+    fn detector_actor_chunk(frame_name: &[u8], program_name: &[u8], source: &[u8]) -> Vec<u8> {
+        let prog = program_record(program_name, source);
+        let data = [vec![0u8], 9u32.to_le_bytes().to_vec(), prog[6..].to_vec()].concat();
+        chunk(0xae20, &actor_record(frame_name, 5, &data))
+    }
+
+    fn open_test_mission(
+        fixture: &ScriptTestFixture,
+        mission: &str,
+    ) -> (MissionLoadSession, SceneKey) {
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                mission,
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut DummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        let cam = session
+            .driver
+            .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+            .unwrap();
+        session
+            .arena
+            .scene_set_active_camera(scene, Some(cam))
+            .unwrap();
+        session.arena.release(cam.frame()).unwrap();
+        (session, scene)
+    }
+
+    #[test]
+    fn synthetic_mission_script_tick_stages_effects_isolates_frontier_and_disposes_cleanly() {
+        let fixture = ScriptTestFixture::new("script-tick-isolation");
+        let mut body = Vec::new();
+        // Global `GameInitStart` runs once on first-tick bootstrap.
+        body.extend(chunk(
+            0xae50,
+            &program_record(
+                b"GameInitStart",
+                b"commandblock 1\ngame_nightmission 1\ncommandblock 0",
+            ),
+        ));
+        // Healthy entity program reads the advancing game clock across two ticks.
+        body.extend(entity_actor_chunks(
+            b"entity_a",
+            b"entity_a_prog",
+            b"commandblock 1\ndim_flt 2\ngetgametime 0\ncommandblock 0\ncommandblock 1\ngetgametime 1\ncommandblock 0",
+        ));
+        // Detector 1 (placed FIRST) reaches an unavailable using-object frontier
+        // (`detector_waitforuse`) during live gameplay and MUST be isolated
+        // without aborting healthy sibling detectors.
+        body.extend(detector_actor_chunk(
+            b"det_frontier",
+            b"det_frontier_prog",
+            b"detector_waitforuse 4, 0",
+        ));
+        // Detector 2 (placed AFTER the failing detector) stages MISE01-style
+        // autosave, music stream, subtitle 7200, objective 1960001, and reads
+        // the advancing clock on ticks 1 and 2.
+        body.extend(detector_actor_chunk(
+            b"det_healthy",
+            b"det_healthy_prog",
+            b"commandblock 1\ndim_flt 3\nstream_create 0,\"music\\theme.ogg\"\nstream_play 0\nautosavegame 5001,1\nsubtitle_add 7200\nmission_objectives 1960001\ngetgametime 1\ncommandblock 0\ncommandblock 1\ngetgametime 2\ncommandblock 0",
+        ));
+
+        fixture.write_mission(
+            "mise01",
+            &four_ds(&[dummy_frame(b"det_frontier"), dummy_frame(b"det_healthy")]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise01");
+        let mut script_state = MissionScriptTickState::new();
+
+        // Tick 1: bootstraps GameInitStart + entity + 2 detectors, advances
+        // clock to 16ms, isolates `det_frontier`, and executes healthy entity
+        // and `det_healthy` cleanly in the same tick.
+        let r1 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert!(r1.bootstrapped_this_tick);
+        assert!(r1.global_init_ran);
+        assert_eq!(r1.entity_programs_initialized, 1);
+        assert_eq!(r1.detector_programs_initialized, 2);
+        assert_eq!(r1.entity_programs_ticked, 1);
+        assert_eq!(r1.detector_programs_ticked, 1);
+        assert_eq!(r1.newly_isolated_actors, 1);
+        assert_eq!(r1.total_isolated_actors, 1);
+        assert_eq!(r1.game_time_ms, 16);
+        assert_eq!(r1.staged_objectives, 1);
+        assert_eq!(r1.staged_subtitles, 1);
+        assert_eq!(r1.staged_autosaves, 1);
+
+        assert!(session.game_state().night_mission());
+        assert_eq!(session.game_state().objectives(), &[1_960_001]);
+        assert_eq!(
+            session.game_state().subtitles(),
+            &[StagedSubtitle::Simple(7200)]
+        );
+        assert_eq!(session.game_state().autosave_log().saves.len(), 1);
+        assert_eq!(session.game_state().stream_shows().shows.len(), 1);
+        assert!(session.game_state().stream_shows().shows[0].playing);
+
+        assert_eq!(script_state.frontiers.len(), 1);
+        assert_eq!(script_state.frontiers[0].kind, ActorProgramKind::Detector);
+        assert_eq!(
+            script_state.frontiers[0].stage,
+            RuntimeStage::ProcessInterrupted
+        );
+        assert!(script_state.frontiers[0].as_detector_frontier().is_some());
+
+        // Tick 2: does not re-bootstrap, keeps `det_frontier` paused, advances
+        // clock to 32ms, and steps both healthy scripts to their second block.
+        let r2 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert!(!r2.bootstrapped_this_tick);
+        assert!(!r2.global_init_ran);
+        assert_eq!(r2.entity_programs_initialized, 0);
+        assert_eq!(r2.detector_programs_initialized, 0);
+        assert_eq!(r2.entity_programs_ticked, 1);
+        assert_eq!(r2.detector_programs_ticked, 1);
+        assert_eq!(r2.newly_isolated_actors, 0);
+        assert_eq!(r2.total_isolated_actors, 1);
+        assert_eq!(r2.game_time_ms, 32);
+
+        // Verify both healthy scripts observed real 16ms -> 32ms game clock.
+        let world = &session.loader().unwrap().content.actors.world;
+        let entity_actor = world
+            .owned_actor_references()
+            .find(|&a| world.entity(a).is_ok())
+            .unwrap();
+        let entity_floats = world
+            .entity(entity_actor)
+            .unwrap()
+            .program()
+            .unwrap()
+            .runtime()
+            .unwrap()
+            .fields
+            .floats
+            .as_deref()
+            .unwrap();
+        assert_eq!(entity_floats, &[16.0, 32.0]);
+
+        let healthy_detector = world
+            .owned_actor_references()
+            .find(|&a| {
+                world.detector(a).is_ok()
+                    && !script_state.is_actor_paused(a, ActorProgramKind::Detector)
+            })
+            .unwrap();
+        let det_floats = world
+            .detector(healthy_detector)
+            .unwrap()
+            .program()
+            .unwrap()
+            .runtime()
+            .unwrap()
+            .fields
+            .floats
+            .as_deref()
+            .unwrap();
+        assert_eq!(det_floats, &[0.0, 16.0, 32.0]);
+
+        // Release script tick state (retiring retained runtimes), then dispose
+        // terminally and verify 0 leaks across all 44 `MissionOwnedCounts`.
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn two_consecutive_mission_sessions_dispose_with_zero_leaks() {
+        let fixture = ScriptTestFixture::new("repeatable-lifecycle");
+
+        // Mission A (`mise01`): global init + entity + healthy detector + frontier detector.
+        let mut body_a = Vec::new();
+        body_a.extend(chunk(
+            0xae50,
+            &program_record(
+                b"GameInitStart",
+                b"commandblock 1\ngame_nightmission 1\ncommandblock 0",
+            ),
+        ));
+        body_a.extend(entity_actor_chunks(
+            b"entity_a",
+            b"entity_a_prog",
+            b"commandblock 1\ndim_flt 1\ngetgametime 0\ncommandblock 0",
+        ));
+        body_a.extend(detector_actor_chunk(
+            b"det_a_frontier",
+            b"det_a_frontier_prog",
+            b"detector_waitforuse 4, 0",
+        ));
+        body_a.extend(detector_actor_chunk(
+            b"det_a_intro",
+            b"det_a_intro_prog",
+            b"commandblock 1\nautosavegame 5001,1\nsubtitle_add 7200\nmission_objectives 1960001\ncommandblock 0",
+        ));
+        fixture.write_mission(
+            "mise01",
+            &four_ds(&[dummy_frame(b"det_a_frontier"), dummy_frame(b"det_a_intro")]),
+            &scene2(&body_a),
+        );
+
+        // Mission B (`mise02`): distinct objective & subtitle on the same Installation.
+        let mut body_b = Vec::new();
+        body_b.extend(chunk(
+            0xae50,
+            &program_record(
+                b"GameInitStart",
+                b"commandblock 1\nnoanimpreload\ncommandblock 0",
+            ),
+        ));
+        body_b.extend(detector_actor_chunk(
+            b"det_b_intro",
+            b"det_b_intro_prog",
+            b"commandblock 1\nsubtitle_add 7201\nmission_objectives 1960002\ncommandblock 0",
+        ));
+        fixture.write_mission(
+            "mise02",
+            &four_ds(&[dummy_frame(b"det_b_intro")]),
+            &scene2(&body_b),
+        );
+
+        // --- Mission A lifecycle ---
+        let (mut session_a, _scene_a) = open_test_mission(&fixture, "mise01");
+        let mut last_report_a = MissionScriptTickReport::default();
+        for _ in 0..2 {
+            let tick = session_a
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            last_report_a = tick.mission_scripts;
+        }
+        assert!(session_a.game_state().night_mission());
+        assert_eq!(session_a.game_state().objectives(), &[1_960_001]);
+        assert!(session_a
+            .game_state()
+            .subtitles()
+            .contains(&StagedSubtitle::Simple(7200)));
+        assert_eq!(session_a.game_state().get_game_time(), 32);
+        assert_eq!(
+            session_a.gameplay_tick_state().mission_scripts.tick_count,
+            2
+        );
+        assert_eq!(last_report_a.total_isolated_actors, 1);
+
+        session_a.release_gameplay_tick_host().unwrap();
+        // Second release call on a fresh state is strictly idempotent.
+        let mut empty_state = MissionScriptTickState::new();
+        release_mission_script_tick_state(&mut session_a, &mut empty_state);
+        session_a.discard_terminal().unwrap();
+        assert_eq!(
+            session_a.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        // Terminal guard refuses further script ticks after disposal.
+        assert!(tick_mission_scripts_in_gameplay(&mut session_a, &mut empty_state, 16).is_err());
+        drop(session_a);
+
+        // --- Mission B lifecycle immediately on the same Installation ---
+        let (mut session_b, _scene_b) = open_test_mission(&fixture, "mise02");
+        session_b.game_inline.set_anim_preload(true);
+        let mut last_report_b = MissionScriptTickReport::default();
+        for _ in 0..2 {
+            let tick = session_b
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            last_report_b = tick.mission_scripts;
+        }
+        assert!(!session_b.game_state().night_mission());
+        assert!(!session_b.game_state().anim_preload());
+        assert_eq!(session_b.game_state().objectives(), &[1_960_002]);
+        assert!(session_b
+            .game_state()
+            .subtitles()
+            .contains(&StagedSubtitle::Simple(7201)));
+        assert!(!session_b.game_state().objectives().contains(&1_960_001));
+        assert_eq!(session_b.game_state().get_game_time(), 32);
+        assert_eq!(
+            session_b.gameplay_tick_state().mission_scripts.tick_count,
+            2
+        );
+        assert_eq!(last_report_b.total_isolated_actors, 0);
+
+        session_b.release_gameplay_tick_host().unwrap();
+        session_b.discard_terminal().unwrap();
+        assert_eq!(
+            session_b.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+}
