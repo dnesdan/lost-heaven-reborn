@@ -451,15 +451,19 @@ impl TrackResourcesOwner {
         self.smoke_trails = [None; MAX_SMOKE_TRAILS];
         if anim_preload {
             if let Some(model) = host.open_model(SMOKE_TRAIL_MODEL)? {
-                if let Some(vis) = host.model_first_visual_child(model) {
-                    for slot in &mut self.smoke_trails {
-                        if let Some(obj) = host.create_visual_object_duplicate(vis)? {
-                            host.set_frame_on(obj, false);
-                            *slot = Some(SmokeTrailSlot::init_and_game_init(obj));
+                let outcome = (|| -> Result<(), H::Error> {
+                    if let Some(vis) = host.model_first_visual_child(model) {
+                        for slot in &mut self.smoke_trails {
+                            if let Some(obj) = host.create_visual_object_duplicate(vis)? {
+                                host.set_frame_on(obj, false);
+                                *slot = Some(SmokeTrailSlot::init_and_game_init(obj));
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })();
                 host.release_frame(model);
+                outcome?;
             }
         }
         host.show_progress(PROGRESS_SMOKE_TRAILS)?;
@@ -469,14 +473,18 @@ impl TrackResourcesOwner {
         self.cartridges.fill(None);
         if anim_preload {
             if let Some(model) = host.open_model(CARTRIDGE_MODEL)? {
-                if let Some(line) = host.find_child_frame(model, CARTRIDGE_CHILD_NAME) {
-                    for slot in &mut self.cartridges {
-                        if let Some(obj) = host.create_visual_object_duplicate(line)? {
-                            *slot = Some(CartridgeSlot::init_and_game_init(obj));
+                let outcome = (|| -> Result<(), H::Error> {
+                    if let Some(line) = host.find_child_frame(model, CARTRIDGE_CHILD_NAME) {
+                        for slot in &mut self.cartridges {
+                            if let Some(obj) = host.create_visual_object_duplicate(line)? {
+                                *slot = Some(CartridgeSlot::init_and_game_init(obj));
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })();
                 host.release_frame(model);
+                outcome?;
             }
         }
 
@@ -485,14 +493,18 @@ impl TrackResourcesOwner {
         self.shotgun_shells = [None; MAX_SHOTGUN_SHELLS];
         if anim_preload {
             if let Some(model) = host.open_model(SHOTGUN_SHELL_MODEL)? {
-                if let Some(line) = host.find_child_frame(model, CARTRIDGE_CHILD_NAME) {
-                    for slot in &mut self.shotgun_shells {
-                        if let Some(obj) = host.create_visual_object_duplicate(line)? {
-                            *slot = Some(CartridgeSlot::init_and_game_init(obj));
+                let outcome = (|| -> Result<(), H::Error> {
+                    if let Some(line) = host.find_child_frame(model, CARTRIDGE_CHILD_NAME) {
+                        for slot in &mut self.shotgun_shells {
+                            if let Some(obj) = host.create_visual_object_duplicate(line)? {
+                                *slot = Some(CartridgeSlot::init_and_game_init(obj));
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })();
                 host.release_frame(model);
+                outcome?;
             }
         }
         host.show_progress(PROGRESS_CARTRIDGES)?;
@@ -501,14 +513,18 @@ impl TrackResourcesOwner {
         self.hole_models.clear();
         for model_name in HOLE_MODEL_NAMES {
             if let Some(model) = host.open_model(model_name)? {
-                if let Some(rect) = host.find_child_frame(model, HOLE_CHILD_NAME) {
-                    if let Some(obj) = host.create_visual_object_duplicate(rect)? {
-                        host.set_frame_name(obj, HOLE_OBJECT_NAME);
-                        host.unlink_frame(obj);
-                        self.hole_models.push(obj);
+                let outcome = (|| -> Result<(), H::Error> {
+                    if let Some(rect) = host.find_child_frame(model, HOLE_CHILD_NAME) {
+                        if let Some(obj) = host.create_visual_object_duplicate(rect)? {
+                            host.set_frame_name(obj, HOLE_OBJECT_NAME);
+                            host.unlink_frame(obj);
+                            self.hole_models.push(obj);
+                        }
                     }
-                }
+                    Ok(())
+                })();
                 host.release_frame(model);
+                outcome?;
             }
         }
 
@@ -1051,5 +1067,114 @@ mod tests {
         cart.set_shotgun_shell(true);
         assert!(cart.shotgun_shell);
         assert_eq!(cart.bounce, 0.2);
+    }
+
+    #[test]
+    fn intern_load_releases_prototype_model_when_duplicate_fails() {
+        struct FailDuplicateHost {
+            inner: MockTrackHost,
+        }
+        impl TrackResourcesHost for FailDuplicateHost {
+            type Error = &'static str;
+            fn show_progress(&mut self, p: f32) -> Result<(), Self::Error> {
+                self.inner.show_progress(p).map_err(|_| "progress")
+            }
+            fn create_texture(
+                &mut self,
+                s: TrackTextureSpec,
+            ) -> Result<Option<TrackTextureHandle>, Self::Error> {
+                self.inner.create_texture(s).map_err(|_| "tex")
+            }
+            fn release_texture(&mut self, t: TrackTextureHandle) {
+                self.inner.release_texture(t);
+            }
+            fn create_projector(
+                &mut self,
+                m: u32,
+                o: bool,
+                on: bool,
+            ) -> Result<Option<TrackFrameHandle>, Self::Error> {
+                self.inner.create_projector(m, o, on).map_err(|_| "proj")
+            }
+            fn erase_projector_collision(&mut self, i: usize) {
+                self.inner.erase_projector_collision(i);
+            }
+            fn open_model(&mut self, f: &str) -> Result<Option<TrackFrameHandle>, Self::Error> {
+                self.inner.open_model(f).map_err(|_| "model")
+            }
+            fn model_first_visual_child(&self, m: TrackFrameHandle) -> Option<TrackFrameHandle> {
+                self.inner.model_first_visual_child(m)
+            }
+            fn find_child_frame(&self, m: TrackFrameHandle, c: &str) -> Option<TrackFrameHandle> {
+                self.inner.find_child_frame(m, c)
+            }
+            fn create_visual_object_duplicate(
+                &mut self,
+                _s: TrackFrameHandle,
+            ) -> Result<Option<TrackFrameHandle>, Self::Error> {
+                Err("injected duplicate failure")
+            }
+            fn create_visual_object(&mut self) -> Result<Option<TrackFrameHandle>, Self::Error> {
+                self.inner.create_visual_object().map_err(|_| "vis")
+            }
+            fn set_frame_name(&mut self, f: TrackFrameHandle, n: &str) {
+                self.inner.set_frame_name(f, n);
+            }
+            fn set_frame_on(&mut self, f: TrackFrameHandle, on: bool) {
+                self.inner.set_frame_on(f, on);
+            }
+            fn unlink_frame(&mut self, f: TrackFrameHandle) {
+                self.inner.unlink_frame(f);
+            }
+            fn debustize_and_no_shadow(&mut self, f: TrackFrameHandle) {
+                self.inner.debustize_and_no_shadow(f);
+            }
+            fn release_frame(&mut self, f: TrackFrameHandle) {
+                self.inner.release_frame(f);
+            }
+            fn create_sound(&mut self) -> Result<Option<TrackSoundHandle>, Self::Error> {
+                self.inner.create_sound().map_err(|_| "snd")
+            }
+            fn construct_sound(&mut self, s: TrackSoundHandle, id: u32, l: bool, on: bool) {
+                self.inner.construct_sound(s, id, l, on);
+            }
+            fn set_sound_on(&mut self, s: TrackSoundHandle, on: bool) {
+                self.inner.set_sound_on(s, on);
+            }
+            fn release_sound(&mut self, s: TrackSoundHandle) {
+                self.inner.release_sound(s);
+            }
+            fn create_shoot_light(
+                &mut self,
+                t: u32,
+                d: [f32; 3],
+                p: f32,
+                m: u32,
+                on: bool,
+            ) -> Result<Option<TrackLightHandle>, Self::Error> {
+                self.inner
+                    .create_shoot_light(t, d, p, m, on)
+                    .map_err(|_| "light")
+            }
+            fn unlink_and_turn_off_light(&mut self, l: TrackLightHandle) {
+                self.inner.unlink_and_turn_off_light(l);
+            }
+            fn release_light(&mut self, l: TrackLightHandle) {
+                self.inner.release_light(l);
+            }
+        }
+        let mut owner = TrackResourcesOwner::new();
+        let mut host = FailDuplicateHost {
+            inner: MockTrackHost::default(),
+        };
+        assert_eq!(
+            owner.intern_load(&mut host, true, true),
+            Err("injected duplicate failure")
+        );
+        // Force teardown of everything stored before the failure: the temporary
+        // prototype model must already have been released, leaving 0 live handles.
+        owner.intern_loaded = true;
+        owner.done_intern_release(&mut host);
+        assert_eq!(host.inner.total_live(), 0);
     }
 }

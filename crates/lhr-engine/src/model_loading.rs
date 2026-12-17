@@ -75,6 +75,10 @@ pub struct LoadedFrame {
     /// A visual LoadImage/derived Duplicate entered resource admission. Native
     /// visual destruction still runs if that call returns before publication.
     pub(crate) visual_admission_attempted: bool,
+    /// Standalone `CreateVisual(I3D_VISUAL_OBJECT)` frame created directly
+    /// through [`ModelArena::create_visual_object`]; its native `I3D_object`
+    /// destructor runs with a null mesh pointer before entering `~I3D_frame`.
+    pub(crate) standalone_visual_object: bool,
     /// Per-glow retained material objects. `Some` also records an empty or
     /// interrupted material admission so Close can release its exact prefix.
     pub(crate) lensflare_materials: Option<Vec<crate::visual_resources::MaterialKey>>,
@@ -760,6 +764,7 @@ impl ModelArena {
             billboard: None,
             morph: None,
             visual_admission_attempted: false,
+            standalone_visual_object: false,
             lensflare_materials: None,
             lensflare_release_cursor: 0,
             projector: None,
@@ -2456,6 +2461,13 @@ impl ModelArena {
             // before ObjectResources publication. Its native visual destructor
             // still runs with null resource fields and then enters frame base.
             self.graph.check_destruction_with_owned_visual(key)?;
+        } else if self.state(key)?.kind == FrameKind::Mesh
+            && self.frame(key)?.standalone_visual_object
+        {
+            // A standalone `CreateVisual(I3D_VISUAL_OBJECT)` frame owns
+            // `I3D_object`'s destructor, which tolerates a null mesh and
+            // chains into `~I3D_frame`.
+            self.graph.check_destruction_with_owned_visual(key)?;
         } else if self.state(key)?.kind == FrameKind::Lensflare {
             let (record, _) = self.lensflare_source(key)?;
             if let Some(materials) = &self.frame(key)?.lensflare_materials {
@@ -3743,6 +3755,7 @@ impl ModelArena {
         self.frames[i].dummy_bounds = None;
         self.frames[i].source = None;
         self.frames[i].emitor = None;
+        self.frames[i].standalone_visual_object = false;
         self.frames[i].user_data = crate::actor_frames::FrameUserData::Null;
         self.callbacks.remove_slot(key);
         self.sectors.retain(|sector| sector.key.frame() != key);

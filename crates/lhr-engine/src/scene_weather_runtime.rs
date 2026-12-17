@@ -55,6 +55,48 @@ impl SceneResources {
         ))
     }
 
+    /// Borrow a live scene's weather word array mutably after validating scene
+    /// construction, arena identity, and disposal invariants, so `OsefujPocasi`
+    /// (`SceneWeatherWordBackend`) writes directly into the live `Scene`.
+    pub(crate) fn with_scene_weather_words_mut<R>(
+        &mut self,
+        arena: &ModelArena,
+        scene: SceneKey,
+        f: impl FnOnce(&mut [u32; SCENE_WORDS]) -> R,
+    ) -> Result<R, SceneResourceError> {
+        let entry = self
+            .constructions
+            .iter_mut()
+            .find(|entry| entry.scene == scene)
+            .ok_or(SceneResourceError::UnknownConstruction(scene))?;
+        if entry.arena_identity != arena.lookup_reference(scene.root()) {
+            return Err(SceneResourceError::UnsupportedDomain("foreign arena"));
+        }
+        arena.scene(scene)?;
+        if entry.destroyed || entry.close_complete {
+            return Err(SceneResourceError::AlreadyDestroyed(scene));
+        }
+        if entry.phase != SceneConstructionPhase::Complete {
+            return Err(SceneResourceError::IncompleteConstruction(scene));
+        }
+        if entry.weather_setup_interrupted {
+            return Err(SceneResourceError::UnsupportedDomain(
+                "mission weather reset interrupted",
+            ));
+        }
+        if entry.sector_cursor != 0
+            || entry.listener_released
+            || entry.count_released
+            || entry.driver_registry_removed
+        {
+            return Err(SceneResourceError::UnsupportedDomain(
+                "scene destruction already entered",
+            ));
+        }
+        arena.check_owner_available(scene.into())?;
+        Ok(f(&mut entry.words))
+    }
+
     /// Reset the existing weather record, then execute SetWeatherSystemParam(ON, 0).
     /// No constructor, shared texture creation, reference change or particle
     /// allocation is repeated. The caller supplies the normal PC24 scope.

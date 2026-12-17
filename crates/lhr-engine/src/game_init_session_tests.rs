@@ -2265,9 +2265,9 @@ fn a_later_init_stop_after_actors_game_init_still_disposes_to_zero_owners() {
     let (mut session, detectors, _) = session_with_detectors(&fixture, 3);
     assert_eq!(session.execute(InitStep::ActorsGameInit), Ok(()));
     assert!(session.actors_game_init().unwrap().completed);
-    // The next step has no owner: Init stops with compiled detector
-    // runtimes retained.
-    assert!(session.execute(InitStep::ActorLists).is_err());
+    // ActorLists now executes and populates the typed actor lists; compiled
+    // detector runtimes stay retained until host disposal releases them.
+    assert_eq!(session.execute(InitStep::ActorLists), Ok(()));
     assert_eq!(
         session.discard_terminal(),
         Err(crate::mission_load_session::MissionDiscardCallError::ProgramRuntimeRetained)

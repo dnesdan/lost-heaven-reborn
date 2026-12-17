@@ -60,6 +60,15 @@ impl I3dProjectorState {
     }
 }
 impl ModelArena {
+    /// Construct a standalone `I3D_VISUAL_OBJECT` frame (`I3D_driver::CreateVisual(I3D_VISUAL_OBJECT)`).
+    /// No mesh resource is attached until `Duplicate` or mesh load; its native
+    /// `I3D_object` destructor handles a null mesh before entering `~I3D_frame`.
+    pub fn create_visual_object(&mut self) -> Result<FrameKey, ModelError> {
+        let key = self.insert(I3dFrameState::mesh(), None, Vec::new(), Vec::new(), None)?;
+        let index = self.frame_index(key)?;
+        self.frames[index].standalone_visual_object = true;
+        Ok(key)
+    }
     /// Construct an actual CPU-owned projector frame; no graphics allocations
     /// are created by the original constructor either.
     pub fn create_projector(&mut self) -> Result<FrameKey, ModelError> {

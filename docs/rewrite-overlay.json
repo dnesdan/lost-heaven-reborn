@@ -18499,6 +18499,87 @@
       "symbol": "lhr_engine::debris::DebrisState::clear",
       "tier": "contract",
       "evidence": "Ported from mafia-re c894500 game/vehicles/VE_Debris.cpp (GAME 0x564920): unlinks and releases all live debris frames and clears debris/flash pools. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a4d20",
+      "va": "0x5a4d20",
+      "name": "C_game::DoneIntern",
+      "symbol": "lhr_engine::game_track_resources::TrackResourcesOwner::done_intern_release",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/game.cpp:1447-1592 (GAME 0x5a4d20) and wired via MissionLoadSession::release_init_tail_part2_host (session_init_tail_part2.rs): releases track textures, projectors, scratches, smoke trails, cartridges, shotgun shells, bullet holes, delayed sounds, shoot lights, sheet, and money frames in exact reverse order with atomic error-recovery. Verified on real MISE01 and Freeride with zero leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x0011f0",
+      "va": "0x4011f0",
+      "name": "C_cache_base_block::Close",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::release_base_blocks_host",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/m_cache.cpp:55 (GAME 0x4011f0) in session_base_blocks_stream.rs alongside CityBaseCache::close (city_base_cache.rs:190): unlinks and releases all streamed cache.bin base-block model frames in ModelArena with zero-leak error retention, while CityBaseCache::close resets cache metadata. Verified on real MISE01 (1184 models) and Freeride (1194 models). Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x0020b0",
+      "va": "0x4020b0",
+      "name": "C_cache_base_block::Tick",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::tick_base_blocks_in_session",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/m_cache.cpp:290 (GAME 0x4020b0) in session_base_blocks_stream.rs: streams cache.bin base blocks around focus_pos with 1.15x deactivation hysteresis and 0rek23.i3d->0rek17.i3d rewrite. Disclosed host-streaming scope: omits the 100ms tick throttle, >100m FinishTimeTransparentObjects, GAMEF_FAR_BLOCKS, and per-tick unused-instance pool trim. Verified on real MISE01 and Freeride. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x0025d0",
+      "va": "0x4025d0",
+      "name": "C_cache_base_block::ActivateBlock",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::tick_base_blocks_in_session_bounded",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/m_cache.cpp:342 (GAME 0x4025d0) in session_base_blocks_stream.rs: nearest-first block activation opening cached 4DS models, linking to primary sector, applying position/quaternion/scale/secondary visual scale, and updating transforms. Disclosed host-streaming scope: opens fresh per-block models instead of ShowModel/HideModel pooling and omits block-frame SetOn/SetFrameSector toggling. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x002a50",
+      "va": "0x402a50",
+      "name": "C_cache_base_block::DeactivateBlock",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::release_streamed_frame_list",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/m_cache.cpp:387 (GAME 0x402a50) in session_base_blocks_stream.rs: unlinks and releases a deactivated block's streamed frames in reverse order (host direct-release analogue of native HideModel/SetOn(false) deactivation). Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x099280",
+      "va": "0x499280",
+      "name": "C_rmorf::C_rmorf",
+      "symbol": "lhr_engine::rmorf::RmorfState::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/C_rmorf.cpp:156 (GAME 0x499280) in rmorf.rs: initializes empty rmorf animation list. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x099330",
+      "va": "0x499330",
+      "name": "C_rmorf::Mission_Start",
+      "symbol": "lhr_engine::rmorf::RmorfState::mission_start",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/C_rmorf.cpp:172 (GAME 0x499330) and wired in session_init_tail_part2.rs (InitStep::RmorfAndDriverRestore): parses missions/<mission>/rmorf.bin and resolves target morph visuals in the live scene. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x099560",
+      "va": "0x499560",
+      "name": "C_rmorf::Mission_Done",
+      "symbol": "lhr_engine::rmorf::RmorfState::mission_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/C_rmorf.cpp:217 (GAME 0x499560) and wired in release_init_tail_part2_host: clears all live rmorf entries on mission teardown. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x0995b0",
+      "va": "0x4995b0",
+      "name": "C_rmorf::Tick",
+      "symbol": "lhr_engine::rmorf::RmorfState::tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/mission/C_rmorf.cpp:228 (GAME 0x4995b0) in rmorf.rs: advances rmorf cycle/bounce/once morph weights and applies them to bound scene visuals. Contract tier: no differential run."
     }
   ],
   "vm": {

@@ -52,6 +52,12 @@ impl ActorWorld {
             .traffic
             .as_ref()
     }
+    pub(crate) fn traffic_generator_mut(
+        &mut self,
+        actor: ActorReferenceId,
+    ) -> Result<&mut TrafficGeneratorState, ActorWorldError> {
+        self.traffic_mut(actor)
+    }
     fn traffic_mut(
         &mut self,
         actor: ActorReferenceId,

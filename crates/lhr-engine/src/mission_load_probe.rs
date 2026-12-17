@@ -1081,11 +1081,28 @@ fn runtime_release_line(
     }
 }
 
+fn capture_post_init_frame(
+    session: &mut MissionLoadSession,
+    target: [u32; 2],
+    sequence: &mut lhr_engine::scene_render::SceneSnapshotSequence,
+    path: &Path,
+) -> Result<(usize, usize), String> {
+    let stream = session
+        .stream_base_blocks_around_player(160.0, Some(24))
+        .map_err(|error| format!("post-Init base-blocks streaming: {error}"))?;
+    let snapshot = session
+        .snapshot_loaded_scene(target, sequence)
+        .map_err(|error| format!("post-Init scene snapshot: {error}"))?;
+    capture_retained_mission_frame(&snapshot, path)?;
+    Ok((stream.blocks_activated, stream.models_spawned))
+}
+
 pub(super) fn run_freeride_start(
     root: &Path,
     model_directories: &[String],
     selection: Option<lhr_engine::game_loadsave_lifecycle::FreerideState>,
     presentation: FreerideProbePresentation<'_>,
+    post_init_capture: Option<&Path>,
 ) -> Result<(), String> {
     use lhr_engine::mission_load_session::{FreerideAttempt, FreerideRequest, FREERIDE_MISSION};
     validate_inputs(FREERIDE_MISSION, model_directories)?;
@@ -1182,10 +1199,10 @@ pub(super) fn run_freeride_start(
     };
     let mut init_scene_presents = 0;
     let mut init_loading_presents = 0;
+    let mut sequence = lhr_engine::scene_render::SceneSnapshotSequence::default();
     let result = if matches!(presentation, FreerideProbePresentation::Headless) {
         session.start_freeride(&mut attempt, request, &mut screen, &mut render)
     } else {
-        let mut sequence = lhr_engine::scene_render::SceneSnapshotSequence::default();
         let mut present = |frame: PresentedFrame<'_>| match presentation {
             FreerideProbePresentation::Window { host, .. } => {
                 let is_scene = matches!(&frame, PresentedFrame::Scene(_));
@@ -1221,6 +1238,20 @@ pub(super) fn run_freeride_start(
                 present: &mut present,
             },
         )
+    };
+    let post_init_result = if let Some(path) = post_init_capture {
+        if attempt.init().last() == Some(lhr_engine::game_init_order::InitStep::MarkInitialized) {
+            Some(capture_post_init_frame(
+                &mut session,
+                PROBE_RENDER_SIZE,
+                &mut sequence,
+                path,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let mut report = String::new();
     writeln!(report, "Indicator texture/font prefix executed; native ResetValues and live HUD device not established.").unwrap();
@@ -1288,6 +1319,17 @@ pub(super) fn run_freeride_start(
         attempt.init().last()
     )
     .unwrap();
+    if let (Some(path), Some(outcome)) = (post_init_capture, &post_init_result) {
+        match outcome {
+            Ok((blocks, models)) => writeln!(
+                report,
+                "Post-Init GPU readback (streamed {blocks} base blocks, {models} models) written to {}",
+                path.display()
+            )
+            .unwrap(),
+            Err(error) => writeln!(report, "Post-Init GPU readback stopped: {error}").unwrap(),
+        }
+    }
     append_init_asset_report(&mut report, &session, FREERIDE_MISSION);
     if let Some(loader) = session.loader() {
         for (index, program) in loader.content.programs().iter().enumerate() {
@@ -1368,6 +1410,7 @@ pub fn run(
     mission: &str,
     model_directories: &[String],
     capture: Option<&Path>,
+    post_init_capture: Option<&Path>,
     refuse_loading_present: Option<usize>,
     window: Option<(
         &crate::freeride_window::FreerideWindow,
@@ -1528,6 +1571,21 @@ pub fn run(
     } else {
         session.start_new_game_mission(&mut new_mission, request, &mut screen, &mut render)
     };
+    let post_init_result = if let Some(path) = post_init_capture {
+        if new_mission.init().last() == Some(lhr_engine::game_init_order::InitStep::MarkInitialized)
+        {
+            Some(capture_post_init_frame(
+                &mut session,
+                PROBE_RENDER_SIZE,
+                &mut sequence,
+                path,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // The source-loading gate for every later diagnostic: Open returned
     // Opened, independent of where the post-Open composition stopped.
     let load: Result<(), ()> = match new_mission.open_result() {
@@ -1540,6 +1598,17 @@ pub fn run(
     // an output failure must not short-circuit ownership cleanup.
     let mut report = String::new();
     writeln!(report, "Mission load probe: {mission}").unwrap();
+    if let (Some(path), Some(outcome)) = (post_init_capture, &post_init_result) {
+        match outcome {
+            Ok((blocks, models)) => writeln!(
+                report,
+                "Post-Init GPU readback (streamed {blocks} base blocks, {models} models) written to {}",
+                path.display()
+            )
+            .unwrap(),
+            Err(error) => writeln!(report, "Post-Init GPU readback stopped: {error}").unwrap(),
+        }
+    }
     writeln!(
         report,
         "World input: {world_input}; scene2 input: {scene2_path}"

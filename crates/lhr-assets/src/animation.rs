@@ -195,9 +195,13 @@ fn sample_vector_channel(
     let admit = |value: [f32; 3]| -> Result<[f32; 3]> {
         if value.iter().any(|component| {
             let magnitude = component.abs();
+            // Real PC Mafia `.5ds` character animations carry 3ds Max export
+            // residuals down to ~1e-9; admitting normal magnitudes down to
+            // 1e-12 keeps every interpolation step well above `f32::MIN_POSITIVE`
+            // (~1.175e-38) while still rejecting extreme/subnormal inputs (1e-20).
             !component.is_finite()
                 || magnitude > 1_000_000.0
-                || (magnitude != 0.0 && magnitude < f32::from_bits(897988541))
+                || (magnitude != 0.0 && magnitude < 1e-12_f32)
         }) {
             return Err(Error(format!(
                 "5DS {channel} outside supported numeric domain"
@@ -429,7 +433,7 @@ fn parse_tracks(data: &[u8], selected: Option<usize>) -> Result<AnimationSet> {
                     let magnitude = component.abs();
                     if !component.is_finite()
                         || magnitude > 1_000_000.0
-                        || (magnitude != 0.0 && magnitude < f32::from_bits(897988541))
+                        || (magnitude != 0.0 && magnitude < 1e-12_f32)
                     {
                         return Err(Error(
                             "5DS position outside supported numeric domain".into(),
@@ -1338,6 +1342,23 @@ mod tests {
             assert_eq!(sample(&times, &values, 0).unwrap(), [1.0, 2.0, 3.0]);
             assert_eq!(sample(&times, &values, 280).unwrap(), [3.0, 4.0, 5.0]);
             assert_eq!(sample(&times, &values, 600).unwrap(), [5.0, 6.0, 7.0]);
+        }
+    }
+
+    #[test]
+    fn sample_position_and_scale_admit_export_residuals_and_reject_extreme_subnormals() {
+        for sample in [sample_position_keys, sample_scale_keys] {
+            let times = [0u16, 10];
+            assert!(sample(&times, &[[1e-9, -1e-12, 0.0], [1e-8, 0.0, 1e-12]], 200).is_ok());
+            assert!(sample(&times, &[[1e-20, 0.0, 0.0], [2e-20, 0.0, 0.0]], 200).is_err());
+            assert!(
+                sample(
+                    &times,
+                    &[[f32::from_bits(1), 0.0, 0.0], [0.0, 0.0, 0.0]],
+                    200
+                )
+                .is_err()
+            );
         }
     }
 }

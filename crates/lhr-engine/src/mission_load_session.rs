@@ -145,6 +145,9 @@ pub enum MissionDiscardPhase {
     TrafficGeneratorRelease,
     PumperRelease,
     BridgeRelease,
+    InitTailPart1Release,
+    InitTailPart2Release,
+    BaseBlocksRelease,
     TrafficCarRelease,
     CarRelease,
     HumanPlayerEntityRelease,
@@ -352,6 +355,12 @@ pub enum MissionDiscardCause {
     HumanPlayerEntityRelease(String),
     /// The host release of `C_railway::GameInit` state stopped.
     RailwayRelease(String),
+    /// The host release of `Init` tail part 1 (debris, semaphores, sledovacka, inter-city) stopped.
+    InitTailPart1Release(String),
+    /// The host release of `Init` tail part 2 (`TrackResources`, `rmorf`, `time_transparent`) stopped.
+    InitTailPart2Release(String),
+    /// The host release of streamed `cache.bin` base-block models stopped.
+    BaseBlocksRelease(String),
 }
 
 #[derive(Debug)]
@@ -730,6 +739,21 @@ pub struct MissionLoadSession {
     traffic_car_statics: crate::traffic_car_actor::TrafficCarStatics,
     /// `C_railway` process globals (`ranims`, `rail_glass`, `sirens`, etc.).
     railway_globals: crate::railway_actor::RailwayGlobalState,
+    /// `C_game::Init` tail owners (Steps 22–31: ActorLists..MarkInitialized).
+    actor_lists: crate::game_actor_lists::GameActorLists,
+    inter_city: crate::game_inter_city::InterCityState,
+    traffic_timer: crate::game_inter_city::TrafficTimer,
+    fires: crate::game_inter_city::FiresState,
+    weather_apply: crate::game_weather_apply::WeatherApplyState,
+    camera_runtime: crate::game_camera_runtime::GameCameraRuntime,
+    sledovacka: crate::sledovacka::SledovackaState,
+    debris: crate::debris::DebrisState,
+    mission_systems: crate::game_mission_systems::MissionSystemsState,
+    track_resources: crate::game_track_resources::TrackResourcesOwner,
+    rmorf: crate::rmorf::RmorfState,
+    time_transparent: crate::cheat_detector::TimeTransparentObjects,
+    /// Streamed `cache.bin` block model frames currently linked into the scene.
+    base_cache_streamed_frames: Vec<(usize, Vec<crate::frame_transform::FrameKey>)>,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
     /// statics `t_horn`, `try_do_rici`, `taxi_timer`, `t_scream` and
     /// `first_frame`, `array`, `anims`; GAME 0x63d730, 0x63d738, 0x63d734,
@@ -1053,6 +1077,8 @@ pub const EFFECTS_START_STOP: &str = "ff_manager.GameInit (GAME 0x4446b0, called
 
 #[path = "session_actors_game_init.rs"]
 mod actors_game_init;
+#[path = "session_base_blocks_stream.rs"]
+mod base_blocks_stream;
 #[path = "session_bridge_game_init.rs"]
 mod bridge_game_init;
 #[path = "session_car_calm.rs"]
@@ -1063,6 +1089,10 @@ mod car_game_init;
 mod entity_game_init;
 #[path = "session_human_player_game_init.rs"]
 mod human_player_game_init;
+#[path = "session_init_tail_part1.rs"]
+mod init_tail_part1;
+#[path = "session_init_tail_part2.rs"]
+mod init_tail_part2;
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
@@ -1075,6 +1105,7 @@ pub use actors_game_init::{
     ActorClassCensus, ActorsGameInitReport, MissionKeptActiveActors, PumperCensus,
     SessionActorSoundEntry, TrafficModelCensusEntry, TrafficModelOpen,
 };
+pub use base_blocks_stream::BaseBlocksStreamReport;
 pub use car_game_init::CarGameInitSessionReport;
 pub use entity_game_init::EntityGameInitSessionReport;
 pub use human_player_game_init::{HumanGameInitSessionReport, PlayerGameInitSessionReport};
@@ -1191,6 +1222,19 @@ impl MissionLoadSession {
             profile_audio: Default::default(),
             traffic_car_statics: Default::default(),
             railway_globals: Default::default(),
+            actor_lists: Default::default(),
+            inter_city: Default::default(),
+            traffic_timer: Default::default(),
+            fires: Default::default(),
+            weather_apply: Default::default(),
+            camera_runtime: Default::default(),
+            sledovacka: Default::default(),
+            debris: Default::default(),
+            mission_systems: Default::default(),
+            track_resources: Default::default(),
+            rmorf: Default::default(),
+            time_transparent: Default::default(),
+            base_cache_streamed_frames: Vec::new(),
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
@@ -3283,10 +3327,18 @@ impl MissionLoadSession {
             self.game_inline.weather_buffer(),
         )
     }
-    /// `MarkInitialized` owner: records the initialized flag the guard
-    /// consults. Called by the `Init` driver at its step, never implicitly.
+    /// `MarkInitialized` owner: applies final scene weather state and records
+    /// the initialized flag the guard consults. Called by the `Init` driver at
+    /// its step, never implicitly.
     pub fn mark_game_initialized_for_init(&mut self) -> Result<(), String> {
         self.game_init_admission()?;
+        if self
+            .scene()
+            .map_err(|error| format!("MarkInitialized scene owner: {error:?}"))?
+            .is_some()
+        {
+            self.apply_weather_on_init_in_session()?;
+        }
         self.game_initialized = true;
         Ok(())
     }
@@ -3316,6 +3368,22 @@ impl MissionLoadSession {
     pub fn read_base_blocks_for_init(&self) -> Result<bool, String> {
         self.game_init_admission()?;
         Ok(self.base_cache.is_open())
+    }
+
+    /// Helper to stream up to `max_blocks` nearest city `cache.bin` blocks
+    /// around the selected player position into `ModelArena` (used by gameplay
+    /// ticks and post-`Init` captures; native `C_game::Init`'s `PrepareBaseBlocks`
+    /// is an empty stub while `C_cache_base_block::Tick` streams blocks live).
+    pub fn stream_base_blocks_around_player(
+        &mut self,
+        max_radius: f32,
+        max_blocks: Option<usize>,
+    ) -> Result<BaseBlocksStreamReport, String> {
+        if !self.base_cache.is_open() {
+            return Ok(BaseBlocksStreamReport::default());
+        }
+        let focus = self.game_inline.player_pos();
+        self.tick_base_blocks_in_session_bounded(focus, max_radius, max_blocks)
     }
     /// Persistent arithmetic status seeded explicitly by the host caller.
     pub fn precision_state(&self) -> Pc24PrecisionState {
@@ -3697,6 +3765,15 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::BridgeRelease;
         self.release_bridges_for_disposal()
             .map_err(MissionDiscardCause::BridgeRelease)?;
+        self.discard.phase = MissionDiscardPhase::InitTailPart1Release;
+        self.release_init_tail_part1_host()
+            .map_err(MissionDiscardCause::InitTailPart1Release)?;
+        self.discard.phase = MissionDiscardPhase::InitTailPart2Release;
+        self.release_init_tail_part2_host()
+            .map_err(MissionDiscardCause::InitTailPart2Release)?;
+        self.discard.phase = MissionDiscardPhase::BaseBlocksRelease;
+        self.release_base_blocks_host()
+            .map_err(MissionDiscardCause::BaseBlocksRelease)?;
         self.discard.phase = MissionDiscardPhase::TrafficCarRelease;
         self.release_traffic_cars_host()
             .map_err(MissionDiscardCause::TrafficCarRelease)?;

@@ -258,10 +258,6 @@ impl SessionInitError {
     fn prefixed(step: InitStep, detail: impl std::fmt::Display) -> Self {
         Self(format!("{step:?}: {detail}"))
     }
-
-    fn unavailable(step: InitStep, what: &str) -> Self {
-        Self(format!("{step:?}: unavailable {what} owner"))
-    }
 }
 
 impl std::fmt::Display for SessionInitError {
@@ -311,6 +307,30 @@ where
             InitStep::ActorsGameInit => self
                 .session
                 .actors_game_init_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::MissionSystems => self
+                .session
+                .mission_systems_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::TrackResources => self
+                .session
+                .track_resources_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::PlayerHud => self
+                .session
+                .player_hud_for_init_presented(&mut |frame| {
+                    present(PresentedFrame::LoadingScreen(frame))
+                })
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::BuffersAndPrograms => self
+                .session
+                .buffers_and_programs_for_init_presented(&mut |frame| {
                     present(PresentedFrame::LoadingScreen(frame))
                 })
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
@@ -434,23 +454,30 @@ impl InitOperations for crate::mission_load_session::MissionLoadSession {
             InitStep::ActorsGameInit => self
                 .actors_game_init_for_init()
                 .map_err(|detail| SessionInitError::prefixed(step, detail)),
-            InitStep::ActorLists => Err(SessionInitError::unavailable(step, "actor-list")),
-            InitStep::InterCityAndTraffic => {
-                Err(SessionInitError::unavailable(step, "inter-city traffic"))
-            }
-            InitStep::CameraAndChase => Err(SessionInitError::unavailable(step, "camera")),
-            InitStep::MissionSystems => Err(SessionInitError::unavailable(step, "mission systems")),
-            InitStep::TrackResources => Err(SessionInitError::unavailable(step, "track resources")),
-            InitStep::RmorfAndDriverRestore => {
-                Err(SessionInitError::unavailable(step, "rmorf restore"))
-            }
-            InitStep::PlayerHud => Err(SessionInitError::unavailable(
-                step,
-                "player HUD clamp (IndicatorsState::apply_player_hud, game.cpp:937-947; no HUD/human fields on this session yet)",
-            )),
-            InitStep::BuffersAndPrograms => {
-                Err(SessionInitError::unavailable(step, "program-runtime"))
-            }
+            InitStep::ActorLists => self
+                .actor_lists_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::InterCityAndTraffic => self
+                .inter_city_and_traffic_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::CameraAndChase => self
+                .camera_and_chase_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::MissionSystems => self
+                .mission_systems_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::TrackResources => self
+                .track_resources_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::RmorfAndDriverRestore => self
+                .rmorf_and_driver_restore_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::PlayerHud => self
+                .player_hud_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
+            InitStep::BuffersAndPrograms => self
+                .buffers_and_programs_for_init()
+                .map_err(|detail| SessionInitError::prefixed(step, detail)),
             InitStep::BaseBlocks => self
                 .read_base_blocks_for_init()
                 .map(|_| ())

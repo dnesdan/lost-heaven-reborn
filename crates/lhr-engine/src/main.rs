@@ -79,6 +79,7 @@ struct Options {
     mission_load_probe: bool,
     probe_model_directories: Vec<String>,
     probe_render_capture: Option<PathBuf>,
+    probe_post_init_capture: Option<PathBuf>,
     /// Diagnostic: the probe's Open device refuses this loading-screen
     /// Present (0-based), to exercise the stop and its disposal.
     probe_refuse_loading_present: Option<usize>,
@@ -137,6 +138,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         mission_load_probe: false,
         probe_model_directories: Vec::new(),
         probe_render_capture: None,
+        probe_post_init_capture: None,
         probe_refuse_loading_present: None,
         root: None,
         model: None,
@@ -182,6 +184,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--mission-load-probe" => result.mission_load_probe = true,
             "--probe-model-dir" => result.probe_model_directories.push(args.next().ok_or("Missing probe model directory")?),
             "--probe-render-capture" => result.probe_render_capture = Some(args.next().ok_or("Missing probe GPU capture output")?.into()),
+            "--probe-post-init-capture" => result.probe_post_init_capture = Some(args.next().ok_or("Missing post-Init GPU capture output")?.into()),
             "--probe-refuse-loading-present" => result.probe_refuse_loading_present = Some(args.next().ok_or("Missing loading-screen present index")?.parse().map_err(|_| "Invalid loading-screen present index")?),
             "--textures" => result.textures = args.next().ok_or("Missing textures argument")?,
             "--root" => result.root = Some(args.next().ok_or("Missing root argument")?.into()),
@@ -257,6 +260,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                     | "--probe-model-dir"
                     | "--freeride-selection"
                     | "--probe-render-capture"
+                    | "--probe-post-init-capture"
                     | "--probe-window-pc24-layout"
             ) {
                 return Err(format!(
@@ -282,6 +286,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                     | "--mission"
                     | "--probe-model-dir"
                     | "--probe-render-capture"
+                    | "--probe-post-init-capture"
                     | "--probe-refuse-loading-present"
                     | "--probe-window-pc24-layout"
             ) {
@@ -310,6 +315,12 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     }
     if result.probe_render_capture.is_some() {
         return Err("--probe-render-capture requires --mission-load-probe".into());
+    }
+    if result.probe_post_init_capture.is_some() {
+        return Err(
+            "--probe-post-init-capture requires --mission-load-probe or --freeride-start-probe"
+                .into(),
+        );
     }
     if result.probe_refuse_loading_present.is_some() {
         return Err("--probe-refuse-loading-present requires --mission-load-probe".into());
@@ -2851,6 +2862,7 @@ fn run() -> Result<(), String> {
                     &options.probe_model_directories,
                     options.freeride_selection,
                     FreerideProbePresentation::Window { host, layout },
+                    options.probe_post_init_capture.as_deref(),
                 )
             });
         }
@@ -2862,6 +2874,7 @@ fn run() -> Result<(), String> {
                 FreerideProbePresentation::Headless,
                 FreerideProbePresentation::Capture,
             ),
+            options.probe_post_init_capture.as_deref(),
         );
     }
     if options.mission_load_probe {
@@ -2874,6 +2887,7 @@ fn run() -> Result<(), String> {
                     mission,
                     &options.probe_model_directories,
                     None,
+                    options.probe_post_init_capture.as_deref(),
                     None,
                     Some((host, layout)),
                 )
@@ -2884,6 +2898,7 @@ fn run() -> Result<(), String> {
             mission,
             &options.probe_model_directories,
             options.probe_render_capture.as_deref(),
+            options.probe_post_init_capture.as_deref(),
             options.probe_refuse_loading_present,
             None,
         );
@@ -3930,6 +3945,12 @@ mod mission_probe_option_tests {
             Some(PathBuf::from("mission.png"))
         );
         assert!(parse(&["--probe-render-capture", "mission.png"]).is_err());
+        args.extend(["--probe-post-init-capture", "post.png"]);
+        assert_eq!(
+            parse(&args).unwrap().probe_post_init_capture,
+            Some(PathBuf::from("post.png"))
+        );
+        assert!(parse(&["--probe-post-init-capture", "post.png"]).is_err());
         args.extend(["--probe-refuse-loading-present", "19"]);
         assert_eq!(parse(&args).unwrap().probe_refuse_loading_present, Some(19));
         assert!(parse(&["--probe-refuse-loading-present", "19"]).is_err());
