@@ -619,34 +619,74 @@ pub fn snapshot_scene(
     } else {
         &[]
     };
-    let frames: Vec<_> = backdrop
-        .iter()
-        .chain(&visible.main)
-        .chain(&visible.near)
-        .copied()
-        .collect();
-    let snapshot = crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
-        arena, &frames, view, camera,
+    // Backdrop meshes live around origin `[0, 0, 0]` and are rendered with the
+    // translation-free backdrop view-projection (`0x324`), matching
+    // `scene_visibility.rs` (`camera_pc = [0.0; 3]`). Measuring LOD distance
+    // from the world-space camera would cull skybox domes (`zapad`/`Box03`)
+    // whenever the player is far from world origin (e.g., Freeride at ~1985 m).
+    let backdrop_view = crate::inspection_lod::InspectionLodView {
+        camera_pc: [0.0; 3],
+        rs_lod_quality: view.rs_lod_quality,
+    };
+    let backdrop_snapshot = if backdrop.is_empty() {
+        None
+    } else {
+        Some(
+            crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
+                arena,
+                backdrop,
+                backdrop_view,
+                camera,
+            )?,
+        )
+    };
+    let world_frames: Vec<_> = visible.main.iter().chain(&visible.near).copied().collect();
+    let mut world_snapshot = crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
+        arena,
+        &world_frames,
+        view,
+        camera,
     )?;
-    let indices = |members: &[crate::frame_transform::FrameKey]| {
-        snapshot
-            .draw_frames
+    let (scene_meshes, draw_frames, lighting, backdrop_draws, world_offset) =
+        if let Some(mut bg) = backdrop_snapshot {
+            let bg_count = bg.draw_frames.len();
+            bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
+            bg.draw_frames.append(&mut world_snapshot.draw_frames);
+            bg.lighting.append(&mut world_snapshot.lighting);
+            (
+                bg.scene,
+                bg.draw_frames,
+                bg.lighting,
+                (0..bg_count).collect::<Vec<_>>(),
+                bg_count,
+            )
+        } else {
+            (
+                world_snapshot.scene,
+                world_snapshot.draw_frames,
+                world_snapshot.lighting,
+                Vec::new(),
+                0usize,
+            )
+        };
+    let world_indices = |members: &[crate::frame_transform::FrameKey]| {
+        draw_frames[world_offset..]
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| members.contains(f).then_some(i))
+            .filter_map(|(i, f)| members.contains(f).then_some(world_offset + i))
             .collect()
     };
     let draws = ScenePassDraws {
-        backdrop: indices(backdrop),
-        main: indices(&visible.main),
-        near: indices(&visible.near),
+        backdrop: backdrop_draws,
+        main: world_indices(&visible.main),
+        near: world_indices(&visible.near),
     };
     let (_, frame) = camera_frame(arena, scene, viewport, draws)?;
     Ok(CanonicalSceneSnapshot {
-        scene: snapshot.scene,
+        scene: scene_meshes,
         frame,
-        draw_frames: snapshot.draw_frames,
-        lighting: snapshot.lighting,
+        draw_frames,
+        lighting,
     })
 }
 

@@ -1090,6 +1090,8 @@ mod bridge_game_init;
 mod car_calm;
 #[path = "session_car_game_init.rs"]
 mod car_game_init;
+#[path = "session_city_tick.rs"]
+pub mod city_tick;
 #[path = "session_entity_game_init.rs"]
 mod entity_game_init;
 #[path = "session_freeride_setup_after.rs"]
@@ -1116,6 +1118,7 @@ pub use actors_game_init::{
 };
 pub use base_blocks_stream::BaseBlocksStreamReport;
 pub use car_game_init::CarGameInitSessionReport;
+pub use city_tick::{release_city_tick_state, tick_city_actors, CityTickReport, CityTickState};
 pub use entity_game_init::EntityGameInitSessionReport;
 pub use freeride_setup_after::FreerideSetupAfterReport;
 pub use game_tick::{GameTickReport, GameplayInputState, GameplaySessionState};

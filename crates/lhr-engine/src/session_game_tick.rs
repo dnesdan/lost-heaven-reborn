@@ -13,7 +13,7 @@
 use std::convert::Infallible;
 use std::f32::consts::{PI, TAU};
 
-use super::MissionLoadSession;
+use super::{city_tick, CityTickReport, CityTickState, MissionLoadSession};
 use crate::actor_world::{ActorSource, ActorVtable};
 use crate::animation_blending::I3DANIMOP_LOOP;
 use crate::animation_catalog::original_anim_info_name;
@@ -31,6 +31,11 @@ use crate::native_precision::Pc24PrecisionState;
 use crate::rmorf::{RmorfVisualBackend, RmorfVisualHandle};
 use crate::scene_ownership::SceneKey;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
+use crate::session_vehicle_audio_bridge::{
+    chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
+    step_vehicle_drive, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
+    GameplayAudioBridge, VehicleDriveParams, VehicleDriveState, VehicleDriveStepOutput,
+};
 
 /// `ENUMF_ALL` (`I3d_common.h:229`).
 const ENUMF_ALL: u32 = 0xffff;
@@ -53,18 +58,9 @@ const FOOT_WALK_SPEED_MPS: f32 = 2.6;
 const FOOT_SPRINT_SPEED_MPS: f32 = 5.2;
 const FOOT_TURN_RATE: f32 = 10.0;
 
-/// Car interaction & driving physics constants.
+/// Car interaction & slope-sampling constants.
 const CAR_BOARD_MAX_DIST_SQ: f32 = 4.0 * 4.0;
 const CAR_EXIT_LEFT_OFFSET_M: f32 = 2.0;
-const CAR_MAX_FORWARD_SPEED_MPS: f32 = 32.0;
-const CAR_MAX_REVERSE_SPEED_MPS: f32 = -8.0;
-const CAR_ACCEL_MPS2: f32 = 9.5;
-const CAR_BRAKE_DECEL_MPS2: f32 = 20.0;
-const CAR_HANDBRAKE_DECEL_MPS2: f32 = 24.0;
-const CAR_REVERSE_ACCEL_MPS2: f32 = 6.0;
-const CAR_COAST_DRAG_MPS2: f32 = 2.4;
-const CAR_MAX_STEER_RAD: f32 = 0.52;
-const CAR_WHEELBASE_M: f32 = 2.8;
 const CAR_SLOPE_HALF_SPAN_M: f32 = 1.4;
 
 /// Incremental city `cache.bin` streaming radius & per-tick activation budget.
@@ -117,6 +113,9 @@ pub struct GameplaySessionState {
     /// Tommy's child frames while host gameplay animation playback runs,
     /// restored cleanly on `release_gameplay_tick_host`.
     pub saved_player_callback_flags: Vec<(FrameKey, u32)>,
+    pub vehicle_drive: VehicleDriveState,
+    pub audio_bridge: GameplayAudioBridge,
+    pub city_tick: CityTickState,
     pub initialized_from_scene: bool,
 }
 
@@ -138,6 +137,7 @@ pub struct GameTickReport {
     pub rmorf_entries: usize,
     pub debris_active: usize,
     pub light_cache_evaluated: bool,
+    pub city_tick: CityTickReport,
 }
 
 /// Default profile camera modes for `GameCameraRuntime::set_car`.
@@ -194,6 +194,7 @@ struct CoreTickOutput {
     player_anim_ticked: bool,
     rmorf_entries: usize,
     debris_active: usize,
+    drive_step: Option<VehicleDriveStepOutput>,
 }
 
 /// Flush non-finite or subnormal floats to `0.0` so every value passed into
@@ -291,83 +292,6 @@ fn direction_from_yaw(yaw: f32) -> [f32; 3] {
     sanitize_direction([s, 0.0, c])
 }
 
-fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
-    let diff = target - current;
-    if diff.abs() <= max_delta {
-        target
-    } else {
-        current + diff.signum() * max_delta
-    }
-}
-
-fn compute_gear_and_rpm(speed_mps: f32, throttle: f32) -> (i32, f32) {
-    let kmh = speed_mps.abs() * 3.6;
-    if speed_mps < -0.1 {
-        let rpm = (0.18 + (kmh / 32.0) * 0.72).clamp(0.15, 0.95);
-        return (-1, rpm);
-    }
-    if kmh < 0.5 && throttle <= 0.01 {
-        return (1, 0.15);
-    }
-    if kmh < 30.0 {
-        let rpm = (0.18 + (kmh / 30.0) * 0.72 + throttle * 0.06).clamp(0.15, 0.98);
-        (1, rpm)
-    } else if kmh < 60.0 {
-        let rpm = (0.30 + ((kmh - 30.0) / 30.0) * 0.62 + throttle * 0.05).clamp(0.20, 0.98);
-        (2, rpm)
-    } else if kmh < 90.0 {
-        let rpm = (0.35 + ((kmh - 60.0) / 30.0) * 0.58 + throttle * 0.04).clamp(0.25, 0.98);
-        (3, rpm)
-    } else {
-        let rpm = (0.40 + ((kmh - 90.0) / 35.0) * 0.55 + throttle * 0.03).clamp(0.30, 1.0);
-        (4, rpm)
-    }
-}
-
-fn frame_name_is_front_wheel(name: &[u8]) -> bool {
-    let len = name.len();
-    if len < 4 {
-        return false;
-    }
-    let tail = &name[len - 4..];
-    tail.eq_ignore_ascii_case(b"WHL0") || tail.eq_ignore_ascii_case(b"WHR0")
-}
-
-/// Collect any front-wheel child frames (`WHL0` / `WHR0`, or `*.WHL0` / `*.WHR0`)
-/// inside a car frame's hierarchy.
-fn collect_front_wheel_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey> {
-    let mut wheels = Vec::new();
-    let mut stack = Vec::new();
-    if let Ok(links) = arena.links(car_frame) {
-        let mut child = links.child;
-        while let Some(c) = child {
-            stack.push(c);
-            child = arena.links(c).ok().and_then(|l| l.next);
-        }
-    }
-    let mut visited = 0usize;
-    while let Some(key) = stack.pop() {
-        if visited >= MAX_LOOKUP_VISITS {
-            break;
-        }
-        visited += 1;
-        if let Ok(name) = arena.frame_name_or_empty(key) {
-            if frame_name_is_front_wheel(name) {
-                wheels.push(key);
-                continue;
-            }
-        }
-        if let Ok(links) = arena.links(key) {
-            let mut child = links.child;
-            while let Some(c) = child {
-                stack.push(c);
-                child = arena.links(c).ok().and_then(|l| l.next);
-            }
-        }
-    }
-    wheels
-}
-
 impl MissionLoadSession {
     /// Read-only view of the live interactive gameplay tick state.
     pub fn gameplay_tick_state(&self) -> &GameplaySessionState {
@@ -409,12 +333,54 @@ impl MissionLoadSession {
             )
             .unwrap_or_default();
 
+        // Living city AI tick (traffic cars, pedestrians, railways, drawbridges)
+        // manages its own PC24 precision scope.
+        let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+        let city_res = city_tick::tick_city_actors(self, &mut city_state, clamped_ms);
+        self.gameplay_tick.city_tick = city_state;
+        let city_tick_report = city_res?;
+
+        // Synchronize RuntimeAudio listener pose and driving/footstep cues.
+        let in_car = self.gameplay_tick.in_car.is_some();
+        let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
+        let player_speed = self.game_inline.player_speed();
+        let signed_speed = if in_car {
+            self.gameplay_tick.car_speed_mps
+        } else {
+            player_speed
+        };
+        let drive_out = core.drive_step.as_ref();
+        let cue_input = AudioCueInput {
+            dt_s: dt_sec,
+            in_car,
+            engine_running: in_car,
+            car_speed_mps: self.gameplay_tick.car_speed_mps,
+            car_gear: self.gameplay_tick.car_gear,
+            car_rpm_norm: self.gameplay_tick.car_rpm,
+            engine_load: drive_out.map_or(0.0, |d| d.engine_load),
+            clutch_engagement: drive_out.map_or(1.0, |d| d.clutch_engagement),
+            just_shifted: drive_out.is_some_and(|d| d.just_shifted),
+            skid_intensity: drive_out.map_or(0.0, |d| d.skid_intensity),
+            brake_input: clamp01(input.backward),
+            handbrake: input.sprint_or_handbrake,
+            horn_pressed: false,
+            on_foot_speed_mps: if in_car { 0.0 } else { player_speed },
+            player_pos: core.player_pos,
+            player_velocity: [fwd_x * signed_speed, 0.0, fwd_z * signed_speed],
+            camera_pos: core.camera_pos,
+            camera_target: core.camera_target,
+            master_volume: 1.0,
+        };
+        let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
+        let _ = sync_gameplay_audio(self, &mut audio_bridge, &cue_input);
+        self.gameplay_tick.audio_bridge = audio_bridge;
+
         Ok(GameTickReport {
             tick_count: self.gameplay_tick.tick_count,
             dt_ms: clamped_ms,
             player_pos: core.player_pos,
             player_yaw: self.gameplay_tick.player_yaw,
-            in_car: self.gameplay_tick.in_car.is_some(),
+            in_car,
             car_speed_kmh: self.gameplay_tick.car_speed_mps.abs() * 3.6,
             car_gear: self.gameplay_tick.car_gear,
             camera_pos: core.camera_pos,
@@ -425,6 +391,7 @@ impl MissionLoadSession {
             rmorf_entries: core.rmorf_entries,
             debris_active: core.debris_active,
             light_cache_evaluated,
+            city_tick: city_tick_report,
         })
     }
 
@@ -476,6 +443,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.car_steer_rad = 0.0;
                 self.gameplay_tick.car_gear = 0;
                 self.gameplay_tick.car_rpm = 0.0;
+                self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
             }
         }
 
@@ -505,8 +473,12 @@ impl MissionLoadSession {
 
         // Locomotion & animation.
         let mut player_anim_ticked = false;
+        let mut drive_step = None;
         let player_pos = if let Some(car_actor) = self.gameplay_tick.in_car {
-            self.tick_driving_in_car(car_actor, player_actor, player_frame, dt_sec, input)?
+            let (pos, step_out) =
+                self.tick_driving_in_car(car_actor, player_actor, player_frame, dt_sec, input)?;
+            drive_step = step_out;
+            pos
         } else {
             self.tick_on_foot_movement(
                 player_actor,
@@ -553,6 +525,7 @@ impl MissionLoadSession {
             player_anim_ticked,
             rmorf_entries,
             debris_active,
+            drive_step,
         })
     }
 
@@ -874,6 +847,7 @@ impl MissionLoadSession {
             self.gameplay_tick.car_steer_rad = 0.0;
             self.gameplay_tick.car_gear = 0;
             self.gameplay_tick.car_rpm = 0.0;
+            self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
             self.game_inline.set_player_pos(exit_pos);
             self.game_inline.set_player_speed(0.0);
 
@@ -946,6 +920,7 @@ impl MissionLoadSession {
         self.gameplay_tick.car_steer_rad = 0.0;
         self.gameplay_tick.car_gear = 1;
         self.gameplay_tick.car_rpm = 0.15;
+        self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
 
         let mut settings = GameplayCameraSettings;
         let _ = self
@@ -1149,9 +1124,9 @@ impl MissionLoadSession {
         player_frame: Option<FrameKey>,
         dt_sec: f32,
         input: &GameplayInputState,
-    ) -> Result<[f32; 3], String> {
+    ) -> Result<([f32; 3], Option<VehicleDriveStepOutput>), String> {
         let Some(car_frame) = self.resolve_live_actor_frame(car_actor) else {
-            return Ok(self.game_inline.player_pos());
+            return Ok((self.game_inline.player_pos(), None));
         };
         let cur_pos = self
             .arena
@@ -1162,46 +1137,25 @@ impl MissionLoadSession {
         let brake_or_rev = clamp01(input.backward);
         let steer_input = clamp01(input.right) - clamp01(input.left);
 
-        let mut speed = self.gameplay_tick.car_speed_mps;
-        if input.sprint_or_handbrake {
-            speed = move_toward(speed, 0.0, CAR_HANDBRAKE_DECEL_MPS2 * dt_sec);
-        } else if throttle > 0.0 {
-            if speed < 0.0 {
-                speed = move_toward(speed, 0.0, CAR_BRAKE_DECEL_MPS2 * throttle * dt_sec);
-            } else {
-                let speed_ratio = (speed / CAR_MAX_FORWARD_SPEED_MPS).clamp(0.0, 1.0);
-                let accel = CAR_ACCEL_MPS2 * (1.0 - 0.45 * speed_ratio);
-                speed += accel * throttle * dt_sec;
-            }
-        } else if brake_or_rev > 0.0 {
-            if speed > 0.2 {
-                speed = move_toward(speed, 0.0, CAR_BRAKE_DECEL_MPS2 * brake_or_rev * dt_sec);
-            } else {
-                speed -= CAR_REVERSE_ACCEL_MPS2 * brake_or_rev * dt_sec;
-            }
-        } else {
-            let drag = (CAR_COAST_DRAG_MPS2 + 0.008 * speed * speed) * dt_sec;
-            speed = move_toward(speed, 0.0, drag);
-            if speed.abs() < 0.02 {
-                speed = 0.0;
-            }
-        }
-        speed = flush_pc24(speed.clamp(CAR_MAX_REVERSE_SPEED_MPS, CAR_MAX_FORWARD_SPEED_MPS));
-
-        // Speed-sensitive front-wheel steering & bicycle-model yaw integration.
-        let speed_norm = speed.abs() / 18.0;
-        let speed_factor = 1.0 / (1.0 + speed_norm * speed_norm);
-        let target_steer = steer_input * CAR_MAX_STEER_RAD * (0.35 + 0.65 * speed_factor);
-        let steer_alpha = (8.0 * dt_sec).min(1.0);
-        let steer = flush_pc24(
-            self.gameplay_tick.car_steer_rad
-                + (target_steer - self.gameplay_tick.car_steer_rad) * steer_alpha,
+        // Extract per-vehicle `C_Vehicle` drivetrain/suspension parameters and
+        // advance authentic gear-ratio torque, clutch, aero drag, suspension
+        // squat/dive/roll, and 4-wheel spin + steering lock.
+        let params = VehicleDriveParams::from_session_car(self, car_actor);
+        let drive = step_vehicle_drive(
+            &mut self.gameplay_tick.vehicle_drive,
+            &params,
+            throttle,
+            brake_or_rev,
+            input.sprint_or_handbrake,
+            steer_input,
+            dt_sec,
         );
+        let speed = flush_pc24(drive.speed_mps);
+        let steer = flush_pc24(drive.front_steer_rad);
         self.gameplay_tick.car_steer_rad = steer;
 
-        let angular_vel = (speed / CAR_WHEELBASE_M) * steer.tan();
         self.gameplay_tick.player_yaw =
-            wrap_angle(self.gameplay_tick.player_yaw + angular_vel * dt_sec);
+            wrap_angle(self.gameplay_tick.player_yaw + drive.yaw_rate_rad_s * dt_sec);
 
         let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
         let next_x = flush_pc24(cur_pos[0] + fwd_x * speed * dt_sec);
@@ -1220,25 +1174,37 @@ impl MissionLoadSession {
             next_z - fwd_z * CAR_SLOPE_HALF_SPAN_M,
         ]);
         let slope_dy = ((front_y - rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.45, 0.45);
-        let car_dir = sanitize_direction([fwd_x, slope_dy, fwd_z]);
+        let (car_dir, body_roll) = chassis_direction_and_roll(
+            self.gameplay_tick.player_yaw,
+            slope_dy,
+            drive.body_pitch_rad,
+            drive.body_roll_rad,
+        );
         let next_pos = [next_x, center_y, next_z];
 
         self.arena
             .set_frame_position(car_frame, next_pos)
             .map_err(|error| format!("car SetPos: {error:?}"))?;
         self.arena
-            .set_frame_direction(car_frame, car_dir, 0.0)
+            .set_frame_direction(car_frame, car_dir, flush_pc24(body_roll))
             .map_err(|error| format!("car SetDir: {error:?}"))?;
         self.arena
             .update_frame(car_frame)
             .map_err(|error| format!("car Update: {error:?}"))?;
 
-        // Rotate front wheel frames (`WHL0` / `WHR0`) if present under the car model.
-        let front_wheels = collect_front_wheel_frames(&self.arena, car_frame);
-        if !front_wheels.is_empty() {
-            let wheel_dir = direction_from_yaw(steer);
-            for wheel in front_wheels {
-                let _ = self.arena.set_frame_direction(wheel, wheel_dir, 0.0);
+        // Spin & steer all four wheel frames (`WHL0`/`WHR0` front, `WHL1`/`WHR1` rear).
+        let wheels = collect_car_wheel_frames(&self.arena, car_frame);
+        if !wheels.front.is_empty() {
+            let front_rot = wheel_local_rotation_quat(steer, drive.wheel_spin_rad);
+            for wheel in wheels.front {
+                let _ = self.arena.graph.assign_rotation(wheel, front_rot);
+                let _ = self.arena.update_frame(wheel);
+            }
+        }
+        if !wheels.rear.is_empty() {
+            let rear_rot = wheel_local_rotation_quat(0.0, drive.rear_wheel_spin_rad);
+            for wheel in wheels.rear {
+                let _ = self.arena.graph.assign_rotation(wheel, rear_rot);
                 let _ = self.arena.update_frame(wheel);
             }
         }
@@ -1248,7 +1214,8 @@ impl MissionLoadSession {
             let _ = self.arena.update_frame(pframe);
         }
 
-        let (gear, rpm) = compute_gear_and_rpm(speed, throttle);
+        let gear = drive.gear;
+        let rpm = drive.rpm_norm;
         self.gameplay_tick.car_speed_mps = speed;
         self.gameplay_tick.car_gear = gear;
         self.gameplay_tick.car_rpm = rpm;
@@ -1272,7 +1239,7 @@ impl MissionLoadSession {
         self.game_inline.set_player_pos(next_pos);
         self.game_inline.set_player_speed(speed.abs());
 
-        Ok(next_pos)
+        Ok((next_pos, Some(drive)))
     }
 
     fn tick_chase_camera(
@@ -1552,6 +1519,15 @@ impl MissionLoadSession {
                     "gameplay_tick walk I3D_animation_set::Release: {error:?}"
                 ));
             }
+        }
+
+        let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+        city_tick::release_city_tick_state(self, &mut city_state);
+
+        let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
+        if let Err(error) = release_gameplay_audio_bridge(self, &mut audio_bridge) {
+            self.gameplay_tick.audio_bridge = audio_bridge;
+            return Err(error);
         }
 
         self.gameplay_tick = GameplaySessionState::default();
@@ -1946,8 +1922,25 @@ mod tests {
         assert!(hud_speed_kmh > 15.0, "hud_speed_kmh={hud_speed_kmh}");
         assert!(hud_rpm > 0.15, "hud_rpm={hud_rpm}");
 
-        let wheel_dir = session.arena.frame_local_direction(wheel_fl).unwrap();
-        assert!(wheel_dir[0] > 0.05, "wheel_dir={wheel_dir:?}");
+        assert!(
+            session.gameplay_tick.car_steer_rad > 0.05,
+            "car_steer_rad={}",
+            session.gameplay_tick.car_steer_rad
+        );
+        let wheel_rot = session.arena.graph.frame_rotation(wheel_fl).unwrap();
+        let [w, x, y, z] = wheel_rot.wxyz;
+        // Row-vector local +X axle rotated by steer (right turn pushes axle toward -Z).
+        let wheel_axle_z = 2.0 * (x * z - w * y);
+        assert!(
+            wheel_axle_z < -0.05,
+            "wheel_rot={wheel_rot:?} axle_z={wheel_axle_z}"
+        );
+        // Rolling spin around local X must also advance while driving forward.
+        assert!(
+            session.gameplay_tick.vehicle_drive.wheel_spin_rad.abs() > 0.5,
+            "wheel_spin_rad={}",
+            session.gameplay_tick.vehicle_drive.wheel_spin_rad
+        );
 
         // Exit the car: Tommy becomes visible 2.0m to the left and tachometer hides.
         let car_pos_before_exit = session.arena.frame_world_position(car_frame).unwrap();

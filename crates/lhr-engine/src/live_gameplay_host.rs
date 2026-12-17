@@ -13,6 +13,10 @@
 //!   with incremental GPU draw synchronization and zero-leak disposal on exit.
 #![forbid(unsafe_code)]
 
+#[path = "session_visual_environment.rs"]
+pub(crate) mod session_visual_environment;
+
+use self::session_visual_environment::apply_session_visual_environment;
 use lhr_engine::{
     game_camera_projection::GameCameraProjection,
     game_init_order::{InitStep, PresentedFrame},
@@ -34,7 +38,10 @@ use lhr_engine::{
     scene_ownership::SceneKey,
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
-    session_hud_overlay::{composite_hud_on_png, telemetry_from_session},
+    session_hud_overlay::{
+        build_hud_overlay_mesh, build_hud_overlay_texture, composite_hud_on_png,
+        telemetry_from_session, LiveHudTelemetry,
+    },
     session_input::KeyboardMouseInput,
 };
 use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Scene, Vertex};
@@ -736,10 +743,39 @@ fn boot_mission_session_inner(
 /// place; when visibility or city block streaming changes the mesh set, only
 /// the differing inner draw range is replaced while preserving cached GPU
 /// textures.
+///
+/// When an interactive GPU HUD overlay is installed via [`Self::sync_hud_overlay`],
+/// it occupies the exact trailing draw slot (`self.meshes.len()`, i.e.
+/// `renderer.draws.last()`), outside `0..self.meshes.len()`, so scene mesh
+/// splicing automatically preserves the HUD draw without reallocating its GPU
+/// texture across frames.
 #[derive(Default)]
 struct SceneGpuSync {
     meshes: Vec<Mesh>,
     has_lighting: Vec<bool>,
+    hud_overlay_viewport: Option<[u32; 2]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HudOverlaySlotAction {
+    /// Insert the HUD overlay draw at `index..index` (first interactive frame).
+    Insert(usize),
+    /// Update the existing HUD overlay texture in-place via `Renderer::update_texture`.
+    UpdateInPlace(usize),
+    /// Replace the HUD overlay mesh at `index..index + 1` after a viewport resize.
+    ReplaceOnResize(usize),
+}
+
+fn hud_overlay_slot_action(
+    scene_mesh_count: usize,
+    current_viewport: Option<[u32; 2]>,
+    next_viewport: [u32; 2],
+) -> HudOverlaySlotAction {
+    match current_viewport {
+        None => HudOverlaySlotAction::Insert(scene_mesh_count),
+        Some(vp) if vp == next_viewport => HudOverlaySlotAction::UpdateInPlace(scene_mesh_count),
+        Some(_) => HudOverlaySlotAction::ReplaceOnResize(scene_mesh_count),
+    }
 }
 
 impl SceneGpuSync {
@@ -799,6 +835,35 @@ impl SceneGpuSync {
         self.meshes = next_meshes;
         Ok(())
     }
+
+    /// Synchronize the live fullscreen 1930s Mafia HUD overlay at the trailing
+    /// draw slot (`self.meshes.len()`), updating its GPU texture in-place at
+    /// steady viewport size and cleanly replacing it on window resize.
+    fn sync_hud_overlay(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: [u32; 2],
+        telemetry: &LiveHudTelemetry,
+    ) -> Result<(), String> {
+        let texture = build_hud_overlay_texture(viewport[0], viewport[1], telemetry);
+        let design = [viewport[0] as f32, viewport[1] as f32];
+        match hud_overlay_slot_action(self.meshes.len(), self.hud_overlay_viewport, viewport) {
+            HudOverlaySlotAction::UpdateInPlace(hud_index) => {
+                renderer.update_texture(hud_index, &texture)?;
+            }
+            HudOverlaySlotAction::ReplaceOnResize(hud_index) => {
+                let mesh = build_hud_overlay_mesh(design, Arc::new(texture));
+                renderer.replace_meshes(hud_index..hud_index + 1, &[mesh])?;
+                self.hud_overlay_viewport = Some(viewport);
+            }
+            HudOverlaySlotAction::Insert(hud_index) => {
+                let mesh = build_hud_overlay_mesh(design, Arc::new(texture));
+                renderer.replace_meshes(hud_index..hud_index, &[mesh])?;
+                self.hud_overlay_viewport = Some(viewport);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn vertices_equal(a: &[Vertex], b: &[Vertex]) -> bool {
@@ -855,6 +920,38 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn build_live_hud_telemetry(
+    session: &MissionLoadSession,
+    summary: &TickSummary,
+    mission_label: &str,
+    fallback_camera_label: &'static str,
+) -> LiveHudTelemetry {
+    let tick_state = session.gameplay_tick_state();
+    let live_rpm = tick_state.car_rpm;
+    let rpm_norm = if summary.in_car && live_rpm.is_finite() && live_rpm > 0.0 {
+        live_rpm.clamp(0.0, 1.0)
+    } else {
+        estimate_rpm_norm(summary.in_car, summary.car_speed_kmh, summary.car_gear)
+    };
+    let live_camera_label = if tick_state.tick_count > 0 {
+        camera_mode_label_for(tick_state.camera_distance_mode)
+    } else {
+        fallback_camera_label
+    };
+    telemetry_from_session(
+        session,
+        summary.in_car,
+        summary.car_speed_kmh,
+        summary.car_gear,
+        rpm_norm,
+        summary.player_pos,
+        summary.player_yaw,
+        mission_label,
+        live_camera_label,
+        summary.tick_count,
+    )
+}
+
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
     renderer: &mut Renderer,
@@ -870,6 +967,15 @@ fn capture_frame_with_hud(
     let snapshot = session
         .snapshot_loaded_scene(viewport, sequence)
         .map_err(|error| format!("Snapshot loaded scene failed: {error}"))?;
+    let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
+    apply_session_visual_environment(
+        renderer,
+        session,
+        mission_label,
+        summary.camera_pos,
+        preview_seconds,
+    )
+    .map_err(|error| format!("Visual environment setup failed: {error}"))?;
     gpu_sync.sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
     renderer
         .capture_scene_frame(viewport[0], viewport[1], &snapshot.frame, path)
@@ -880,29 +986,7 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    let live_rpm = session.gameplay_tick_state().car_rpm;
-    let rpm_norm = if summary.in_car && live_rpm.is_finite() && live_rpm > 0.0 {
-        live_rpm.clamp(0.0, 1.0)
-    } else {
-        estimate_rpm_norm(summary.in_car, summary.car_speed_kmh, summary.car_gear)
-    };
-    let live_camera_label = if session.gameplay_tick_state().tick_count > 0 {
-        camera_mode_label_for(session.gameplay_tick_state().camera_distance_mode)
-    } else {
-        camera_mode_label
-    };
-    let telemetry = telemetry_from_session(
-        session,
-        summary.in_car,
-        summary.car_speed_kmh,
-        summary.car_gear,
-        rpm_norm,
-        summary.player_pos,
-        summary.player_yaw,
-        mission_label,
-        live_camera_label,
-        summary.tick_count,
-    );
+    let telemetry = build_live_hud_telemetry(session, summary, mission_label, camera_mode_label);
     composite_hud_on_png(path, &telemetry)
         .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))
 }
@@ -1181,7 +1265,7 @@ impl InteractiveGameplayApp {
             return Err("Canonical Scene requires an unorm presentation target".into());
         }
         surface_config.format = format;
-        let renderer = pollster::block_on(Renderer::with_adapter(
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
             &adapter,
             &Scene { meshes: Vec::new() },
             format,
@@ -1200,6 +1284,14 @@ impl InteractiveGameplayApp {
             target,
             HostMessagePumpMode::NotPumpedOneShotWindow,
         )?;
+        apply_session_visual_environment(
+            &mut renderer,
+            &session,
+            &self.config.mission,
+            boot_info.initial_player_pos,
+            0.0,
+        )
+        .map_err(|error| format!("Initial visual environment setup failed: {error}"))?;
         self.summary = TickSummary {
             player_pos: boot_info.initial_player_pos,
             in_car: self.config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
@@ -1272,8 +1364,26 @@ impl InteractiveGameplayApp {
             .renderer
             .as_mut()
             .ok_or("Gameplay renderer unavailable")?;
+        let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
+        apply_session_visual_environment(
+            renderer,
+            session,
+            &self.config.mission,
+            self.summary.camera_pos,
+            preview_seconds,
+        )
+        .map_err(|error| format!("Visual environment update failed: {error}"))?;
         self.gpu_sync
             .sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
+        let telemetry = build_live_hud_telemetry(
+            session,
+            &self.summary,
+            &self.mission_label,
+            CAMERA_MODE_LABELS[0],
+        );
+        self.gpu_sync
+            .sync_hud_overlay(renderer, viewport, &telemetry)?;
+        let hud_design = [viewport[0] as f32, viewport[1] as f32];
 
         if self.input.take_screenshot_request() {
             let screenshot_path = self
@@ -1282,7 +1392,13 @@ impl InteractiveGameplayApp {
                 .join(format!("screenshot_{}.png", self.summary.tick_count));
             ensure_parent_dir(&screenshot_path)?;
             renderer
-                .capture_scene_frame(viewport[0], viewport[1], &snapshot.frame, &screenshot_path)
+                .capture_scene_frame_with_overlay(
+                    viewport[0],
+                    viewport[1],
+                    &snapshot.frame,
+                    hud_design,
+                    &screenshot_path,
+                )
                 .map_err(|error| {
                     format!(
                         "Live F12 screenshot capture to {} failed: {error}",
@@ -1290,31 +1406,6 @@ impl InteractiveGameplayApp {
                     )
                 })?;
             renderer.device.poll(wgpu::Maintain::Wait);
-            let live_rpm = session.gameplay_tick_state().car_rpm;
-            let rpm_norm = if self.summary.in_car && live_rpm.is_finite() && live_rpm > 0.0 {
-                live_rpm.clamp(0.0, 1.0)
-            } else {
-                estimate_rpm_norm(
-                    self.summary.in_car,
-                    self.summary.car_speed_kmh,
-                    self.summary.car_gear,
-                )
-            };
-            let live_camera_label =
-                camera_mode_label_for(session.gameplay_tick_state().camera_distance_mode);
-            let telemetry = telemetry_from_session(
-                session,
-                self.summary.in_car,
-                self.summary.car_speed_kmh,
-                self.summary.car_gear,
-                rpm_norm,
-                self.summary.player_pos,
-                self.summary.player_yaw,
-                &self.mission_label,
-                live_camera_label,
-                self.summary.tick_count,
-            );
-            composite_hud_on_png(&screenshot_path, &telemetry)?;
             println!(
                 "Saved live gameplay screenshot with HUD: {}",
                 screenshot_path.display()
@@ -1332,7 +1423,13 @@ impl InteractiveGameplayApp {
         let frame = &snapshot.frame;
         let _scheduled = swapchain.present_redraw(window, renderer, surface_config, |texture| {
             let view = texture.create_view(&Default::default());
-            let encoder = renderer.render_scene_frame(&view, viewport[0], viewport[1], frame)?;
+            let encoder = renderer.render_scene_frame_with_overlay(
+                &view,
+                viewport[0],
+                viewport[1],
+                frame,
+                hud_design,
+            )?;
             Ok(vec![encoder.finish()])
         })?;
         self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
@@ -1659,5 +1756,186 @@ mod tests {
 
         let shrunk = vec![make_mesh(1), make_mesh(3)];
         assert_eq!(mesh_replacement_ranges(&grown, &shrunk), (1..3, 1..1));
+    }
+
+    #[test]
+    fn hud_overlay_slot_action_preserves_trailing_slot_across_scene_changes_and_resizes() {
+        // Initial install appends at exact scene mesh count.
+        assert_eq!(
+            hud_overlay_slot_action(423, None, [1280, 720]),
+            HudOverlaySlotAction::Insert(423)
+        );
+        // Steady viewport size updates the trailing HUD texture in-place even as
+        // scene mesh counts grow/shrink from city streaming or visibility changes.
+        assert_eq!(
+            hud_overlay_slot_action(450, Some([1280, 720]), [1280, 720]),
+            HudOverlaySlotAction::UpdateInPlace(450)
+        );
+        assert_eq!(
+            hud_overlay_slot_action(310, Some([1280, 720]), [1280, 720]),
+            HudOverlaySlotAction::UpdateInPlace(310)
+        );
+        // Window resize replaces only the single trailing HUD slot.
+        assert_eq!(
+            hud_overlay_slot_action(310, Some([1280, 720]), [1920, 1080]),
+            HudOverlaySlotAction::ReplaceOnResize(310)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a DX12/Vulkan GPU adapter; run with --ignored"]
+    fn gpu_hud_overlay_and_visual_environment_survive_scene_growth_shrink_and_resize() {
+        use lhr_render::{SceneRenderFrame, SceneRenderPass};
+        use session_visual_environment::{
+            build_lab_environment, ExtractedFogLight, ExtractedSceneAtmosphere,
+        };
+
+        let make_tri = |x: f32, rgb: [u8; 3]| Mesh {
+            vertices: vec![
+                Vertex {
+                    position: [x, -0.2, 0.5],
+                    uv: [0.0, 0.0],
+                },
+                Vertex {
+                    position: [x + 0.2, -0.2, 0.5],
+                    uv: [1.0, 0.0],
+                },
+                Vertex {
+                    position: [x, 0.2, 0.5],
+                    uv: [0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            texture: Some(Arc::new(lhr_render::Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![rgb[0], rgb[1], rgb[2], 255],
+                repeat: [false; 2],
+            })),
+            material: RenderMaterial::Legacy,
+        };
+
+        let instance = lhr_render::instance();
+        let mut renderer = pollster::block_on(Renderer::new(
+            &instance,
+            None,
+            &Scene { meshes: Vec::new() },
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+        ))
+        .expect("GPU renderer");
+
+        let (day_env, _, _, _) = build_lab_environment(
+            &ExtractedSceneAtmosphere {
+                fog_light: Some(ExtractedFogLight {
+                    light_type: 5,
+                    color: [0.333, 0.376, 0.400],
+                    near_frac: 0.30,
+                    far_frac: 1.00,
+                }),
+                ambient_color: Some([0.4693, 0.5512, 0.6981]),
+                camera_far: 280.0,
+                ..ExtractedSceneAtmosphere::default()
+            },
+            "freeride",
+        );
+        renderer
+            .set_lab_environment(day_env, [0.0, 0.0, 0.0], 0.0)
+            .unwrap();
+
+        let telemetry = LiveHudTelemetry {
+            health: 100,
+            max_health: 100,
+            in_car: true,
+            speed_kmh: 64.0,
+            speedometer_mph: true,
+            car_gear: 3,
+            car_rpm_norm: 0.6,
+            player_pos: [0.0; 3],
+            player_yaw_rad: 0.0,
+            radar_cars: vec![[10.0, 20.0]],
+            mission_label: "FREERIDE".into(),
+            camera_mode_label: "FOLLOW",
+            fps_or_tick: 1,
+        };
+
+        let mut sync = SceneGpuSync::default();
+
+        // Frame 1: 2 meshes + initial HUD insert at 128x128.
+        sync.sync(
+            &mut renderer,
+            vec![make_tri(-0.8, [200, 40, 40]), make_tri(0.6, [40, 200, 40])],
+            &[None, None],
+        )
+        .unwrap();
+        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry)
+            .unwrap();
+        assert_eq!(sync.hud_overlay_viewport, Some([128, 128]));
+
+        // Frame 2: scene grows to 3 meshes, HUD updates in-place via update_texture.
+        sync.sync(
+            &mut renderer,
+            vec![
+                make_tri(-0.8, [200, 40, 40]),
+                make_tri(0.0, [40, 40, 200]),
+                make_tri(0.6, [40, 200, 40]),
+            ],
+            &[None, None, None],
+        )
+        .unwrap();
+        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry)
+            .unwrap();
+
+        // Frame 3: scene shrinks to 1 mesh + viewport resizes to 160x120.
+        sync.sync(&mut renderer, vec![make_tri(-0.8, [200, 40, 40])], &[None])
+            .unwrap();
+        sync.sync_hud_overlay(&mut renderer, [160, 120], &telemetry)
+            .unwrap();
+        assert_eq!(sync.hud_overlay_viewport, Some([160, 120]));
+
+        let frame = SceneRenderFrame {
+            viewport: [0, 0, 160, 120],
+            initial_cull: None,
+            backdrop: SceneRenderPass {
+                view_projection: glam::Mat4::IDENTITY,
+                draws: vec![],
+            },
+            main: SceneRenderPass {
+                view_projection: glam::Mat4::IDENTITY,
+                draws: vec![0],
+            },
+            near: SceneRenderPass {
+                view_projection: glam::Mat4::IDENTITY,
+                draws: vec![],
+            },
+        };
+        let out_path =
+            std::env::temp_dir().join(format!("lhr-gpu-hud-env-test-{}.png", std::process::id()));
+        renderer
+            .capture_scene_frame_with_overlay(160, 120, &frame, [160.0, 120.0], &out_path)
+            .unwrap();
+        let bytes = std::fs::read(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        let (w, h, rgba) = lhr_engine::session_hud_overlay::decode_png_to_rgba8(&bytes).unwrap();
+        assert_eq!((w, h), (160, 120));
+        // Top-right empty sky pixel must match the authentic Lost Heaven daytime sky, not black!
+        let sky_px = &rgba[(8 * 160 + 150) * 4..(8 * 160 + 150) * 4 + 4];
+        assert!(
+            sky_px[2] > 130 && sky_px[2] > sky_px[0],
+            "expected daytime sky blue, got {sky_px:?}"
+        );
+        // Bottom-left health card region must differ from bare sky due to live GPU HUD overlay.
+        let hud_region_differs = (90..118).any(|y| {
+            (4..70).any(|x| {
+                let px = &rgba[(y * 160 + x) * 4..(y * 160 + x) * 4 + 4];
+                px[0].abs_diff(sky_px[0]) > 20
+                    || px[1].abs_diff(sky_px[1]) > 20
+                    || px[2].abs_diff(sky_px[2]) > 20
+            })
+        });
+        assert!(
+            hud_region_differs,
+            "expected GPU HUD overlay pixels in bottom-left"
+        );
     }
 }

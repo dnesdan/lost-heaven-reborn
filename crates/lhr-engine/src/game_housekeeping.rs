@@ -1017,6 +1017,18 @@ pub struct GameInlineState {
     /// indices into [`SEMAPHORE_LIGHTS`] (`0..10`), default `0`.
     semaphore_phase_x: i32,
     semaphore_phase_z: i32,
+    /// `mafiaLoadSave` autosave slot state (`skip_save`, `mission_name_id`,
+    /// `savegame`, `savegames`) and host-staged log driven by `AUTOSAVEGAME`
+    /// (129) and `AUTOSAVEGAMEFULL` (130) via `SaveGameFromScript` (GAME
+    /// `0x6072f0`).
+    pub autosave_state: crate::game_loadsave_lifecycle::SaveGameSlotState,
+    pub autosave_log: crate::game_loadsave_lifecycle::StagedAutoSaveLog,
+    /// Host-owned `C_game` IShow stream registry (`i_shows` +0x2f18,
+    /// `i_show_fades` +0x2f28, `city_music_paused` +0x2fb0; mafia-re `fe7e746`
+    /// `game/mission/game.h:592-606`, `game.cpp:5980-6178`), driven by
+    /// `STREAM_CREATE`/`PLAY`/`PAUSE`/`STOP`/`DESTROY`/`FADEVOL`/`SETLOOP`
+    /// and `CITYMUSIC_OFF`/`ON`.
+    pub stream_shows: GameStreamRegistry,
 }
 
 /// `C_game::sound_play_timer`'s `S_timer`, the existing port shared with the
@@ -1036,6 +1048,88 @@ pub enum StagedSubtitle {
     Intro(u32, u32),
     /// `IntroSubtitlesAddSimple(id)` id.
     Simple(u32),
+}
+
+/// One host-owned `S_i_show` stream entry (`game.h:189-196`) plus its staged
+/// playback transport state. Float fields are stored as bit patterns so
+/// [`GameInlineState`] preserves `PartialEq, Eq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameStreamEntry {
+    pub show: u32,
+    pub id: i32,
+    pub flags: u32,
+    pub name: Option<Vec<u8>>,
+    pub own_volume_bits: u32,
+    pub device_volume_bits: u32,
+    pub playing: bool,
+    pub paused: bool,
+    pub position_ms: u32,
+}
+
+impl GameStreamEntry {
+    pub fn own_volume(&self) -> f32 {
+        f32::from_bits(self.own_volume_bits)
+    }
+
+    pub fn device_volume(&self) -> f32 {
+        f32::from_bits(self.device_volume_bits)
+    }
+
+    pub fn is_looping(&self) -> bool {
+        (self.flags & crate::ishow_renderer::ISHOWF_LOOP) != 0
+    }
+}
+
+/// One active stream volume fade (`C_game::S_i_show_fade`, `game.h:198-205`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameStreamFade {
+    pub id: i32,
+    pub from_bits: u32,
+    pub to_bits: u32,
+    pub time: i16,
+    pub length: i16,
+}
+
+impl GameStreamFade {
+    pub fn from_volume(&self) -> f32 {
+        f32::from_bits(self.from_bits)
+    }
+
+    pub fn to_volume(&self) -> f32 {
+        f32::from_bits(self.to_bits)
+    }
+}
+
+/// Host-owned `C_game` stream/show list (`i_shows`, `i_show_fades`,
+/// `city_music_paused`), kept in sync with `GameInlineState::ishows` and
+/// `next_i_show_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameStreamRegistry {
+    pub shows: Vec<GameStreamEntry>,
+    pub fades: Vec<GameStreamFade>,
+    pub city_music_paused: bool,
+    pub city_music_off_calls: u32,
+    next_token: u32,
+}
+
+impl GameStreamRegistry {
+    pub fn clear(&mut self) {
+        self.shows.clear();
+        self.fades.clear();
+        self.city_music_paused = false;
+        self.city_music_off_calls = 0;
+        self.next_token = 0;
+    }
+
+    pub fn find(&self, id: i32) -> Option<&GameStreamEntry> {
+        self.shows.iter().rev().find(|entry| entry.id == id)
+    }
+
+    fn find_index(&self, id: i32) -> Option<usize> {
+        (0..self.shows.len())
+            .rev()
+            .find(|&i| self.shows[i].id == id)
+    }
 }
 
 /// One staged timer request, in call order. Host staging for the HUD
@@ -1628,6 +1722,7 @@ impl GameInlineState {
         self.light_cache_time = -1;
         // 0x5a0b07-0x5a0b4e: i_shows, i_show_fades.
         self.ishows.clear();
+        self.stream_shows.clear();
         lists.i_show_fades.clear();
         // 0x5a0b57-0x5a0b6f: next_i_show_id, next_sound_number,
         // sounds_fading, then sound_play_timer.time = 0 before
@@ -2203,6 +2298,227 @@ impl GameInlineState {
     /// Appended without dedup, mirroring the native list append.
     pub fn mission_subtitle_add(&mut self, id: u32) {
         self.subtitles.push(StagedSubtitle::Simple(id));
+    }
+
+    /// `AUTOSAVEGAME` (opcode 129) / `AUTOSAVEGAMEFULL` (opcode 130): runs
+    /// `G_LoadSaveClass::SaveGameFromScript(slot, full, message)` (GAME
+    /// `0x6072f0`) against the session's save-slot state and staged log.
+    pub fn save_game_from_script(&mut self, slot: u32, full: bool, message: bool) -> bool {
+        self.autosave_state
+            .save_game_from_script(slot, full, message, &mut self.autosave_log)
+    }
+
+    /// Reads the `mafiaLoadSave` autosave slot state.
+    pub fn autosave_state(&self) -> &crate::game_loadsave_lifecycle::SaveGameSlotState {
+        &self.autosave_state
+    }
+
+    /// Reads the staged autosave log (saves, profile-save counts, console
+    /// notifications).
+    pub fn autosave_log(&self) -> &crate::game_loadsave_lifecycle::StagedAutoSaveLog {
+        &self.autosave_log
+    }
+
+    /// FUNCTION: GAME RVA 0x1b5e90, VA 0x5b5e90 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:5980-5997`, `C_game::CreateIShow`): returns `-1`
+    /// without advancing `next_i_show_id` when sound is disabled; otherwise
+    /// allocates the next id, pushes the stream entry with own volume `1.0`
+    /// and device volume `music_volume * 1.0`, and inserts the id into
+    /// `ishows`.
+    pub fn create_ishow(&mut self, flags: u32, disable_sound: bool, music_volume: f32) -> i32 {
+        if disable_sound {
+            return -1;
+        }
+        let id = self.next_i_show_id;
+        self.next_i_show_id = self.next_i_show_id.wrapping_add(1);
+        let token = self.stream_shows.next_token;
+        self.stream_shows.next_token = self.stream_shows.next_token.wrapping_add(1);
+        self.stream_shows.shows.push(GameStreamEntry {
+            show: token,
+            id,
+            flags,
+            name: None,
+            own_volume_bits: 1.0_f32.to_bits(),
+            device_volume_bits: (music_volume * 1.0_f32).to_bits(),
+            playing: false,
+            paused: false,
+            position_ms: 0,
+        });
+        self.ishows.insert(id);
+        id
+    }
+
+    /// FUNCTION: GAME RVA 0x1b6110, VA 0x5b6110 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:6002-6039`, `C_game::OpenIShow`): scans
+    /// back-to-front for any other stream holding the same name (ASCII
+    /// case-insensitive, matching `_stricmp`) and destroys the first hit;
+    /// then stores `name` on `id` and returns `true` (or `false` if `id` is
+    /// absent).
+    pub fn open_ishow(&mut self, name: &[u8], id: i32) -> bool {
+        let duplicate = self
+            .stream_shows
+            .shows
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.id != id
+                    && entry
+                        .name
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+            })
+            .map(|entry| entry.id);
+        if let Some(doomed) = duplicate {
+            self.destroy_ishow(doomed);
+        }
+        let Some(pos) = self.stream_shows.find_index(id) else {
+            return false;
+        };
+        self.stream_shows.shows[pos].name = Some(name.to_vec());
+        true
+    }
+
+    /// FUNCTION: GAME RVA 0x1b62c0, VA 0x5b62c0 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:6044-6062`, `C_game::DestroyIShow`): scans
+    /// `i_shows` back-to-front, stops/closes/releases the matching entry, and
+    /// removes it via swap-with-back (`i_shows[i] = i_shows.back(); pop_back()`).
+    pub fn destroy_ishow(&mut self, id: i32) -> bool {
+        let Some(pos) = self.stream_shows.find_index(id) else {
+            return false;
+        };
+        self.stream_shows.shows.swap_remove(pos);
+        if self.stream_shows.find_index(id).is_none() {
+            self.ishows.remove(&id);
+        }
+        true
+    }
+
+    /// FUNCTION: GAME RVA 0x1b6520, VA 0x5b6520 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:6096-6106`, `C_game::IShowStoreVolume`): updates
+    /// the own volume of the last matching entry with `id`.
+    pub fn ishow_store_volume(&mut self, id: i32, volume: f32) {
+        if let Some(pos) = self.stream_shows.find_index(id) {
+            self.stream_shows.shows[pos].own_volume_bits = volume.to_bits();
+        }
+    }
+
+    /// FUNCTION: GAME RVA 0x1b6580, VA 0x5b6580 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:6110-6123`, `C_game::IShowLoop`): sets or clears
+    /// `ISHOWF_LOOP` on the last matching entry with `id`.
+    pub fn ishow_loop(&mut self, id: i32, looping: bool) {
+        if let Some(pos) = self.stream_shows.find_index(id) {
+            if looping {
+                self.stream_shows.shows[pos].flags |= crate::ishow_renderer::ISHOWF_LOOP;
+            } else {
+                self.stream_shows.shows[pos].flags &= !crate::ishow_renderer::ISHOWF_LOOP;
+            }
+        }
+    }
+
+    /// FUNCTION: GAME RVA 0x1b6710, VA 0x5b6710 (mafia-re `fe7e746`
+    /// `game/mission/game.cpp:6154-6178`, `C_game::IShowFade`): returns
+    /// immediately when `time_ms < 1`; drops any existing fade for `id` by
+    /// swap-with-back; checks `GetIShow(id)` (returning `false` if missing);
+    /// sets the stream's immediate volume to `music_volume * from`; and appends
+    /// a new fade `(id, from, to, time=0, length=time_ms as i16)`.
+    pub fn ishow_fade(
+        &mut self,
+        id: i32,
+        from: f32,
+        to: f32,
+        time_ms: i32,
+        music_volume: f32,
+    ) -> bool {
+        if time_ms < 1 {
+            return false;
+        }
+        if let Some(fade_pos) = (0..self.stream_shows.fades.len())
+            .rev()
+            .find(|&i| self.stream_shows.fades[i].id == id)
+        {
+            self.stream_shows.fades.swap_remove(fade_pos);
+        }
+        let Some(pos) = self.stream_shows.find_index(id) else {
+            return false;
+        };
+        self.stream_shows.shows[pos].device_volume_bits = (music_volume * from).to_bits();
+        self.stream_shows.fades.push(GameStreamFade {
+            id,
+            from_bits: from.to_bits(),
+            to_bits: to.to_bits(),
+            time: 0,
+            length: time_ms as i16,
+        });
+        true
+    }
+
+    /// `STREAM_PLAY` (opcode 183, `C_program.cpp:5486-5501`): if `id` resolves
+    /// to a live stream created through `create_ishow`, starts playback, sets
+    /// volume to `music_volume`, calls `IShowStoreVolume(id, 1.0)`, and notes
+    /// `CityMusicOff`. An orphan id manually inserted into `ishows` without a
+    /// backing stream still reports unavailable; a missing id advances
+    /// silently (native null guard).
+    pub fn stream_play(&mut self, id: i32, music_volume: f32) -> Result<bool, &'static str> {
+        if let Some(pos) = self.stream_shows.find_index(id) {
+            let entry = &mut self.stream_shows.shows[pos];
+            entry.playing = true;
+            entry.paused = false;
+            entry.device_volume_bits = music_volume.to_bits();
+            entry.own_volume_bits = 1.0_f32.to_bits();
+            self.stream_shows.city_music_off_calls =
+                self.stream_shows.city_music_off_calls.wrapping_add(1);
+            return Ok(true);
+        }
+        if self.ishows.contains(&id) {
+            return Err("session stream audio owner unavailable");
+        }
+        Ok(false)
+    }
+
+    /// `STREAM_PAUSE` (opcode 184, `C_program.cpp:5502-5512`): pauses a live
+    /// stream if present; missing ids advance silently (native null guard).
+    pub fn stream_pause(&mut self, id: i32) -> bool {
+        let Some(pos) = self.stream_shows.find_index(id) else {
+            return false;
+        };
+        self.stream_shows.shows[pos].playing = false;
+        self.stream_shows.shows[pos].paused = true;
+        true
+    }
+
+    /// `STREAM_STOP` (opcode 185, `C_program.cpp:5513-5526`): stops a live
+    /// stream and resets its playback position to 0 if present.
+    pub fn stream_stop(&mut self, id: i32) -> bool {
+        let Some(pos) = self.stream_shows.find_index(id) else {
+            return false;
+        };
+        let entry = &mut self.stream_shows.shows[pos];
+        entry.playing = false;
+        entry.paused = false;
+        entry.position_ms = 0;
+        true
+    }
+
+    /// `CITYMUSIC_OFF` (318) / `CITYMUSIC_ON` (319) ->
+    /// `C_game::CityMusicPaused(bool)` (GAME RVA `0x1ae300`, VA `0x5ae300`,
+    /// `game.cpp:3903-3911`).
+    pub fn set_city_music_paused(&mut self, paused: bool) {
+        self.stream_shows.city_music_paused = paused;
+    }
+
+    /// Reads the host-owned stream/show registry.
+    pub fn stream_shows(&self) -> &GameStreamRegistry {
+        &self.stream_shows
+    }
+
+    /// Reads the staged `city_music_paused` flag.
+    pub fn city_music_paused(&self) -> bool {
+        self.stream_shows.city_music_paused
+    }
+
+    /// `TIMEROFF` (opcode 51): clears any staged timer request.
+    pub fn timer_off(&mut self) {
+        self.timer_request = None;
     }
 
     /// `TIMERON` (opcode 50): stages the timer request words. Overwrites
@@ -8382,5 +8698,66 @@ mod tests {
         state.set_semaphore_phase_z(8);
         assert_eq!(state.semaphore_phase_x(), 3);
         assert_eq!(state.semaphore_phase_z(), 8);
+    }
+
+    #[test]
+    fn stream_registry_create_open_destroy_fade_loop_and_clear() {
+        let mut game = GameInlineState::default();
+        // Sound disabled returns -1 without consuming next_i_show_id.
+        assert_eq!(game.create_ishow(0, true, 0.8), -1);
+        assert!(game.stream_shows().shows.is_empty());
+
+        let s0 = game.create_ishow(0, false, 0.75);
+        let s1 = game.create_ishow(0, false, 0.75);
+        assert_eq!((s0, s1), (0, 1));
+        assert!(game.ishows.contains(&s0));
+        assert!(game.ishows.contains(&s1));
+        assert!(game.open_ishow(b"music\\m01.ogg", s0));
+        // Opening the same file case-insensitively on another id destroys the earlier show first.
+        assert!(game.open_ishow(b"MUSIC\\M01.OGG", s1));
+        assert!(!game.ishows.contains(&s0));
+        assert_eq!(game.stream_shows().shows.len(), 1);
+        assert_eq!(game.stream_shows().shows[0].id, s1);
+
+        // Loop flag, play, fade (with time_ms < 1 guard and dedup), pause, stop.
+        game.ishow_loop(s1, true);
+        assert!(game.stream_shows().find(s1).unwrap().is_looping());
+        assert_eq!(game.stream_play(s1, 0.5), Ok(true));
+        let playing = game.stream_shows().find(s1).unwrap();
+        assert!(playing.playing && !playing.paused);
+        assert_eq!(playing.device_volume(), 0.5);
+        assert_eq!(playing.own_volume(), 1.0);
+        assert_eq!(game.stream_shows().city_music_off_calls, 1);
+
+        assert!(!game.ishow_fade(s1, 0.2, 1.0, 0, 0.5));
+        assert!(game.ishow_fade(s1, 0.2, 1.0, 2000, 0.5));
+        assert!(game.ishow_fade(s1, 0.4, 0.8, 1500, 0.5));
+        assert_eq!(game.stream_shows().fades.len(), 1);
+        assert_eq!(game.stream_shows().fades[0].length, 1500);
+        assert_eq!(game.stream_shows().find(s1).unwrap().device_volume(), 0.2);
+
+        assert!(game.stream_pause(s1));
+        assert!(game.stream_shows().find(s1).unwrap().paused);
+        assert!(game.stream_stop(s1));
+        assert!(!game.stream_shows().find(s1).unwrap().paused);
+        assert!(!game.stream_shows().find(s1).unwrap().playing);
+
+        // DestroyIShow (GAME 0x5b62c0) swap-removes the matching entry.
+        let s2 = game.create_ishow(0, false, 1.0);
+        let s3 = game.create_ishow(0, false, 1.0);
+        assert!(game.destroy_ishow(s1));
+        assert!(!game.ishows.contains(&s1));
+        assert_eq!(game.stream_shows().shows[0].id, s3);
+        assert_eq!(game.stream_shows().shows[1].id, s2);
+
+        // CityMusicPaused & init_physics_clear.
+        game.set_city_music_paused(true);
+        assert!(game.city_music_paused());
+        let mut lists = GameInitLists::default();
+        game.init_physics_clear(&mut lists);
+        assert!(game.ishows.is_empty());
+        assert!(game.stream_shows().shows.is_empty());
+        assert!(game.stream_shows().fades.is_empty());
+        assert!(!game.city_music_paused());
     }
 }

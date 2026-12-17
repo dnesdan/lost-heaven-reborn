@@ -16,7 +16,7 @@ use crate::program_parameters::ScalarParameter;
 pub struct SessionProgramEffects<'a> {
     game: &'a mut GameInlineState,
     lights: crate::mission_effects::SessionLightGraph,
-    police: &'a crate::police_state::PoliceGameInitState,
+    police: &'a mut crate::police_state::PoliceGameInitState,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
 }
 
@@ -76,7 +76,7 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
     }
     fn effect(
         &mut self,
-        _fields: RuntimeView<'_>,
+        fields: RuntimeView<'_>,
         effect: RuntimeEffect,
         _published: Option<&ScalarParameter>,
     ) -> Result<(), String> {
@@ -104,13 +104,70 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
                 }
             }
             PlayStream(handle) => {
-                // Native GetIShow misses on an empty registry, so the arm
-                // advances silently; a live show needs the stream-audio
-                // application (Play/SetVolume/StoreVolume/CityMusicOff) and
-                // stays deferred.
-                if self.game.ishows.contains(&handle) {
-                    return Err("session stream audio owner unavailable".into());
+                self.game.stream_play(handle, 1.0).map_err(str::to_string)?;
+            }
+            CreateStream {
+                register,
+                name,
+                name_len,
+            } => {
+                let show_id = self.game.create_ishow(0, false, 1.0);
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = show_id as f32;
+                    }
                 }
+                let len = (name_len as usize).min(name.len());
+                self.game.open_ishow(&name[..len], show_id);
+            }
+            PauseStream(handle) => {
+                self.game.stream_pause(handle);
+            }
+            StopStream(handle) => {
+                self.game.stream_stop(handle);
+            }
+            DestroyStream(handle) => {
+                self.game.destroy_ishow(handle);
+            }
+            FadeStream {
+                handle,
+                from_bits,
+                to_bits,
+                time_ms,
+            } => {
+                self.game.ishow_fade(
+                    handle,
+                    f32::from_bits(from_bits),
+                    f32::from_bits(to_bits),
+                    time_ms,
+                    1.0,
+                );
+            }
+            LoopStream { handle, looping } => {
+                self.game.ishow_loop(handle, looping);
+            }
+            AutoSaveGame {
+                slot,
+                full,
+                message,
+            } => {
+                self.game.save_game_from_script(slot, full, message);
+            }
+            PoliceManagerOn {
+                arrest_text,
+                unknown2,
+            } => {
+                self.police.apply_set_active(true, arrest_text, unknown2);
+            }
+            TimerOff => {
+                self.game.timer_off();
+                self.hud()?.remove_flags(crate::indicators::INDF_TIMER);
+            }
+            ClearDifferences => {
+                self.game.set_clear_diff_data();
+            }
+            CityMusicPaused(paused) => {
+                self.game.set_city_music_paused(paused);
             }
             MissionObjectivesAdd(id) => self.game.mission_objectives_add(id as u32),
             MissionObjectivesRemove(id) => self.game.mission_objectives_remove(id as u32),
@@ -460,7 +517,7 @@ impl MissionLoadSession {
         let mut effects = SessionProgramEffects {
             game: &mut self.game_inline,
             lights,
-            police: &self.police_init,
+            police: &mut self.police_init,
             indicators: self.indicators.as_mut(),
         };
         self.loader
@@ -496,7 +553,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
-                    police: &session.police_init,
+                    police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
                 };
                 operation(
@@ -545,7 +602,7 @@ impl MissionLoadSession {
                     .global_program_game_init(&mut SessionProgramEffects {
                         game: &mut session.game_inline,
                         lights,
-                        police: &session.police_init,
+                        police: &mut session.police_init,
                         indicators: session.indicators.as_mut(),
                     })
             },
@@ -583,7 +640,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
-                    police: &session.police_init,
+                    police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
                 };
                 session
@@ -644,7 +701,7 @@ impl MissionLoadSession {
                 let mut effects = SessionProgramEffects {
                     game: &mut session.game_inline,
                     lights,
-                    police: &session.police_init,
+                    police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
                 };
                 session

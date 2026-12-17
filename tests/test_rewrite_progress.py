@@ -598,9 +598,12 @@ class RewriteProgressTests(unittest.TestCase):
         # +9 new contract entries (C_game::DoneIntern, C_cache_base_block::Close/
         # Tick/ActivateBlock/DeactivateBlock, C_rmorf::C_rmorf/Mission_Start/
         # Mission_Done/Tick) completing 31/31 steps of C_game::Init on MISE01 and Freeride,
-        # plus +1 contract entry (G_LoadSaveClass::FreerideSetupAfter 0x60eef0) in M9.
-        self.assertEqual(game["stubs"], 292)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 - 3 - 2 - 292,
+        # plus +1 contract entry (G_LoadSaveClass::FreerideSetupAfter 0x60eef0) in M9,
+        # plus +5 contract entries (G_LoadSaveClass::SaveGameEnumRelease/SaveGameSelect/
+        # SaveGameCreate/GetScreenShotIdx/SaveGameFromScript) and -2 stubs graduated to real
+        # ports (C_game::DestroyIShow 0x5b62c0, C_game::IShowFade 0x5b6710) in M10.
+        self.assertEqual(game["stubs"], 290)
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 290,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

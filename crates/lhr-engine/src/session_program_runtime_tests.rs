@@ -445,3 +445,97 @@ fn explicit_tick_step_counts_once_not_once_per_program_instruction() {
     assert_eq!(session.game_state().game_frame_count(), 2);
     assert_eq!(session.game_state().get_init_frames(), 2);
 }
+
+#[test]
+fn autosavegame_stages_saves_honors_skip_save_and_disposes_cleanly() {
+    let fixture = fixture(
+        b"commandblock 1\nautosavegame 5001\nautosavegame 5002,0\nautosavegamefull 5003,1\ncommandblock 0",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.game_inline.autosave_state.skip_save = true;
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+    assert!(!session.game_state().autosave_state().skip_save);
+    assert_eq!(session.game_state().autosave_state().mission_name_id, 5003);
+    let log = session.game_state().autosave_log();
+    assert_eq!(log.saves.len(), 2);
+    assert_eq!(log.saves[0].head.number, 2);
+    assert!(!log.saves[0].full);
+    assert_eq!(log.saves[1].head.number, 3);
+    assert!(log.saves[1].full);
+    assert_eq!(log.profile_saves, 2);
+    assert_eq!(
+        log.console_messages,
+        vec![(crate::game_loadsave_lifecycle::TEXT_GAME_SAVED, 0x00ff_ffff)]
+    );
+    finish(&mut session);
+}
+
+#[test]
+fn stream_lifecycle_policemanager_on_timeroff_cleardifferences_and_citymusic_update_session() {
+    let fixture = fixture(
+        b"commandblock 1\ndim_flt 1\nstream_create 0,\"music\\theme.ogg\"\nstream_setloop 0,1\nstream_play 0\nstream_fadevol 0,1200,0.2,0.9\nstream_pause 0\nstream_stop 0\nstream_destroy 0\npolicemanager_on 980010,1\ntimeron 1,2,3,4\ntimeroff\ncleardifferences\ncitymusic_off\ncommandblock 0",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session
+        .indicators
+        .as_mut()
+        .unwrap()
+        .add_flags(crate::indicators::INDF_TIMER);
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+
+    // Stream created with id 0, played, faded, paused, stopped, and destroyed cleanly.
+    let floats = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap()
+        .fields
+        .floats
+        .as_deref()
+        .unwrap();
+    assert_eq!(floats, &[0.0]);
+    assert!(session.game_state().stream_shows().shows.is_empty());
+    assert_eq!(session.game_state().stream_shows().city_music_off_calls, 1);
+    assert_eq!(session.game_state().stream_shows().fades.len(), 1);
+    assert!(session.game_state().city_music_paused());
+
+    // Police manager activated with the exact script arguments.
+    assert!(session.police_init().active());
+
+    // TimerOff cleared the staged timer and removed INDF_TIMER from HUD.
+    assert_eq!(session.game_state().timer_request(), None);
+    assert!(!session
+        .indicators
+        .as_ref()
+        .unwrap()
+        .is_shown(crate::indicators::INDF_TIMER));
+
+    // ClearDifferences latched the game flag.
+    assert!(session.game_state().clear_diff_data());
+
+    finish(&mut session);
+}
+
+#[test]
+fn compareownerwithex_branches_on_live_human_car_ownership() {
+    let fixture = fixture(
+        b"commandblock 1\ndim_act 2\ndim_flt 1\nfindactor 0,\"alpha\"\ncompareownerwithex 0,1,in_none,other\nlabel in_none\nlet flt[0] = 1\ngoto done\nlabel other\nlet flt[0] = 2\nlabel done\ncommandblock 0",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+    // "alpha" is a non-human actor (kind 1), so COMPAREOWNERWITHEX falls through
+    // to the next instruction (`label in_none` -> sets flt[0] = 1.0).
+    let floats = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap()
+        .fields
+        .floats
+        .as_deref()
+        .unwrap();
+    assert_eq!(floats, &[1.0]);
+    finish(&mut session);
+}

@@ -1,0 +1,755 @@
+//! Authentic Lost Heaven visual environment derivation (`LabEnvironment`) from
+//! a live [`MissionLoadSession`]'s real scene sectors, fog lights, ambient/sun
+//! lights, camera far clip plane, and weather system words.
+//!
+//! # Backdrop-sector & sky diagnosis
+//!
+//! Original Mafia `scene2.bin` chunk `0x3200` (`CT_BG_COLOR`) is read and
+//! ignored natively (zeroed into `scene.field_220`), while the visible sky is
+//! drawn by the `Backdrop sector` (`scene.sectors[1]`, e.g. `zapad` containing
+//! `Box03`/`Box02`/`slunko` in `freeride` or `Box01` in `MISE01`) and blended
+//! into the horizon by the active sector's `I3DLIGHT_FOG` (`mlha`, light type
+//! `5`) light.
+//!
+//! When `scene_render::snapshot_scene` evaluates LOD for backdrop frames using
+//! the world-space camera position instead of the backdrop-space origin
+//! `[0, 0, 0]`, distant player spawns (such as Freeride at `[-1985, -3, 29]`)
+//! LOD-cull `Box03`/`Box02` out of `snapshot.frame.backdrop.draws`, leaving
+//! only the renderer's clear color (`LabEnvironment::default().background`,
+//! near-black `[0.025, 0.035, 0.055]`) with distance fog disabled.
+//!
+//! This module reads the real scene fog light, ambient/directional lights,
+//! camera far plane, and weather words (`WSF_ON` / `WSF_SNOW` / `W_COUNT` /
+//! `W_WIND`) from [`MissionLoadSession`] to populate a validated
+//! [`lhr_render::LabEnvironment`] (preserving `DebugView::Source` so baked
+//! lightmaps and vertex lighting stay authentic), with a tasteful Lost Heaven
+//! daytime/nighttime fallback only when a scene leaves fog and ambient lights
+//! absent or zeroed.
+#![forbid(unsafe_code)]
+
+use lhr_engine::{
+    frame_transform::FrameKey, mission_load_session::MissionLoadSession,
+    scene_ownership::SectorKey, scene_weather,
+};
+use lhr_render::{DebugView, LabEnvironment, Renderer, Weather};
+
+/// Default camera far clip plane in meters when a scene has no active camera.
+const DEFAULT_CAMERA_FAR_M: f32 = 280.0;
+/// Luminance threshold separating daytime vs nighttime ambient lighting.
+const DAYTIME_AMBIENT_LUMINANCE_THRESHOLD: f32 = 0.25;
+/// Maximum camera eye coordinate accepted by `Renderer::set_lab_environment`.
+const MAX_LAB_EYE_COORD: f32 = 1.0e8;
+/// Wrap period for `Renderer::set_lab_environment` preview time (seconds).
+const MAX_LAB_PREVIEW_SECONDS: f32 = 1.0e6;
+/// Particle count corresponding to full (`1.0`) screen-space precipitation preview.
+const FULL_PRECIPITATION_PARTICLE_COUNT: f32 = 1500.0;
+
+/// Daytime Lost Heaven fallback sky clear color (crisp 1930s sky-blue).
+const FALLBACK_DAY_SKY: [f32; 3] = [0.42, 0.56, 0.72];
+/// Daytime Lost Heaven fallback horizon haze fog color.
+const FALLBACK_DAY_FOG: [f32; 3] = [0.38, 0.45, 0.52];
+/// Nighttime Lost Heaven fallback sky clear color (deep midnight blue-indigo).
+const FALLBACK_NIGHT_SKY: [f32; 3] = [0.065, 0.095, 0.165];
+/// Nighttime Lost Heaven fallback atmospheric street-haze fog color.
+const FALLBACK_NIGHT_FOG: [f32; 3] = [0.075, 0.095, 0.145];
+
+/// Extracted `I3DLIGHT_FOG` / `I3DLIGHT_POINTFOG` parameters from a live scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedFogLight {
+    /// LS3DF light type (`5` = `I3DLIGHT_FOG`, `7` = `I3DLIGHT_POINTFOG`).
+    pub light_type: u32,
+    /// Unscaled diffuse RGB (`0.0..=1.0`).
+    pub color: [f32; 3],
+    /// Near fog fraction (`range[0] * 0.01`, e.g. `0.30` for 30%).
+    pub near_frac: f32,
+    /// Far fog fraction (`range[1] * 0.01`, e.g. `1.00` for 100%).
+    pub far_frac: f32,
+}
+
+/// Extracted directional sun/moon light (`I3DLIGHT_DIRECTIONAL`, type `3`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedSunLight {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub direction: [f32; 3],
+}
+
+/// Raw atmospheric inputs extracted from a live [`MissionLoadSession`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedSceneAtmosphere {
+    pub fog_light: Option<ExtractedFogLight>,
+    pub ambient_color: Option<[f32; 3]>,
+    pub sun_light: Option<ExtractedSunLight>,
+    pub camera_far: f32,
+    pub weather_flags: u32,
+    pub weather_count: u32,
+    pub weather_density: f32,
+    pub weather_wind_x: f32,
+}
+
+impl Default for ExtractedSceneAtmosphere {
+    fn default() -> Self {
+        Self {
+            fog_light: None,
+            ambient_color: None,
+            sun_light: None,
+            camera_far: DEFAULT_CAMERA_FAR_M,
+            weather_flags: 0,
+            weather_count: 0,
+            weather_density: 0.0,
+            weather_wind_x: 0.15,
+        }
+    }
+}
+
+/// Complete presentation environment derived for a live [`MissionLoadSession`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionVisualEnvironment {
+    pub environment: LabEnvironment,
+    /// Active camera eye in GPU presentation space (`[x, y, -z]`, matching
+    /// `scene_render.rs` Z reflection) for accurate distance-fog evaluation.
+    pub eye: [f32; 3],
+    /// Active camera far clip plane in meters.
+    pub camera_far: f32,
+    /// `true` if fog came from an enabled scene fog light rather than fallback.
+    pub fog_from_scene: bool,
+    /// `true` if ambient sky tint came from an enabled scene ambient light.
+    pub ambient_from_scene: bool,
+    /// `true` if rain/snow preview came from live scene weather words (`WSF_ON`).
+    pub weather_from_scene: bool,
+}
+
+fn sanitize_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_unit(rgb[0]),
+        sanitize_unit(rgb[1]),
+        sanitize_unit(rgb[2]),
+    ]
+}
+
+fn rgb_is_nonzero(rgb: [f32; 3]) -> bool {
+    rgb[0].max(rgb[1]).max(rgb[2]) > 0.001
+}
+
+fn rgb_luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = sanitize_unit(t);
+    [
+        sanitize_unit(a[0] + (b[0] - a[0]) * t),
+        sanitize_unit(a[1] + (b[1] - a[1]) * t),
+        sanitize_unit(a[2] + (b[2] - a[2]) * t),
+    ]
+}
+
+/// Heuristic fallback for mission time-of-day used ONLY when a scene leaves
+/// both fog and ambient lights absent or zeroed.
+pub fn is_night_mission(mission_name: &str) -> bool {
+    let lower = mission_name.trim().to_ascii_lowercase();
+    lower.contains("night")
+        || lower.contains("noc")
+        || matches!(
+            lower.as_str(),
+            "mise01" | "mise04" | "mise07" | "mise10" | "mise12" | "mise15" | "mise16" | "mise18"
+        )
+}
+
+/// Convert a PC/source-space camera position `[x, y, z]` into GPU presentation
+/// space `[x, y, -z]` (clamped and finite for `Renderer::set_lab_environment`).
+pub fn reflect_eye_to_gpu(pc_pos: [f32; 3]) -> [f32; 3] {
+    let sanitize = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-MAX_LAB_EYE_COORD, MAX_LAB_EYE_COORD)
+        } else {
+            0.0
+        }
+    };
+    [
+        sanitize(pc_pos[0]),
+        sanitize(pc_pos[1]),
+        sanitize(-pc_pos[2]),
+    ]
+}
+
+/// Read the active camera eye in GPU presentation space (`[x, y, -z]`), falling
+/// back to `fallback_pc_pos` reflected along Z if no active camera is present.
+pub fn presentation_camera_eye(
+    session: &MissionLoadSession,
+    fallback_pc_pos: [f32; 3],
+) -> [f32; 3] {
+    let arena = session.arena();
+    if let Ok(Some(scene_key)) = session.scene() {
+        if let Ok(Some(camera)) = arena.scene_active_camera(scene_key) {
+            if let Ok(state) = arena.state(camera.frame()) {
+                let elements = state.world.elements;
+                let world_pos = [elements[12], elements[13], elements[14]];
+                if world_pos.iter().all(|v| v.is_finite()) {
+                    return reflect_eye_to_gpu(world_pos);
+                }
+            }
+        }
+    }
+    reflect_eye_to_gpu(fallback_pc_pos)
+}
+
+fn read_fog_light_from_key(
+    arena: &lhr_engine::model_loading::ModelArena,
+    key: FrameKey,
+) -> Option<ExtractedFogLight> {
+    let state = arena.state(key).ok()?;
+    if state.flags & 1 == 0 {
+        return None;
+    }
+    let light = arena.light(key).ok()?;
+    if !matches!(light.light_type, 5 | 7) {
+        return None;
+    }
+    let color = sanitize_rgb(light.color);
+    if !rgb_is_nonzero(color) {
+        return None;
+    }
+    let (near_frac, far_frac) = if light.far_scaled.is_finite() && light.far_scaled > 0.0 {
+        (
+            if light.near_scaled.is_finite() {
+                light.near_scaled
+            } else {
+                0.0
+            },
+            light.far_scaled,
+        )
+    } else {
+        (
+            if light.range[0].is_finite() {
+                light.range[0] * 0.01
+            } else {
+                0.2
+            },
+            if light.range[1].is_finite() && light.range[1] > 0.0 {
+                light.range[1] * 0.01
+            } else {
+                1.0
+            },
+        )
+    };
+    Some(ExtractedFogLight {
+        light_type: light.light_type,
+        color,
+        near_frac,
+        far_frac,
+    })
+}
+
+/// Extract real fog, ambient, directional sun, camera far-plane, and weather
+/// words directly from a live [`MissionLoadSession`].
+pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneAtmosphere {
+    let mut out = ExtractedSceneAtmosphere::default();
+    let Ok(Some(scene_key)) = session.scene() else {
+        return out;
+    };
+    let arena = session.arena();
+    let Ok(scene) = arena.scene(scene_key) else {
+        return out;
+    };
+    let primary_sector = scene.sectors[0];
+
+    // Camera far clip plane and active camera sector.
+    let mut camera_sector = None;
+    if let Ok(Some(camera)) = arena.scene_active_camera(scene_key) {
+        if let Ok(cam) = arena.camera(camera) {
+            if let Some(far) = cam.scalar(0x148) {
+                if far.is_finite() && far > 1.0 {
+                    out.camera_far = far.clamp(10.0, 100_000.0);
+                }
+            }
+            camera_sector = cam.sector;
+        }
+    }
+
+    // Check camera sector first, then Primary sector (deduplicated, allocation-free).
+    let candidate_sectors: [Option<SectorKey>; 2] = match camera_sector {
+        Some(sec) if sec != primary_sector => [Some(sec), Some(primary_sector)],
+        _ => [Some(primary_sector), None],
+    };
+
+    let mut best_ambient_lum: f32 = 0.0;
+    let mut best_sun_lum: f32 = 0.0;
+
+    for sector_key in candidate_sectors.into_iter().flatten() {
+        let Ok(sector) = arena.sector(sector_key) else {
+            continue;
+        };
+
+        // Fast-path: sector's selected fog_light pointer.
+        if out.fog_light.is_none() {
+            if let Some(fog_key) = sector.fog_light {
+                out.fog_light = read_fog_light_from_key(arena, fog_key);
+            }
+        }
+
+        // Single pass over sector lights for fallback fog, ambient, and sun.
+        for &light_key in &sector.lights {
+            let Ok(state) = arena.state(light_key) else {
+                continue;
+            };
+            if state.flags & 1 == 0 {
+                continue;
+            }
+            let Ok(light) = arena.light(light_key) else {
+                continue;
+            };
+            match light.light_type {
+                5 | 7 if out.fog_light.is_none() => {
+                    out.fog_light = read_fog_light_from_key(arena, light_key);
+                }
+                4 => {
+                    // I3DLIGHT_AMBIENT: scaled_color = color * intensity.
+                    let raw = if light.scaled_color.iter().all(|v| v.is_finite())
+                        && rgb_is_nonzero(sanitize_rgb(light.scaled_color))
+                    {
+                        light.scaled_color
+                    } else {
+                        let p = if light.intensity.is_finite() {
+                            light.intensity.max(0.0)
+                        } else {
+                            1.0
+                        };
+                        [light.color[0] * p, light.color[1] * p, light.color[2] * p]
+                    };
+                    let rgb = sanitize_rgb(raw);
+                    let lum = rgb_luminance(rgb);
+                    if lum > best_ambient_lum && rgb_is_nonzero(rgb) {
+                        best_ambient_lum = lum;
+                        out.ambient_color = Some(rgb);
+                    }
+                }
+                3 => {
+                    // I3DLIGHT_DIRECTIONAL: sun/moon key light.
+                    let rgb = sanitize_rgb(light.color);
+                    let intensity = if light.intensity.is_finite() {
+                        light.intensity.clamp(0.0, 4.0)
+                    } else {
+                        1.0
+                    };
+                    let score = rgb_luminance(rgb) * intensity;
+                    if score > best_sun_lum && rgb_is_nonzero(rgb) {
+                        best_sun_lum = score;
+                        out.sun_light = Some(ExtractedSunLight {
+                            color: rgb,
+                            intensity,
+                            direction: light.direction,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Read live scene weather words from SceneResources construction.
+    if let Some(construction) = session.resources().construction(scene_key) {
+        out.weather_flags = construction.weather_word(0x298).unwrap_or(0);
+        out.weather_count = construction.weather_word(0x2c0).unwrap_or(0);
+        out.weather_density = construction
+            .weather_word(0x2ac)
+            .map(f32::from_bits)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        out.weather_wind_x = construction
+            .weather_word(0x2c8)
+            .map(f32::from_bits)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.15);
+    }
+
+    out
+}
+
+/// Convert a light travel direction `[dx, dy, dz]` (pointing *from* the sun
+/// toward the ground) into `(azimuth_degrees, elevation_degrees)` for
+/// [`LabEnvironment`].
+fn sun_angles_from_direction(direction: [f32; 3]) -> (f32, f32) {
+    if !direction.iter().all(|v| v.is_finite()) {
+        return (-35.0, 45.0);
+    }
+    // `LabEnvironment` stores the vector pointing TOWARD the sun.
+    let to_sun = [-direction[0], -direction[1], -direction[2]];
+    let len_sq = to_sun[0] * to_sun[0] + to_sun[1] * to_sun[1] + to_sun[2] * to_sun[2];
+    if !len_sq.is_finite() || len_sq < 1.0e-8 {
+        return (-35.0, 45.0);
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let nx = to_sun[0] * inv;
+    let ny = (to_sun[1] * inv).clamp(-1.0, 1.0);
+    let nz = to_sun[2] * inv;
+    let elevation = ny.asin().to_degrees().clamp(-90.0, 90.0);
+    let azimuth = nx.atan2(nz).to_degrees().clamp(-180.0, 180.0);
+    (azimuth, elevation)
+}
+
+/// Build a validated [`LabEnvironment`] purely from [`ExtractedSceneAtmosphere`]
+/// and `mission_name`. Returns `(env, fog_from_scene, ambient_from_scene, weather_from_scene)`.
+pub fn build_lab_environment(
+    atmosphere: &ExtractedSceneAtmosphere,
+    mission_name: &str,
+) -> (LabEnvironment, bool, bool, bool) {
+    let camera_far = if atmosphere.camera_far.is_finite() && atmosphere.camera_far > 10.0 {
+        atmosphere.camera_far.clamp(10.0, 100_000.0)
+    } else {
+        DEFAULT_CAMERA_FAR_M
+    };
+
+    let ambient_color = atmosphere
+        .ambient_color
+        .map(sanitize_rgb)
+        .filter(|&c| rgb_is_nonzero(c));
+    let ambient_from_scene = ambient_color.is_some();
+
+    let night_hint = match ambient_color {
+        Some(amb) => rgb_luminance(amb) < DAYTIME_AMBIENT_LUMINANCE_THRESHOLD,
+        None => is_night_mission(mission_name),
+    };
+
+    // 1. Fog parameters from real I3DLIGHT_FOG / I3DLIGHT_POINTFOG, or authentic fallback.
+    let (fog_color, fog_start, fog_end, fog_from_scene) = match atmosphere.fog_light {
+        Some(fog) if rgb_is_nonzero(sanitize_rgb(fog.color)) => {
+            let color = sanitize_rgb(fog.color);
+            let (start, end) = if fog.light_type == 5 {
+                let far_frac = if fog.far_frac.is_finite() && fog.far_frac > 0.01 {
+                    fog.far_frac.clamp(0.05, 10.0)
+                } else {
+                    1.0
+                };
+                let near_frac = if fog.near_frac.is_finite() {
+                    fog.near_frac.clamp(0.0, 0.98)
+                } else {
+                    0.25
+                };
+                let end = (camera_far * far_frac).clamp(15.0, 100_000.0);
+                let start = (end * near_frac).clamp(0.0, end - 1.0);
+                (start, end)
+            } else {
+                let end = (camera_far * 0.95).clamp(15.0, 100_000.0);
+                let start = (end * 0.20).clamp(0.0, end - 1.0);
+                (start, end)
+            };
+            (color, start, end, true)
+        }
+        _ => {
+            if night_hint {
+                let end = (camera_far * 0.90).clamp(40.0, 100_000.0);
+                let start = (end * 0.20).clamp(15.0, end - 1.0);
+                (FALLBACK_NIGHT_FOG, start, end, false)
+            } else {
+                let end = camera_far.clamp(60.0, 100_000.0);
+                let start = (end * 0.30).clamp(20.0, end - 1.0);
+                (FALLBACK_DAY_FOG, start, end, false)
+            }
+        }
+    };
+
+    // 2. Sky clear color (`background`), harmonized with real scene fog + ambient.
+    let background = match (fog_from_scene, ambient_color) {
+        (true, Some(amb)) => {
+            if rgb_luminance(amb) >= DAYTIME_AMBIENT_LUMINANCE_THRESHOLD {
+                // Daytime: lift toward real sky-blue ambient while harmonizing with horizon fog.
+                lerp_rgb(fog_color, amb, 0.65)
+            } else {
+                // Nighttime: deep atmospheric midnight indigo matching MISE01 night skybox.
+                lerp_rgb(fog_color, amb, 0.45)
+            }
+        }
+        (true, None) => fog_color,
+        (false, Some(amb)) => amb,
+        (false, None) => {
+            if night_hint {
+                FALLBACK_NIGHT_SKY
+            } else {
+                FALLBACK_DAY_SKY
+            }
+        }
+    };
+
+    // 3. Directional sun/moon metadata (kept accurate while DebugView::Source preserves baked light).
+    let (sun_color, sun_intensity, sun_azimuth_degrees, sun_elevation_degrees) =
+        match atmosphere.sun_light {
+            Some(sun) => {
+                let (az, el) = sun_angles_from_direction(sun.direction);
+                let intensity = if sun.intensity.is_finite() {
+                    sun.intensity.clamp(0.0, 4.0)
+                } else {
+                    0.7
+                };
+                (sanitize_rgb(sun.color), intensity, az, el)
+            }
+            None if night_hint => ([0.54, 0.60, 0.68], 0.3, -30.0, 50.0),
+            None => ([1.0, 0.95, 0.85], 0.7, -35.0, 45.0),
+        };
+    let ambient_scalar = match ambient_color {
+        Some(amb) => rgb_luminance(amb).clamp(0.1, 2.0),
+        None if night_hint => 0.25,
+        None => 0.65,
+    };
+
+    // 4. Live rain/snow precipitation from LS3DF scene weather words.
+    let weather_on =
+        scene_weather::weather_is_on(atmosphere.weather_flags) && atmosphere.weather_count > 0;
+    let (weather, precipitation, wind, weather_from_scene) = if weather_on {
+        let kind = if scene_weather::weather_is_snow(atmosphere.weather_flags) {
+            Weather::Snow
+        } else {
+            Weather::Rain
+        };
+        let amount =
+            (atmosphere.weather_count as f32 / FULL_PRECIPITATION_PARTICLE_COUNT).clamp(0.15, 1.0);
+        let wind = if atmosphere.weather_wind_x.is_finite() {
+            atmosphere.weather_wind_x.clamp(-2.0, 2.0)
+        } else {
+            0.15
+        };
+        (kind, amount, wind, true)
+    } else {
+        (Weather::Clear, 0.0, 0.15, false)
+    };
+
+    let env = LabEnvironment {
+        enabled: true,
+        background,
+        ambient: ambient_scalar,
+        sun_intensity,
+        sun_azimuth_degrees,
+        sun_elevation_degrees,
+        sun_color,
+        exposure: 1.0,
+        saturation: 1.0,
+        fog_start,
+        fog_end: fog_end.max(fog_start + 1.0),
+        fog_color,
+        fog_enabled: true,
+        weather,
+        precipitation,
+        wind,
+        debug_view: DebugView::Source,
+    };
+
+    (env, fog_from_scene, ambient_from_scene, weather_from_scene)
+}
+
+/// Derive a complete [`SessionVisualEnvironment`] from a live [`MissionLoadSession`].
+pub fn derive_session_visual_environment(
+    session: &MissionLoadSession,
+    mission_name: &str,
+    fallback_camera_pos_pc: [f32; 3],
+) -> SessionVisualEnvironment {
+    let atmosphere = extract_scene_atmosphere(session);
+    let (environment, fog_from_scene, ambient_from_scene, weather_from_scene) =
+        build_lab_environment(&atmosphere, mission_name);
+    let eye = presentation_camera_eye(session, fallback_camera_pos_pc);
+    SessionVisualEnvironment {
+        environment,
+        eye,
+        camera_far: atmosphere.camera_far,
+        fog_from_scene,
+        ambient_from_scene,
+        weather_from_scene,
+    }
+}
+
+/// Derive and apply the mission's authentic visual environment to `renderer`.
+pub fn apply_session_visual_environment(
+    renderer: &mut Renderer,
+    session: &MissionLoadSession,
+    mission_name: &str,
+    fallback_camera_pos_pc: [f32; 3],
+    preview_seconds: f32,
+) -> Result<SessionVisualEnvironment, String> {
+    let derived = derive_session_visual_environment(session, mission_name, fallback_camera_pos_pc);
+    let seconds = if preview_seconds.is_finite() && preview_seconds >= 0.0 {
+        preview_seconds % MAX_LAB_PREVIEW_SECONDS
+    } else {
+        0.0
+    };
+    renderer.set_lab_environment(derived.environment, derived.eye, seconds)?;
+    Ok(derived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeride_real_lights_derive_authentic_daytime_sky_and_linear_fog() {
+        // Exact parameters observed in real `missions/freeride/scene2.bin`.
+        let atmosphere = ExtractedSceneAtmosphere {
+            fog_light: Some(ExtractedFogLight {
+                light_type: 5,
+                color: [0.333, 0.376, 0.400],
+                near_frac: 0.30,
+                far_frac: 1.00,
+            }),
+            ambient_color: Some([0.4693, 0.5512, 0.6981]),
+            sun_light: Some(ExtractedSunLight {
+                color: [0.804, 0.596, 0.361],
+                intensity: 2.0,
+                direction: [0.24309, -0.90262, -0.35523],
+            }),
+            camera_far: 280.0,
+            weather_flags: 0x6,
+            weather_count: 1000,
+            weather_density: 0.025,
+            weather_wind_x: 0.1987,
+        };
+        let (env, fog_real, amb_real, weather_real) =
+            build_lab_environment(&atmosphere, "freeride");
+        assert!(env.validate().is_ok());
+        assert!(env.enabled);
+        assert!(env.fog_enabled);
+        assert!(fog_real);
+        assert!(amb_real);
+        assert!(!weather_real);
+        assert_eq!(env.debug_view, DebugView::Source);
+        assert_eq!(env.weather, Weather::Clear);
+        assert_eq!(env.precipitation, 0.0);
+        assert_eq!(env.fog_color, [0.333, 0.376, 0.400]);
+        assert!((env.fog_start - 84.0).abs() < 1e-3);
+        assert!((env.fog_end - 280.0).abs() < 1e-3);
+        // Daytime sky must be clearly blue-tinted and bright, never near-black.
+        assert!(env.background[2] > env.background[0]);
+        assert!(env.background[2] > 0.55);
+        assert!(env.sun_elevation_degrees > 60.0);
+    }
+
+    #[test]
+    fn mise01_real_lights_derive_authentic_midnight_indigo_and_night_fog() {
+        // Exact parameters observed in real `missions/MISE01/scene2.bin`.
+        let atmosphere = ExtractedSceneAtmosphere {
+            fog_light: Some(ExtractedFogLight {
+                light_type: 5,
+                color: [0.067, 0.086, 0.141],
+                near_frac: 0.20,
+                far_frac: 0.90,
+            }),
+            ambient_color: Some([0.1083, 0.1272, 0.1611]),
+            sun_light: Some(ExtractedSunLight {
+                color: [0.537, 0.604, 0.627],
+                intensity: 0.3,
+                direction: [0.24309, -0.83593, -0.49206],
+            }),
+            camera_far: 300.0,
+            weather_flags: 0x6,
+            weather_count: 1000,
+            weather_density: 0.025,
+            weather_wind_x: 0.1987,
+        };
+        let (env, fog_real, amb_real, weather_real) = build_lab_environment(&atmosphere, "MISE01");
+        assert!(env.validate().is_ok());
+        assert!(env.enabled);
+        assert!(env.fog_enabled);
+        assert!(fog_real);
+        assert!(amb_real);
+        assert!(!weather_real);
+        assert_eq!(env.debug_view, DebugView::Source);
+        assert_eq!(env.fog_color, [0.067, 0.086, 0.141]);
+        assert!((env.fog_start - 54.0).abs() < 1e-3);
+        assert!((env.fog_end - 270.0).abs() < 1e-3);
+        // Deep midnight blue-indigo: blue dominates, noticeably above flat black.
+        assert!(env.background[2] > env.background[0]);
+        assert!(env.background[2] > 0.12 && env.background[2] < 0.25);
+    }
+
+    #[test]
+    fn zeroed_scene_falls_back_cleanly_for_day_and_night_missions() {
+        let empty = ExtractedSceneAtmosphere::default();
+
+        let (day_env, day_fog, day_amb, day_weather) = build_lab_environment(&empty, "freeride");
+        assert!(day_env.validate().is_ok());
+        assert!(!day_fog && !day_amb && !day_weather);
+        assert_eq!(day_env.background, FALLBACK_DAY_SKY);
+        assert_eq!(day_env.fog_color, FALLBACK_DAY_FOG);
+        assert!(day_env.fog_enabled);
+        assert!(day_env.fog_end > day_env.fog_start);
+
+        let (night_env, night_fog, night_amb, night_weather) =
+            build_lab_environment(&empty, "MISE01");
+        assert!(night_env.validate().is_ok());
+        assert!(!night_fog && !night_amb && !night_weather);
+        assert_eq!(night_env.background, FALLBACK_NIGHT_SKY);
+        assert_eq!(night_env.fog_color, FALLBACK_NIGHT_FOG);
+        assert!(night_env.fog_enabled);
+        assert!(night_env.fog_end > night_env.fog_start);
+        assert!(day_env.background[2] > night_env.background[2]);
+    }
+
+    #[test]
+    fn live_weather_words_activate_rain_and_snow_preview_with_clamped_wind() {
+        let rain_atmo = ExtractedSceneAtmosphere {
+            weather_flags: scene_weather::WSF_ON,
+            weather_count: 1000,
+            weather_wind_x: 0.75,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (rain_env, _, _, rain_active) = build_lab_environment(&rain_atmo, "MISE01");
+        assert!(rain_env.validate().is_ok());
+        assert!(rain_active);
+        assert_eq!(rain_env.weather, Weather::Rain);
+        assert!(rain_env.precipitation > 0.5 && rain_env.precipitation <= 1.0);
+        assert!((rain_env.wind - 0.75).abs() < 1e-6);
+
+        let snow_atmo = ExtractedSceneAtmosphere {
+            weather_flags: scene_weather::WSF_ON | scene_weather::WSF_SNOW,
+            weather_count: 3000,
+            weather_wind_x: -9.0,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (snow_env, _, _, snow_active) = build_lab_environment(&snow_atmo, "freeride");
+        assert!(snow_env.validate().is_ok());
+        assert!(snow_active);
+        assert_eq!(snow_env.weather, Weather::Snow);
+        assert_eq!(snow_env.precipitation, 1.0);
+        assert_eq!(snow_env.wind, -2.0);
+    }
+
+    #[test]
+    fn nonfinite_and_extreme_inputs_produce_valid_environment_and_reflected_eye() {
+        let broken = ExtractedSceneAtmosphere {
+            fog_light: Some(ExtractedFogLight {
+                light_type: 5,
+                color: [f32::NAN, 0.5, f32::INFINITY],
+                near_frac: f32::NAN,
+                far_frac: -5.0,
+            }),
+            ambient_color: Some([f32::NEG_INFINITY, 2.5, 0.5]),
+            sun_light: Some(ExtractedSunLight {
+                color: [1.0, 1.0, 1.0],
+                intensity: f32::INFINITY,
+                direction: [0.0, 0.0, 0.0],
+            }),
+            camera_far: f32::NAN,
+            weather_flags: scene_weather::WSF_ON,
+            weather_count: 500,
+            weather_density: f32::NAN,
+            weather_wind_x: f32::NAN,
+        };
+        let (env, _, _, _) = build_lab_environment(&broken, "freeride");
+        assert!(env.validate().is_ok());
+
+        assert_eq!(reflect_eye_to_gpu([10.0, 2.0, 185.5]), [10.0, 2.0, -185.5]);
+        assert_eq!(
+            reflect_eye_to_gpu([f32::NAN, f32::INFINITY, -1.0e12]),
+            [0.0, 0.0, MAX_LAB_EYE_COORD]
+        );
+        assert_eq!(
+            reflect_eye_to_gpu([2.0e9, -2.0e9, 10.0]),
+            [MAX_LAB_EYE_COORD, -MAX_LAB_EYE_COORD, -10.0]
+        );
+    }
+}

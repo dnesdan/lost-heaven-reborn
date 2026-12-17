@@ -1,0 +1,2931 @@
+//! Living City AI tick (`C_traffic_car::AI`/`Update`, `C_traffic_generator::AI`/
+//! `TickElements`, `C_railway::AI`/`Update`/`Place`, `C_bridge::AI`/`Update`)
+//! over [`MissionLoadSession`].
+//!
+//! Verified against pinned PC `Game.exe`
+//! (`08398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27`, base
+//! `0x400000`) and `mafia-re` (`c894500`):
+//! - Traffic cars (`game/vehicles/C_trf_c.cpp`):
+//!   - `C_traffic_car::ActivateElems` (`GAME 0x4ab910`, RVA `0xab910`)
+//!   - `C_traffic_car::AI` (`GAME 0x4afc40`, RVA `0xafc40`)
+//!   - `C_traffic_car::Update` (`GAME 0x4b5270`, RVA `0xb5270`)
+//! - Pedestrians (`game/ai/C_person_traffic.cpp`):
+//!   - `C_traffic_generator::AI` (`GAME 0x44edb0`, RVA `0x4edb0`)
+//!   - `C_traffic_generator::TickElements` (`GAME 0x44ef70`, RVA `0x4ef70`)
+//!   - `C_traffic_element::Tick` (`GAME 0x453530`, RVA `0x53530`)
+//! - Trams & Trains (`game/vehicles/C_railway.cpp`):
+//!   - `C_railway::AI` (`GAME 0x488140`, RVA `0x88140`)
+//!   - `C_railway::Update` (`GAME 0x4894d0`, RVA `0x894d0`)
+//!   - `C_railway::Place` (`GAME 0x48f860`, RVA `0x8f860`)
+//!   - `C_railway::SpringProcess` (`GAME 0x487d30`, RVA `0x87d30`)
+//!   - `rail_doors::Tick` (`GAME 0x496900`, RVA `0x96900`)
+//! - Drawbridges (`game/actors/C_bridge.cpp`):
+//!   - `C_bridge::AI` (`GAME 0x567fb0`, RVA `0x167fb0`)
+//!   - `C_bridge::Update` (`GAME 0x568540`, RVA `0x168540`)
+//!
+//! Host ownership invariant: [`tick_city_actors`] creates zero new arena
+//! frames, sounds, animation sets, poses, dynamic collisions, or using-objects.
+//! Every pre-existing frame whose visibility or parent link is modified is
+//! recorded in [`CityTickState::saved_frames`] and cleanly restored by
+//! [`release_city_tick_state`], guaranteeing zero leaks across all 44
+//! `MissionOwnedCounts` fields on terminal disposal.
+
+#![forbid(unsafe_code)]
+
+use std::f32::consts::{PI, TAU};
+
+use crate::actor_world::{ActorSource, ActorVtable};
+use crate::bridge_actor::{PARNIKS, PARNIK_NODES, PARNIK_ROUTES};
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
+use crate::frame_lookup::MAX_LOOKUP_VISITS;
+use crate::frame_transform::FrameKey;
+use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
+use crate::human_actor::ACTOR_PLAYER;
+use crate::mesh_bounds::MeshBoundVolume;
+use crate::mission_components::WebPathView;
+use crate::mission_load_session::MissionLoadSession;
+use crate::mission_session_navigation::{WEBF_BLOCKED, WEBF_ONEWAY, WEBF_RAIL};
+use crate::model_loading::ModelArena;
+use crate::native_precision::{self, Pc24PrecisionState};
+use crate::native_transform::{SMatrix, SQuat};
+use crate::railway_actor::game_init::{
+    RLWF_STOP_POINT, RLW_DEPART, RLW_DOORS_OPEN, RLW_DRIVE, RLW_STOPPED,
+};
+use crate::road_network::{
+    RoadNetwork, ROAD_INVALID_NODE, ROAD_LANES, ROAD_LINK_SNAP_OFFSET, ROAD_NODE_SNAP_OFFSET,
+    ROAD_ZONE_BIT,
+};
+use crate::script_scheduler::ActorReferenceId;
+
+/// Native Mafia frame-step clamp matching `C_game::Tick` (`1..=83` ms).
+const CITY_TICK_MIN_MS: u32 = 1;
+const CITY_TICK_MAX_MS: u32 = 83;
+
+/// Default non-zero deterministic seed for xorshift32 turn/patrol selection.
+const DEFAULT_PRNG_SEED: u32 = 0x1930_cafe;
+
+/// Authentic 1930s Lost Heaven city traffic speed envelope (m/s, ~29..48 km/h).
+const TRAFFIC_SPEED_MIN_MPS: f32 = 8.0;
+const TRAFFIC_SPEED_MAX_MPS: f32 = 13.3;
+const TRAFFIC_SPEED_DEFAULT_MPS: f32 = 10.5;
+const TRAFFIC_ACCEL_MPS2: f32 = 4.5;
+const TRAFFIC_BRAKE_DECEL_MPS2: f32 = 24.0;
+
+/// Proximity yield / braking threshold for player or traffic car ahead (meters).
+const TRAFFIC_YIELD_DIST_M: f32 = 8.0;
+const TRAFFIC_STOP_PLAYER_DIST_M: f32 = 3.0;
+const TRAFFIC_STOP_CAR_DIST_M: f32 = 4.2;
+const TRAFFIC_LATERAL_LANE_WIDTH_M: f32 = 3.0;
+
+/// Right-hand lane lateral offset from road centerline (meters).
+const TRAFFIC_LANE_OFFSET_M: f32 = 1.75;
+/// Authentic 1930s 28-inch tire radius (meters) for wheel roll integration.
+const TRAFFIC_WHEEL_RADIUS_M: f32 = 0.35;
+/// Maximum road-link transitions per car per tick (guards degenerate short links).
+const TRAFFIC_MAX_SEG_TRANSITIONS: usize = 8;
+/// Maximum pooled traffic cars activated simultaneously.
+const TRAFFIC_MAX_ACTIVE_CARS: usize = 32;
+
+/// Pedestrian walking & patrol constants.
+const PED_WALK_SPEED_MIN_MPS: f32 = 1.25;
+const PED_WALK_SPEED_MAX_MPS: f32 = 1.75;
+const PED_TURN_RATE_RAD_S: f32 = 6.5;
+const PED_WAYPOINT_REACH_M: f32 = 0.45;
+const PED_YIELD_DIST_M: f32 = 2.5;
+const PED_MAX_ACTIVE_PER_GEN: usize = 32;
+const PED_SIDEWALK_SEARCH_RADIUS_M: f32 = 120.0;
+const PED_MAX_PATH_NODES: usize = 8;
+
+/// Railway (tram/train) constants.
+const RAILWAY_DEFAULT_MAX_SPEED_MPS: f32 = 11.0;
+const RAILWAY_DEFAULT_ACCEL_MPS2: f32 = 3.0;
+const RAILWAY_BRAKE_DECEL_MPS2: f32 = 6.5;
+const RAILWAY_PLAYER_YIELD_DIST_M: f32 = 8.0;
+const RAILWAY_STOP_DWELL_MS: u32 = 3_000;
+const RAILWAY_MIN_DRIVE_BEFORE_STOP_MS: u32 = 8_000;
+
+/// Ground raycast vertical envelope and maximum accepted height snap delta.
+const GROUND_RAY_UP_M: f32 = 1.2;
+const GROUND_RAY_SPAN_M: f32 = 4.2;
+const GROUND_MAX_SNAP_DELTA_M: f32 = 2.5;
+
+/// Observable per-frame summary returned by [`tick_city_actors`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CityTickReport {
+    pub traffic_cars_active: usize,
+    pub traffic_cars_moved: usize,
+    pub pedestrians_moved: usize,
+    pub railways_moved: usize,
+    pub bridges_updated: usize,
+}
+
+/// Original frame visibility and parent link recorded before the city ticker
+/// enables or links a pooled frame, restored by [`release_city_tick_state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedFrameState {
+    pub frame: FrameKey,
+    pub orig_on: u32,
+    pub orig_parent: Option<FrameKey>,
+}
+
+/// Runtime road-graph traversal state for one active pooled `C_traffic_car`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveTrafficCarState {
+    pub pool_index: usize,
+    pub frame: FrameKey,
+    pub car_actor: Option<ActorReferenceId>,
+    pub from_id: u16,
+    pub to_id: u16,
+    pub seg_progress: f32,
+    pub seg_length: f32,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub speed_mps: f32,
+    pub target_speed_mps: f32,
+    pub lane_offset_m: f32,
+    pub wheel_spin_rad: f32,
+    pub wheel_frames: Vec<FrameKey>,
+}
+
+/// Runtime sidewalk/patrol walk state for one active generated pedestrian.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivePedestrianState {
+    pub generator: ActorReferenceId,
+    pub element_index: usize,
+    pub frame: FrameKey,
+    pub origin: [f32; 3],
+    pub waypoints: Vec<[f32; 3]>,
+    pub waypoint_idx: usize,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub speed_mps: f32,
+}
+
+/// Persistent Living City AI runtime state stored inside `GameplayTickHost`
+/// or `MissionLoadSession`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CityTickState {
+    pub tick_count: u64,
+    pub prng_state: u32,
+    pub traffic_cars: Vec<ActiveTrafficCarState>,
+    pub pedestrians: Vec<ActivePedestrianState>,
+    pub saved_frames: Vec<SavedFrameState>,
+    pub initialized: bool,
+}
+
+impl CityTickState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Execute one Living City AI frame over `session`'s traffic cars, generated
+/// pedestrians, trams/trains, and drawbridges.
+///
+/// Wraps execution inside `session.precision` when no PC24 precision scope is
+/// currently active so callers may invoke this either standalone or from inside
+/// `tick_gameplay_core`.
+pub fn tick_city_actors(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_ms: u32,
+) -> Result<CityTickReport, String> {
+    let clamped_ms = dt_ms.clamp(CITY_TICK_MIN_MS, CITY_TICK_MAX_MS);
+    if native_precision::current_precision().is_some() {
+        tick_city_actors_inner(session, state, clamped_ms)
+    } else {
+        Pc24PrecisionState::run_owner(
+            session,
+            |s| &mut s.precision,
+            |s| tick_city_actors_inner(s, state, clamped_ms),
+        )
+    }
+}
+
+/// Release all runtime state owned by [`CityTickState`], restoring original
+/// visibility and parent links on any frames that are still live in
+/// `session.arena` and clearing activation flags.
+///
+/// Idempotent and safe whether invoked before or after `TrafficGeneratorRelease`,
+/// `BridgeRelease`, `TrafficCarRelease`, or `RailwayRelease` during terminal
+/// disposal; guarantees zero resource leaks across all 44 `MissionOwnedCounts`.
+pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut CityTickState) {
+    // Clear activation flags on pooled traffic cars still tracked by statics.
+    for active in &state.traffic_cars {
+        if let Some(elem) = session
+            .traffic_car_statics
+            .v_elems_external
+            .get_mut(active.pool_index)
+        {
+            if elem.frame == Some(active.frame) {
+                elem.active = false;
+            }
+        }
+    }
+
+    // Clear activation flags on generated pedestrian elements if actors are still live.
+    if let Some(loader) = session.loader.as_mut() {
+        let world = &mut loader.content.actors.world;
+        for ped in &state.pedestrians {
+            if let Ok(tg) = world.traffic_generator_mut(ped.generator) {
+                if let Some(elements) = tg.elements.as_mut() {
+                    if let Some(elem) = elements.get_mut(ped.element_index) {
+                        elem.active = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Restore original frame visibility and parent links on still-live frames.
+    for saved in state.saved_frames.drain(..).rev() {
+        if session.arena.frame(saved.frame).is_ok() {
+            let restore_parent = saved
+                .orig_parent
+                .filter(|&parent| session.arena.frame(parent).is_ok());
+            let _ = session.arena.link_frame(saved.frame, restore_parent, 0);
+            let _ = session.arena.set_frame_on(saved.frame, saved.orig_on);
+            let _ = session.arena.update_frame(saved.frame);
+        }
+    }
+
+    *state = CityTickState::default();
+}
+
+fn tick_city_actors_inner(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_ms: u32,
+) -> Result<CityTickReport, String> {
+    if state.prng_state == 0 {
+        state.prng_state = DEFAULT_PRNG_SEED;
+    }
+    state.initialized = true;
+    state.tick_count = state.tick_count.saturating_add(1);
+
+    let dt_sec = flush_pc24(dt_ms as f32 * 0.001_f32);
+    let scene = session
+        .scene()
+        .map_err(|error| format!("tick_city_actors scene: {error:?}"))?;
+    let primary_sector = scene
+        .and_then(|scene_key| session.arena.scene_primary_sector(scene_key).ok())
+        .map(|sector| sector.frame());
+    let anchor_pos = resolve_anchor_position(session, scene);
+    let player_pos = resolve_player_position(session);
+
+    let (traffic_cars_active, traffic_cars_moved) = tick_traffic_cars(
+        session,
+        state,
+        primary_sector,
+        anchor_pos,
+        player_pos,
+        dt_sec,
+    )?;
+
+    let pedestrians_moved = tick_pedestrians(
+        session,
+        state,
+        primary_sector,
+        anchor_pos,
+        player_pos,
+        dt_sec,
+    )?;
+
+    let railways_moved = tick_railways(session, player_pos, dt_ms, dt_sec)?;
+
+    let bridges_updated = tick_bridges(session, dt_ms)?;
+
+    Ok(CityTickReport {
+        traffic_cars_active,
+        traffic_cars_moved,
+        pedestrians_moved,
+        railways_moved,
+        bridges_updated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PC24-safe math & deterministic PRNG helpers
+// ---------------------------------------------------------------------------
+
+fn flush_pc24(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < 1e-12 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn flush_vec3(v: [f32; 3]) -> [f32; 3] {
+    [flush_pc24(v[0]), flush_pc24(v[1]), flush_pc24(v[2])]
+}
+
+fn is_finite_vec3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = (angle + PI).rem_euclid(TAU) - PI;
+    if wrapped <= -PI {
+        wrapped += TAU;
+    }
+    flush_pc24(wrapped)
+}
+
+fn sanitize_direction(raw: [f32; 3]) -> [f32; 3] {
+    let cleaned = raw.map(|c| {
+        if !c.is_finite() || c.abs() < 1e-6 {
+            0.0
+        } else {
+            c
+        }
+    });
+    let len_sq = cleaned[0] * cleaned[0] + cleaned[1] * cleaned[1] + cleaned[2] * cleaned[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return [0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let mut dir = [cleaned[0] * inv, cleaned[1] * inv, cleaned[2] * inv];
+    if dir[1].abs() > 0.98 {
+        dir[1] = dir[1].signum() * 0.98;
+        let horiz = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+        let target_horiz = (1.0 - dir[1] * dir[1]).sqrt();
+        if horiz > 1e-5 {
+            let scale = target_horiz / horiz;
+            dir[0] *= scale;
+            dir[2] *= scale;
+        } else {
+            dir[0] = 0.0;
+            dir[2] = target_horiz;
+        }
+    }
+    [
+        if dir[0].abs() < 1e-6 { 0.0 } else { dir[0] },
+        if dir[1].abs() < 1e-6 { 0.0 } else { dir[1] },
+        if dir[2].abs() < 1e-6 { 0.0 } else { dir[2] },
+    ]
+}
+
+fn yaw_from_direction(dir: [f32; 3]) -> f32 {
+    let x = flush_pc24(dir[0]);
+    let z = flush_pc24(dir[2]);
+    if x * x + z * z < 1e-8 {
+        0.0
+    } else {
+        wrap_angle(x.atan2(z))
+    }
+}
+
+fn direction_from_yaw(yaw: f32) -> [f32; 3] {
+    let (s, c) = yaw.sin_cos();
+    sanitize_direction([s, 0.0, c])
+}
+
+fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = target - current;
+    if diff.abs() <= max_delta {
+        target
+    } else {
+        current + diff.signum() * max_delta
+    }
+}
+
+fn dist_sq_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn dist_sq_xz(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    dx * dx + dz * dz
+}
+
+fn vec_mul_matrix(v: [f32; 3], m: &SMatrix) -> [f32; 3] {
+    let e = &m.elements;
+    flush_vec3([
+        v[0] * e[0] + v[1] * e[4] + v[2] * e[8] + e[12],
+        v[0] * e[1] + v[1] * e[5] + v[2] * e[9] + e[13],
+        v[0] * e[2] + v[1] * e[6] + v[2] * e[10] + e[14],
+    ])
+}
+
+fn next_prng(state: &mut u32) -> u32 {
+    let mut x = if *state == 0 {
+        DEFAULT_PRNG_SEED
+    } else {
+        *state
+    };
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+fn next_prng_unit(state: &mut u32) -> f32 {
+    let raw = next_prng(state) & 0x00ff_ffff;
+    (raw as f32) / (0x0100_0000 as f32)
+}
+
+fn wheel_roll_quat(angle_rad: f32) -> SQuat {
+    // In LS3DF row-vector `SMatrix::set_rot3`, positive X-roll (top `+Y` moving
+    // forward toward `+Z`) requires `q_x = -sin(angle / 2)` so `elements[6] > 0`.
+    let half = -wrap_angle(angle_rad) * 0.5;
+    let (s, c) = half.sin_cos();
+    SQuat {
+        wxyz: [flush_pc24(c), flush_pc24(s), 0.0, 0.0],
+    }
+}
+
+fn save_frame_state_once(
+    arena: &ModelArena,
+    saved_frames: &mut Vec<SavedFrameState>,
+    frame: FrameKey,
+) {
+    if saved_frames.iter().any(|entry| entry.frame == frame) {
+        return;
+    }
+    let orig_on = u32::from(arena.graph.frame_is_on(frame).unwrap_or(false));
+    let orig_parent = arena.links(frame).ok().and_then(|links| links.parent);
+    saved_frames.push(SavedFrameState {
+        frame,
+        orig_on,
+        orig_parent,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Session anchor, player position, wheel discovery & collision ground query
+// ---------------------------------------------------------------------------
+
+fn resolve_player_actor(session: &MissionLoadSession) -> Option<ActorReferenceId> {
+    if let Some(player) = session.game_inline.get_player() {
+        return Some(player);
+    }
+    if let Some(loader) = session.loader.as_ref() {
+        let world = &loader.content.actors.world;
+        for slot in world.source(ActorSource::Primary).iter().rev() {
+            let Some(actor) = *slot else {
+                continue;
+            };
+            if let Ok(st) = world.state(actor) {
+                if st.vtable == ActorVtable::Player || st.actor_type() == ACTOR_PLAYER {
+                    return Some(actor);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_live_actor_frame(
+    session: &MissionLoadSession,
+    actor: ActorReferenceId,
+) -> Option<FrameKey> {
+    let loader = session.loader.as_ref()?;
+    let frame_ref = loader.content.actors.world.state(actor).ok()?.frame?;
+    let key = FrameKey(frame_ref.identity());
+    if session.arena.lookup_reference(key) == frame_ref && session.arena.frame(key).is_ok() {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+fn resolve_player_position(session: &mut MissionLoadSession) -> Option<[f32; 3]> {
+    if let Some(car_actor) = session.gameplay_tick.in_car {
+        if let Some(car_frame) = resolve_live_actor_frame(session, car_actor) {
+            if let Ok(pos) = session.arena.frame_world_position(car_frame) {
+                if is_finite_vec3(pos) {
+                    return Some(flush_vec3(pos));
+                }
+            }
+        }
+    }
+    if let Some(player) = resolve_player_actor(session) {
+        if let Some(pframe) = resolve_live_actor_frame(session, player) {
+            if let Ok(pos) = session.arena.frame_world_position(pframe) {
+                if is_finite_vec3(pos) {
+                    return Some(flush_vec3(pos));
+                }
+            }
+        }
+        if let Some(loader) = session.loader.as_ref() {
+            if let Ok(st) = loader.content.actors.world.state(player) {
+                let pos = st.pos();
+                if is_finite_vec3(pos) {
+                    return Some(flush_vec3(pos));
+                }
+            }
+        }
+    }
+    let inline_pos = session.game_inline.player_pos();
+    if is_finite_vec3(inline_pos)
+        && (inline_pos[0].abs() > 1e-4 || inline_pos[1].abs() > 1e-4 || inline_pos[2].abs() > 1e-4)
+    {
+        return Some(flush_vec3(inline_pos));
+    }
+    None
+}
+
+fn resolve_anchor_position(
+    session: &mut MissionLoadSession,
+    scene: Option<crate::scene_ownership::SceneKey>,
+) -> [f32; 3] {
+    if let Some(player_pos) = resolve_player_position(session) {
+        return player_pos;
+    }
+    if let Some(scene_key) = scene {
+        if let Ok(Some(cam)) = session.arena.scene_active_camera(scene_key) {
+            if let Ok(pos) = session.arena.frame_world_position(cam.frame()) {
+                if is_finite_vec3(pos) {
+                    return flush_vec3(pos);
+                }
+            }
+        }
+    }
+    [0.0, 0.0, 0.0]
+}
+
+fn query_ground_height_bounded(collision: &GameCollision, pos: [f32; 3], max_delta: f32) -> f32 {
+    let base_y = flush_pc24(pos[1]);
+    if !collision.loaded_level() {
+        return base_y;
+    }
+    let origin = [
+        flush_pc24(pos[0]),
+        flush_pc24(base_y + GROUND_RAY_UP_M),
+        flush_pc24(pos[2]),
+    ];
+    let delta = [0.0, -GROUND_RAY_SPAN_M, 0.0];
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs {
+        point: Some([0.0; 3]),
+        normal: None,
+    };
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    if let Ok(Some(hit)) =
+        collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
+    {
+        let candidate_y = outputs
+            .point
+            .and_then(|pt| pt[1].is_finite().then_some(pt[1]))
+            .unwrap_or_else(|| origin[1] + delta[1] * hit.fraction);
+        if candidate_y.is_finite() && (candidate_y - base_y).abs() <= max_delta {
+            return flush_pc24(candidate_y);
+        }
+    }
+    base_y
+}
+
+fn frame_name_is_wheel(name: &[u8]) -> bool {
+    let trimmed = match name.iter().position(|&b| b == 0) {
+        Some(nul) => &name[..nul],
+        None => name,
+    };
+    if trimmed.len() < 4 {
+        return false;
+    }
+    let tail = &trimmed[trimmed.len() - 4..];
+    tail.eq_ignore_ascii_case(b"WHL0")
+        || tail.eq_ignore_ascii_case(b"WHR0")
+        || tail.eq_ignore_ascii_case(b"WHL1")
+        || tail.eq_ignore_ascii_case(b"WHR1")
+}
+
+fn collect_wheel_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey> {
+    let mut wheels = Vec::new();
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(car_frame) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(name) = arena.frame_name_or_empty(key) {
+            if frame_name_is_wheel(name) {
+                wheels.push(key);
+                continue;
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    wheels
+}
+
+// ---------------------------------------------------------------------------
+// Road-network traversal helpers (`RoadNetwork`: `S_road_crossing` + `S_road_node`)
+// ---------------------------------------------------------------------------
+
+fn road_point_position(net: &RoadNetwork, id: u16) -> Option<[f32; 3]> {
+    if id == ROAD_INVALID_NODE {
+        return None;
+    }
+    let pos = if id & ROAD_ZONE_BIT != 0 {
+        net.links.get(usize::from(id & !ROAD_ZONE_BIT))?.position()
+    } else {
+        net.nodes.get(usize::from(id))?.position()
+    };
+    if is_finite_vec3(pos) {
+        Some(flush_vec3(pos))
+    } else {
+        None
+    }
+}
+
+fn read_le_f32(bytes: &[u8], offset: usize) -> Option<f32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    let val = f32::from_le_bytes(slice);
+    val.is_finite().then_some(val)
+}
+
+fn road_point_speed(net: &RoadNetwork, id: u16, prng: &mut u32) -> f32 {
+    let raw = if id == ROAD_INVALID_NODE {
+        None
+    } else if id & ROAD_ZONE_BIT != 0 {
+        net.links
+            .get(usize::from(id & !ROAD_ZONE_BIT))
+            .and_then(|link| read_le_f32(&link.bytes, ROAD_LINK_SNAP_OFFSET))
+    } else {
+        net.nodes
+            .get(usize::from(id))
+            .and_then(|node| read_le_f32(&node.bytes, ROAD_NODE_SNAP_OFFSET))
+    };
+    let jitter = (next_prng_unit(prng) - 0.5) * 1.6;
+    match raw {
+        Some(speed) if (5.0..=25.0).contains(&speed) => {
+            (speed + jitter).clamp(TRAFFIC_SPEED_MIN_MPS, TRAFFIC_SPEED_MAX_MPS)
+        }
+        _ => {
+            (TRAFFIC_SPEED_DEFAULT_MPS + jitter).clamp(TRAFFIC_SPEED_MIN_MPS, TRAFFIC_SPEED_MAX_MPS)
+        }
+    }
+}
+
+fn push_unique_neighbor(out: &mut Vec<u16>, candidate: u16) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+fn road_next_neighbors(net: &RoadNetwork, current: u16, prev: u16) -> Vec<u16> {
+    let mut forward = Vec::new();
+    let mut fallback_prev = false;
+
+    if current & ROAD_ZONE_BIT != 0 {
+        if let Some(link) = net.links.get(usize::from(current & !ROAD_ZONE_BIT)) {
+            let (e0, e1) = link.endpoints();
+            for ep in [e0, e1] {
+                if ep == ROAD_INVALID_NODE || ep == current {
+                    continue;
+                }
+                if road_point_position(net, ep).is_none() {
+                    continue;
+                }
+                if ep == prev {
+                    fallback_prev = true;
+                } else {
+                    push_unique_neighbor(&mut forward, ep);
+                }
+            }
+        }
+    } else if let Some(node) = net.nodes.get(usize::from(current)) {
+        for lane in 0..ROAD_LANES {
+            let flag = node.lane_flag(lane);
+            let target = if flag != ROAD_INVALID_NODE && road_point_position(net, flag).is_some() {
+                Some(flag)
+            } else {
+                let nbr = node.lane_neighbor(lane);
+                if nbr != ROAD_INVALID_NODE && road_point_position(net, nbr).is_some() {
+                    Some(nbr)
+                } else {
+                    None
+                }
+            };
+            if let Some(ep) = target {
+                if ep == current {
+                    continue;
+                }
+                if ep == prev {
+                    fallback_prev = true;
+                } else {
+                    push_unique_neighbor(&mut forward, ep);
+                }
+            }
+        }
+        // Fallback for minimal graphs where links point to a crossing without
+        // populating crossing lane_flags.
+        if forward.is_empty() && !fallback_prev {
+            for (idx, link) in net.links.iter().enumerate() {
+                if idx >= usize::from(ROAD_ZONE_BIT) {
+                    break;
+                }
+                let (e0, e1) = link.endpoints();
+                if e0 == current || e1 == current {
+                    let link_id = (idx as u16) | ROAD_ZONE_BIT;
+                    if link_id == prev {
+                        fallback_prev = true;
+                    } else {
+                        push_unique_neighbor(&mut forward, link_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if forward.is_empty() && fallback_prev && road_point_position(net, prev).is_some() {
+        forward.push(prev);
+    }
+    forward
+}
+
+#[derive(Clone, Copy)]
+struct CandidateRoadSegment {
+    from_id: u16,
+    to_id: u16,
+    length: f32,
+    anchor_dist_sq: f32,
+}
+
+fn collect_candidate_road_segments(
+    net: &RoadNetwork,
+    anchor: [f32; 3],
+) -> Vec<CandidateRoadSegment> {
+    let mut segments = Vec::new();
+    for (idx, link) in net.links.iter().enumerate() {
+        if idx >= usize::from(ROAD_ZONE_BIT) {
+            break;
+        }
+        let idx_u16 = idx as u16;
+        let from_id = idx_u16 | ROAD_ZONE_BIT;
+        let p_from = link.position();
+        if !is_finite_vec3(p_from) {
+            continue;
+        }
+        let (e0, e1) = link.endpoints();
+        let target = [e0, e1].into_iter().find_map(|ep| {
+            if ep == ROAD_INVALID_NODE || ep == from_id {
+                return None;
+            }
+            let p_to = road_point_position(net, ep)?;
+            let d2 = dist_sq_3d(p_from, p_to);
+            (d2.is_finite() && d2 > 0.25).then_some((ep, p_to, d2.sqrt()))
+        });
+        if let Some((to_id, p_to, length)) = target {
+            let mid = [
+                (p_from[0] + p_to[0]) * 0.5,
+                (p_from[1] + p_to[1]) * 0.5,
+                (p_from[2] + p_to[2]) * 0.5,
+            ];
+            segments.push(CandidateRoadSegment {
+                from_id,
+                to_id,
+                length,
+                anchor_dist_sq: dist_sq_xz(mid, anchor),
+            });
+        }
+    }
+
+    // Fallback: direct crossing-to-crossing segments when a graph has only crossings.
+    if segments.is_empty() {
+        for (idx, node) in net.nodes.iter().enumerate() {
+            let Ok(from_id) = u16::try_from(idx) else {
+                break;
+            };
+            let p_from = node.position();
+            if !is_finite_vec3(p_from) {
+                continue;
+            }
+            for lane in 0..ROAD_LANES {
+                let ep = node.lane_neighbor(lane);
+                if ep == ROAD_INVALID_NODE || ep == from_id {
+                    continue;
+                }
+                if let Some(p_to) = road_point_position(net, ep) {
+                    let d2 = dist_sq_3d(p_from, p_to);
+                    if d2.is_finite() && d2 > 0.25 {
+                        let mid = [
+                            (p_from[0] + p_to[0]) * 0.5,
+                            (p_from[1] + p_to[1]) * 0.5,
+                            (p_from[2] + p_to[2]) * 0.5,
+                        ];
+                        segments.push(CandidateRoadSegment {
+                            from_id,
+                            to_id: ep,
+                            length: d2.sqrt(),
+                            anchor_dist_sq: dist_sq_xz(mid, anchor),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    segments.sort_by(|a, b| {
+        a.anchor_dist_sq
+            .partial_cmp(&b.anchor_dist_sq)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.from_id.cmp(&b.from_id))
+    });
+    segments
+}
+
+fn compute_segment_pose(
+    p_from: [f32; 3],
+    p_to: [f32; 3],
+    progress: f32,
+    length: f32,
+    lane_offset_m: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let t = if length > 1e-4 {
+        (progress / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = p_to[0] - p_from[0];
+    let dy = p_to[1] - p_from[1];
+    let dz = p_to[2] - p_from[2];
+    let horiz_len = (dx * dx + dz * dz).sqrt();
+    let (fwd_x, fwd_z) = if horiz_len > 1e-4 {
+        (dx / horiz_len, dz / horiz_len)
+    } else {
+        (0.0, 1.0)
+    };
+    let slope = if horiz_len > 1e-4 {
+        (dy / horiz_len).clamp(-0.35, 0.35)
+    } else {
+        0.0
+    };
+    let dir = sanitize_direction([fwd_x, slope, fwd_z]);
+    // LS3DF left-handed frame: +X is right, +Y is up, +Z is forward -> right = (fwd_z, 0, -fwd_x).
+    let right_x = fwd_z;
+    let right_z = -fwd_x;
+    let pos = flush_vec3([
+        p_from[0] + dx * t + right_x * lane_offset_m,
+        p_from[1] + dy * t,
+        p_from[2] + dz * t + right_z * lane_offset_m,
+    ]);
+    (pos, dir)
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 1: Traffic cars (`C_traffic_car::AI` 0x4afc40 / `Update` 0x4b5270)
+// ---------------------------------------------------------------------------
+
+fn tick_traffic_cars(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    primary_sector: Option<FrameKey>,
+    anchor_pos: [f32; 3],
+    player_pos: Option<[f32; 3]>,
+    dt_sec: f32,
+) -> Result<(usize, usize), String> {
+    // Respect `C_traffic_car::scipni_vcil` (hidden) flag (`C_trf_c.cpp:1717`).
+    if session.traffic_car_statics.scipni_vcil {
+        return Ok((0, 0));
+    }
+
+    let player_driven_car = session.gameplay_tick.in_car;
+
+    // Prune stale or player-hijacked traffic cars from active tracking.
+    state.traffic_cars.retain(|car| {
+        if player_driven_car.is_some() && car.car_actor == player_driven_car {
+            return false;
+        }
+        let Some(elem) = session
+            .traffic_car_statics
+            .v_elems_external
+            .get(car.pool_index)
+        else {
+            return false;
+        };
+        elem.frame == Some(car.frame)
+            && !elem.taken_over
+            && !elem.driver_out
+            && !elem.swapped
+            && session.arena.frame(car.frame).is_ok()
+    });
+
+    // Activate pooled traffic cars onto loaded road links nearest the player/camera
+    // (`C_traffic_car::ActivateElems`, GAME 0x4ab910).
+    let pool_len = session.traffic_car_statics.v_elems_external.len();
+    let can_activate = !session.traffic_car_statics.dame_slofika_vcil
+        && state.traffic_cars.len() < TRAFFIC_MAX_ACTIVE_CARS
+        && pool_len > state.traffic_cars.len();
+
+    if can_activate {
+        let mut to_spawn: Vec<ActiveTrafficCarState> = Vec::new();
+        if let Some(net) = session.roads.network() {
+            let candidates = collect_candidate_road_segments(net, anchor_pos);
+            if !candidates.is_empty() {
+                let mut cand_cursor = 0usize;
+
+                for (pool_idx, elem) in session
+                    .traffic_car_statics
+                    .v_elems_external
+                    .iter()
+                    .enumerate()
+                {
+                    if state.traffic_cars.len() + to_spawn.len() >= TRAFFIC_MAX_ACTIVE_CARS {
+                        break;
+                    }
+                    if state
+                        .traffic_cars
+                        .iter()
+                        .any(|active| active.pool_index == pool_idx)
+                    {
+                        continue;
+                    }
+                    if elem.taken_over || elem.driver_out || elem.swapped {
+                        continue;
+                    }
+                    if player_driven_car.is_some() && elem.car == player_driven_car {
+                        continue;
+                    }
+                    let Some(frame) = elem.frame else {
+                        continue;
+                    };
+                    if session.arena.frame(frame).is_err() {
+                        continue;
+                    }
+
+                    // Spread spawned cars across distinct nearby road segments.
+                    let seg = candidates[cand_cursor % candidates.len()];
+                    cand_cursor += 1;
+                    let Some(p_from) = road_point_position(net, seg.from_id) else {
+                        continue;
+                    };
+                    let Some(p_to) = road_point_position(net, seg.to_id) else {
+                        continue;
+                    };
+                    let seg_progress = (next_prng_unit(&mut state.prng_state) * 0.5) * seg.length;
+                    let target_speed = road_point_speed(net, seg.from_id, &mut state.prng_state);
+                    let (mut pos, dir) = compute_segment_pose(
+                        p_from,
+                        p_to,
+                        seg_progress,
+                        seg.length,
+                        TRAFFIC_LANE_OFFSET_M,
+                    );
+                    pos[1] = query_ground_height_bounded(
+                        &session.collision,
+                        pos,
+                        GROUND_MAX_SNAP_DELTA_M,
+                    );
+
+                    // Avoid spawning directly on top of the player (< 10 m).
+                    if let Some(pp) = player_pos {
+                        if dist_sq_xz(pos, pp) < 100.0 && candidates.len() > 1 {
+                            let alt = candidates[cand_cursor % candidates.len()];
+                            cand_cursor += 1;
+                            if let (Some(af), Some(at)) = (
+                                road_point_position(net, alt.from_id),
+                                road_point_position(net, alt.to_id),
+                            ) {
+                                let (mut alt_pos, alt_dir) = compute_segment_pose(
+                                    af,
+                                    at,
+                                    0.0,
+                                    alt.length,
+                                    TRAFFIC_LANE_OFFSET_M,
+                                );
+                                alt_pos[1] = query_ground_height_bounded(
+                                    &session.collision,
+                                    alt_pos,
+                                    GROUND_MAX_SNAP_DELTA_M,
+                                );
+                                let wheels = collect_wheel_frames(&session.arena, frame);
+                                to_spawn.push(ActiveTrafficCarState {
+                                    pool_index: pool_idx,
+                                    frame,
+                                    car_actor: elem.car,
+                                    from_id: alt.from_id,
+                                    to_id: alt.to_id,
+                                    seg_progress: 0.0,
+                                    seg_length: alt.length,
+                                    pos: alt_pos,
+                                    dir: alt_dir,
+                                    speed_mps: target_speed * 0.6,
+                                    target_speed_mps: target_speed,
+                                    lane_offset_m: TRAFFIC_LANE_OFFSET_M,
+                                    wheel_spin_rad: 0.0,
+                                    wheel_frames: wheels,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+
+                    let wheels = collect_wheel_frames(&session.arena, frame);
+                    to_spawn.push(ActiveTrafficCarState {
+                        pool_index: pool_idx,
+                        frame,
+                        car_actor: elem.car,
+                        from_id: seg.from_id,
+                        to_id: seg.to_id,
+                        seg_progress,
+                        seg_length: seg.length,
+                        pos,
+                        dir,
+                        speed_mps: target_speed * 0.6,
+                        target_speed_mps: target_speed,
+                        lane_offset_m: TRAFFIC_LANE_OFFSET_M,
+                        wheel_spin_rad: 0.0,
+                        wheel_frames: wheels,
+                    });
+                }
+            }
+        }
+
+        for car in to_spawn {
+            save_frame_state_once(&session.arena, &mut state.saved_frames, car.frame);
+            let currently_unlinked = session
+                .arena
+                .links(car.frame)
+                .ok()
+                .is_some_and(|l| l.parent.is_none());
+            if let Some(primary) = primary_sector.filter(|_| currently_unlinked) {
+                let _ = session.arena.link_frame(car.frame, Some(primary), 0);
+            }
+            let _ = session.arena.set_frame_on(car.frame, 1);
+            let _ = session.arena.set_frame_position(car.frame, car.pos);
+            let _ = session.arena.set_frame_direction(car.frame, car.dir, 0.0);
+            let _ = session.arena.update_frame(car.frame);
+            if let Some(elem) = session
+                .traffic_car_statics
+                .v_elems_external
+                .get_mut(car.pool_index)
+            {
+                elem.active = true;
+                if let Some(driver) = elem.driver.as_mut() {
+                    driver.prev_pos = car.pos;
+                }
+            }
+            if let (Some(car_actor), Some(loader)) = (car.car_actor, session.loader.as_mut()) {
+                if let Ok(base) = loader.content.actors.world.state_mut_inner(car_actor) {
+                    base.set_pos(car.pos);
+                    base.set_dir(car.dir);
+                }
+            }
+            state.traffic_cars.push(car);
+        }
+    }
+
+    if state.traffic_cars.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // Snapshot current positions/headings for symmetric proximity braking.
+    let snapshots: Vec<([f32; 3], [f32; 3])> = state
+        .traffic_cars
+        .iter()
+        .map(|car| (car.pos, car.dir))
+        .collect();
+
+    let mut moved_count = 0usize;
+
+    for (idx, car) in state.traffic_cars.iter_mut().enumerate() {
+        let (my_pos, my_dir) = snapshots[idx];
+        let horiz = sanitize_direction([my_dir[0], 0.0, my_dir[2]]);
+        let fwd_x = horiz[0];
+        let fwd_z = horiz[2];
+
+        // Compute yield factor in [0.0, 1.0]: brake smoothly within 8m of
+        // the player or another traffic car ahead in the same lane.
+        let mut yield_factor = 1.0_f32;
+
+        if let Some(pp) = player_pos {
+            let dx = pp[0] - my_pos[0];
+            let dz = pp[2] - my_pos[2];
+            let dist = (dx * dx + dz * dz).sqrt();
+            if dist < TRAFFIC_YIELD_DIST_M {
+                let ahead = dx * fwd_x + dz * fwd_z;
+                let lateral = (dx * fwd_z - dz * fwd_x).abs();
+                if ahead > -1.0 && lateral < TRAFFIC_LATERAL_LANE_WIDTH_M + 1.0 {
+                    let f = ((dist - TRAFFIC_STOP_PLAYER_DIST_M)
+                        / (TRAFFIC_YIELD_DIST_M - TRAFFIC_STOP_PLAYER_DIST_M))
+                        .clamp(0.0, 1.0);
+                    if f < yield_factor {
+                        yield_factor = f;
+                    }
+                }
+            }
+        }
+
+        for (other_idx, &(other_pos, _)) in snapshots.iter().enumerate() {
+            if other_idx == idx {
+                continue;
+            }
+            let dx = other_pos[0] - my_pos[0];
+            let dz = other_pos[2] - my_pos[2];
+            let dist = (dx * dx + dz * dz).sqrt();
+            if dist < TRAFFIC_YIELD_DIST_M {
+                let ahead = dx * fwd_x + dz * fwd_z;
+                let lateral = (dx * fwd_z - dz * fwd_x).abs();
+                if ahead > 0.5 && lateral < TRAFFIC_LATERAL_LANE_WIDTH_M {
+                    let f = ((dist - TRAFFIC_STOP_CAR_DIST_M)
+                        / (TRAFFIC_YIELD_DIST_M - TRAFFIC_STOP_CAR_DIST_M))
+                        .clamp(0.0, 1.0);
+                    if f < yield_factor {
+                        yield_factor = f;
+                    }
+                }
+            }
+        }
+
+        let desired_speed = flush_pc24(car.target_speed_mps * yield_factor);
+        let rate = if desired_speed < car.speed_mps {
+            TRAFFIC_BRAKE_DECEL_MPS2
+        } else {
+            TRAFFIC_ACCEL_MPS2
+        };
+        car.speed_mps = flush_pc24(move_toward(car.speed_mps, desired_speed, rate * dt_sec));
+
+        let step = flush_pc24(car.speed_mps * dt_sec);
+        let old_pos = car.pos;
+
+        // Advance along the road network, transitioning across connected links/crossings.
+        if let Some(net) = session.roads.network() {
+            let mut remaining = step;
+            let mut transitions = 0usize;
+            while remaining > 0.0
+                && car.seg_length > 1e-3
+                && car.seg_progress + remaining >= car.seg_length
+                && transitions < TRAFFIC_MAX_SEG_TRANSITIONS
+            {
+                let to_end = (car.seg_length - car.seg_progress).max(0.0);
+                remaining = (remaining - to_end).max(0.0);
+                transitions += 1;
+
+                let neighbors = road_next_neighbors(net, car.to_id, car.from_id);
+                if neighbors.is_empty() {
+                    car.seg_progress = car.seg_length;
+                    car.speed_mps = 0.0;
+                    remaining = 0.0;
+                    break;
+                }
+                let pick = (next_prng(&mut state.prng_state) as usize) % neighbors.len();
+                let next_id = neighbors[pick];
+                let prev_to = car.to_id;
+                car.from_id = prev_to;
+                car.to_id = next_id;
+                car.seg_progress = 0.0;
+                if let (Some(pf), Some(pt)) = (
+                    road_point_position(net, car.from_id),
+                    road_point_position(net, car.to_id),
+                ) {
+                    let len = dist_sq_3d(pf, pt).sqrt();
+                    car.seg_length = if len.is_finite() && len > 1e-3 {
+                        len
+                    } else {
+                        0.0
+                    };
+                    car.target_speed_mps = road_point_speed(net, car.to_id, &mut state.prng_state);
+                } else {
+                    car.seg_length = 0.0;
+                    break;
+                }
+            }
+
+            if car.seg_length > 1e-3 {
+                car.seg_progress = (car.seg_progress + remaining).min(car.seg_length);
+            }
+
+            if let (Some(pf), Some(pt)) = (
+                road_point_position(net, car.from_id),
+                road_point_position(net, car.to_id),
+            ) {
+                let (mut new_pos, new_dir) = compute_segment_pose(
+                    pf,
+                    pt,
+                    car.seg_progress,
+                    car.seg_length,
+                    car.lane_offset_m,
+                );
+                new_pos[1] = query_ground_height_bounded(
+                    &session.collision,
+                    new_pos,
+                    GROUND_MAX_SNAP_DELTA_M,
+                );
+                car.pos = new_pos;
+                car.dir = new_dir;
+            }
+        }
+
+        // Apply updated transform to the car's arena frame and sync actor state.
+        let car_frame = car.frame;
+        let new_pos = car.pos;
+        let new_dir = car.dir;
+        let car_actor = car.car_actor;
+        let pool_index = car.pool_index;
+
+        if session.arena.frame(car_frame).is_ok() {
+            session
+                .arena
+                .set_frame_position(car_frame, new_pos)
+                .map_err(|error| format!("traffic_car SetPos: {error:?}"))?;
+            session
+                .arena
+                .set_frame_direction(car_frame, new_dir, 0.0)
+                .map_err(|error| format!("traffic_car SetDir: {error:?}"))?;
+            session
+                .arena
+                .update_frame(car_frame)
+                .map_err(|error| format!("traffic_car Update: {error:?}"))?;
+
+            // Spin all 4 wheel frames (`WHL0`, `WHR0`, `WHL1`, `WHR1`) proportionally
+            // to distance traveled.
+            if step > 1e-5 && !car.wheel_frames.is_empty() {
+                car.wheel_spin_rad = wrap_angle(car.wheel_spin_rad + step / TRAFFIC_WHEEL_RADIUS_M);
+                let q = wheel_roll_quat(car.wheel_spin_rad);
+                for &wheel in &car.wheel_frames {
+                    if session.arena.frame(wheel).is_ok() {
+                        let _ = session.arena.graph.assign_rotation(wheel, q);
+                        let _ = session.arena.update_frame(wheel);
+                    }
+                }
+            }
+        }
+
+        if let Some(elem) = session
+            .traffic_car_statics
+            .v_elems_external
+            .get_mut(pool_index)
+        {
+            elem.camera_dist = dist_sq_3d(new_pos, anchor_pos).sqrt();
+            if let Some(driver) = elem.driver.as_mut() {
+                driver.prev_pos = new_pos;
+            }
+        }
+        if let (Some(actor), Some(loader)) = (car_actor, session.loader.as_mut()) {
+            if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                base.set_pos(new_pos);
+                base.set_dir(new_dir);
+            }
+        }
+
+        if dist_sq_3d(old_pos, new_pos) > 1e-8 {
+            moved_count += 1;
+        }
+    }
+
+    Ok((state.traffic_cars.len(), moved_count))
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 2: Pedestrians (`C_traffic_generator::AI` 0x44edb0 / `TickElements` 0x44ef70)
+// ---------------------------------------------------------------------------
+
+fn build_sidewalk_waypoints(
+    web: Option<&WebPathView<'_>>,
+    origin: [f32; 3],
+    prng: &mut u32,
+) -> Vec<[f32; 3]> {
+    if let Some(web) = web {
+        let count = web.node_count() as usize;
+        if count > 0 {
+            let max_r2 = PED_SIDEWALK_SEARCH_RADIUS_M * PED_SIDEWALK_SEARCH_RADIUS_M;
+            let mut nearby: Vec<usize> = Vec::new();
+            for idx in 0..count {
+                let Some(node) = web.node(idx) else {
+                    continue;
+                };
+                let flags = node.flags();
+                if flags & WEBF_RAIL != 0 || flags & WEBF_BLOCKED != 0 {
+                    continue;
+                }
+                let pos = node.pos();
+                if !is_finite_vec3(pos) {
+                    continue;
+                }
+                if dist_sq_xz(pos, origin) <= max_r2 {
+                    nearby.push(idx);
+                    if nearby.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            if !nearby.is_empty() {
+                let start = nearby[(next_prng(prng) as usize) % nearby.len()];
+                let mut chain = Vec::with_capacity(PED_MAX_PATH_NODES);
+                let mut visited = Vec::with_capacity(PED_MAX_PATH_NODES);
+                let mut cur = start;
+                for _ in 0..PED_MAX_PATH_NODES {
+                    let Some(node) = web.node(cur) else {
+                        break;
+                    };
+                    let pos = node.pos();
+                    if !is_finite_vec3(pos) {
+                        break;
+                    }
+                    chain.push(flush_vec3(pos));
+                    visited.push(cur);
+
+                    let mut candidates = Vec::new();
+                    for ci in 0..usize::from(node.connection_count()) {
+                        let Some(conn) = node.connection(ci) else {
+                            continue;
+                        };
+                        if conn.flags() & WEBF_ONEWAY != 0 {
+                            continue;
+                        }
+                        let next_idx = usize::from(conn.node_index);
+                        if visited.contains(&next_idx) {
+                            continue;
+                        }
+                        if let Some(next_node) = web.node(next_idx) {
+                            let nf = next_node.flags();
+                            if nf & WEBF_RAIL == 0
+                                && nf & WEBF_BLOCKED == 0
+                                && is_finite_vec3(next_node.pos())
+                            {
+                                candidates.push(next_idx);
+                            }
+                        }
+                    }
+                    if candidates.is_empty() {
+                        break;
+                    }
+                    cur = candidates[(next_prng(prng) as usize) % candidates.len()];
+                }
+                if chain.len() >= 2 {
+                    return chain;
+                }
+            }
+        }
+    }
+
+    // Deterministic rectangular sidewalk patrol loop around the generator origin.
+    let base_angle = next_prng_unit(prng) * TAU;
+    let half_w = 6.0 + next_prng_unit(prng) * 10.0;
+    let half_l = 8.0 + next_prng_unit(prng) * 14.0;
+    let (s, c) = base_angle.sin_cos();
+    let local_corners = [
+        [-half_w, -half_l],
+        [half_w, -half_l],
+        [half_w, half_l],
+        [-half_w, half_l],
+    ];
+    local_corners
+        .into_iter()
+        .map(|[lx, lz]| {
+            flush_vec3([
+                origin[0] + lx * c - lz * s,
+                origin[1],
+                origin[2] + lx * s + lz * c,
+            ])
+        })
+        .collect()
+}
+
+fn tick_pedestrians(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    primary_sector: Option<FrameKey>,
+    anchor_pos: [f32; 3],
+    player_pos: Option<[f32; 3]>,
+    dt_sec: f32,
+) -> Result<usize, String> {
+    // Respect `C_traffic_generator::all_visible` (`C_person_traffic.cpp:841,892`).
+    if !session.traffic_generator.tick().all_visible() {
+        return Ok(0);
+    }
+
+    // Prune any pedestrian whose model frame is no longer live.
+    state
+        .pedestrians
+        .retain(|ped| session.arena.frame(ped.frame).is_ok());
+
+    // Discover generated pedestrian elements not yet activated.
+    let mut to_spawn: Vec<ActivePedestrianState> = Vec::new();
+    let mut seen_generators: Vec<ActorReferenceId> = Vec::new();
+    if let Some(loader) = session.loader.as_ref() {
+        let world = &loader.content.actors.world;
+        let web = session.navigation.web_path();
+        let arena = &mut session.arena;
+        let collision = &session.collision;
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(gen_actor) = *slot else {
+                    continue;
+                };
+                if seen_generators.contains(&gen_actor) {
+                    continue;
+                }
+                seen_generators.push(gen_actor);
+                let Ok(base) = world.state(gen_actor) else {
+                    continue;
+                };
+                if base.vtable != ActorVtable::TrafficGenerator {
+                    continue;
+                }
+                let Ok(tg) = world.traffic_generator(gen_actor) else {
+                    continue;
+                };
+                if tg.enabled_byte() == Some(0) {
+                    continue;
+                }
+                let Some(elements) = tg.elements() else {
+                    continue;
+                };
+                let max_active = tg
+                    .total_bits()
+                    .map(|bits| (bits as i32).max(0) as usize)
+                    .unwrap_or(elements.len())
+                    .min(elements.len())
+                    .min(PED_MAX_ACTIVE_PER_GEN);
+                if max_active == 0 {
+                    continue;
+                }
+
+                let existing_for_gen = state
+                    .pedestrians
+                    .iter()
+                    .filter(|p| p.generator == gen_actor)
+                    .count();
+                if existing_for_gen >= max_active {
+                    continue;
+                }
+
+                let raw_origin = base
+                    .frame
+                    .and_then(|fref| {
+                        let key = FrameKey(fref.identity());
+                        if arena.lookup_reference(key) == fref {
+                            arena.frame_world_position(key).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| base.pos());
+                let origin = if is_finite_vec3(raw_origin)
+                    && (raw_origin[0].abs() > 1e-4
+                        || raw_origin[1].abs() > 1e-4
+                        || raw_origin[2].abs() > 1e-4)
+                {
+                    flush_vec3(raw_origin)
+                } else {
+                    anchor_pos
+                };
+
+                let mut spawned_for_gen = 0usize;
+                for (elem_idx, elem) in elements.iter().enumerate() {
+                    if existing_for_gen + spawned_for_gen >= max_active {
+                        break;
+                    }
+                    let Some(model) = elem.frame() else {
+                        continue;
+                    };
+                    let root = model.root();
+                    if arena.frame(root).is_err() {
+                        continue;
+                    }
+                    if state
+                        .pedestrians
+                        .iter()
+                        .any(|p| p.generator == gen_actor && p.element_index == elem_idx)
+                    {
+                        continue;
+                    }
+
+                    let waypoints =
+                        build_sidewalk_waypoints(web.as_ref(), origin, &mut state.prng_state);
+                    let waypoint_idx = usize::from(waypoints.len() > 1);
+                    let mut start_pos = waypoints.first().copied().unwrap_or(origin);
+                    start_pos[1] =
+                        query_ground_height_bounded(collision, start_pos, GROUND_MAX_SNAP_DELTA_M);
+                    let next_wp = waypoints.get(1).copied().unwrap_or(start_pos);
+                    let init_yaw = yaw_from_direction([
+                        next_wp[0] - start_pos[0],
+                        0.0,
+                        next_wp[2] - start_pos[2],
+                    ]);
+                    let speed = PED_WALK_SPEED_MIN_MPS
+                        + next_prng_unit(&mut state.prng_state)
+                            * (PED_WALK_SPEED_MAX_MPS - PED_WALK_SPEED_MIN_MPS);
+
+                    to_spawn.push(ActivePedestrianState {
+                        generator: gen_actor,
+                        element_index: elem_idx,
+                        frame: root,
+                        origin,
+                        waypoints,
+                        waypoint_idx,
+                        pos: start_pos,
+                        yaw: init_yaw,
+                        speed_mps: flush_pc24(speed),
+                    });
+                    spawned_for_gen += 1;
+                }
+            }
+        }
+    }
+
+    for ped in to_spawn {
+        save_frame_state_once(&session.arena, &mut state.saved_frames, ped.frame);
+        let unlinked = session
+            .arena
+            .links(ped.frame)
+            .ok()
+            .is_some_and(|l| l.parent.is_none());
+        if let Some(primary) = primary_sector.filter(|_| unlinked) {
+            let _ = session.arena.link_frame(ped.frame, Some(primary), 0);
+        }
+        let facing = direction_from_yaw(ped.yaw);
+        let _ = session.arena.set_frame_on(ped.frame, 1);
+        let _ = session.arena.set_frame_position(ped.frame, ped.pos);
+        let _ = session.arena.set_frame_direction(ped.frame, facing, 0.0);
+        let _ = session.arena.update_frame(ped.frame);
+
+        if let Some(loader) = session.loader.as_mut() {
+            if let Ok(tg) = loader
+                .content
+                .actors
+                .world
+                .traffic_generator_mut(ped.generator)
+            {
+                if let Some(elements) = tg.elements.as_mut() {
+                    if let Some(elem) = elements.get_mut(ped.element_index) {
+                        elem.active = true;
+                    }
+                }
+            }
+        }
+        state.pedestrians.push(ped);
+    }
+
+    let mut moved_count = 0usize;
+    let yield_r2 = PED_YIELD_DIST_M * PED_YIELD_DIST_M;
+
+    for ped in &mut state.pedestrians {
+        if ped.waypoints.is_empty() || session.arena.frame(ped.frame).is_err() {
+            continue;
+        }
+        let target = ped.waypoints[ped.waypoint_idx % ped.waypoints.len()];
+        let dx = target[0] - ped.pos[0];
+        let dz = target[2] - ped.pos[2];
+        let dist = (dx * dx + dz * dz).sqrt();
+
+        if dist <= PED_WAYPOINT_REACH_M || !dist.is_finite() {
+            ped.waypoint_idx = (ped.waypoint_idx + 1) % ped.waypoints.len();
+            continue;
+        }
+
+        // Yield briefly if player or an active traffic car is right in front.
+        let dir_x = dx / dist;
+        let dir_z = dz / dist;
+        let mut blocked = false;
+        if let Some(pp) = player_pos {
+            let pdx = pp[0] - ped.pos[0];
+            let pdz = pp[2] - ped.pos[2];
+            if pdx * pdx + pdz * pdz < yield_r2 && (pdx * dir_x + pdz * dir_z) > 0.0 {
+                blocked = true;
+            }
+        }
+        if !blocked {
+            for car in &state.traffic_cars {
+                let cdx = car.pos[0] - ped.pos[0];
+                let cdz = car.pos[2] - ped.pos[2];
+                if cdx * cdx + cdz * cdz < yield_r2 && (cdx * dir_x + cdz * dir_z) > 0.0 {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if blocked {
+            continue;
+        }
+
+        let step = (ped.speed_mps * dt_sec).min(dist);
+        let next_x = flush_pc24(ped.pos[0] + dir_x * step);
+        let next_z = flush_pc24(ped.pos[2] + dir_z * step);
+        let next_y = query_ground_height_bounded(
+            &session.collision,
+            [next_x, ped.pos[1], next_z],
+            GROUND_MAX_SNAP_DELTA_M,
+        );
+        let next_pos = flush_vec3([next_x, next_y, next_z]);
+
+        let target_yaw = yaw_from_direction([dir_x, 0.0, dir_z]);
+        let yaw_diff = wrap_angle(target_yaw - ped.yaw);
+        let alpha = (PED_TURN_RATE_RAD_S * dt_sec).min(1.0);
+        ped.yaw = wrap_angle(ped.yaw + yaw_diff * alpha);
+        let facing = direction_from_yaw(ped.yaw);
+
+        let moved = dist_sq_3d(ped.pos, next_pos) > 1e-8;
+        ped.pos = next_pos;
+
+        session
+            .arena
+            .set_frame_position(ped.frame, next_pos)
+            .map_err(|error| format!("pedestrian SetPos: {error:?}"))?;
+        session
+            .arena
+            .set_frame_direction(ped.frame, facing, 0.0)
+            .map_err(|error| format!("pedestrian SetDir: {error:?}"))?;
+        session
+            .arena
+            .update_frame(ped.frame)
+            .map_err(|error| format!("pedestrian Update: {error:?}"))?;
+
+        if moved {
+            moved_count += 1;
+        }
+    }
+
+    Ok(moved_count)
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 3: Trams & Trains (`C_railway::AI` 0x488140 / `Update` 0x4894d0 / `Place` 0x48f860)
+// ---------------------------------------------------------------------------
+
+fn tick_railways(
+    session: &mut MissionLoadSession,
+    player_pos: Option<[f32; 3]>,
+    dt_ms: u32,
+    dt_sec: f32,
+) -> Result<usize, String> {
+    // Respect `C_railway::salina_v_kine` (`C_railway.cpp:1359`).
+    if session.railway_globals.salina_v_kine {
+        return Ok(0);
+    }
+    if session.navigation.web_path().is_none() {
+        return Ok(0);
+    }
+
+    let railway_actors: Vec<(ActorReferenceId, FrameKey)> = match session.loader.as_ref() {
+        Some(loader) => {
+            let world = &loader.content.actors.world;
+            let mut list: Vec<(ActorReferenceId, FrameKey)> = Vec::new();
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    if list.iter().any(|&(existing, _)| existing == actor) {
+                        continue;
+                    }
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    if st.vtable != ActorVtable::Railway {
+                        continue;
+                    }
+                    let has_runtime = world
+                        .railway(actor)
+                        .ok()
+                        .and_then(|r| r.runtime())
+                        .is_some_and(|rt| !rt.back_nodes.is_empty());
+                    if !has_runtime {
+                        continue;
+                    }
+                    if let Some(frame) = resolve_live_actor_frame(session, actor) {
+                        list.push((actor, frame));
+                    }
+                }
+            }
+            list
+        }
+        None => Vec::new(),
+    };
+
+    if railway_actors.is_empty() {
+        return Ok(0);
+    }
+
+    let phase_x = session.game_inline.semaphore_phase_x().max(0) as usize;
+    let phase_z = session.game_inline.semaphore_phase_z().max(0) as usize;
+    let mut moved_count = 0usize;
+
+    for (actor, main_frame) in railway_actors {
+        // Snapshot wagon frames and current world matrices for `C_railway::Place`.
+        let (wagon_frames, old_pos) = {
+            let Some(loader) = session.loader.as_ref() else {
+                continue;
+            };
+            let world = &loader.content.actors.world;
+            let Some(rt) = world.railway(actor).ok().and_then(|r| r.runtime()) else {
+                continue;
+            };
+            (rt.wagon_frames.clone(), rt.pos)
+        };
+
+        let mut car_matrices = Vec::with_capacity(wagon_frames.len() + 1);
+        let main_mat = session
+            .arena
+            .world_matrix(main_frame)
+            .map(|wm| SMatrix {
+                elements: wm.elements,
+            })
+            .unwrap_or_else(|_| SMatrix::identity());
+        car_matrices.push(main_mat);
+        for wf in &wagon_frames {
+            let m = match wf {
+                Some(f) => session
+                    .arena
+                    .world_matrix(*f)
+                    .map(|wm| SMatrix {
+                        elements: wm.elements,
+                    })
+                    .unwrap_or_else(|_| SMatrix::identity()),
+                None => SMatrix::identity(),
+            };
+            car_matrices.push(m);
+        }
+        let frame_dir = session
+            .arena
+            .frame_local_direction(main_frame)
+            .unwrap_or([0.0, 0.0, 1.0]);
+
+        // Step state machine, doors, speed integration, and `C_railway::Place` (GAME 0x48f860).
+        let placement = {
+            let Some(web) = session.navigation.web_path() else {
+                continue;
+            };
+            let Some(loader) = session.loader.as_mut() else {
+                continue;
+            };
+            let world = &mut loader.content.actors.world;
+            let Ok(rlw) = world.railway_mut(actor) else {
+                continue;
+            };
+            let Some(rt) = rlw.runtime_mut() else {
+                continue;
+            };
+
+            rt.doors.tick(dt_ms as i32);
+
+            let max_speed = if rt.max_speed.is_finite() && rt.max_speed > 0.5 {
+                rt.max_speed.clamp(2.0, 18.0)
+            } else {
+                RAILWAY_DEFAULT_MAX_SPEED_MPS
+            };
+            let accel = if rt.acceleration.is_finite() && rt.acceleration > 0.1 {
+                rt.acceleration.clamp(0.5, 8.0)
+            } else {
+                RAILWAY_DEFAULT_ACCEL_MPS2
+            };
+
+            match rt.rlw_state {
+                RLW_STOPPED => {
+                    rt.drive_speed = 0.0;
+                    rt.doors.open();
+                    rt.state_time = 0;
+                    rt.rlw_state = RLW_DOORS_OPEN;
+                }
+                RLW_DOORS_OPEN => {
+                    rt.drive_speed = 0.0;
+                    rt.doors.open();
+                    rt.state_time = rt.state_time.saturating_add(dt_ms);
+                    if rt.state_time >= RAILWAY_STOP_DWELL_MS {
+                        rt.state_time = 0;
+                        rt.rlw_state = RLW_DEPART;
+                    }
+                }
+                RLW_DEPART => {
+                    rt.doors.close();
+                    rt.safe_speed = max_speed;
+                    rt.state_time = 0;
+                    rt.rlw_state = RLW_DRIVE;
+                }
+                _ => {
+                    rt.doors.close();
+                    rt.state_time = rt.state_time.saturating_add(dt_ms);
+
+                    let mut target_speed = if rt.safe_speed.is_finite() {
+                        rt.safe_speed.clamp(0.0, max_speed)
+                    } else {
+                        max_speed
+                    };
+                    if target_speed <= 0.1 {
+                        target_speed = max_speed;
+                    }
+
+                    // Yield smoothly if player stands directly ahead on the tracks within 8m.
+                    if let Some(pp) = player_pos {
+                        let dx = pp[0] - rt.front_pos[0];
+                        let dz = pp[2] - rt.front_pos[2];
+                        let dist = (dx * dx + dz * dz).sqrt();
+                        if dist < RAILWAY_PLAYER_YIELD_DIST_M {
+                            let hdir = sanitize_direction([rt.dir[0], 0.0, rt.dir[2]]);
+                            let ahead = dx * hdir[0] + dz * hdir[2];
+                            let lateral = (dx * hdir[2] - dz * hdir[0]).abs();
+                            if ahead > -0.5 && lateral < 2.4 {
+                                target_speed = 0.0;
+                            }
+                        }
+                    }
+
+                    let rate = if target_speed < rt.drive_speed {
+                        RAILWAY_BRAKE_DECEL_MPS2
+                    } else {
+                        accel
+                    };
+                    rt.drive_speed =
+                        flush_pc24(move_toward(rt.drive_speed, target_speed, rate * dt_sec));
+
+                    if rt.drive_speed > 1e-4 {
+                        if !rt.acceleration.is_finite() || rt.acceleration <= 0.1 {
+                            rt.acceleration = accel;
+                        }
+                        rt.place(
+                            dt_ms as i32,
+                            &web,
+                            &session.railway_globals,
+                            &car_matrices,
+                            frame_dir,
+                            phase_x,
+                            phase_z,
+                        )?;
+                        if rt.rlw_flags & RLWF_STOP_POINT != 0
+                            && rt.state_time >= RAILWAY_MIN_DRIVE_BEFORE_STOP_MS
+                        {
+                            rt.rlw_state = RLW_STOPPED;
+                            rt.drive_speed = 0.0;
+                            rt.state_time = 0;
+                        }
+                    }
+                }
+            }
+
+            let main_pos = if is_finite_vec3(rt.pos) {
+                flush_vec3(rt.pos)
+            } else {
+                old_pos
+            };
+            let main_dir = sanitize_direction(rt.dir);
+            rt.pos = main_pos;
+            rt.dir = main_dir;
+
+            let wagons: Vec<(usize, FrameKey, [f32; 3], [f32; 3])> = rt
+                .wagon_frames
+                .iter()
+                .enumerate()
+                .filter_map(|(wi, slot)| {
+                    let wf = (*slot)?;
+                    let wp = rt.wagon_pos.get(wi).copied()?;
+                    let wd = rt.wagon_dirs.get(wi).copied()?;
+                    if !is_finite_vec3(wp) {
+                        return None;
+                    }
+                    Some((wi, wf, flush_vec3(wp), sanitize_direction(wd)))
+                })
+                .collect();
+
+            (main_pos, main_dir, wagons)
+        };
+
+        let (new_pos, new_dir, wagons) = placement;
+
+        // Apply main vehicle frame transform (`C_railway::Update`, GAME 0x4894d0).
+        session
+            .arena
+            .set_frame_position(main_frame, new_pos)
+            .map_err(|error| format!("railway main SetPos: {error:?}"))?;
+        session
+            .arena
+            .set_frame_direction(main_frame, new_dir, 0.0)
+            .map_err(|error| format!("railway main SetDir: {error:?}"))?;
+        session
+            .arena
+            .update_frame(main_frame)
+            .map_err(|error| format!("railway main Update: {error:?}"))?;
+
+        if let Some(loader) = session.loader.as_mut() {
+            if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                base.set_pos(new_pos);
+                base.set_dir(new_dir);
+            }
+        }
+
+        // Apply each trailing wagon's frame transform.
+        for &(_wi, wf, wp, wd) in &wagons {
+            if session.arena.frame(wf).is_ok() {
+                session
+                    .arena
+                    .set_frame_position(wf, wp)
+                    .map_err(|error| format!("railway wagon SetPos: {error:?}"))?;
+                session
+                    .arena
+                    .set_frame_direction(wf, wd, 0.0)
+                    .map_err(|error| format!("railway wagon SetDir: {error:?}"))?;
+                session
+                    .arena
+                    .update_frame(wf)
+                    .map_err(|error| format!("railway wagon Update: {error:?}"))?;
+            }
+        }
+
+        // Refresh inverse world matrices & already-inserted dynamic collision cells.
+        let updated_main_wm = session
+            .arena
+            .world_matrix(main_frame)
+            .map(|wm| SMatrix {
+                elements: wm.elements,
+            })
+            .unwrap_or_else(|_| SMatrix::identity());
+        let main_bvol = session
+            .arena
+            .hr_bound_volume(main_frame)
+            .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
+        let mut wagon_wms = Vec::with_capacity(wagons.len());
+        for &(wi, wf, _, _) in &wagons {
+            let wm = session
+                .arena
+                .world_matrix(wf)
+                .map(|m| SMatrix {
+                    elements: m.elements,
+                })
+                .unwrap_or_else(|_| SMatrix::identity());
+            let bvol = session
+                .arena
+                .hr_bound_volume(wf)
+                .unwrap_or(MeshBoundVolume::CONSTRUCTOR);
+            wagon_wms.push((wi, wm, bvol));
+        }
+
+        if let Some(loader) = session.loader.as_mut() {
+            if let Ok(rlw) = loader.content.actors.world.railway_mut(actor) {
+                if let Some(rt) = rlw.runtime_mut() {
+                    if let (Some(inv0), Ok((inv, _))) =
+                        (rt.inv_matrices.first_mut(), updated_main_wm.inverse())
+                    {
+                        *inv0 = inv;
+                    }
+                    if let Some(coll0) = rt.colls.first_mut() {
+                        coll0.sphere_pos = vec_mul_matrix(main_bvol.center, &updated_main_wm);
+                        if coll0.in_cell() {
+                            let _ = session.collision.dyn_update(coll0);
+                        }
+                    }
+                    for (wi, wm, bvol) in &wagon_wms {
+                        if let (Some(inv_w), Ok((inv, _))) =
+                            (rt.inv_matrices.get_mut(wi + 1), wm.inverse())
+                        {
+                            *inv_w = inv;
+                        }
+                        if let Some(coll_w) = rt.colls.get_mut(wi + 1) {
+                            coll_w.sphere_pos = vec_mul_matrix(bvol.center, wm);
+                            if coll_w.in_cell() {
+                                let _ = session.collision.dyn_update(coll_w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if dist_sq_3d(old_pos, new_pos) > 1e-8 {
+            moved_count += 1;
+        }
+    }
+
+    Ok(moved_count)
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 4: Drawbridges (`C_bridge::AI` 0x567fb0 / `Update` 0x568540)
+// ---------------------------------------------------------------------------
+
+fn tick_bridges(session: &mut MissionLoadSession, dt_ms: u32) -> Result<usize, String> {
+    let bridge_actors: Vec<ActorReferenceId> = match session.loader.as_ref() {
+        Some(loader) => {
+            let world = &loader.content.actors.world;
+            let globals = world.bridge_globals();
+            let mut list: Vec<ActorReferenceId> = Vec::new();
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    if list.contains(&actor) {
+                        continue;
+                    }
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    if st.vtable != ActorVtable::Bridge {
+                        continue;
+                    }
+                    let Ok(b) = world.bridge(actor) else {
+                        continue;
+                    };
+                    if !b.game_init_entered || b.sound.is_none() || b.signal_sound.is_none() {
+                        continue;
+                    }
+                    if resolve_live_actor_frame(session, actor).is_none() {
+                        continue;
+                    }
+                    let Some(other_ref) = b.other_frame else {
+                        continue;
+                    };
+                    let other_key = FrameKey(other_ref.identity());
+                    if session.arena.lookup_reference(other_key) != other_ref
+                        || session.arena.frame(other_key).is_err()
+                    {
+                        continue;
+                    }
+                    // For bridge index != 0, validate steamship route invariants
+                    // before entering `C_bridge::Update` (`0x568943`).
+                    if b.index != 0 {
+                        let ships_valid = (0..PARNIKS).all(|i| {
+                            let ship = &globals.parnik[i];
+                            let r = ship.route as usize;
+                            let n = ship.node as usize;
+                            r < PARNIK_ROUTES
+                                && n < PARNIK_NODES - 1
+                                && globals.uzly_dist[r][n].is_finite()
+                                && globals.uzly_dist[r][n] > 0.0
+                        });
+                        if !ships_valid {
+                            continue;
+                        }
+                    }
+                    list.push(actor);
+                }
+            }
+            list
+        }
+        None => Vec::new(),
+    };
+
+    let mut updated = 0usize;
+    for actor in bridge_actors {
+        session.bridge_ai_in_session(actor, dt_ms)?;
+        session.bridge_update_in_session(actor, dt_ms)?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor_world::TrafficGameInitOwners;
+    use crate::frame_camera::CameraKey;
+    use crate::game_camera_projection::GameCameraProjection;
+    use crate::host_scene_adapters::InspectionScreen;
+    use crate::indicators::{IndicatorsState, TimerClock};
+    use crate::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
+    use crate::mission_load_session::MissionOwnedCounts;
+    use crate::mission_open_order::{OpenAttempt, OpenResult};
+    use crate::model_loading::{ModelError, ModelKey};
+    use crate::road_network::{
+        ROAD_LANE_FLAG_OFFSET, ROAD_LANE_NEIGHBOR_OFFSET, ROAD_LANE_STRIDE,
+        ROAD_LINK_ENDPOINT_OFFSET, ROAD_LINK_SIZE, ROAD_NODE_SIZE, ROAD_VERSION,
+    };
+    use crate::scene_ownership::SceneKey;
+    use crate::scene_projection::SceneRenderBackend;
+    use crate::traffic_car_actor::driver::AiDriver;
+    use crate::traffic_car_actor::TrafficCarElement;
+
+    struct TestFixture(std::path::PathBuf);
+
+    impl TestFixture {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lhr-city-tick-{tag}-{}-{}",
+                std::process::id(),
+                crate::frame_lookup::incarnation()
+            ));
+            std::fs::create_dir_all(path.join("missions/mise01")).unwrap();
+            std::fs::create_dir_all(path.join("Models")).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct DummyDevice;
+
+    impl SceneRenderBackend for DummyDevice {
+        fn render_scene(
+            &mut self,
+            _arena: &ModelArena,
+            _scene: SceneKey,
+        ) -> Result<u32, ModelError> {
+            Ok(0)
+        }
+    }
+
+    impl LoadingScreenDevice for DummyDevice {
+        fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn present_loading_screen(&mut self, _frame: LoadingScreenFrame<'_>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn frame_prefix(kind: u8, parent: u16, name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![kind];
+        bytes.extend(parent.to_le_bytes());
+        for value in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend(name);
+        bytes.push(0);
+        bytes
+    }
+
+    fn dummy_frame_bytes(name: &[u8]) -> Vec<u8> {
+        let mut bytes = frame_prefix(6, 0, name);
+        bytes.extend([0u8; 24]);
+        bytes
+    }
+
+    fn four_ds(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(u16::try_from(frames.len()).unwrap().to_le_bytes());
+        for frame in frames {
+            bytes.extend(frame);
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    fn minimal_scene2() -> Vec<u8> {
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        chunk(0x4c53, &chunk(1, &[5, 0, 1, 0]))
+    }
+
+    fn build_road_node(pos: [f32; 3], speed: f32, lanes: &[(u16, u16)]) -> [u8; ROAD_NODE_SIZE] {
+        let mut buf = [0u8; ROAD_NODE_SIZE];
+        buf[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        buf[8..12].copy_from_slice(&pos[2].to_le_bytes());
+        buf[ROAD_NODE_SNAP_OFFSET..ROAD_NODE_SNAP_OFFSET + 4].copy_from_slice(&speed.to_le_bytes());
+        for lane in 0..ROAD_LANES {
+            let (flag, nbr) = lanes
+                .get(lane)
+                .copied()
+                .unwrap_or((ROAD_INVALID_NODE, ROAD_INVALID_NODE));
+            buf[ROAD_LANE_FLAG_OFFSET + lane * 2..ROAD_LANE_FLAG_OFFSET + lane * 2 + 2]
+                .copy_from_slice(&flag.to_le_bytes());
+            let nbr_off = ROAD_LANE_NEIGHBOR_OFFSET + lane * ROAD_LANE_STRIDE;
+            buf[nbr_off..nbr_off + 2].copy_from_slice(&nbr.to_le_bytes());
+        }
+        buf
+    }
+
+    fn build_road_link(pos: [f32; 3], speed: f32, e0: u16, e1: u16) -> [u8; ROAD_LINK_SIZE] {
+        let mut buf = [0u8; ROAD_LINK_SIZE];
+        buf[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        buf[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        buf[8..12].copy_from_slice(&pos[2].to_le_bytes());
+        buf[ROAD_LINK_SNAP_OFFSET..ROAD_LINK_SNAP_OFFSET + 4].copy_from_slice(&speed.to_le_bytes());
+        buf[ROAD_LINK_ENDPOINT_OFFSET..ROAD_LINK_ENDPOINT_OFFSET + 2]
+            .copy_from_slice(&e0.to_le_bytes());
+        buf[ROAD_LINK_ENDPOINT_OFFSET + 2..ROAD_LINK_ENDPOINT_OFFSET + 4]
+            .copy_from_slice(&e1.to_le_bytes());
+        buf
+    }
+
+    fn build_road_bin(nodes: &[[u8; ROAD_NODE_SIZE]], links: &[[u8; ROAD_LINK_SIZE]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ROAD_VERSION.to_le_bytes());
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        for n in nodes {
+            out.extend_from_slice(n);
+        }
+        out.extend_from_slice(&(links.len() as u32).to_le_bytes());
+        for l in links {
+            out.extend_from_slice(l);
+        }
+        out
+    }
+
+    type CheckNodeSpec = ([f32; 3], u16, Vec<(u16, u16, f32)>);
+
+    fn build_check_bin(nodes: &[CheckNodeSpec]) -> Vec<u8> {
+        let mut out = 0x01ab_cedfu32.to_le_bytes().to_vec();
+        out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+        for (idx, (pos, flags, conns)) in nodes.iter().enumerate() {
+            let mut rec = [0u8; 30];
+            rec[0..4].copy_from_slice(&pos[0].to_le_bytes());
+            rec[4..8].copy_from_slice(&pos[1].to_le_bytes());
+            rec[8..12].copy_from_slice(&pos[2].to_le_bytes());
+            rec[12..14].copy_from_slice(&flags.to_le_bytes());
+            rec[14..16].copy_from_slice(&(idx as u16).to_le_bytes());
+            let count = u8::try_from(conns.len()).unwrap();
+            rec[28] = count;
+            rec[29] = count;
+            out.extend_from_slice(&rec);
+        }
+        for (_, _, conns) in nodes {
+            for &(target, cflags, dist) in conns {
+                out.extend_from_slice(&target.to_le_bytes());
+                out.extend_from_slice(&cflags.to_le_bytes());
+                out.extend_from_slice(&dist.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn open_city_test_session(fixture: &TestFixture) -> (MissionLoadSession, SceneKey, CameraKey) {
+        fixture.write("tables/version.txt", b"en");
+        let mut language = vec![0; 56 + 256 * 2];
+        language[..4].copy_from_slice(b"Lang");
+        language[4..6].copy_from_slice(b"en");
+        fixture.write("tables/lang_en.def", &language);
+        fixture.write("missions/mise01/scene.4ds", &four_ds(&[]));
+        fixture.write("missions/mise01/scene2.bin", &minimal_scene2());
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                "mise01",
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut DummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        let cam = session
+            .driver
+            .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+            .unwrap();
+        session
+            .arena
+            .scene_set_active_camera(scene, Some(cam))
+            .unwrap();
+        session.arena.release(cam.frame()).unwrap();
+        (session, scene, cam)
+    }
+
+    fn spawn_dummy_actor(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        actor_kind: u32,
+        name: Option<&[u8]>,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> (ActorReferenceId, FrameKey) {
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(actor_kind);
+        let frame = session.arena.create_dummy_frame().unwrap();
+        if let Some(n) = name {
+            session.arena.set_frame_name(frame, Some(n)).unwrap();
+        }
+        session.arena.link_frame(frame, Some(primary), 0).unwrap();
+        session.arena.set_frame_position(frame, pos).unwrap();
+        session.arena.set_frame_direction(frame, dir, 0.0).unwrap();
+        session.arena.update_frame(frame).unwrap();
+        session.arena.scene_add_frame(scene, frame).unwrap();
+        session.arena.release(frame).unwrap();
+        let frame_ref = session.arena.lookup_reference(frame);
+        let base = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(actor);
+        base.frame = Some(frame_ref);
+        base.set_pos(pos);
+        base.set_dir(dir);
+        (actor, frame)
+    }
+
+    fn attach_pooled_traffic_car(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        with_wheels: bool,
+    ) -> (ActorReferenceId, FrameKey, Vec<FrameKey>) {
+        let car_actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(4);
+        let frame = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(frame, Some(b"traffic_element"))
+            .unwrap();
+        session.arena.set_frame_on(frame, 0).unwrap();
+        let frame_ref = session.arena.lookup_reference(frame);
+        let base = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(car_actor);
+        base.frame = Some(frame_ref);
+        base.set_own_frame(true);
+
+        let mut wheels = Vec::new();
+        if with_wheels {
+            for wname in [
+                b"car.WHL0".as_slice(),
+                b"car.WHR0".as_slice(),
+                b"car.WHL1".as_slice(),
+                b"car.WHR1".as_slice(),
+            ] {
+                let w = session.arena.create_dummy_frame().unwrap();
+                session.arena.set_frame_name(w, Some(wname)).unwrap();
+                session.arena.link_frame(w, Some(frame), 0).unwrap();
+                session.arena.scene_add_frame(scene, w).unwrap();
+                session.arena.release(w).unwrap();
+                wheels.push(w);
+            }
+        }
+
+        let mut ai_driver = AiDriver::new();
+        ai_driver.set_car(Some(car_actor), [1.8, 1.5, 4.2], [0.0; 3]);
+        session
+            .traffic_car_statics
+            .v_elems_external
+            .push(TrafficCarElement {
+                active: false,
+                frame: Some(frame),
+                car: Some(car_actor),
+                driver: Some(ai_driver),
+                ..TrafficCarElement::default()
+            });
+        (car_actor, frame, wheels)
+    }
+
+    #[test]
+    fn traffic_car_link_traversal_intersection_transitions_wheels_and_player_yield() {
+        let fixture = TestFixture::new("traffic-car-flow");
+        // Square road loop: 4 crossings (0..3) connected by 4 links (0x8000..0x8003).
+        let nodes = [
+            build_road_node([0.0, 0.0, 0.0], 11.0, &[(0x8000, 1), (0x8003, 3)]),
+            build_road_node([0.0, 0.0, 20.0], 11.0, &[(0x8000, 0), (0x8001, 2)]),
+            build_road_node([20.0, 0.0, 20.0], 11.0, &[(0x8001, 1), (0x8002, 3)]),
+            build_road_node([20.0, 0.0, 0.0], 11.0, &[(0x8002, 2), (0x8003, 0)]),
+        ];
+        let links = [
+            build_road_link([0.0, 0.0, 10.0], 11.0, 0, 1),
+            build_road_link([10.0, 0.0, 20.0], 11.0, 1, 2),
+            build_road_link([20.0, 0.0, 10.0], 11.0, 2, 3),
+            build_road_link([10.0, 0.0, 0.0], 11.0, 3, 0),
+        ];
+        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        // Place player far away initially so the car drives freely.
+        let (player, player_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            2,
+            Some(b"Tommy"),
+            [-80.0, 0.0, -80.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        let (_car_actor, car_frame, wheels) = attach_pooled_traffic_car(&mut session, scene, true);
+        assert!(!session.arena.graph.frame_is_on(car_frame).unwrap());
+
+        let mut city_state = CityTickState::default();
+
+        // Tick 1 activates the pooled car onto a road link, enables its frame, and moves it.
+        let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r1.traffic_cars_active, 1);
+        assert_eq!(r1.traffic_cars_moved, 1);
+        assert!(session.arena.graph.frame_is_on(car_frame).unwrap());
+        assert_eq!(city_state.traffic_cars[0].wheel_frames.len(), 4);
+        let initial_to = city_state.traffic_cars[0].to_id;
+        let initial_pos = session.arena.frame_world_position(car_frame).unwrap();
+
+        // Run ~4 seconds of city driving so the car traverses multiple links and turns at intersections.
+        let mut transitioned = false;
+        for _ in 0..80 {
+            let rep = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+            assert_eq!(rep.traffic_cars_active, 1);
+            assert_eq!(rep.traffic_cars_moved, 1);
+            if city_state.traffic_cars[0].to_id != initial_to {
+                transitioned = true;
+            }
+        }
+        assert!(
+            transitioned,
+            "car should transition across road intersections"
+        );
+
+        let moved_pos = session.arena.frame_world_position(car_frame).unwrap();
+        assert!(is_finite_vec3(moved_pos));
+        assert!(
+            dist_sq_3d(initial_pos, moved_pos) > 1.0,
+            "car should have moved along the road loop"
+        );
+
+        // Verify wheel_roll_quat spins the wheel top (+Y) forward (+Z) in LS3DF row-vector layout.
+        let mut forward_mat = SMatrix::identity();
+        forward_mat.set_rot3(wheel_roll_quat(0.4));
+        assert!(
+            forward_mat.elements[6] > 0.3,
+            "forward wheel roll must move +Y toward +Z: elements[6]={}",
+            forward_mat.elements[6]
+        );
+
+        // Verify all 4 wheels spun away from identity rotation.
+        assert!(city_state.traffic_cars[0].wheel_spin_rad.abs() > 1e-3);
+        for &wheel in &wheels {
+            let rot = session.arena.graph.frame_rotation(wheel).unwrap();
+            assert!(
+                rot.wxyz[1].abs() > 1e-4,
+                "wheel frame should have non-zero X roll quaternion: {:?}",
+                rot.wxyz
+            );
+        }
+
+        // Move Tommy 4.0m directly ahead of the traffic car: car must brake smoothly.
+        let car_pos = city_state.traffic_cars[0].pos;
+        let car_dir = sanitize_direction([
+            city_state.traffic_cars[0].dir[0],
+            0.0,
+            city_state.traffic_cars[0].dir[2],
+        ]);
+        let speed_before_yield = city_state.traffic_cars[0].speed_mps;
+        assert!(speed_before_yield > 5.0, "speed={speed_before_yield}");
+
+        let block_pos = [
+            car_pos[0] + car_dir[0] * 4.0,
+            car_pos[1],
+            car_pos[2] + car_dir[2] * 4.0,
+        ];
+        session
+            .arena
+            .set_frame_position(player_frame, block_pos)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+
+        for _ in 0..25 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        let speed_after_yield = city_state.traffic_cars[0].speed_mps;
+        assert!(
+            speed_after_yield < speed_before_yield * 0.25,
+            "car must yield smoothly for player within 8m: before={speed_before_yield} after={speed_after_yield}"
+        );
+
+        // Clean release restores original visibility & parent, and terminal disposal
+        // tears down `v_elems_external` via `release_traffic_cars_host` with zero leaks.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert!(!session.arena.graph.frame_is_on(car_frame).unwrap());
+        assert!(city_state.traffic_cars.is_empty());
+        assert!(city_state.saved_frames.is_empty());
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn traffic_car_yields_to_car_ahead() {
+        let fixture = TestFixture::new("traffic-car-yield-car");
+        let nodes = [
+            build_road_node([0.0, 0.0, 0.0], 12.0, &[(0x8000, 1)]),
+            build_road_node([0.0, 0.0, 100.0], 12.0, &[(0x8000, 0)]),
+        ];
+        let links = [build_road_link([0.0, 0.0, 50.0], 12.0, 0, 1)];
+        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let (_c0, f0, _) = attach_pooled_traffic_car(&mut session, scene, false);
+        let (_c1, f1, _) = attach_pooled_traffic_car(&mut session, scene, false);
+
+        let mut city_state = CityTickState::default();
+        tick_city_actors(&mut session, &mut city_state, 16).unwrap();
+        assert_eq!(city_state.traffic_cars.len(), 2);
+
+        // Place car 0 stopped directly 5.0m ahead of car 1 along +Z on the same link.
+        city_state.traffic_cars[0].from_id = 0x8000;
+        city_state.traffic_cars[0].to_id = 1;
+        city_state.traffic_cars[0].seg_length = 50.0;
+        city_state.traffic_cars[0].seg_progress = 20.0;
+        city_state.traffic_cars[0].pos = [TRAFFIC_LANE_OFFSET_M, 0.0, 70.0];
+        city_state.traffic_cars[0].dir = [0.0, 0.0, 1.0];
+        city_state.traffic_cars[0].speed_mps = 0.0;
+        city_state.traffic_cars[0].target_speed_mps = 0.0;
+
+        city_state.traffic_cars[1].from_id = 0x8000;
+        city_state.traffic_cars[1].to_id = 1;
+        city_state.traffic_cars[1].seg_length = 50.0;
+        city_state.traffic_cars[1].seg_progress = 15.0;
+        city_state.traffic_cars[1].pos = [TRAFFIC_LANE_OFFSET_M, 0.0, 65.0];
+        city_state.traffic_cars[1].dir = [0.0, 0.0, 1.0];
+        city_state.traffic_cars[1].speed_mps = 10.0;
+        city_state.traffic_cars[1].target_speed_mps = 10.0;
+
+        for _ in 0..20 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        assert!(
+            city_state.traffic_cars[1].speed_mps < 2.5,
+            "trailing car must brake for car ahead within 8m: speed={}",
+            city_state.traffic_cars[1].speed_mps
+        );
+
+        release_city_tick_state(&mut session, &mut city_state);
+        assert!(!session.arena.graph.frame_is_on(f0).unwrap());
+        assert!(!session.arena.graph.frame_is_on(f1).unwrap());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn pedestrian_walk_advance_and_clean_release() {
+        let fixture = TestFixture::new("pedestrian-walk");
+        fixture.write("Models/ped01.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        // Sidewalk check.bin loop (non-rail flag 0x0001).
+        let walk_nodes = [
+            ([0.0, 0.0, 0.0], 0x0001, vec![(1, 0, 10.0)]),
+            ([0.0, 0.0, 10.0], 0x0001, vec![(2, 0, 10.0)]),
+            ([10.0, 0.0, 10.0], 0x0001, vec![(3, 0, 10.0)]),
+            ([10.0, 0.0, 0.0], 0x0001, vec![(0, 0, 10.0)]),
+        ];
+        fixture.write("missions/mise01/check.bin", &build_check_bin(&walk_nodes));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let (gen_actor, _gen_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            18,
+            Some(b"ped_gen"),
+            [5.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+        );
+
+        // Load C_traffic_generator payload: version=1, enabled=1, 5 scalars, total=2, count=1,
+        // 17-byte NUL-terminated name "ped01.i3d", weight=2.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        payload.push(1u8); // enabled
+        for scalar in [100.0f32, 100.0, 50.0, 90.0, 50.0] {
+            payload.extend_from_slice(&scalar.to_le_bytes());
+        }
+        payload.extend_from_slice(&2u32.to_le_bytes()); // total (max_active)
+        payload.extend_from_slice(&1u32.to_le_bytes()); // count (num_models)
+        let mut name_rec = [0u8; 17];
+        name_rec[..9].copy_from_slice(b"ped01.i3d");
+        payload.extend_from_slice(&name_rec);
+        payload.extend_from_slice(&2u32.to_le_bytes()); // weight (2 elements)
+
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .load_traffic_generator_for_test(gen_actor, &payload);
+
+        // Run real `C_traffic_generator::GameInit` so elements & poses are genuinely owned.
+        {
+            let driver = &mut session.driver;
+            let resources = &session.resources;
+            let mut create_model = |arena: &mut ModelArena| {
+                driver
+                    .create_model_frame(arena, resources, scene)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let caches = &mut session.caches;
+            let installation = &session.installation;
+            let cache_memory = &mut session.cache_memory;
+            let mut open_model = |arena: &mut ModelArena, target: ModelKey, name: &[u8]| {
+                caches
+                    .open_static_model(arena, installation, target, name, cache_memory)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let mut rng = session.game_inline.random_source();
+            let mut rand = || rng.next_raw().ok_or_else(|| "rng gone".to_string());
+            let mut owners = TrafficGameInitOwners {
+                arena: &mut session.arena,
+                scene,
+                frame_actor_buffer: &mut session.frame_actor_buffer,
+                create_model: &mut create_model,
+                open_model: &mut open_model,
+                rand: &mut rand,
+                ratios: &session.traffic_ratios,
+                statics: &mut session.traffic_generator,
+                don_ocas: session.game_inline.don_ocas(),
+            };
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .traffic_generator_game_init(&mut owners, gen_actor)
+                .unwrap();
+        }
+        assert!(session.traffic_generator.tick().all_visible());
+
+        let mut city_state = CityTickState::default();
+        let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(city_state.pedestrians.len(), 2);
+        assert_eq!(r1.pedestrians_moved, 2);
+
+        let p0_frame = city_state.pedestrians[0].frame;
+        assert!(session.arena.graph.frame_is_on(p0_frame).unwrap());
+        let pos_after_1 = session.arena.frame_world_position(p0_frame).unwrap();
+
+        for _ in 0..20 {
+            let rep = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+            assert!(rep.pedestrians_moved >= 1);
+        }
+        let pos_after_21 = session.arena.frame_world_position(p0_frame).unwrap();
+        assert!(is_finite_vec3(pos_after_21));
+        assert!(
+            dist_sq_3d(pos_after_1, pos_after_21) > 0.5,
+            "pedestrian should walk cleanly along sidewalk waypoints: p1={pos_after_1:?} p21={pos_after_21:?}"
+        );
+
+        // Release city tick state restores visibility & parent, and `discard_terminal`
+        // releases every model, pose, and actor slot with zero leaks.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert!(!session.arena.graph.frame_is_on(p0_frame).unwrap());
+        assert!(city_state.pedestrians.is_empty());
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn railway_tram_advances_along_rail_spline_and_updates_wagons() {
+        let fixture = TestFixture::new("railway-advance");
+        // Closed square `WEBF_RAIL` navigation loop (sorted by X for GetNearNode):
+        // 0:(0,0,0) -> 1:(0,0,40) -> 2:(40,0,40) -> 3:(40,0,0) -> 0
+        // Forward edges carry flags=0, backward edges carry flags=WEBF_ONEWAY.
+        let rail_nodes = [
+            (
+                [0.0, 0.0, 0.0],
+                WEBF_RAIL,
+                vec![(1, 0, 40.0), (3, WEBF_ONEWAY, 40.0)],
+            ),
+            (
+                [0.0, 0.0, 40.0],
+                WEBF_RAIL,
+                vec![(2, 0, 40.0), (0, WEBF_ONEWAY, 40.0)],
+            ),
+            (
+                [40.0, 0.0, 40.0],
+                WEBF_RAIL,
+                vec![(3, 0, 40.0), (1, WEBF_ONEWAY, 40.0)],
+            ),
+            (
+                [40.0, 0.0, 0.0],
+                WEBF_RAIL,
+                vec![(0, 0, 40.0), (2, WEBF_ONEWAY, 40.0)],
+            ),
+        ];
+        fixture.write("missions/mise01/check.bin", &build_check_bin(&rail_nodes));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let (rlw_actor, rlw_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            8,
+            Some(b"tram01"),
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0],
+        );
+
+        let init_rep = session
+            .railway_game_init_in_session(scene, rlw_actor)
+            .unwrap();
+        assert!(init_rep.placed_on_web);
+
+        let mut city_state = CityTickState::default();
+        let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r1.railways_moved, 1);
+        let pos_after_1 = session.arena.frame_world_position(rlw_frame).unwrap();
+
+        for _ in 0..40 {
+            let rep = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+            assert_eq!(rep.railways_moved, 1);
+        }
+
+        let end_pos = session.arena.frame_world_position(rlw_frame).unwrap();
+        let end_dir = session.arena.frame_world_direction(rlw_frame).unwrap();
+        assert!(is_finite_vec3(end_pos));
+        assert!(is_finite_vec3(end_dir));
+        assert!(
+            dist_sq_3d(pos_after_1, end_pos) > 16.0,
+            "tram should advance smoothly along rail spline: p1={pos_after_1:?} end={end_pos:?}"
+        );
+
+        release_city_tick_state(&mut session, &mut city_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn bridge_steps_cleanly_without_corrupting_obbs_or_leaking() {
+        let fixture = TestFixture::new("bridge-step");
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let (bridge_actor, _leaf_a) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            20,
+            Some(b"LLsklap01"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let leaf_b = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(leaf_b, Some(b"LLsklap02"))
+            .unwrap();
+        session.arena.link_frame(leaf_b, Some(primary), 0).unwrap();
+        session
+            .arena
+            .set_frame_position(leaf_b, [0.0, 0.0, 20.0])
+            .unwrap();
+        session.arena.update_frame(leaf_b).unwrap();
+        session.arena.scene_add_frame(scene, leaf_b).unwrap();
+        session.arena.release(leaf_b).unwrap();
+        let leaf_b_ref = session.arena.lookup_reference(leaf_b);
+
+        {
+            let b = session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .bridge_mut(bridge_actor)
+                .unwrap();
+            b.other_frame = Some(leaf_b_ref);
+            b.index = 0;
+            b.down_time = 5_000;
+        }
+
+        let init_rep = session
+            .bridge_game_init_in_session(scene, bridge_actor)
+            .unwrap();
+        assert_eq!(init_rep.index, 0);
+
+        let timer_before = session
+            .loader
+            .as_ref()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge_actor)
+            .unwrap()
+            .timer;
+
+        let mut city_state = CityTickState::default();
+        for _ in 0..10 {
+            let rep = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+            assert_eq!(rep.bridges_updated, 1);
+        }
+
+        let timer_after = session
+            .loader
+            .as_ref()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge_actor)
+            .unwrap()
+            .timer;
+        assert!(
+            timer_after < timer_before,
+            "bridge timer should advance cleanly: before={timer_before} after={timer_after}"
+        );
+
+        release_city_tick_state(&mut session, &mut city_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn release_city_tick_state_is_idempotent_and_restores_visibility() {
+        let fixture = TestFixture::new("release-idempotent");
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let frame = session.arena.create_dummy_frame().unwrap();
+        session.arena.set_frame_on(frame, 0).unwrap();
+        session.arena.scene_add_frame(scene, frame).unwrap();
+        session.arena.release(frame).unwrap();
+
+        let mut state = CityTickState::default();
+        save_frame_state_once(&session.arena, &mut state.saved_frames, frame);
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        session.arena.link_frame(frame, Some(primary), 0).unwrap();
+        session.arena.set_frame_on(frame, 1).unwrap();
+
+        release_city_tick_state(&mut session, &mut state);
+        assert!(!session.arena.graph.frame_is_on(frame).unwrap());
+        assert_eq!(session.arena.links(frame).unwrap().parent, None);
+        assert_eq!(state, CityTickState::default());
+
+        // Calling release a second time is a safe no-op.
+        release_city_tick_state(&mut session, &mut state);
+        assert_eq!(state, CityTickState::default());
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+}

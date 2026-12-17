@@ -1942,9 +1942,9 @@ fn dialogue_commands_without_effect_owners_refuse_to_advance() {
 #[test]
 fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
     let cases: &[(&[u8], u32)] = &[
-        (b"autosavegame 1", 129),
-        (b"policemanager_on 0,1", 135),
         (b"loaddifferences \"dif.chg\"", 68),
+        (b"soundfade 0,1000,0.0,1.0", 36),
+        (b"human_force_settocar 0,1,0", 106),
     ];
     for &(source, opcode) in cases {
         let mut memory = Memory::default();
@@ -4537,6 +4537,99 @@ fn rva_7b010_program_set_ai_priority_stores_word() {
     assert_eq!(slot, 2.5);
     program_set_ai_priority(&mut slot, -1.0);
     assert_eq!(slot, -1.0);
+}
+
+#[test]
+fn autosavegame_and_policemanager_on_and_stream_and_game_flags_emit_effects() {
+    let mut memory = Memory::default();
+    let mut p = program(
+        b"commandblock 1\ndim_flt 1\nautosavegame 5001\nautosavegame 5002,0\nautosavegamefull 5003,1\npolicemanager_on\npolicemanager_on 980005,1\nstream_create 0,\"music\\01.ogg\"\nstream_setloop 0,1\nstream_fadevol 0,1500,0.25,1.0\nstream_pause 0\nstream_stop 0\nstream_destroy 0\ntimeroff\ncleardifferences\ncitymusic_off\ncitymusic_on\ncommandblock 0",
+        &mut memory,
+    );
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!((progress.accepted, progress.errors), (18, 0));
+    p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+        .unwrap();
+    let mut expected_name = [0u8; 64];
+    expected_name[..12].copy_from_slice(b"music\\01.ogg");
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::AutoSaveGame {
+        slot: 5001,
+        full: false,
+        message: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::AutoSaveGame {
+        slot: 5002,
+        full: false,
+        message: false,
+    }));
+    assert!(effects.contains(&RuntimeEffect::AutoSaveGame {
+        slot: 5003,
+        full: true,
+        message: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::PoliceManagerOn {
+        arrest_text: 980_000,
+        unknown2: false,
+    }));
+    assert!(effects.contains(&RuntimeEffect::PoliceManagerOn {
+        arrest_text: 980_005,
+        unknown2: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::CreateStream {
+        register: 0,
+        name: expected_name,
+        name_len: 12,
+    }));
+    assert!(effects.contains(&RuntimeEffect::LoopStream {
+        handle: 0,
+        looping: true,
+    }));
+    assert!(effects.contains(&RuntimeEffect::FadeStream {
+        handle: 0,
+        from_bits: 0.25_f32.to_bits(),
+        to_bits: 1.0_f32.to_bits(),
+        time_ms: 1500,
+    }));
+    assert!(effects.contains(&RuntimeEffect::PauseStream(0)));
+    assert!(effects.contains(&RuntimeEffect::StopStream(0)));
+    assert!(effects.contains(&RuntimeEffect::DestroyStream(0)));
+    assert!(effects.contains(&RuntimeEffect::TimerOff));
+    assert!(effects.contains(&RuntimeEffect::ClearDifferences));
+    assert!(effects.contains(&RuntimeEffect::CityMusicPaused(true)));
+    assert!(effects.contains(&RuntimeEffect::CityMusicPaused(false)));
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn compareownerwithex_branches_on_equal_unequal_and_empty_car() {
+    use crate::original_program::RuntimeReferenceSlot;
+    let source = b"commandblock 1\ndim_flt 1\ncompareownerwithex 0,1,yes,no\nlet flt[0] = 9\ngoto done\nlabel yes\nlet flt[0] = 1\ngoto done\nlabel no\nlet flt[0] = 2\nlabel done\ncommandblock 0";
+    let human = ActorReferenceId::from_existing(21);
+    let car_a = ActorReferenceId::from_existing(22);
+    let car_b = ActorReferenceId::from_existing(23);
+    for (human_car, slot1, expected) in [
+        (Some(car_a), RuntimeReferenceSlot::Reference(car_a), 1.0),
+        (Some(car_a), RuntimeReferenceSlot::Reference(car_b), 2.0),
+        (None, RuntimeReferenceSlot::Empty, 1.0),
+        (None, RuntimeReferenceSlot::Reference(car_a), 2.0),
+    ] {
+        let mut memory = Memory::default();
+        memory.entity_world.human_cars.insert(human, human_car);
+        let mut p = program(source, &mut memory);
+        p.init_fresh_runtime(&mut memory).unwrap();
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors =
+            Some(vec![RuntimeReferenceSlot::Reference(human), slot1].into_boxed_slice());
+        p.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory)
+            .unwrap();
+        assert_eq!(
+            p.runtime().unwrap().fields.floats.as_deref().unwrap(),
+            &[expected]
+        );
+        p.discard_runtime_host().unwrap();
+    }
 }
 
 #[path = "program_flow_register_guards_tests.rs"]

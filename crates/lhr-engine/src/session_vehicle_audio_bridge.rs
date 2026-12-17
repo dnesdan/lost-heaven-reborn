@@ -1,0 +1,3043 @@
+//! Authentic `C_Vehicle` drivetrain/suspension physics adapter and live
+//! `RuntimeAudio` driving & footstep audio bridge for [`MissionLoadSession`].
+//!
+//! Bridges the reconstructed `C_Vehicle` parameter layout (`mafia-re`
+//! `game/vehicles/C_Vehicle.h`, `C_Vehicle.cpp`, `C_Vehicle_kernel.cpp`,
+//! `C_Vehicle_sounds.cpp`) into interactive gameplay ticking without touching
+//! global state or leaking audio slots:
+//! - Extracts real per-car setup parameters (gear ratios, shift thresholds,
+//!   engine idle/redline RPM, torque curve, mass, wheel radius, drag, brake
+//!   force, and speed-sensitive steering lock) from a live [`CarActorState`] or
+//!   [`VehicleOwnerState`], falling back field-by-field to authentic 1930s Bolt
+//!   Model T / Schubert Six Taxi defaults when uninitialized.
+//! - Steps drivetrain torque, automatic shifting (`-1`, `0`, `1..=max_gear`)
+//!   with clutch/rev-match smoothing, aerodynamic drag, rolling resistance,
+//!   service/handbrake deceleration, handbrake drift yaw boost, damped spring
+//!   suspension body pitch/roll, and per-wheel rolling & steering angles.
+//! - Evaluates and synchronizes live engine loop pitch/gain, tire skid, horn,
+//!   gear-shift, and distance-synchronized on-foot footstep cues against
+//!   [`RuntimeAudio`] with guaranteed zero-leak teardown via
+//!   [`release_gameplay_audio_bridge`].
+#![forbid(unsafe_code)]
+
+use std::f32::consts::{PI, TAU};
+
+use crate::car_actor::CarActorState;
+use crate::frame_lookup::MAX_LOOKUP_VISITS;
+use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
+use crate::mission_load_session::MissionLoadSession;
+use crate::model_loading::ModelArena;
+use crate::native_transform::SQuat;
+use crate::runtime_audio::{PlaybackQuery, RuntimeAudio, SoundId, SoundKind};
+use crate::script_scheduler::ActorReferenceId;
+use crate::vehicle_owner::VehicleOwnerState;
+
+/// Maximum forward gear count supported by `C_Vehicle::gear_ratios[11]` (`1..=10`).
+pub const MAX_FORWARD_GEARS: usize = 10;
+
+/// Gravity constant matching `C_Vehicle` default (`m/s^2`).
+const GRAVITY_MPS2: f32 = 9.81;
+/// Air density factor `0.5 * rho` (Mafia `C_Vehicle::Engine` uses `0.65`).
+const AERO_DRAG_FACTOR: f32 = 0.65;
+/// Tire longitudinal friction coefficient for drive-force clamping.
+const TIRE_LONG_MU: f32 = 0.92;
+/// Minimum skid intensity required before tire-screech audio engages.
+pub const SKID_AUDIO_THRESHOLD: f32 = 0.15;
+/// Dedicated high handle base for bridge-owned `RuntimeAudio` slots (disjoint
+/// from `ModelArena` frame keys and legacy vehicle handles).
+const BRIDGE_SOUND_HANDLE_BASE: u32 = 0x7f00_0001;
+const BRIDGE_SOUND_HANDLE_LIMIT: u32 = 0x7f00_0100;
+
+// Verified `C_Vehicle` byte offsets (`mafia-re/game/vehicles/C_Vehicle.h`).
+const VEH_OFF_FRONT_AXLE_POS: usize = 0x4c;
+const VEH_OFF_REAR_AXLE_POS: usize = 0x58;
+const VEH_OFF_BRAKE_FORCE_MAX: usize = 0x148;
+const VEH_OFF_VEHICLE_SIZE: usize = 0x158;
+const VEH_OFF_TOP_GEAR_SPEED: usize = 0x388;
+const VEH_OFF_HANDBRAKE_FORCE: usize = 0x3b0;
+const VEH_OFF_BRAKE_FORCE: usize = 0x3c4;
+const VEH_OFF_ENGINE_INERTIA: usize = 0x41c;
+const VEH_OFF_MAX_SPEED: usize = 0x468;
+const VEH_OFF_MOMENT_AT_IDLE: usize = 0x474;
+const VEH_OFF_MOMENT_PEAK: usize = 0x478;
+const VEH_OFF_MOMENT_AT_POWER: usize = 0x47c;
+const VEH_OFF_MOMENT_AT_MAX: usize = 0x480;
+const VEH_OFF_PEAK_START_ROT: usize = 0x484;
+const VEH_OFF_PEAK_END_ROT: usize = 0x488;
+const VEH_OFF_POWER_ROT: usize = 0x48c;
+const VEH_OFF_UPSHIFT_ROT: usize = 0x4d4;
+const VEH_OFF_DOWNSHIFT_ROT: usize = 0x504;
+const VEH_OFF_DRAG_COEF: usize = 0x538;
+const VEH_OFF_DRAG_AREA: usize = 0x53c;
+const VEH_OFF_NUM_GEARS: usize = 0x568;
+const VEH_OFF_REVERSE_GEAR_RATIO: usize = 0x56c;
+const VEH_OFF_GEAR_RATIOS: usize = 0x570;
+const VEH_OFF_DRIVE_WHEEL_CIRCUMFERENCE: usize = 0x5ac;
+const VEH_OFF_DRIVE_WHEEL_RADIUS: usize = 0x5b0;
+const VEH_OFF_ENGINE_BRAKING: usize = 0x5bc;
+const VEH_OFF_MIN_ROTATIONS: usize = 0x5ec;
+const VEH_OFF_MASS: usize = 0x5f4;
+const VEH_OFF_EMPTY_MASS: usize = 0x5f8;
+const VEH_OFF_STEER_MAX_SLOW: usize = 0x608;
+const VEH_OFF_STEER_MAX_FAST: usize = 0x60c;
+const VEH_OFF_STEER_SPEED_SLOW: usize = 0x614;
+const VEH_OFF_STEER_BACK_SPEED_SLOW: usize = 0x618;
+const VEH_OFF_MAX_ROTATIONS: usize = 0x1f9c;
+
+/// Default 1930s Bolt Model T / Taxi idle RPM.
+const DEFAULT_IDLE_RPM: f32 = 750.0;
+/// Default 1930s Bolt Model T / Taxi redline RPM.
+const DEFAULT_REDLINE_RPM: f32 = 4600.0;
+/// On-foot walk stride length in meters (~3.33 steps/sec at 2.6 m/s).
+const FOOTSTEP_WALK_STRIDE_M: f32 = 0.78;
+/// On-foot sprint stride length in meters (~4.64 steps/sec at 5.2 m/s).
+const FOOTSTEP_SPRINT_STRIDE_M: f32 = 1.12;
+const FOOTSTEP_WALK_REF_SPEED_MPS: f32 = 2.6;
+const FOOTSTEP_SPRINT_REF_SPEED_MPS: f32 = 5.2;
+const FOOTSTEP_MIN_SPEED_MPS: f32 = 0.25;
+
+// ============================================================================
+// Pure float / angle / vector helpers (PC24-safe, normal-or-zero)
+// ============================================================================
+
+fn flush_normal(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < 1e-12 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_signed(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn wrap_tau(mut angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    angle %= TAU;
+    if angle < 0.0 {
+        angle += TAU;
+    }
+    flush_normal(angle)
+}
+
+fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = target - current;
+    if diff.abs() <= max_delta {
+        target
+    } else {
+        current + diff.signum() * max_delta
+    }
+}
+
+fn sanitize_direction(raw: [f32; 3]) -> [f32; 3] {
+    let cleaned = raw.map(|c| {
+        if !c.is_finite() || c.abs() < 1e-6 {
+            0.0
+        } else {
+            c
+        }
+    });
+    let len_sq = cleaned[0] * cleaned[0] + cleaned[1] * cleaned[1] + cleaned[2] * cleaned[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return [0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let mut dir = [cleaned[0] * inv, cleaned[1] * inv, cleaned[2] * inv];
+    if dir[1].abs() > 0.98 {
+        dir[1] = dir[1].signum() * 0.98;
+        let horiz = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+        let target_horiz = (1.0 - dir[1] * dir[1]).sqrt();
+        if horiz > 1e-5 {
+            let scale = target_horiz / horiz;
+            dir[0] *= scale;
+            dir[2] *= scale;
+        } else {
+            dir[0] = 0.0;
+            dir[2] = target_horiz;
+        }
+    }
+    [
+        if dir[0].abs() < 1e-6 { 0.0 } else { dir[0] },
+        if dir[1].abs() < 1e-6 { 0.0 } else { dir[1] },
+        if dir[2].abs() < 1e-6 { 0.0 } else { dir[2] },
+    ]
+}
+
+fn read_f32_from_slice(bytes: &[u8], offset: usize) -> Option<f32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let val = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    if val.is_finite() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn read_i32_from_slice(bytes: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_vec3_from_slice(bytes: &[u8], offset: usize) -> Option<[f32; 3]> {
+    Some([
+        read_f32_from_slice(bytes, offset)?,
+        read_f32_from_slice(bytes, offset + 4)?,
+        read_f32_from_slice(bytes, offset + 8)?,
+    ])
+}
+
+// ============================================================================
+// Part 1: Per-Car Drivetrain & Chassis Parameters (`VehicleDriveParams`)
+// ============================================================================
+
+/// Per-vehicle physical and drivetrain setup parameters extracted from a live
+/// `C_Vehicle` / [`CarActorState`] (with authentic 1930s Bolt Model T / Taxi
+/// defaults for any unset or uninitialized field).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleDriveParams {
+    /// Vehicle mass in kilograms (`C_Vehicle::mass` / `empty_mass`).
+    pub mass_kg: f32,
+    /// Driven wheel outer radius in meters (`C_Vehicle::drive_wheel_radius`).
+    pub wheel_radius_m: f32,
+    /// Axle wheelbase in meters (derived from front/rear axle positions or
+    /// bounding length).
+    pub wheelbase_m: f32,
+    /// Top forward speed in `m/s` (`C_Vehicle::max_speed` / `top_gear_speed`).
+    pub max_forward_speed_mps: f32,
+    /// Top reverse speed magnitude in `m/s` (positive).
+    pub max_reverse_speed_mps: f32,
+    /// Engine idle speed in RPM (`C_Vehicle::min_rotations * 60.0`).
+    pub idle_rpm: f32,
+    /// Engine redline speed in RPM (`C_Vehicle::max_rotations * 60.0`).
+    pub redline_rpm: f32,
+    /// Start of peak-torque plateau in RPM (`peak_start_rotations * 60.0`).
+    pub peak_start_rpm: f32,
+    /// End of peak-torque plateau in RPM (`peak_end_rotations * 60.0`).
+    pub peak_end_rpm: f32,
+    /// Peak-power speed in RPM (`power_rotations * 60.0`).
+    pub power_rpm: f32,
+    /// Torque at idle in N·m (`C_Vehicle::moment_at_idle`).
+    pub torque_idle_nm: f32,
+    /// Peak torque plateau in N·m (`C_Vehicle::moment_peak`).
+    pub torque_peak_nm: f32,
+    /// Torque at peak-power RPM in N·m (`C_Vehicle::moment_at_power`).
+    pub torque_power_nm: f32,
+    /// Torque at redline in N·m (`C_Vehicle::moment_at_max`).
+    pub torque_redline_nm: f32,
+    /// Engine braking drag torque at redline in N·m (`C_Vehicle::engine_braking`).
+    pub engine_braking_nm: f32,
+    /// Effective flywheel/drivetrain inertia (`C_Vehicle::engine_inertia`).
+    pub engine_inertia: f32,
+    /// Number of forward gears (`1..=MAX_FORWARD_GEARS`).
+    pub max_gear: i32,
+    /// Combined reverse gear + final-drive ratio (`C_Vehicle::reverse_gear_ratio`).
+    pub reverse_gear_ratio: f32,
+    /// Combined forward gear + final-drive ratios (`index 0` = gear 1, ...).
+    pub forward_gear_ratios: [f32; MAX_FORWARD_GEARS],
+    /// Automatic upshift RPM per forward gear (`index 0` = gear 1 -> 2, ...).
+    pub upshift_rpms: [f32; MAX_FORWARD_GEARS],
+    /// Automatic downshift RPM per forward gear (`index 1` = gear 2 -> 1, ...).
+    pub downshift_rpms: [f32; MAX_FORWARD_GEARS],
+    /// Aerodynamic drag coefficient (`C_Vehicle::drag_coef`).
+    pub drag_coef: f32,
+    /// Frontal drag area in `m^2` (`C_Vehicle::drag_area`).
+    pub drag_area_m2: f32,
+    /// Rolling resistance coefficient (`C_rr`).
+    pub rolling_resistance_coef: f32,
+    /// Service brake deceleration in `m/s^2`.
+    pub brake_decel_mps2: f32,
+    /// Handbrake deceleration in `m/s^2`.
+    pub handbrake_decel_mps2: f32,
+    /// Low-speed maximum front wheel steering lock in radians (`steer_max_slow`).
+    pub steer_max_slow_rad: f32,
+    /// High-speed maximum front wheel steering lock in radians (`steer_max_fast`).
+    pub steer_max_fast_rad: f32,
+    /// Front wheel steering turn-in rate in `rad/s`.
+    pub steer_speed_rad_s: f32,
+    /// Front wheel steering self-centering rate in `rad/s`.
+    pub steer_return_speed_rad_s: f32,
+    /// Yaw-rate multiplier while sliding with handbrake engaged.
+    pub handbrake_yaw_boost: f32,
+    /// Suspension pitch spring stiffness (`1/s^2`).
+    pub pitch_stiffness: f32,
+    /// Suspension pitch damping (`1/s`).
+    pub pitch_damping: f32,
+    /// Suspension pitch sensitivity (`rad / (m/s^2)`).
+    pub pitch_accel_gain: f32,
+    /// Maximum suspension pitch magnitude in radians.
+    pub max_pitch_rad: f32,
+    /// Suspension roll spring stiffness (`1/s^2`).
+    pub roll_stiffness: f32,
+    /// Suspension roll damping (`1/s`).
+    pub roll_damping: f32,
+    /// Suspension roll sensitivity (`rad / (m/s^2)`).
+    pub roll_accel_gain: f32,
+    /// Maximum suspension roll magnitude in radians.
+    pub max_roll_rad: f32,
+}
+
+impl Default for VehicleDriveParams {
+    fn default() -> Self {
+        Self::bolt_taxi_defaults()
+    }
+}
+
+impl VehicleDriveParams {
+    /// Authentic 1930s Bolt Model T / Schubert Six Taxi drivetrain & chassis
+    /// defaults (3-speed gearbox, 1180 kg sedan, tall 0.36 m tires, soft
+    /// 1930s leaf-spring suspension).
+    pub fn bolt_taxi_defaults() -> Self {
+        let mut forward_gear_ratios = [5.18; MAX_FORWARD_GEARS];
+        forward_gear_ratios[0] = 13.8; // Gear 1 (~45 km/h redline)
+        forward_gear_ratios[1] = 8.0; // Gear 2 (~78 km/h redline)
+        forward_gear_ratios[2] = 5.18; // Gear 3 (~120 km/h redline)
+        forward_gear_ratios[3] = 4.10;
+        forward_gear_ratios[4] = 3.40;
+
+        let mut upshift_rpms = [3950.0; MAX_FORWARD_GEARS];
+        upshift_rpms[0] = 3900.0;
+        upshift_rpms[1] = 3980.0;
+        upshift_rpms[2] = 4150.0;
+        upshift_rpms[3] = 4200.0;
+
+        let mut downshift_rpms = [2050.0; MAX_FORWARD_GEARS];
+        downshift_rpms[0] = 0.0;
+        downshift_rpms[1] = 1980.0;
+        downshift_rpms[2] = 2130.0;
+        downshift_rpms[3] = 2250.0;
+
+        Self {
+            mass_kg: 1180.0,
+            wheel_radius_m: 0.36,
+            wheelbase_m: 2.75,
+            max_forward_speed_mps: 33.5,
+            max_reverse_speed_mps: 8.5,
+            idle_rpm: DEFAULT_IDLE_RPM,
+            redline_rpm: DEFAULT_REDLINE_RPM,
+            peak_start_rpm: 1800.0,
+            peak_end_rpm: 3100.0,
+            power_rpm: 3900.0,
+            torque_idle_nm: 115.0,
+            torque_peak_nm: 215.0,
+            torque_power_nm: 185.0,
+            torque_redline_nm: 135.0,
+            engine_braking_nm: 42.0,
+            engine_inertia: 0.24,
+            max_gear: 3,
+            reverse_gear_ratio: 15.0,
+            forward_gear_ratios,
+            upshift_rpms,
+            downshift_rpms,
+            drag_coef: 0.58,
+            drag_area_m2: 2.35,
+            rolling_resistance_coef: 0.018,
+            brake_decel_mps2: 14.5,
+            handbrake_decel_mps2: 18.5,
+            steer_max_slow_rad: 0.56,
+            steer_max_fast_rad: 0.22,
+            steer_speed_rad_s: 3.4,
+            steer_return_speed_rad_s: 4.8,
+            handbrake_yaw_boost: 1.45,
+            pitch_stiffness: 34.0,
+            pitch_damping: 7.5,
+            pitch_accel_gain: 0.0055,
+            max_pitch_rad: 0.09,
+            roll_stiffness: 28.0,
+            roll_damping: 6.8,
+            roll_accel_gain: 0.011,
+            max_roll_rad: 0.13,
+        }
+    }
+
+    /// Extract per-car setup parameters from a live [`CarActorState`] using
+    /// `known_vehicle_range`, falling back to [`Self::bolt_taxi_defaults`] for
+    /// any field that is unset, uninitialized, or outside physical bounds.
+    pub fn from_car_actor(car: &CarActorState) -> Self {
+        let mut params = Self::bolt_taxi_defaults();
+        let read_f32 = |offset: usize| -> Option<f32> {
+            let slice = car.known_vehicle_range(offset, 4)?;
+            let val = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            if val.is_finite() {
+                Some(val)
+            } else {
+                None
+            }
+        };
+        let read_i32 = |offset: usize| -> Option<i32> {
+            let slice = car.known_vehicle_range(offset, 4)?;
+            Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        };
+        let read_vec3 = |offset: usize| -> Option<[f32; 3]> {
+            let slice = car.known_vehicle_range(offset, 12)?;
+            let v = [
+                f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+                f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+            ];
+            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        Self::apply_vehicle_reads(&mut params, read_f32, read_i32, read_vec3);
+        params
+    }
+
+    /// Extract per-car setup parameters from raw `C_Vehicle` storage bytes.
+    pub fn from_vehicle_bytes(bytes: &[u8]) -> Self {
+        let mut params = Self::bolt_taxi_defaults();
+        Self::apply_vehicle_reads(
+            &mut params,
+            |offset| read_f32_from_slice(bytes, offset),
+            |offset| read_i32_from_slice(bytes, offset),
+            |offset| read_vec3_from_slice(bytes, offset),
+        );
+        params
+    }
+
+    /// Extract per-car setup parameters from a [`VehicleOwnerState`].
+    pub fn from_vehicle_owner(owner: &VehicleOwnerState) -> Self {
+        Self::from_vehicle_bytes(owner.as_bytes())
+    }
+
+    /// Look up `car_actor` inside `session` and extract its live per-car setup
+    /// parameters, falling back cleanly to [`Self::bolt_taxi_defaults`].
+    pub fn from_session_car(session: &MissionLoadSession, car_actor: ActorReferenceId) -> Self {
+        if let Some(loader) = session.loader() {
+            if let Ok(car) = loader.content.actors.world.car(car_actor) {
+                return Self::from_car_actor(car);
+            }
+        }
+        Self::bolt_taxi_defaults()
+    }
+
+    fn apply_vehicle_reads(
+        params: &mut Self,
+        read_f32: impl Fn(usize) -> Option<f32>,
+        read_i32: impl Fn(usize) -> Option<i32>,
+        read_vec3: impl Fn(usize) -> Option<[f32; 3]>,
+    ) {
+        // Mass (kg): prefer live `mass`, fall back to `empty_mass`.
+        let mass = read_f32(VEH_OFF_MASS)
+            .filter(|&m| (300.0..=15_000.0).contains(&m))
+            .or_else(|| read_f32(VEH_OFF_EMPTY_MASS).filter(|&m| (300.0..=15_000.0).contains(&m)));
+        if let Some(m) = mass {
+            params.mass_kg = m;
+        }
+
+        // Driven wheel radius (m): `drive_wheel_radius` or `circumference / TAU`.
+        let wheel_radius = read_f32(VEH_OFF_DRIVE_WHEEL_RADIUS)
+            .filter(|&r| (0.15..=1.2).contains(&r))
+            .or_else(|| {
+                read_f32(VEH_OFF_DRIVE_WHEEL_CIRCUMFERENCE)
+                    .map(|c| c / TAU)
+                    .filter(|&r| (0.15..=1.2).contains(&r))
+            });
+        if let Some(r) = wheel_radius {
+            params.wheel_radius_m = r;
+        }
+
+        // Wheelbase (m): axle-to-axle Z span if initialized, else 62% of body length.
+        let mut wheelbase_found = false;
+        if let Some(front) = read_vec3(VEH_OFF_FRONT_AXLE_POS) {
+            if let Some(rear) = read_vec3(VEH_OFF_REAR_AXLE_POS) {
+                let span = (front[2] - rear[2]).abs();
+                if (1.4..=6.5).contains(&span) {
+                    params.wheelbase_m = span;
+                    wheelbase_found = true;
+                }
+            }
+        }
+        if !wheelbase_found {
+            if let Some(size) = read_vec3(VEH_OFF_VEHICLE_SIZE) {
+                let est = size[2].abs() * 0.62;
+                if (1.4..=6.5).contains(&est) {
+                    params.wheelbase_m = est;
+                }
+            }
+        }
+
+        // Idle & redline RPM (`C_Vehicle` stores revolutions per second).
+        if let Some(min_rps) = read_f32(VEH_OFF_MIN_ROTATIONS) {
+            let idle_rpm = min_rps * 60.0;
+            if (300.0..=2500.0).contains(&idle_rpm) {
+                params.idle_rpm = idle_rpm;
+            }
+        }
+        if let Some(max_rps) = read_f32(VEH_OFF_MAX_ROTATIONS) {
+            let redline_rpm = max_rps * 60.0;
+            if redline_rpm > params.idle_rpm + 800.0 && redline_rpm <= 12_000.0 {
+                params.redline_rpm = redline_rpm;
+            }
+        }
+
+        // Torque curve RPM knots (ordered strictly within [idle..redline]).
+        let rpm_span = (params.redline_rpm - params.idle_rpm).max(800.0);
+        params.peak_start_rpm = read_f32(VEH_OFF_PEAK_START_ROT)
+            .map(|r| r * 60.0)
+            .filter(|&r| r > params.idle_rpm + 50.0 && r < params.redline_rpm - 200.0)
+            .unwrap_or(params.idle_rpm + rpm_span * 0.27);
+        params.peak_end_rpm = read_f32(VEH_OFF_PEAK_END_ROT)
+            .map(|r| r * 60.0)
+            .filter(|&r| r >= params.peak_start_rpm && r < params.redline_rpm - 100.0)
+            .unwrap_or((params.peak_start_rpm + rpm_span * 0.34).min(params.redline_rpm - 150.0));
+        params.power_rpm = read_f32(VEH_OFF_POWER_ROT)
+            .map(|r| r * 60.0)
+            .filter(|&r| r > params.peak_end_rpm && r < params.redline_rpm)
+            .unwrap_or((params.peak_end_rpm + rpm_span * 0.20).min(params.redline_rpm - 50.0));
+
+        // Torque curve magnitudes (N·m).
+        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_IDLE) {
+            if (10.0..=2500.0).contains(&t) {
+                params.torque_idle_nm = t;
+            }
+        }
+        if let Some(t) = read_f32(VEH_OFF_MOMENT_PEAK) {
+            if (20.0..=3000.0).contains(&t) {
+                params.torque_peak_nm = t;
+            }
+        }
+        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_POWER) {
+            if (15.0..=3000.0).contains(&t) {
+                params.torque_power_nm = t;
+            }
+        }
+        if let Some(t) = read_f32(VEH_OFF_MOMENT_AT_MAX) {
+            if (5.0..=2500.0).contains(&t) {
+                params.torque_redline_nm = t;
+            }
+        }
+        if let Some(b) = read_f32(VEH_OFF_ENGINE_BRAKING) {
+            if (5.0..=600.0).contains(&b) {
+                params.engine_braking_nm = b;
+            }
+        }
+        if let Some(inertia) = read_f32(VEH_OFF_ENGINE_INERTIA) {
+            if (0.04..=4.0).contains(&inertia) {
+                params.engine_inertia = inertia;
+            }
+        }
+
+        // Gear count & gear ratios (`gear_ratios[1..=max_gear]`).
+        if let Some(gears) = read_i32(VEH_OFF_NUM_GEARS) {
+            if (1..=MAX_FORWARD_GEARS as i32).contains(&gears) {
+                params.max_gear = gears;
+            }
+        }
+        if let Some(rev) = read_f32(VEH_OFF_REVERSE_GEAR_RATIO) {
+            if (1.0..=45.0).contains(&rev) {
+                params.reverse_gear_ratio = rev;
+            }
+        }
+
+        let mut loaded_ratios = 0usize;
+        for g in 1..=(params.max_gear as usize) {
+            if let Some(ratio) = read_f32(VEH_OFF_GEAR_RATIOS + g * 4) {
+                if (0.8..=45.0).contains(&ratio) {
+                    params.forward_gear_ratios[g - 1] = ratio;
+                    loaded_ratios += 1;
+                }
+            }
+        }
+        // If only a partial table was populated, keep ratios monotonically non-increasing.
+        if loaded_ratios > 0 {
+            for g in 1..(params.max_gear as usize) {
+                if params.forward_gear_ratios[g] > params.forward_gear_ratios[g - 1] {
+                    params.forward_gear_ratios[g] = params.forward_gear_ratios[g - 1] * 0.72;
+                }
+            }
+        }
+
+        // Shift points (`upshift_rotations[g]` / `downshift_rotations[g]` in rev/s).
+        for g in 1..=(params.max_gear as usize) {
+            let default_up = params.idle_rpm + rpm_span * 0.83;
+            let default_down = if g == 1 {
+                0.0
+            } else {
+                params.idle_rpm + rpm_span * 0.34
+            };
+            params.upshift_rpms[g - 1] = read_f32(VEH_OFF_UPSHIFT_ROT + g * 4)
+                .map(|r| r * 60.0)
+                .filter(|&r| r > params.idle_rpm + 300.0 && r <= params.redline_rpm)
+                .unwrap_or(default_up);
+            params.downshift_rpms[g - 1] = if g == 1 {
+                0.0
+            } else {
+                read_f32(VEH_OFF_DOWNSHIFT_ROT + g * 4)
+                    .map(|r| r * 60.0)
+                    .filter(|&r| r >= params.idle_rpm && r < params.upshift_rpms[g - 1] - 250.0)
+                    .unwrap_or(default_down)
+            };
+        }
+
+        // Top speed (m/s): prefer `max_speed`, else `top_gear_speed`, else compute from top gear.
+        let top_speed = read_f32(VEH_OFF_MAX_SPEED)
+            .filter(|&s| (6.0..=90.0).contains(&s))
+            .or_else(|| read_f32(VEH_OFF_TOP_GEAR_SPEED).filter(|&s| (6.0..=90.0).contains(&s)));
+        if let Some(s) = top_speed {
+            params.max_forward_speed_mps = s;
+        } else if loaded_ratios > 0 {
+            let top_ratio = params.forward_gear_ratios[(params.max_gear as usize) - 1];
+            let computed = (TAU * params.wheel_radius_m) / top_ratio * (params.redline_rpm / 60.0);
+            if (8.0..=85.0).contains(&computed) {
+                params.max_forward_speed_mps = computed;
+            }
+        }
+
+        // Aerodynamic drag.
+        if let Some(cd) = read_f32(VEH_OFF_DRAG_COEF) {
+            if (0.03..=1.5).contains(&cd) {
+                params.drag_coef = cd;
+            }
+        }
+        if let Some(area) = read_f32(VEH_OFF_DRAG_AREA) {
+            if (0.3..=8.0).contains(&area) {
+                params.drag_area_m2 = area;
+            }
+        }
+
+        // Brake & handbrake deceleration derived from force / mass.
+        let brake_force = read_f32(VEH_OFF_BRAKE_FORCE)
+            .filter(|&f| (2000.0..=80_000.0).contains(&f))
+            .or_else(|| {
+                read_f32(VEH_OFF_BRAKE_FORCE_MAX).filter(|&f| (2000.0..=80_000.0).contains(&f))
+            });
+        if let Some(f) = brake_force {
+            params.brake_decel_mps2 = (f / params.mass_kg).clamp(8.0, 26.0);
+        }
+        if let Some(hf) = read_f32(VEH_OFF_HANDBRAKE_FORCE) {
+            if (2000.0..=90_000.0).contains(&hf) {
+                params.handbrake_decel_mps2 = (hf / params.mass_kg).clamp(10.0, 30.0);
+            }
+        }
+
+        // Steering lock & turn-in speed.
+        if let Some(slow) = read_f32(VEH_OFF_STEER_MAX_SLOW) {
+            if (0.15..=0.90).contains(&slow) {
+                params.steer_max_slow_rad = slow;
+            }
+        }
+        if let Some(fast) = read_f32(VEH_OFF_STEER_MAX_FAST) {
+            if (0.06..=params.steer_max_slow_rad).contains(&fast) {
+                params.steer_max_fast_rad = fast;
+            }
+        }
+        if let Some(speed) = read_f32(VEH_OFF_STEER_SPEED_SLOW) {
+            if (0.5..=12.0).contains(&speed) {
+                params.steer_speed_rad_s = speed;
+            }
+        }
+        if let Some(ret) = read_f32(VEH_OFF_STEER_BACK_SPEED_SLOW) {
+            if (0.5..=14.0).contains(&ret) {
+                params.steer_return_speed_rad_s = ret;
+            }
+        }
+    }
+
+    /// Wheel circumference in meters (`2 * PI * wheel_radius_m`).
+    pub fn wheel_circumference_m(&self) -> f32 {
+        TAU * self.wheel_radius_m.max(0.15)
+    }
+
+    /// Combined drivetrain ratio for `gear` (`-1` = reverse, `0` = neutral,
+    /// `1..=max_gear` = forward gears).
+    pub fn gear_ratio(&self, gear: i32) -> f32 {
+        if gear < 0 {
+            self.reverse_gear_ratio.max(1.0)
+        } else if gear == 0 {
+            0.0
+        } else {
+            let idx = (gear as usize)
+                .saturating_sub(1)
+                .min(self.max_gear.clamp(1, MAX_FORWARD_GEARS as i32) as usize - 1);
+            self.forward_gear_ratios[idx].max(0.8)
+        }
+    }
+
+    /// Automatic upshift RPM threshold for forward `gear`.
+    pub fn upshift_rpm(&self, gear: i32) -> f32 {
+        if gear < 1 {
+            return self.redline_rpm;
+        }
+        let idx = (gear as usize).saturating_sub(1).min(MAX_FORWARD_GEARS - 1);
+        self.upshift_rpms[idx]
+    }
+
+    /// Automatic downshift RPM threshold for forward `gear`.
+    pub fn downshift_rpm(&self, gear: i32) -> f32 {
+        if gear <= 1 {
+            return 0.0;
+        }
+        let idx = (gear as usize).saturating_sub(1).min(MAX_FORWARD_GEARS - 1);
+        self.downshift_rpms[idx]
+    }
+
+    /// Idle throttle floor matching `C_Vehicle::InitCar` (`C_Vehicle.cpp:2989`)
+    /// so the engine holds idle RPM against its own internal braking drag.
+    pub fn idle_throttle(&self) -> f32 {
+        let drag = (self.idle_rpm / self.redline_rpm.max(1.0)) * self.engine_braking_nm;
+        let denom = drag + self.torque_idle_nm.max(1.0);
+        (drag / denom).clamp(0.01, 0.35)
+    }
+
+    /// Piecewise-linear 4-segment torque curve matching `C_Vehicle::ComputeMoment`
+    /// (`C_Vehicle_kernel.cpp:737-766`), returning net engine torque in N·m.
+    pub fn compute_engine_torque_nm(&self, rpm: f32, throttle: f32) -> f32 {
+        let t = clamp01(throttle);
+        let r = rpm.clamp(self.idle_rpm, self.redline_rpm);
+        let curve = if r <= self.peak_start_rpm {
+            let span = (self.peak_start_rpm - self.idle_rpm).max(1.0);
+            let frac = ((r - self.idle_rpm) / span).clamp(0.0, 1.0);
+            self.torque_idle_nm + (self.torque_peak_nm - self.torque_idle_nm) * frac
+        } else if r <= self.peak_end_rpm {
+            self.torque_peak_nm
+        } else if r <= self.power_rpm {
+            let span = (self.power_rpm - self.peak_end_rpm).max(1.0);
+            let frac = ((r - self.peak_end_rpm) / span).clamp(0.0, 1.0);
+            self.torque_peak_nm + (self.torque_power_nm - self.torque_peak_nm) * frac
+        } else {
+            let span = (self.redline_rpm - self.power_rpm).max(1.0);
+            let frac = ((r - self.power_rpm) / span).clamp(0.0, 1.0);
+            self.torque_power_nm + (self.torque_redline_nm - self.torque_power_nm) * frac
+        };
+
+        let engine_drag = (r / self.redline_rpm.max(1.0)) * self.engine_braking_nm;
+        (curve + engine_drag) * t - engine_drag
+    }
+}
+
+// ============================================================================
+// Part 2: Drivetrain, Suspension & Wheel Simulation
+// ============================================================================
+
+/// Persistent live vehicle drivetrain, suspension, and wheel rotation state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleDriveState {
+    /// Longitudinal vehicle speed in `m/s` (positive forward, negative reverse).
+    pub speed_mps: f32,
+    /// Active gear (`-1` = reverse, `0` = neutral, `1..=max_gear` = forward).
+    pub gear: i32,
+    /// Pending gear during a clutch shift transition.
+    pub target_gear: i32,
+    /// Engine rotational speed in RPM.
+    pub rpm: f32,
+    /// Smoothed engine load (`0.0..=1.0`, matching `C_Vehicle::engine_load`).
+    pub engine_load: f32,
+    /// Clutch engagement (`0.0` disengaged .. `1.0` fully coupled).
+    pub clutch_engagement: f32,
+    /// Remaining shift clutch-transition time in seconds.
+    pub shift_timer_s: f32,
+    /// Cooldown preventing rapid back-to-back gear hunting.
+    pub shift_cooldown_s: f32,
+    /// Hold timer while braking at standstill before shifting into reverse.
+    pub reverse_hold_s: f32,
+    /// Current front-wheel steering angle in radians (`+` right, `-` left).
+    pub front_steer_rad: f32,
+    /// Smoothed handbrake rear-slip drift factor (`0.0..=1.0`).
+    pub drift_slip: f32,
+    /// Suspension chassis pitch angle in radians (`+` squat/nose-up, `-` brake dive).
+    pub body_pitch_rad: f32,
+    /// Suspension chassis pitch angular velocity (`rad/s`).
+    pub body_pitch_vel: f32,
+    /// Suspension chassis roll angle in radians (`+` lean left on right turn, `-` lean right).
+    pub body_roll_rad: f32,
+    /// Suspension chassis roll angular velocity (`rad/s`).
+    pub body_roll_vel: f32,
+    /// Accumulated front wheel rolling angle in radians `[0, TAU)`.
+    pub wheel_spin_rad: f32,
+    /// Accumulated rear wheel rolling angle in radians `[0, TAU)` (locks under handbrake).
+    pub rear_wheel_spin_rad: f32,
+}
+
+impl Default for VehicleDriveState {
+    fn default() -> Self {
+        Self::new(&VehicleDriveParams::bolt_taxi_defaults())
+    }
+}
+
+impl VehicleDriveState {
+    /// Construct a fresh stationary drivetrain state initialized to `params.idle_rpm`
+    /// in Neutral (`gear = 0`).
+    pub fn new(params: &VehicleDriveParams) -> Self {
+        Self {
+            speed_mps: 0.0,
+            gear: 0,
+            target_gear: 0,
+            rpm: params.idle_rpm,
+            engine_load: 0.0,
+            clutch_engagement: 1.0,
+            shift_timer_s: 0.0,
+            shift_cooldown_s: 0.0,
+            reverse_hold_s: 0.0,
+            front_steer_rad: 0.0,
+            drift_slip: 0.0,
+            body_pitch_rad: 0.0,
+            body_pitch_vel: 0.0,
+            body_roll_rad: 0.0,
+            body_roll_vel: 0.0,
+            wheel_spin_rad: 0.0,
+            rear_wheel_spin_rad: 0.0,
+        }
+    }
+
+    /// Reset to a clean stationary idle state (e.g. when boarding or exiting a car).
+    pub fn reset(&mut self, params: &VehicleDriveParams) {
+        *self = Self::new(params);
+    }
+}
+
+/// Per-frame output of [`step_vehicle_drive`] used by `session_game_tick.rs`,
+/// HUD telemetry, chassis/wheel visual updates, and [`GameplayAudioBridge`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDriveStepOutput {
+    pub speed_mps: f32,
+    pub speed_kmh: f32,
+    pub yaw_rate_rad_s: f32,
+    pub gear: i32,
+    pub rpm: f32,
+    pub rpm_norm: f32,
+    pub engine_load: f32,
+    pub clutch_engagement: f32,
+    pub just_shifted: bool,
+    pub long_accel_mps2: f32,
+    pub lat_accel_mps2: f32,
+    /// Positive = squat (nose up on acceleration), negative = nose-dive (braking).
+    pub body_pitch_rad: f32,
+    /// Positive = lean left (right turn), negative = lean right (left turn).
+    pub body_roll_rad: f32,
+    pub front_steer_rad: f32,
+    pub wheel_spin_rad: f32,
+    pub rear_wheel_spin_rad: f32,
+    pub skid_intensity: f32,
+}
+
+/// Step one frame of authentic `C_Vehicle`-grounded drivetrain, braking,
+/// handbrake drift, spring-damper suspension, and wheel rolling/steering.
+///
+/// Control mapping matches Mafia's automatic gearbox (`C_Vehicle::SetPower` /
+/// `SetBrake` with `auto_gearing = true`):
+/// - `throttle` (`0..=1`): accelerates forward (or brakes & shifts to gear 1 while reversing).
+/// - `brake` (`0..=1`): brakes while moving forward; at standstill engages Reverse (`-1`)
+///   and accelerates backward.
+/// - `handbrake`: locks rear wheels with strong deceleration and adds rear-slip yaw
+///   boost while cornering at speed.
+/// - `steer` (`-1..=1`): `-1` = full left, `+1` = full right.
+pub fn step_vehicle_drive(
+    state: &mut VehicleDriveState,
+    params: &VehicleDriveParams,
+    throttle: f32,
+    brake: f32,
+    handbrake: bool,
+    steer: f32,
+    dt_s: f32,
+) -> VehicleDriveStepOutput {
+    let throttle = clamp01(throttle);
+    let brake = clamp01(brake);
+    let steer_input = clamp_signed(steer);
+    let dt = if dt_s.is_finite() && dt_s > 0.0 {
+        dt_s.min(0.1)
+    } else {
+        0.0
+    };
+
+    let idle_rpm = params.idle_rpm.max(300.0);
+    let redline_rpm = params.redline_rpm.max(idle_rpm + 600.0);
+    let max_gear = params.max_gear.clamp(1, MAX_FORWARD_GEARS as i32);
+    let mass = params.mass_kg.max(300.0);
+    let wheel_radius = params.wheel_radius_m.max(0.15);
+    let circumference = TAU * wheel_radius;
+    let wheelbase = params.wheelbase_m.max(1.2);
+
+    if dt <= 0.0 {
+        let rpm_norm = ((state.rpm - idle_rpm) / (redline_rpm - idle_rpm)).clamp(0.0, 1.0);
+        return VehicleDriveStepOutput {
+            speed_mps: flush_normal(state.speed_mps),
+            speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
+            yaw_rate_rad_s: 0.0,
+            gear: state.gear,
+            rpm: flush_normal(state.rpm.clamp(idle_rpm, redline_rpm)),
+            rpm_norm,
+            engine_load: clamp01(state.engine_load),
+            clutch_engagement: clamp01(state.clutch_engagement),
+            just_shifted: false,
+            long_accel_mps2: 0.0,
+            lat_accel_mps2: 0.0,
+            body_pitch_rad: flush_normal(state.body_pitch_rad),
+            body_roll_rad: flush_normal(state.body_roll_rad),
+            front_steer_rad: flush_normal(state.front_steer_rad),
+            wheel_spin_rad: state.wheel_spin_rad,
+            rear_wheel_spin_rad: state.rear_wheel_spin_rad,
+            skid_intensity: 0.0,
+        };
+    }
+
+    state.shift_cooldown_s = (state.shift_cooldown_s - dt).max(0.0);
+    let prev_speed = flush_normal(state.speed_mps);
+    let mut just_shifted = false;
+
+    // 1. Automatic gear selection & clutch transition.
+    if state.shift_timer_s > 0.0 {
+        state.shift_timer_s = (state.shift_timer_s - dt).max(0.0);
+        // First half disengages clutch, midpoint commits new gear, second half re-engages.
+        const SHIFT_TOTAL_S: f32 = 0.18;
+        let progress = 1.0 - (state.shift_timer_s / SHIFT_TOTAL_S).clamp(0.0, 1.0);
+        if progress < 0.45 {
+            state.clutch_engagement = (1.0 - (progress / 0.45) * 0.85).clamp(0.15, 1.0);
+        } else {
+            if state.gear != state.target_gear {
+                state.gear = state.target_gear;
+                just_shifted = true;
+            }
+            let reengage = ((progress - 0.45) / 0.55).clamp(0.0, 1.0);
+            state.clutch_engagement = (0.15 + reengage * 0.85).clamp(0.15, 1.0);
+        }
+    } else {
+        state.clutch_engagement = move_toward(state.clutch_engagement, 1.0, 5.5 * dt);
+
+        if state.gear == 0 {
+            // Neutral: rev freely if handbrake is held, otherwise engage gear 1 or Reverse.
+            if !handbrake {
+                if throttle > 0.05 && prev_speed >= -0.35 {
+                    state.gear = 1;
+                    state.target_gear = 1;
+                    state.reverse_hold_s = 0.0;
+                    just_shifted = true;
+                } else if brake > 0.05 && throttle <= 0.05 && prev_speed <= 0.35 {
+                    state.gear = -1;
+                    state.target_gear = -1;
+                    state.reverse_hold_s = 0.0;
+                    just_shifted = true;
+                }
+            }
+        } else if state.gear > 0 {
+            // Forward gear automatic upshift / downshift / reverse engagement.
+            let ratio = params.gear_ratio(state.gear);
+            let coupled_rpm = (prev_speed.abs() / circumference) * ratio * 60.0;
+            let shift_eval_rpm = state.rpm.max(coupled_rpm);
+
+            if brake > 0.20 && throttle <= 0.05 && prev_speed <= 0.30 && !handbrake {
+                state.reverse_hold_s += dt;
+                if state.reverse_hold_s >= 0.08 || prev_speed <= 0.05 {
+                    state.gear = -1;
+                    state.target_gear = -1;
+                    state.reverse_hold_s = 0.0;
+                    state.shift_cooldown_s = 0.25;
+                    just_shifted = true;
+                }
+            } else {
+                state.reverse_hold_s = 0.0;
+                if state.shift_cooldown_s <= 0.0 && !handbrake {
+                    let up_rpm = params.upshift_rpm(state.gear);
+                    let down_rpm = params.downshift_rpm(state.gear);
+                    if state.gear < max_gear
+                        && throttle > 0.15
+                        && brake < 0.1
+                        && shift_eval_rpm >= up_rpm
+                    {
+                        state.target_gear = state.gear + 1;
+                        state.shift_timer_s = 0.18;
+                        state.shift_cooldown_s = 0.35;
+                    } else if state.gear > 1 && coupled_rpm <= down_rpm {
+                        state.target_gear = state.gear - 1;
+                        state.shift_timer_s = 0.14;
+                        state.shift_cooldown_s = 0.30;
+                    } else if state.gear > 1 && throttle > 0.78 && brake < 0.05 {
+                        // Kickdown when flooring throttle in a tall gear if lower gear stays safe.
+                        let lower_ratio = params.gear_ratio(state.gear - 1);
+                        let lower_rpm = (prev_speed.abs() / circumference) * lower_ratio * 60.0;
+                        if lower_rpm < redline_rpm * 0.84
+                            && coupled_rpm < params.upshift_rpm(state.gear) * 0.62
+                        {
+                            state.target_gear = state.gear - 1;
+                            state.shift_timer_s = 0.14;
+                            state.shift_cooldown_s = 0.35;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Reverse gear (`gear == -1`): forward pedal brakes then shifts back to gear 1.
+            if throttle > 0.10 && prev_speed >= -0.35 && !handbrake {
+                state.gear = 1;
+                state.target_gear = 1;
+                state.reverse_hold_s = 0.0;
+                state.shift_cooldown_s = 0.25;
+                just_shifted = true;
+            }
+        }
+    }
+
+    // 2. Resolve effective engine throttle & service braking for current gear.
+    let (engine_throttle, service_brake) = if state.gear < 0 {
+        // In reverse: `brake` pedal drives backward, `throttle` pedal brakes forward.
+        (brake, throttle)
+    } else {
+        (throttle, brake)
+    };
+
+    // 3. Engine torque & RPM integration with clutch / rev-match smoothing.
+    let active_throttle = if handbrake && state.gear != 0 {
+        params.idle_throttle()
+    } else {
+        engine_throttle.max(params.idle_throttle())
+    };
+    let torque_nm = params.compute_engine_torque_nm(state.rpm, active_throttle);
+
+    // Smooth engine load (0..1) for audio modulation.
+    let target_load = if state.gear == 0 {
+        engine_throttle * 0.75
+    } else if torque_nm > 0.0 {
+        (engine_throttle * 0.75
+            + (torque_nm / params.torque_peak_nm.max(1.0)).clamp(0.0, 1.0) * 0.25)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let load_rate = if target_load > state.engine_load {
+        6.5
+    } else {
+        4.5
+    };
+    state.engine_load = move_toward(state.engine_load, target_load, load_rate * dt);
+
+    let gear_ratio = params.gear_ratio(state.gear);
+    let wheel_coupled_rpm = if state.gear == 0 {
+        idle_rpm
+    } else {
+        ((prev_speed.abs() / circumference) * gear_ratio * 60.0).clamp(idle_rpm, redline_rpm)
+    };
+
+    if state.gear == 0 || (handbrake && prev_speed.abs() < 0.2) {
+        // Free-revving in Neutral or held stationary by handbrake.
+        let free_accel_rpm_s = (torque_nm / (params.engine_inertia.max(0.05) * TAU)) * 18.0;
+        let target_free = (idle_rpm + engine_throttle * (redline_rpm - idle_rpm) * 0.92)
+            .clamp(idle_rpm, redline_rpm);
+        let raw_next = (state.rpm + free_accel_rpm_s * dt).clamp(idle_rpm, redline_rpm);
+        let alpha = (6.0 * dt).min(1.0);
+        state.rpm = (raw_next + (target_free - raw_next) * alpha).clamp(idle_rpm, redline_rpm);
+    } else if state.shift_timer_s > 0.0 {
+        // Clutch rev-match smoothing toward the destination gear's coupled RPM.
+        let next_ratio = params.gear_ratio(state.target_gear);
+        let match_rpm =
+            ((prev_speed.abs() / circumference) * next_ratio * 60.0).clamp(idle_rpm, redline_rpm);
+        let rev_match_alpha = (11.0 * dt).min(1.0);
+        state.rpm =
+            (state.rpm + (match_rpm - state.rpm) * rev_match_alpha).clamp(idle_rpm, redline_rpm);
+    } else {
+        // Coupled drivetrain with realistic low-speed launch slip below ~1750 RPM.
+        let slip_rpm = (idle_rpm + (redline_rpm - idle_rpm) * 0.26).min(redline_rpm);
+        let launch_rev = if prev_speed.abs() < 4.0 && engine_throttle > 0.05 {
+            idle_rpm + engine_throttle * (slip_rpm - idle_rpm)
+        } else {
+            idle_rpm
+        };
+        let target_rpm = wheel_coupled_rpm
+            .max(launch_rev)
+            .clamp(idle_rpm, redline_rpm);
+        let couple_rate = 10.0 + 8.0 * state.clutch_engagement;
+        let alpha = (couple_rate * dt).min(1.0);
+        state.rpm = (state.rpm + (target_rpm - state.rpm) * alpha).clamp(idle_rpm, redline_rpm);
+    }
+
+    // 4. Longitudinal forces: drive, aero drag, rolling resistance, braking, handbrake.
+    let max_grip_force = TIRE_LONG_MU * mass * GRAVITY_MPS2;
+    let drive_sign = if state.gear < 0 {
+        -1.0_f32
+    } else if state.gear > 0 {
+        1.0_f32
+    } else {
+        0.0_f32
+    };
+
+    let speed_cap_reached = (state.gear > 0 && prev_speed >= params.max_forward_speed_mps)
+        || (state.gear < 0 && prev_speed <= -params.max_reverse_speed_mps);
+
+    let mut wheel_drive_force = if state.gear != 0 && !handbrake && service_brake <= 0.05 {
+        let raw_force = (torque_nm * gear_ratio * state.clutch_engagement) / wheel_radius;
+        let clamped_force = if speed_cap_reached && raw_force > 0.0 {
+            0.0
+        } else {
+            raw_force.clamp(-max_grip_force * 0.45, max_grip_force)
+        };
+        // Engine braking should not push a stopped car backward.
+        if clamped_force < 0.0 && prev_speed.abs() < 0.15 {
+            0.0
+        } else {
+            drive_sign * clamped_force
+        }
+    } else {
+        0.0
+    };
+
+    // If reversing with forward pedal or moving forward with brake pedal, cut drive force.
+    if service_brake > 0.05 && prev_speed.abs() > 0.05 {
+        wheel_drive_force = 0.0;
+    }
+
+    let aero_drag_force =
+        AERO_DRAG_FACTOR * params.drag_coef * params.drag_area_m2 * prev_speed * prev_speed;
+    let roll_resist_force = params.rolling_resistance_coef * mass * GRAVITY_MPS2;
+
+    let mut next_speed = prev_speed + (wheel_drive_force / mass) * dt;
+
+    // Apply opposing drag & rolling resistance smoothly without crossing zero.
+    let passive_decel = (aero_drag_force + roll_resist_force) / mass;
+    if next_speed.abs() > 1e-4 {
+        next_speed = move_toward(next_speed, 0.0, passive_decel * dt);
+    }
+
+    // Apply service brake deceleration (always opposes current motion).
+    let mut active_brake_decel = 0.0_f32;
+    if service_brake > 0.01 && next_speed.abs() > 1e-4 {
+        let decel = service_brake * params.brake_decel_mps2;
+        active_brake_decel = decel;
+        next_speed = move_toward(next_speed, 0.0, decel * dt);
+    }
+
+    // Apply handbrake deceleration (strong rear lockup).
+    if handbrake && next_speed.abs() > 1e-4 {
+        let decel = params.handbrake_decel_mps2;
+        active_brake_decel = active_brake_decel.max(decel);
+        next_speed = move_toward(next_speed, 0.0, decel * dt);
+    }
+
+    // Settle tiny residual crawl to exact zero when no throttle is pressed.
+    if engine_throttle <= 0.02 && next_speed.abs() < 0.03 {
+        next_speed = 0.0;
+    }
+
+    next_speed =
+        flush_normal(next_speed.clamp(-params.max_reverse_speed_mps, params.max_forward_speed_mps));
+    state.speed_mps = next_speed;
+
+    let long_accel_mps2 = ((next_speed - prev_speed) / dt).clamp(-28.0, 20.0);
+
+    // 5. Speed-sensitive front wheel steering & handbrake drift yaw boost.
+    let speed_blend =
+        (1.0 - (next_speed.abs() / params.max_forward_speed_mps.max(1.0))).clamp(0.0, 1.0);
+    let max_steer = params.steer_max_fast_rad
+        + (params.steer_max_slow_rad - params.steer_max_fast_rad) * speed_blend;
+    let target_steer = steer_input * max_steer;
+    let turning_outward = target_steer.abs() > state.front_steer_rad.abs()
+        && target_steer * state.front_steer_rad >= 0.0;
+    let steer_rate = if turning_outward {
+        params.steer_speed_rad_s
+    } else {
+        params.steer_return_speed_rad_s
+    };
+    state.front_steer_rad = flush_normal(move_toward(
+        state.front_steer_rad,
+        target_steer,
+        steer_rate * dt,
+    ));
+
+    // Handbrake drift slip ramps up when handbrake is pulled while cornering at speed.
+    let drifting = handbrake && next_speed.abs() > 2.5 && state.front_steer_rad.abs() > 0.02;
+    let drift_target = if drifting {
+        ((next_speed.abs() - 2.5) / 8.0).clamp(0.25, 1.0)
+    } else {
+        0.0
+    };
+    let drift_rate = if drifting { 5.5 } else { 4.0 };
+    state.drift_slip = move_toward(state.drift_slip, drift_target, drift_rate * dt);
+
+    let yaw_boost = 1.0 + (params.handbrake_yaw_boost - 1.0).max(0.0) * state.drift_slip;
+    let yaw_rate_rad_s =
+        flush_normal((next_speed / wheelbase) * state.front_steer_rad.tan() * yaw_boost);
+    let lat_accel_mps2 = flush_normal((next_speed * yaw_rate_rad_s).clamp(-18.0, 18.0));
+
+    // 6. Spring-damper suspension body pitch (squat/dive) & body roll (corner lean).
+    // Positive `long_accel` (accelerating forward) -> rear squats, nose pitches UP (+pitch).
+    // Negative `long_accel` (braking forward) -> nose dives DOWN (-pitch).
+    // Positive `lat_accel` (turning right) -> body leans outward LEFT (+roll in LS3DF).
+    let max_pitch = params.max_pitch_rad.abs().max(0.01);
+    let max_roll = params.max_roll_rad.abs().max(0.01);
+    let target_pitch = (long_accel_mps2 * params.pitch_accel_gain).clamp(-max_pitch, max_pitch);
+    let target_roll = (lat_accel_mps2 * params.roll_accel_gain).clamp(-max_roll, max_roll);
+
+    // Sub-step suspension integration for unconditional stability up to dt = 0.1s.
+    let sub_steps = ((dt / 0.016).ceil() as u32).clamp(1, 8);
+    let sub_dt = dt / (sub_steps as f32);
+    for _ in 0..sub_steps {
+        let pitch_acc = params.pitch_stiffness * (target_pitch - state.body_pitch_rad)
+            - params.pitch_damping * state.body_pitch_vel;
+        state.body_pitch_vel += pitch_acc * sub_dt;
+        state.body_pitch_rad =
+            (state.body_pitch_rad + state.body_pitch_vel * sub_dt).clamp(-max_pitch, max_pitch);
+        if state.body_pitch_rad.abs() >= max_pitch - 1e-6
+            && state.body_pitch_rad * state.body_pitch_vel > 0.0
+        {
+            state.body_pitch_vel = 0.0;
+        }
+
+        let roll_acc = params.roll_stiffness * (target_roll - state.body_roll_rad)
+            - params.roll_damping * state.body_roll_vel;
+        state.body_roll_vel += roll_acc * sub_dt;
+        state.body_roll_rad =
+            (state.body_roll_rad + state.body_roll_vel * sub_dt).clamp(-max_roll, max_roll);
+        if state.body_roll_rad.abs() >= max_roll - 1e-6
+            && state.body_roll_rad * state.body_roll_vel > 0.0
+        {
+            state.body_roll_vel = 0.0;
+        }
+    }
+    state.body_pitch_rad = flush_normal(state.body_pitch_rad);
+    state.body_pitch_vel = flush_normal(state.body_pitch_vel);
+    state.body_roll_rad = flush_normal(state.body_roll_rad);
+    state.body_roll_vel = flush_normal(state.body_roll_vel);
+
+    // 7. Per-wheel rolling rotation angles (`WHL0`/`WHR0`/`WHL1`/`WHR1`).
+    let spin_delta = (next_speed * dt) / wheel_radius;
+    state.wheel_spin_rad = wrap_tau(state.wheel_spin_rad + spin_delta);
+    // Handbrake locks the rear axle; front wheels keep rolling with ground speed.
+    if !handbrake {
+        state.rear_wheel_spin_rad = wrap_tau(state.rear_wheel_spin_rad + spin_delta);
+    }
+
+    // 8. Tire skid intensity (0..1) for audio & skid threshold cues.
+    let speed_skid_scale = ((next_speed.abs() - 1.5) / 4.0).clamp(0.0, 1.0);
+    let handbrake_skid = if handbrake {
+        0.95 * speed_skid_scale
+    } else {
+        0.0
+    };
+    let hard_brake_skid = if active_brake_decel > 9.5 {
+        ((active_brake_decel - 9.5) / 8.0).clamp(0.0, 1.0) * speed_skid_scale
+    } else {
+        0.0
+    };
+    let corner_skid = if lat_accel_mps2.abs() > 5.5 {
+        ((lat_accel_mps2.abs() - 5.5) / 6.0).clamp(0.0, 1.0) * speed_skid_scale
+    } else {
+        0.0
+    };
+    let skid_intensity = handbrake_skid
+        .max(hard_brake_skid)
+        .max(corner_skid)
+        .max(state.drift_slip * 0.9)
+        .clamp(0.0, 1.0);
+
+    let rpm_norm = ((state.rpm - idle_rpm) / (redline_rpm - idle_rpm)).clamp(0.0, 1.0);
+
+    VehicleDriveStepOutput {
+        speed_mps: state.speed_mps,
+        speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
+        yaw_rate_rad_s,
+        gear: state.gear,
+        rpm: flush_normal(state.rpm),
+        rpm_norm: flush_normal(rpm_norm),
+        engine_load: flush_normal(state.engine_load),
+        clutch_engagement: flush_normal(state.clutch_engagement),
+        just_shifted,
+        long_accel_mps2: flush_normal(long_accel_mps2),
+        lat_accel_mps2,
+        body_pitch_rad: state.body_pitch_rad,
+        body_roll_rad: state.body_roll_rad,
+        front_steer_rad: state.front_steer_rad,
+        wheel_spin_rad: state.wheel_spin_rad,
+        rear_wheel_spin_rad: state.rear_wheel_spin_rad,
+        skid_intensity: flush_normal(skid_intensity),
+    }
+}
+
+/// Combine car heading yaw, terrain ground slope, and suspension pitch/roll
+/// into a PC24-clean `(direction, roll)` pair ready for
+/// `ModelArena::set_frame_direction(car_frame, dir, roll)`.
+pub fn chassis_direction_and_roll(
+    yaw_rad: f32,
+    slope_dy: f32,
+    body_pitch_rad: f32,
+    body_roll_rad: f32,
+) -> ([f32; 3], f32) {
+    let yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
+    let slope = if slope_dy.is_finite() {
+        slope_dy.clamp(-0.45, 0.45)
+    } else {
+        0.0
+    };
+    let pitch = if body_pitch_rad.is_finite() {
+        body_pitch_rad.clamp(-0.25, 0.25)
+    } else {
+        0.0
+    };
+    let roll = if body_roll_rad.is_finite() {
+        flush_normal(body_roll_rad.clamp(-0.30, 0.30))
+    } else {
+        0.0
+    };
+    let (fwd_x, fwd_z) = yaw.sin_cos();
+    let total_dy = (slope + pitch.tan()).clamp(-0.55, 0.55);
+    let dir = sanitize_direction([fwd_x, total_dy, fwd_z]);
+    (dir, roll)
+}
+
+/// Front (`WHL0`/`WHR0`) and rear (`WHL1`/`WHR1`, etc.) wheel frame keys
+/// collected from a car model's frame hierarchy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarWheelFrames {
+    pub front: Vec<FrameKey>,
+    pub rear: Vec<FrameKey>,
+}
+
+fn classify_wheel_frame_name(name: &[u8]) -> Option<bool> {
+    if name.len() < 4 {
+        return None;
+    }
+    let tail = &name[name.len() - 4..];
+    if tail.eq_ignore_ascii_case(b"WHL0") || tail.eq_ignore_ascii_case(b"WHR0") {
+        return Some(true);
+    }
+    let prefix = &tail[..3];
+    let digit = tail[3];
+    if (prefix.eq_ignore_ascii_case(b"WHL") || prefix.eq_ignore_ascii_case(b"WHR"))
+        && digit.is_ascii_digit()
+        && digit != b'0'
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Collect front (`WHL0`/`WHR0`) and rear (`WHL1`/`WHR1`, ...) wheel child
+/// frames under `car_frame`.
+pub fn collect_car_wheel_frames(arena: &ModelArena, car_frame: FrameKey) -> CarWheelFrames {
+    let mut result = CarWheelFrames::default();
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(car_frame) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(name) = arena.frame_name_or_empty(key) {
+            if let Some(is_front) = classify_wheel_frame_name(name) {
+                if is_front {
+                    result.front.push(key);
+                } else {
+                    result.rear.push(key);
+                }
+                continue;
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    result
+}
+
+/// Build an LS3DF unit quaternion [`SQuat`] representing a wheel's local rolling
+/// spin (`spin_rad` around local `+X`, positive = rolling forward) composed
+/// with front steering lock (`steer_rad` around vertical `+Y`, positive = right).
+///
+/// Gimbal-lock-free across full 360-degree wheel rotation and strictly
+/// normal-or-zero for `I3dFrameGraph::assign_rotation`.
+pub fn wheel_local_rotation_quat(steer_rad: f32, spin_rad: f32) -> SQuat {
+    let steer = if steer_rad.is_finite() {
+        steer_rad.clamp(-PI * 0.45, PI * 0.45)
+    } else {
+        0.0
+    };
+    let spin = wrap_tau(spin_rad);
+
+    // In LS3DF row-vector `SMatrix::set_rot3`, positive Y-yaw (turning +Z -> +X)
+    // has `q_y = -sin(steer/2)` and positive X-roll (top +Y moving forward -> +Z)
+    // has `q_x = -sin(spin/2)`.
+    let (sy, cy) = (-0.5 * steer).sin_cos();
+    let (sx, cx) = (-0.5 * spin).sin_cos();
+
+    let q_spin = SQuat {
+        wxyz: [flush_normal(cx), flush_normal(sx), 0.0, 0.0],
+    };
+    let q_steer = SQuat {
+        wxyz: [flush_normal(cy), 0.0, flush_normal(sy), 0.0],
+    };
+
+    // Row-vector `q_spin.compose(q_steer)` applies wheel spin around its local
+    // axle first, then turns the wheel around the vertical steering axis.
+    let mut combined = q_spin.compose(q_steer);
+    let len_sq = combined.wxyz[0] * combined.wxyz[0]
+        + combined.wxyz[1] * combined.wxyz[1]
+        + combined.wxyz[2] * combined.wxyz[2]
+        + combined.wxyz[3] * combined.wxyz[3];
+    if len_sq.is_finite() && len_sq > 1e-8 {
+        let inv = 1.0 / len_sq.sqrt();
+        for c in &mut combined.wxyz {
+            *c = flush_normal(*c * inv);
+        }
+        combined
+    } else {
+        SQuat {
+            wxyz: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+// ============================================================================
+// Part 3: Live Gameplay Audio Bridge (`GameplayAudioBridge`)
+// ============================================================================
+
+/// Logical gameplay audio cue channels managed by [`GameplayAudioBridge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameplayAudioSlot {
+    Engine,
+    Skid,
+    Horn,
+    GearShift,
+    Footstep,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundSoundSlot {
+    id: SoundId,
+    handle: u32,
+    owned: bool,
+}
+
+/// Per-frame gameplay state fed into [`sync_gameplay_audio`] and
+/// [`GameplayAudioBridge::evaluate_cues`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioCueInput {
+    pub dt_s: f32,
+    pub in_car: bool,
+    pub engine_running: bool,
+    pub car_speed_mps: f32,
+    pub car_gear: i32,
+    pub car_rpm_norm: f32,
+    pub engine_load: f32,
+    pub clutch_engagement: f32,
+    pub just_shifted: bool,
+    pub skid_intensity: f32,
+    pub brake_input: f32,
+    pub handbrake: bool,
+    pub horn_pressed: bool,
+    pub on_foot_speed_mps: f32,
+    pub player_pos: [f32; 3],
+    pub player_velocity: [f32; 3],
+    pub camera_pos: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub master_volume: f32,
+}
+
+impl Default for AudioCueInput {
+    fn default() -> Self {
+        Self {
+            dt_s: 1.0 / 60.0,
+            in_car: false,
+            engine_running: true,
+            car_speed_mps: 0.0,
+            car_gear: 0,
+            car_rpm_norm: 0.0,
+            engine_load: 0.0,
+            clutch_engagement: 1.0,
+            just_shifted: false,
+            skid_intensity: 0.0,
+            brake_input: 0.0,
+            handbrake: false,
+            horn_pressed: false,
+            on_foot_speed_mps: 0.0,
+            player_pos: [0.0; 3],
+            player_velocity: [0.0; 3],
+            camera_pos: [0.0; 3],
+            camera_target: [0.0, 0.0, 1.0],
+            master_volume: 1.0,
+        }
+    }
+}
+
+/// Evaluated live audio parameters for the current frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioCueSnapshot {
+    pub engine_active: bool,
+    pub engine_pitch: f32,
+    pub engine_gain: f32,
+    pub skid_active: bool,
+    pub skid_pitch: f32,
+    pub skid_gain: f32,
+    pub horn_active: bool,
+    pub horn_started: bool,
+    pub horn_stopped: bool,
+    pub horn_gain: f32,
+    pub gear_shift_triggered: bool,
+    pub gear_shift_gain: f32,
+    pub footstep_triggered: bool,
+    pub footstep_left_foot: bool,
+    pub footstep_phase: f32,
+    pub footstep_pitch: f32,
+    pub footstep_gain: f32,
+}
+
+/// Observable result of [`sync_gameplay_audio`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioSyncReport {
+    pub cues: AudioCueSnapshot,
+    pub listener_pos: [f32; 3],
+    pub listener_right: [f32; 3],
+    pub listener_sector: Option<u32>,
+    pub listener_updated: bool,
+    pub engine_synced: bool,
+    pub skid_synced: bool,
+    pub horn_synced: bool,
+    pub gear_shift_synced: bool,
+    pub footstep_synced: bool,
+}
+
+/// Persistent gameplay audio state and leak-tracked `RuntimeAudio` slot
+/// bindings for engine loop, tire skid, horn, gear-shift, and rhythmic
+/// footstep playback.
+///
+/// Every sound slot allocated via [`Self::attach_owned_sound_from_installation`]
+/// or [`Self::attach_owned_sound_from_handle`] is recorded in `owned_sounds` and
+/// released cleanly by [`release_gameplay_audio_bridge`], guaranteeing zero
+/// leaks across all 44 `MissionOwnedCounts`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameplayAudioBridge {
+    /// Whether [`sync_gameplay_audio`] may discover already-loaded matching
+    /// sounds in `session.audio()` as read-only borrowed slots.
+    pub auto_discover_session_sounds: bool,
+    engine_gain: f32,
+    engine_pitch: f32,
+    skid_gain: f32,
+    horn_active: bool,
+    last_in_car: bool,
+    last_gear: i32,
+    gear_shift_cooldown_s: f32,
+    footstep_distance_m: f32,
+    footstep_left_foot: bool,
+    footstep_count: u64,
+    listener_set: bool,
+    next_bridge_handle: u32,
+    engine_slot: Option<BoundSoundSlot>,
+    skid_slot: Option<BoundSoundSlot>,
+    horn_slot: Option<BoundSoundSlot>,
+    gear_shift_slot: Option<BoundSoundSlot>,
+    footstep_slot: Option<BoundSoundSlot>,
+    owned_sounds: Vec<SoundId>,
+}
+
+impl Default for GameplayAudioBridge {
+    fn default() -> Self {
+        Self {
+            auto_discover_session_sounds: true,
+            engine_gain: 0.0,
+            engine_pitch: 0.72,
+            skid_gain: 0.0,
+            horn_active: false,
+            last_in_car: false,
+            last_gear: 0,
+            gear_shift_cooldown_s: 0.0,
+            footstep_distance_m: 0.0,
+            footstep_left_foot: false,
+            footstep_count: 0,
+            listener_set: false,
+            next_bridge_handle: BRIDGE_SOUND_HANDLE_BASE,
+            engine_slot: None,
+            skid_slot: None,
+            horn_slot: None,
+            gear_shift_slot: None,
+            footstep_slot: None,
+            owned_sounds: Vec::new(),
+        }
+    }
+}
+
+impl GameplayAudioBridge {
+    /// Total footsteps triggered since creation or last release.
+    pub fn footstep_count(&self) -> u64 {
+        self.footstep_count
+    }
+
+    /// Number of bridge-owned `RuntimeAudio` sound handles currently tracked
+    /// for release in [`release_gameplay_audio_bridge`].
+    pub fn owned_sound_count(&self) -> usize {
+        self.owned_sounds.len()
+    }
+
+    /// Whether `slot` currently has a bound `RuntimeAudio` handle.
+    pub fn has_slot(&self, slot: GameplayAudioSlot) -> bool {
+        self.slot_ref(slot).is_some()
+    }
+
+    fn slot_ref(&self, slot: GameplayAudioSlot) -> Option<&BoundSoundSlot> {
+        match slot {
+            GameplayAudioSlot::Engine => self.engine_slot.as_ref(),
+            GameplayAudioSlot::Skid => self.skid_slot.as_ref(),
+            GameplayAudioSlot::Horn => self.horn_slot.as_ref(),
+            GameplayAudioSlot::GearShift => self.gear_shift_slot.as_ref(),
+            GameplayAudioSlot::Footstep => self.footstep_slot.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, slot: GameplayAudioSlot) -> &mut Option<BoundSoundSlot> {
+        match slot {
+            GameplayAudioSlot::Engine => &mut self.engine_slot,
+            GameplayAudioSlot::Skid => &mut self.skid_slot,
+            GameplayAudioSlot::Horn => &mut self.horn_slot,
+            GameplayAudioSlot::GearShift => &mut self.gear_shift_slot,
+            GameplayAudioSlot::Footstep => &mut self.footstep_slot,
+        }
+    }
+
+    /// Bind an existing externally-owned `RuntimeAudio` sound handle to `slot`.
+    /// Borrowed slots are silenced on teardown and never double-released.
+    pub fn attach_borrowed_slot(
+        &mut self,
+        slot: GameplayAudioSlot,
+        audio: &RuntimeAudio,
+        handle: u32,
+    ) -> Result<(), String> {
+        let id = audio
+            .sound_id_from_handle(handle)
+            .map_err(|error| format!("attach_borrowed_slot {handle:#x}: {error}"))?;
+        if self.slot_ref(slot).is_some_and(|bound| bound.id == id) {
+            if let Some(bound) = self.slot_mut(slot).as_mut() {
+                bound.handle = handle;
+            }
+            return Ok(());
+        }
+        self.detach_slot_if_owned(slot, audio)?;
+        *self.slot_mut(slot) = Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: false,
+        });
+        Ok(())
+    }
+
+    /// Register an already-created `RuntimeAudio` handle as bridge-owned for
+    /// `slot`. [`release_gameplay_audio_bridge`] guarantees releasing it.
+    pub fn attach_owned_sound_from_handle(
+        &mut self,
+        slot: GameplayAudioSlot,
+        audio: &RuntimeAudio,
+        handle: u32,
+    ) -> Result<(), String> {
+        let id = audio
+            .sound_id_from_handle(handle)
+            .map_err(|error| format!("attach_owned_sound_from_handle {handle:#x}: {error}"))?;
+        if self.slot_ref(slot).is_some_and(|bound| bound.id == id) {
+            if !self.owned_sounds.contains(&id) {
+                self.owned_sounds.push(id.clone());
+            }
+            *self.slot_mut(slot) = Some(BoundSoundSlot {
+                id,
+                handle,
+                owned: true,
+            });
+            return Ok(());
+        }
+        self.detach_slot_if_owned(slot, audio)?;
+        if !self.owned_sounds.contains(&id) {
+            self.owned_sounds.push(id.clone());
+        }
+        *self.slot_mut(slot) = Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: true,
+        });
+        Ok(())
+    }
+
+    /// Allocate a tracked bridge-owned `RuntimeAudio` slot and open `sound_path`
+    /// from `installation`. Returns `Ok(false)` without leaking any handle if
+    /// the sound file is absent from the installation.
+    pub fn attach_owned_sound_from_installation(
+        &mut self,
+        slot: GameplayAudioSlot,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+        sound_path: &str,
+    ) -> Result<bool, String> {
+        let handle = self.allocate_bridge_handle(audio)?;
+        audio
+            .create_sound_at(handle)
+            .map_err(|error| format!("bridge create_sound_at({handle:#x}): {error}"))?;
+        let id = match audio.sound_id_from_handle(handle) {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(format!("bridge sound_id({handle:#x}): {error}"));
+            }
+        };
+
+        let open_result = audio.open_original_sound(handle, sound_path, 0, installation);
+        let opened = match open_result {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => {
+                let _ = audio.release_sound(&id);
+                return Err(format!("bridge open_original_sound({sound_path}): {error}"));
+            }
+        };
+
+        if !opened {
+            let _ = audio.release_sound(&id);
+            return Ok(false);
+        }
+
+        let looping = matches!(
+            slot,
+            GameplayAudioSlot::Engine | GameplayAudioSlot::Skid | GameplayAudioSlot::Horn
+        );
+        let config_res = audio
+            .set_sound_kind(&id, SoundKind::Point)
+            .and_then(|()| audio.set_sound_range(&id, [4.0, 60.0, 0.3, 0.2]))
+            .and_then(|()| audio.set_sound_looping(&id, looping))
+            .and_then(|()| audio.set_sound_volume(&id, 0.0));
+        if let Err(error) = config_res {
+            let _ = audio.release_sound(&id);
+            return Err(format!("bridge configure sound({sound_path}): {error}"));
+        }
+
+        if let Err(error) = self.detach_slot_if_owned(slot, audio) {
+            let _ = audio.release_sound(&id);
+            return Err(error);
+        }
+        self.owned_sounds.push(id.clone());
+        *self.slot_mut(slot) = Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: true,
+        });
+        Ok(true)
+    }
+
+    fn allocate_bridge_handle(&mut self, audio: &RuntimeAudio) -> Result<u32, String> {
+        let start = self.next_bridge_handle;
+        let span = BRIDGE_SOUND_HANDLE_LIMIT - BRIDGE_SOUND_HANDLE_BASE;
+        for offset in 0..span {
+            let candidate =
+                BRIDGE_SOUND_HANDLE_BASE + ((start - BRIDGE_SOUND_HANDLE_BASE + offset) % span);
+            if !audio.owns(candidate) {
+                self.next_bridge_handle =
+                    BRIDGE_SOUND_HANDLE_BASE + ((candidate - BRIDGE_SOUND_HANDLE_BASE + 1) % span);
+                return Ok(candidate);
+            }
+        }
+        Err("bridge sound handle pool exhausted".into())
+    }
+
+    fn detach_slot_if_owned(
+        &mut self,
+        slot: GameplayAudioSlot,
+        audio: &RuntimeAudio,
+    ) -> Result<(), String> {
+        let existing = self.slot_mut(slot).take();
+        if let Some(bound) = existing {
+            if bound.owned {
+                let _ = audio.set_sound_playback(&bound.id, false, false);
+                if audio.owns(bound.handle) {
+                    audio
+                        .release_sound(&bound.id)
+                        .map_err(|error| format!("release replaced bridge sound: {error}"))?;
+                }
+                self.owned_sounds.retain(|id| id != &bound.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate all live driving & footstep audio cues from `input`.
+    pub fn evaluate_cues(&mut self, input: &AudioCueInput) -> AudioCueSnapshot {
+        let dt = if input.dt_s.is_finite() && input.dt_s > 0.0 {
+            input.dt_s.min(0.1)
+        } else {
+            0.0
+        };
+        let master = clamp01(input.master_volume);
+        let rpm_norm = clamp01(input.car_rpm_norm);
+        let load = clamp01(input.engine_load);
+        let clutch = clamp01(input.clutch_engagement);
+
+        self.gear_shift_cooldown_s = (self.gear_shift_cooldown_s - dt).max(0.0);
+
+        // 1. Engine loop pitch & gain.
+        let engine_wanted = input.in_car && input.engine_running;
+        let clutch_dip = (1.0 - clutch) * 0.08;
+        let target_engine_pitch =
+            (0.62 + rpm_norm * 1.18 + load * 0.06 - clutch_dip).clamp(0.45, 2.15);
+        let target_engine_gain = if engine_wanted {
+            ((0.28 + rpm_norm * 0.30 + load * 0.32) * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if dt > 0.0 {
+            let pitch_alpha = (14.0 * dt).min(1.0);
+            self.engine_pitch += (target_engine_pitch - self.engine_pitch) * pitch_alpha;
+            let gain_rate = if target_engine_gain > self.engine_gain {
+                5.0
+            } else {
+                7.5
+            };
+            self.engine_gain = move_toward(self.engine_gain, target_engine_gain, gain_rate * dt);
+        } else {
+            self.engine_pitch = target_engine_pitch;
+            self.engine_gain = target_engine_gain;
+        }
+        let engine_active = self.engine_gain >= 0.01;
+
+        // 2. Tire brake/drift skid threshold & envelope.
+        let fallback_skid = if input.in_car
+            && input.car_speed_mps.abs() > 3.0
+            && (input.handbrake || clamp01(input.brake_input) > 0.75)
+        {
+            let spd = ((input.car_speed_mps.abs() - 3.0) / 8.0).clamp(0.2, 1.0);
+            if input.handbrake {
+                0.85 * spd
+            } else {
+                0.55 * spd
+            }
+        } else {
+            0.0
+        };
+        let raw_skid = if input.in_car {
+            clamp01(input.skid_intensity).max(fallback_skid)
+        } else {
+            0.0
+        };
+        let target_skid_gain = if raw_skid >= SKID_AUDIO_THRESHOLD {
+            let norm =
+                ((raw_skid - SKID_AUDIO_THRESHOLD) / (1.0 - SKID_AUDIO_THRESHOLD)).clamp(0.0, 1.0);
+            (norm * 0.85 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if dt > 0.0 {
+            let rate = if target_skid_gain > self.skid_gain {
+                4.5
+            } else {
+                6.0
+            };
+            self.skid_gain = move_toward(self.skid_gain, target_skid_gain, rate * dt);
+        } else {
+            self.skid_gain = target_skid_gain;
+        }
+        let skid_active = self.skid_gain >= 0.02;
+        let skid_pitch =
+            (0.85 + (input.car_speed_mps.abs() / 35.0).clamp(0.0, 1.0) * 0.40).clamp(0.80, 1.30);
+
+        // 3. Horn cue with rising/falling edge flags.
+        let horn_now = input.in_car && input.horn_pressed;
+        let horn_started = horn_now && !self.horn_active;
+        let horn_stopped = !horn_now && self.horn_active;
+        self.horn_active = horn_now;
+        let horn_gain = if horn_now {
+            (0.90 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 4. Gear-shift clunk cue with retrigger cooldown.
+        let gear_changed = input.in_car && self.last_in_car && input.car_gear != self.last_gear;
+        let gear_shift_triggered = input.in_car
+            && (input.just_shifted || gear_changed)
+            && self.gear_shift_cooldown_s <= 0.0;
+        if gear_shift_triggered {
+            self.gear_shift_cooldown_s = 0.25;
+        }
+        let gear_shift_gain = if gear_shift_triggered {
+            (0.65 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        self.last_in_car = input.in_car;
+        self.last_gear = input.car_gear;
+
+        // 5. Rhythmic on-foot footsteps synchronized to walking distance/phase.
+        let foot_speed = if !input.in_car && input.on_foot_speed_mps.is_finite() {
+            input.on_foot_speed_mps.max(0.0)
+        } else {
+            0.0
+        };
+        let mut footstep_triggered = false;
+        let mut footstep_pitch = 1.0_f32;
+        let mut footstep_gain = 0.0_f32;
+        let footstep_phase = if foot_speed >= FOOTSTEP_MIN_SPEED_MPS && dt > 0.0 {
+            let sprint_blend = ((foot_speed - FOOTSTEP_WALK_REF_SPEED_MPS)
+                / (FOOTSTEP_SPRINT_REF_SPEED_MPS - FOOTSTEP_WALK_REF_SPEED_MPS))
+                .clamp(0.0, 1.0);
+            let stride_m = FOOTSTEP_WALK_STRIDE_M
+                + (FOOTSTEP_SPRINT_STRIDE_M - FOOTSTEP_WALK_STRIDE_M) * sprint_blend;
+            self.footstep_distance_m += foot_speed * dt;
+            if self.footstep_distance_m >= stride_m {
+                let steps = (self.footstep_distance_m / stride_m).floor() as u64;
+                self.footstep_distance_m -= (steps as f32) * stride_m;
+                if self.footstep_distance_m < 0.0 {
+                    self.footstep_distance_m = 0.0;
+                }
+                self.footstep_count = self.footstep_count.saturating_add(steps.max(1));
+                if steps % 2 == 1 {
+                    self.footstep_left_foot = !self.footstep_left_foot;
+                }
+                footstep_triggered = true;
+                let foot_offset = if self.footstep_left_foot { -0.04 } else { 0.04 };
+                footstep_pitch = (1.0 + foot_offset + sprint_blend * 0.08).clamp(0.85, 1.25);
+                footstep_gain = ((0.45 + sprint_blend * 0.33) * master).clamp(0.0, 1.0);
+            }
+            (self.footstep_distance_m / stride_m).clamp(0.0, 1.0)
+        } else {
+            self.footstep_distance_m = 0.0;
+            0.0
+        };
+
+        AudioCueSnapshot {
+            engine_active,
+            engine_pitch: flush_normal(self.engine_pitch),
+            engine_gain: flush_normal(self.engine_gain),
+            skid_active,
+            skid_pitch: flush_normal(skid_pitch),
+            skid_gain: flush_normal(self.skid_gain),
+            horn_active: horn_now,
+            horn_started,
+            horn_stopped,
+            horn_gain: flush_normal(horn_gain),
+            gear_shift_triggered,
+            gear_shift_gain: flush_normal(gear_shift_gain),
+            footstep_triggered,
+            footstep_left_foot: self.footstep_left_foot,
+            footstep_phase: flush_normal(footstep_phase),
+            footstep_pitch: flush_normal(footstep_pitch),
+            footstep_gain: flush_normal(footstep_gain),
+        }
+    }
+}
+
+fn classify_source_name(name: &str) -> Option<GameplayAudioSlot> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("klakson") || lower.contains("horn") {
+        Some(GameplayAudioSlot::Horn)
+    } else if lower.contains("skid") || lower.contains("smyk") || lower.contains("brzd") {
+        Some(GameplayAudioSlot::Skid)
+    } else if lower.contains("gear") || lower.contains("razen") || lower.contains("shift") {
+        Some(GameplayAudioSlot::GearShift)
+    } else if lower.contains("foot")
+        || lower.contains("step")
+        || lower.contains("krok")
+        || lower.contains("walk")
+    {
+        Some(GameplayAudioSlot::Footstep)
+    } else if lower.contains("motor")
+        || lower.contains("engine")
+        || lower.contains("mot_")
+        || lower.contains("idle")
+    {
+        Some(GameplayAudioSlot::Engine)
+    } else {
+        None
+    }
+}
+
+fn discover_existing_session_sounds(audio: &RuntimeAudio, bridge: &mut GameplayAudioBridge) {
+    if !bridge.auto_discover_session_sounds {
+        return;
+    }
+    let all_bound = bridge.engine_slot.is_some()
+        && bridge.skid_slot.is_some()
+        && bridge.horn_slot.is_some()
+        && bridge.gear_shift_slot.is_some()
+        && bridge.footstep_slot.is_some();
+    if all_bound {
+        return;
+    }
+    let Ok(handles) = audio.sound_handles() else {
+        return;
+    };
+    for handle in handles {
+        let Ok(state) = audio.sound(handle) else {
+            continue;
+        };
+        let Some(source) = state.source.as_ref() else {
+            continue;
+        };
+        let Some(slot) = classify_source_name(&source.name) else {
+            continue;
+        };
+        if bridge.slot_ref(slot).is_some() {
+            continue;
+        }
+        if let Ok(id) = audio.sound_id_from_handle(handle) {
+            // Never claim a handle that is already tracked as bridge-owned under another slot.
+            if bridge.owned_sounds.contains(&id) {
+                continue;
+            }
+            *bridge.slot_mut(slot) = Some(BoundSoundSlot {
+                id,
+                handle,
+                owned: false,
+            });
+        }
+    }
+}
+
+fn resolve_listener_pose(
+    session: &MissionLoadSession,
+    report: &AudioCueInput,
+) -> ([f32; 3], [f32; 3], Option<u32>) {
+    let mut sector = None;
+    let arena = session.arena();
+    if let Ok(Some(scene_key)) = session.scene() {
+        if let Ok(primary) = arena.scene_primary_sector(scene_key) {
+            sector = Some(primary.frame().0);
+        }
+        if let Ok(Some(cam_key)) = arena.scene_active_camera(scene_key) {
+            let cam_frame = cam_key.frame();
+            if let Ok(links) = arena.links(cam_frame) {
+                if let Some(parent) = links.parent {
+                    if let Ok(parent_state) = arena.state(parent) {
+                        if parent_state.kind == FrameKind::Sector {
+                            sector = Some(parent.0);
+                        }
+                    }
+                }
+            }
+            if let Ok(cam_state) = arena.state(cam_frame) {
+                let mat = if frm_wmat_valid(cam_state.flags) {
+                    &cam_state.world
+                } else {
+                    &cam_state.local
+                };
+                let pos = [
+                    flush_normal(mat.elements[12]),
+                    flush_normal(mat.elements[13]),
+                    flush_normal(mat.elements[14]),
+                ];
+                let right_raw = [mat.elements[0], mat.elements[1], mat.elements[2]];
+                let r_sq = right_raw[0] * right_raw[0]
+                    + right_raw[1] * right_raw[1]
+                    + right_raw[2] * right_raw[2];
+                if r_sq.is_finite() && r_sq > 1e-6 {
+                    let inv = 1.0 / r_sq.sqrt();
+                    let right = [
+                        flush_normal(right_raw[0] * inv),
+                        flush_normal(right_raw[1] * inv),
+                        flush_normal(right_raw[2] * inv),
+                    ];
+                    return (pos, right, sector);
+                }
+            }
+        }
+    }
+
+    // Fallback: compute listener right vector from `report.camera_pos` -> `report.camera_target`.
+    let cam_pos = [
+        flush_normal(report.camera_pos[0]),
+        flush_normal(report.camera_pos[1]),
+        flush_normal(report.camera_pos[2]),
+    ];
+    let fwd = sanitize_direction([
+        report.camera_target[0] - cam_pos[0],
+        report.camera_target[1] - cam_pos[1],
+        report.camera_target[2] - cam_pos[2],
+    ]);
+    // Left-handed LS3DF: right = up (0, 1, 0) x forward = (fwd.z, 0, -fwd.x).
+    let right = sanitize_direction([fwd[2], 0.0, -fwd[0]]);
+    (cam_pos, right, sector)
+}
+
+fn sync_continuous_slot(
+    audio: &RuntimeAudio,
+    slot: &mut Option<BoundSoundSlot>,
+    active: bool,
+    gain: f32,
+    pitch: Option<f32>,
+    pos: [f32; 3],
+    vel: [f32; 3],
+) -> bool {
+    let Some(bound) = slot.as_ref() else {
+        return false;
+    };
+    if audio.sound_id_from_handle(bound.handle).ok().as_ref() != Some(&bound.id) {
+        if !bound.owned {
+            *slot = None;
+        }
+        return false;
+    }
+
+    let pos_clean = [
+        flush_normal(pos[0]),
+        flush_normal(pos[1]),
+        flush_normal(pos[2]),
+    ];
+    let vel_clean = [
+        flush_normal(vel[0]),
+        flush_normal(vel[1]),
+        flush_normal(vel[2]),
+    ];
+    let _ = audio.set_position(bound.handle, pos_clean, [0.0, 0.0, 1.0]);
+    let _ = audio.set_velocity(bound.handle, vel_clean);
+
+    if let Some(freq) = pitch {
+        let clamped_freq = freq.clamp(0.25, 3.0);
+        let _ = audio.set_sound_frequency(&bound.id, clamped_freq);
+    }
+    let _ = audio.set_sound_volume(&bound.id, clamp01(gain));
+
+    if active {
+        let is_playing = audio
+            .sound_is_playing(&bound.id, PlaybackQuery::Logical)
+            .unwrap_or(false);
+        if !is_playing {
+            let _ = audio.set_sound_looping(&bound.id, true);
+            let _ = audio.set_sound_playback(&bound.id, true, true);
+        } else {
+            let _ = audio.update_sound(&bound.id);
+        }
+    } else {
+        let is_playing = audio
+            .sound_is_playing(&bound.id, PlaybackQuery::Logical)
+            .unwrap_or(false);
+        if is_playing {
+            let _ = audio.set_sound_playback(&bound.id, false, true);
+        }
+    }
+    true
+}
+
+fn sync_oneshot_slot(
+    audio: &RuntimeAudio,
+    slot: &mut Option<BoundSoundSlot>,
+    triggered: bool,
+    gain: f32,
+    pitch: Option<f32>,
+    pos: [f32; 3],
+) -> bool {
+    let Some(bound) = slot.as_ref() else {
+        return false;
+    };
+    if audio.sound_id_from_handle(bound.handle).ok().as_ref() != Some(&bound.id) {
+        if !bound.owned {
+            *slot = None;
+        }
+        return false;
+    }
+    if !triggered {
+        return false;
+    }
+
+    let pos_clean = [
+        flush_normal(pos[0]),
+        flush_normal(pos[1]),
+        flush_normal(pos[2]),
+    ];
+    let _ = audio.set_position(bound.handle, pos_clean, [0.0, 0.0, 1.0]);
+    if let Some(freq) = pitch {
+        let _ = audio.set_sound_frequency(&bound.id, freq.clamp(0.25, 3.0));
+    }
+    let _ = audio.set_sound_volume(&bound.id, clamp01(gain));
+    let _ = audio.set_sound_looping(&bound.id, false);
+    let _ = audio.seek_sound_ms(&bound.id, 0);
+    let _ = audio.set_sound_playback(&bound.id, true, true);
+    true
+}
+
+/// Synchronize live gameplay audio against `session`'s [`RuntimeAudio`]:
+/// 1. Evaluates engine pitch/gain, brake/skid, horn, gear-shift, and footstep cues.
+/// 2. Updates `RuntimeAudio` listener pose from the active scene camera (or
+///    `report.camera_pos`/`camera_target` fallback).
+/// 3. Modulates any bound or already-loaded car/footstep sound sources in
+///    `session` WITHOUT allocating untracked/leaked sounds.
+pub fn sync_gameplay_audio(
+    session: &mut MissionLoadSession,
+    bridge: &mut GameplayAudioBridge,
+    report: &AudioCueInput,
+) -> Result<AudioSyncReport, String> {
+    let cues = bridge.evaluate_cues(report);
+    let (listener_pos, listener_right, listener_sector) = resolve_listener_pose(session, report);
+
+    let audio = session.audio();
+    audio
+        .set_listener(listener_pos, listener_right, listener_sector)
+        .map_err(|error| format!("sync_gameplay_audio set_listener: {error}"))?;
+    bridge.listener_set = true;
+
+    discover_existing_session_sounds(audio, bridge);
+
+    let engine_synced = sync_continuous_slot(
+        audio,
+        &mut bridge.engine_slot,
+        cues.engine_active,
+        cues.engine_gain,
+        Some(cues.engine_pitch),
+        report.player_pos,
+        report.player_velocity,
+    );
+    let skid_synced = sync_continuous_slot(
+        audio,
+        &mut bridge.skid_slot,
+        cues.skid_active,
+        cues.skid_gain,
+        Some(cues.skid_pitch),
+        report.player_pos,
+        report.player_velocity,
+    );
+    let horn_synced = sync_continuous_slot(
+        audio,
+        &mut bridge.horn_slot,
+        cues.horn_active,
+        cues.horn_gain,
+        None,
+        report.player_pos,
+        report.player_velocity,
+    );
+    let gear_shift_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.gear_shift_slot,
+        cues.gear_shift_triggered,
+        cues.gear_shift_gain,
+        None,
+        report.player_pos,
+    );
+    let footstep_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.footstep_slot,
+        cues.footstep_triggered,
+        cues.footstep_gain,
+        Some(cues.footstep_pitch),
+        report.player_pos,
+    );
+
+    Ok(AudioSyncReport {
+        cues,
+        listener_pos,
+        listener_right,
+        listener_sector,
+        listener_updated: true,
+        engine_synced,
+        skid_synced,
+        horn_synced,
+        gear_shift_synced,
+        footstep_synced,
+    })
+}
+
+/// Zero-leak teardown for [`GameplayAudioBridge`]:
+/// - Silences any borrowed scene/car sound slots without double-releasing them.
+/// - Stops and releases every bridge-owned `RuntimeAudio` sound slot.
+/// - Clears the `RuntimeAudio` listener pose if set by the bridge.
+/// - Resets `bridge` to its clean default state, preserving 0 leaks across all
+///   44 `MissionOwnedCounts`.
+pub fn release_gameplay_audio_bridge(
+    session: &mut MissionLoadSession,
+    bridge: &mut GameplayAudioBridge,
+) -> Result<(), String> {
+    let audio = session.audio();
+
+    // 1. Silence borrowed slots cleanly (never release externally-owned sounds).
+    for slot_opt in [
+        &mut bridge.engine_slot,
+        &mut bridge.skid_slot,
+        &mut bridge.horn_slot,
+        &mut bridge.gear_shift_slot,
+        &mut bridge.footstep_slot,
+    ] {
+        if let Some(bound) = slot_opt.take() {
+            if !bound.owned && audio.owns(bound.handle) {
+                let _ = audio.set_sound_playback(&bound.id, false, true);
+            }
+        }
+    }
+
+    // 2. Release every bridge-owned sound handle from `RuntimeAudio`.
+    let mut remaining_owned = Vec::new();
+    let mut first_error: Option<String> = None;
+    for id in bridge.owned_sounds.drain(..) {
+        let _ = audio.set_sound_playback(&id, false, false);
+        match audio.release_sound(&id) {
+            Ok(()) => {}
+            Err(error) => {
+                // Stale identity means another teardown already released it.
+                if !error.0.contains("stale sound identity") {
+                    if first_error.is_none() {
+                        first_error = Some(format!("release_gameplay_audio_bridge sound: {error}"));
+                    }
+                    remaining_owned.push(id);
+                }
+            }
+        }
+    }
+    bridge.owned_sounds = remaining_owned;
+
+    // 3. Clear listener pose if the bridge set it.
+    if bridge.listener_set {
+        audio
+            .clear_listener()
+            .map_err(|error| format!("release_gameplay_audio_bridge clear_listener: {error}"))?;
+        bridge.listener_set = false;
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+
+    *bridge = GameplayAudioBridge::default();
+    Ok(())
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mission_load_session::MissionOwnedCounts;
+    use crate::native_precision::Pc24PrecisionState;
+    use crate::native_transform::SMatrix;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn make_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * 2;
+        let mut out = Vec::with_capacity((riff_size + 8) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes()); // block align
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_sine_wav(sample_rate: u32, freq_hz: f32, duration_ms: u32) -> Vec<u8> {
+        let count = ((sample_rate as u64 * u64::from(duration_ms)) / 1000).max(64) as usize;
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = (i as f32) / (sample_rate as f32);
+            let s = ((TAU * freq_hz * t).sin() * 14_000.0) as i16;
+            samples.push(s);
+        }
+        make_pcm16_wav(sample_rate, &samples)
+    }
+
+    struct TempAudioFixture(PathBuf);
+
+    impl TempAudioFixture {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lhr-veh-audio-{tag}-{}-{}",
+                std::process::id(),
+                FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(path.join("Sounds")).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TempAudioFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_f32(buf: &mut [u8], offset: usize, val: f32) {
+        buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_i32(buf: &mut [u8], offset: usize, val: i32) {
+        buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    #[test]
+    fn accelerates_through_gears_1_2_3_with_rev_match_smoothing() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+        assert_eq!(state.gear, 0);
+
+        let mut seen_gears = Vec::new();
+        let mut shift_count = 0usize;
+        let mut max_speed = 0.0_f32;
+        let mut min_clutch = 1.0_f32;
+
+        // Full throttle for 16 seconds at 60 Hz.
+        for _ in 0..(16 * 60) {
+            let out = step_vehicle_drive(&mut state, &params, 1.0, 0.0, false, 0.0, 1.0 / 60.0);
+            if seen_gears.last().copied() != Some(out.gear) {
+                seen_gears.push(out.gear);
+            }
+            if out.just_shifted {
+                shift_count += 1;
+            }
+            max_speed = max_speed.max(out.speed_mps);
+            min_clutch = min_clutch.min(out.clutch_engagement);
+            assert!(out.rpm >= params.idle_rpm - 1.0);
+            assert!(out.rpm <= params.redline_rpm + 1.0);
+            assert!((0.0..=1.0).contains(&out.rpm_norm));
+        }
+
+        assert_eq!(seen_gears, vec![1, 2, 3]);
+        assert!(shift_count >= 3, "expected 0->1, 1->2, 2->3 shifts");
+        assert!(
+            min_clutch < 0.5,
+            "clutch should dip during upshift transition, got {min_clutch}"
+        );
+        assert!(
+            max_speed > 24.0 && max_speed <= params.max_forward_speed_mps + 0.01,
+            "expected realistic 1930s top speed, got {max_speed} m/s"
+        );
+    }
+
+    #[test]
+    fn reverse_gear_engages_and_returns_to_first_gear() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+
+        // Hold brake/reverse from neutral -> engages reverse (-1) and accelerates backward.
+        let mut last = VehicleDriveStepOutput::default();
+        for _ in 0..180 {
+            last = step_vehicle_drive(&mut state, &params, 0.0, 1.0, false, 0.0, 1.0 / 60.0);
+        }
+        assert_eq!(last.gear, -1);
+        assert!(
+            last.speed_mps < -4.0 && last.speed_mps >= -params.max_reverse_speed_mps - 0.01,
+            "expected reverse speed, got {}",
+            last.speed_mps
+        );
+
+        // Now press forward throttle -> brakes reverse speed down and shifts to gear 1.
+        for _ in 0..180 {
+            last = step_vehicle_drive(&mut state, &params, 1.0, 0.0, false, 0.0, 1.0 / 60.0);
+        }
+        assert!(last.gear >= 1, "expected forward gear, got {}", last.gear);
+        assert!(last.speed_mps > 3.0, "expected positive forward speed");
+    }
+
+    #[test]
+    fn braking_and_handbrake_deceleration_and_drift_yaw_boost() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state_brake = VehicleDriveState::new(&params);
+        state_brake.gear = 2;
+        state_brake.speed_mps = 18.0;
+        state_brake.rpm = 3400.0;
+
+        let mut state_handbrake = state_brake.clone();
+
+        // Compare braking vs handbrake + cornering over 0.5 seconds.
+        let mut max_skid_handbrake = 0.0_f32;
+        let rear_spin_before = state_handbrake.rear_wheel_spin_rad;
+        let front_spin_before = state_handbrake.wheel_spin_rad;
+
+        // First measure yaw rate with and without handbrake at the same speed & steer.
+        let mut state_normal_turn = state_brake.clone();
+        let mut state_hb_turn = state_brake.clone();
+        let mut normal_yaw = 0.0_f32;
+        let mut hb_yaw = 0.0_f32;
+        for _ in 0..10 {
+            // Keep speeds comparable for a pure yaw-boost check.
+            state_normal_turn.speed_mps = 14.0;
+            state_hb_turn.speed_mps = 14.0;
+            let n = step_vehicle_drive(
+                &mut state_normal_turn,
+                &params,
+                0.2,
+                0.0,
+                false,
+                1.0,
+                1.0 / 60.0,
+            );
+            let h =
+                step_vehicle_drive(&mut state_hb_turn, &params, 0.0, 0.0, true, 1.0, 1.0 / 60.0);
+            normal_yaw = n.yaw_rate_rad_s;
+            hb_yaw = h.yaw_rate_rad_s;
+        }
+        assert!(
+            hb_yaw > normal_yaw * 1.15,
+            "handbrake cornering should boost yaw rate: hb={hb_yaw} vs normal={normal_yaw}"
+        );
+
+        for _ in 0..30 {
+            step_vehicle_drive(&mut state_brake, &params, 0.0, 1.0, false, 0.0, 1.0 / 60.0);
+            let out_hb = step_vehicle_drive(
+                &mut state_handbrake,
+                &params,
+                0.0,
+                0.0,
+                true,
+                0.6,
+                1.0 / 60.0,
+            );
+            max_skid_handbrake = max_skid_handbrake.max(out_hb.skid_intensity);
+        }
+
+        assert!(
+            state_brake.speed_mps < 12.0,
+            "service brake must decelerate strongly, got {}",
+            state_brake.speed_mps
+        );
+        assert!(
+            state_handbrake.speed_mps < state_brake.speed_mps,
+            "handbrake must decelerate even faster than service brake"
+        );
+        assert!(
+            max_skid_handbrake > SKID_AUDIO_THRESHOLD,
+            "handbrake at speed should exceed skid audio threshold"
+        );
+        assert!(
+            (state_handbrake.rear_wheel_spin_rad - rear_spin_before).abs() < 1e-6,
+            "handbrake must lock rear wheel spin"
+        );
+        assert!(
+            (state_handbrake.wheel_spin_rad - front_spin_before).abs() > 0.1,
+            "front wheels should keep rolling during handbrake slide"
+        );
+    }
+
+    #[test]
+    fn suspension_squat_dive_and_roll_signs_and_bounds() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+
+        // 1. Hard acceleration -> squat (positive body_pitch_rad).
+        let mut max_squat = 0.0_f32;
+        for _ in 0..60 {
+            let out = step_vehicle_drive(&mut state, &params, 1.0, 0.0, false, 0.0, 1.0 / 60.0);
+            max_squat = max_squat.max(out.body_pitch_rad);
+            assert!(out.body_pitch_rad.abs() <= params.max_pitch_rad + 1e-5);
+        }
+        assert!(
+            max_squat > 0.01,
+            "accelerating must produce positive squat pitch, got {max_squat}"
+        );
+
+        // 2. Hard braking -> nose dive (negative body_pitch_rad).
+        state.speed_mps = 20.0;
+        let mut min_dive = 0.0_f32;
+        for _ in 0..45 {
+            let out = step_vehicle_drive(&mut state, &params, 0.0, 1.0, false, 0.0, 1.0 / 60.0);
+            min_dive = min_dive.min(out.body_pitch_rad);
+            assert!(out.body_pitch_rad.abs() <= params.max_pitch_rad + 1e-5);
+        }
+        assert!(
+            min_dive < -0.02,
+            "hard braking must produce negative nose-dive pitch, got {min_dive}"
+        );
+
+        // 3. Right turn -> positive roll (lean outward left); left turn -> negative roll.
+        state.speed_mps = 15.0;
+        state.body_roll_rad = 0.0;
+        state.body_roll_vel = 0.0;
+        let mut right_turn_roll = 0.0_f32;
+        for _ in 0..45 {
+            state.speed_mps = 15.0;
+            let out = step_vehicle_drive(&mut state, &params, 0.3, 0.0, false, 1.0, 1.0 / 60.0);
+            right_turn_roll = out.body_roll_rad;
+            assert!(out.body_roll_rad.abs() <= params.max_roll_rad + 1e-5);
+        }
+        assert!(
+            right_turn_roll > 0.02,
+            "right turn must lean outward left (+roll), got {right_turn_roll}"
+        );
+
+        let mut left_turn_roll = 0.0_f32;
+        for _ in 0..75 {
+            state.speed_mps = 15.0;
+            let out = step_vehicle_drive(&mut state, &params, 0.3, 0.0, false, -1.0, 1.0 / 60.0);
+            left_turn_roll = out.body_roll_rad;
+            assert!(out.body_roll_rad.abs() <= params.max_roll_rad + 1e-5);
+        }
+        assert!(
+            left_turn_roll < -0.02,
+            "left turn must lean outward right (-roll), got {left_turn_roll}"
+        );
+
+        // 4. At rest, suspension settles back toward 0.
+        state.speed_mps = 0.0;
+        state.gear = 0;
+        for _ in 0..180 {
+            step_vehicle_drive(&mut state, &params, 0.0, 0.0, false, 0.0, 1.0 / 60.0);
+        }
+        assert!(state.body_pitch_rad.abs() < 1e-3);
+        assert!(state.body_roll_rad.abs() < 1e-3);
+    }
+
+    #[test]
+    fn wheel_spin_rate_and_rotation_quaternion_axes() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+        state.gear = 2;
+        state.speed_mps = 10.0;
+        state.wheel_spin_rad = 0.0;
+
+        let dt = 0.05;
+        let out = step_vehicle_drive(&mut state, &params, 0.3, 0.0, false, 0.0, dt);
+        let expected_spin = (out.speed_mps * dt) / params.wheel_radius_m;
+        assert!(
+            (out.wheel_spin_rad - expected_spin).abs() < 1e-3,
+            "wheel spin rate mismatch: got {}, expected {}",
+            out.wheel_spin_rad,
+            expected_spin
+        );
+
+        // Pure steer right (+0.4 rad): forward (+Z row 2) points right (+X > 0), up stays +Y.
+        let mut mat_steer = SMatrix::identity();
+        mat_steer.set_rot3(wheel_local_rotation_quat(0.4, 0.0));
+        assert!(
+            mat_steer.elements[8] > 0.35,
+            "steered forward X should be positive"
+        );
+        assert!(
+            (mat_steer.elements[5] - 1.0).abs() < 1e-4,
+            "up Y should stay 1"
+        );
+
+        // Pure forward roll (+0.5 rad): top (+Y row 1) tilts forward (+Z > 0), axle stays +X.
+        let mut mat_spin = SMatrix::identity();
+        mat_spin.set_rot3(wheel_local_rotation_quat(0.0, 0.5));
+        assert!(
+            (mat_spin.elements[0] - 1.0).abs() < 1e-4,
+            "axle X should stay 1"
+        );
+        assert!(
+            mat_spin.elements[6] > 0.45,
+            "top of rolling wheel should move forward (+Z)"
+        );
+
+        // Combined steer + roll: wheel axle stays horizontal (row 0 Y == 0).
+        let mut mat_both = SMatrix::identity();
+        mat_both.set_rot3(wheel_local_rotation_quat(0.35, 1.2));
+        assert!(
+            mat_both.elements[1].abs() < 1e-4,
+            "steered+rolling axle must remain horizontal"
+        );
+    }
+
+    #[test]
+    fn extracts_valid_vehicle_owner_params_and_falls_back_on_garbage() {
+        let mut raw = vec![0xaa; 0x2000];
+        let mut owner = VehicleOwnerState::from_bytes(raw.clone());
+        let _ = owner.construct(0x1000_0000);
+        // Uninitialized floats filled with 0xaa should safely yield Bolt Taxi defaults.
+        let defaults = VehicleDriveParams::bolt_taxi_defaults();
+        let fallback = VehicleDriveParams::from_vehicle_owner(&owner);
+        assert_eq!(fallback.mass_kg, defaults.mass_kg);
+        assert_eq!(fallback.max_gear, defaults.max_gear);
+
+        // Populate authentic 4-gear coupe parameters in raw `C_Vehicle` offsets.
+        raw.fill(0);
+        write_f32(&mut raw, VEH_OFF_MASS, 1450.0);
+        write_f32(&mut raw, VEH_OFF_DRIVE_WHEEL_RADIUS, 0.39);
+        write_f32(&mut raw, VEH_OFF_FRONT_AXLE_POS + 8, 1.55);
+        write_f32(&mut raw, VEH_OFF_REAR_AXLE_POS + 8, -1.45);
+        write_f32(&mut raw, VEH_OFF_MIN_ROTATIONS, 15.0); // 900 RPM
+        write_f32(&mut raw, VEH_OFF_MAX_ROTATIONS, 90.0); // 5400 RPM
+        write_i32(&mut raw, VEH_OFF_NUM_GEARS, 4);
+        write_f32(&mut raw, VEH_OFF_REVERSE_GEAR_RATIO, 12.5);
+        write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 4, 11.8);
+        write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 8, 7.6);
+        write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 12, 5.2);
+        write_f32(&mut raw, VEH_OFF_GEAR_RATIOS + 16, 3.8);
+        write_f32(&mut raw, VEH_OFF_MAX_SPEED, 44.0);
+        write_f32(&mut raw, VEH_OFF_STEER_MAX_SLOW, 0.50);
+        write_f32(&mut raw, VEH_OFF_STEER_MAX_FAST, 0.18);
+
+        let extracted = VehicleDriveParams::from_vehicle_bytes(&raw);
+        assert!((extracted.mass_kg - 1450.0).abs() < 1e-3);
+        assert!((extracted.wheel_radius_m - 0.39).abs() < 1e-4);
+        assert!((extracted.wheelbase_m - 3.0).abs() < 1e-3);
+        assert!((extracted.idle_rpm - 900.0).abs() < 1e-2);
+        assert!((extracted.redline_rpm - 5400.0).abs() < 1e-2);
+        assert_eq!(extracted.max_gear, 4);
+        assert!((extracted.gear_ratio(4) - 3.8).abs() < 1e-3);
+        assert!((extracted.max_forward_speed_mps - 44.0).abs() < 1e-3);
+        assert!((extracted.steer_max_slow_rad - 0.50).abs() < 1e-4);
+        assert!((extracted.steer_max_fast_rad - 0.18).abs() < 1e-4);
+    }
+
+    #[test]
+    fn footstep_cadence_synchronizes_to_walk_and_sprint_distance() {
+        let mut bridge = GameplayAudioBridge::default();
+        let mut walk_steps = 0usize;
+        let mut feet = Vec::new();
+
+        // Walk 3.9 meters at 2.6 m/s (1.5 seconds -> 3.9 / 0.78 = 5 footsteps).
+        let dt = 1.0 / 60.0;
+        for _ in 0..90 {
+            let cue = bridge.evaluate_cues(&AudioCueInput {
+                dt_s: dt,
+                in_car: false,
+                on_foot_speed_mps: 2.6,
+                ..AudioCueInput::default()
+            });
+            if cue.footstep_triggered {
+                walk_steps += 1;
+                feet.push(cue.footstep_left_foot);
+                assert!(cue.footstep_gain > 0.3);
+                assert!((0.85..=1.25).contains(&cue.footstep_pitch));
+            }
+        }
+        assert!(
+            (4..=5).contains(&walk_steps),
+            "expected ~5 walk footsteps over 3.9m, got {walk_steps}"
+        );
+        // Verify strict left/right alternation.
+        for pair in feet.windows(2) {
+            assert_ne!(pair[0], pair[1], "footsteps must alternate left/right");
+        }
+
+        // Sprint at 5.2 m/s for 1.5 seconds (7.8 m / 1.12 m = ~7 footsteps, faster cadence than walk).
+        let mut sprint_steps = 0usize;
+        for _ in 0..90 {
+            let cue = bridge.evaluate_cues(&AudioCueInput {
+                dt_s: dt,
+                in_car: false,
+                on_foot_speed_mps: 5.2,
+                ..AudioCueInput::default()
+            });
+            if cue.footstep_triggered {
+                sprint_steps += 1;
+            }
+        }
+        assert!(
+            sprint_steps > walk_steps,
+            "sprinting cadence ({sprint_steps}) should exceed walking cadence ({walk_steps})"
+        );
+
+        // Standing still or driving produces zero footsteps.
+        let still = bridge.evaluate_cues(&AudioCueInput {
+            dt_s: dt,
+            in_car: false,
+            on_foot_speed_mps: 0.0,
+            ..AudioCueInput::default()
+        });
+        assert!(!still.footstep_triggered);
+        assert_eq!(still.footstep_phase, 0.0);
+    }
+
+    #[test]
+    fn audio_cues_modulate_engine_skid_horn_and_gear_shift() {
+        let mut bridge = GameplayAudioBridge::default();
+
+        // Idle vs redline full-load pitch and gain.
+        let mut idle_cue = AudioCueSnapshot::default();
+        for _ in 0..40 {
+            idle_cue = bridge.evaluate_cues(&AudioCueInput {
+                dt_s: 1.0 / 60.0,
+                in_car: true,
+                engine_running: true,
+                car_gear: 1,
+                car_rpm_norm: 0.0,
+                engine_load: 0.0,
+                ..AudioCueInput::default()
+            });
+        }
+        let mut high_cue = AudioCueSnapshot::default();
+        for _ in 0..40 {
+            high_cue = bridge.evaluate_cues(&AudioCueInput {
+                dt_s: 1.0 / 60.0,
+                in_car: true,
+                engine_running: true,
+                car_gear: 2,
+                car_rpm_norm: 0.92,
+                engine_load: 1.0,
+                skid_intensity: 0.85,
+                horn_pressed: true,
+                ..AudioCueInput::default()
+            });
+        }
+
+        assert!(idle_cue.engine_active);
+        assert!(high_cue.engine_active);
+        assert!(
+            high_cue.engine_pitch > idle_cue.engine_pitch + 0.8,
+            "redline pitch ({}) should be much higher than idle ({})",
+            high_cue.engine_pitch,
+            idle_cue.engine_pitch
+        );
+        assert!(high_cue.engine_gain > idle_cue.engine_gain + 0.3);
+        assert!(high_cue.skid_active && high_cue.skid_gain > 0.3);
+        assert!(high_cue.horn_active && high_cue.horn_gain > 0.5);
+
+        // Release horn -> horn_stopped edge fires.
+        let released = bridge.evaluate_cues(&AudioCueInput {
+            dt_s: 1.0 / 60.0,
+            in_car: true,
+            engine_running: true,
+            car_gear: 2,
+            horn_pressed: false,
+            ..AudioCueInput::default()
+        });
+        assert!(!released.horn_active);
+        assert!(released.horn_stopped);
+    }
+
+    #[test]
+    fn sync_gameplay_audio_and_clean_release_preserve_zero_mission_owned_counts() {
+        let fixture = TempAudioFixture::new("zero-leak");
+        fixture.write("Sounds/engine_loop.wav", &make_sine_wav(22_050, 110.0, 250));
+        fixture.write("Sounds/horn.wav", &make_sine_wav(22_050, 440.0, 200));
+        fixture.write("Sounds/footstep.wav", &make_sine_wav(22_050, 220.0, 120));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+
+        // Attach bridge-owned sounds from the installation.
+        assert!(bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Engine,
+                session.audio(),
+                &installation,
+                "Sounds/engine_loop.wav",
+            )
+            .unwrap());
+        assert!(bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Horn,
+                session.audio(),
+                &installation,
+                "Sounds/horn.wav",
+            )
+            .unwrap());
+        assert!(bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Footstep,
+                session.audio(),
+                &installation,
+                "Sounds/footstep.wav",
+            )
+            .unwrap());
+        // Missing optional file returns Ok(false) and leaks zero sounds.
+        assert!(!bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Skid,
+                session.audio(),
+                &installation,
+                "Sounds/does_not_exist.wav",
+            )
+            .unwrap());
+        assert_eq!(bridge.owned_sound_count(), 3);
+        assert_eq!(session.audio().live_sound_count().unwrap(), 3);
+
+        // Sync driving audio (engine + horn) and verify live PCM mixing produces output.
+        let report = sync_gameplay_audio(
+            &mut session,
+            &mut bridge,
+            &AudioCueInput {
+                dt_s: 0.05,
+                in_car: true,
+                engine_running: true,
+                car_speed_mps: 12.0,
+                car_gear: 2,
+                car_rpm_norm: 0.75,
+                engine_load: 0.85,
+                horn_pressed: true,
+                player_pos: [0.0, 0.0, 0.0],
+                camera_pos: [0.0, 2.0, -5.0],
+                camera_target: [0.0, 1.0, 0.0],
+                ..AudioCueInput::default()
+            },
+        )
+        .unwrap();
+        assert!(report.listener_updated);
+        assert!(report.engine_synced);
+        assert!(report.horn_synced);
+        assert!(session.audio().listener_present().unwrap());
+
+        let mut pcm = vec![0.0_f32; 512];
+        session.audio().mix_stereo(22_050, &mut pcm).unwrap();
+        let energy: f32 = pcm.iter().map(|s| s * s).sum();
+        assert!(
+            energy > 1e-4,
+            "expected audible mixed engine/horn PCM, got {energy}"
+        );
+
+        // Sync on-foot walking to trigger footstep audio.
+        let mut footstep_synced = false;
+        for _ in 0..30 {
+            let r = sync_gameplay_audio(
+                &mut session,
+                &mut bridge,
+                &AudioCueInput {
+                    dt_s: 1.0 / 30.0,
+                    in_car: false,
+                    on_foot_speed_mps: 2.6,
+                    player_pos: [1.0, 0.0, 2.0],
+                    camera_pos: [1.0, 1.8, -1.5],
+                    camera_target: [1.0, 1.4, 2.0],
+                    ..AudioCueInput::default()
+                },
+            )
+            .unwrap();
+            if r.footstep_synced {
+                footstep_synced = true;
+            }
+        }
+        assert!(
+            footstep_synced,
+            "expected on-foot footstep sound to trigger"
+        );
+
+        // Clean release must free all bridge-owned sounds and clear listener pose.
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert!(!bridge.has_slot(GameplayAudioSlot::Engine));
+
+        let counts = session.owned_counts().unwrap();
+        assert_eq!(counts.audio_sounds, 0);
+        assert_eq!(counts.audio_voices, 0);
+        assert_eq!(counts.audio_sources, 0);
+        assert!(!counts.audio_listener_pose);
+        assert_eq!(counts, MissionOwnedCounts::default());
+
+        // Terminal session disposal must succeed with zero leaks across all 44 counts.
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn borrowed_session_sounds_are_silenced_without_double_release() {
+        let fixture = TempAudioFixture::new("borrowed");
+        fixture.write("Sounds/motor_taxi.wav", &make_sine_wav(22_050, 95.0, 200));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+
+        // Pre-populate an externally-owned sound inside `session.audio()`.
+        let external_handle = 0x0042_0001;
+        session.audio().create_sound_at(external_handle).unwrap();
+        let external_id = session
+            .audio()
+            .sound_id_from_handle(external_handle)
+            .unwrap();
+        assert_eq!(
+            session
+                .audio()
+                .open_original_sound(external_handle, "Sounds/motor_taxi.wav", 0, &installation)
+                .unwrap(),
+            0
+        );
+        session
+            .audio()
+            .set_sound_kind(&external_id, SoundKind::Point)
+            .unwrap();
+        session
+            .audio()
+            .set_sound_range(&external_id, [4.0, 60.0, 0.3, 0.2])
+            .unwrap();
+
+        let mut bridge = GameplayAudioBridge::default();
+        let report = sync_gameplay_audio(
+            &mut session,
+            &mut bridge,
+            &AudioCueInput {
+                dt_s: 0.05,
+                in_car: true,
+                engine_running: true,
+                car_gear: 1,
+                car_rpm_norm: 0.6,
+                engine_load: 0.7,
+                ..AudioCueInput::default()
+            },
+        )
+        .unwrap();
+        assert!(report.engine_synced);
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert!(session
+            .audio()
+            .sound_is_playing(&external_id, PlaybackQuery::Logical)
+            .unwrap());
+
+        // Releasing the bridge silences the borrowed sound without releasing it.
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert!(session.audio().owns(external_handle));
+        assert!(!session
+            .audio()
+            .sound_is_playing(&external_id, PlaybackQuery::Logical)
+            .unwrap());
+
+        // External owner still cleanly releases its own sound, leaving 0 leaks.
+        session.audio().release_sound(&external_id).unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn downshifts_cleanly_while_coasting_and_chassis_pose_is_bounded() {
+        let params = VehicleDriveParams::bolt_taxi_defaults();
+        let mut state = VehicleDriveState::new(&params);
+        state.gear = 3;
+        state.target_gear = 3;
+        state.speed_mps = 22.0;
+        state.rpm = 3100.0;
+
+        // Coast and gently brake until stopped: must downshift 3 -> 2 -> 1.
+        let mut seen = vec![state.gear];
+        for _ in 0..(8 * 60) {
+            let out = step_vehicle_drive(&mut state, &params, 0.0, 0.25, false, 0.0, 1.0 / 60.0);
+            if seen.last().copied() != Some(out.gear) {
+                seen.push(out.gear);
+            }
+            if out.speed_mps <= 0.5 && out.gear == 1 {
+                break;
+            }
+        }
+        assert!(
+            seen.contains(&3) && seen.contains(&2) && seen.contains(&1),
+            "expected clean 3->2->1 downshift sequence, got {seen:?}"
+        );
+
+        let (dir, roll) = chassis_direction_and_roll(0.0, 0.1, 0.08, -0.10);
+        assert!(dir[1] > 0.12 && dir[2] > 0.9);
+        assert!((roll - (-0.10)).abs() < 1e-5);
+    }
+}

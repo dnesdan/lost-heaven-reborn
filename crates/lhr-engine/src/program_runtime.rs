@@ -67,10 +67,10 @@ use crate::program_entity_parameters::{
     supports_entity_opcode, EntityParameter, EntityParameterError, EntityParameterSlot,
 };
 use crate::program_parameters::{
-    ascii_integer_prefix, ScalarDecodeError, ScalarParameter, ScalarParameterBackend,
-    ScalarParameterSlot,
+    ascii_float_prefix, ascii_integer_prefix, ScalarDecodeError, ScalarParameter,
+    ScalarParameterBackend, ScalarParameterSlot,
 };
-use crate::program_parser::ParserLocale;
+use crate::program_parser::{c_length, extrude_params, extrude_string, ParserLocale};
 use crate::script_scheduler::{
     run_scheduler, ActorReferenceId, DispatchBudget, FrameReferenceId, InstructionView,
     SchedulerBackend,
@@ -477,6 +477,161 @@ impl RuntimeFields {
         }
     }
 }
+/// Decoded parameter payloads for base opcodes whose original `DecodeParams`
+/// arms have exact typed layouts (mafia-re `fe7e746`
+/// `game/mission/C_program.cpp`):
+/// - `STREAM_CREATE` (181): `S_name_params { int reg; char name[64]; }` (:1082-1097)
+/// - `SOUNDFADE` (36) / `STREAM_FADEVOL` (187): `S_fade_params { int value1, value2; float value3, value4; }` (:1372-1383)
+/// - `COMPAREOWNERWITHEX` (101): `S_compareowner_params { int value1, value2; char name1[16], name2[16]; }` (:1581-1592)
+/// - `POLICEMANAGER_ON` (135): `int[2]` with 0..=2 args defaulting to `(TEXT_ARRESTED=980000, 0)` (:788-803)
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtendedParameter {
+    StreamCreate {
+        register: i32,
+        name: [u8; 64],
+        name_len: u8,
+    },
+    Fade {
+        value1: i32,
+        value2: i32,
+        value3: f32,
+        value4: f32,
+    },
+    CompareOwner {
+        value1: i32,
+        value2: i32,
+        name1: Box<[u8]>,
+        name2: Box<[u8]>,
+    },
+    PoliceManagerOn {
+        arrest_text: i32,
+        unknown2: i32,
+    },
+}
+
+fn supports_extended_opcode(opcode: u32) -> bool {
+    matches!(opcode, 36 | 101 | 135 | 181 | 187)
+}
+
+fn decode_extended_parameter(
+    opcode: u32,
+    source: &mut [u8],
+) -> Result<Option<ExtendedParameter>, RuntimeError> {
+    let params =
+        extrude_params(source).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+    match opcode {
+        181 => {
+            if params.count != 2 {
+                return Ok(None);
+            }
+            let first = params.offsets[0].expect("first token");
+            let first_len = c_length(&source[first..])
+                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+            let register = ascii_integer_prefix(&source[first..first + first_len])
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let second = params.offsets[1].expect("second token");
+            let Some(range) = extrude_string(&mut source[second..])
+                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
+            else {
+                return Ok(None);
+            };
+            if range.len() >= 64 {
+                return Err(RuntimeError::Parameter(format!(
+                    "stream_create name length {} exceeds 63 bytes",
+                    range.len()
+                )));
+            }
+            let mut name = [0u8; 64];
+            name[..range.len()].copy_from_slice(&source[second + range.start..second + range.end]);
+            Ok(Some(ExtendedParameter::StreamCreate {
+                register,
+                name,
+                name_len: range.len() as u8,
+            }))
+        }
+        36 | 187 => {
+            if params.count != 4 {
+                return Ok(None);
+            }
+            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
+                let off = params.offsets[idx].expect("counted token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                Ok(&source[off..off + len])
+            };
+            let value1 = ascii_integer_prefix(tok(0)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let value2 = ascii_integer_prefix(tok(1)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let value3 = ascii_float_prefix(tok(2)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let value4 = ascii_float_prefix(tok(3)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            Ok(Some(ExtendedParameter::Fade {
+                value1,
+                value2,
+                value3,
+                value4,
+            }))
+        }
+        101 => {
+            if params.count != 4 {
+                return Ok(None);
+            }
+            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
+                let off = params.offsets[idx].expect("counted token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                Ok(&source[off..off + len])
+            };
+            let label1 = tok(2)?;
+            let label2 = tok(3)?;
+            if label1.len() > 15 || label2.len() > 15 {
+                return Ok(None);
+            }
+            let value1 = ascii_integer_prefix(tok(0)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let value2 = ascii_integer_prefix(tok(1)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            Ok(Some(ExtendedParameter::CompareOwner {
+                value1,
+                value2,
+                name1: label1.into(),
+                name2: label2.into(),
+            }))
+        }
+        135 => {
+            // C_program.cpp:788-803: num in 0..=2, defaults (TEXT_ARRESTED=980000, 0).
+            if params.count > 2 {
+                return Ok(None);
+            }
+            let arrest_text = if params.count > 0 {
+                let off = params.offsets[0].expect("first token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                ascii_integer_prefix(&source[off..off + len])
+                    .map_err(|error| RuntimeError::Parameter(error.to_string()))?
+            } else {
+                980_000
+            };
+            let unknown2 = if params.count > 1 {
+                let off = params.offsets[1].expect("second token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                ascii_integer_prefix(&source[off..off + len])
+                    .map_err(|error| RuntimeError::Parameter(error.to_string()))?
+            } else {
+                0
+            };
+            Ok(Some(ExtendedParameter::PoliceManagerOn {
+                arrest_text,
+                unknown2,
+            }))
+        }
+        _ => Err(RuntimeError::UnsupportedParameters(opcode)),
+    }
+}
+
 /// The payload is owned once by its instruction, including a pending compile.
 /// A named payload cannot also masquerade as a scalar allocation.
 #[derive(Debug)]
@@ -499,205 +654,62 @@ pub enum InstructionParameter {
     ActState(ActStateParameterSlot),
     Block(BlockParameterSlot),
     IfFlt(IfFltParameterSlot),
+    Extended(Option<ExtendedParameter>),
 }
 impl InstructionParameter {
     /// Scalar-only accessor retained for existing runtime diagnostics.
     pub fn parameter(&self) -> Option<&ScalarParameter> {
         match self {
             Self::Scalar(slot) => slot.parameter(),
-            Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn name_parameter(&self) -> Option<&NameParameter> {
         match self {
-            Self::Scalar(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
             Self::Name(slot) => slot.parameter(),
+            _ => None,
         }
     }
     pub fn pair_parameter(&self) -> Option<&PairParameter> {
         match self {
             Self::Pair(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn flow_parameter(&self) -> Option<&FlowParameter> {
         match self {
             Self::Flow(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn entity_parameter(&self) -> Option<&EntityParameter> {
         match self {
             Self::Entity(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn event_parameter(&self) -> Option<&EventParameter> {
         match self {
             Self::Event(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn set_event_parameter(&self) -> Option<&SetEventParameter> {
         match self {
             Self::SetEvent(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn detector_signal_parameter(&self) -> Option<&DetectorSignalParameter> {
         match self {
             Self::DetectorSignal(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn getactorsdist_parameter(&self) -> Option<&GetActorsDistParameter> {
         match self {
             Self::GetActorsDist(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn human_property_parameter(&self) -> Option<&HumanPropertyParameter> {
@@ -709,199 +721,61 @@ impl InstructionParameter {
     pub fn human_talk_parameter(&self) -> Option<&HumanTalkParameter> {
         match self {
             Self::HumanTalk(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn human_talk_parameter_mut(&mut self) -> Option<&mut HumanTalkParameter> {
         match self {
             Self::HumanTalk(slot) => slot.parameter_mut(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn end_of_mission_parameter(&self) -> Option<&EndOfMissionParameter> {
         match self {
             Self::EndOfMission(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn change_mission_parameter(&self) -> Option<&ChangeMissionParameter> {
         match self {
             Self::ChangeMission(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn remaining_parameter(&self) -> Option<&RemainingParameter> {
         match self {
             Self::Remaining(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Quad(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn quad_parameter(&self) -> Option<&QuadParameter> {
         match self {
             Self::Quad(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::ActState(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::IfFlt(_) => None,
+            _ => None,
         }
     }
     pub fn act_state_parameter(&self) -> Option<&ActStateParameter> {
         match self {
             Self::ActState(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Block(_)
-            | Self::IfFlt(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::Quad(_) => None,
+            _ => None,
         }
     }
     pub fn block_parameter(&self) -> Option<&BlockParameter> {
         match self {
             Self::Block(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::IfFlt(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::ActState(_) => None,
+            _ => None,
         }
     }
     pub fn ifflt_parameter(&self) -> Option<&IfFltParameter> {
         match self {
             Self::IfFlt(slot) => slot.parameter(),
-            Self::Scalar(_)
-            | Self::Name(_)
-            | Self::Pair(_)
-            | Self::Flow(_)
-            | Self::Entity(_)
-            | Self::Event(_)
-            | Self::SetEvent(_)
-            | Self::HumanTalk(_)
-            | Self::EndOfMission(_)
-            | Self::ChangeMission(_)
-            | Self::Remaining(_)
-            | Self::Quad(_)
-            | Self::Block(_)
-            | Self::DetectorSignal(_)
-            | Self::GetActorsDist(_)
-            | Self::HumanProperty(_)
-            | Self::ActState(_) => None,
+            _ => None,
+        }
+    }
+    pub fn extended_parameter(&self) -> Option<&ExtendedParameter> {
+        match self {
+            Self::Extended(param) => param.as_ref(),
+            _ => None,
         }
     }
 }
@@ -1084,6 +958,55 @@ pub enum RuntimeEffect {
     /// silently through the backend (native null guard); a live show
     /// needs the stream-audio application and stays deferred.
     PlayStream(i32),
+    /// Script autosave request (`AUTOSAVEGAME` 129 / `AUTOSAVEGAMEFULL` 130):
+    /// matches `mafiaLoadSave.SaveGameFromScript(p[0], full, p[1] != 0)`
+    /// (mafia-re fe7e746 game/mission/C_program.cpp:4953-4964; GAME 0x6072f0).
+    AutoSaveGame {
+        slot: u32,
+        full: bool,
+        message: bool,
+    },
+    /// Stream create & open request (`STREAM_CREATE` 181): matches
+    /// `show = CreateIShow(0); float_regs[reg] = (float)show; OpenIShow(name, show)`
+    /// (mafia-re fe7e746 game/mission/C_program.cpp:5475-5485; GAME 0x5b5e90/0x5b6110).
+    CreateStream {
+        register: usize,
+        name: [u8; 64],
+        name_len: u8,
+    },
+    /// Stream pause (`STREAM_PAUSE` 184, `C_program.cpp:5502-5512`).
+    PauseStream(i32),
+    /// Stream stop & rewind (`STREAM_STOP` 185, `C_program.cpp:5513-5526`).
+    StopStream(i32),
+    /// Stream destroy (`STREAM_DESTROY` 186, `C_program.cpp:5527-5533`; GAME 0x5b62c0).
+    DestroyStream(i32),
+    /// Stream volume fade (`STREAM_FADEVOL` 187, `C_program.cpp:5560-5566`; GAME 0x5b6710).
+    FadeStream {
+        handle: i32,
+        from_bits: u32,
+        to_bits: u32,
+        time_ms: i32,
+    },
+    /// Stream loop switch (`STREAM_SETLOOP` 188, `C_program.cpp:5567-5573`; GAME 0x5b6580).
+    LoopStream {
+        handle: i32,
+        looping: bool,
+    },
+    /// Police manager activation (`POLICEMANAGER_ON` 135, `C_program.cpp:5053-5058`;
+    /// `C_shvestky::SetActive(true, arrest_text, unknown2)`, GAME 0x49b860).
+    PoliceManagerOn {
+        arrest_text: u32,
+        unknown2: bool,
+    },
+    /// Timer off (`TIMEROFF` 51, `C_program.cpp:3729-3731`:
+    /// `mafiaIndicators.RemoveFlags(INDF_TIMER)`).
+    TimerOff,
+    /// Clear differences (`CLEARDIFFERENCES` 69, `C_program.cpp:3967-3969`:
+    /// `act_mission->GetGame()->SetClearDiffData()`).
+    ClearDifferences,
+    /// City music pause toggle (`CITYMUSIC_OFF` 318 -> `true`,
+    /// `CITYMUSIC_ON` 319 -> `false`; `C_program.cpp:7046-7051`, GAME 0x5ae300).
+    CityMusicPaused(bool),
 }
 /// Required external allocation boundary, borrowing actual fields at the call.
 /// The runtime itself owns actual Rust allocations and performs release only
@@ -2025,6 +1948,8 @@ impl<B: RuntimeBackend> CompileBackend for Compiler<'_, B> {
                 Some(InstructionParameter::ChangeMission(
                     ChangeMissionParameterSlot::default(),
                 ))
+            } else if supports_extended_opcode(opcode) {
+                Some(InstructionParameter::Extended(None))
             } else if supports_remaining_opcode(opcode) {
                 Some(InstructionParameter::Remaining(
                     RemainingParameterSlot::default(),
@@ -2202,6 +2127,10 @@ impl<B: RuntimeBackend> CompileBackend for Compiler<'_, B> {
                     };
                     slot.decode(opcode, parameters, &mut boundary)
                         .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
+                }
+                InstructionParameter::Extended(slot) => {
+                    *slot = decode_extended_parameter(opcode, parameters)?;
+                    slot.is_some()
                 }
             };
             if !accepted {
@@ -2956,10 +2885,10 @@ impl CProgram {
                         RuntimeEffect::ReleaseIfFlt(opcode),
                         slot.parameter(),
                     ),
-                    // Entity payloads are pure host word copies: decode runs
-                    // no backend allocation boundary, so disposal is host
-                    // cleanup only, unlike the backend-allocated families.
-                    InstructionParameter::Entity(_) => Ok(()),
+                    // Entity and Extended payloads are pure host word copies:
+                    // decode runs no backend allocation boundary, so disposal
+                    // is host cleanup only, unlike the backend-allocated families.
+                    InstructionParameter::Entity(_) | InstructionParameter::Extended(_) => Ok(()),
                 };
                 if let Err(error) = result {
                     runtime.stage = RuntimeStage::DisposalInterrupted;
@@ -4708,15 +4637,246 @@ impl<B: RuntimeBackend> Process<'_, B> {
                 }
                 self.effect(state, RuntimeEffect::PoliceManagerAdd)?;
             }
-            36 | 45 | 68 | 101 | 106 | 129 | 135 | 181 | 187 => {
+            129 | 130 => {
+                // AUTOSAVEGAME (129) / AUTOSAVEGAMEFULL (130) (mafia-re
+                // fe7e746 game/mission/C_program.cpp:4953-4964):
+                // mafiaLoadSave.SaveGameFromScript(p[0], opcode == 130, p[1] != 0).
+                let values = self.current_remaining_words(state)?;
+                let (slot, message) = (
+                    values
+                        .first()
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain(
+                            "current autosavegame slot unavailable",
+                        ))?,
+                    values
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .ok_or(RuntimeError::Domain(
+                            "current autosavegame message unavailable",
+                        ))?,
+                );
+                self.effect(
+                    state,
+                    RuntimeEffect::AutoSaveGame {
+                        slot: slot as u32,
+                        full: opcode == 130,
+                        message: message != 0,
+                    },
+                )?;
+            }
+            101 => {
+                // COMPAREOWNERWITHEX (mafia-re fe7e746
+                // game/mission/C_program.cpp:4418-4437): compares human's live
+                // car (`GetCar`) against `actor_regs[value2]` (including empty
+                // slot == None) and jumps to `name1` if equal, `name2` if not.
+                // Out-of-range registers, missing actor1, or non-human actor1
+                // fall through (`NextCommand(NULL)`).
+                let Some(ExtendedParameter::CompareOwner {
+                    value1,
+                    value2,
+                    name1,
+                    name2,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current compareownerwithex parameter unavailable",
+                    ));
+                };
+                let (v1, v2) = (*value1, *value2);
+                let num = *self.actor_count as i32;
+                let mut target_label: Option<&[u8]> = None;
+                if v1 >= 0 && v1 < num && v2 >= 0 && v2 < num {
+                    if let Some(actor1) = self.actor_register(v1) {
+                        if let Some(car) = self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor1)
+                            .map_err(RuntimeError::Lookup)?
+                        {
+                            let actor2 = self.actor_register(v2);
+                            target_label = Some(if car == actor2 {
+                                name1.as_ref()
+                            } else {
+                                name2.as_ref()
+                            });
+                        }
+                    }
+                }
+                if let Some(label) = target_label {
+                    if let Some(target) = self.jump_to_label(label) {
+                        advance = Advance::Jump(target);
+                    }
+                }
+            }
+            135 => {
+                // POLICEMANAGER_ON (mafia-re fe7e746
+                // game/mission/C_program.cpp:5053-5058):
+                // act_mission->GetGame()->GetShvestky()->SetActive(true, p[0], p[1] != 0).
+                let Some(&ExtendedParameter::PoliceManagerOn {
+                    arrest_text,
+                    unknown2,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current policemanager_on parameter unavailable",
+                    ));
+                };
+                self.effect(
+                    state,
+                    RuntimeEffect::PoliceManagerOn {
+                        arrest_text: arrest_text as u32,
+                        unknown2: unknown2 != 0,
+                    },
+                )?;
+            }
+            181 => {
+                // STREAM_CREATE (mafia-re fe7e746
+                // game/mission/C_program.cpp:5475-5485):
+                // if (reg >= 0 && reg < num_float_regs) {
+                //   show = CreateIShow(0); float_regs[reg] = (float)show;
+                //   OpenIShow(name, show);
+                // }
+                let Some(&ExtendedParameter::StreamCreate {
+                    register,
+                    name,
+                    name_len,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current stream_create parameter unavailable",
+                    ));
+                };
+                if register >= 0 && (*self.float_count as i32) > register {
+                    self.effect(
+                        state,
+                        RuntimeEffect::CreateStream {
+                            register: register as usize,
+                            name,
+                            name_len,
+                        },
+                    )?;
+                }
+            }
+            184..=186 => {
+                // STREAM_PAUSE (184) / STREAM_STOP (185) / STREAM_DESTROY (186)
+                // (mafia-re fe7e746 game/mission/C_program.cpp:5502-5533).
+                let register = self.value_at(state)?;
+                if register >= 0 && (*self.float_count as i32) > register {
+                    let handle = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(register as usize).copied())
+                        .unwrap_or(0.0) as i32;
+                    let effect = match opcode {
+                        184 => RuntimeEffect::PauseStream(handle),
+                        185 => RuntimeEffect::StopStream(handle),
+                        _ => RuntimeEffect::DestroyStream(handle),
+                    };
+                    self.effect(state, effect)?;
+                }
+            }
+            187 => {
+                // STREAM_FADEVOL (mafia-re fe7e746
+                // game/mission/C_program.cpp:5560-5566):
+                // if (num_float_regs > f->value1 && f->value1 >= 0)
+                //   IShowFade((int)float_regs[f->value1], f->value3, f->value4, f->value2);
+                let Some(&ExtendedParameter::Fade {
+                    value1,
+                    value2,
+                    value3,
+                    value4,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current stream_fadevol parameter unavailable",
+                    ));
+                };
+                if value1 >= 0 && (*self.float_count as i32) > value1 {
+                    let handle = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(value1 as usize).copied())
+                        .unwrap_or(0.0) as i32;
+                    self.effect(
+                        state,
+                        RuntimeEffect::FadeStream {
+                            handle,
+                            from_bits: value3.to_bits(),
+                            to_bits: value4.to_bits(),
+                            time_ms: value2,
+                        },
+                    )?;
+                }
+            }
+            188 => {
+                // STREAM_SETLOOP (mafia-re fe7e746
+                // game/mission/C_program.cpp:5567-5573):
+                // if (num_float_regs > p[0] && p[0] >= 0)
+                //   IShowLoop((int)float_regs[p[0]], p[1] != 0);
+                let [register, looping] = self.pair_ints(state)?;
+                if register >= 0 && (*self.float_count as i32) > register {
+                    let handle = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(register as usize).copied())
+                        .unwrap_or(0.0) as i32;
+                    self.effect(
+                        state,
+                        RuntimeEffect::LoopStream {
+                            handle,
+                            looping: looping != 0,
+                        },
+                    )?;
+                }
+            }
+            51 => {
+                // TIMEROFF (mafia-re fe7e746 game/mission/C_program.cpp:3729-3731):
+                // mafiaIndicators.RemoveFlags(INDF_TIMER).
+                self.effect(state, RuntimeEffect::TimerOff)?;
+            }
+            69 => {
+                // CLEARDIFFERENCES (mafia-re fe7e746
+                // game/mission/C_program.cpp:3967-3969):
+                // act_mission->GetGame()->SetClearDiffData().
+                self.effect(state, RuntimeEffect::ClearDifferences)?;
+            }
+            318 | 319 => {
+                // CITYMUSIC_OFF (318) / CITYMUSIC_ON (319) (mafia-re fe7e746
+                // game/mission/C_program.cpp:7046-7051):
+                // act_mission->GetGame()->CityMusicPaused(opcode == 318).
+                self.effect(state, RuntimeEffect::CityMusicPaused(opcode == 318))?;
+            }
+            36 | 45 | 68 | 106 => {
                 // Remaining MISE01 commands: soundfade (36), recloadfull (45),
-                // loaddifferences (68), compareownerwithex (101),
-                // human_force_settocar (106),
-                // autosavegame (129), policemanager_on (135),
-                // stream_create (181), stream_fadevol (187).
-                // Their parameters decode, but their owners (car, player,
-                // police, streams) are not reconstructed, so execution stops
-                // here instead of advancing as a no-op success.
+                // loaddifferences (68), human_force_settocar (106).
+                // Their parameters decode, but their owners (sound fade,
+                // cutscene replay, diff loader, car boarding) are not
+                // reconstructed, so execution stops here instead of advancing
+                // as a no-op success.
                 return Err(RuntimeError::UnsupportedCommand(opcode));
             }
             57 => {

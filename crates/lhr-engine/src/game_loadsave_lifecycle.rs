@@ -2023,6 +2023,187 @@ pub fn save_game_new_game(progress: &mut LoadSaveProgress, freeride: &mut Freeri
     freeride.active = false;
 }
 
+/// `SAVEGAME_MAGIC` (`'SavG'`, mafia-re `fe7e746` `game/ui/g_loadsave.h:121`).
+pub const SAVEGAME_MAGIC: u32 = u32::from_be_bytes(*b"SavG");
+/// `SAVEGAME_HEAD_MAGIC` (`'GvaS'`, `game/ui/g_loadsave.h:122`).
+pub const SAVEGAME_HEAD_MAGIC: u32 = u32::from_be_bytes(*b"GvaS");
+/// `SAVEGAME_VERSION` (`0x10`, `game/ui/g_loadsave.h:125`).
+pub const SAVEGAME_VERSION: u32 = 0x10;
+/// `SAVEGAME_NEW` (`100000`, `game/ui/g_loadsave.h:128`): numbers at or above
+/// this take the lowest unused save slot starting from 1.
+pub const SAVEGAME_NEW: u32 = 100_000;
+/// `TEXT_SAVEGAME_NAMES` (`5000`, `game/ui/g_loadsave.h:132`).
+pub const TEXT_SAVEGAME_NAMES: u32 = 5000;
+/// `TEXT_GAME_SAVED` (`0x89b`, `game/ui/g_loadsave.h:135`): console message id
+/// passed by `SaveGameFromScript` when `message` is true.
+pub const TEXT_GAME_SAVED: u32 = 0x89b;
+
+/// `G_SaveGame_FileHead` (0x18 bytes; mafia-re `fe7e746`
+/// `game/ui/g_loadsave.h:142-151`): the first record of a saved-game file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveGameFileHead {
+    /// +0x0: `SAVEGAME_HEAD_MAGIC` once `SaveGameSave` populates it.
+    pub magic: u32,
+    /// +0x4: `SAVEGAME_VERSION` once `SaveGameSave` populates it.
+    pub version: u32,
+    /// +0x8: save file number.
+    pub number: u32,
+    /// +0xc: zeroed by `SaveGameCreate`, never written elsewhere.
+    pub unknown_c: [u8; 8],
+    /// +0x14: `G_LoadSaveClass::mission_name_id` when saved.
+    pub mission_name_id: u32,
+}
+
+/// FUNCTION: GAME RVA 0x2072e0, VA 0x6072e0 (mafia-re `fe7e746`
+/// `game/ui/g_loadsave.cpp:887-890`, `G_LoadSaveClass::GetScreenShotIdx`):
+/// identity mapping on PC.
+pub const fn get_screenshot_idx(index: u32) -> u32 {
+    index
+}
+
+/// Host persistence and HUD console boundary for
+/// `G_LoadSaveClass::SaveGameFromScript` (GAME VA `0x6072f0`).
+pub trait SaveGameFromScriptBackend {
+    /// `G_LoadSaveClass::SaveGameSave(bool full)` (GAME VA `0x606ea0`):
+    /// populates `head.magic`/`version`/`mission_name_id` and persists or
+    /// stages the save payload.
+    fn save_game_save(&mut self, head: &mut SaveGameFileHead, mission_name_id: u32, full: bool);
+    /// `G_LoadSaveClass::ProfileSave()` (GAME VA `0x6059f0`).
+    fn profile_save(&mut self);
+    /// `G_IndicatorsClass::ConsoleAddTextByID(uint id, uint color)` (GAME VA
+    /// `0x5f9de0`), called with `(TEXT_GAME_SAVED, 0xffffff)` when `message`
+    /// is non-zero.
+    fn console_add_text_by_id(&mut self, text_id: u32, color: u32);
+}
+
+/// One script-initiated autosave staged through `SaveGameFromScript`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedAutoSave {
+    pub head: SaveGameFileHead,
+    pub full: bool,
+}
+
+/// Host staging log for `SaveGameFromScript` when disk `G_Stream` and HUD
+/// text-database console output are not attached. Records each call in exact
+/// native order without writing to the filesystem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedAutoSaveLog {
+    pub saves: Vec<StagedAutoSave>,
+    pub profile_saves: u32,
+    pub console_messages: Vec<(u32, u32)>,
+}
+
+impl SaveGameFromScriptBackend for StagedAutoSaveLog {
+    fn save_game_save(&mut self, head: &mut SaveGameFileHead, mission_name_id: u32, full: bool) {
+        head.magic = SAVEGAME_HEAD_MAGIC;
+        head.version = SAVEGAME_VERSION;
+        head.mission_name_id = mission_name_id;
+        self.saves.push(StagedAutoSave { head: *head, full });
+    }
+
+    fn profile_save(&mut self) {
+        self.profile_saves = self.profile_saves.wrapping_add(1);
+    }
+
+    fn console_add_text_by_id(&mut self, text_id: u32, color: u32) {
+        self.console_messages.push((text_id, color));
+    }
+}
+
+/// The `mafiaLoadSave` save-slot and autosave state (`skip_save`,
+/// `mission_name_id`, `savegame`, `savegames`; mafia-re `fe7e746`
+/// `game/ui/g_loadsave.h`). Kept separate from [`LoadSaveProgress`] so
+/// existing progress-struct literal fixtures remain compatible.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveGameSlotState {
+    /// Set by `SaveGameLoad` so the first script `AUTOSAVEGAME` after loading
+    /// a save skips writing and clears the flag.
+    pub skip_save: bool,
+    /// `mission_name_id`: text database id of the last script save's name.
+    pub mission_name_id: u32,
+    /// Active selected `G_SaveGame_FileHead` (`savegame`).
+    pub savegame: SaveGameFileHead,
+    /// Enumerated / created save heads (`savegames`).
+    pub savegames: Vec<SaveGameFileHead>,
+}
+
+impl SaveGameSlotState {
+    /// FUNCTION: GAME RVA 0x205e10, VA 0x605e10 (mafia-re `fe7e746`
+    /// `game/ui/g_loadsave.cpp:415-418`, `G_LoadSaveClass::SaveGameEnumRelease`):
+    /// clears `savegames`.
+    pub fn save_game_enum_release(&mut self) {
+        self.savegames.clear();
+    }
+
+    /// FUNCTION: GAME RVA 0x205e40, VA 0x605e40 (mafia-re `fe7e746`
+    /// `game/ui/g_loadsave.cpp:422-426`, `G_LoadSaveClass::SaveGameSelect`):
+    /// copies `savegames[index]` into `savegame` when `index` is in range.
+    pub fn save_game_select(&mut self, index: usize) {
+        if let Some(&head) = self.savegames.get(index) {
+            self.savegame = head;
+        }
+    }
+
+    /// FUNCTION: GAME RVA 0x205e90, VA 0x605e90 (mafia-re `fe7e746`
+    /// `game/ui/g_loadsave.cpp:430-467`, `G_LoadSaveClass::SaveGameCreate`):
+    /// selects an existing entry with `number` (when `number < SAVEGAME_NEW`)
+    /// or appends and selects a new zeroed head; for `number >= SAVEGAME_NEW`
+    /// assigns the lowest unused slot number starting from 1.
+    pub fn save_game_create(&mut self, number: u32) {
+        let mut head = SaveGameFileHead::default();
+        if number < SAVEGAME_NEW {
+            head.number = number;
+            if let Some(pos) = self
+                .savegames
+                .iter()
+                .position(|entry| entry.number == number)
+            {
+                self.save_game_select(pos);
+            } else {
+                self.savegames.push(head);
+                self.save_game_select(self.savegames.len() - 1);
+            }
+        } else {
+            let mut n: u32 = 1;
+            while self.savegames.iter().any(|entry| entry.number == n) {
+                n = n.wrapping_add(1);
+            }
+            head.number = n;
+            self.savegames.push(head);
+            self.save_game_select(self.savegames.len() - 1);
+        }
+    }
+
+    /// FUNCTION: GAME RVA 0x2072f0, VA 0x6072f0 (mafia-re `fe7e746`
+    /// `game/ui/g_loadsave.cpp:896-910`, `G_LoadSaveClass::SaveGameFromScript`):
+    /// if `skip_save` is set, clears it and returns `false` without saving;
+    /// otherwise records `mission_name_id = slot`, calls
+    /// `SaveGameCreate(slot.wrapping_sub(TEXT_SAVEGAME_NAMES))`,
+    /// `SaveGameSave(full)`, `SaveGameEnumRelease()`, `ProfileSave()`, and
+    /// `ConsoleAddTextByID(TEXT_GAME_SAVED, 0xffffff)` when `message` is true.
+    pub fn save_game_from_script<B: SaveGameFromScriptBackend>(
+        &mut self,
+        slot: u32,
+        full: bool,
+        message: bool,
+        backend: &mut B,
+    ) -> bool {
+        if self.skip_save {
+            self.skip_save = false;
+            return false;
+        }
+        self.mission_name_id = slot;
+        self.save_game_create(slot.wrapping_sub(TEXT_SAVEGAME_NAMES));
+        backend.save_game_save(&mut self.savegame, self.mission_name_id, full);
+        self.save_game_enum_release();
+        backend.profile_save();
+        if message {
+            backend.console_add_text_by_id(TEXT_GAME_SAVED, 0x00ff_ffff);
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod loadsave_gates_tests {
     use super::*;
@@ -3383,5 +3564,76 @@ mod loadsave_gates_tests {
             progress.get_speech_volume().to_bits(),
             expected_default.to_bits()
         );
+    }
+
+    #[test]
+    fn get_screenshot_idx_rva_2072e0_returns_identity() {
+        assert_eq!(get_screenshot_idx(0), 0);
+        assert_eq!(get_screenshot_idx(42), 42);
+        assert_eq!(get_screenshot_idx(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn save_game_create_select_and_release_rva_205e10_205e40_205e90() {
+        let mut state = SaveGameSlotState::default();
+        // Number < SAVEGAME_NEW creates and selects slot 7.
+        state.save_game_create(7);
+        assert_eq!(state.savegames.len(), 1);
+        assert_eq!(state.savegame.number, 7);
+        // Existing number < SAVEGAME_NEW selects without appending.
+        state.savegames[0].mission_name_id = 5007;
+        state.save_game_create(7);
+        assert_eq!(state.savegames.len(), 1);
+        assert_eq!(state.savegame.mission_name_id, 5007);
+        // Number >= SAVEGAME_NEW picks lowest unused number starting from 1.
+        state.save_game_create(SAVEGAME_NEW);
+        assert_eq!(state.savegame.number, 1);
+        state.save_game_create(SAVEGAME_NEW + 5);
+        assert_eq!(state.savegame.number, 2);
+        // Out-of-bounds SaveGameSelect is a no-op; valid index copies head.
+        state.save_game_select(99);
+        assert_eq!(state.savegame.number, 2);
+        state.save_game_select(0);
+        assert_eq!(state.savegame.number, 7);
+        // SaveGameEnumRelease clears only the enumerated list.
+        state.save_game_enum_release();
+        assert!(state.savegames.is_empty());
+        assert_eq!(state.savegame.number, 7);
+    }
+
+    #[test]
+    fn save_game_from_script_rva_2072f0_follows_skip_and_call_order() {
+        let mut state = SaveGameSlotState {
+            skip_save: true,
+            ..Default::default()
+        };
+        let mut log = StagedAutoSaveLog::default();
+        // First call after SaveGameLoad skips saving and clears skip_save.
+        assert!(!state.save_game_from_script(5001, false, true, &mut log));
+        assert!(!state.skip_save);
+        assert!(log.saves.is_empty());
+        assert_eq!(log.profile_saves, 0);
+        assert!(log.console_messages.is_empty());
+
+        // Second call writes save slot (5001 - 5000 = 1), releases list, saves profile, logs console text.
+        assert!(state.save_game_from_script(5001, false, true, &mut log));
+        assert_eq!(state.mission_name_id, 5001);
+        assert!(state.savegames.is_empty());
+        assert_eq!(log.saves.len(), 1);
+        assert_eq!(log.saves[0].head.magic, SAVEGAME_HEAD_MAGIC);
+        assert_eq!(log.saves[0].head.version, SAVEGAME_VERSION);
+        assert_eq!(log.saves[0].head.number, 1);
+        assert_eq!(log.saves[0].head.mission_name_id, 5001);
+        assert!(!log.saves[0].full);
+        assert_eq!(log.profile_saves, 1);
+        assert_eq!(log.console_messages, vec![(TEXT_GAME_SAVED, 0x00ff_ffff)]);
+
+        // Full save with message=false omits the console text.
+        assert!(state.save_game_from_script(5004, true, false, &mut log));
+        assert_eq!(log.saves.len(), 2);
+        assert_eq!(log.saves[1].head.number, 4);
+        assert!(log.saves[1].full);
+        assert_eq!(log.profile_saves, 2);
+        assert_eq!(log.console_messages.len(), 1);
     }
 }
