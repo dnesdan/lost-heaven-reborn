@@ -583,8 +583,12 @@ class RewriteProgressTests(unittest.TestCase):
         # Stubs (bare Err bodies, *_unsupported/_unavailable/_stub names or
         # STUB evidence) are reported apart from Implemented: 303 Game.exe
         # entries, two of them on the differential tier.
+        # +4 bridge/collision contracts (FindCollsByFrame 0x1ca5c0,
+        # C_traffic_car::GetBridgeCarCount 0xba930, C_bridge::ShutDown
+        # 0x16a7b0, C_bridge::GameDone 0x16a600; C_bridge::GameInit/AI/Update
+        # virtual slots are outside retained_entries).
         self.assertEqual(game["stubs"], 303)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 - 3 - 2 - 303,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 - 3 - 2 - 303,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

@@ -144,6 +144,7 @@ pub enum MissionDiscardPhase {
     DoorRelease,
     TrafficGeneratorRelease,
     PumperRelease,
+    BridgeRelease,
     PendingVisual,
     FreerideModels,
     WorldStaging,
@@ -336,6 +337,9 @@ pub enum MissionDiscardCause {
     /// The host release of the pumpers' sound frames or `actor_sounds` buffer
     /// (`FrmActBuff_ClearAll` GAME 0x546b70) stopped.
     PumperRelease(String),
+    /// The host release of bridges' `GameInit` state (sounds, nadparnik
+    /// dynamic collision, and second-bridge steamship models/sounds) stopped.
+    BridgeRelease(String),
 }
 
 #[derive(Debug)]
@@ -1030,6 +1034,8 @@ pub const EFFECTS_START_STOP: &str = "ff_manager.GameInit (GAME 0x4446b0, called
 
 #[path = "session_actors_game_init.rs"]
 mod actors_game_init;
+#[path = "session_bridge_game_init.rs"]
+mod bridge_game_init;
 #[path = "session_program_runtime.rs"]
 mod owned_program_runtime;
 #[path = "session_player_select.rs"]
@@ -3649,6 +3655,9 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::PumperRelease;
         self.release_pumpers_and_actor_sounds_for_disposal()
             .map_err(MissionDiscardCause::PumperRelease)?;
+        self.discard.phase = MissionDiscardPhase::BridgeRelease;
+        self.release_bridges_for_disposal()
+            .map_err(MissionDiscardCause::BridgeRelease)?;
         self.discard.phase = MissionDiscardPhase::PendingVisual;
         if let Some(loader) = self.loader.as_mut() {
             loader
@@ -3898,6 +3907,25 @@ impl MissionLoadSession {
                 .release(entry.sound.frame())
                 .map_err(|error| format!("actor_sound_buffer Release: {error:?}"))?;
             self.actor_sound_buffer.pop();
+        }
+        Ok(())
+    }
+
+    /// Host release of all `GameInit` state held by `C_bridge` actors
+    /// (`nadparnik_coll`, `sound`, `signal_sound`, and second-bridge steamship
+    /// models and sounds). Explicitly host terminal cleanup (native
+    /// `C_bridge::GameDone` omits `parnik[i].sound->Release()`).
+    fn release_bridges_for_disposal(&mut self) -> Result<(), String> {
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            for actor in world.bridges_holding_game_init_state() {
+                world.release_bridge_game_init_for_disposal(
+                    &mut self.arena,
+                    &mut self.collision,
+                    actor,
+                )?;
+            }
+            world.release_bridge_steamships_for_disposal(&mut self.arena)?;
         }
         Ok(())
     }

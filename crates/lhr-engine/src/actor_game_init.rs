@@ -490,6 +490,69 @@ impl ActorWorld {
         Ok(())
     }
 
+    /// GAME `0x4063e0` `C_actor::GameDone` (mafia-re c894500
+    /// `game/actors/C_actor.cpp:1066-1085`): when the actor has a frame,
+    /// restores `SetOn(true)`, `LinkTo(saved_parent, 0)`, `SetPos(saved_pos)`,
+    /// `SetRot(saved_rot)`, `Update()`, `SetOn(saved_on)`, and if
+    /// `frame_actor_set` clears the frame-actor slot (`*p = NULL;
+    /// SetFrameActor(frame, p)`).
+    pub fn base_game_done(
+        &mut self,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        let i = self
+            .ready(actor)
+            .map_err(|error| arena_error("C_actor::GameDone actor", error))?;
+        let Some(frame_ref) = self.actors[i].state.frame else {
+            return Ok(());
+        };
+        let frame = live_frame_key(arena, frame_ref)?;
+        let saved = self.actors[i].state.saved_placement;
+        let frame_actor_set = self.actors[i].state.frame_actor_set();
+        if let Some(saved) = saved {
+            arena
+                .set_frame_on(frame, 1)
+                .map_err(|error| arena_error("C_actor::GameDone SetOn(1)", error))?;
+            let saved_parent = match saved.parent {
+                Some(parent_ref) => Some(live_frame_key(arena, parent_ref)?),
+                None => None,
+            };
+            arena
+                .link_frame(frame, saved_parent, 0)
+                .map_err(|error| arena_error("C_actor::GameDone LinkTo", error))?;
+            arena
+                .set_frame_position(frame, saved.pos)
+                .map_err(|error| arena_error("C_actor::GameDone SetPos", error))?;
+            arena
+                .graph
+                .assign_rotation(frame, saved.rot)
+                .map_err(|error| arena_error("C_actor::GameDone SetRot", error))?;
+            arena
+                .update_frame(frame)
+                .map_err(|error| arena_error("C_actor::GameDone Update", error))?;
+            arena
+                .set_frame_on(frame, u32::from(saved.on))
+                .map_err(|error| arena_error("C_actor::GameDone SetOn(saved)", error))?;
+        }
+        if frame_actor_set {
+            if let Some(record) = get_frame_actor(arena, frame)? {
+                let current = arena
+                    .actor_data_record(record)
+                    .map_err(|error| arena_error("C_actor::GameDone GetFrameActor", error))?;
+                if current.is_some() {
+                    arena
+                        .set_actor_data_record(record, None)
+                        .map_err(|error| arena_error("C_actor::GameDone *p = NULL", error))?;
+                    set_frame_actor(arena, frame, Some(record))?;
+                }
+            }
+            // Game.exe 0x40649b..0x4064e1 leaves `frame_actor_set` (+0x64)
+            // unchanged after clearing `*p = NULL` and `frame->user_data = NULL`.
+        }
+        Ok(())
+    }
+
     /// What `C_detector::GameInit` needs beyond the base: a detector whose
     /// embedded program is present and never initialized. Natively
     /// `C_program::Init` clears and recompiles a compiled program; that

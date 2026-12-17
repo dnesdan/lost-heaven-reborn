@@ -25,8 +25,9 @@
 //! dependency refuses the whole step, which stays re-runnable.
 use super::MissionLoadSession;
 use crate::actor_world::{
-    ActorSource, ActorVtable, BoxNewGameInitReport, DoorGameInitCall, DoorGameInitOwners,
-    PumperGameInitReport, TrafficGameInitOwners, TrafficGameInitReport, ACTSTATE_ACTIVE,
+    ActorSource, ActorVtable, BoxNewGameInitReport, BridgeGameInitReport, DoorGameInitCall,
+    DoorGameInitOwners, PumperGameInitReport, TrafficGameInitOwners, TrafficGameInitReport,
+    ACTSTATE_ACTIVE,
 };
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::script_scheduler::ActorReferenceId;
@@ -152,7 +153,7 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::Base => return ("C_actor".into(), Some(ClassGameInit::Actor)),
         ActorVtable::Detector => return ("C_detector".into(), Some(ClassGameInit::Detector)),
         ActorVtable::Railway => "C_railway",
-        ActorVtable::Bridge => "C_bridge",
+        ActorVtable::Bridge => return ("C_bridge".into(), Some(ClassGameInit::Bridge)),
         ActorVtable::Door => return ("C_door".into(), Some(ClassGameInit::Door)),
         ActorVtable::TrafficCar => "C_traffic_car",
         ActorVtable::Pumper => return ("C_pumper".into(), Some(ClassGameInit::Pumper)),
@@ -206,6 +207,8 @@ enum ClassGameInit {
     TrafficGenerator,
     /// GAME 0x47caa0 `C_pumper::GameInit`.
     Pumper,
+    /// GAME 0x569510 `C_bridge::GameInit`.
+    Bridge,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -278,6 +281,8 @@ pub struct ActorsGameInitReport {
     pub traffic_inits: Vec<TrafficGameInitReport>,
     /// What each `C_pumper::GameInit` did, in call order.
     pub pumper_inits: Vec<PumperGameInitReport>,
+    /// What each `C_bridge::GameInit` did, in call order.
+    pub bridge_inits: Vec<BridgeGameInitReport>,
     /// The fractions passed to `_show_progress_`, in call order.
     pub progress: Vec<f32>,
     /// Whether the loop ran to its end.
@@ -405,6 +410,7 @@ impl MissionLoadSession {
         // is reported: an unowned class still refuses first, and names the
         // owned actors that would refuse as well.
         let mut traffic = TrafficModelPrediction::new(&self.frame_actor_buffer);
+        let mut second_bridge_seen = false;
         let mut refusals = Vec::new();
         for &(index, actor, owner, actor_type) in &owned_actors {
             if let Err(error) = self.owned_actor_admission(
@@ -415,6 +421,7 @@ impl MissionLoadSession {
                 owner,
                 actor_type,
                 &mut traffic,
+                &mut second_bridge_seen,
             ) {
                 refusals.push(error);
             }
@@ -472,6 +479,7 @@ impl MissionLoadSession {
         owner: ClassGameInit,
         actor_type: u32,
         traffic: &mut TrafficModelPrediction,
+        second_bridge_seen: &mut bool,
     ) -> Result<(), String> {
         {
             // The loop calls CalmVehicle(20) after each ACTOR_CAR's GameInit
@@ -549,6 +557,70 @@ impl MissionLoadSession {
                             return Err(format!(
                                 "mission actor {index}: C_pumper::GameInit ground() needs a coherent CollisionLevel (found {:?})",
                                 level.phase()
+                            ));
+                        }
+                    }
+                }
+                ClassGameInit::Bridge => {
+                    world
+                        .bridge_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    self.arena.host_sound_backend().map_err(|error| {
+                        format!(
+                            "mission actor {index}: C_bridge::GameInit CreateFrame(FRAME_SOUND) needs the host sound backend: {error:?}"
+                        )
+                    })?;
+                    if let Some(level) = self.collision.level() {
+                        if level.phase() != crate::game_collision::CollisionLevelPhase::Coherent {
+                            return Err(format!(
+                                "mission actor {index}: C_bridge::GameInit FindCollsByFrame/Update needs a coherent CollisionLevel (found {:?})",
+                                level.phase()
+                            ));
+                        }
+                    }
+                    let bridge = world
+                        .bridge(actor)
+                        .map_err(|error| format!("mission actor {index}: {error:?}"))?;
+                    if bridge.index != 0 {
+                        if world.bridge_globals().holds_live_steamships() || *second_bridge_seen {
+                            return Err(format!(
+                                "mission actor {index}: C_bridge::GameInit index!=0 would overwrite live steamship globals without releasing prior models/sounds"
+                            ));
+                        }
+                        *second_bridge_seen = true;
+                        self.arena.scene_primary_sector(scene).map_err(|error| {
+                            format!(
+                                "mission actor {index}: C_bridge::GameInit GetPrimarySector: {error:?}"
+                            )
+                        })?;
+                        let parnik_bytes = self
+                            .installation
+                            .read_optional("tables/parnik.def")
+                            .map_err(|error| {
+                                format!(
+                                    "mission actor {index}: C_bridge::GameInit tables/parnik.def: {error:?}"
+                                )
+                            })?;
+                        if let Some(bytes) = parnik_bytes.as_deref() {
+                            const EXPECTED_PARNIK_DEF: usize = 8
+                                + crate::bridge_actor::PARNIK_ROUTES
+                                    * crate::bridge_actor::PARNIK_NODES
+                                    * 24;
+                            if bytes.len() < EXPECTED_PARNIK_DEF {
+                                return Err(format!(
+                                    "mission actor {index}: C_bridge::GameInit tables/parnik.def truncated ({} bytes, need at least {EXPECTED_PARNIK_DEF})",
+                                    bytes.len()
+                                ));
+                            }
+                        }
+                        if let Err(error) = self.caches.predict_model_open(
+                            &self.arena,
+                            &self.installation,
+                            b"lodriver.i3d",
+                            |_, _| Ok(()),
+                        ) {
+                            return Err(format!(
+                                "mission actor {index}: C_bridge::GameInit model_cache.Open(lodriver.i3d): {error}"
                             ));
                         }
                     }
@@ -733,6 +805,12 @@ impl MissionLoadSession {
                             .pumper_game_init_in_session(scene, actor)
                             .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
                         report.pumper_inits.push(done);
+                    }
+                    Some(ClassGameInit::Bridge) => {
+                        let done = self
+                            .bridge_game_init_in_session(scene, actor)
+                            .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
+                        report.bridge_inits.push(done);
                     }
                     None => {
                         return Err(format!(

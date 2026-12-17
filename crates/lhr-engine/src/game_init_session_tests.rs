@@ -5993,3 +5993,614 @@ fn actors_game_init_runs_pumper_game_init_and_ground_with_zero_leaks() {
     unpumped.discard_terminal().unwrap();
     assert_eq!(unpumped.owned_counts().unwrap(), Default::default());
 }
+
+#[test]
+fn actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks() {
+    use crate::bridge_actor::{
+        TrafficBridgeEntry, TrafficCarPathSnapshot, BRIDGE_DOWN, BRIDGE_LOWERING, BRIDGE_RAISING,
+        BRIDGE_SIGNAL, BRIDGE_START, BRIDGE_UP, PARNIK_NODES, PARNIK_ROUTES, SOUND_BRIDGE_DOWN,
+        SOUND_BRIDGE_LOWER, SOUND_BRIDGE_RAISE, SOUND_BRIDGE_SIGNAL, SOUND_BRIDGE_START,
+        SOUND_BRIDGE_UP, SOUND_PARNIK_HORN,
+    };
+    use crate::collision_volumes::VolumeGeometry;
+    use crate::game_collision::COLLHF_MOVING;
+    use lhr_assets::klz::{PrimitiveId, PrimitiveKind};
+
+    fn minimal_mono_pcm_wav() -> Vec<u8> {
+        let data = [0i16, 1000, -1000, 0];
+        let data_bytes = (data.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&22050u32.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in data {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    // Build a KLZ with 1 OBB volume bound to link 0 ("LLsklap01").
+    let klz = {
+        let mut out = Vec::new();
+        let names = b"LLsklap01\0";
+        let link_off = 0x18usize;
+        let link_rec_off = link_off + 4;
+        let data_off = (link_rec_off + 4 + names.len() + 3) & !3;
+        out.extend_from_slice(b"GifC");
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(data_off as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(link_rec_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(names);
+        while out.len() < data_off {
+            out.push(0);
+        }
+        let mut data = vec![0u8; 0x68];
+        let put_u32 = |buf: &mut [u8], at: usize, v: u32| {
+            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_f32 = |buf: &mut [u8], at: usize, v: f32| put_u32(buf, at, v.to_bits());
+        put_f32(&mut data, 0x00, -100.0);
+        put_f32(&mut data, 0x04, -100.0);
+        put_f32(&mut data, 0x08, 100.0);
+        put_f32(&mut data, 0x0c, 100.0);
+        put_f32(&mut data, 0x10, 200.0);
+        put_f32(&mut data, 0x14, 200.0);
+        put_u32(&mut data, 0x18, 1);
+        put_u32(&mut data, 0x1c, 1);
+        put_f32(&mut data, 0x20, 10.0);
+        put_u32(&mut data, 0x50, 1); // 1 OBB
+                                     // Grid X lines, Z lines, and reserved dword
+        for v in [-100.0f32, 100.0, -100.0, 100.0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+        let mut obb = vec![0u8; 0xa0];
+        obb[0..4].copy_from_slice(&0x83u32.to_le_bytes()); // VOLTYPE_OBB | VOLF_NONFACE
+        obb[4..8].copy_from_slice(&0u32.to_le_bytes()); // link 0
+        for (i, v) in [-2.0f32, -1.0, -3.0, 2.0, 1.0, 3.0].into_iter().enumerate() {
+            obb[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let id_mat: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        for (i, v) in id_mat.into_iter().enumerate() {
+            obb[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
+            obb[96 + i * 4..100 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&obb);
+        // Cell table header + 1 empty cell
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0; 8]);
+        data.extend_from_slice(&0.0f32.to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    };
+
+    // Build synthetic tables/parnik.def with 4 routes x 7 nodes spaced 20m apart along +Z.
+    let mut parnik_def = Vec::new();
+    parnik_def.extend_from_slice(&(PARNIK_ROUTES as u32).to_le_bytes());
+    parnik_def.extend_from_slice(&(PARNIK_NODES as u32).to_le_bytes());
+    for r in 0..PARNIK_ROUTES {
+        for n in 0..PARNIK_NODES {
+            let pos = [(r as f32) * 10.0, 0.0_f32, (n as f32) * 20.0];
+            let dir = [0.0_f32, 0.0, 1.0];
+            for v in pos.into_iter().chain(dir) {
+                parnik_def.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+
+    // Build synthetic tables/sounds.dat containing all 7 bridge sound IDs.
+    let bridge_sound_ids = [
+        SOUND_BRIDGE_RAISE,
+        SOUND_BRIDGE_UP,
+        SOUND_BRIDGE_LOWER,
+        SOUND_BRIDGE_DOWN,
+        SOUND_BRIDGE_START,
+        SOUND_BRIDGE_SIGNAL,
+        SOUND_PARNIK_HORN,
+    ];
+    let mut sounds_dat = Vec::new();
+    for word in [2u32, 1, 2, 0, bridge_sound_ids.len() as u32] {
+        sounds_dat.extend_from_slice(&word.to_le_bytes());
+    }
+    for sid in bridge_sound_ids {
+        let mut block = vec![0u8; 0x35c];
+        block[0..4].copy_from_slice(&sid.to_le_bytes());
+        block[0x40..0x44].copy_from_slice(&1u32.to_le_bytes());
+        block[0x5c..0x5c + 10].copy_from_slice(b"bridge.wav");
+        block[0x358..0x35c].copy_from_slice(&3u32.to_le_bytes());
+        for (i, v) in [1.0f32, 10.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+            .into_iter()
+            .enumerate()
+        {
+            block[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        sounds_dat.extend_from_slice(&block);
+    }
+
+    let fixture = Fixture::new();
+    fixture.write("missions/mise01/tree.klz", &klz);
+    fixture.write("tables/parnik.def", &parnik_def);
+    fixture.write("tables/sounds.dat", &sounds_dat);
+    fixture.write("Sounds/bridge.wav", &minimal_mono_pcm_wav());
+    fixture.write("models/lodriver.4ds", &pedestrian_4ds(b"aaa000"));
+
+    let mut session = session_after_shadow_models_in(&fixture, &[b"models"]);
+    let scene = session.scene().unwrap().unwrap();
+    let (bridge0, bridge1, leaf0, light_l0) = {
+        let (content, arena) = session.content_and_arena_mut_for_test();
+        let primary = arena.scene_primary_sector(scene).unwrap().frame();
+        let adopt = |arena: &mut crate::model_loading::ModelArena, key| {
+            arena.scene_add_frame(scene, key).unwrap();
+            arena.release(key).unwrap();
+        };
+
+        // Bridge 0: L-prefixed leaves ("LLsklap01" / "LLsklap02") + 6 lights + nadparnik1.
+        let b0 = content.create_mission_actor_for_test(20);
+        let l0 = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(l0, Some(b"LLsklap01")).unwrap();
+        arena.set_frame_position(l0, [10.0, 2.0, 0.0]).unwrap();
+        arena.link_frame(l0, Some(primary), 0).unwrap();
+        arena.scene_add_frame(scene, l0).unwrap();
+        let l0_ref = arena.lookup_reference(l0);
+        let l0_other = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(l0_other, Some(b"LLsklap02")).unwrap();
+        arena
+            .set_frame_position(l0_other, [20.0, 2.0, 0.0])
+            .unwrap();
+        arena.link_frame(l0_other, Some(primary), 0).unwrap();
+        let l0_other_ref = arena.lookup_reference(l0_other);
+        adopt(arena, l0_other);
+        {
+            let st = content.actors.world.state_mut(b0).unwrap();
+            st.frame = Some(l0_ref);
+            st.release_frame = 1;
+        }
+        assert_eq!(
+            content
+                .actors
+                .world
+                .init_bridge_linked(b0, Some(l0_other_ref), true),
+            Ok(true)
+        );
+        let mut light_l0 = None;
+        for name in crate::bridge_actor::BRIDGE_LIGHT_NAMES_L {
+            let light = arena.create_projector().unwrap();
+            arena.set_frame_name(light, Some(name)).unwrap();
+            arena.set_frame_on(light, 1).unwrap();
+            arena.link_frame(light, Some(primary), 0).unwrap();
+            if light_l0.is_none() {
+                light_l0 = Some(light);
+            }
+            adopt(arena, light);
+        }
+        let over1 = arena.create_dummy_frame().unwrap();
+        arena
+            .set_frame_name(over1, Some(crate::bridge_actor::BRIDGE_OVER_NAME_L))
+            .unwrap();
+        arena
+            .set_dummy_bound_box(over1, [[-2.0, 0.0, -3.0], [2.0, 4.0, 3.0]])
+            .unwrap();
+        arena.set_frame_position(over1, [15.0, 2.0, 0.0]).unwrap();
+        arena.link_frame(over1, Some(primary), 0).unwrap();
+        adopt(arena, over1);
+
+        // Bridge 1: non-L leaves ("sklapx01" / "sklapx02") + 6 lights + nadparnik2.
+        let b1 = content.create_mission_actor_for_test(20);
+        let l1 = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(l1, Some(b"sklapx01")).unwrap();
+        arena.set_frame_position(l1, [-10.0, 2.0, 0.0]).unwrap();
+        arena.link_frame(l1, Some(primary), 0).unwrap();
+        arena.scene_add_frame(scene, l1).unwrap();
+        let l1_ref = arena.lookup_reference(l1);
+        let l1_other = arena.create_dummy_frame().unwrap();
+        arena.set_frame_name(l1_other, Some(b"sklapx02")).unwrap();
+        arena
+            .set_frame_position(l1_other, [-20.0, 2.0, 0.0])
+            .unwrap();
+        arena.link_frame(l1_other, Some(primary), 0).unwrap();
+        let l1_other_ref = arena.lookup_reference(l1_other);
+        adopt(arena, l1_other);
+        {
+            let st = content.actors.world.state_mut(b1).unwrap();
+            st.frame = Some(l1_ref);
+            st.release_frame = 1;
+        }
+        assert_eq!(
+            content
+                .actors
+                .world
+                .init_bridge_linked(b1, Some(l1_other_ref), false),
+            Ok(true)
+        );
+        for name in crate::bridge_actor::BRIDGE_LIGHT_NAMES_OTHER {
+            let light = arena.create_projector().unwrap();
+            arena.set_frame_name(light, Some(name)).unwrap();
+            arena.link_frame(light, Some(primary), 0).unwrap();
+            adopt(arena, light);
+        }
+        let over2 = arena.create_dummy_frame().unwrap();
+        arena
+            .set_frame_name(over2, Some(crate::bridge_actor::BRIDGE_OVER_NAME_OTHER))
+            .unwrap();
+        arena
+            .set_dummy_bound_box(over2, [[-1.0, 0.0, -1.0], [1.0, 2.0, 1.0]])
+            .unwrap();
+        arena.set_frame_position(over2, [-15.0, 2.0, 0.0]).unwrap();
+        arena.link_frame(over2, Some(primary), 0).unwrap();
+        adopt(arena, over2);
+
+        (b0, b1, l0, light_l0.unwrap())
+    };
+
+    // Load tree.klz after LLsklap01 exists so link 0 binds to leaf0!
+    session.load_collision_for_new_mission("mise01").unwrap();
+    assert_eq!(session.execute(InitStep::PlayerSelect), Ok(()));
+
+    let census = session.bridge_census().unwrap();
+    assert_eq!(census.entries.len(), 2);
+    assert_eq!(census.entries[0].leaf_colls, 1);
+    assert_eq!(census.entries[0].lights_found, 6);
+    assert!(census.entries[0].over_found);
+    assert_eq!(census.parnik_def_bytes, Some(parnik_def.len()));
+
+    let (res, _) = presented_actors_game_init(&mut session);
+    assert_eq!(res, Ok(()));
+    let report = session.actors_game_init().unwrap();
+    assert_eq!(report.bridge_inits.len(), 2);
+    assert_eq!(report.bridge_inits[0].index, 0);
+    assert_eq!(report.bridge_inits[0].leaf_colls, 1);
+    assert_eq!(report.bridge_inits[0].lights_found, 6);
+    assert!(report.bridge_inits[0].has_nadparnik_coll);
+    assert_eq!(report.bridge_inits[0].warmup_ticks, 0);
+    assert_eq!(report.bridge_inits[1].index, 1);
+    assert!(report.bridge_inits[1].parnik_def_loaded);
+    assert_eq!(report.bridge_inits[1].warmup_ticks, 60);
+
+    // Leaf0's KLZ OBB volume now has COLLHF_MOVING set.
+    let obb_id = PrimitiveId {
+        kind: PrimitiveKind::Obb,
+        index: 0,
+    };
+    assert_ne!(
+        session
+            .collision()
+            .level()
+            .unwrap()
+            .volume(obb_id)
+            .unwrap()
+            .properties
+            & COLLHF_MOVING,
+        0
+    );
+
+    // Both steamships were created, named "most_parnik", and advanced by 60 warmup ticks.
+    {
+        let globals = session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge_globals();
+        for ship in &globals.parnik {
+            let m = ship.model.expect("steamship model created");
+            assert_eq!(session.arena().frame(m).unwrap().name_bytes, b"most_parnik");
+            assert!(ship.sound.is_some());
+        }
+    }
+
+    // Exercise full bridge0 state cycle: DOWN -> SIGNAL (blocked by traffic car!) -> START -> RAISING -> UP -> LOWERING -> DOWN!
+    {
+        let world = &mut session.content_and_arena_mut_for_test().0.actors.world;
+        world.bridge_globals_mut().bridge_need_up[0] = 1;
+        world
+            .bridge_traffic_registry_mut()
+            .bridges
+            .push(TrafficBridgeEntry {
+                bridge: bridge0,
+                node: 7,
+            });
+        world
+            .bridge_traffic_registry_mut()
+            .active_cars
+            .push(TrafficCarPathSnapshot {
+                next_node: 0,
+                path_road_nodes: vec![7],
+            });
+    }
+    session.bridge_ai_in_session(bridge0, 1000).unwrap();
+    assert_eq!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .state,
+        BRIDGE_SIGNAL
+    );
+    // Signal expires while a car is still on the bridge: stays in BRIDGE_SIGNAL with timer=1000.
+    session.bridge_ai_in_session(bridge0, 5000).unwrap();
+    {
+        let b = session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap();
+        assert_eq!(b.state, BRIDGE_SIGNAL);
+        assert_eq!(b.timer, 1000);
+        assert_eq!(b.phase, 1);
+    }
+    // Car leaves -> next tick enters BRIDGE_START, then BRIDGE_RAISING (inserts nadparnik_coll)!
+    session
+        .content_and_arena_mut_for_test()
+        .0
+        .actors
+        .world
+        .bridge_traffic_registry_mut()
+        .active_cars
+        .clear();
+    session.bridge_ai_in_session(bridge0, 2000).unwrap();
+    assert_eq!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .state,
+        BRIDGE_START
+    );
+    // Force sound off so BRIDGE_START advances to BRIDGE_RAISING on the next tick.
+    let dyn_before_b0 = session.collision().dynamic_entry_count();
+    let b0_sound = session
+        .loader()
+        .unwrap()
+        .content
+        .actors
+        .world
+        .bridge(bridge0)
+        .unwrap()
+        .sound
+        .unwrap();
+    let audio = session.arena().host_sound_backend().unwrap().audio.clone();
+    let sid = session.arena().sound(b0_sound).unwrap().audio_id().clone();
+    audio.set_sound_playback(&sid, false, true).unwrap();
+    session.bridge_ai_in_session(bridge0, 1000).unwrap();
+    assert_eq!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .state,
+        BRIDGE_RAISING
+    );
+    assert!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .nadparnik_inserted
+    );
+    assert_eq!(session.collision().dynamic_entry_count(), dyn_before_b0 + 1);
+
+    // Advance raising to mid-angle and run Update: leaf OBB matrix in tree.klz updates and light blinks!
+    session.bridge_ai_in_session(bridge0, 15000).unwrap();
+    let mat_before = session
+        .collision()
+        .level()
+        .unwrap()
+        .volume_geometry(obb_id)
+        .unwrap();
+    session.bridge_update_in_session(bridge0, 600).unwrap();
+    let mat_after = session
+        .collision()
+        .level()
+        .unwrap()
+        .volume_geometry(obb_id)
+        .unwrap();
+    assert_ne!(mat_before, mat_after);
+    assert!(matches!(mat_after, VolumeGeometry::Obb { .. }));
+    assert_eq!(session.arena().graph.frame_is_on(light_l0), Ok(false));
+
+    // Finish raising -> BRIDGE_UP (`bridge_is_up[0] == 1`).
+    session.bridge_ai_in_session(bridge0, 20000).unwrap();
+    assert_eq!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .state,
+        BRIDGE_UP
+    );
+    session
+        .content_and_arena_mut_for_test()
+        .0
+        .actors
+        .world
+        .bridge_globals_mut()
+        .bridge_need_up[0] = 0;
+    session.bridge_ai_in_session(bridge0, 15000).unwrap();
+    assert_eq!(
+        session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap()
+            .state,
+        BRIDGE_LOWERING
+    );
+
+    // Test C_bridge::ShutDown(true): sets byte +0x13c and erases nadparnik_coll from gifCollision!
+    session.bridge_shut_down_in_session(bridge0, true).unwrap();
+    {
+        let b = session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap();
+        assert_eq!(b.shutdown_byte(), 1);
+        assert!(!b.nadparnik_inserted);
+    }
+    assert_eq!(session.collision().dynamic_entry_count(), dyn_before_b0);
+    // Hurries lowering to BRIDGE_DOWN.
+    session.bridge_ai_in_session(bridge0, 1000).unwrap();
+    {
+        let b = session
+            .loader()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .bridge(bridge0)
+            .unwrap();
+        assert_eq!(b.state, BRIDGE_DOWN);
+        assert_eq!(b.phase, 7);
+    }
+    // Direct native C_bridge::GameDone (0x56a600) on bridge0 and bridge1:
+    // verifies frame restoration (C_actor::GameDone), global_first_bridge=true,
+    // steamship model release, native parnik[i].sound retention (0x56a66c..0x56a69b),
+    // and host BridgeRelease still releasing those sounds during discard_terminal()
+    // with ZERO leaks!
+    session.bridge_game_done_in_session(bridge0).unwrap();
+    session.bridge_game_done_in_session(bridge1).unwrap();
+    {
+        let world = &session.loader().unwrap().content.actors.world;
+        assert!(world.bridge_globals().global_first_bridge);
+        assert!(world.bridges_holding_game_init_state().is_empty());
+        assert!(world.bridge_globals().holds_live_steamships());
+        for slot in 0..2 {
+            assert!(world.bridge_globals().parnik[slot].model.is_none());
+            assert!(world.bridge_globals().parnik[slot].sound.is_some());
+        }
+    }
+    let _ = leaf0;
+
+    // Terminal disposal frees remaining parnik[i].sound via host BridgeRelease with ZERO leaks!
+    let discard = session.discard_terminal();
+    assert!(
+        discard.is_ok(),
+        "discard failed: {discard:?}, failure={:?}",
+        session.discard_failure()
+    );
+    assert_eq!(session.owned_counts().unwrap(), Default::default());
+
+    // Preflight refuses a bridge without resolved other_frame with zero side effects.
+    let mut bad = session_after_shadow_models(&fixture);
+    let bad_scene = bad.scene().unwrap().unwrap();
+    {
+        let (content, arena) = bad.content_and_arena_mut_for_test();
+        let b = content.create_mission_actor_for_test(20);
+        let primary = arena.scene_primary_sector(bad_scene).unwrap().frame();
+        let f = arena.create_dummy_frame().unwrap();
+        arena.link_frame(f, Some(primary), 0).unwrap();
+        arena.scene_add_frame(bad_scene, f).unwrap();
+        let st = content.actors.world.state_mut(b).unwrap();
+        st.frame = Some(arena.lookup_reference(f));
+        st.release_frame = 1;
+    }
+    assert_eq!(bad.execute(InitStep::PlayerSelect), Ok(()));
+    let counts_before = bad.owned_counts().unwrap();
+    let (res, presents) = presented_actors_game_init(&mut bad);
+    let err = res.unwrap_err();
+    assert!(err.contains("no resolved other_frame"), "{err}");
+    assert_eq!(presents, 0);
+    assert_eq!(bad.owned_counts().unwrap(), counts_before);
+    bad.discard_terminal().unwrap();
+    assert_eq!(bad.owned_counts().unwrap(), Default::default());
+
+    // Preflight refuses truncated tables/parnik.def for index != 0 bridge with zero side effects.
+    std::fs::write(fixture.0.join("tables").join("parnik.def"), [0u8; 16]).unwrap();
+    let mut trunc = session_after_shadow_models(&fixture);
+    let trunc_scene = trunc.scene().unwrap().unwrap();
+    {
+        let (content, arena) = trunc.content_and_arena_mut_for_test();
+        let primary = arena.scene_primary_sector(trunc_scene).unwrap().frame();
+        let mk = |name: &[u8], arena: &mut crate::model_loading::ModelArena| {
+            let f = arena.create_dummy_frame().unwrap();
+            arena.set_frame_name(f, Some(name)).unwrap();
+            arena.link_frame(f, Some(primary), 0).unwrap();
+            arena.scene_add_frame(trunc_scene, f).unwrap();
+            f
+        };
+        let f0 = mk(b"LLsklap01", arena);
+        let o0 = mk(b"LLsklap02", arena);
+        arena.release(o0).unwrap();
+        let b0 = content.create_mission_actor_for_test(20);
+        {
+            let st = content.actors.world.state_mut(b0).unwrap();
+            st.frame = Some(arena.lookup_reference(f0));
+            st.release_frame = 1;
+        }
+        content
+            .actors
+            .world
+            .init_bridge_linked(b0, Some(arena.lookup_reference(o0)), true)
+            .unwrap();
+        let f1 = mk(b"sklapx01", arena);
+        let o1 = mk(b"sklapx02", arena);
+        arena.release(o1).unwrap();
+        let b1 = content.create_mission_actor_for_test(20);
+        {
+            let st = content.actors.world.state_mut(b1).unwrap();
+            st.frame = Some(arena.lookup_reference(f1));
+            st.release_frame = 1;
+        }
+        content
+            .actors
+            .world
+            .init_bridge_linked(b1, Some(arena.lookup_reference(o1)), false)
+            .unwrap();
+    }
+    assert_eq!(trunc.execute(InitStep::PlayerSelect), Ok(()));
+    let counts_before = trunc.owned_counts().unwrap();
+    let (res, presents) = presented_actors_game_init(&mut trunc);
+    let err = res.unwrap_err();
+    assert!(err.contains("tables/parnik.def truncated"), "{err}");
+    assert_eq!(presents, 0);
+    assert_eq!(trunc.owned_counts().unwrap(), counts_before);
+    trunc.discard_terminal().unwrap();
+    assert_eq!(trunc.owned_counts().unwrap(), Default::default());
+}

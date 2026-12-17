@@ -14,7 +14,10 @@
 //! nonzero manager cleanup flags have no implicit successful implementation.
 use crate::actor_shot::{ActorShotSeed, ActorShotState};
 use crate::box_new_actor::{BoxLoadFlag, BoxNewSeed, BoxNewState};
-use crate::bridge_actor::{BridgeSectors, BridgeSeed, BridgeState, BridgeTable};
+use crate::bridge_actor::{
+    BridgeGlobalState, BridgeSectors, BridgeSeed, BridgeState, BridgeTable,
+    TrafficBridgeCarRegistry,
+};
 use crate::car_actor::{CarActorServices, CarActorState, CarSeed};
 use crate::car_ex_actor::{CarExSeed, CarExState};
 use crate::clock_actor::{ClockSeed, ClockState};
@@ -843,6 +846,8 @@ struct OwnedActor {
 #[path = "actor_program_disposal.rs"]
 mod program_disposal;
 pub use program_disposal::{ActorProgramDiscard, ActorProgramDiscardError, ActorProgramKind};
+#[path = "bridge_game_init.rs"]
+mod bridge_game_init;
 #[path = "door_game_init.rs"]
 mod door_game_init;
 #[path = "actor_game_init.rs"]
@@ -855,6 +860,10 @@ mod program_dispatch;
 mod pumper_game_init;
 #[path = "traffic_generator_game_init.rs"]
 mod traffic_game_init;
+pub use bridge_game_init::{
+    bridge_hermite_point, bridge_parnik_dir_normalize, bridge_sound_midpoint,
+    bridge_vector_magnitude, BridgeCensus, BridgeCensusEntry, BridgeGameInitReport,
+};
 pub use door_game_init::{DoorCensusEntry, DoorGameInitCall, DoorGameInitOwners, DoorGameInitPath};
 pub use game_init::{
     debustize_frame, get_frame_actor, no_shadow_frame, set_frame_actor, SavedFramePlacement,
@@ -1466,6 +1475,8 @@ pub struct ActorWorld {
     car_services: Option<CarActorServices>,
     bridge_table: Option<BridgeTable>,
     bridge_sectors: BridgeSectors,
+    bridge_globals: BridgeGlobalState,
+    bridge_traffic_registry: TrafficBridgeCarRegistry,
     traffic_tuning: TrafficTuning,
     /// Session `_anim_index_` view (`GAME 0x408760` `GetAnimIndex`), defaulting
     /// to NULL (returning `-1`) until the session installs the initialized table.
@@ -1510,6 +1521,8 @@ impl ActorWorld {
             car_services: None,
             bridge_table: None,
             bridge_sectors: BridgeSectors::default(),
+            bridge_globals: BridgeGlobalState::default(),
+            bridge_traffic_registry: TrafficBridgeCarRegistry::default(),
             traffic_tuning: TrafficTuning::default(),
             anim_index: crate::player_control::AnimationIndexTable::from_existing_entries(None)
                 .expect("null animation index"),
@@ -2699,12 +2712,13 @@ impl ActorWorld {
             return Ok(false);
         };
         let bridge = self.actors[i].bridge.as_mut().expect("admitted bridge");
-        bridge.set_frame_handle(sibling.identity());
+        bridge.set_other_frame(sibling);
         if model_starts_with_l {
             bridge.set_model_l_flag(0);
         } else {
             bridge.set_model_l_flag(1);
             self.bridge_sectors.refresh();
+            self.bridge_globals.init_refresh();
         }
         Ok(true)
     }

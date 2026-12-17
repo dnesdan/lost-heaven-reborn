@@ -805,6 +805,12 @@ impl ModelArena {
         }
         morph_poses.push(morph);
         source_frame_keys.push(key);
+        // LS3DF `I3D_frame::LoadImage` (`0x1001d1c0`, `0x1001d24a..0x1001d255`):
+        // when the loaded frame name is non-empty and `renderState[RS_FAST_FIND]`
+        // is enabled, register the frame in the fast-find tree (`AddToFFTree`).
+        if !source.name_bytes.is_empty() && self.fast_tree.enabled {
+            self.register_frame_name(key)?;
+        }
         if source.kind == 2 {
             self.finish_light_constructor(key)?;
         }

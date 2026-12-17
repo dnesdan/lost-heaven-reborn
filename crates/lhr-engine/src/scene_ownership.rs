@@ -7,9 +7,7 @@
 //! Close (0x4a390) exposes unimplemented external effects as ordered boundaries.
 
 use crate::frame_camera::CameraKey;
-use crate::frame_lookup::{
-    enum_subtree, find_child_callback_slot, FrameLookupError, ENUM_CANCELED,
-};
+use crate::frame_lookup::{get_child_frame_in_arena, FrameLookupError};
 use crate::frame_transform::{FrameKey, FrameKind, I3dFrameState};
 use crate::model_loading::{ModelArena, ModelError, ModelKey};
 
@@ -1633,21 +1631,21 @@ impl ModelArena {
     pub fn scene_near_sector(&self, scene: SceneKey) -> Result<SectorKey, ModelError> {
         Ok(self.scene(scene)?.sectors[3])
     }
-    /// Original I3D_scene::FindFrame, PC RVA 0x49210 (VA 0x10049210; REA
-    /// formed Ghidra body FUN_10049210 in LS3DF.dll e211c850...,
-    /// ev_f460b45f7931c1a6a849b30b4de3fb024f64b368264dc1a5fdf4c2ffc9ab;
-    /// mafia-re ls3df/I3D/I3d_scene.cpp:226-249 at pin 113b5b6). Order-exact dispatch over the retained
-    /// primary/backdrop/omni/near order: the primary sector first, then the
-    /// ENUMF-gated backdrop (0x40000), omni (0x80000) and near (0x100000)
-    /// sectors; the first hit across the chain wins and later sectors stay
-    /// unvisited. Each step runs the shared `enum_subtree` (PC RVA 0x1c020)
-    /// store-first-hit composition with the `FindChildCallBack` word (PC RVA
-    /// 0x1c310) instead of a direct `GetChildFrame` vcall: the two walk the
-    /// same self-first preorder for a first-hit search, but full-name
-    /// (model-prefixed) matching stays with the unported full `GetChildFrame`
-    /// matcher (original-name matching only, disclosed). A null mask matches
-    /// the first visited frame, like the native NULL-name path. An unknown
-    /// scene maps to `MissingPrimaryRoot`, matching a missing primary root.
+    /// Original `I3D_scene::FindFrame`, PC RVA `0x49210` (VA `0x10049210`;
+    /// `LS3DF.dll` `e211c85009440d6c032f2074d79184f074a9a046574648745c2594b4cef178a6`,
+    /// REA formed Ghidra body `FUN_10049210`,
+    /// `ev_f460b45f7931c1a6a849b30b4de3fb024f64b368264dc1a5fdf4c2ffc9ab`;
+    /// mafia-re `ls3df/I3D/I3d_scene.cpp:254-273`). Order-exact dispatch over
+    /// the retained primary/backdrop/omni/near order: the primary sector first,
+    /// then the ENUMF-gated backdrop (`0x40000`), omni (`0x80000`) and near
+    /// (`0x100000`) sectors; the first hit across the chain wins and later
+    /// sectors stay unvisited. Each step runs
+    /// [`crate::frame_lookup::get_child_frame_in_arena`] (PC RVA `0x1c360`
+    /// `I3D_frame::GetChildFrame`), matching full stored names (`m_pName`,
+    /// including model-prefixed children such as `watercity.RED11` and
+    /// `watercity.nadparnik1`). A null mask matches the first visited frame
+    /// passing the type gate, like the native NULL-name path. An unknown scene
+    /// maps to `MissingPrimaryRoot`, matching a missing primary root.
     pub fn scene_find_frame(
         &self,
         scene: SceneKey,
@@ -1669,17 +1667,9 @@ impl ModelArena {
             if gate != 0 && flags & gate == 0 {
                 continue;
             }
-            let mut hit = None;
-            let outcome = enum_subtree(
-                self,
-                sector.frame(),
-                &mut |key| find_child_callback_slot(&mut hit, key),
-                flags,
-                name,
-                visits,
-            )?;
-            if outcome == ENUM_CANCELED {
-                return Ok(hit);
+            if let Some(hit) = get_child_frame_in_arena(self, sector.frame(), name, flags, visits)?
+            {
+                return Ok(Some(hit));
             }
         }
         Ok(None)
@@ -3497,6 +3487,100 @@ mod tests {
             arena.scene_find_frame(SceneKey(FrameKey(u32::MAX)), Some(b"alpha"), 0xffff, 64),
             Err(crate::frame_lookup::FrameLookupError::MissingPrimaryRoot)
         );
+    }
+    #[test]
+    fn scene_find_frame_matches_model_prefixed_m_pname_and_load_image_registers_fast_tree() {
+        // LS3DF I3D_scene::FindFrame (0x49210) -> I3D_frame::GetChildFrame
+        // (0x1c360) compares full `m_pName` (`name_bytes`), not `m_pOrigName`,
+        // so model-prefixed children like `watercity.nadparnik1` resolve while
+        // bare `nadparnik1` does not. Also pins I3D_frame::LoadImage (0x1d1c0)
+        // calling AddToFFTree when RS_FAST_FIND is enabled.
+        let mut arena = ModelArena::default();
+        arena.set_fast_find_enabled(true);
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let primary = arena.scene_primary_sector(scene).unwrap().frame();
+
+        let source = lhr_assets::Model {
+            materials: Vec::new(),
+            frames: vec![lhr_assets::Frame {
+                kind: 6, // FRAME_DUMMY
+                visual: None,
+                render_flags: 0,
+                logic_flags: 0,
+                culling: 0,
+                name: "nadparnik1".to_string(),
+                name_bytes: b"nadparnik1".to_vec(),
+                properties: Vec::new(),
+                dummy_bounds: Some([[-1.0; 3], [1.0; 3]]),
+                light: None,
+                joint: None,
+                target: None,
+                occluder: None,
+                sector: None,
+                skin: None,
+                morph: None,
+                lensflare: None,
+                parent: None,
+                position: [0.0; 3],
+                scale: [1.0; 3],
+                rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                instance: None,
+                lods: Vec::new(),
+            }],
+        };
+        let model = arena.create_model().unwrap();
+        let content = arena
+            .load_parsed_into_model(model, std::sync::Arc::new(source))
+            .unwrap();
+        let child = content.frames()[0];
+        arena.link_frame(model.root(), Some(primary), 0).unwrap();
+
+        // LoadImage registered the unprefixed name in the fast-find tree.
+        assert_eq!(arena.find_frame_fast(scene, b"nadparnik1"), Ok(Some(child)));
+
+        // Propagating the model prefix updates m_pName to `watercity.nadparnik1`
+        // while keeping m_pOrigName = `nadparnik1`.
+        arena
+            .set_frame_name(model.root(), Some(b"watercity"))
+            .unwrap();
+        arena.propagate_model_name(model).unwrap();
+        assert_eq!(
+            arena.frame(child).unwrap().name_bytes,
+            b"watercity.nadparnik1"
+        );
+        assert_eq!(arena.frame_orig_name(child).unwrap(), b"nadparnik1");
+
+        // FindFrame matches full m_pName (case-insensitive) and does not match
+        // the stripped original name.
+        assert_eq!(
+            arena.scene_find_frame(scene, Some(b"watercity.NADPARNIK1"), 0x20, 64),
+            Ok(Some(child))
+        );
+        assert_eq!(
+            arena.scene_find_frame(scene, Some(b"nadparnik1"), 0x20, 64),
+            Ok(None)
+        );
+        // Wildcard case-insensitive in GetChildFrame consults CRT toupper and
+        // refuses NonDefault locale explicitly.
+        arena.frame_name_locale = crate::frame_name_comparison::Ls3dfNameLocale::NonDefault;
+        assert_eq!(
+            arena.scene_find_frame(scene, Some(b"watercity.*"), 0x10020, 64),
+            Err(crate::frame_lookup::FrameLookupError::UnsupportedLocale)
+        );
+        // Case-sensitive wildcard stays locale-independent.
+        assert_eq!(
+            arena.scene_find_frame(scene, Some(b"watercity.nad*"), 0x30020, 64),
+            Ok(Some(child))
+        );
+        arena.frame_name_locale = crate::frame_name_comparison::Ls3dfNameLocale::InitialC;
+
+        // Closing the model removes the LoadImage-registered name cleanly.
+        arena.close(model).unwrap();
+        assert_eq!(
+            arena.find_frame_fast(scene, b"watercity.nadparnik1"),
+            Ok(None)
+        );
+        assert_eq!(arena.find_frame_fast(scene, b"nadparnik1"), Ok(None));
     }
     #[test]
     fn working_name_world_space_defaults_false_and_rejects_unknown() {

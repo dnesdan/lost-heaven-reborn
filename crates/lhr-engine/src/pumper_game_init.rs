@@ -443,6 +443,13 @@ impl ActorWorld {
                 return Some(obj);
             }
         }
+        if let Some(bridge) = entry.bridge.as_ref() {
+            if slot == 0 {
+                if let Some(obj) = bridge.nadparnik_coll.as_ref() {
+                    return Some(obj);
+                }
+            }
+        }
         if let Some(traffic) = entry.traffic.as_ref() {
             if slot > 0 {
                 if let Some(elements) = traffic.elements.as_ref() {
@@ -505,6 +512,14 @@ impl ActorWorld {
                 .pumper(actor)
                 .map(|pumper| pumper.inv_matrix.elements)
                 .map_err(|error| format!("PumperInvMatrix: {error:?}")),
+            DynamicCollisionMatrix::BridgeNadparnikMatrix(actor) => self
+                .bridge(actor)
+                .map(|bridge| bridge.nadparnik_matrix.elements)
+                .map_err(|error| format!("BridgeNadparnikMatrix: {error:?}")),
+            DynamicCollisionMatrix::BridgeNadparnikInvMatrix(actor) => self
+                .bridge(actor)
+                .map(|bridge| bridge.nadparnik_inv_matrix.elements)
+                .map_err(|error| format!("BridgeNadparnikInvMatrix: {error:?}")),
             DynamicCollisionMatrix::TrafficElementInvMatrix { generator, element } => {
                 let index = self
                     .index(generator)

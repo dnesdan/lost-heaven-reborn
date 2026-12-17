@@ -896,8 +896,40 @@ fn door_census_line(session: &MissionLoadSession) -> String {
     line
 }
 
+fn bridge_census_line(session: &MissionLoadSession) -> String {
+    let Some(census) = session.bridge_census() else {
+        return "C_bridge census: no mission actors".into();
+    };
+    let mut line = format!(
+        "C_bridge census (GameInit GAME 0x569510 owned): {} bridges",
+        census.entries.len()
+    );
+    for entry in &census.entries {
+        line.push_str(&format!(
+            "; {:?} index={} other={:?} leaf_colls={}/{} lights={}/6 nadparnik={}",
+            String::from_utf8_lossy(&entry.name),
+            entry.index,
+            entry
+                .other_frame_name
+                .as_deref()
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+            entry.leaf_colls,
+            entry.other_leaf_colls,
+            entry.lights_found,
+            if entry.over_found { "y" } else { "n" }
+        ));
+    }
+    if !census.entries.is_empty() {
+        line.push_str(&format!(
+            "; parnik.def={:?} lodriver={:?}",
+            census.parnik_def_bytes, census.lodriver_predicted
+        ));
+    }
+    line
+}
+
 /// The mission's petrol pump attendants as `C_pumper::GameInit` (GAME
-/// 0x47caa0, not owned) would find them (host diagnostics; see
+/// 0x47caa0, owned) would find them (host diagnostics; see
 /// `lhr_engine::actor_world::PumperCensusEntry` and
 /// `MissionLoadSession::pumper_census`): each one's ids, the scene and
 /// bone frames found, its home web node, the dependencies with no owner,
@@ -1284,6 +1316,7 @@ pub(super) fn run_freeride_start(
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
     writeln!(report, "{}", pumper_census_line(&session)).unwrap();
+    writeln!(report, "{}", bridge_census_line(&session)).unwrap();
     writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,
@@ -1895,6 +1928,7 @@ pub fn run(
     writeln!(report, "{}", box_census_line(&mut session)).unwrap();
     writeln!(report, "{}", door_census_line(&session)).unwrap();
     writeln!(report, "{}", pumper_census_line(&session)).unwrap();
+    writeln!(report, "{}", bridge_census_line(&session)).unwrap();
     writeln!(report, "{}", traffic_census_lines(&session)).unwrap();
     writeln!(
         report,

@@ -731,3 +731,160 @@ fn listed_dynamic_objects_refuse_load_delete_and_game_done_with_no_effect() {
     owner.load_collision("b", true, &mut scene).unwrap();
     assert_eq!(owner.counts().dynamic_objects, 0);
 }
+
+#[test]
+fn find_colls_by_frame_preserves_native_array_order_and_mutates_flags_and_matrices() {
+    use crate::collision_volumes::VolumeGeometry;
+    use crate::game_collision::COLLHF_MOVING;
+
+    // 1. With no installed level, FindCollsByFrame returns 0 and leaves `out` untouched.
+    let mut owner = GameCollision::default();
+    let sentinel = PrimitiveId {
+        kind: PrimitiveKind::Aabb,
+        index: 7,
+    };
+    let mut out = vec![sentinel];
+    assert_eq!(owner.find_colls_by_frame(FrameKey(10), &mut out), 0);
+    assert_eq!(out, vec![sentinel]);
+
+    // 2. Build a KLZ with 1 of each non-face volume kind bound to link 0 ("leaf").
+    let mut klz = Vec::new();
+    let names = b"leaf\0";
+    let link_table_off = 0x18usize;
+    let link_rec_off = link_table_off + 4;
+    let data_off = (link_rec_off + 4 + names.len() + 3) & !3;
+    klz.extend_from_slice(b"GifC");
+    klz.extend_from_slice(&5u32.to_le_bytes());
+    klz.extend_from_slice(&(data_off as u32).to_le_bytes());
+    klz.extend_from_slice(&1u32.to_le_bytes()); // 1 link
+    klz.extend_from_slice(&0u32.to_le_bytes());
+    klz.extend_from_slice(&0u32.to_le_bytes());
+    // Link 0 offset -> [flags=0, "leaf\0"]
+    klz.extend_from_slice(&(link_rec_off as u32).to_le_bytes());
+    klz.extend_from_slice(&0u32.to_le_bytes());
+    klz.extend_from_slice(names);
+    while klz.len() < data_off {
+        klz.push(0);
+    }
+
+    let mut data = vec![0u8; 0x68];
+    let put_u32 = |buf: &mut [u8], at: usize, v: u32| {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_f32 = |buf: &mut [u8], at: usize, v: f32| {
+        put_u32(buf, at, v.to_bits());
+    };
+    // Grid: [-10..10] x [-10..10], 1x1 cell
+    put_f32(&mut data, 0x00, -10.0);
+    put_f32(&mut data, 0x04, -10.0);
+    put_f32(&mut data, 0x08, 10.0);
+    put_f32(&mut data, 0x0c, 10.0);
+    put_f32(&mut data, 0x10, 20.0);
+    put_f32(&mut data, 0x14, 20.0);
+    put_u32(&mut data, 0x18, 1);
+    put_u32(&mut data, 0x1c, 1);
+    put_f32(&mut data, 0x20, 4.0);
+    // 1 of each non-face volume kind
+    put_u32(&mut data, 0x38, 1); // xtobbs
+    put_u32(&mut data, 0x40, 1); // aabbs
+    put_u32(&mut data, 0x48, 1); // spheres
+    put_u32(&mut data, 0x50, 1); // obbs
+    put_u32(&mut data, 0x58, 1); // cylinders
+                                 // Grid X lines (width+1=2), Z lines (height+1=2), and reserved dword
+    push_f32s(&mut data, &[-10.0, 10.0, -10.0, 10.0]);
+    data.extend_from_slice(&[0; 4]);
+
+    // Sequential KLZ volume order: Aabb, XtObb, Cylinder, Obb, Sphere
+    let push_vol = |buf: &mut Vec<u8>, tag: u32, stride: usize| {
+        let mut rec = vec![0u8; stride];
+        rec[0..4].copy_from_slice(&(tag | 0x80).to_le_bytes());
+        rec[4..8].copy_from_slice(&0u32.to_le_bytes()); // link 0
+        buf.extend_from_slice(&rec);
+    };
+    push_vol(&mut data, 0x81, 0x20); // Aabb
+    push_vol(&mut data, 0x80, 0xb8); // XtObb
+    push_vol(&mut data, 0x84, 0x14); // Cylinder
+    push_vol(&mut data, 0x83, 0xa0); // Obb
+    push_vol(&mut data, 0x82, 0x18); // Sphere
+                                     // Cell table header + 1 empty cell
+    data.extend_from_slice(&[0; 4]);
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&[0; 8]);
+    push_f32s(&mut data, &[0.0]);
+    klz.extend_from_slice(&data);
+
+    let mut scene = Scene::with(klz);
+    let leaf_key = FrameKey(77);
+    scene.frames.push((b"leaf", leaf_key, 6));
+    owner
+        .load_collision("bridge_klz", true, &mut scene)
+        .unwrap();
+
+    // Must scan in exact Game.exe 0x5ca5c0 order: XtObb, Aabb, Sphere, Obb, Cylinder!
+    let count = owner.find_colls_by_frame(leaf_key, &mut out);
+    assert_eq!(count, 5);
+    assert_eq!(
+        out,
+        vec![
+            PrimitiveId {
+                kind: PrimitiveKind::XtObb,
+                index: 0,
+            },
+            PrimitiveId {
+                kind: PrimitiveKind::Aabb,
+                index: 0,
+            },
+            PrimitiveId {
+                kind: PrimitiveKind::Sphere,
+                index: 0,
+            },
+            PrimitiveId {
+                kind: PrimitiveKind::Obb,
+                index: 0,
+            },
+            PrimitiveId {
+                kind: PrimitiveKind::Cylinder,
+                index: 0,
+            },
+        ]
+    );
+    // Unmatched frame clears `out` and returns 0.
+    assert_eq!(owner.find_colls_by_frame(FrameKey(999), &mut out), 0);
+    assert!(out.is_empty());
+
+    // Mutate flags and OBB/XTOBB matrices in place and read back via volume / volume_geometry.
+    let level = owner.level_mut().unwrap();
+    let obb_id = PrimitiveId {
+        kind: PrimitiveKind::Obb,
+        index: 0,
+    };
+    let flags = level.or_volume_flags(obb_id, COLLHF_MOVING).unwrap();
+    assert_ne!(flags & COLLHF_MOVING, 0);
+    assert_eq!(level.volume(obb_id).unwrap().properties, flags);
+    let mat = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 7.0, 1.0,
+    ];
+    let inv = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -5.0, -6.0, -7.0, 1.0,
+    ];
+    level.set_volume_matrices(obb_id, mat, inv).unwrap();
+    assert_eq!(
+        level.volume_geometry(obb_id),
+        Some(VolumeGeometry::Obb {
+            extent_min: [0.0; 3],
+            extent_max: [0.0; 3],
+            matrix: mat,
+            inverse: inv,
+        })
+    );
+    assert!(level
+        .set_volume_matrices(
+            PrimitiveId {
+                kind: PrimitiveKind::Sphere,
+                index: 0,
+            },
+            mat,
+            inv,
+        )
+        .is_err());
+}

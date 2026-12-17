@@ -66,6 +66,10 @@ pub const DYNCOLLF_UPPER: u32 = 0x2;
 /// game/collision/g_colls.h:106; `0x100000`, stored by `C_pumper::GameInit`
 /// GAME 0x47e3b7 and 0x47e4ad).
 pub const DYNCOLLF_DOG_PUMPER: u32 = 0x10_0000;
+/// `tDynamicCollObject::flags` `DYNCOLLF_TRACK` (mafia-re c894500
+/// game/collision/g_colls.h:108; `0x200000`, stored by `C_bridge::GameInit`
+/// GAME `0x569d7c` on `nadparnik_coll`).
+pub const DYNCOLLF_TRACK: u32 = 0x20_0000;
 /// `tDynamicCollObject::flags` of a physical thing (`DYNCOLLF_PHTHING`,
 /// mafia-re c894500 game/collision/g_colls.h:94).
 pub const DYNCOLLF_PHTHING: u32 = 0x800;
@@ -108,6 +112,10 @@ pub enum DynamicCollisionMatrix {
     DoorInvMatrix(ActorReferenceId),
     /// `C_pumper::inv_matrix` (+0x268) of the actor.
     PumperInvMatrix(ActorReferenceId),
+    /// `C_bridge::nadparnik_matrix` (+0xb8) of the actor.
+    BridgeNadparnikMatrix(ActorReferenceId),
+    /// `C_bridge::nadparnik_inv_matrix` (+0xf8) of the actor.
+    BridgeNadparnikInvMatrix(ActorReferenceId),
     /// `C_traffic_element::inv_matrix` (+0x10c) of a generator's pedestrian,
     /// by the generator and the element's index in its `elements` array.
     TrafficElementInvMatrix {

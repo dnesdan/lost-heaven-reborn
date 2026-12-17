@@ -901,6 +901,110 @@ fn enum_children(
     Ok(ENUM_OK)
 }
 
+/// Self-first depth-first walk of `I3D_frame::GetChildFrame` (LS3DF RVA
+/// `0x1c360`, VA `0x1001c360`, `LS3DF.dll`
+/// `e211c85009440d6c032f2074d79184f074a9a046574648745c2594b4cef178a6`) over
+/// live `ModelArena` frames.
+///
+/// Unlike [`enum_subtree`] (`0x1c020`, which compares `m_pOrigName` /
+/// `original_name_bytes`), `GetChildFrame` compares the full stored name
+/// `m_pName` (`name_bytes`, rejecting `name_is_null`) so model-prefixed
+/// frames such as `watercity.RED11` and `watercity.nadparnik1` resolve as
+/// in native `I3D_scene::FindFrame` (`0x49210`). Both case-insensitive arms
+/// (exact `stricmp` and wildcard CRT `toupper` `0x1008dc0b`) require
+/// [`crate::frame_name_comparison::Ls3dfNameLocale::InitialC`]; embedded NUL
+/// in stored `name_bytes` or a `NonDefault` locale on a case-insensitive
+/// check returns an explicit [`FrameLookupError`].
+pub fn get_child_frame_in_arena(
+    arena: &ModelArena,
+    root: FrameKey,
+    name: Option<&[u8]>,
+    flags: u32,
+    visits: usize,
+) -> Result<Option<FrameKey>, FrameLookupError> {
+    if visits == 0 || visits > MAX_LOOKUP_VISITS {
+        return Err(FrameLookupError::InvalidBudget);
+    }
+    arena.frame(root).map_err(|_| subtree_stale(root))?;
+    let mut active = Vec::new();
+    active
+        .try_reserve(visits)
+        .map_err(|_| FrameLookupError::Allocation)?;
+    let mut remaining = visits;
+    get_child_frame_recurse(arena, root, name, flags, &mut active, &mut remaining)
+}
+
+fn get_child_frame_recurse(
+    arena: &ModelArena,
+    key: FrameKey,
+    name: Option<&[u8]>,
+    flags: u32,
+    active: &mut Vec<FrameKey>,
+    remaining: &mut usize,
+) -> Result<Option<FrameKey>, FrameLookupError> {
+    use crate::frame_name_comparison::{enum_name_matches, Ls3dfNameLocale, NameComparisonError};
+
+    if *remaining == 0 {
+        return Err(FrameLookupError::VisitLimit);
+    }
+    *remaining -= 1;
+    if active.contains(&key) {
+        return Err(FrameLookupError::Cycle(FrameReferenceId::from_existing(
+            key.0,
+        )));
+    }
+    let kind = arena.state(key).map_err(|_| subtree_stale(key))?.kind;
+    let mut ok = get_child_frame_self_type_accepts(kind, flags);
+    if ok {
+        if let Some(pattern) = name {
+            let stored = arena.frame(key).map_err(|_| subtree_stale(key))?;
+            if stored.name_is_null {
+                ok = false;
+            } else {
+                // Native GetChildFrame uses CRT `stricmp` (exact) and CRT
+                // `toupper` (`0x1008dc0b`, wildcard) when ENUMF_CASESENS is
+                // clear, both consulting LS3DF's LC_CTYPE.
+                if flags & 0x20000 == 0 && arena.frame_name_locale != Ls3dfNameLocale::InitialC {
+                    return Err(FrameLookupError::UnsupportedLocale);
+                }
+                ok = enum_name_matches(
+                    arena.frame_name_locale,
+                    subtree_c_str(pattern),
+                    &stored.name_bytes,
+                    flags,
+                )
+                .map_err(|error| match error {
+                    NameComparisonError::EmbeddedNul => FrameLookupError::UnsupportedName,
+                    NameComparisonError::UnsupportedLocale => FrameLookupError::UnsupportedLocale,
+                })?;
+            }
+        }
+    }
+    if ok {
+        return Ok(Some(key));
+    }
+
+    active.push(key);
+    let mut at = arena.links(key).map_err(|_| subtree_stale(key))?.child;
+    let mut seen_siblings = HashSet::new();
+    while let Some(child) = at {
+        if !seen_siblings.insert(child.0) {
+            active.pop();
+            return Err(FrameLookupError::Cycle(FrameReferenceId::from_existing(
+                child.0,
+            )));
+        }
+        if let Some(found) = get_child_frame_recurse(arena, child, name, flags, active, remaining)?
+        {
+            active.pop();
+            return Ok(Some(found));
+        }
+        at = arena.links(child).map_err(|_| subtree_stale(child))?.next;
+    }
+    active.pop();
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

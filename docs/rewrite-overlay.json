@@ -18330,6 +18330,42 @@
       "symbol": "lhr_engine::mission_load_session::MissionLoadSession::pumper_game_init_in_session",
       "tier": "contract",
       "evidence": "Read on Game.exe 0x47caa0-0x47e6d8 with llvm-objdump (mafia-re c894500 game/actors/C_pumper.cpp:134-372, 92.13%): hides scene cigarette children, creates/opens/links/positions/rotates/updates 4 cigarette FRAME_MODELs (exact binary float bits) and turns them off in order [0, 2, 1, 3], relinks/debustizes/unshadows/animates _pumpa_hadice%i, runs C_actor::GameInit, sets state = PUMPER_STATE_IDLE (1), anims.Init + SetAnim(0.0f) (ANIM_BREATH01A), finds _pumpa%i and _pumpa_camera%i, reads ANIM_PUMPAR notify notes 0x2a/0x2b for pump_time (unsigned < 1000 => 1000), resolves home_node_id and connection 0 for pos/dir (x*x + y*y + z*z normalize), builds and DynInserts colls[0] (DYNCOLL_SPHERE, 0x100002) and colls[1] (DYNCOLL_OBB, 0x100001) with inv_matrix, resets ground_timer (rnd(100)+100), installs notify LS3D_CALLBACK_NOTE (0x4809c0), calls InitSounds, resets wait_timer (rnd(2000)+2000), calls LoadTrack for turn1/Nuda01/Nuda02.tck into session animation_tracks, finds _pumpa_pumpa%i, DebustizeFrame + NoShadowFrame, clears particles to -1, and calls ground() (0x47f830). Promoted to owned class in ActorsGameInit; host PumperRelease cleans up all state at terminal disposal. Pinned by actors_game_init_runs_pumper_game_init_and_ground_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca5c0",
+      "va": "0x5ca5c0",
+      "name": "g_collision::FindCollsByFrame",
+      "symbol": "lhr_engine::game_collision::GameCollision::find_colls_by_frame",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x5ca5c0-0x5ca78a with llvm-objdump (mafia-re c894500 game/collision/g_c_linebs.cpp:141-173): returns 0 without clearing out when level is NULL (0x5ca5c9-0x5ca5d0); otherwise clears out and scans all five non-face level volume arrays in binary order (xtobbs +0x38/+0x3c stride 0xb8, aabbs +0x40/+0x44 stride 0x20, spheres +0x48/+0x4c stride 0x18, obbs +0x50/+0x54 stride 0xa0, cylinders +0x58/+0x5c stride 0x14), pushing every volume whose bound frame equals frm and returning out.len(). Pinned by find_colls_by_frame_preserves_native_array_order_and_mutates_flags_and_matrices and actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xba930",
+      "va": "0x4ba930",
+      "name": "C_traffic_car::GetBridgeCarCount",
+      "symbol": "lhr_engine::bridge_actor::TrafficBridgeCarRegistry::get_bridge_car_count",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x4ba930-0x4ba9ba with llvm-objdump (mafia-re c894500 game/vehicles/C_trf_c.cpp:3867-3890): reverse-scans v_bridges (0x63d858) for matching bridge actor, then reverse-scans v_elems (0x63d848) counting cars whose driver path[next].road_node == node or (next > 0 && path[next - 1].road_node == node). Called by C_bridge::AI (0x56802b) during BRIDGE_SIGNAL. Pinned by traffic_bridge_car_count_matches_reverse_scan_and_prev_next_nodes and actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16a7b0",
+      "va": "0x56a7b0",
+      "name": "C_bridge::ShutDown",
+      "symbol": "lhr_engine::actor_world::ActorWorld::bridge_shut_down",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x56a7b0-0x56a7d2 with llvm-objdump (mafia-re c894500 game/actors/C_bridge.cpp:841-846): stores shut byte at +0x13c and, when nadparnik_coll (+0xb4) is non-null, calls gifCollision.DynErase(nadparnik_coll) (0x5c38b0). Wired onto MissionLoadSession::bridge_shut_down_in_session. Pinned by actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16a600",
+      "va": "0x56a600",
+      "name": "C_bridge::GameDone",
+      "symbol": "lhr_engine::actor_world::ActorWorld::bridge_game_done",
+      "tier": "contract",
+      "evidence": "Read on Game.exe 0x56a600-0x56a6a5 with llvm-objdump (mafia-re c894500 game/actors/C_bridge.cpp:755-785): DynErase + delete nadparnik_coll, call C_actor::GameDone (0x4063e0), release sound and signal_sound, for index != 0 release parnik[0..2] model/leonardo/kate (host release_bridge_game_init_for_disposal additionally releases parnik[i].sound omitted by native GameDone), and set globalFirstBridge = true. Pinned by actors_game_init_runs_bridge_game_init_ai_update_shutdown_gamedone_with_zero_leaks. Contract tier: no differential run."
     }
   ],
   "vm": {

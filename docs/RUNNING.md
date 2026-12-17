@@ -439,6 +439,37 @@ static `TestLineV` from each attendant's home web node against Freeride's live
 -62.435123]`, `pumpar`: `[-1779.9609, -4.9091587, -211.45119]`). Terminal
 disposal leaves no owner, with the same 25 Open loading presents, 1 Init scene
 present and 2 Init loading presents.
+A December 17, 2026 rerun ports `g_collision::FindCollsByFrame` (GAME
+`0x5ca5c0`, scanning `XtObb`, `Aabb`, `Sphere`, `Obb`, `Cylinder` in native
+order) with live level-volume `COLLHF_MOVING` and OBB/XTOBB matrix updates,
+`C_traffic_car::GetBridgeCarCount` (`0x4ba930`), `C_actor::GameDone`
+(`0x4063e0`), `C_bridge::ShutDown` (`0x56a7b0`), `C_bridge::GameDone`
+(`0x56a600`), and full `C_bridge::GameInit` (`0x569510`), `C_bridge::AI`
+(`0x567fb0`), and `C_bridge::Update` (`0x568540`) (including `tables\parnik.def`,
+two `lodriver.i3d` steamships, and the 60 warmup ticks), and promotes `C_bridge`
+to an owned class in `ActorsGameInit`. Two pre-existing LS3DF lookup gaps
+surfaced by the real-data bridge census were also fixed against pinned
+`LS3DF.dll`: `I3D_scene::FindFrame` (`0x49210`) now walks through
+`I3D_frame::GetChildFrame` (`0x1c360`, comparing full model-prefixed `m_pName`
+instead of `m_pOrigName`), and `I3D_frame::LoadImage` (`0x1d1c0`) now registers
+non-empty loaded frame names into `fast_tree` when `RS_FAST_FIND` is enabled.
+On Freeride owned actors rise to 373 of 419 (89.0%: `C_door×2@0`,
+`C_bridge×2@2`, `C_pumper×3@42`, `C_detector×75@45`, `C_traffic_generator×5@103`,
+`C_box_new×286@131`), leaving 4 unowned classes (`C_railway×38@4`, `C_car×6@108`,
+`C_traffic_car×1@115`, `C_player×1@418`) with zero owned refusals. Because
+unowned classes still refuse `ActorsGameInit` before any effect,
+`C_bridge::GameInit` has not run on Freeride data (its full body, 60 warmup
+ticks, `AI`/`Update`/`ShutDown`/`GameDone`, and zero-leak disposal are verified
+by synthetic session tests); the read-only `C_bridge` census confirms both
+bridges (`LLsklap01`/`LLsklap02` index 0 and `sklapx01`/`sklapx02` index 1)
+resolve `5/5` leaf collision OBBs, all `6/6` `watercity.RED*` visual semaphore
+lights, `watercity.nadparnik1`/`2`, `tables\parnik.def` (680 bytes), and
+`Models\lodriver.i3d`. Terminal disposal adds a host `BridgeRelease` phase for
+interrupted `Init` cleanup; unlike native `C_bridge::GameDone` (`0x56a600`),
+which releases steamship `model`/`leonardo`/`kate` frames but leaks
+`parnik[i].sound`, host `BridgeRelease` also releases `parnik[i].sound` so
+terminal disposal leaves zero owners, with the same 25 Open loading presents,
+1 Init scene present and 2 Init loading presents.
 
 `LoadParticles` reads the particle count from the same startup intake. With
 zero complete records, the vehicle table receives one zeroed entry without an
@@ -574,7 +605,20 @@ The read-only `C_pumper` census runs `TestLineV` against MISE01's live 4.6 MB
 `tree.klz` and predicts clean ground hits for all 3 attendants (`pumpar2`:
 `[-112.89126, 8.469791, -138.62611]`, `pumpar1`: `[-1377.0204, -6.912922,
 -62.435123]`, `pumpar`: `[-1779.9609, -4.9091587, -211.45119]`). Terminal
-disposal leaves no owner.
+disposal leaves no owner. A December 17, 2026 rerun promotes `C_bridge` to an
+owned class in `ActorsGameInit` alongside the `I3D_scene::FindFrame` /
+`I3D_frame::LoadImage` fast-tree fixes described for Freeride: MISE01
+`LoadCollision` resolves 1908 of 5999 links (`set_space_calls=773`, up from
+1632/613 before `LoadImage` registered `scene.i3d` frames in `fast_tree`), and
+owned actors rise to 257 of 293 (87.7%: `C_detector×32@35`, `C_bridge×2@38`,
+`C_pumper×3@41`, `C_traffic_generator×3@69`, `C_door×1@72`, `C_box_new×216@77`),
+leaving 5 unowned classes (`C_railway×27@0`, `C_entity×5@27`, `C_player×1@32`,
+`C_car×2@33`, `C_traffic_car×1@45`) with zero owned refusals. The read-only
+`C_bridge` census confirms both MISE01 bridges (`LLsklap01`/`LLsklap02` index 0
+with `6/6` leaf collision OBBs and `sklapx01`/`sklapx02` index 1 with `5/5`
+leaf collision OBBs) resolve all `6/6` `watercity.RED*` lights,
+`watercity.nadparnik1`/`2`, `tables\parnik.def` (680 bytes), and
+`Models\lodriver.i3d`. Terminal disposal leaves no owner.
 
 With `intern_load` clear, `CarTables` skips its loaders (tyres, materials
 and particles). The loader branches are tested with synthetic

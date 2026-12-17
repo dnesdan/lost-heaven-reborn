@@ -447,6 +447,24 @@ pub struct CollisionLevel {
     pub cells: Vec<LevelCell>,
 }
 
+/// `g_collision_header::flags` moving-surface bit (`COLLHF_MOVING`, mafia-re
+/// c894500 game/collision/g_colls.h:144; `C_bridge::GameInit` GAME `0x5697ef`
+/// and `0x56995a` `orl $0x10000`).
+pub const COLLHF_MOVING: u32 = 0x0001_0000;
+
+/// Order in which `g_collision::FindCollsByFrame` (GAME `0x5ca5c0`, RVA
+/// `0x1ca5c0`) scans the five non-face level volume arrays:
+/// `xtobbs` (+0x38/+0x3c, stride 0xb8), `aabbs` (+0x40/+0x44, stride 0x20),
+/// `spheres` (+0x48/+0x4c, stride 0x18), `obbs` (+0x50/+0x54, stride 0xa0),
+/// `cylinders` (+0x58/+0x5c, stride 0x14).
+const FIND_COLLS_ORDER: [PrimitiveKind; 5] = [
+    PrimitiveKind::XtObb,
+    PrimitiveKind::Aabb,
+    PrimitiveKind::Sphere,
+    PrimitiveKind::Obb,
+    PrimitiveKind::Cylinder,
+];
+
 impl CollisionLevel {
     fn stored(data: Vec<u8>) -> Self {
         Self {
@@ -551,9 +569,110 @@ impl CollisionLevel {
         None
     }
 
+    fn volume_slice(&self, target: PrimitiveKind) -> Option<&[LevelVolume]> {
+        let mut start = 0;
+        for (kind, count_at) in VOLUME_ARRAYS {
+            let count = self.count(count_at)? as usize;
+            if kind == target {
+                return self.volumes.get(start..start + count);
+            }
+            start += count;
+        }
+        None
+    }
+
+    fn volume_record_base(&self, primitive: PrimitiveId) -> Option<usize> {
+        let layout = self.layout?;
+        let (array_idx, count_at) = VOLUME_ARRAYS
+            .iter()
+            .enumerate()
+            .find_map(|(i, &(kind, count_at))| (kind == primitive.kind).then_some((i, count_at)))?;
+        if primitive.index >= self.count(count_at)? as usize {
+            return None;
+        }
+        let base = layout.volumes[array_idx].checked_add(
+            i64::try_from(primitive.index)
+                .ok()?
+                .checked_mul(primitive.kind.stride() as i64)?,
+        )?;
+        let start = usize::try_from(base).ok()?;
+        let end = start.checked_add(primitive.kind.stride())?;
+        (end <= self.data.len()).then_some(start)
+    }
+
     /// Look up the bound volume metadata for a non-face primitive.
     pub fn volume(&self, primitive: PrimitiveId) -> Option<&LevelVolume> {
         self.volumes.get(self.volume_slot(primitive)?)
+    }
+
+    /// Bitwise-OR `bits` into a non-face volume's `flags` dword (offset `0x0`
+    /// of its KLZ record and `LevelVolume::properties`). Used by
+    /// `C_bridge::GameInit` (`0x5697ef`/`0x56995a`) to set `COLLHF_MOVING`.
+    pub fn or_volume_flags(&mut self, primitive: PrimitiveId, bits: u32) -> Result<u32, String> {
+        let slot = self
+            .volume_slot(primitive)
+            .ok_or_else(|| format!("unknown collision volume {primitive:?}"))?;
+        let base = self
+            .volume_record_base(primitive)
+            .ok_or_else(|| format!("collision volume {primitive:?} outside level buffer"))?;
+        let volume = self
+            .volumes
+            .get_mut(slot)
+            .ok_or_else(|| format!("unbound collision volume {primitive:?}"))?;
+        let current = u32::from_le_bytes(self.data[base..base + 4].try_into().unwrap());
+        let updated = current | bits;
+        self.data[base..base + 4].copy_from_slice(&updated.to_le_bytes());
+        volume.properties = updated;
+        Ok(updated)
+    }
+
+    /// Overwrite the stored world `matrix` and `inv_matrix` of an `XtObb`
+    /// (`0x38` / `0x78`) or `Obb` (`0x20` / `0x60`) level volume in place,
+    /// matching `C_bridge::Update` (GAME `0x5685c4..0x5687c2`).
+    pub fn set_volume_matrices(
+        &mut self,
+        primitive: PrimitiveId,
+        matrix: [f32; 16],
+        inv_matrix: [f32; 16],
+    ) -> Result<(), String> {
+        let (mat_off, inv_off) = match primitive.kind {
+            PrimitiveKind::XtObb => (56usize, 120usize),
+            PrimitiveKind::Obb => (32usize, 96usize),
+            other => {
+                return Err(format!(
+                    "set_volume_matrices requires XtObb or Obb, got {other:?}"
+                ));
+            }
+        };
+        let base = self
+            .volume_record_base(primitive)
+            .ok_or_else(|| format!("collision volume {primitive:?} outside level buffer"))?;
+        for (i, value) in matrix.into_iter().enumerate() {
+            let at = base + mat_off + i * 4;
+            self.data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (i, value) in inv_matrix.into_iter().enumerate() {
+            let at = base + inv_off + i * 4;
+            self.data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Scan the five non-face volume arrays in native `FindCollsByFrame` order
+    /// (`XtObb`, `Aabb`, `Sphere`, `Obb`, `Cylinder`) and push every volume
+    /// bound to `frame` into `out`.
+    pub fn find_colls_by_frame(&self, frame: FrameKey, out: &mut Vec<PrimitiveId>) -> usize {
+        out.clear();
+        for kind in FIND_COLLS_ORDER {
+            if let Some(slice) = self.volume_slice(kind) {
+                for vol in slice {
+                    if vol.frame == Some(frame) {
+                        out.push(vol.primitive);
+                    }
+                }
+            }
+        }
+        out.len()
     }
 
     /// Read the stored geometry of one non-face volume record directly from
@@ -796,6 +915,20 @@ impl GameCollision {
     /// it (see [`CollisionLevel::phase`]).
     pub fn level(&self) -> Option<&CollisionLevel> {
         self.level.as_ref()
+    }
+    pub fn level_mut(&mut self) -> Option<&mut CollisionLevel> {
+        self.level.as_mut()
+    }
+    /// GAME `0x5ca5c0` (RVA `0x1ca5c0`) `g_collision::FindCollsByFrame`:
+    /// with no installed level returns `0` without touching `out` (`0x5ca5c9`..
+    /// `0x5ca5d0`); otherwise clears `out` and appends every non-face level
+    /// volume whose bound frame is `frame` in native array order (`XtObb`,
+    /// `Aabb`, `Sphere`, `Obb`, `Cylinder`), returning `out.len()`.
+    pub fn find_colls_by_frame(&self, frame: FrameKey, out: &mut Vec<PrimitiveId>) -> usize {
+        let Some(level) = self.level.as_ref() else {
+            return 0;
+        };
+        level.find_colls_by_frame(frame, out)
     }
     pub fn level_size(&self) -> u32 {
         self.level_size
