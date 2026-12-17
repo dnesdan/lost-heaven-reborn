@@ -1,4 +1,4 @@
-//! C_traffic_car derived storage for the original PC actor lifecycle (kind 12).
+//! `C_traffic_car` derived storage, runtime pool, and simulation lifecycle (kind 12).
 //!
 //! Game.exe SHA25608398317c8dc423dbb3e559f0ba53c207a8eaf5bcefa915dff83b7a86416ab27;
 //! constructor VA0x4aa7a0, Init0x4aa860, LoadData0x4aad20,
@@ -8,20 +8,24 @@
 //! are byte offsets into the derived object; the base C_actor occupies 0x70.
 //! Member names are descriptive PC projections; no PS2 member layout is assumed.
 //!
-//! PR3 parity (mafia-re `pr3`, commits 32b1b33..b0c02ef): constructor stores,
-//! `DecrementCount` 0x4b9560, `SaveGameSave` 0x4bc160 / `SaveGameLoad`
-//! 0x4bc190 (u16 tag 1), `SaveData` 0x4aabf0 (version 5 + three tuning
-//! words + field 0x21c + counted 0x20-byte names). `RemoveAllCars` 0x4bad80
-//! and `RemoveCar` 0x4bbe90 remain unimplemented stubs; the previous vulgar
-//! working names are retired. `LoadData` 0x4aad20 remains a stub. Static
-//! coefficients live in [`TrafficTuning`]; the static traffic count lives in
-//! [`TrafficCarCount`].
+//! Ported from `mafia-re/game/vehicles/C_trf_c.{h,cpp}`: constructor stores,
+//! `Scipni` 0x4aaa00, `DuplicateFrom` 0x4aab20, `SaveData` 0x4aabf0,
+//! `LoadData` 0x4aad20, `AI` 0x4afc40, `Update` 0x4b5270, `GameInit` 0x4b54a0,
+//! `GameDone` 0x4b8010, `Corovacka` 0x4b8480, `GetParkingCars` 0x4b8540,
+//! `ChlupatejVystrik` 0x4b9560, `MafianVystrik` 0x4b9580,
+//! `IsPossibleColl` 0x4ba9c0, `Hit` 0x4baad0, `TakATedSiVasKupim_Vsecky`
+//! (`RemoveAllCars`) 0x4bad80, `VypraskeeeKaaaru` (`RemoveCar`) 0x4bbe90,
+//! `SaveGameGetSize` 0x4bc150, `SaveGameSave` 0x4bc160, `SaveGameLoad` 0x4bc190.
+
+#![forbid(unsafe_code)]
 
 #[path = "ai_driver.rs"]
 pub mod driver;
 
+use crate::actor_world::{ACTSTATE_ACTIVE, ACTSTATE_NONE};
 use crate::frame_transform::FrameKey;
-use crate::native_precision::{add, div, mul, sub};
+use crate::mission_options::{OPTION_HIGH, OPTION_LOW, OPTION_MEDIUM};
+use crate::native_precision::{add, div, mul, sqrt, sub};
 use crate::native_transform::ftol_low_word;
 use crate::script_scheduler::ActorReferenceId;
 
@@ -481,45 +485,182 @@ impl TrafficSaveData {
     }
 }
 
-/// Still-unimplemented traffic-list removals. The entries name the original
-/// PC addresses; the vulgar working names are retired.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrafficRemovalError {
-    Unsupported { entry: u32 },
-}
-
-/// `C_traffic_car::RemoveAllCars` 0x4bad80: removes every active car.
-/// Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::TakATedSiVasKupim_Vsecky` (`RemoveAllCars`) GAME VA `0x4bad80`,
+/// RVA `0xbad80` (`mafia-re/game/vehicles/C_trf_c.cpp:3960-3969`).
 pub const REMOVE_ALL_CARS_ENTRY: u32 = 0x4bad80;
-/// `C_traffic_car::RemoveCar` 0x4bbe90: removes one actor's traffic car.
-/// Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::VypraskeeeKaaaru` (`RemoveCar`) GAME VA `0x4bbe90`,
+/// RVA `0xbbe90` (`mafia-re/game/vehicles/C_trf_c.cpp:4173-4238`).
 pub const REMOVE_CAR_ENTRY: u32 = 0x4bbe90;
-
-pub fn remove_all_cars() -> Result<(), TrafficRemovalError> {
-    Err(TrafficRemovalError::Unsupported {
-        entry: REMOVE_ALL_CARS_ENTRY,
-    })
-}
-
-pub fn remove_car(_actor: u32) -> Result<(), TrafficRemovalError> {
-    Err(TrafficRemovalError::Unsupported {
-        entry: REMOVE_CAR_ENTRY,
-    })
-}
-
-/// `C_traffic_car::Scipni` entry, GAME RVA 0xaaa00 (VA 0x4aaa00; mafia-re
-/// game/vehicles/C_trf_c.cpp:35-39 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): hides (`hide`) or
-/// shows the traffic's cars. The frame/scene visibility owners stay outside
-/// this contract, so the boundary is explicit.
+/// `C_traffic_car::Scipni` GAME VA `0x4aaa00`, RVA `0xaaa00`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:141-165`).
 pub const SCIPNI_ENTRY: u32 = 0x4aaa00;
 
-/// Original `C_traffic_car::Scipni` stub: reports the visibility-owner
-/// boundary instead of staging hidden state.
-pub fn scipni(_hide: bool) -> Result<(), TrafficRemovalError> {
-    Err(TrafficRemovalError::Unsupported {
-        entry: SCIPNI_ENTRY,
-    })
+/// Vehicle body-collision detail flag (`VEHDETAIL_BODY_COLLS`, `C_Vehicle.h:342`).
+pub const TRAFFIC_VEHDETAIL_BODY_COLLS: u32 = 0x10;
+/// Human exit-vehicle action code (`HUMAN_USE_OUT`, `C_human.h:336`).
+pub const TRAFFIC_HUMAN_USE_OUT: u32 = 2;
+/// AI spawn/cull cadence in ms (`C_trf_c.cpp:1725`).
+pub const TRAFFIC_SPAWN_PERIOD_MS: u32 = 350;
+/// AI parking lane-change cadence in ms (`C_trf_c.cpp:1785`).
+pub const TRAFFIC_LANE_CHANGE_PERIOD_MS: u32 = 5000;
+/// Sound visibility squared-distance cutoffs by `game_effects` (`C_trf_c.cpp:1728-1733`).
+pub const TRAFFIC_SOUND_RANGE_LOW: f32 = 3600.0;
+pub const TRAFFIC_SOUND_RANGE_MEDIUM: f32 = 10_000.0;
+pub const TRAFFIC_SOUND_RANGE_HIGH: f32 = 19_600.0;
+/// Squared distance from player under which `VEHDETAIL_BODY_COLLS` is enabled (`C_trf_c.cpp:2035`).
+pub const TRAFFIC_NEAR_PLAYER_DIST_SQ: f32 = 64.0;
+/// Speed threshold below which mafia chase occupants exit (`C_trf_c.cpp:2755`).
+pub const TRAFFIC_MAFIAN_EXIT_SPEED: f32 = 0.5;
+/// Road near-node marker bit (`NEARNODE_FLAG`, `road_web.h:111`).
+pub const TRAFFIC_NEARNODE_FLAG: u16 = 0x8000;
+
+/// Backend hooks for [`remove_car`] (`C_traffic_car::VypraskeeeKaaaru`
+/// `0x4bbe90`, `mafia-re/game/vehicles/C_trf_c.cpp:4173-4238`).
+pub trait TrafficRemoveCarBackend {
+    /// Equivalent of `act_mission->GetGame()->DelDriverMan(model)`.
+    fn del_driver_man(&mut self, model: FrameKey);
+    /// Equivalent of `model->LinkTo(NULL, 0); model->Release();`.
+    fn unlink_and_release_frame(&mut self, model: FrameKey);
+}
+
+/// Backend hooks for [`scipni`] (`C_traffic_car::Scipni` `0x4aaa00`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:141-165`).
+pub trait TrafficScipniBackend {
+    /// Equivalent of `act_mission->GetGame()->IsNightMission()`.
+    fn is_night_mission(&self) -> bool;
+    /// Equivalent of `car->GetUpperCollOn()`.
+    fn get_upper_coll_on(&self, car: u32) -> bool;
+    /// Equivalent of `car->SetMainLights(on)`.
+    fn set_main_lights(&mut self, car: u32, on: bool);
+    /// Equivalent of `car->SetDynamicCollsOn(on, upper)`.
+    fn set_dynamic_colls_on(&mut self, car: u32, on: bool, upper: bool);
+    /// Equivalent of `frame->SetOn(on)`.
+    fn set_frame_on(&mut self, frame: u32, on: bool);
+    /// Equivalent of `frame->Update()`.
+    fn update_frame(&mut self, frame: u32);
+    /// Equivalent of `car->Update(time_ms)`.
+    fn update_car(&mut self, car: u32, time_ms: u32);
+}
+
+/// Original `C_traffic_car::TakATedSiVasKupim_Vsecky` (`RemoveAllCars`), GAME
+/// RVA `0xbad80` (VA `0x4bad80`; `mafia-re/game/vehicles/C_trf_c.cpp:3960-3969`):
+/// deactivates every active external (`elem->active && elem->external`) traffic
+/// slot via `deactivate_elem(runtime, slot_index, false)`. Returns the number
+/// of slots deactivated.
+pub fn remove_all_cars<F>(runtime: &mut TrafficCarRuntime, mut deactivate_elem: F) -> usize
+where
+    F: FnMut(&mut TrafficCarRuntime, usize, bool),
+{
+    let count = runtime.num_elems.min(runtime.elems.len());
+    let mut removed = 0usize;
+    for i in 0..count {
+        let should_deactivate = runtime
+            .element_at(i)
+            .is_some_and(|elem| elem.active && elem.external);
+        if should_deactivate {
+            deactivate_elem(runtime, i, false);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Original `C_traffic_car::VypraskeeeKaaaru` (`RemoveCar`), GAME RVA `0xbbe90`
+/// (VA `0x4bbe90`; `mafia-re/game/vehicles/C_trf_c.cpp:4173-4238`): removes
+/// `actor` from `statics.v_elems_external` if present (deleting its driver and
+/// driver/passenger models and swap-removing the entry), otherwise searches
+/// `runtime.elems[0..num_elems]` in reverse, tears down the matching element's
+/// driver and models, clears the slot, and swap-removes matching entries from
+/// `statics.v_elems`. Returns `true` if the car was found and removed.
+pub fn remove_car<B: TrafficRemoveCarBackend>(
+    runtime: &mut TrafficCarRuntime,
+    statics: &mut TrafficCarStatics,
+    actor: ActorReferenceId,
+    backend: &mut B,
+) -> bool {
+    for i in (0..statics.v_elems_external.len()).rev() {
+        if statics.v_elems_external[i].car == Some(actor) {
+            let mut elem = statics.v_elems_external.swap_remove(i);
+            elem.driver = None;
+            if let Some(driver_model) = elem.driver_model.take() {
+                backend.del_driver_man(driver_model);
+                backend.unlink_and_release_frame(driver_model);
+            }
+            if let Some(passenger_model) = elem.passenger_model.take() {
+                backend.del_driver_man(passenger_model);
+                backend.unlink_and_release_frame(passenger_model);
+            }
+            return true;
+        }
+    }
+
+    let limit = runtime.num_elems.min(runtime.elems.len());
+    for j in (0..limit).rev() {
+        let matches_actor = runtime
+            .element_at(j)
+            .is_some_and(|elem| elem.car == Some(actor));
+        if matches_actor {
+            if let Some(elem) = runtime.element_at_mut(j) {
+                if elem.driver.is_some() {
+                    elem.driver = None;
+                    if let Some(driver_model) = elem.driver_model.take() {
+                        backend.del_driver_man(driver_model);
+                        backend.unlink_and_release_frame(driver_model);
+                    }
+                    if let Some(passenger_model) = elem.passenger_model.take() {
+                        backend.del_driver_man(passenger_model);
+                        backend.unlink_and_release_frame(passenger_model);
+                    }
+                    elem.active = false;
+                }
+            }
+            runtime.elems[j] = None;
+            let car_id = actor.identity();
+            for k in (0..statics.v_elems.len()).rev() {
+                if statics.v_elems[k].car == car_id {
+                    statics.v_elems.swap_remove(k);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Original `C_traffic_car::Scipni`, GAME RVA `0xaaa00` (VA `0x4aaa00`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:141-165`): sets `scipni_vcil = hide`,
+/// then walks `v_elems` in reverse updating each traffic car's main lights
+/// (turned off only on night missions when hiding; turned on unconditionally
+/// when showing), dynamic collisions (preserving `GetUpperCollOn`), frame
+/// visibility (`!hide`), frame update, and `car->Update(1)`. Returns the number
+/// of traffic cars updated.
+pub fn scipni<B: TrafficScipniBackend>(
+    statics: &mut TrafficCarStatics,
+    hide: bool,
+    backend: &mut B,
+) -> usize {
+    statics.scipni_vcil = hide;
+    let mut updated = 0usize;
+    for slot in statics.v_elems.iter().rev() {
+        if slot.is_empty() {
+            continue;
+        }
+        let upper = backend.get_upper_coll_on(slot.car);
+        if hide {
+            if backend.is_night_mission() {
+                backend.set_main_lights(slot.car, false);
+            }
+            backend.set_dynamic_colls_on(slot.car, false, upper);
+        } else {
+            backend.set_main_lights(slot.car, true);
+            backend.set_dynamic_colls_on(slot.car, true, upper);
+        }
+        backend.set_frame_on(slot.frame, !hide);
+        backend.update_frame(slot.frame);
+        backend.update_car(slot.car, 1);
+        updated += 1;
+    }
+    updated
 }
 
 /// One `C_traffic_car::S_ELEMENT` list slot (mafia-re game/vehicles/C_trf_c.h:56-61
@@ -812,99 +953,734 @@ pub fn traffic_car_save_game_size(base_size: i32) -> i32 {
     base_size.wrapping_add(TRAFFIC_SAVE_GAME_EXTRA)
 }
 
-/// `C_traffic_car::Corovacka` entry, GAME RVA 0xb8480 (VA 0x4b8480;
-/// mafia-re game/vehicles/C_trf_c.cpp:180-185 at pin 113b5b6): the model of
-/// a traffic car's driver the player throws out of the car (NULL for a car
-/// not of the traffic's). The native body is an unwritten STUB returning
-/// NULL; the driver hand-off owner stays outside this contract, so the stub
-/// is an explicit boundary reusing [`TrafficRemovalError`].
+/// `C_traffic_car::Corovacka` entry, GAME RVA `0xb8480` (VA `0x4b8480`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3295-3321`).
 pub const COROVACKA_ENTRY: u32 = 0x4b8480;
-
-/// Original `C_traffic_car::Corovacka` stub: always reports the boundary,
-/// mirroring the native NULL (no driver model is handed out).
-pub fn corovacka(_car: u32) -> Result<(), TrafficRemovalError> {
-    Err(TrafficRemovalError::Unsupported {
-        entry: COROVACKA_ENTRY,
-    })
-}
-
-/// Still-unported base-delegating traffic-car overrides. The entries name
-/// the original PC addresses; the `C_actor` base, scene/device, chunk and
-/// collision owners stay outside this contract, so each stays an explicit
-/// boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrafficOverrideError {
-    Unsupported { entry: u32 },
-}
-
-/// `C_traffic_car::AI` 0x4afc40: AI tick, base-delegating. Unimplemented;
-/// preserved as an explicit boundary.
+/// `C_traffic_car::AI` GAME VA `0x4afc40`, RVA `0xafc40`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:1714-2116`).
 pub const TRAFFIC_AI_ENTRY: u32 = 0x4afc40;
-/// `C_traffic_car::Update` 0x4b5270: per-frame update, base-delegating.
-/// Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::Update` GAME VA `0x4b5270`, RVA `0xb5270`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:2726-2772`).
 pub const TRAFFIC_UPDATE_ENTRY: u32 = 0x4b5270;
-/// `C_traffic_car::Hit` 0x4baad0: collision hit response, base-delegating.
-/// Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::Hit` GAME VA `0x4baad0`, RVA `0xbaad0`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:3921-3940`).
 pub const TRAFFIC_HIT_ENTRY: u32 = 0x4baad0;
-/// `C_traffic_car::IsPossibleColl` 0x4ba9c0: collision query,
-/// base-delegating. Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::IsPossibleColl` GAME VA `0x4ba9c0`, RVA `0xba9c0`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:3892-3918`).
 pub const TRAFFIC_IS_POSSIBLE_COLL_ENTRY: u32 = 0x4ba9c0;
-/// `C_traffic_car::LoadData` 0x4aad20: load payload, base-delegating.
-/// Unimplemented; preserved as an explicit boundary.
+/// `C_traffic_car::LoadData` GAME VA `0x4aad20`, RVA `0xaad20`
+/// (`mafia-re/game/vehicles/C_trf_c.cpp:208-257`).
 pub const TRAFFIC_LOAD_DATA_ENTRY: u32 = 0x4aad20;
 
-/// Original `C_traffic_car::AI` (GAME VA 0x4afc40, RVA 0xafc40; mafia-re
-/// game/vehicles/C_trf_c.cpp:117-122 at pin 113b5b6): logs and runs the
-/// `C_actor` base tick. The base/scene owners stay outside this contract,
-/// so the boundary is explicit.
-pub fn traffic_ai(_time_ms: u32) -> Result<(), TrafficOverrideError> {
-    Err(TrafficOverrideError::Unsupported {
-        entry: TRAFFIC_AI_ENTRY,
-    })
+/// Backend hooks for [`corovacka`] (`C_traffic_car::Corovacka` `0x4b8480`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3295-3321`).
+pub trait TrafficCorovackaBackend {
+    /// Equivalent of `act_mission->GetGame()->DelDriverMan(model)`.
+    fn del_driver_man(&mut self, model: FrameKey);
+    /// Equivalent of `model->SetOn(on)`.
+    fn set_frame_on(&mut self, model: FrameKey, on: bool);
+    /// Equivalent of `model->Update()`.
+    fn update_frame(&mut self, model: FrameKey);
+    /// Equivalent of `car->SetOwner(NULL, seat, 0.0f)`.
+    fn clear_car_owner(&mut self, car: ActorReferenceId, seat: usize);
 }
 
-/// Original `C_traffic_car::Update` (GAME VA 0x4b5270, RVA 0xb5270;
-/// mafia-re game/vehicles/C_trf_c.cpp:124-129 at pin 113b5b6): logs and
-/// runs the `C_actor` base update. The base/scene owners stay outside this
-/// contract, so the boundary is explicit.
-pub fn traffic_update(_time_ms: u32) -> Result<(), TrafficOverrideError> {
-    Err(TrafficOverrideError::Unsupported {
-        entry: TRAFFIC_UPDATE_ENTRY,
-    })
+/// Original `C_traffic_car::Corovacka`, GAME RVA `0xb8480` (VA `0x4b8480`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3295-3321`): finds `car` in `elems` (from
+/// the back), records it in `statics.v_car_corovacka`, detaches and hides
+/// `passenger_model` (clearing it) or `driver_model` (leaving the slot intact),
+/// marks `driver_out = true`, clears seat 0 owner, and returns the driver model
+/// frame (or `None` when `car` is not in traffic).
+pub fn corovacka<B: TrafficCorovackaBackend>(
+    elems: &mut [TrafficCarElement],
+    statics: &mut TrafficCarStatics,
+    car: ActorReferenceId,
+    backend: &mut B,
+) -> Option<FrameKey> {
+    let idx = elems.iter().rposition(|elem| elem.car == Some(car))?;
+    statics.v_car_corovacka.push(car);
+    let elem = &mut elems[idx];
+    let model = if let Some(passenger) = elem.passenger_model.take() {
+        Some(passenger)
+    } else {
+        elem.driver_model
+    };
+    if let Some(m) = model {
+        backend.del_driver_man(m);
+        backend.set_frame_on(m, false);
+        backend.update_frame(m);
+    }
+    elem.driver_out = true;
+    backend.clear_car_owner(car, 0);
+    model
 }
 
-/// Original `C_traffic_car::Hit` (GAME VA 0x4baad0, RVA 0xbaad0; mafia-re
-/// game/vehicles/C_trf_c.cpp:152-158 at pin 113b5b6): logs and runs the
-/// `C_actor` base hit response, returning its answer. The actor/vector,
-/// frame and collision owners stay outside this contract, so the boundary
-/// is explicit; the native `bool` answer is preserved in the return type.
-pub fn traffic_hit() -> Result<bool, TrafficOverrideError> {
-    Err(TrafficOverrideError::Unsupported {
-        entry: TRAFFIC_HIT_ENTRY,
-    })
+/// Outcome of ticking a traffic driver's door/entry animation inside [`traffic_ai`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficDoorAnimOutcome {
+    /// Animation still running (`!(anims.Tick(time) & ANIMTICK_END)`).
+    Running,
+    /// Animation finished (`ANIMTICK_END`), caller clears `door_anim_on`.
+    Finished,
 }
 
-/// Original `C_traffic_car::IsPossibleColl` (GAME VA 0x4ba9c0,
-/// RVA 0xba9c0; mafia-re game/vehicles/C_trf_c.cpp:145-150 at pin
-/// 113b5b6): logs and runs the `C_actor` base collision query, returning
-/// its answer. The actor/vector and collision owners stay outside this
-/// contract, so the boundary is explicit; the native `bool` answer is
-/// preserved in the return type.
-pub fn traffic_is_possible_coll() -> Result<bool, TrafficOverrideError> {
-    Err(TrafficOverrideError::Unsupported {
-        entry: TRAFFIC_IS_POSSIBLE_COLL_ENTRY,
-    })
+/// Backend hooks for [`traffic_ai`] (`C_traffic_car::AI` `0x4afc40`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:1714-2116`).
+pub trait TrafficAiBackend {
+    /// Active camera `(world_pos, world_dir)`.
+    fn active_camera_pose(&self) -> ([f32; 3], [f32; 3]);
+    /// `act_mission->GetOptions().game_effects` (`OPTION_LOW`/`MEDIUM`/`HIGH`).
+    fn game_effects_level(&self) -> i32;
+    /// `act_mission->GetGame()->GetPlayer()->GetWorldPos()` (or `None` if no player).
+    fn player_world_pos(&self) -> Option<[f32; 3]>;
+    /// `C_traffic_car::ActivateElems(update, index)`.
+    fn activate_elems(&mut self, update: bool, index: i32);
+    /// `C_traffic_car::DeactivateElem(index, game_done)`.
+    fn deactivate_elem(&mut self, slot: usize, game_done: bool);
+    /// `car->GetRendered()`.
+    fn is_car_rendered(&self, car: ActorReferenceId) -> bool;
+    /// `car->GetWorldPos()`.
+    fn car_world_pos(&self, car: ActorReferenceId) -> [f32; 3];
+    /// `car->GetPos()`.
+    fn car_pos(&self, car: ActorReferenceId) -> [f32; 3];
+    /// `frame->GetPos()`.
+    fn frame_pos(&self, frame: FrameKey) -> [f32; 3];
+    /// Raw owner identity count/tag for `(uint)car->GetOwner(0) < 2`.
+    fn car_owner_raw(&self, car: ActorReferenceId) -> u32;
+    /// `car->IsVehicleUnstable()`.
+    fn is_vehicle_unstable(&self, car: ActorReferenceId) -> bool;
+    /// `car->entry_pos = pos`.
+    fn set_car_entry_pos(&mut self, car: ActorReferenceId, pos: [f32; 3]);
+    /// `C_traffic_car::CheckCameraDistance(slot, pos)`: returns `false` if culled.
+    fn check_camera_distance(&mut self, slot: usize, pos: [f32; 3]) -> bool;
+    /// `driver->Tick(time_ms)` for slot `slot`.
+    fn tick_driver(&mut self, slot: usize, time_ms: u32) -> bool;
+    /// Advances `door_anim_on` animation for `getting_in` or parking exit.
+    fn tick_door_anim(
+        &mut self,
+        slot: usize,
+        getting_in: bool,
+        time_ms: u32,
+    ) -> TrafficDoorAnimOutcome;
+    /// Starts the parking-exit door animation (`C_trf_c.cpp:1902-1961`).
+    fn start_park_exit_anim(&mut self, slot: usize);
+    /// Checks parking lane geometry (`lane.type == 3`, `dist > 25.0f`) and
+    /// schedules lane change if eligible (`C_trf_c.cpp:1971-1991`).
+    fn try_schedule_park_lane_change(&mut self, slot: usize, car_pos: [f32; 3]) -> bool;
+    /// `C_traffic_car::ClearBlocking(slot, lock_index)`.
+    fn clear_blocking(&mut self, slot: usize, lock_index: usize);
+    /// `C_traffic_car::UpdateLockCrosses(slot, elem, drv)`.
+    fn update_lock_crosses(&mut self, slot: usize);
+    /// `car->SetMainLights(on)`.
+    fn set_main_lights(&mut self, car: ActorReferenceId, on: bool);
+    /// Road lane-count update on `DRIVER_STATE_CROSSING_PASSED` (`C_trf_c.cpp:2010-2022`).
+    fn on_crossing_passed(&mut self, slot: usize);
+    /// `frame->SetOn(on)` for driver/passenger sound model visibility.
+    fn set_frame_on(&mut self, frame: FrameKey, on: bool);
+    /// Extends the driver's path after `path_ending` (`NPC_FindPathToNextCross1`,
+    /// `RecompilePath`, `PrepareNextDir`); returns `false` if path ended.
+    fn extend_driver_path(&mut self, slot: usize, last_node: u16, prev_node: u16) -> bool;
+    /// `car->axis = axis`.
+    fn set_car_axis(&mut self, car: ActorReferenceId, axis: i32);
+    /// Resolves mutual `lane_blocker` deadlocks (`C_trf_c.cpp:2084-2109`).
+    fn resolve_mutual_lane_blockers(&mut self, slot: usize);
 }
 
-/// Original `C_traffic_car::LoadData` (GAME VA 0x4aad20, RVA 0xaad20;
-/// mafia-re game/vehicles/C_trf_c.cpp:99-104 at pin 113b5b6): logs and
-/// runs the `C_actor` base load, returning its answer. The chunk owner
-/// stays outside this contract, so the boundary is explicit; the native
-/// `bool` answer is preserved in the return type.
-pub fn traffic_load_data() -> Result<bool, TrafficOverrideError> {
-    Err(TrafficOverrideError::Unsupported {
-        entry: TRAFFIC_LOAD_DATA_ENTRY,
-    })
+fn vec3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = sub(a[0], b[0]);
+    let dy = sub(a[1], b[1]);
+    let dz = sub(a[2], b[2]);
+    add(add(mul(dx, dx), mul(dy, dy)), mul(dz, dz))
+}
+
+/// Original `C_traffic_car::AI`, GAME RVA `0xafc40` (VA `0x4afc40`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:1714-2116`): ticks spawn/cull cadence,
+/// camera tracking, parking/lane-change decisions, door animations, crossing
+/// locks, crossing-passed turn/signal bit updates, player proximity body-coll
+/// detail flag, sound-frame visibility range, path trimming/extension, and
+/// mutual lane-blocker deadlock resolution.
+pub fn traffic_ai<B: TrafficAiBackend>(
+    runtime: &mut TrafficCarRuntime,
+    statics: &mut TrafficCarStatics,
+    time_ms: u32,
+    backend: &mut B,
+) {
+    if runtime.elems.is_empty() || statics.scipni_vcil {
+        return;
+    }
+
+    let mut range = TRAFFIC_SOUND_RANGE_LOW;
+    let num_elems = runtime.num_elems.min(runtime.elems.len());
+
+    if runtime.spawn_enabled {
+        let (cam_pos, cam_dir) = backend.active_camera_pose();
+        runtime.cam_pos = cam_pos;
+        runtime.cam_dir = cam_dir;
+        runtime.spawn_timer = runtime.spawn_timer.wrapping_add(time_ms);
+        if runtime.spawn_timer >= TRAFFIC_SPAWN_PERIOD_MS {
+            range = match backend.game_effects_level() {
+                OPTION_LOW => TRAFFIC_SOUND_RANGE_LOW,
+                OPTION_MEDIUM => TRAFFIC_SOUND_RANGE_MEDIUM,
+                OPTION_HIGH => TRAFFIC_SOUND_RANGE_HIGH,
+                _ => range,
+            };
+            if statics.v_elems.len() < num_elems {
+                if !statics.dame_slofika_vcil {
+                    backend.activate_elems(false, -1);
+                }
+            } else if !statics.v_elems_external.is_empty() {
+                let mut found: Option<usize> = None;
+                let mut unrendered: Option<usize> = None;
+                for j in (0..num_elems).rev() {
+                    if let Some(elem) = runtime.element_at(j) {
+                        if elem.active && elem.frame.is_some() {
+                            if let Some(car) = elem.orig_car.or(elem.car) {
+                                if !backend.is_car_rendered(car) {
+                                    unrendered = Some(j);
+                                    break;
+                                }
+                                if vec3_dist_sq(backend.car_world_pos(car), runtime.cam_pos) > 0.0 {
+                                    found = Some(j);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = unrendered.or(found) {
+                    backend.deactivate_elem(slot, false);
+                }
+            }
+            runtime.spawn_timer = 0;
+        }
+    }
+
+    if runtime.num_active == 0 {
+        return;
+    }
+
+    if !runtime.spawn_enabled {
+        let (cam_pos, cam_dir) = backend.active_camera_pose();
+        runtime.cam_pos = cam_pos;
+        runtime.cam_dir = cam_dir;
+    }
+
+    let player_pos = backend.player_world_pos().unwrap_or([0.0; 3]);
+    runtime.lane_change_timer = runtime.lane_change_timer.wrapping_add(time_ms);
+    let mut allow_park = runtime.lane_change_timer > TRAFFIC_LANE_CHANGE_PERIOD_MS;
+    if statics.v_elems_parking.len() > num_elems / 3 {
+        allow_park = false;
+    }
+
+    for i in 0..num_elems {
+        let Some((pool_idx, elem_idx)) = runtime.elems[i] else {
+            continue;
+        };
+        let Some(elem) = runtime
+            .pools
+            .get(pool_idx)
+            .and_then(|pool| pool.elements.get(elem_idx))
+        else {
+            continue;
+        };
+        if elem.taken_over {
+            backend.deactivate_elem(i, false);
+            continue;
+        }
+
+        let active = elem.active;
+        let frame = elem.frame;
+        let driver_out = elem.driver_out;
+        let external = elem.external;
+        let car = elem.car;
+
+        if let (true, Some(frame_key), false, Some(car_id)) = (active, frame, driver_out, car) {
+            if backend.car_owner_raw(car_id) < 2 || external {
+                let door_anim_on = elem.door_anim_on;
+                let getting_in = elem.getting_in;
+                if door_anim_on {
+                    let outcome = backend.tick_door_anim(i, getting_in, time_ms);
+                    if outcome == TrafficDoorAnimOutcome::Finished {
+                        if let Some(e) = runtime.element_at_mut(i) {
+                            e.door_anim_on = false;
+                        }
+                        if !getting_in {
+                            statics.v_elems_parking.push(TrafficListSlot {
+                                frame: frame_key.0,
+                                car: car_id.identity(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                backend.set_car_entry_pos(car_id, [0.0, -900_000.0, 0.0]);
+                let mut car_flags: i32 = if backend.is_vehicle_unstable(car_id) {
+                    TRAFFIC_VEHDETAIL_BODY_COLLS as i32
+                } else {
+                    0
+                };
+                let car_frame_pos = backend.frame_pos(frame_key);
+                let stop_node = runtime
+                    .element_at(i)
+                    .and_then(|e| e.driver.as_ref())
+                    .map_or(-1, |d| d.stop_node);
+                if stop_node < 0 && !backend.check_camera_distance(i, car_frame_pos) {
+                    continue;
+                }
+                if !backend.tick_driver(i, time_ms) {
+                    backend.deactivate_elem(i, false);
+                    continue;
+                }
+
+                let (is_parked, can_try_park, has_driver_model, lock_count, crossing_passed) = {
+                    let Some(e) = runtime.element_at_mut(i) else {
+                        continue;
+                    };
+                    let Some(drv) = e.driver.as_mut() else {
+                        continue;
+                    };
+                    drv.traffic_orders &= driver::DRIVER_ORDER_PARK;
+                    if drv.flags & driver::DRIVER_FLAGS_PARK_BLOCKED != 0 {
+                        let next_idx = drv.next_node as usize;
+                        if let Some(node) = drv.path.get_mut(next_idx) {
+                            node.cur_lane = node.cur_lane.saturating_sub(1);
+                        }
+                        drv.traffic_orders &= !driver::DRIVER_ORDER_PARK;
+                    }
+                    let parked = drv.flags & driver::DRIVER_FLAGS_PARKED != 0;
+                    let park_eligible = allow_park
+                        && !e.getting_in
+                        && !e.police
+                        && !e.no_lane_change
+                        && !e.mafia
+                        && (drv.traffic_orders & driver::DRIVER_ORDER_PARK == 0)
+                        && (drv.state & driver::DRIVER_STATE_LANE_CHANGE == 0);
+                    let passed = drv.state & driver::DRIVER_STATE_CROSSING_PASSED != 0;
+                    (
+                        parked,
+                        park_eligible,
+                        e.driver_model.is_some(),
+                        drv.lock_crosses.len(),
+                        passed,
+                    )
+                };
+
+                if is_parked {
+                    let already_parking = statics
+                        .v_elems_parking
+                        .iter()
+                        .any(|slot| slot.car == car_id.identity());
+                    if !already_parking && has_driver_model {
+                        backend.start_park_exit_anim(i);
+                        if let Some(e) = runtime.element_at_mut(i) {
+                            e.door_anim_on = true;
+                        }
+                    }
+                }
+
+                if can_try_park && backend.try_schedule_park_lane_change(i, car_frame_pos) {
+                    if let Some(drv) = runtime.element_at_mut(i).and_then(|e| e.driver.as_mut()) {
+                        drv.traffic_orders |= driver::DRIVER_ORDER_PARK;
+                    }
+                    allow_park = false;
+                    runtime.lane_change_timer = 0;
+                }
+
+                if is_parked {
+                    for lock_idx in (0..lock_count).rev() {
+                        backend.clear_blocking(i, lock_idx);
+                    }
+                    if let Some(drv) = runtime.element_at_mut(i).and_then(|e| e.driver.as_mut()) {
+                        drv.lock_crosses.clear();
+                    }
+                    backend.set_main_lights(car_id, false);
+                } else {
+                    backend.update_lock_crosses(i);
+                }
+
+                if crossing_passed {
+                    backend.on_crossing_passed(i);
+                    if let Some(drv) = runtime.element_at_mut(i).and_then(|e| e.driver.as_mut()) {
+                        let old_flags = drv.state;
+                        drv.state &= !(driver::DRIVER_STATE_TURN_LEFT
+                            | driver::DRIVER_STATE_TURN_RIGHT
+                            | driver::DRIVER_STATE_SIGNAL_LEFT
+                            | driver::DRIVER_STATE_SIGNAL_RIGHT);
+                        drv.state |= (old_flags >> 16)
+                            & (driver::DRIVER_STATE_SIGNAL_LEFT
+                                | driver::DRIVER_STATE_SIGNAL_RIGHT);
+                    }
+                }
+
+                if vec3_dist_sq(car_frame_pos, player_pos) < TRAFFIC_NEAR_PLAYER_DIST_SQ {
+                    car_flags |= TRAFFIC_VEHDETAIL_BODY_COLLS as i32;
+                }
+
+                let car_world = backend.car_pos(car_id);
+                let cam_dist_sq = vec3_dist_sq(car_world, runtime.cam_pos);
+                let sound_frame = runtime
+                    .element_at(i)
+                    .and_then(|e| e.passenger_model.or(e.driver_model));
+                if let Some(snd) = sound_frame {
+                    backend.set_frame_on(snd, cam_dist_sq < range && !is_parked);
+                }
+
+                let path_ending_nodes = runtime.element_at_mut(i).and_then(|e| {
+                    let drv = e.driver.as_mut()?;
+                    if !drv.path_ending {
+                        return None;
+                    }
+                    drv.path_ending = false;
+                    if drv.path.len() < 2 {
+                        return Some((0u16, 0u16, false));
+                    }
+                    let last_node = drv.path[drv.path.len() - 1].road_node;
+                    let prev_node = drv.path[drv.path.len() - 2].road_node;
+                    let passed = drv.next_node > 0;
+                    if passed {
+                        drv.next_node -= 1;
+                    }
+                    let trim = (drv.next_node as usize).min(drv.path.len());
+                    if trim > 0 {
+                        drv.path.drain(0..trim);
+                    }
+                    drv.next_node = if passed { 1 } else { 0 };
+                    let can_extend = (last_node & TRAFFIC_NEARNODE_FLAG == 0)
+                        && (prev_node & TRAFFIC_NEARNODE_FLAG != 0);
+                    Some((last_node, prev_node, can_extend))
+                });
+                if let Some((last_node, prev_node, can_extend)) = path_ending_nodes {
+                    if !can_extend || !backend.extend_driver_path(i, last_node, prev_node) {
+                        backend.deactivate_elem(i, false);
+                    }
+                }
+
+                let car_axis = runtime
+                    .element_at(i)
+                    .and_then(|e| e.driver.as_ref())
+                    .map_or(0, |d| d.car_axis);
+                backend.set_car_axis(car_id, car_axis | car_flags);
+                backend.resolve_mutual_lane_blockers(i);
+                continue;
+            }
+        }
+
+        if let (true, Some(frame_key), true) = (active, frame, driver_out) {
+            let pos = backend.frame_pos(frame_key);
+            backend.check_camera_distance(i, pos);
+        }
+    }
+}
+
+/// Backend hooks for [`traffic_update`] (`C_traffic_car::Update` `0x4b5270`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:2726-2772`).
+pub trait TrafficUpdateBackend {
+    /// `car->GetActState()`.
+    fn car_act_state(&self, car: ActorReferenceId) -> u32;
+    /// `car->GetDead()`.
+    fn is_car_dead(&self, car: ActorReferenceId) -> bool;
+    /// `car->GetSpeed()`.
+    fn car_speed(&self, car: ActorReferenceId) -> f32;
+    /// `car->C_actor::Tick(time_ms)`.
+    fn tick_car(&mut self, car: ActorReferenceId, time_ms: u32);
+    /// `C_traffic_car::DeactivateElem(slot, game_done)`.
+    fn deactivate_elem(&mut self, slot: usize, game_done: bool);
+    /// `act_mission->GetGame()->GetSledovacka()->ActionStatus(car) != 0`.
+    fn sledovacka_action_status(&self, car: ActorReferenceId) -> bool;
+    /// `act_mission->GetGame()->GetSledovacka()->RemoveCar(car)`.
+    fn sledovacka_remove_car(&mut self, car: ActorReferenceId);
+    /// `human->GetDead()`.
+    fn is_human_dead(&self, human: ActorReferenceId) -> bool;
+    /// `human->Use_Actor(car, HUMAN_USE_OUT, 0, 0)`.
+    fn human_use_car_out(&mut self, human: ActorReferenceId, car: ActorReferenceId);
+    /// `act_mission->GetGame()->GetShvestky()->AddDoRiciActor(actor)`.
+    fn shvestky_add_do_rici_actor(&mut self, actor: ActorReferenceId);
+}
+
+/// Original `C_traffic_car::Update`, GAME RVA `0xb5270` (VA `0x4b5270`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:2726-2772`): ticks active, non-swapped,
+/// non-external traffic cars (deactivating dead ones), then inspects
+/// `statics.v_mafian` in reverse to disembark and hand off slowed/inactive
+/// mafia chase vehicles to `C_shvestky::AddDoRiciActor`.
+pub fn traffic_update<B: TrafficUpdateBackend>(
+    runtime: &mut TrafficCarRuntime,
+    statics: &mut TrafficCarStatics,
+    time_ms: u32,
+    backend: &mut B,
+) {
+    if runtime.elems.is_empty() || statics.scipni_vcil {
+        return;
+    }
+    if runtime.num_active > 0 {
+        let num_elems = runtime.num_elems.min(runtime.elems.len());
+        for i in 0..num_elems {
+            let candidate = runtime.element_at(i).and_then(|elem| {
+                if elem.active && !elem.swapped && !elem.external {
+                    elem.car
+                } else {
+                    None
+                }
+            });
+            if let Some(car) = candidate {
+                if backend.car_act_state(car) == ACTSTATE_ACTIVE {
+                    if backend.is_car_dead(car) {
+                        backend.deactivate_elem(i, false);
+                    } else {
+                        backend.tick_car(car, time_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    for i in (0..statics.v_mafian.len()).rev() {
+        let entry = statics.v_mafian[i];
+        if backend.sledovacka_action_status(entry.car)
+            && (backend.car_speed(entry.car) < TRAFFIC_MAFIAN_EXIT_SPEED
+                || backend.car_act_state(entry.car) == ACTSTATE_NONE)
+        {
+            backend.sledovacka_remove_car(entry.car);
+            if !backend.is_human_dead(entry.human1) {
+                backend.human_use_car_out(entry.human1, entry.car);
+            }
+            if let Some(human2) = entry.human2 {
+                if !backend.is_human_dead(human2) {
+                    backend.human_use_car_out(human2, entry.car);
+                }
+            }
+            backend.shvestky_add_do_rici_actor(entry.human1);
+            if let Some(human2) = entry.human2 {
+                backend.shvestky_add_do_rici_actor(human2);
+            }
+            backend.shvestky_add_do_rici_actor(entry.car);
+            statics.v_mafian.swap_remove(i);
+        }
+    }
+}
+
+/// Backend hooks for [`traffic_hit`] (`C_traffic_car::Hit` `0x4baad0`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3921-3940`).
+pub trait TrafficHitBackend {
+    /// `car->GetPos()`.
+    fn car_pos(&self, car: ActorReferenceId) -> [f32; 3];
+    /// `car->Hit(hit_type, dir, origin, origin, scaled_force, attacker, flags, frame)`.
+    #[allow(clippy::too_many_arguments)]
+    fn car_hit(
+        &mut self,
+        car: ActorReferenceId,
+        hit_type: i32,
+        dir: [f32; 3],
+        pos: [f32; 3],
+        normal: [f32; 3],
+        force: f32,
+        attacker: Option<ActorReferenceId>,
+        flags: u32,
+        frame: Option<FrameKey>,
+    );
+}
+
+/// Original `C_traffic_car::Hit`, GAME RVA `0xbaad0` (VA `0x4baad0`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3921-3940`): forwards radial hits
+/// (such as explosions) to every active traffic car within `range[0]` of
+/// `origin`, normalizing `car_pos - origin` and scaling `force` linearly by
+/// `(1.0 - dist / range[0])`. Always returns `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn traffic_hit<B: TrafficHitBackend>(
+    elems: &[TrafficCarElement],
+    hit_type: i32,
+    _v1: [f32; 3],
+    origin: [f32; 3],
+    range: [f32; 3],
+    force: f32,
+    attacker: Option<ActorReferenceId>,
+    flags: u32,
+    frame: Option<FrameKey>,
+    backend: &mut B,
+) -> bool {
+    let radius = range[0];
+    for elem in elems.iter().rev() {
+        if !elem.active {
+            continue;
+        }
+        let Some(car) = elem.car else {
+            continue;
+        };
+        let pos = backend.car_pos(car);
+        let d = [
+            sub(pos[0], origin[0]),
+            sub(pos[1], origin[1]),
+            sub(pos[2], origin[2]),
+        ];
+        let mag = sqrt(add(add(mul(d[0], d[0]), mul(d[1], d[1])), mul(d[2], d[2])));
+        if mag < radius {
+            let dir = if mag > 0.0 {
+                [div(d[0], mag), div(d[1], mag), div(d[2], mag)]
+            } else {
+                [0.0; 3]
+            };
+            let falloff = sub(1.0_f32, div(mag, radius));
+            let scaled = mul(falloff, force);
+            backend.car_hit(
+                car, hit_type, dir, origin, origin, scaled, attacker, flags, frame,
+            );
+        }
+    }
+    true
+}
+
+/// Backend hooks for [`traffic_is_possible_coll`]
+/// (`C_traffic_car::IsPossibleColl` `0x4ba9c0`,
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3892-3918`).
+pub trait TrafficCollisionBackend {
+    /// Delegates to `car->IsPossibleColl(actor, v1, v2, radius, d, &hit)`,
+    /// returning `Some((d, hit))` when a collision is reported.
+    fn car_is_possible_coll(
+        &mut self,
+        car: ActorReferenceId,
+        actor: ActorReferenceId,
+        v1: [f32; 3],
+        v2: [f32; 3],
+        radius: f32,
+    ) -> Option<(f32, Option<ActorReferenceId>)>;
+}
+
+/// Original `C_traffic_car::IsPossibleColl`, GAME RVA `0xba9c0` (VA `0x4ba9c0`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:3892-3918`): initializes `*out_dist = f32::MAX`,
+/// tests every active traffic car (`car != actor`) in reverse, ignores hits
+/// with `d > 1.0`, and reports the nearest valid collision distance and actor.
+#[allow(clippy::too_many_arguments)]
+pub fn traffic_is_possible_coll<B: TrafficCollisionBackend>(
+    elems: &[TrafficCarElement],
+    actor: ActorReferenceId,
+    v1: [f32; 3],
+    v2: [f32; 3],
+    radius: f32,
+    out_dist: &mut f32,
+    mut out_coll: Option<&mut Option<ActorReferenceId>>,
+    backend: &mut B,
+) -> bool {
+    *out_dist = f32::MAX;
+    let mut result = false;
+    for elem in elems.iter().rev() {
+        if !elem.active {
+            continue;
+        }
+        let Some(car) = elem.car else {
+            continue;
+        };
+        if car == actor {
+            continue;
+        }
+        if let Some((d, hit)) = backend.car_is_possible_coll(car, actor, v1, v2, radius) {
+            if d > 1.0_f32 {
+                continue;
+            }
+            result = true;
+            if d < *out_dist {
+                *out_dist = d;
+                if let Some(coll_slot) = out_coll.as_deref_mut() {
+                    *coll_slot = hit;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn read_u32_le_opt(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Original `C_traffic_car::LoadData`, GAME RVA `0xaad20` (VA `0x4aad20`;
+/// `mafia-re/game/vehicles/C_trf_c.cpp:208-257`): parses the versioned
+/// traffic-car chunk payload into `state`. Versions 4 and 5 read `remove_dist`
+/// (`+0x224`), `reach_min` (`+0x228`), `reach_max` (`+0x22c`), `data_num_elems`
+/// (`+0x21c`), `num_names` (`+0x238`), and `num_names` `0x20`-byte `S_CAR_NAME`
+/// records; version 4 forces every entry's `mafia` flag (`+0x1e`) to `false`
+/// and copies the NUL-terminated name prefix (`strcpy`). Unknown versions
+/// consume only the version word. Rejects negative `i32` counts and bounds
+/// allocation strictly to the records available in `bytes`. Returns
+/// `(ok, bytes_consumed)`.
+pub fn traffic_load_data(state: &mut TrafficCarState, bytes: &[u8]) -> (bool, usize) {
+    let Some(version) = read_u32_le_opt(bytes, 0) else {
+        return (true, 0);
+    };
+    let mut pos = 4usize;
+    let mut ok = true;
+
+    match TrafficLoadVersion::decode(version) {
+        TrafficLoadVersion::V4 | TrafficLoadVersion::V5 => {
+            let is_v4 = matches!(TrafficLoadVersion::decode(version), TrafficLoadVersion::V4);
+            for offset in [0x224usize, 0x228, 0x22c, 0x21c] {
+                if let Some(word) = read_u32_le_opt(bytes, pos) {
+                    state.put_load_word(offset, word);
+                    pos += 4;
+                }
+            }
+            state.replace_elements(Vec::new());
+            state.put_load_word(0x238, 0);
+            if let Some(raw_count) = read_u32_le_opt(bytes, pos) {
+                pos += 4;
+                let signed_count = raw_count as i32;
+                if signed_count < 0 {
+                    return (false, pos);
+                }
+                let requested = signed_count as usize;
+                let available = bytes.len().saturating_sub(pos) / TRAFFIC_NAME_SIZE;
+                let actual_count = requested.min(available);
+                if actual_count < requested {
+                    ok = false;
+                }
+                state.put_load_word(0x238, actual_count as u32);
+                if actual_count > 0 {
+                    let total_bytes = actual_count * TRAFFIC_NAME_SIZE;
+                    let mut elements = vec![0u8; total_bytes];
+                    for chunk in elements.chunks_mut(TRAFFIC_NAME_SIZE) {
+                        let Some(end) = pos.checked_add(TRAFFIC_NAME_SIZE) else {
+                            break;
+                        };
+                        let Some(src) = bytes.get(pos..end) else {
+                            break;
+                        };
+                        pos = end;
+                        if is_v4 {
+                            let name_slice = &src[..TRAFFIC_CAR_NAME_MAX_LEN];
+                            let nul = name_slice
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(TRAFFIC_CAR_NAME_MAX_LEN);
+                            chunk[..nul].copy_from_slice(&name_slice[..nul]);
+                            chunk[TRAFFIC_CAR_NAME_WEIGHT_OFFSET
+                                ..TRAFFIC_CAR_NAME_WEIGHT_OFFSET + 4]
+                                .copy_from_slice(
+                                    &src[TRAFFIC_CAR_NAME_WEIGHT_OFFSET
+                                        ..TRAFFIC_CAR_NAME_WEIGHT_OFFSET + 4],
+                                );
+                            chunk[TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET
+                                ..TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET + 4]
+                                .copy_from_slice(
+                                    &src[TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET
+                                        ..TRAFFIC_CAR_NAME_MAX_COLORS_OFFSET + 4],
+                                );
+                            chunk[TRAFFIC_CAR_NAME_POLICE_OFFSET] =
+                                src[TRAFFIC_CAR_NAME_POLICE_OFFSET];
+                            chunk[TRAFFIC_CAR_NAME_NO_LANE_CHANGE_OFFSET] =
+                                src[TRAFFIC_CAR_NAME_NO_LANE_CHANGE_OFFSET];
+                            chunk[TRAFFIC_CAR_NAME_MAFIA_OFFSET] = 0;
+                        } else {
+                            chunk.copy_from_slice(src);
+                        }
+                    }
+                    state.replace_elements(elements);
+                }
+            }
+        }
+        TrafficLoadVersion::Unknown => {}
+    }
+
+    (ok, pos)
 }
 
 impl TrafficCarState {
@@ -1147,6 +1923,14 @@ pub struct TrafficCarRuntime {
     pub num_elems: usize,
     /// `+0x25c`: set at the end of `GameInit`.
     pub unknown_25c: bool,
+    /// `+0x23c`: active camera world position copied by `AI`.
+    pub cam_pos: [f32; 3],
+    /// `+0x248`: active camera world direction copied by `AI`.
+    pub cam_dir: [f32; 3],
+    /// `+0x260`: spawn/cull accumulator in ms (`AI` resets at `>= 350`).
+    pub spawn_timer: u32,
+    /// `+0x268`: parking lane-change accumulator in ms (`AI` triggers at `> 5000`).
+    pub lane_change_timer: u32,
 }
 
 impl Default for TrafficCarRuntime {
@@ -1162,11 +1946,27 @@ impl Default for TrafficCarRuntime {
             num_active: 0,
             num_elems: 0,
             unknown_25c: false,
+            cam_pos: [0.0; 3],
+            cam_dir: [0.0, 0.0, 1.0],
+            spawn_timer: 0,
+            lane_change_timer: 0,
         }
     }
 }
 
 impl TrafficCarRuntime {
+    /// Resolve active slot `slot` into its pooled [`TrafficCarElement`].
+    pub fn element_at(&self, slot: usize) -> Option<&TrafficCarElement> {
+        let (pool_idx, elem_idx) = (*self.elems.get(slot)?)?;
+        self.pools.get(pool_idx)?.elements.get(elem_idx)
+    }
+
+    /// Resolve active slot `slot` mutably into its pooled [`TrafficCarElement`].
+    pub fn element_at_mut(&mut self, slot: usize) -> Option<&mut TrafficCarElement> {
+        let (pool_idx, elem_idx) = (*self.elems.get(slot)?)?;
+        self.pools.get_mut(pool_idx)?.elements.get_mut(elem_idx)
+    }
+
     /// Tear down runtime pools and active slot pointers for `GameDone` (`0x4b8010`).
     pub fn clear_for_game_done(&mut self) {
         self.elems.clear();
@@ -1604,36 +2404,227 @@ mod tests {
         assert!(TrafficSaveData::decode(&bad_version).is_err());
     }
 
-    #[test]
-    fn removals_stay_explicit_unsupported_boundaries() {
-        assert_eq!(
-            remove_all_cars(),
-            Err(TrafficRemovalError::Unsupported {
-                entry: REMOVE_ALL_CARS_ENTRY
-            })
-        );
-        assert_eq!(
-            remove_all_cars(),
-            Err(TrafficRemovalError::Unsupported { entry: 0x4bad80 })
-        );
-        assert_eq!(
-            remove_car(0x1234),
-            Err(TrafficRemovalError::Unsupported { entry: 0x4bbe90 })
-        );
+    #[derive(Default)]
+    struct MockRemoveCarBackend {
+        events: Vec<String>,
+    }
+
+    impl TrafficRemoveCarBackend for MockRemoveCarBackend {
+        fn del_driver_man(&mut self, model: FrameKey) {
+            self.events.push(format!("del_driver:{}", model.0));
+        }
+
+        fn unlink_and_release_frame(&mut self, model: FrameKey) {
+            self.events.push(format!("release:{}", model.0));
+        }
     }
 
     #[test]
-    fn rva_aaa00_scipni_reports_unsupported() {
+    fn rva_bad80_remove_all_cars_deactivates_active_external_slots_only() {
+        assert_eq!(REMOVE_ALL_CARS_ENTRY, 0x4bad80);
+        let mut runtime = TrafficCarRuntime {
+            elems: vec![Some((0, 0)), Some((0, 1)), Some((0, 2)), None],
+            pools: vec![TrafficCarPool {
+                name_index: 0,
+                elements: vec![
+                    TrafficCarElement {
+                        active: true,
+                        external: true,
+                        ..TrafficCarElement::default()
+                    },
+                    TrafficCarElement {
+                        active: true,
+                        external: false,
+                        ..TrafficCarElement::default()
+                    },
+                    TrafficCarElement {
+                        active: false,
+                        external: true,
+                        ..TrafficCarElement::default()
+                    },
+                ],
+            }],
+            num_elems: 4,
+            ..TrafficCarRuntime::default()
+        };
+        let mut deactivated = Vec::new();
+        let count = remove_all_cars(&mut runtime, |rt, idx, game_done| {
+            deactivated.push((idx, game_done));
+            if let Some(elem) = rt.element_at_mut(idx) {
+                elem.active = false;
+            }
+        });
+        assert_eq!(count, 1);
+        assert_eq!(deactivated, vec![(0, false)]);
+        assert!(!runtime.element_at(0).unwrap().active);
+        assert!(runtime.element_at(1).unwrap().active);
+    }
+
+    #[test]
+    fn rva_bbe90_remove_car_tears_down_external_and_pooled_entries() {
+        assert_eq!(REMOVE_CAR_ENTRY, 0x4bbe90);
+        let ext_car = ActorReferenceId::from_existing(50);
+        let pool_car = ActorReferenceId::from_existing(60);
+        let missing_car = ActorReferenceId::from_existing(70);
+
+        let mut runtime = TrafficCarRuntime {
+            elems: vec![Some((0, 0))],
+            pools: vec![TrafficCarPool {
+                name_index: 0,
+                elements: vec![TrafficCarElement {
+                    active: true,
+                    car: Some(pool_car),
+                    driver: Some(driver::AiDriver::new()),
+                    driver_model: Some(FrameKey(201)),
+                    passenger_model: Some(FrameKey(202)),
+                    ..TrafficCarElement::default()
+                }],
+            }],
+            num_elems: 1,
+            ..TrafficCarRuntime::default()
+        };
+        let mut statics = TrafficCarStatics {
+            v_elems: vec![
+                TrafficListSlot { frame: 1, car: 60 },
+                TrafficListSlot { frame: 2, car: 99 },
+            ],
+            v_elems_external: vec![TrafficCarElement {
+                active: true,
+                external: true,
+                car: Some(ext_car),
+                driver: Some(driver::AiDriver::new()),
+                driver_model: Some(FrameKey(101)),
+                passenger_model: None,
+                ..TrafficCarElement::default()
+            }],
+            ..TrafficCarStatics::default()
+        };
+
+        let mut backend = MockRemoveCarBackend::default();
+        assert!(remove_car(
+            &mut runtime,
+            &mut statics,
+            ext_car,
+            &mut backend
+        ));
+        assert!(statics.v_elems_external.is_empty());
+        assert_eq!(backend.events, vec!["del_driver:101", "release:101"]);
+
+        backend.events.clear();
+        assert!(remove_car(
+            &mut runtime,
+            &mut statics,
+            pool_car,
+            &mut backend
+        ));
+        assert_eq!(runtime.elems[0], None);
+        assert_eq!(statics.v_elems, vec![TrafficListSlot { frame: 2, car: 99 }]);
+        assert_eq!(
+            backend.events,
+            vec![
+                "del_driver:201",
+                "release:201",
+                "del_driver:202",
+                "release:202",
+            ]
+        );
+
+        assert!(!remove_car(
+            &mut runtime,
+            &mut statics,
+            missing_car,
+            &mut backend
+        ));
+    }
+
+    #[derive(Default)]
+    struct MockScipniBackend {
+        night: bool,
+        upper: bool,
+        events: Vec<String>,
+    }
+
+    impl TrafficScipniBackend for MockScipniBackend {
+        fn is_night_mission(&self) -> bool {
+            self.night
+        }
+
+        fn get_upper_coll_on(&self, _car: u32) -> bool {
+            self.upper
+        }
+
+        fn set_main_lights(&mut self, car: u32, on: bool) {
+            self.events.push(format!("lights:{car}:{on}"));
+        }
+
+        fn set_dynamic_colls_on(&mut self, car: u32, on: bool, upper: bool) {
+            self.events.push(format!("colls:{car}:{on}:{upper}"));
+        }
+
+        fn set_frame_on(&mut self, frame: u32, on: bool) {
+            self.events.push(format!("frame_on:{frame}:{on}"));
+        }
+
+        fn update_frame(&mut self, frame: u32) {
+            self.events.push(format!("frame_upd:{frame}"));
+        }
+
+        fn update_car(&mut self, car: u32, time_ms: u32) {
+            self.events.push(format!("car_upd:{car}:{time_ms}"));
+        }
+    }
+
+    #[test]
+    fn rva_aaa00_scipni_hides_and_shows_traffic_cars() {
         // C_traffic_car::Scipni GAME RVA 0xaaa00 (VA 0x4aaa00).
         assert_eq!(SCIPNI_ENTRY, 0x4aaa00);
+        let mut statics = TrafficCarStatics {
+            v_elems: vec![
+                TrafficListSlot { frame: 10, car: 1 },
+                TrafficListSlot { frame: 20, car: 2 },
+            ],
+            ..TrafficCarStatics::default()
+        };
+
+        // Daytime hide: skips SetMainLights(false), iterates in reverse.
+        let mut day = MockScipniBackend {
+            night: false,
+            upper: true,
+            events: Vec::new(),
+        };
+        assert_eq!(scipni(&mut statics, true, &mut day), 2);
+        assert!(statics.scipni_vcil);
         assert_eq!(
-            scipni(true),
-            Err(TrafficRemovalError::Unsupported { entry: 0x4aaa00 })
+            day.events,
+            vec![
+                "colls:2:false:true",
+                "frame_on:20:false",
+                "frame_upd:20",
+                "car_upd:2:1",
+                "colls:1:false:true",
+                "frame_on:10:false",
+                "frame_upd:10",
+                "car_upd:1:1",
+            ]
         );
-        assert_eq!(
-            scipni(false),
-            Err(TrafficRemovalError::Unsupported { entry: 0x4aaa00 })
-        );
+
+        // Nighttime hide: turns off main lights before disabling colls.
+        let mut night = MockScipniBackend {
+            night: true,
+            upper: false,
+            events: Vec::new(),
+        };
+        assert_eq!(scipni(&mut statics, true, &mut night), 2);
+        assert_eq!(night.events[0], "lights:2:false");
+        assert_eq!(night.events[5], "lights:1:false");
+
+        // Show: unconditionally turns on main lights even during daytime.
+        day.events.clear();
+        assert_eq!(scipni(&mut statics, false, &mut day), 2);
+        assert!(!statics.scipni_vcil);
+        assert_eq!(day.events[0], "lights:2:true");
+        assert_eq!(day.events[1], "colls:2:true:true");
+        assert_eq!(day.events[2], "frame_on:20:true");
     }
 
     #[test]
@@ -1716,64 +2707,674 @@ mod tests {
         assert_eq!(target.word(0x220), 0);
     }
 
+    #[derive(Default)]
+    struct MockCorovackaBackend {
+        events: Vec<String>,
+    }
+
+    impl TrafficCorovackaBackend for MockCorovackaBackend {
+        fn del_driver_man(&mut self, model: FrameKey) {
+            self.events.push(format!("del_driver:{}", model.0));
+        }
+
+        fn set_frame_on(&mut self, model: FrameKey, on: bool) {
+            self.events.push(format!("frame_on:{}:{on}", model.0));
+        }
+
+        fn update_frame(&mut self, model: FrameKey) {
+            self.events.push(format!("frame_upd:{}", model.0));
+        }
+
+        fn clear_car_owner(&mut self, car: ActorReferenceId, seat: usize) {
+            self.events
+                .push(format!("clear_owner:{}:{seat}", car.identity()));
+        }
+    }
+
     #[test]
-    fn rva_b8480_corovacka_reports_unsupported_null() {
-        // C_traffic_car::Corovacka GAME RVA 0xb8480 (VA 0x4b8480): STUB NULL.
+    fn rva_b8480_corovacka_detaches_passenger_or_driver_model() {
+        // C_traffic_car::Corovacka GAME RVA 0xb8480 (VA 0x4b8480).
         assert_eq!(COROVACKA_ENTRY, 0x4b8480);
+        let car1 = ActorReferenceId::from_existing(11);
+        let car2 = ActorReferenceId::from_existing(12);
+        let unknown = ActorReferenceId::from_existing(99);
+        let mut elems = vec![
+            TrafficCarElement {
+                car: Some(car1),
+                driver_model: Some(FrameKey(100)),
+                passenger_model: Some(FrameKey(101)),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                car: Some(car2),
+                driver_model: Some(FrameKey(200)),
+                passenger_model: None,
+                ..TrafficCarElement::default()
+            },
+        ];
+        let mut statics = TrafficCarStatics::default();
+        let mut backend = MockCorovackaBackend::default();
+
+        // Unknown car -> None, no side effects.
         assert_eq!(
-            corovacka(0x1234),
-            Err(TrafficRemovalError::Unsupported { entry: 0x4b8480 })
+            corovacka(&mut elems, &mut statics, unknown, &mut backend),
+            None
         );
+        assert!(statics.v_car_corovacka.is_empty());
+
+        // Car with passenger_model -> takes passenger_model (clears it), preserves driver_model.
+        assert_eq!(
+            corovacka(&mut elems, &mut statics, car1, &mut backend),
+            Some(FrameKey(101))
+        );
+        assert_eq!(elems[0].passenger_model, None);
+        assert_eq!(elems[0].driver_model, Some(FrameKey(100)));
+        assert!(elems[0].driver_out);
+        assert_eq!(statics.v_car_corovacka, vec![car1]);
+        assert_eq!(
+            backend.events,
+            vec![
+                "del_driver:101",
+                "frame_on:101:false",
+                "frame_upd:101",
+                "clear_owner:11:0",
+            ]
+        );
+
+        // Car with only driver_model -> returns driver_model without clearing slot.
+        backend.events.clear();
+        assert_eq!(
+            corovacka(&mut elems, &mut statics, car2, &mut backend),
+            Some(FrameKey(200))
+        );
+        assert_eq!(elems[1].driver_model, Some(FrameKey(200)));
+        assert!(elems[1].driver_out);
+        assert_eq!(statics.v_car_corovacka, vec![car1, car2]);
+    }
+
+    #[derive(Default)]
+    struct MockTrafficAiBackend {
+        cam_pos: [f32; 3],
+        cam_dir: [f32; 3],
+        effects: i32,
+        player_pos: Option<[f32; 3]>,
+        unstable: bool,
+        tick_ok: bool,
+        park_scheduled: bool,
+        door_outcome: Option<TrafficDoorAnimOutcome>,
+        events: Vec<String>,
+    }
+
+    impl TrafficAiBackend for MockTrafficAiBackend {
+        fn active_camera_pose(&self) -> ([f32; 3], [f32; 3]) {
+            (self.cam_pos, self.cam_dir)
+        }
+
+        fn game_effects_level(&self) -> i32 {
+            self.effects
+        }
+
+        fn player_world_pos(&self) -> Option<[f32; 3]> {
+            self.player_pos
+        }
+
+        fn activate_elems(&mut self, update: bool, index: i32) {
+            self.events.push(format!("activate:{update}:{index}"));
+        }
+
+        fn deactivate_elem(&mut self, slot: usize, game_done: bool) {
+            self.events.push(format!("deactivate:{slot}:{game_done}"));
+        }
+
+        fn is_car_rendered(&self, _car: ActorReferenceId) -> bool {
+            false
+        }
+
+        fn car_world_pos(&self, _car: ActorReferenceId) -> [f32; 3] {
+            [10.0, 0.0, 0.0]
+        }
+
+        fn car_pos(&self, _car: ActorReferenceId) -> [f32; 3] {
+            [2.0, 0.0, 0.0]
+        }
+
+        fn frame_pos(&self, _frame: FrameKey) -> [f32; 3] {
+            [2.0, 0.0, 0.0]
+        }
+
+        fn car_owner_raw(&self, _car: ActorReferenceId) -> u32 {
+            0
+        }
+
+        fn is_vehicle_unstable(&self, _car: ActorReferenceId) -> bool {
+            self.unstable
+        }
+
+        fn set_car_entry_pos(&mut self, car: ActorReferenceId, pos: [f32; 3]) {
+            self.events
+                .push(format!("entry_pos:{}:{}", car.identity(), pos[1] as i32));
+        }
+
+        fn check_camera_distance(&mut self, slot: usize, _pos: [f32; 3]) -> bool {
+            self.events.push(format!("cam_dist:{slot}"));
+            true
+        }
+
+        fn tick_driver(&mut self, slot: usize, time_ms: u32) -> bool {
+            self.events.push(format!("tick_drv:{slot}:{time_ms}"));
+            self.tick_ok
+        }
+
+        fn tick_door_anim(
+            &mut self,
+            slot: usize,
+            getting_in: bool,
+            _time_ms: u32,
+        ) -> TrafficDoorAnimOutcome {
+            self.events.push(format!("door_anim:{slot}:{getting_in}"));
+            self.door_outcome.unwrap_or(TrafficDoorAnimOutcome::Running)
+        }
+
+        fn start_park_exit_anim(&mut self, slot: usize) {
+            self.events.push(format!("start_park_exit:{slot}"));
+        }
+
+        fn try_schedule_park_lane_change(&mut self, slot: usize, _car_pos: [f32; 3]) -> bool {
+            self.events.push(format!("try_park:{slot}"));
+            self.park_scheduled
+        }
+
+        fn clear_blocking(&mut self, slot: usize, lock_index: usize) {
+            self.events.push(format!("clear_block:{slot}:{lock_index}"));
+        }
+
+        fn update_lock_crosses(&mut self, slot: usize) {
+            self.events.push(format!("upd_locks:{slot}"));
+        }
+
+        fn set_main_lights(&mut self, car: ActorReferenceId, on: bool) {
+            self.events.push(format!("lights:{}:{on}", car.identity()));
+        }
+
+        fn on_crossing_passed(&mut self, slot: usize) {
+            self.events.push(format!("cross_passed:{slot}"));
+        }
+
+        fn set_frame_on(&mut self, frame: FrameKey, on: bool) {
+            self.events.push(format!("snd_on:{}:{on}", frame.0));
+        }
+
+        fn extend_driver_path(&mut self, slot: usize, last_node: u16, prev_node: u16) -> bool {
+            self.events
+                .push(format!("extend:{slot}:{last_node:#x}:{prev_node:#x}"));
+            true
+        }
+
+        fn set_car_axis(&mut self, car: ActorReferenceId, axis: i32) {
+            self.events
+                .push(format!("axis:{}:{axis:#x}", car.identity()));
+        }
+
+        fn resolve_mutual_lane_blockers(&mut self, slot: usize) {
+            self.events.push(format!("blockers:{slot}"));
+        }
     }
 
     #[test]
-    fn rva_afc40_ai_reports_unsupported() {
-        // C_traffic_car::AI GAME RVA 0xafc40 (VA 0x4afc40): base-delegating STUB.
+    fn rva_afc40_ai_ticks_spawn_crossing_signals_and_axis_flags() {
+        // C_traffic_car::AI GAME RVA 0xafc40 (VA 0x4afc40).
         assert_eq!(TRAFFIC_AI_ENTRY, 0x4afc40);
+        let car = ActorReferenceId::from_existing(7);
+        let mut drv = driver::AiDriver::new();
+        drv.car_axis = 0x4;
+        drv.state = driver::DRIVER_STATE_CROSSING_PASSED
+            | driver::DRIVER_STATE_TURN_LEFT
+            | (driver::DRIVER_STATE_SIGNAL_RIGHT << 16);
+        let mut runtime = TrafficCarRuntime {
+            spawn_enabled: true,
+            elems: vec![Some((0, 0)), Some((0, 1))],
+            pools: vec![TrafficCarPool {
+                name_index: 0,
+                elements: vec![
+                    TrafficCarElement {
+                        active: true,
+                        frame: Some(FrameKey(30)),
+                        car: Some(car),
+                        driver: Some(drv),
+                        driver_model: Some(FrameKey(31)),
+                        ..TrafficCarElement::default()
+                    },
+                    TrafficCarElement {
+                        active: true,
+                        taken_over: true,
+                        ..TrafficCarElement::default()
+                    },
+                ],
+            }],
+            num_active: 1,
+            num_elems: 2,
+            spawn_timer: 340,
+            lane_change_timer: 4990,
+            ..TrafficCarRuntime::default()
+        };
+        let mut statics = TrafficCarStatics::default();
+        let mut backend = MockTrafficAiBackend {
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_dir: [0.0, 0.0, 1.0],
+            effects: OPTION_HIGH,
+            player_pos: Some([0.0, 0.0, 0.0]),
+            unstable: false,
+            tick_ok: true,
+            park_scheduled: true,
+            door_outcome: None,
+            events: Vec::new(),
+        };
+
+        // Hidden traffic (`scipni_vcil == true`) returns immediately.
+        statics.scipni_vcil = true;
+        traffic_ai(&mut runtime, &mut statics, 20, &mut backend);
+        assert!(backend.events.is_empty());
+
+        statics.scipni_vcil = false;
+        traffic_ai(&mut runtime, &mut statics, 20, &mut backend);
+        assert_eq!(runtime.spawn_timer, 0);
+        assert_eq!(runtime.lane_change_timer, 0);
+        assert!(backend.events.contains(&"activate:false:-1".to_string()));
+        assert!(backend.events.contains(&"deactivate:1:false".to_string()));
+        assert!(backend.events.contains(&"cross_passed:0".to_string()));
+        assert!(backend.events.contains(&"snd_on:31:true".to_string()));
+        // Near player (< 64.0 sq) adds VEHDETAIL_BODY_COLLS (0x10) to car_axis (0x4) -> 0x14.
+        assert!(backend.events.contains(&"axis:7:0x14".to_string()));
+        let drv_after = runtime.element_at(0).unwrap().driver.as_ref().unwrap();
         assert_eq!(
-            traffic_ai(16),
-            Err(TrafficOverrideError::Unsupported { entry: 0x4afc40 })
+            drv_after.traffic_orders & driver::DRIVER_ORDER_PARK,
+            driver::DRIVER_ORDER_PARK
         );
+        assert_eq!(drv_after.state & driver::DRIVER_STATE_TURN_LEFT, 0);
+        assert_ne!(drv_after.state & driver::DRIVER_STATE_SIGNAL_RIGHT, 0);
+    }
+
+    #[derive(Default)]
+    struct MockTrafficUpdateBackend {
+        dead_cars: Vec<ActorReferenceId>,
+        inactive_cars: Vec<ActorReferenceId>,
+        slow_cars: Vec<ActorReferenceId>,
+        chase_done: Vec<ActorReferenceId>,
+        dead_humans: Vec<ActorReferenceId>,
+        events: Vec<String>,
+    }
+
+    impl TrafficUpdateBackend for MockTrafficUpdateBackend {
+        fn car_act_state(&self, car: ActorReferenceId) -> u32 {
+            if self.inactive_cars.contains(&car) {
+                ACTSTATE_NONE
+            } else {
+                ACTSTATE_ACTIVE
+            }
+        }
+
+        fn is_car_dead(&self, car: ActorReferenceId) -> bool {
+            self.dead_cars.contains(&car)
+        }
+
+        fn car_speed(&self, car: ActorReferenceId) -> f32 {
+            if self.slow_cars.contains(&car) {
+                0.2
+            } else {
+                10.0
+            }
+        }
+
+        fn tick_car(&mut self, car: ActorReferenceId, time_ms: u32) {
+            self.events
+                .push(format!("tick_car:{}:{time_ms}", car.identity()));
+        }
+
+        fn deactivate_elem(&mut self, slot: usize, game_done: bool) {
+            self.events.push(format!("deactivate:{slot}:{game_done}"));
+        }
+
+        fn sledovacka_action_status(&self, car: ActorReferenceId) -> bool {
+            self.chase_done.contains(&car)
+        }
+
+        fn sledovacka_remove_car(&mut self, car: ActorReferenceId) {
+            self.events.push(format!("sled_remove:{}", car.identity()));
+        }
+
+        fn is_human_dead(&self, human: ActorReferenceId) -> bool {
+            self.dead_humans.contains(&human)
+        }
+
+        fn human_use_car_out(&mut self, human: ActorReferenceId, car: ActorReferenceId) {
+            self.events
+                .push(format!("use_out:{}:{}", human.identity(), car.identity()));
+        }
+
+        fn shvestky_add_do_rici_actor(&mut self, actor: ActorReferenceId) {
+            self.events.push(format!("do_rici:{}", actor.identity()));
+        }
     }
 
     #[test]
-    fn rva_b5270_update_reports_unsupported() {
-        // C_traffic_car::Update GAME RVA 0xb5270 (VA 0x4b5270): base-delegating STUB.
+    fn rva_b5270_update_ticks_live_cars_deactivates_dead_and_flushes_mafian() {
+        // C_traffic_car::Update GAME RVA 0xb5270 (VA 0x4b5270).
         assert_eq!(TRAFFIC_UPDATE_ENTRY, 0x4b5270);
+        let alive_car = ActorReferenceId::from_existing(1);
+        let dead_car = ActorReferenceId::from_existing(2);
+        let maf_car = ActorReferenceId::from_existing(3);
+        let maf_h1 = ActorReferenceId::from_existing(4);
+        let maf_h2 = ActorReferenceId::from_existing(5);
+
+        let mut runtime = TrafficCarRuntime {
+            elems: vec![Some((0, 0)), Some((0, 1))],
+            pools: vec![TrafficCarPool {
+                name_index: 0,
+                elements: vec![
+                    TrafficCarElement {
+                        active: true,
+                        car: Some(alive_car),
+                        ..TrafficCarElement::default()
+                    },
+                    TrafficCarElement {
+                        active: true,
+                        car: Some(dead_car),
+                        ..TrafficCarElement::default()
+                    },
+                ],
+            }],
+            num_active: 2,
+            num_elems: 2,
+            ..TrafficCarRuntime::default()
+        };
+        let mut statics = TrafficCarStatics {
+            v_mafian: vec![TrafficCarMafian {
+                car: maf_car,
+                human1: maf_h1,
+                human2: Some(maf_h2),
+            }],
+            ..TrafficCarStatics::default()
+        };
+        let mut backend = MockTrafficUpdateBackend {
+            dead_cars: vec![dead_car],
+            slow_cars: vec![maf_car],
+            chase_done: vec![maf_car],
+            dead_humans: vec![maf_h2],
+            ..MockTrafficUpdateBackend::default()
+        };
+
+        traffic_update(&mut runtime, &mut statics, 16, &mut backend);
+        assert!(statics.v_mafian.is_empty());
         assert_eq!(
-            traffic_update(16),
-            Err(TrafficOverrideError::Unsupported { entry: 0x4b5270 })
+            backend.events,
+            vec![
+                "tick_car:1:16",
+                "deactivate:1:false",
+                "sled_remove:3",
+                "use_out:4:3",
+                "do_rici:4",
+                "do_rici:5",
+                "do_rici:3",
+            ]
         );
     }
 
+    #[derive(Default)]
+    struct MockTrafficHitBackend {
+        positions: Vec<(ActorReferenceId, [f32; 3])>,
+        hits: Vec<(ActorReferenceId, [f32; 3], f32)>,
+    }
+
+    impl TrafficHitBackend for MockTrafficHitBackend {
+        fn car_pos(&self, car: ActorReferenceId) -> [f32; 3] {
+            self.positions
+                .iter()
+                .find(|(id, _)| *id == car)
+                .map_or([0.0; 3], |(_, p)| *p)
+        }
+
+        fn car_hit(
+            &mut self,
+            car: ActorReferenceId,
+            _hit_type: i32,
+            dir: [f32; 3],
+            _pos: [f32; 3],
+            _normal: [f32; 3],
+            force: f32,
+            _attacker: Option<ActorReferenceId>,
+            _flags: u32,
+            _frame: Option<FrameKey>,
+        ) {
+            self.hits.push((car, dir, force));
+        }
+    }
+
     #[test]
-    fn rva_baad0_hit_reports_unsupported() {
-        // C_traffic_car::Hit GAME RVA 0xbaad0 (VA 0x4baad0): base-delegating STUB.
+    fn rva_baad0_hit_propagates_linear_falloff_within_radius() {
+        // C_traffic_car::Hit GAME RVA 0xbaad0 (VA 0x4baad0).
         assert_eq!(TRAFFIC_HIT_ENTRY, 0x4baad0);
-        assert_eq!(
-            traffic_hit(),
-            Err(TrafficOverrideError::Unsupported { entry: 0x4baad0 })
-        );
+        let near = ActorReferenceId::from_existing(1);
+        let far = ActorReferenceId::from_existing(2);
+        let inactive = ActorReferenceId::from_existing(3);
+        let elems = vec![
+            TrafficCarElement {
+                active: true,
+                car: Some(near),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                active: true,
+                car: Some(far),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                active: false,
+                car: Some(inactive),
+                ..TrafficCarElement::default()
+            },
+        ];
+        let mut backend = MockTrafficHitBackend {
+            positions: vec![
+                (near, [4.0, 0.0, 0.0]),
+                (far, [12.0, 0.0, 0.0]),
+                (inactive, [1.0, 0.0, 0.0]),
+            ],
+            hits: Vec::new(),
+        };
+
+        assert!(traffic_hit(
+            &elems,
+            5,
+            [0.0; 3],
+            [0.0; 3],
+            [10.0, 0.0, 0.0],
+            100.0,
+            None,
+            0,
+            None,
+            &mut backend,
+        ));
+        assert_eq!(backend.hits.len(), 1);
+        assert_eq!(backend.hits[0].0, near);
+        assert!((backend.hits[0].1[0] - 1.0).abs() < 1e-5);
+        assert!((backend.hits[0].2 - 60.0).abs() < 1e-4);
+    }
+
+    type CollisionAnswer = (ActorReferenceId, Option<(f32, Option<ActorReferenceId>)>);
+
+    struct MockTrafficCollisionBackend {
+        answers: Vec<CollisionAnswer>,
+    }
+
+    impl TrafficCollisionBackend for MockTrafficCollisionBackend {
+        fn car_is_possible_coll(
+            &mut self,
+            car: ActorReferenceId,
+            _actor: ActorReferenceId,
+            _v1: [f32; 3],
+            _v2: [f32; 3],
+            _radius: f32,
+        ) -> Option<(f32, Option<ActorReferenceId>)> {
+            self.answers
+                .iter()
+                .find(|(id, _)| *id == car)
+                .and_then(|(_, ans)| *ans)
+        }
     }
 
     #[test]
-    fn rva_ba9c0_is_possible_coll_reports_unsupported() {
-        // C_traffic_car::IsPossibleColl GAME RVA 0xba9c0 (VA 0x4ba9c0): base-delegating STUB.
+    fn rva_ba9c0_is_possible_coll_picks_nearest_under_one_and_skips_self() {
+        // C_traffic_car::IsPossibleColl GAME RVA 0xba9c0 (VA 0x4ba9c0).
         assert_eq!(TRAFFIC_IS_POSSIBLE_COLL_ENTRY, 0x4ba9c0);
-        assert_eq!(
-            traffic_is_possible_coll(),
-            Err(TrafficOverrideError::Unsupported { entry: 0x4ba9c0 })
+        let self_car = ActorReferenceId::from_existing(1);
+        let car_too_far = ActorReferenceId::from_existing(2);
+        let car_mid = ActorReferenceId::from_existing(3);
+        let car_near = ActorReferenceId::from_existing(4);
+        let elems = vec![
+            TrafficCarElement {
+                active: true,
+                car: Some(self_car),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                active: true,
+                car: Some(car_too_far),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                active: true,
+                car: Some(car_mid),
+                ..TrafficCarElement::default()
+            },
+            TrafficCarElement {
+                active: true,
+                car: Some(car_near),
+                ..TrafficCarElement::default()
+            },
+        ];
+        let mut backend = MockTrafficCollisionBackend {
+            answers: vec![
+                (self_car, Some((0.05, Some(self_car)))),
+                (car_too_far, Some((1.5, Some(car_too_far)))),
+                (car_mid, Some((0.7, Some(car_mid)))),
+                (car_near, Some((0.3, Some(car_near)))),
+            ],
+        };
+        let mut dist = 0.0;
+        let mut coll = None;
+        let hit = traffic_is_possible_coll(
+            &elems,
+            self_car,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            1.0,
+            &mut dist,
+            Some(&mut coll),
+            &mut backend,
         );
+        assert!(hit);
+        assert!((dist - 0.3).abs() < 1e-6);
+        assert_eq!(coll, Some(car_near));
+
+        // Only > 1.0 hits -> false and dist stays f32::MAX.
+        let mut far_backend = MockTrafficCollisionBackend {
+            answers: vec![(car_too_far, Some((1.01, Some(car_too_far))))],
+        };
+        let mut dist2 = 0.0;
+        assert!(!traffic_is_possible_coll(
+            &elems[1..2],
+            self_car,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            1.0,
+            &mut dist2,
+            None,
+            &mut far_backend,
+        ));
+        assert_eq!(dist2, f32::MAX);
     }
 
     #[test]
-    fn rva_aad20_load_data_reports_unsupported() {
-        // C_traffic_car::LoadData GAME RVA 0xaad20 (VA 0x4aad20): base-delegating STUB.
+    fn rva_aad20_load_data_parses_v4_v5_and_unknown_versions() {
+        // C_traffic_car::LoadData GAME RVA 0xaad20 (VA 0x4aad20).
         assert_eq!(TRAFFIC_LOAD_DATA_ENTRY, 0x4aad20);
+        let mut raw_rec = TrafficCarNameEntry {
+            name: b"mafia".to_vec(),
+            weight: 2.0,
+            max_colors: 3,
+            police: false,
+            no_lane_change: true,
+            mafia: true,
+        }
+        .to_record();
+        // Put garbage after NUL to confirm v4 strcpy stops at NUL.
+        raw_rec[6] = b'X';
+
+        // Version 4 clears mafia flag and truncates name at NUL.
+        let mut v4_bytes = Vec::new();
+        v4_bytes.extend_from_slice(&4u32.to_le_bytes());
+        v4_bytes.extend_from_slice(&190.0f32.to_le_bytes());
+        v4_bytes.extend_from_slice(&140.0f32.to_le_bytes());
+        v4_bytes.extend_from_slice(&165.0f32.to_le_bytes());
+        v4_bytes.extend_from_slice(&9u32.to_le_bytes());
+        v4_bytes.extend_from_slice(&1u32.to_le_bytes());
+        v4_bytes.extend_from_slice(&raw_rec);
+
+        let mut st4 = constructed();
         assert_eq!(
-            traffic_load_data(),
-            Err(TrafficOverrideError::Unsupported { entry: 0x4aad20 })
+            traffic_load_data(&mut st4, &v4_bytes),
+            (true, v4_bytes.len())
         );
+        assert_eq!(st4.speed_word(), 190.0f32.to_bits());
+        assert_eq!(st4.tuning_228_word(), 140.0f32.to_bits());
+        assert_eq!(st4.tuning_22c_word(), 165.0f32.to_bits());
+        assert_eq!(st4.field_21c_word(), 9);
+        assert_eq!(st4.count_word(), 1);
+        let parsed4 = st4.parse_name_entries();
+        assert_eq!(parsed4.len(), 1);
+        assert_eq!(parsed4[0].name, b"mafia");
+        assert!(!parsed4[0].mafia);
+        assert!(parsed4[0].no_lane_change);
+        assert_eq!(st4.elements()[6], 0);
+
+        // Version 5 preserves mafia flag verbatim.
+        let mut v5_bytes = v4_bytes.clone();
+        v5_bytes[0..4].copy_from_slice(&5u32.to_le_bytes());
+        let mut st5 = constructed();
+        assert_eq!(
+            traffic_load_data(&mut st5, &v5_bytes),
+            (true, v5_bytes.len())
+        );
+        let parsed5 = st5.parse_name_entries();
+        assert!(parsed5[0].mafia);
+
+        // Unknown version consumes only the 4-byte version word.
+        let mut st_unk = constructed();
+        assert_eq!(
+            traffic_load_data(&mut st_unk, &[7, 0, 0, 0, 1, 2]),
+            (true, 4)
+        );
+        assert_eq!(st_unk.count_word(), 0);
+
+        // Crafted 24-byte buffers with negative (`0xffff_ffff`) or huge positive
+        // (`0x7fff_ffff`) `num_names` must never over-allocate or OOM.
+        let mut neg_buf = Vec::new();
+        neg_buf.extend_from_slice(&5u32.to_le_bytes());
+        for _ in 0..4 {
+            neg_buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        neg_buf.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        let mut st_neg = constructed();
+        assert_eq!(traffic_load_data(&mut st_neg, &neg_buf), (false, 24));
+        assert_eq!(st_neg.count_word(), 0);
+        assert!(st_neg.elements().is_empty());
+
+        let mut huge_buf = neg_buf;
+        huge_buf[20..24].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        let mut st_huge = constructed();
+        assert_eq!(traffic_load_data(&mut st_huge, &huge_buf), (false, 24));
+        assert_eq!(st_huge.count_word(), 0);
+        assert!(st_huge.elements().is_empty());
     }
 
     #[test]

@@ -256,8 +256,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--car-inspection requires --root and --model; constructs and initializes the CPU car, then renders that same live arena's camera-selected owned LOD and source distance fade, with unlit materials. A/D previews the original wheel-steering update; arrows/W/S control the camera. R explicitly reloads the car and resets live input. Lighting, other material effects, body simulation, driving and mission execution are unavailable. ",
                 "--steer accepts a finite normalized request in [-1,1]; --steer-steps 0..600 (default 1) applies that request through controlled 16 ms host inspection-clock steps before presentation. This previews actual initialized wheel frames, without translating the car or claiming a driving simulation. ",
                 "Headless --animation-steps 0..600 uses controlled 16 ms inspection-clock steps; omit it for one platform-clock step. ",
-                "Root alone opens the supported original Czech main-menu subset (New Game/Exit). ",
-                "Menu: arrows, Tab/Shift+Tab, Enter or mouse. New Game loads static INTRO; Esc loads MISE01 with host stand-ins, not original gameplay: on-foot walking (WASD, Shift runs, arrows orbit, R/F zoom), an intro timer (C, Enter skips) and taxi boarding (E), then returns to menu. ",
+                "Root alone opens the original Czech main menu (Nová hra / Volná jízda / Konec). ",
+                "Menu: arrows, Tab/Shift+Tab, Enter or mouse (1 = Nová hra live MISE01, F/2 or click Volná jízda = live Freeride, Esc/Konec = exit). Inside live gameplay (WASD, Shift/Space, E enter/exit car, H horn, arrows orbit, C camera, F12 screenshot), Esc tears down the session with zero leaks and returns seamlessly to the Czech main menu. ",
                 "Scene inspection: arrows orbit, W/S zoom. --animation alone admits a matched single-root position track. Add --skeletal-animation for sequential skeletal slot0 mode2 playback, or --sample-animation-ms MS for one independent skeletal pose. Original profile, cutscene, mission-script and gameplay execution are not implemented. ",
                 "Sampling is provisional nearest (or --linear), not verified original behavior."
             ).into()),
@@ -2587,6 +2587,672 @@ impl ApplicationHandler for App {
         }
     }
 }
+
+const MENU_WINDOW_TITLE: &str = "Lost Heaven Reborn — original menu / static scene inspection";
+
+/// Live gameplay mission target launched directly from the Czech Main Menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MenuGameplayLaunch {
+    NewGameMise01,
+    FreeRide,
+}
+
+impl MenuGameplayLaunch {
+    fn mission_name(self) -> &'static str {
+        match self {
+            Self::NewGameMise01 => "MISE01",
+            Self::FreeRide => lhr_engine::mission_load_session::FREERIDE_MISSION,
+        }
+    }
+
+    fn build_config(
+        self,
+        root: PathBuf,
+        viewport: [u32; 2],
+        linear_filtering: bool,
+    ) -> live_gameplay_host::InteractiveGameplayConfig {
+        let mut config =
+            live_gameplay_host::InteractiveGameplayConfig::new(root, self.mission_name());
+        config.viewport = viewport;
+        config.linear_filtering = linear_filtering;
+        if self == Self::FreeRide {
+            config.freeride_selection = Some(live_gameplay_host::default_freeride_selection());
+        }
+        config
+    }
+}
+
+/// Top-level phase of the single-window Czech Main Menu <-> Live Gameplay loop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum MenuShellPhase {
+    MainMenu,
+    LiveGameplay { mission: String },
+}
+
+/// Discrete menu/gameplay transition triggers handled by [`resolve_menu_shell_transition`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MenuShellInput {
+    ActivateAction(menu::Action),
+    ClickFreeRideButton,
+    ShortcutKey(KeyCode),
+    GameplayEscape,
+}
+
+/// Pure transition decision for the Czech Main Menu <-> Live Gameplay shell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MenuShellTransition {
+    NoOp,
+    ExitApp,
+    EnterLiveGameplay(MenuGameplayLaunch),
+    ReturnToMainMenu,
+}
+
+fn resolve_menu_shell_transition(
+    phase: &MenuShellPhase,
+    input: MenuShellInput,
+) -> MenuShellTransition {
+    match (phase, input) {
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::NewGame))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::Digit1)) => {
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::NewGameMise01)
+        }
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::FreeRide))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ClickFreeRideButton)
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyF | KeyCode::Digit2),
+        ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::FreeRide),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Quit))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::Escape)) => {
+            MenuShellTransition::ExitApp
+        }
+        (MenuShellPhase::LiveGameplay { .. }, MenuShellInput::GameplayEscape) => {
+            MenuShellTransition::ReturnToMainMenu
+        }
+        _ => MenuShellTransition::NoOp,
+    }
+}
+
+/// Generic owner for the Main Menu <-> Live Gameplay session lifecycle.
+///
+/// Guarantees that at most one live session exists at a time, failed launches
+/// leave the shell safely on the Main Menu, and every teardown asserts zero
+/// leaked session owners before restoring [`MenuShellPhase::MainMenu`].
+struct MenuGameplayStateMachine<S> {
+    active: Option<(String, S)>,
+}
+
+impl<S> Default for MenuGameplayStateMachine<S> {
+    fn default() -> Self {
+        Self { active: None }
+    }
+}
+
+impl<S> MenuGameplayStateMachine<S> {
+    fn phase(&self) -> MenuShellPhase {
+        match &self.active {
+            Some((mission, _)) => MenuShellPhase::LiveGameplay {
+                mission: mission.clone(),
+            },
+            None => MenuShellPhase::MainMenu,
+        }
+    }
+
+    fn active(&self) -> Option<&S> {
+        self.active.as_ref().map(|(_, session)| session)
+    }
+
+    fn active_mut(&mut self) -> Option<&mut S> {
+        self.active.as_mut().map(|(_, session)| session)
+    }
+
+    fn launch(
+        &mut self,
+        launch: MenuGameplayLaunch,
+        start: impl FnOnce(MenuGameplayLaunch) -> Result<S, String>,
+    ) -> Result<(), String> {
+        if let Some((current, _)) = &self.active {
+            return Err(format!(
+                "Cannot launch '{}' while live gameplay '{}' is active",
+                launch.mission_name(),
+                current
+            ));
+        }
+        let session = start(launch)?;
+        self.active = Some((launch.mission_name().to_string(), session));
+        Ok(())
+    }
+
+    fn teardown_to_menu(
+        &mut self,
+        shutdown: impl FnOnce(S) -> Result<live_gameplay_host::LiveGameplayShutdownReport, String>,
+    ) -> Result<Option<live_gameplay_host::LiveGameplayShutdownReport>, String> {
+        let Some((mission, session)) = self.active.take() else {
+            return Ok(None);
+        };
+        let report = shutdown(session)?;
+        if !report.zero_leaks
+            || report.owned_counts_after_disposal
+                != lhr_engine::mission_load_session::MissionOwnedCounts::default()
+        {
+            return Err(format!(
+                "Live gameplay '{mission}' leaked session owners after Esc teardown: {:?}",
+                report.owned_counts_after_disposal
+            ));
+        }
+        Ok(Some(report))
+    }
+}
+
+/// Resolve one button's 800x600 design-space hit rectangle from `mainmenu.mnu`
+/// using the exact layout offset used by `lhr_engine::menu::MenuUi`.
+fn load_menu_item_rect(installation: &lhr_assets::Installation, item_id: u32) -> Option<[f32; 4]> {
+    let bytes = installation.read("tables/menu/mainmenu.mnu").ok()?;
+    let definition = lhr_assets::parse_menu_definition(&bytes).ok()?;
+    let root = definition.items.first()?.rect;
+    let item = definition
+        .items
+        .iter()
+        .find(|item| item.kind == *b"ttub" && item.id == item_id)?;
+    Some([
+        root[0] + item.rect[0],
+        root[1] + 40.0 + item.rect[1],
+        item.rect[2],
+        item.rect[3],
+    ])
+}
+
+fn hit_menu_design_rect(
+    rect: Option<[f32; 4]>,
+    physical_pos: Option<[f32; 2]>,
+    viewport: [u32; 2],
+) -> bool {
+    let (Some(rect), Some(physical)) = (rect, physical_pos) else {
+        return false;
+    };
+    if viewport.contains(&0) || !physical.into_iter().all(f32::is_finite) {
+        return false;
+    }
+    let design = menu::design_position(physical, viewport);
+    design[0] >= rect[0]
+        && design[0] < rect[0] + rect[2]
+        && design[1] >= rect[1]
+        && design[1] < rect[1] + rect[3]
+}
+
+fn draw_menu_hover_underline(texture: &mut Texture, rect: [f32; 4]) {
+    let width = texture.width as i32;
+    let height = texture.height as i32;
+    let x0 = ((rect[0] + rect[2] * 0.22).floor() as i32).clamp(0, width);
+    let x1 = ((rect[0] + rect[2] * 0.78).ceil() as i32).clamp(0, width);
+    let y0 = ((rect[1] + rect[3] - 3.0).floor() as i32).clamp(0, height);
+    let y1 = ((rect[1] + rect[3] - 1.0).ceil() as i32).clamp(0, height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let offset = ((y as usize) * (texture.width as usize) + (x as usize)) * 4;
+            if offset + 4 <= texture.rgba.len() {
+                texture.rgba[offset..offset + 4].copy_from_slice(&[160, 0, 0, 255]);
+            }
+        }
+    }
+}
+
+/// Single-`EventLoop` host shell that seamlessly switches the active window
+/// between the Czech Main Menu (`App`) and full live playable gameplay
+/// (`LiveGameplaySessionController`) without process restarts or nested loops.
+struct MainShellApp {
+    app: App,
+    state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
+    menu_freeride_rect: Option<[f32; 4]>,
+    menu_pointer_physical: Option<[f32; 2]>,
+    menu_freeride_hovered: bool,
+}
+
+impl MainShellApp {
+    fn new(app: App, menu_freeride_rect: Option<[f32; 4]>) -> Self {
+        Self {
+            app,
+            state: MenuGameplayStateMachine::default(),
+            menu_freeride_rect,
+            menu_pointer_physical: None,
+            menu_freeride_hovered: false,
+        }
+    }
+
+    fn interactive_menu_active(&self) -> bool {
+        self.state.active().is_none()
+            && self.app.mode == AppMode::Menu
+            && self.app.lab.is_none()
+            && self.app.ui.is_some()
+    }
+
+    fn reconfigure_menu_swapchain(&mut self) -> Result<(), String> {
+        let size = self
+            .app
+            .window
+            .as_ref()
+            .ok_or("Menu window absent")?
+            .inner_size();
+        let config = self
+            .app
+            .config
+            .as_mut()
+            .ok_or("Menu surface configuration absent")?;
+        config.width = size.width.max(1);
+        config.height = size.height.max(1);
+        let renderer = self.app.renderer.as_ref().ok_or("Menu renderer absent")?;
+        let swapchain = self.app.swapchain.as_mut().ok_or("Menu swapchain absent")?;
+        swapchain.configure_for_device(&renderer.device, config)
+    }
+
+    fn update_freeride_hover(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.app.window.as_ref() else {
+            return;
+        };
+        let size = window.inner_size();
+        let hovered = hit_menu_design_rect(
+            self.menu_freeride_rect,
+            self.menu_pointer_physical,
+            [size.width, size.height],
+        );
+        if hovered == self.menu_freeride_hovered {
+            return;
+        }
+        self.menu_freeride_hovered = hovered;
+        if hovered {
+            if let (Some(ui), Some(renderer), Some(rect)) =
+                (&self.app.ui, &self.app.renderer, self.menu_freeride_rect)
+            {
+                let mut pixels = ui.pixels();
+                draw_menu_hover_underline(&mut pixels, rect);
+                if let Some(last_mesh) = self.app.scene.meshes.len().checked_sub(1) {
+                    if let Err(error) = renderer.update_texture(last_mesh, &pixels) {
+                        self.app.fail(event_loop, &error);
+                    }
+                }
+            }
+        } else if let Err(error) = self.app.refresh_menu() {
+            self.app.fail(event_loop, &error);
+        }
+    }
+
+    fn dispatch_menu_transition(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        transition: MenuShellTransition,
+    ) {
+        match transition {
+            MenuShellTransition::NoOp => {}
+            MenuShellTransition::ExitApp => event_loop.exit(),
+            MenuShellTransition::EnterLiveGameplay(launch) => {
+                self.start_live_gameplay(event_loop, launch);
+            }
+            MenuShellTransition::ReturnToMainMenu => {
+                self.return_to_main_menu(event_loop);
+            }
+        }
+    }
+
+    fn start_live_gameplay(&mut self, event_loop: &ActiveEventLoop, launch: MenuGameplayLaunch) {
+        let Some(root) = self.app.options.root.clone() else {
+            eprintln!("Cannot start live gameplay without --root installation directory");
+            return;
+        };
+        if let Some(window) = self.app.window.as_ref() {
+            let current = window.inner_size();
+            if current.width < live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[0]
+                && current.height < live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[1]
+            {
+                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                    live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[0],
+                    live_gameplay_host::DEFAULT_WINDOW_VIEWPORT[1],
+                ));
+            }
+        }
+        if let Some(menu_renderer) = &self.app.renderer {
+            menu_renderer.device.poll(wgpu::Maintain::Wait);
+        }
+        let Some(window) = self.app.window.as_ref() else {
+            self.app.fail(event_loop, "Menu window unavailable");
+            return;
+        };
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let Some(mut surface_config) = self.app.config.clone() else {
+            self.app
+                .fail(event_loop, "Menu presentation configuration unavailable");
+            return;
+        };
+        surface_config.width = width;
+        surface_config.height = height;
+        let gameplay_config = launch.build_config(root, [width, height], self.app.options.linear);
+        let Some(adapter) = self.app.adapter.as_ref() else {
+            self.app.fail(event_loop, "Graphics adapter unavailable");
+            return;
+        };
+        let Some(swapchain) = self.app.swapchain.as_mut() else {
+            self.app
+                .fail(event_loop, "Presentation swapchain unavailable");
+            return;
+        };
+
+        println!(
+            "Czech Main Menu -> launching live playable '{}'...",
+            launch.mission_name()
+        );
+        let launch_result = self.state.launch(launch, |_| {
+            live_gameplay_host::LiveGameplaySessionController::start_on_swapchain(
+                gameplay_config,
+                adapter,
+                swapchain,
+                surface_config,
+            )
+        });
+        match launch_result {
+            Ok(()) => {
+                self.app.keys.clear();
+                self.app.menu_shift = false;
+                self.app.pointer.leave();
+                self.menu_pointer_physical = None;
+                self.menu_freeride_hovered = false;
+                if let (Some(window), Some(controller)) =
+                    (self.app.window.as_ref(), self.state.active())
+                {
+                    window.set_title(&controller.window_title());
+                    window.request_redraw();
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Cannot start live gameplay '{}': {error}; staying on Czech Main Menu",
+                    launch.mission_name()
+                );
+                if let Err(reconfig_err) = self.reconfigure_menu_swapchain() {
+                    self.app.fail(
+                        event_loop,
+                        &format!("{error}; menu swapchain recovery failed: {reconfig_err}"),
+                    );
+                } else if let Some(window) = self.app.window.as_ref() {
+                    window.set_title(MENU_WINDOW_TITLE);
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
+        match self
+            .state
+            .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
+        {
+            Ok(Some(report)) => {
+                println!(
+                    "Returned to Czech Main Menu from '{}': ticks={} zero_leaks={} owned_counts={:?}",
+                    report.mission,
+                    report.ticks_executed,
+                    report.zero_leaks,
+                    report.owned_counts_after_disposal,
+                );
+            }
+            Ok(None) => return,
+            Err(error) => {
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        }
+        if let Err(error) = self.reconfigure_menu_swapchain() {
+            self.app.fail(event_loop, &error);
+            return;
+        }
+        self.app.keys.clear();
+        self.app.menu_shift = false;
+        self.app.pointer.leave();
+        self.menu_pointer_physical = None;
+        self.menu_freeride_hovered = false;
+        self.app
+            .runtime_engine
+            .reset_clock(&mut self.app.clock_backend);
+        if let Err(error) = self.app.refresh_menu() {
+            self.app.fail(event_loop, &error);
+            return;
+        }
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        if let Some(window) = self.app.window.as_ref() {
+            window.set_title(MENU_WINDOW_TITLE);
+            window.request_redraw();
+        }
+    }
+
+    fn teardown_live_gameplay_for_exit(&mut self) {
+        if let Err(error) = self
+            .state
+            .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
+        {
+            if self.app.error.is_none() {
+                self.app.error = Some(error);
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for MainShellApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.app.resumed(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.state.active().is_some() {
+            if let Some(window) = self.app.window.as_ref() {
+                if window.id() != window_id {
+                    return;
+                }
+            } else {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.teardown_live_gameplay_for_exit();
+                    event_loop.exit();
+                }
+                WindowEvent::Focused(false) => {
+                    if let Some(controller) = self.state.active_mut() {
+                        controller.on_focus_lost();
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } => {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        let outcome = self.state.active_mut().map_or(
+                            live_gameplay_host::GameplayKeyOutcome::Continue,
+                            |controller| {
+                                controller.on_key(code, event.state, event.repeat, is_synthetic)
+                            },
+                        );
+                        if outcome == live_gameplay_host::GameplayKeyOutcome::ExitRequested {
+                            let phase = self.state.phase();
+                            if let MenuShellPhase::LiveGameplay { mission } = &phase {
+                                println!(
+                                    "Esc pressed in live gameplay '{mission}'; tearing down to Czech Main Menu..."
+                                );
+                            }
+                            let transition = resolve_menu_shell_transition(
+                                &phase,
+                                MenuShellInput::GameplayEscape,
+                            );
+                            self.dispatch_menu_transition(event_loop, transition);
+                        }
+                    }
+                }
+                WindowEvent::Resized(size) => {
+                    let result = match (self.state.active_mut(), self.app.swapchain.as_ref()) {
+                        (Some(controller), Some(swapchain)) => {
+                            controller.on_resized(swapchain, size.width, size.height)
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = result {
+                        self.teardown_live_gameplay_for_exit();
+                        self.app.fail(event_loop, &error);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let result = match (
+                        self.state.active_mut(),
+                        self.app.window.as_ref(),
+                        self.app.swapchain.as_ref(),
+                    ) {
+                        (Some(controller), Some(window), Some(swapchain)) => {
+                            controller.step_and_render(window, swapchain)
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = result {
+                        self.teardown_live_gameplay_for_exit();
+                        self.app.fail(event_loop, &error);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.menu_pointer_physical = Some([position.x as f32, position.y as f32]);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.menu_pointer_physical = None;
+                if self.menu_freeride_hovered {
+                    self.menu_freeride_hovered = false;
+                    if let Err(error) = self.app.refresh_menu() {
+                        self.app.fail(event_loop, &error);
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if self.interactive_menu_active() {
+            match &event {
+                WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } if key_event.state == ElementState::Pressed
+                    && !key_event.repeat
+                    && !*is_synthetic =>
+                {
+                    if let PhysicalKey::Code(code) = key_event.physical_key {
+                        match code {
+                            KeyCode::Enter | KeyCode::NumpadEnter => {
+                                let action = self.app.ui.as_ref().unwrap().activate();
+                                println!("Menu activate: {action:?}");
+                                let transition = resolve_menu_shell_transition(
+                                    &self.state.phase(),
+                                    MenuShellInput::ActivateAction(action),
+                                );
+                                if transition == MenuShellTransition::NoOp {
+                                    println!(
+                                        "Selected original menu action is not implemented; menu retained"
+                                    );
+                                } else {
+                                    self.dispatch_menu_transition(event_loop, transition);
+                                }
+                                return;
+                            }
+                            KeyCode::Digit1 | KeyCode::KeyF | KeyCode::Digit2 | KeyCode::Escape => {
+                                let transition = resolve_menu_shell_transition(
+                                    &self.state.phase(),
+                                    MenuShellInput::ShortcutKey(code),
+                                );
+                                self.dispatch_menu_transition(event_loop, transition);
+                                return;
+                            }
+                            _ => {
+                                if menu_navigation(code, self.app.menu_shift).is_some() {
+                                    self.menu_freeride_hovered = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let size = self.app.window.as_ref().unwrap().inner_size();
+                    let viewport = [size.width, size.height];
+                    if self
+                        .app
+                        .pointer
+                        .select_for_click(self.app.ui.as_mut().unwrap(), viewport)
+                    {
+                        let action = self.app.ui.as_ref().unwrap().activate();
+                        println!("Menu activate: {action:?}");
+                        let transition = resolve_menu_shell_transition(
+                            &self.state.phase(),
+                            MenuShellInput::ActivateAction(action),
+                        );
+                        if transition == MenuShellTransition::NoOp {
+                            println!(
+                                "Selected original menu action is not implemented; menu retained"
+                            );
+                        } else {
+                            self.dispatch_menu_transition(event_loop, transition);
+                        }
+                    } else if hit_menu_design_rect(
+                        self.menu_freeride_rect,
+                        self.menu_pointer_physical,
+                        viewport,
+                    ) {
+                        println!("Menu activate: FreeRide (Volná jízda)");
+                        let transition = resolve_menu_shell_transition(
+                            &self.state.phase(),
+                            MenuShellInput::ClickFreeRideButton,
+                        );
+                        self.dispatch_menu_transition(event_loop, transition);
+                    }
+                    return;
+                }
+                WindowEvent::CursorMoved { .. } => {
+                    self.app.window_event(event_loop, window_id, event);
+                    self.update_freeride_hover(event_loop);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        self.app.window_event(event_loop, window_id, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(controller) = self.state.active() {
+            let next_frame_at = controller.next_frame_at();
+            if std::time::Instant::now() >= next_frame_at {
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
+            } else {
+                event_loop
+                    .set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
+            }
+            return;
+        }
+        self.app.about_to_wait(event_loop);
+    }
+}
 /// A paused Lab redraw performs no runtime dispatch. Single-step uses the
 /// existing bound runtime with an explicit 16 ms host clock and then restores
 /// the platform baseline, so wall time spent paused cannot become a catch-up.
@@ -3048,14 +3714,19 @@ fn run() -> Result<(), String> {
             scene_frame = Some(snapshot.frame);
         }
     }
-    let ui = match &options.root {
+    let (ui, menu_freeride_rect) = match &options.root {
         Some(root)
             if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
         {
             let installation = lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
-            Some(menu::MenuUi::load(&installation)?)
+            let ui = menu::MenuUi::load(&installation)?;
+            let freeride_rect = load_menu_item_rect(
+                &installation,
+                lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
+            );
+            (Some(ui), freeride_rect)
         }
-        _ => None,
+        _ => (None, None),
     };
     let mode = if ui.is_some() {
         AppMode::Menu
@@ -3068,7 +3739,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Menu subset: New Game and Exit; original profile chooser and other actions are not implemented"
+            "Czech Main Menu ready: Nová hra (Enter/click/1) -> live MISE01, Volná jízda (click/F/2) -> live Freeride, Konec (Esc) -> exit"
         );
     }
     println!(
@@ -3382,7 +4053,7 @@ fn run() -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let mut app = App {
+    let app = App {
         snapshots,
         canonical,
         startup_patches,
@@ -3446,9 +4117,12 @@ fn run() -> Result<(), String> {
         count: 0,
         error: None,
     };
+    let mut shell = MainShellApp::new(app, menu_freeride_rect);
     let event_result = event_loop
-        .run_app(&mut app)
+        .run_app(&mut shell)
         .map_err(|_| "Window event loop failed");
+    shell.teardown_live_gameplay_for_exit();
+    let mut app = shell.app;
     if let Some(renderer) = &app.renderer {
         renderer.device.poll(wgpu::Maintain::Wait);
     }
@@ -4174,5 +4848,216 @@ mod mission_probe_option_tests {
         }
         let mission = parse(&["--root", "/synthetic-installation", "--mission", "MISE01"]).unwrap();
         assert!(!mission.mission_load_probe);
+    }
+}
+
+#[cfg(test)]
+mod menu_live_gameplay_state_machine_tests {
+    use super::*;
+    use lhr_engine::{
+        mission_load_session::{MissionLoadSession, MissionOwnedCounts, FREERIDE_MISSION},
+        native_precision::Pc24PrecisionState,
+        session_vehicle_audio_bridge::GameplayAudioBridge,
+    };
+
+    struct TestLiveSession {
+        mission: String,
+        ticks: u64,
+        session: MissionLoadSession,
+        audio_bridge: GameplayAudioBridge,
+    }
+
+    impl TestLiveSession {
+        fn open(root: &std::path::Path, launch: MenuGameplayLaunch) -> Result<Self, String> {
+            let installation = lhr_assets::Installation::open(root)
+                .map_err(|error| format!("open test installation: {error}"))?;
+            let session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
+                .map_err(|error| format!("create test MissionLoadSession: {error:?}"))?;
+            Ok(Self {
+                mission: launch.mission_name().to_string(),
+                ticks: 0,
+                session,
+                audio_bridge: GameplayAudioBridge::default(),
+            })
+        }
+
+        fn shutdown(mut self) -> Result<live_gameplay_host::LiveGameplayShutdownReport, String> {
+            let mut audio_output = None;
+            let counts = live_gameplay_host::teardown_live_resources(
+                &mut self.session,
+                &mut self.audio_bridge,
+                &mut audio_output,
+            )?;
+            Ok(live_gameplay_host::LiveGameplayShutdownReport {
+                mission: self.mission,
+                ticks_executed: self.ticks,
+                owned_counts_after_disposal: counts,
+                zero_leaks: counts == MissionOwnedCounts::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn menu_to_mise01_esc_menu_to_freeride_esc_roundtrip_has_zero_leaks() {
+        let root =
+            std::env::temp_dir().join(format!("lhr-menu-live-loop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut sm: MenuGameplayStateMachine<TestLiveSession> = MenuGameplayStateMachine::default();
+        assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
+
+        // 1. Czech Main Menu -> Nová hra (NewGame) -> live MISE01.
+        let to_mise01 = resolve_menu_shell_transition(
+            &sm.phase(),
+            MenuShellInput::ActivateAction(menu::Action::NewGame),
+        );
+        assert_eq!(
+            to_mise01,
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::NewGameMise01)
+        );
+        let mise01_cfg = MenuGameplayLaunch::NewGameMise01.build_config(
+            root.clone(),
+            live_gameplay_host::DEFAULT_WINDOW_VIEWPORT,
+            false,
+        );
+        assert_eq!(mise01_cfg.mission, "MISE01");
+        assert!(mise01_cfg.freeride_selection.is_none());
+        assert!(mise01_cfg.validate().is_ok());
+
+        sm.launch(MenuGameplayLaunch::NewGameMise01, |launch| {
+            TestLiveSession::open(&root, launch)
+        })
+        .unwrap();
+        assert_eq!(
+            sm.phase(),
+            MenuShellPhase::LiveGameplay {
+                mission: "MISE01".into()
+            }
+        );
+        sm.active_mut().unwrap().ticks = 120;
+
+        // Launching a second mission while MISE01 is still active is rejected.
+        assert!(sm
+            .launch(MenuGameplayLaunch::FreeRide, |launch| {
+                TestLiveSession::open(&root, launch)
+            })
+            .is_err());
+
+        // 2. Esc inside MISE01 -> teardown (0 leaks) -> restore Czech Main Menu.
+        let esc_from_mise01 =
+            resolve_menu_shell_transition(&sm.phase(), MenuShellInput::GameplayEscape);
+        assert_eq!(esc_from_mise01, MenuShellTransition::ReturnToMainMenu);
+        let report_mise01 = sm
+            .teardown_to_menu(TestLiveSession::shutdown)
+            .unwrap()
+            .expect("active MISE01 session must produce a teardown report");
+        assert_eq!(report_mise01.mission, "MISE01");
+        assert_eq!(report_mise01.ticks_executed, 120);
+        assert!(report_mise01.zero_leaks);
+        assert_eq!(
+            report_mise01.owned_counts_after_disposal,
+            MissionOwnedCounts::default()
+        );
+        assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
+
+        // 3. Czech Main Menu -> Volná jízda (click / FreeRide / F / 2) -> live freeride.
+        for trigger in [
+            MenuShellInput::ActivateAction(menu::Action::FreeRide),
+            MenuShellInput::ClickFreeRideButton,
+            MenuShellInput::ShortcutKey(KeyCode::KeyF),
+            MenuShellInput::ShortcutKey(KeyCode::Digit2),
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&sm.phase(), trigger),
+                MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::FreeRide)
+            );
+        }
+        let freeride_cfg =
+            MenuGameplayLaunch::FreeRide.build_config(root.clone(), [1280, 720], true);
+        assert_eq!(freeride_cfg.mission, FREERIDE_MISSION);
+        assert!(freeride_cfg.linear_filtering);
+        let sel = freeride_cfg
+            .freeride_selection
+            .expect("Freeride launch must supply default FreerideState selection");
+        assert_eq!(sel.car, 1);
+        assert_eq!(sel.location, 1);
+        assert!(freeride_cfg.validate().is_ok());
+
+        sm.launch(MenuGameplayLaunch::FreeRide, |launch| {
+            TestLiveSession::open(&root, launch)
+        })
+        .unwrap();
+        assert_eq!(
+            sm.phase(),
+            MenuShellPhase::LiveGameplay {
+                mission: FREERIDE_MISSION.into()
+            }
+        );
+        sm.active_mut().unwrap().ticks = 240;
+
+        // 4. Esc inside freeride -> teardown (0 leaks) -> restore Czech Main Menu.
+        let esc_from_freeride =
+            resolve_menu_shell_transition(&sm.phase(), MenuShellInput::GameplayEscape);
+        assert_eq!(esc_from_freeride, MenuShellTransition::ReturnToMainMenu);
+        let report_freeride = sm
+            .teardown_to_menu(TestLiveSession::shutdown)
+            .unwrap()
+            .expect("active freeride session must produce a teardown report");
+        assert_eq!(report_freeride.mission, FREERIDE_MISSION);
+        assert_eq!(report_freeride.ticks_executed, 240);
+        assert!(report_freeride.zero_leaks);
+        assert_eq!(
+            report_freeride.owned_counts_after_disposal,
+            MissionOwnedCounts::default()
+        );
+        assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
+
+        // 5. Failed launch keeps the shell cleanly on Main Menu; Esc on Main Menu exits.
+        assert!(sm
+            .launch(MenuGameplayLaunch::NewGameMise01, |_| Err(
+                "simulated boot failure".into()
+            ))
+            .is_err());
+        assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &sm.phase(),
+                MenuShellInput::ActivateAction(menu::Action::Quit)
+            ),
+            MenuShellTransition::ExitApp
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &sm.phase(),
+                MenuShellInput::ShortcutKey(KeyCode::Escape)
+            ),
+            MenuShellTransition::ExitApp
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn freeride_menu_design_rect_hit_test_respects_letterboxed_viewports() {
+        let rect = Some([280.0, 220.0, 240.0, 28.0]);
+        // In 1280x720, 800x600 scales by 1.2 (960x720) with 160 px horizontal letterbox.
+        // Design center (400, 234) maps to physical (160 + 400*1.2, 234*1.2) = (640, 280.8).
+        assert!(hit_menu_design_rect(
+            rect,
+            Some([640.0, 280.8]),
+            [1280, 720]
+        ));
+        assert!(!hit_menu_design_rect(
+            rect,
+            Some([100.0, 280.8]),
+            [1280, 720]
+        ));
+        assert!(!hit_menu_design_rect(rect, Some([640.0, 280.8]), [0, 720]));
+        assert!(!hit_menu_design_rect(
+            rect,
+            Some([f32::NAN, 280.8]),
+            [1280, 720]
+        ));
     }
 }

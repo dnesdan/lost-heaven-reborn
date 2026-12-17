@@ -10674,8 +10674,7 @@
       "name": "C_traffic_car::RemoveAllCars",
       "symbol": "lhr_engine::traffic_car_actor::remove_all_cars",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported removal (GAME 0x4bad80). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3960-3969 (GAME 0x4bad80) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -10684,8 +10683,7 @@
       "name": "C_traffic_car::RemoveCar",
       "symbol": "lhr_engine::traffic_car_actor::remove_car",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported removal (GAME 0x4bbe90). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:4173-4238 (GAME 0x4bbe90) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -11096,8 +11094,7 @@
       "name": "C_traffic_car::Corovacka",
       "symbol": "lhr_engine::traffic_car_actor::corovacka",
       "tier": "contract",
-      "evidence": "Corovacka NULL boundary STUB (GAME 0x4b8480). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3295-3321 (GAME 0x4b8480) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -11896,8 +11893,7 @@
       "name": "C_pumper::ScriptCanPump",
       "symbol": "lhr_engine::game_housekeeping::script_can_pump",
       "tier": "contract",
-      "evidence": "STUB: device-deferred pump query (GAME 0x481840). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/actors/C_pumper.cpp:1473-1483 (GAME 0x481840) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -11906,8 +11902,7 @@
       "name": "C_traffic_car::SebraliMiKaaaruSvine",
       "symbol": "lhr_engine::game_housekeeping::sebrali_mi_kaaaru_svine",
       "tier": "contract",
-      "evidence": "STUB: explicit boundary (GAME 0x4ba300). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3803-3862 (GAME 0x4ba300) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12141,8 +12136,7 @@
       "name": "C_traffic_generator::PlayerHoMaVytaseneho",
       "symbol": "lhr_engine::traffic_generator::player_ho_ma_vytaseneho",
       "tier": "contract",
-      "evidence": "STUB: weapon/ped owners deferred (GAME 0x44e890). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:680-695 (GAME 0x44e890) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12151,8 +12145,7 @@
       "name": "C_traffic_generator::TryGoToAssHole",
       "symbol": "lhr_engine::traffic_generator::try_go_to_ass_hole",
       "tier": "contract",
-      "evidence": "STUB: parking/navi/collision owners deferred (GAME 0x44f0e0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:957-1029 (GAME 0x44f0e0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12161,8 +12154,7 @@
       "name": "C_traffic_generator::GeneratePassengerForTaxi",
       "symbol": "lhr_engine::traffic_generator::generate_passenger_for_taxi",
       "tier": "contract",
-      "evidence": "STUB: spawn owner deferred (GAME 0x44f7d0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:1072-1158 (GAME 0x44f7d0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12171,8 +12163,7 @@
       "name": "C_traffic_generator::AddFreePerson",
       "symbol": "lhr_engine::traffic_generator::add_free_person",
       "tier": "contract",
-      "evidence": "STUB: model/ped owners deferred (GAME 0x450f00). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:1502-1507 (GAME 0x450f00) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -12181,8 +12172,7 @@
       "name": "C_traffic_generator::VyfunOdTeMasiny",
       "symbol": "lhr_engine::traffic_generator::vyfun_od_te_masiny",
       "tier": "contract",
-      "evidence": "STUB: pedestrian owner deferred (GAME 0x4512a0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:1569-1595 (GAME 0x4512a0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13633,8 +13623,7 @@
       "name": "C_traffic_car::C_traffic_car",
       "symbol": "lhr_engine::game_housekeeping::traffic_car_ctor",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car ctor (GAME 0x4aa7a0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:72-86 (GAME 0x4aa7a0) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13643,8 +13632,7 @@
       "name": "C_traffic_car::~C_traffic_car",
       "symbol": "lhr_engine::game_housekeeping::traffic_car_dtor",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car dtor (GAME 0x4aa830). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:88-93 (GAME 0x4aa830) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13653,8 +13641,7 @@
       "name": "C_traffic_car::Init",
       "symbol": "lhr_engine::game_housekeeping::traffic_car_init",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car init (GAME 0x4aa860). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:96-103 (GAME 0x4aa860) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13663,8 +13650,7 @@
       "name": "C_traffic_car::ChangeState",
       "symbol": "lhr_engine::game_housekeeping::traffic_car_change_state",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car state change (GAME 0x4aa8b0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:107-138 (GAME 0x4aa8b0) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13682,8 +13668,7 @@
       "name": "C_traffic_car::GameDone",
       "symbol": "lhr_engine::game_housekeeping::traffic_car_game_done",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/actor owners deferred). Traffic-car GameDone (GAME 0x4b8010). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3187-3291 (GAME 0x4b8010) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "LS3DF.dll",
@@ -13719,8 +13704,7 @@
       "name": "C_traffic_generator::DuplicateFrom",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_duplicate_from",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator dup (GAME 0x44d510). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:314-343 (GAME 0x44d510) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13729,8 +13713,7 @@
       "name": "C_traffic_generator::SaveData",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_save_data",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator SaveData (GAME 0x44d670). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:346-364 (GAME 0x44d670) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13748,8 +13731,7 @@
       "name": "C_traffic_generator::SaveGameGetSize",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_save_game_get_size",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). SaveGame size (GAME 0x44de00). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:439-445 (GAME 0x44de00) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13758,8 +13740,7 @@
       "name": "C_traffic_generator::SaveGameSave",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_save_game_save",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). SaveGame save (GAME 0x44de20). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:448-505 (GAME 0x44de20) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13768,8 +13749,7 @@
       "name": "C_traffic_generator::SaveGameLoad",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_save_game_load",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). SaveGame load (GAME 0x44e120). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:509-583 (GAME 0x44e120) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13796,8 +13776,7 @@
       "name": "C_traffic_generator::GameDone",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_game_done",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator GameDone (GAME 0x44e7f0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:656-666 (GAME 0x44e7f0) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13806,8 +13785,7 @@
       "name": "C_traffic_generator::AI",
       "symbol": "lhr_engine::game_housekeeping::traffic_generator_ai",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Traffic-generator AI (GAME 0x44edb0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:838-885 (GAME 0x44edb0) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13816,8 +13794,7 @@
       "name": "C_don_ocas::GameInit",
       "symbol": "lhr_engine::game_housekeeping::don_ocas_game_init",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Don-ocas GameInit (GAME 0x44c690). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:90-95 (GAME 0x44c690) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13826,8 +13803,7 @@
       "name": "C_don_ocas::IsPossibleColl",
       "symbol": "lhr_engine::game_housekeeping::don_ocas_is_possible_coll",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Don-ocas coll check (GAME 0x44c6a0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:101-165 (GAME 0x44c6a0) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -13836,8 +13812,7 @@
       "name": "C_don_ocas::Collision",
       "symbol": "lhr_engine::game_housekeeping::don_ocas_collision",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor/chunk owners deferred). Don-ocas collision (GAME 0x44ca50). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:169-217 (GAME 0x44ca50) in game_housekeeping.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14112,8 +14087,7 @@
       "name": "C_traffic_car::AI",
       "symbol": "lhr_engine::traffic_car_actor::traffic_ai",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Traffic AI (GAME 0x4afc40). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:1714-2116 (GAME 0x4afc40) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14122,8 +14096,7 @@
       "name": "C_traffic_car::Update",
       "symbol": "lhr_engine::traffic_car_actor::traffic_update",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Traffic update (GAME 0x4b5270). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:2726-2772 (GAME 0x4b5270) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14132,8 +14105,7 @@
       "name": "C_traffic_car::Hit",
       "symbol": "lhr_engine::traffic_car_actor::traffic_hit",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Traffic hit (GAME 0x4baad0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3921-3940 (GAME 0x4baad0) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14142,8 +14114,7 @@
       "name": "C_traffic_car::IsPossibleColl",
       "symbol": "lhr_engine::traffic_car_actor::traffic_is_possible_coll",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Traffic coll check (GAME 0x4ba9c0). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:3892-3918 (GAME 0x4ba9c0) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -14152,8 +14123,7 @@
       "name": "C_traffic_car::LoadData",
       "symbol": "lhr_engine::traffic_car_actor::traffic_load_data",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/actor owners deferred). Traffic LoadData (GAME 0x4aad20). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:208-257 (GAME 0x4aad20) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16725,8 +16695,7 @@
       "name": "C_traffic_car::Scipni",
       "symbol": "lhr_engine::traffic_car_actor::scipni",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_trf_c.cpp:141-165 (GAME 0x4aaa00) in traffic_car_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16735,8 +16704,7 @@
       "name": "C_traffic_generator::Explosion",
       "symbol": "lhr_engine::traffic_generator::traffic_explosion",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:1293-1331 (GAME 0x450450) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16745,8 +16713,7 @@
       "name": "C_traffic_generator::NewPanic",
       "symbol": "lhr_engine::traffic_generator::traffic_new_panic",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:1420-1429 (GAME 0x4509d0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16755,8 +16722,7 @@
       "name": "C_traffic_generator::PlayerPromluvilNaTehoChuja",
       "symbol": "lhr_engine::traffic_generator::player_promluvil_na_teho_chuja",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:670-675 (GAME 0x44e870) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16805,8 +16771,7 @@
       "name": "C_railway::Lock",
       "symbol": "lhr_engine::railway_actor::railway_lock",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4688-4692 (GAME 0x497980) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16815,8 +16780,7 @@
       "name": "C_railway::Unlock",
       "symbol": "lhr_engine::railway_actor::railway_unlock",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4695-4700 (GAME 0x497990) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16825,8 +16789,7 @@
       "name": "C_railway::GetVagon",
       "symbol": "lhr_engine::railway_actor::railway_get_vagon",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4550-4558 (GAME 0x496e10) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16835,8 +16798,7 @@
       "name": "C_railway::GetEntry",
       "symbol": "lhr_engine::railway_actor::railway_get_entry",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4165-4174 (GAME 0x495d30) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -16845,8 +16807,7 @@
       "name": "C_railway::SetRainDummy",
       "symbol": "lhr_engine::railway_actor::railway_set_rain_dummy",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device/record/collision owners deferred). Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4961-4980 (GAME 0x4989a0) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17434,8 +17395,7 @@
       "name": "C_railway::AddOuterEntries",
       "symbol": "lhr_engine::railway_actor::railway_add_outer_entries",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4015-4020 (GAME 0x495100) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17444,8 +17404,7 @@
       "name": "C_railway::AddInnerEntries",
       "symbol": "lhr_engine::railway_actor::railway_add_inner_entries",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4023-4028 (GAME 0x495160) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17454,8 +17413,7 @@
       "name": "C_railway::RemoveOuterEntries",
       "symbol": "lhr_engine::railway_actor::railway_remove_outer_entries",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4031-4036 (GAME 0x4951c0) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17464,8 +17422,7 @@
       "name": "C_railway::RemoveInnerEntries",
       "symbol": "lhr_engine::railway_actor::railway_remove_inner_entries",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4039-4044 (GAME 0x495220) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17474,8 +17431,7 @@
       "name": "C_railway::ChangeState",
       "symbol": "lhr_engine::railway_actor::railway_change_state",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/vehicles/C_railway.cpp:4779-4814 (GAME 0x498060) in railway_actor.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17632,8 +17588,7 @@
       "name": "C_don_ocas::Hit",
       "symbol": "lhr_engine::traffic_generator::don_ocas_hit",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:222-262 (GAME 0x44ccf0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",
@@ -17642,8 +17597,7 @@
       "name": "C_don_ocas::GetBoundPoints2D",
       "symbol": "lhr_engine::traffic_generator::don_ocas_get_bound_points_2d",
       "tier": "contract",
-      "evidence": "Marker-only contract; tests green on this tree. FUNCTION/STUB: GAME confirmed at fe7e746.",
-      "stub": true
+      "evidence": "Ported from mafia-re c894500 game/ai/C_person_traffic.cpp:266-274 (GAME 0x44d1c0) in traffic_generator.rs. Contract tier: no differential run."
     },
     {
       "binary": "Game.exe",

@@ -1284,6 +1284,498 @@ fn execute_scripted_capture(
     })
 }
 
+/// Result of feeding one keyboard event into [`LiveGameplaySessionController::on_key`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GameplayKeyOutcome {
+    /// Continue running the active live gameplay session.
+    Continue,
+    /// The user newly pressed `Esc` to exit gameplay cleanly.
+    ExitRequested,
+}
+
+/// Summary returned by [`LiveGameplaySessionController::shutdown`] after
+/// draining live CPAL audio, releasing the host audio bridge, and running
+/// terminal session disposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveGameplayShutdownReport {
+    pub mission: String,
+    pub ticks_executed: u64,
+    pub owned_counts_after_disposal: MissionOwnedCounts,
+    pub zero_leaks: bool,
+}
+
+/// Drain live CPAL speaker output, release the host audio bridge, and execute
+/// terminal session disposal while asserting zero leaked session owners.
+pub(crate) fn teardown_live_resources(
+    session: &mut MissionLoadSession,
+    host_audio_bridge: &mut GameplayAudioBridge,
+    audio_output: &mut Option<DeviceAudioOutput>,
+) -> Result<MissionOwnedCounts, String> {
+    // Drain and close the live CPAL audio output stream before tearing down the
+    // session so no audio thread or queued PCM outlives the gameplay session.
+    if let Some(mut output) = audio_output.take() {
+        let _ = output.clear_queue();
+        drop(output);
+    }
+
+    let bridge_release = release_gameplay_audio_bridge(session, host_audio_bridge);
+    let session_teardown = teardown_session(session);
+    match (bridge_release, session_teardown) {
+        (Ok(()), Ok(counts)) if counts == MissionOwnedCounts::default() => Ok(counts),
+        (Ok(()), Ok(counts)) => Err(format!(
+            "Interactive gameplay session leaked owners after disposal: {counts:?}"
+        )),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(bridge_err), Ok(counts)) if counts == MissionOwnedCounts::default() => {
+            Err(format!("Host audio bridge release failed: {bridge_err}"))
+        }
+        (Err(bridge_err), Ok(counts)) => Err(format!(
+            "Host audio bridge release failed ({bridge_err}); leaked owners: {counts:?}"
+        )),
+        (Err(bridge_err), Err(teardown_err)) => Err(format!(
+            "Host audio bridge release failed ({bridge_err}); session disposal: {teardown_err}"
+        )),
+    }
+}
+
+struct LiveSessionBootBundle {
+    renderer: Renderer,
+    session: MissionLoadSession,
+    boot_info: BootInfo,
+    sequence: SceneSnapshotSequence,
+    text_db: Option<lhr_assets::TextDb>,
+    host_audio_bridge: GameplayAudioBridge,
+    attached_sounds: usize,
+}
+
+/// Reusable live DX12 gameplay session controller over [`MissionLoadSession`].
+///
+/// Runs inside either a standalone `--play-mission` window or an existing
+/// `winit` window/swapchain (such as the Czech Main Menu shell) without
+/// creating a second `winit::EventLoop`.
+pub struct LiveGameplaySessionController {
+    config: InteractiveGameplayConfig,
+    mission_label: String,
+    renderer: Renderer,
+    surface_config: wgpu::SurfaceConfiguration,
+    gpu_sync: SceneGpuSync,
+    session: MissionLoadSession,
+    text_db: Option<lhr_assets::TextDb>,
+    host_audio_bridge: GameplayAudioBridge,
+    audio_output: Option<DeviceAudioOutput>,
+    audio_pcm_buf: Vec<f32>,
+    audio_frame_remainder: u64,
+    sequence: SceneSnapshotSequence,
+    input: InteractiveInputTracker,
+    summary: TickSummary,
+    has_ticked: bool,
+    last_redraw: Option<Instant>,
+    accumulated_ms: u32,
+    next_frame_at: Instant,
+}
+
+impl LiveGameplaySessionController {
+    fn boot_bundle(
+        config: &InteractiveGameplayConfig,
+        adapter: &wgpu::Adapter,
+        format: wgpu::TextureFormat,
+        viewport: [u32; 2],
+    ) -> Result<LiveSessionBootBundle, String> {
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
+            adapter,
+            &Scene { meshes: Vec::new() },
+            format,
+            config.linear_filtering,
+        ))
+        .map_err(|error| format!("Gameplay renderer initialization failed: {error}"))?;
+
+        let (mut session, boot_info, sequence) = boot_mission_session(
+            &config.root,
+            &config.mission,
+            &config.model_directories,
+            config.freeride_selection,
+            viewport,
+            HostMessagePumpMode::NotPumpedOneShotWindow,
+        )?;
+
+        let mut text_db = None;
+        let mut host_audio_bridge = GameplayAudioBridge::default();
+        let mut attached_sounds = 0usize;
+        if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
+            text_db = load_localized_text_db(&installation);
+            attached_sounds = attach_installation_gameplay_sounds(
+                &session,
+                &installation,
+                &mut host_audio_bridge,
+            );
+        }
+
+        if let Err(error) = apply_session_visual_environment(
+            &mut renderer,
+            &session,
+            &config.mission,
+            boot_info.initial_player_pos,
+            0.0,
+        ) {
+            let mut no_audio = None;
+            let _ = teardown_live_resources(&mut session, &mut host_audio_bridge, &mut no_audio);
+            return Err(format!("Initial visual environment setup failed: {error}"));
+        }
+
+        Ok(LiveSessionBootBundle {
+            renderer,
+            session,
+            boot_info,
+            sequence,
+            text_db,
+            host_audio_bridge,
+            attached_sounds,
+        })
+    }
+
+    fn finish_boot(
+        config: InteractiveGameplayConfig,
+        surface_config: wgpu::SurfaceConfiguration,
+        bundle: LiveSessionBootBundle,
+    ) -> Self {
+        let mut audio_output = None;
+        let audio_device_label =
+            match DeviceAudioOutput::open_default(INTERACTIVE_AUDIO_SAMPLE_RATE) {
+                Ok(output) => {
+                    let label = format!(
+                        "{} ({INTERACTIVE_AUDIO_SAMPLE_RATE} Hz)",
+                        output.device_name()
+                    );
+                    audio_output = Some(output);
+                    label
+                }
+                Err(error) => format!("silent ({error})"),
+            };
+
+        let mission_label = config.mission.to_ascii_uppercase();
+        let summary = TickSummary {
+            player_pos: bundle.boot_info.initial_player_pos,
+            in_car: config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
+            ..TickSummary::default()
+        };
+        println!(
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            config.mission,
+            bundle.boot_info.initial_streamed_blocks,
+            bundle.boot_info.initial_streamed_models,
+            audio_device_label,
+            bundle.attached_sounds,
+        );
+        let now = Instant::now();
+        Self {
+            config,
+            mission_label,
+            renderer: bundle.renderer,
+            surface_config,
+            gpu_sync: SceneGpuSync::default(),
+            session: bundle.session,
+            text_db: bundle.text_db,
+            host_audio_bridge: bundle.host_audio_bridge,
+            audio_output,
+            audio_pcm_buf: Vec::new(),
+            audio_frame_remainder: 0,
+            sequence: bundle.sequence,
+            input: InteractiveInputTracker::default(),
+            summary,
+            has_ticked: false,
+            last_redraw: Some(now),
+            accumulated_ms: 0,
+            next_frame_at: now,
+        }
+    }
+
+    /// Boot a live gameplay session on a brand-new `wgpu::Surface` and return
+    /// both the controller and its configured [`LoadingSwapchain`].
+    pub fn start_with_surface(
+        config: InteractiveGameplayConfig,
+        adapter: &wgpu::Adapter,
+        surface: wgpu::Surface<'static>,
+        mut surface_config: wgpu::SurfaceConfiguration,
+    ) -> Result<(Self, LoadingSwapchain<'static>), String> {
+        config.validate()?;
+        let format = surface_config.format.remove_srgb_suffix();
+        if !surface.get_capabilities(adapter).formats.contains(&format) {
+            return Err("Canonical Scene requires an unorm presentation target".into());
+        }
+        surface_config.format = format;
+        surface_config.width = surface_config.width.max(1);
+        surface_config.height = surface_config.height.max(1);
+
+        let mut bundle = Self::boot_bundle(
+            &config,
+            adapter,
+            format,
+            [surface_config.width, surface_config.height],
+        )?;
+        let swapchain = LoadingSwapchain::new(surface, &bundle.renderer.device);
+        if let Err(error) = swapchain.configure(&surface_config) {
+            let mut no_audio = None;
+            let _ = teardown_live_resources(
+                &mut bundle.session,
+                &mut bundle.host_audio_bridge,
+                &mut no_audio,
+            );
+            return Err(error);
+        }
+
+        let controller = Self::finish_boot(config, surface_config, bundle);
+        Ok((controller, swapchain))
+    }
+
+    /// Boot a live gameplay session onto an existing [`LoadingSwapchain`]
+    /// (such as the Czech Main Menu window) without creating a new window or
+    /// `EventLoop`. On boot failure, the existing swapchain stays untouched.
+    pub fn start_on_swapchain(
+        config: InteractiveGameplayConfig,
+        adapter: &wgpu::Adapter,
+        swapchain: &mut LoadingSwapchain<'static>,
+        mut surface_config: wgpu::SurfaceConfiguration,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let format = surface_config.format.remove_srgb_suffix();
+        if !swapchain.supports_format(adapter, format) {
+            return Err("Canonical Scene requires an unorm presentation target".into());
+        }
+        surface_config.format = format;
+        surface_config.width = surface_config.width.max(1);
+        surface_config.height = surface_config.height.max(1);
+
+        let mut bundle = Self::boot_bundle(
+            &config,
+            adapter,
+            format,
+            [surface_config.width, surface_config.height],
+        )?;
+        if let Err(error) = swapchain.configure_for_device(&bundle.renderer.device, &surface_config)
+        {
+            let mut no_audio = None;
+            let _ = teardown_live_resources(
+                &mut bundle.session,
+                &mut bundle.host_audio_bridge,
+                &mut no_audio,
+            );
+            return Err(error);
+        }
+
+        Ok(Self::finish_boot(config, surface_config, bundle))
+    }
+
+    /// Suggested window title for the active live gameplay mission.
+    pub fn window_title(&self) -> String {
+        format!("Lost Heaven Reborn — {}", self.config.mission)
+    }
+
+    /// Timestamp for the next 60 FPS frame wakeup (`ControlFlow::WaitUntil`).
+    pub fn next_frame_at(&self) -> Instant {
+        self.next_frame_at
+    }
+
+    /// Forward one keyboard event to the live gameplay input tracker.
+    pub fn on_key(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+    ) -> GameplayKeyOutcome {
+        if self.input.on_key(code, state, repeat, is_synthetic) {
+            GameplayKeyOutcome::ExitRequested
+        } else {
+            GameplayKeyOutcome::Continue
+        }
+    }
+
+    /// Clear held movement/vehicle keys when the host window loses focus.
+    pub fn on_focus_lost(&mut self) {
+        self.input.on_focus_lost();
+    }
+
+    /// Update the gameplay presentation viewport after a window resize.
+    pub fn on_resized(
+        &mut self,
+        swapchain: &LoadingSwapchain<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if width > 0 && height > 0 {
+            self.surface_config.width = width;
+            self.surface_config.height = height;
+            swapchain.configure(&self.surface_config)?;
+        }
+        Ok(())
+    }
+
+    /// Execute fixed 16 ms gameplay simulation ticks, mix live 44.1 kHz CPAL
+    /// audio, synchronize GPU meshes + sky/fog + 1930s HUD overlay, and present
+    /// one frame on `swapchain`.
+    pub fn step_and_render(
+        &mut self,
+        window: &Window,
+        swapchain: &LoadingSwapchain<'static>,
+    ) -> Result<(), String> {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+            return Ok(());
+        }
+        let viewport = [self.surface_config.width, self.surface_config.height];
+
+        let now = Instant::now();
+        let elapsed_ms = self.last_redraw.map_or(FIXED_TICK_MS, |prev| {
+            now.saturating_duration_since(prev)
+                .as_millis()
+                .min(u128::from(MAX_FRAME_ELAPSED_MS)) as u32
+        });
+        self.last_redraw = Some(now);
+        self.accumulated_ms = self.accumulated_ms.saturating_add(elapsed_ms);
+
+        let mut ticks_to_run =
+            (self.accumulated_ms / FIXED_TICK_MS).min(MAX_CATCHUP_TICKS_PER_FRAME);
+        self.accumulated_ms %= FIXED_TICK_MS;
+        if !self.has_ticked && ticks_to_run == 0 {
+            ticks_to_run = 1;
+        }
+
+        for _ in 0..ticks_to_run {
+            let input = self.input.take_tick_input();
+            let report = self
+                .session
+                .tick_gameplay(FIXED_TICK_MS, &input)
+                .map_err(|error| format!("tick_gameplay failed: {error}"))?;
+            self.summary = TickSummary::from_report(&report);
+            self.has_ticked = true;
+
+            let frames = stereo_frames_for_ms(
+                INTERACTIVE_AUDIO_SAMPLE_RATE,
+                report.dt_ms,
+                &mut self.audio_frame_remainder,
+            );
+            if frames > 0 {
+                self.audio_pcm_buf.resize(frames * 2, 0.0);
+                if self
+                    .session
+                    .audio()
+                    .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
+                    .is_ok()
+                {
+                    if let Some(output) = self.audio_output.as_mut() {
+                        let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+                        if queued <= MAX_QUEUED_AUDIO_FRAMES {
+                            if let Err(error) = output.push(&self.audio_pcm_buf) {
+                                eprintln!(
+                                    "Live CPAL audio output degraded to silent mode: {error}"
+                                );
+                                let _ = output.clear_queue();
+                                self.audio_output = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let snapshot = self
+            .session
+            .snapshot_loaded_scene(viewport, &mut self.sequence)
+            .map_err(|error| format!("Scene snapshot failed: {error}"))?;
+        let preview_seconds = self.session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
+        apply_session_visual_environment(
+            &mut self.renderer,
+            &self.session,
+            &self.config.mission,
+            self.summary.camera_pos,
+            preview_seconds,
+        )
+        .map_err(|error| format!("Visual environment update failed: {error}"))?;
+        self.gpu_sync.sync(
+            &mut self.renderer,
+            snapshot.scene.meshes,
+            &snapshot.lighting,
+        )?;
+        let telemetry = build_live_hud_telemetry(
+            &self.session,
+            self.text_db.as_ref(),
+            &self.summary,
+            &self.mission_label,
+            CAMERA_MODE_LABELS[0],
+        );
+        self.gpu_sync
+            .sync_hud_overlay(&mut self.renderer, viewport, &telemetry)?;
+        let hud_design = [viewport[0] as f32, viewport[1] as f32];
+
+        if self.input.take_screenshot_request() {
+            let screenshot_path = self
+                .config
+                .screenshot_dir
+                .join(format!("screenshot_{}.png", self.summary.tick_count));
+            ensure_parent_dir(&screenshot_path)?;
+            self.renderer
+                .capture_scene_frame_with_overlay(
+                    viewport[0],
+                    viewport[1],
+                    &snapshot.frame,
+                    hud_design,
+                    &screenshot_path,
+                )
+                .map_err(|error| {
+                    format!(
+                        "Live F12 screenshot capture to {} failed: {error}",
+                        screenshot_path.display()
+                    )
+                })?;
+            self.renderer.device.poll(wgpu::Maintain::Wait);
+            println!(
+                "Saved live gameplay screenshot with HUD: {}",
+                screenshot_path.display()
+            );
+        }
+
+        let frame = &snapshot.frame;
+        let renderer = &self.renderer;
+        let surface_config = &self.surface_config;
+        let _scheduled = swapchain.present_redraw(window, renderer, surface_config, |texture| {
+            let view = texture.create_view(&Default::default());
+            let encoder = renderer.render_scene_frame_with_overlay(
+                &view,
+                viewport[0],
+                viewport[1],
+                frame,
+                hud_design,
+            )?;
+            Ok(vec![encoder.finish()])
+        })?;
+        self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
+        Ok(())
+    }
+
+    /// Wait for GPU work to finish, drain live CPAL audio, release the host
+    /// audio bridge, and run terminal disposal verifying zero leaks.
+    pub fn shutdown(mut self) -> Result<LiveGameplayShutdownReport, String> {
+        self.renderer.device.poll(wgpu::Maintain::Wait);
+        let counts = teardown_live_resources(
+            &mut self.session,
+            &mut self.host_audio_bridge,
+            &mut self.audio_output,
+        )?;
+        let zero_leaks = counts == MissionOwnedCounts::default();
+        println!(
+            "Live gameplay session disposed: mission={} ticks={} zero_leaks={} owned_counts={:?}",
+            self.config.mission, self.summary.tick_count, zero_leaks, counts,
+        );
+        Ok(LiveGameplayShutdownReport {
+            mission: self.config.mission,
+            ticks_executed: self.summary.tick_count,
+            owned_counts_after_disposal: counts,
+            zero_leaks,
+        })
+    }
+}
+
 /// Open a real `winit` DX12 gameplay window (`1280x720` default), boot the
 /// requested mission (`MISE01` or `freeride`), and run a live 60 FPS
 /// interactive gameplay loop until window close or `Esc`, verifying zero
@@ -1297,35 +1789,9 @@ pub fn run_interactive_gameplay_window(config: InteractiveGameplayConfig) -> Res
         .run_app(&mut app)
         .map_err(|error| format!("Gameplay event loop error: {error}"));
 
-    // Drain and close the live CPAL audio output stream before tearing down the
-    // session so no audio thread or queued PCM outlives the window.
-    if let Some(mut audio_output) = app.audio_output.take() {
-        let _ = audio_output.clear_queue();
-        drop(audio_output);
-    }
-
-    let teardown_result = if let Some(mut session) = app.session.take() {
-        let bridge_release =
-            release_gameplay_audio_bridge(&mut session, &mut app.host_audio_bridge);
-        let session_teardown = teardown_session(&mut session);
-        match (bridge_release, session_teardown) {
-            (Ok(()), Ok(counts)) if counts == MissionOwnedCounts::default() => Ok(()),
-            (Ok(()), Ok(counts)) => Err(format!(
-                "Interactive gameplay session leaked owners after disposal: {counts:?}"
-            )),
-            (Ok(()), Err(error)) => Err(error),
-            (Err(bridge_err), Ok(counts)) if counts == MissionOwnedCounts::default() => {
-                Err(format!("Host audio bridge release failed: {bridge_err}"))
-            }
-            (Err(bridge_err), Ok(counts)) => Err(format!(
-                "Host audio bridge release failed ({bridge_err}); leaked owners: {counts:?}"
-            )),
-            (Err(bridge_err), Err(teardown_err)) => Err(format!(
-                "Host audio bridge release failed ({bridge_err}); session disposal: {teardown_err}"
-            )),
-        }
-    } else {
-        Ok(())
+    let teardown_result = match app.controller.take() {
+        Some(controller) => controller.shutdown().map(|_| ()),
+        None => Ok(()),
     };
 
     let run_result = match (loop_result, app.error.take()) {
@@ -1347,53 +1813,20 @@ pub fn run_interactive_gameplay_window(config: InteractiveGameplayConfig) -> Res
 
 struct InteractiveGameplayApp {
     config: InteractiveGameplayConfig,
-    mission_label: String,
     window: Option<Arc<Window>>,
     swapchain: Option<LoadingSwapchain<'static>>,
-    surface_config: Option<wgpu::SurfaceConfiguration>,
-    renderer: Option<Renderer>,
-    gpu_sync: SceneGpuSync,
-    session: Option<MissionLoadSession>,
-    text_db: Option<lhr_assets::TextDb>,
-    host_audio_bridge: GameplayAudioBridge,
-    audio_output: Option<DeviceAudioOutput>,
-    audio_pcm_buf: Vec<f32>,
-    audio_frame_remainder: u64,
-    sequence: SceneSnapshotSequence,
-    input: InteractiveInputTracker,
-    summary: TickSummary,
-    has_ticked: bool,
-    last_redraw: Option<Instant>,
-    accumulated_ms: u32,
-    next_frame_at: Instant,
+    controller: Option<LiveGameplaySessionController>,
     exit_requested: bool,
     error: Option<String>,
 }
 
 impl InteractiveGameplayApp {
     fn new(config: InteractiveGameplayConfig) -> Self {
-        let mission_label = config.mission.to_ascii_uppercase();
         Self {
             config,
-            mission_label,
             window: None,
             swapchain: None,
-            surface_config: None,
-            renderer: None,
-            gpu_sync: SceneGpuSync::default(),
-            session: None,
-            text_db: None,
-            host_audio_bridge: GameplayAudioBridge::default(),
-            audio_output: None,
-            audio_pcm_buf: Vec::new(),
-            audio_frame_remainder: 0,
-            sequence: SceneSnapshotSequence::default(),
-            input: InteractiveInputTracker::default(),
-            summary: TickSummary::default(),
-            has_ticked: false,
-            last_redraw: None,
-            accumulated_ms: 0,
-            next_frame_at: Instant::now(),
+            controller: None,
             exit_requested: false,
             error: None,
         }
@@ -1436,242 +1869,20 @@ impl InteractiveGameplayApp {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
-        let mut surface_config = surface
+        let surface_config = surface
             .get_default_config(&adapter, width, height)
             .ok_or("Gameplay window has no presentation configuration")?;
-        let format = surface_config.format.remove_srgb_suffix();
-        if !surface.get_capabilities(&adapter).formats.contains(&format) {
-            return Err("Canonical Scene requires an unorm presentation target".into());
-        }
-        surface_config.format = format;
-        let mut renderer = pollster::block_on(Renderer::with_adapter(
+
+        let (controller, swapchain) = LiveGameplaySessionController::start_with_surface(
+            self.config.clone(),
             &adapter,
-            &Scene { meshes: Vec::new() },
-            format,
-            self.config.linear_filtering,
-        ))
-        .map_err(|error| format!("Gameplay renderer initialization failed: {error}"))?;
-        let swapchain = LoadingSwapchain::new(surface, &renderer.device);
-        swapchain.configure(&surface_config)?;
-
-        let target = [surface_config.width, surface_config.height];
-        let (mut session, boot_info, sequence) = boot_mission_session(
-            &self.config.root,
-            &self.config.mission,
-            &self.config.model_directories,
-            self.config.freeride_selection,
-            target,
-            HostMessagePumpMode::NotPumpedOneShotWindow,
+            surface,
+            surface_config,
         )?;
-        let mut attached_sounds = 0usize;
-        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root) {
-            self.text_db = load_localized_text_db(&installation);
-            attached_sounds = attach_installation_gameplay_sounds(
-                &session,
-                &installation,
-                &mut self.host_audio_bridge,
-            );
-        }
-        let audio_device_label =
-            match DeviceAudioOutput::open_default(INTERACTIVE_AUDIO_SAMPLE_RATE) {
-                Ok(output) => {
-                    let label = format!(
-                        "{} ({INTERACTIVE_AUDIO_SAMPLE_RATE} Hz)",
-                        output.device_name()
-                    );
-                    self.audio_output = Some(output);
-                    label
-                }
-                Err(error) => {
-                    self.audio_output = None;
-                    format!("silent ({error})")
-                }
-            };
-        if let Err(error) = apply_session_visual_environment(
-            &mut renderer,
-            &session,
-            &self.config.mission,
-            boot_info.initial_player_pos,
-            0.0,
-        ) {
-            if let Some(mut output) = self.audio_output.take() {
-                let _ = output.clear_queue();
-            }
-            let _ = release_gameplay_audio_bridge(&mut session, &mut self.host_audio_bridge);
-            let _ = teardown_session(&mut session);
-            return Err(format!("Initial visual environment setup failed: {error}"));
-        }
-        self.summary = TickSummary {
-            player_pos: boot_info.initial_player_pos,
-            in_car: self.config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
-            ..TickSummary::default()
-        };
-        self.session = Some(session);
-        self.sequence = sequence;
-        self.renderer = Some(renderer);
-        self.swapchain = Some(swapchain);
-        self.surface_config = Some(surface_config);
-        self.last_redraw = Some(Instant::now());
-        self.next_frame_at = Instant::now();
-        println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, Arrows orbit, C camera, F12 screenshot, Esc exit]",
-            self.config.mission,
-            boot_info.initial_streamed_blocks,
-            boot_info.initial_streamed_models,
-            audio_device_label,
-            attached_sounds,
-        );
         window.request_redraw();
+        self.controller = Some(controller);
+        self.swapchain = Some(swapchain);
         self.window = Some(window);
-        Ok(())
-    }
-
-    fn step_and_render(&mut self) -> Result<(), String> {
-        let Some(window) = self.window.as_ref() else {
-            return Ok(());
-        };
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
-            return Ok(());
-        }
-        let Some(surface_config) = self.surface_config.as_ref() else {
-            return Ok(());
-        };
-        let viewport = [surface_config.width, surface_config.height];
-        let Some(session) = self.session.as_mut() else {
-            return Ok(());
-        };
-
-        let now = Instant::now();
-        let elapsed_ms = self.last_redraw.map_or(FIXED_TICK_MS, |prev| {
-            now.saturating_duration_since(prev)
-                .as_millis()
-                .min(u128::from(MAX_FRAME_ELAPSED_MS)) as u32
-        });
-        self.last_redraw = Some(now);
-        self.accumulated_ms = self.accumulated_ms.saturating_add(elapsed_ms);
-
-        let mut ticks_to_run =
-            (self.accumulated_ms / FIXED_TICK_MS).min(MAX_CATCHUP_TICKS_PER_FRAME);
-        self.accumulated_ms %= FIXED_TICK_MS;
-        if !self.has_ticked && ticks_to_run == 0 {
-            ticks_to_run = 1;
-        }
-
-        for _ in 0..ticks_to_run {
-            let input = self.input.take_tick_input();
-            let report = session
-                .tick_gameplay(FIXED_TICK_MS, &input)
-                .map_err(|error| format!("tick_gameplay failed: {error}"))?;
-            self.summary = TickSummary::from_report(&report);
-            self.has_ticked = true;
-
-            let frames = stereo_frames_for_ms(
-                INTERACTIVE_AUDIO_SAMPLE_RATE,
-                report.dt_ms,
-                &mut self.audio_frame_remainder,
-            );
-            if frames > 0 {
-                self.audio_pcm_buf.resize(frames * 2, 0.0);
-                if session
-                    .audio()
-                    .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
-                    .is_ok()
-                {
-                    if let Some(output) = self.audio_output.as_mut() {
-                        let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
-                        if queued <= MAX_QUEUED_AUDIO_FRAMES {
-                            if let Err(error) = output.push(&self.audio_pcm_buf) {
-                                eprintln!(
-                                    "Live CPAL audio output degraded to silent mode: {error}"
-                                );
-                                let _ = output.clear_queue();
-                                self.audio_output = None;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let snapshot = session
-            .snapshot_loaded_scene(viewport, &mut self.sequence)
-            .map_err(|error| format!("Scene snapshot failed: {error}"))?;
-        let renderer = self
-            .renderer
-            .as_mut()
-            .ok_or("Gameplay renderer unavailable")?;
-        let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
-        apply_session_visual_environment(
-            renderer,
-            session,
-            &self.config.mission,
-            self.summary.camera_pos,
-            preview_seconds,
-        )
-        .map_err(|error| format!("Visual environment update failed: {error}"))?;
-        self.gpu_sync
-            .sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
-        let telemetry = build_live_hud_telemetry(
-            session,
-            self.text_db.as_ref(),
-            &self.summary,
-            &self.mission_label,
-            CAMERA_MODE_LABELS[0],
-        );
-        self.gpu_sync
-            .sync_hud_overlay(renderer, viewport, &telemetry)?;
-        let hud_design = [viewport[0] as f32, viewport[1] as f32];
-
-        if self.input.take_screenshot_request() {
-            let screenshot_path = self
-                .config
-                .screenshot_dir
-                .join(format!("screenshot_{}.png", self.summary.tick_count));
-            ensure_parent_dir(&screenshot_path)?;
-            renderer
-                .capture_scene_frame_with_overlay(
-                    viewport[0],
-                    viewport[1],
-                    &snapshot.frame,
-                    hud_design,
-                    &screenshot_path,
-                )
-                .map_err(|error| {
-                    format!(
-                        "Live F12 screenshot capture to {} failed: {error}",
-                        screenshot_path.display()
-                    )
-                })?;
-            renderer.device.poll(wgpu::Maintain::Wait);
-            println!(
-                "Saved live gameplay screenshot with HUD: {}",
-                screenshot_path.display()
-            );
-        }
-
-        let swapchain = self
-            .swapchain
-            .as_ref()
-            .ok_or("Gameplay swapchain unavailable")?;
-        let renderer = self
-            .renderer
-            .as_ref()
-            .ok_or("Gameplay renderer unavailable")?;
-        let frame = &snapshot.frame;
-        let _scheduled = swapchain.present_redraw(window, renderer, surface_config, |texture| {
-            let view = texture.create_view(&Default::default());
-            let encoder = renderer.render_scene_frame_with_overlay(
-                &view,
-                viewport[0],
-                viewport[1],
-                frame,
-                hud_design,
-            )?;
-            Ok(vec![encoder.finish()])
-        })?;
-        self.next_frame_at = Instant::now() + Duration::from_millis(u64::from(FIXED_TICK_MS));
         Ok(())
     }
 }
@@ -1707,7 +1918,9 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
-                self.input.on_focus_lost();
+                if let Some(controller) = self.controller.as_mut() {
+                    controller.on_focus_lost();
+                }
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -1715,31 +1928,32 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 ..
             } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if self
-                        .input
-                        .on_key(code, event.state, event.repeat, is_synthetic)
-                    {
-                        self.exit_requested = true;
-                        event_loop.exit();
-                    }
-                }
-            }
-            WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
-                    if let (Some(surface_config), Some(swapchain)) =
-                        (self.surface_config.as_mut(), self.swapchain.as_ref())
-                    {
-                        surface_config.width = size.width;
-                        surface_config.height = size.height;
-                        if let Err(error) = swapchain.configure(surface_config) {
-                            self.fail(event_loop, error);
+                    if let Some(controller) = self.controller.as_mut() {
+                        if controller.on_key(code, event.state, event.repeat, is_synthetic)
+                            == GameplayKeyOutcome::ExitRequested
+                        {
+                            self.exit_requested = true;
+                            event_loop.exit();
                         }
                     }
                 }
             }
+            WindowEvent::Resized(size) => {
+                if let (Some(controller), Some(swapchain)) =
+                    (self.controller.as_mut(), self.swapchain.as_ref())
+                {
+                    if let Err(error) = controller.on_resized(swapchain, size.width, size.height) {
+                        self.fail(event_loop, error);
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = self.step_and_render() {
-                    self.fail(event_loop, error);
+                if let (Some(controller), Some(swapchain)) =
+                    (self.controller.as_mut(), self.swapchain.as_ref())
+                {
+                    if let Err(error) = controller.step_and_render(window, swapchain) {
+                        self.fail(event_loop, error);
+                    }
                 }
             }
             _ => {}
@@ -1751,13 +1965,16 @@ impl ApplicationHandler for InteractiveGameplayApp {
             event_loop.exit();
             return;
         }
-        let now = Instant::now();
-        if now >= self.next_frame_at {
+        let Some(controller) = self.controller.as_ref() else {
+            return;
+        };
+        let next_frame_at = controller.next_frame_at();
+        if Instant::now() >= next_frame_at {
             if let Some(window) = self.window.as_ref() {
                 window.request_redraw();
             }
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_at));
         }
     }
 }
@@ -2041,9 +2258,70 @@ mod tests {
     }
 
     #[test]
+    fn teardown_live_resources_verifies_zero_leaks_across_sequential_sessions() {
+        let make_pcm_wav = |sample_rate: u32, freq_hz: f32, frames: usize| -> Vec<u8> {
+            let data_len = (frames * 2) as u32;
+            let riff_len = 36 + data_len;
+            let mut wav = Vec::with_capacity((44 + data_len) as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_len.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f32 / sample_rate as f32;
+                let s = ((t * freq_hz * std::f32::consts::TAU).sin() * 10_000.0) as i16;
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            wav
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "lhr-live-host-sequential-teardown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Sounds")).unwrap();
+        std::fs::write(
+            root.join("Sounds/motor_taxi.wav"),
+            make_pcm_wav(22_050, 120.0, 2205),
+        )
+        .unwrap();
+
+        for mission_tag in ["MISE01", "freeride"] {
+            let installation = lhr_assets::Installation::open(&root).unwrap();
+            let mut session = MissionLoadSession::new(
+                lhr_assets::Installation::open(&root).unwrap(),
+                Pc24PrecisionState::new(false),
+            )
+            .unwrap();
+            let mut bridge = GameplayAudioBridge::default();
+            let attached =
+                attach_installation_gameplay_sounds(&session, &installation, &mut bridge);
+            assert_eq!(attached, 1, "expected 1 sound attached for {mission_tag}");
+            let mut audio_output = None;
+            let counts = teardown_live_resources(&mut session, &mut bridge, &mut audio_output)
+                .expect("sequential live teardown must succeed with zero leaks");
+            assert_eq!(counts, MissionOwnedCounts::default());
+            assert_eq!(bridge.owned_sound_count(), 0);
+            assert_eq!(session.audio().live_sound_count().unwrap(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn config_validation_rejects_bad_missions_viewports_and_paths() {
         let valid_capture = ScriptedCaptureConfig::new(
-            PathBuf::from("F:/Mafia"),
+            PathBuf::from("/synthetic-installation"),
             "MISE01",
             ScriptedAction::WalkForward,
             30,
@@ -2075,7 +2353,8 @@ mod tests {
             .push((15, PathBuf::from("mid.png")));
         assert!(valid_extra.validate().is_ok());
 
-        let valid_window = InteractiveGameplayConfig::new(PathBuf::from("F:/Mafia"), "freeride");
+        let valid_window =
+            InteractiveGameplayConfig::new(PathBuf::from("/synthetic-installation"), "freeride");
         assert!(valid_window.validate().is_ok());
 
         let mut bad_window = valid_window;

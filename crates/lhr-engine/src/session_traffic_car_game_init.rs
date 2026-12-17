@@ -436,8 +436,11 @@ impl MissionLoadSession {
         let car_frame = model.root();
         let car_frame_ref = self.arena.lookup_reference(car_frame);
         let setup_car = (|| -> Result<Option<ActorReferenceId>, String> {
+            // Virtual `I3D_model::SetName` (`C_trf_c.cpp:2934`) propagates the
+            // `"traffic_element."` prefix to every member frame so `C_Vehicle::Init`
+            // finds prefixed `BODYCOL`/`DOOR*`/`WHL*` suffixes cleanly.
             self.arena
-                .set_frame_name(car_frame, Some(b"traffic_element"))
+                .rename_original_model(model, Some(b"traffic_element"))
                 .map_err(|error| format!("C_traffic_car::GameInit SetName: {error:?}"))?;
             self.arena
                 .set_frame_on(car_frame, 0)
@@ -481,6 +484,14 @@ impl MissionLoadSession {
                 return Err(error);
             }
         };
+
+        // Some shipped LOD1 traffic car models (e.g. `cordca10.4ds`) carry a
+        // non-texture deform tag like `[DEFORM LIGHT]` on a `LIGHT*` frame.
+        // Native `texture_cache.Open` tolerates missing textures, whereas
+        // `VehicleFrameBackend::vehicle_light_texture_cache` aborts `C_Vehicle::Init`
+        // mid-flight (leaving temporary vehicle heap vectors owned). Clear any
+        // `LIGHT*` bracket property whose `maps/<name>` asset does not exist.
+        self.sanitize_missing_traffic_light_projector_properties(model)?;
 
         let init_ok = self
             .loader
@@ -734,6 +745,74 @@ impl MissionLoadSession {
         Ok(true)
     }
 
+    fn sanitize_missing_traffic_light_projector_properties(
+        &mut self,
+        model: ModelKey,
+    ) -> Result<(), String> {
+        let Ok(members) = self.arena.model(model).map(|m| m.frames.clone()) else {
+            return Ok(());
+        };
+        let mut to_clear = Vec::new();
+        for child in members {
+            let Ok(frame) = self.arena.frame(child) else {
+                continue;
+            };
+            if frame.properties.len() <= 2 {
+                continue;
+            }
+            let local_name = match frame.name_bytes.iter().rposition(|&b| b == b'.') {
+                Some(dot) => &frame.name_bytes[dot + 1..],
+                None => frame.name_bytes.as_slice(),
+            };
+            let is_light_frame = local_name.len() >= 7
+                && [
+                    b"LIGHTRE".as_slice(),
+                    b"LIGHTIN",
+                    b"LIGHTBI",
+                    b"LIGHTLI",
+                    b"LIGHTBR",
+                    b"LIGHTBA",
+                ]
+                .iter()
+                .any(|prefix| local_name[..7].eq_ignore_ascii_case(prefix));
+            if !is_light_frame {
+                continue;
+            }
+            let Some(open) = frame.properties.iter().position(|&b| b == b'[') else {
+                continue;
+            };
+            let suffix = &frame.properties[open + 1..];
+            let Some(close) = suffix.iter().rposition(|&b| b == b']') else {
+                continue;
+            };
+            if close == 0 {
+                continue;
+            }
+            let tex_bytes = &suffix[..close];
+            let missing = match std::str::from_utf8(tex_bytes) {
+                Ok(tex_name) => {
+                    let clean = tex_name.split('\0').next().unwrap_or_default();
+                    if clean.is_empty() {
+                        true
+                    } else {
+                        let path = format!("maps/{clean}");
+                        matches!(self.installation.read_optional(&path), Ok(None) | Err(_))
+                    }
+                }
+                Err(_) => true,
+            };
+            if missing {
+                to_clear.push(child);
+            }
+        }
+        for child in to_clear {
+            self.arena
+                .set_frame_property(child, None)
+                .map_err(|error| format!("C_traffic_car sanitize light property: {error:?}"))?;
+        }
+        Ok(())
+    }
+
     fn traffic_car_pick_driver_name(&mut self, candidates: &[Vec<u8>]) -> Result<Vec<u8>, String> {
         if candidates.is_empty() {
             return Ok(b"czena06.i3d".to_vec());
@@ -784,7 +863,7 @@ impl MissionLoadSession {
             debustize_frame(&mut self.arena, Some(root))?;
             no_shadow_frame(&mut self.arena, Some(root))?;
             self.arena
-                .set_frame_name(root, Some(frame_name))
+                .rename_original_model(model, Some(frame_name))
                 .map_err(|error| format!("C_traffic_car driver SetName: {error:?}"))?;
             self.arena
                 .set_frame_on(root, 1)
@@ -809,11 +888,45 @@ impl MissionLoadSession {
         }
 
         if let Some(set) = anim_set {
-            let _ = self
+            // Clear unowned animation callback flags (`0x1200 | 0x800`, matching
+            // `session_game_tick::bind_player_animation`) while baking the one-shot
+            // seated pose so `tick_original_model_animation` does not interrupt and
+            // poison `skin_pose_error` on the live driver/passenger singlemesh.
+            const UNOWNED_ANIM_CALLBACK_FLAGS: u32 = 0x1200 | 0x800;
+            let mut saved_flags = Vec::new();
+            if let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) {
+                for child in model_frames {
+                    if let Ok(state) = self.arena.state(child) {
+                        let bits = state.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
+                        if bits != 0 && self.arena.graph.change_flags(child, bits, 0).is_ok() {
+                            saved_flags.push((child, bits));
+                        }
+                    }
+                }
+            }
+
+            let tick_res = if self
                 .arena
-                .set_model_animation_set_host(model, Some(set), 0, 1.0, 0);
-            let _ = self.arena.tick_original_model_animation(model, 100);
-            let _ = self.arena.stop_original_model_animation(model, 0);
+                .set_model_animation_set_host(model, Some(set), 0, 1.0, 0)
+                .is_ok()
+            {
+                let res = self.arena.tick_original_model_animation(model, 100);
+                let _ = self.arena.stop_original_model_animation(model, 0);
+                res
+            } else {
+                Ok(false)
+            };
+
+            for (child, bits) in saved_flags {
+                let _ = self.arena.graph.change_flags(child, bits, bits);
+            }
+
+            if tick_res.is_err() {
+                // Never leave a model with a poisoned `skin_pose_error` attached to
+                // an active car frame; release it cleanly instead.
+                self.traffic_car_release_model_frame(root)?;
+                return Ok(None);
+            }
         }
 
         Ok(Some(root))

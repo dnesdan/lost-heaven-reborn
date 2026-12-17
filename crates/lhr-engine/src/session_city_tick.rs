@@ -85,6 +85,10 @@ const TRAFFIC_WHEEL_RADIUS_M: f32 = 0.35;
 const TRAFFIC_MAX_SEG_TRANSITIONS: usize = 8;
 /// Maximum pooled traffic cars activated simultaneously.
 const TRAFFIC_MAX_ACTIVE_CARS: usize = 32;
+/// Minimum horizontal clearance between a newly spawned traffic car and the player (meters).
+const TRAFFIC_SPAWN_MIN_PLAYER_DIST_M: f32 = 12.0;
+/// Minimum horizontal spacing between any two newly spawned/active traffic cars (meters).
+const TRAFFIC_SPAWN_MIN_CAR_SPACING_M: f32 = 10.0;
 
 /// Pedestrian walking & patrol constants.
 const PED_WALK_SPEED_MIN_MPS: f32 = 1.25;
@@ -788,26 +792,27 @@ fn collect_candidate_road_segments(
             continue;
         }
         let (e0, e1) = link.endpoints();
-        let target = [e0, e1].into_iter().find_map(|ep| {
+        for ep in [e0, e1] {
             if ep == ROAD_INVALID_NODE || ep == from_id {
-                return None;
+                continue;
             }
-            let p_to = road_point_position(net, ep)?;
+            let Some(p_to) = road_point_position(net, ep) else {
+                continue;
+            };
             let d2 = dist_sq_3d(p_from, p_to);
-            (d2.is_finite() && d2 > 0.25).then_some((ep, p_to, d2.sqrt()))
-        });
-        if let Some((to_id, p_to, length)) = target {
-            let mid = [
-                (p_from[0] + p_to[0]) * 0.5,
-                (p_from[1] + p_to[1]) * 0.5,
-                (p_from[2] + p_to[2]) * 0.5,
-            ];
-            segments.push(CandidateRoadSegment {
-                from_id,
-                to_id,
-                length,
-                anchor_dist_sq: dist_sq_xz(mid, anchor),
-            });
+            if d2.is_finite() && d2 > 0.25 {
+                let mid = [
+                    (p_from[0] + p_to[0]) * 0.5,
+                    (p_from[1] + p_to[1]) * 0.5,
+                    (p_from[2] + p_to[2]) * 0.5,
+                ];
+                segments.push(CandidateRoadSegment {
+                    from_id,
+                    to_id: ep,
+                    length: d2.sqrt(),
+                    anchor_dist_sq: dist_sq_xz(mid, anchor),
+                });
+            }
         }
     }
 
@@ -840,7 +845,6 @@ fn collect_candidate_road_segments(
                             length: d2.sqrt(),
                             anchor_dist_sq: dist_sq_xz(mid, anchor),
                         });
-                        break;
                     }
                 }
             }
@@ -852,8 +856,110 @@ fn collect_candidate_road_segments(
             .partial_cmp(&b.anchor_dist_sq)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.from_id.cmp(&b.from_id))
+            .then_with(|| a.to_id.cmp(&b.to_id))
     });
     segments
+}
+
+struct ChosenTrafficSpawn {
+    candidate_index: usize,
+    seg: CandidateRoadSegment,
+    seg_progress: f32,
+    pos: [f32; 3],
+    dir: [f32; 3],
+}
+
+fn select_traffic_spawn_candidate(
+    net: &RoadNetwork,
+    collision: &GameCollision,
+    candidates: &[CandidateRoadSegment],
+    start_cursor: usize,
+    player_pos: Option<[f32; 3]>,
+    existing_active: &[ActiveTrafficCarState],
+    staged: &[ActiveTrafficCarState],
+    prng_state: &mut u32,
+) -> Option<ChosenTrafficSpawn> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let min_player_d2 = TRAFFIC_SPAWN_MIN_PLAYER_DIST_M * TRAFFIC_SPAWN_MIN_PLAYER_DIST_M;
+    let min_car_d2 = TRAFFIC_SPAWN_MIN_CAR_SPACING_M * TRAFFIC_SPAWN_MIN_CAR_SPACING_M;
+    let progress_frac = next_prng_unit(prng_state) * 0.5;
+
+    let mut fallback_player_and_cars_clear: Option<ChosenTrafficSpawn> = None;
+    let mut fallback_player_clear: Option<ChosenTrafficSpawn> = None;
+    let mut fallback_any: Option<ChosenTrafficSpawn> = None;
+
+    for step in 0..candidates.len() {
+        let idx = (start_cursor + step) % candidates.len();
+        let seg = candidates[idx];
+        let Some(p_from) = road_point_position(net, seg.from_id) else {
+            continue;
+        };
+        let Some(p_to) = road_point_position(net, seg.to_id) else {
+            continue;
+        };
+        let seg_progress = progress_frac * seg.length;
+        let (mut pos, dir) = compute_segment_pose(
+            p_from,
+            p_to,
+            seg_progress,
+            seg.length,
+            TRAFFIC_LANE_OFFSET_M,
+        );
+        pos[1] = query_ground_height_bounded(collision, pos, GROUND_MAX_SNAP_DELTA_M);
+
+        let clear_of_player = player_pos.is_none_or(|pp| dist_sq_xz(pos, pp) >= min_player_d2);
+        let clear_of_cars = existing_active
+            .iter()
+            .chain(staged.iter())
+            .all(|other| dist_sq_xz(pos, other.pos) >= min_car_d2);
+        let segment_unused = !existing_active
+            .iter()
+            .chain(staged.iter())
+            .any(|other| other.from_id == seg.from_id && other.to_id == seg.to_id);
+
+        if clear_of_player && clear_of_cars && segment_unused {
+            return Some(ChosenTrafficSpawn {
+                candidate_index: idx,
+                seg,
+                seg_progress,
+                pos,
+                dir,
+            });
+        }
+        if clear_of_player && clear_of_cars && fallback_player_and_cars_clear.is_none() {
+            fallback_player_and_cars_clear = Some(ChosenTrafficSpawn {
+                candidate_index: idx,
+                seg,
+                seg_progress,
+                pos,
+                dir,
+            });
+        }
+        if clear_of_player && fallback_player_clear.is_none() {
+            fallback_player_clear = Some(ChosenTrafficSpawn {
+                candidate_index: idx,
+                seg,
+                seg_progress,
+                pos,
+                dir,
+            });
+        }
+        if fallback_any.is_none() {
+            fallback_any = Some(ChosenTrafficSpawn {
+                candidate_index: idx,
+                seg,
+                seg_progress,
+                pos,
+                dir,
+            });
+        }
+    }
+
+    fallback_player_and_cars_clear
+        .or(fallback_player_clear)
+        .or(fallback_any)
 }
 
 fn compute_segment_pose(
@@ -975,84 +1081,35 @@ fn tick_traffic_cars(
                         continue;
                     }
 
-                    // Spread spawned cars across distinct nearby road segments.
-                    let seg = candidates[cand_cursor % candidates.len()];
-                    cand_cursor += 1;
-                    let Some(p_from) = road_point_position(net, seg.from_id) else {
-                        continue;
-                    };
-                    let Some(p_to) = road_point_position(net, seg.to_id) else {
-                        continue;
-                    };
-                    let seg_progress = (next_prng_unit(&mut state.prng_state) * 0.5) * seg.length;
-                    let target_speed = road_point_speed(net, seg.from_id, &mut state.prng_state);
-                    let (mut pos, dir) = compute_segment_pose(
-                        p_from,
-                        p_to,
-                        seg_progress,
-                        seg.length,
-                        TRAFFIC_LANE_OFFSET_M,
-                    );
-                    pos[1] = query_ground_height_bounded(
+                    // Spread spawned cars across distinct nearby road links and both
+                    // directions while staying >= 12 m clear of the player and
+                    // >= 10 m clear of other traffic cars.
+                    let Some(chosen) = select_traffic_spawn_candidate(
+                        net,
                         &session.collision,
-                        pos,
-                        GROUND_MAX_SNAP_DELTA_M,
-                    );
-
-                    // Avoid spawning directly on top of the player (< 10 m).
-                    if let Some(pp) = player_pos {
-                        if dist_sq_xz(pos, pp) < 100.0 && candidates.len() > 1 {
-                            let alt = candidates[cand_cursor % candidates.len()];
-                            cand_cursor += 1;
-                            if let (Some(af), Some(at)) = (
-                                road_point_position(net, alt.from_id),
-                                road_point_position(net, alt.to_id),
-                            ) {
-                                let (mut alt_pos, alt_dir) = compute_segment_pose(
-                                    af,
-                                    at,
-                                    0.0,
-                                    alt.length,
-                                    TRAFFIC_LANE_OFFSET_M,
-                                );
-                                alt_pos[1] = query_ground_height_bounded(
-                                    &session.collision,
-                                    alt_pos,
-                                    GROUND_MAX_SNAP_DELTA_M,
-                                );
-                                let wheels = collect_wheel_frames(&session.arena, frame);
-                                to_spawn.push(ActiveTrafficCarState {
-                                    pool_index: pool_idx,
-                                    frame,
-                                    car_actor: elem.car,
-                                    from_id: alt.from_id,
-                                    to_id: alt.to_id,
-                                    seg_progress: 0.0,
-                                    seg_length: alt.length,
-                                    pos: alt_pos,
-                                    dir: alt_dir,
-                                    speed_mps: target_speed * 0.6,
-                                    target_speed_mps: target_speed,
-                                    lane_offset_m: TRAFFIC_LANE_OFFSET_M,
-                                    wheel_spin_rad: 0.0,
-                                    wheel_frames: wheels,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-
+                        &candidates,
+                        cand_cursor,
+                        player_pos,
+                        &state.traffic_cars,
+                        &to_spawn,
+                        &mut state.prng_state,
+                    ) else {
+                        continue;
+                    };
+                    cand_cursor = (chosen.candidate_index + 1) % candidates.len();
+                    let target_speed =
+                        road_point_speed(net, chosen.seg.from_id, &mut state.prng_state);
                     let wheels = collect_wheel_frames(&session.arena, frame);
                     to_spawn.push(ActiveTrafficCarState {
                         pool_index: pool_idx,
                         frame,
                         car_actor: elem.car,
-                        from_id: seg.from_id,
-                        to_id: seg.to_id,
-                        seg_progress,
-                        seg_length: seg.length,
-                        pos,
-                        dir,
+                        from_id: chosen.seg.from_id,
+                        to_id: chosen.seg.to_id,
+                        seg_progress: chosen.seg_progress,
+                        seg_length: chosen.seg.length,
+                        pos: chosen.pos,
+                        dir: chosen.dir,
                         speed_mps: target_speed * 0.6,
                         target_speed_mps: target_speed,
                         lane_offset_m: TRAFFIC_LANE_OFFSET_M,
@@ -2922,6 +2979,82 @@ mod tests {
         release_city_tick_state(&mut session, &mut state);
         assert_eq!(state, CityTickState::default());
 
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn traffic_car_multi_spawn_spreads_across_links_and_keeps_player_and_car_clearance() {
+        let fixture = TestFixture::new("traffic-car-spacing");
+        // Avenue of 6 crossings spanning 150 m along +Z with 5 links between them.
+        let nodes = [
+            build_road_node([0.0, 0.0, 0.0], 11.0, &[(0x8000, 1)]),
+            build_road_node([0.0, 0.0, 30.0], 11.0, &[(0x8000, 0), (0x8001, 2)]),
+            build_road_node([0.0, 0.0, 60.0], 11.0, &[(0x8001, 1), (0x8002, 3)]),
+            build_road_node([0.0, 0.0, 90.0], 11.0, &[(0x8002, 2), (0x8003, 4)]),
+            build_road_node([0.0, 0.0, 120.0], 11.0, &[(0x8003, 3), (0x8004, 5)]),
+            build_road_node([0.0, 0.0, 150.0], 11.0, &[(0x8004, 4)]),
+        ];
+        let links = [
+            build_road_link([0.0, 0.0, 15.0], 11.0, 0, 1),
+            build_road_link([0.0, 0.0, 45.0], 11.0, 1, 2),
+            build_road_link([0.0, 0.0, 75.0], 11.0, 2, 3),
+            build_road_link([0.0, 0.0, 105.0], 11.0, 3, 4),
+            build_road_link([0.0, 0.0, 135.0], 11.0, 4, 5),
+        ];
+        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        // Place player directly on the middle link at z = 75.
+        let player_pos = [0.0, 0.0, 75.0];
+        let (player, _player_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            2,
+            Some(b"Tommy"),
+            player_pos,
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        let mut car_frames = Vec::new();
+        for _ in 0..4 {
+            let (_actor, frame, _wheels) = attach_pooled_traffic_car(&mut session, scene, true);
+            car_frames.push(frame);
+        }
+
+        let mut city_state = CityTickState::default();
+        let rep = tick_city_actors(&mut session, &mut city_state, 16).unwrap();
+        assert_eq!(rep.traffic_cars_active, 4);
+        assert_eq!(rep.traffic_cars_moved, 4);
+
+        // Every spawned car must stay >= 12 m from the player and >= 10 m from other cars
+        // (checked with slight 0.5 m tolerance for one 16 ms tick of travel).
+        for (i, car) in city_state.traffic_cars.iter().enumerate() {
+            let player_dist = dist_sq_xz(car.pos, player_pos).sqrt();
+            assert!(
+                player_dist >= TRAFFIC_SPAWN_MIN_PLAYER_DIST_M - 0.5,
+                "car {i} spawned too close to player: dist={player_dist}"
+            );
+            for (j, other) in city_state.traffic_cars.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let car_dist = dist_sq_xz(car.pos, other.pos).sqrt();
+                assert!(
+                    car_dist >= TRAFFIC_SPAWN_MIN_CAR_SPACING_M - 0.5,
+                    "cars {i} and {j} spawned stacked together: dist={car_dist}"
+                );
+            }
+        }
+
+        release_city_tick_state(&mut session, &mut city_state);
+        for frame in car_frames {
+            assert!(!session.arena.graph.frame_is_on(frame).unwrap());
+        }
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

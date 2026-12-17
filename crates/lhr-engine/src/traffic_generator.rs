@@ -4,6 +4,7 @@
 //! PS2 class naming and PC vtable623fa0 corroborate the class; member names
 //! below are descriptive. Scalars retain source bits; no floating arithmetic.
 #![forbid(unsafe_code)]
+use crate::native_transform::SMatrix;
 use crate::script_scheduler::ActorReferenceId;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -866,12 +867,69 @@ pub fn free_dyn_coll_elements(
     Ok(())
 }
 
-/// Still-unimplemented traffic-generator calls. Entries name the original PC
-/// addresses; the parking, navigation, ground-collision, node, passenger and
-/// pedestrian-spawn owners stay outside this contract.
+/// Still-unimplemented traffic-element calls. Entries name the original PC
+/// addresses; the remaining `C_traffic_element` owners stay outside this
+/// contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrafficGeneratorError {
     Unsupported { entry: u32 },
+}
+
+/// Opaque frame identity for `I3D_frame*` / `I3D_model*` lookups.
+pub type TrafficFrameId = u32;
+/// Opaque model identity passed to `C_traffic_generator::AddFreePerson`.
+pub type TrafficModelId = u32;
+/// Opaque actor identity passed to hit/police callbacks.
+pub type TrafficActorId = u32;
+
+/// `MRG_ZERO` threshold (`mafia-re/ls3df/ls3df.h:48`).
+pub const TRAFFIC_MRG_ZERO: f32 = 1e-8;
+/// `C_traffic_element::model_type[2]` police kind `'B' - 'A'`
+/// (`mafia-re/game/ai/C_person_traffic.h:17`).
+pub const TRAFFIC_KIND_POLICE_B: u8 = 1;
+/// `C_traffic_element::model_type[2]` police kind `'D' - 'A'`
+/// (`mafia-re/game/ai/C_person_traffic.h:18`).
+pub const TRAFFIC_KIND_POLICE_D: u8 = 3;
+/// `C_traffic_element::model_type[2]` mafioso kind `'E' - 'A'`
+/// (`mafia-re/game/ai/C_person_traffic.h:19`).
+pub const TRAFFIC_KIND_MAFIOSO: u8 = 4;
+/// `ANIM_WALK1` (`mafia-re/game/actors/C_actor.h:593`).
+pub const TRAFFIC_ANIM_WALK1: i32 = 0x6;
+/// `WAVE_ANIM_ID` (`mafia-re/game/actors/C_animations.h:168`).
+pub const TRAFFIC_WAVE_ANIM_ID: u32 = 0xdca9;
+/// Taxi-waving animation set names (`mafia-re/game/ai/C_person_traffic.cpp:1139-1147`).
+pub const TRAFFIC_WAVE_ANIM_NAMES: [&str; 3] =
+    ["Mavani01 HPT.i3d", "Mavani02 HPT.i3d", "Mavani03 HPT.i3d"];
+/// `HIT_STROKE` (`mafia-re/game/actors/C_actor.h:77`).
+pub const TRAFFIC_HIT_STROKE: i32 = 1;
+/// `HIT_EXPLOSION` (`mafia-re/game/actors/C_actor.h:78`).
+pub const TRAFFIC_HIT_EXPLOSION: i32 = 2;
+/// `HIT_PART_BODY` (`mafia-re/game/actors/C_human.h:33`).
+pub const TRAFFIC_HIT_PART_BODY: u32 = 5;
+/// `ACTOR_PLAYER` (`mafia-re/game/actors/C_actor.h:19`).
+pub const TRAFFIC_ACTOR_PLAYER: u32 = 2;
+/// `ACTOR_CAR` (`mafia-re/game/actors/C_actor.h:21`).
+pub const TRAFFIC_ACTOR_CAR: u32 = 4;
+/// `ACTOR_ENTITY` (`mafia-re/game/actors/C_actor.h:46`).
+pub const TRAFFIC_ACTOR_ENTITY: u32 = 0x1b;
+/// `GAMEITEM_KNIFE` (`mafia-re/game/g_material.h:145`).
+pub const TRAFFIC_GAMEITEM_KNIFE: u32 = 3;
+/// `GAMEITEM_BASEBALL_BAT` (`mafia-re/game/g_material.h:146`).
+pub const TRAFFIC_GAMEITEM_BASEBALL_BAT: u32 = 4;
+/// `OPTION_MEDIUM` (`mafia-re/common/settings.h:23`).
+pub const TRAFFIC_OPTION_MEDIUM: u32 = 1;
+/// `SHOTPARTICLE_BODY` (`mafia-re/game/mission/game.h:115`).
+pub const TRAFFIC_SHOTPARTICLE_BODY: u32 = 0;
+/// `C_don_ocas::GetBoundPoints2D` diamond half-extent (`0.7f`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:269-272`).
+pub const DON_OCAS_BOUND_HALF_EXTENT: f32 = 0.7;
+/// `C_traffic_generator::PlayerHoMaVytaseneho` squared distance threshold
+/// (`25.0^2 = 625.0`, `mafia-re/game/ai/C_person_traffic.cpp:691`).
+pub const PLAYER_WEAPON_LOOK_AT_RADIUS_SQ: f32 = 625.0;
+
+/// `IS_POLICE_KIND(k)` (`mafia-re/game/ai/C_person_traffic.h:20`).
+pub fn is_police_kind(kind: u8) -> bool {
+    kind == TRAFFIC_KIND_POLICE_B || kind == TRAFFIC_KIND_POLICE_D
 }
 
 /// `C_traffic_generator::PlayerHoMaVytaseneho` (GAME VA 0x44e890, RVA
@@ -887,84 +945,599 @@ pub const ADD_FREE_PERSON_ENTRY: u32 = 0x450f00;
 /// `C_traffic_generator::VyfunOdTeMasiny` (GAME VA 0x4512a0, RVA 0x512a0).
 pub const VYFUN_OD_TE_MASINY_ENTRY: u32 = 0x4512a0;
 
-/// Original `C_traffic_generator::PlayerHoMaVytaseneho` (mafia-re
-/// game/ai/C_person_traffic.cpp:68-72 at pin 113b5b6; `STUB: GAME` VA
-/// 0x44e890, RVA 0x4e890; "the player has it drawn", which `C_shvestky::Tick`
-/// calls for a human on foot with a weapon in the hand): the original only
-/// logs. The weapon/pedestrian owners stay outside this contract, so the
-/// boundary is explicit.
-pub fn player_ho_ma_vytaseneho() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: PLAYER_HO_MA_VYTASENEHO_ENTRY,
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec3_scale(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_square(v: [f32; 3]) -> f32 {
+    vec3_dot(v, v)
+}
+
+fn vec3_magnitude(v: [f32; 3]) -> f32 {
+    vec3_square(v).sqrt()
+}
+
+/// `S_vector::Normalize` (`mafia-re/ls3df/I3D/I3d_math.h:239-256`).
+fn vec3_normalize(mut v: [f32; 3]) -> [f32; 3] {
+    let sq = vec3_square(v);
+    if (sq - 1.0).abs() < TRAFFIC_MRG_ZERO {
+        return v;
+    }
+    if sq < TRAFFIC_MRG_ZERO {
+        if v[0] != 0.0 {
+            v[0] = if v[0] < 0.0 { -1.0 } else { 1.0 };
+        } else if v[2] != 0.0 {
+            v[2] = if v[2] < 0.0 { -1.0 } else { 1.0 };
+        } else {
+            v[1] = if v[1] < 0.0 { -1.0 } else { 1.0 };
+        }
+        return v;
+    }
+    let inv = 1.0 / sq.sqrt();
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// `S_vector::AngleTo` (`mafia-re/ls3df/I3D/I3d_math.cpp:802-809`).
+fn vec3_angle_to(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let denom = vec3_magnitude(a) * vec3_magnitude(b);
+    if denom < TRAFFIC_MRG_ZERO {
+        return 0.0;
+    }
+    (vec3_dot(a, b) / denom).clamp(-1.0, 1.0).acos()
+}
+
+/// `DistToLine` (`mafia-re/game/ai/C_person_traffic.cpp:940-946`): distance of
+/// `point` from the line through `orig` along `dir`, or `-1e16` for a null `dir`.
+fn dist_to_line(orig: [f32; 3], dir: [f32; 3], point: [f32; 3]) -> f32 {
+    let sq = vec3_dot(dir, dir);
+    if sq < TRAFFIC_MRG_ZERO {
+        return -1e16_f32;
+    }
+    let t = vec3_dot(dir, vec3_sub(point, orig)) / sq;
+    let proj = vec3_add(orig, vec3_scale(dir, t));
+    vec3_magnitude(vec3_sub(proj, point))
+}
+
+/// Typed runtime pedestrian view mirroring the `C_traffic_element` fields read
+/// and mutated by `C_traffic_generator` and `C_don_ocas`
+/// (`mafia-re/game/ai/C_person_traffic.h:96-185`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficPedestrian {
+    pub active: bool,
+    pub dead: bool,
+    pub fleeing: bool,
+    pub waving: bool,
+    pub on_sidewalk: bool,
+    pub has_generator: bool,
+    pub frame: Option<TrafficFrameId>,
+    pub frame_file_name: String,
+    pub pos: [f32; 3],
+    pub frame_world_pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub frame_world_dir: [f32; 3],
+    pub target: [f32; 3],
+    pub way: [[f32; 3]; 3],
+    pub way_dir: [f32; 3],
+    pub num_way: i32,
+    pub detour: bool,
+    pub car: Option<TrafficCarId>,
+    pub look_at: Option<TrafficFrameId>,
+    pub model_type: [u8; 3],
+    pub energy: f32,
+    pub anim: i32,
+    pub alpha: f32,
+    /// Child frame world positions used by `C_traffic_generator::Explosion`
+    /// fallback line-of-sight tests.
+    pub child_world_positions: Vec<[f32; 3]>,
+}
+
+impl Default for TrafficPedestrian {
+    fn default() -> Self {
+        Self {
+            active: false,
+            dead: false,
+            fleeing: false,
+            waving: false,
+            on_sidewalk: false,
+            has_generator: true,
+            frame: None,
+            frame_file_name: String::new(),
+            pos: [0.0; 3],
+            frame_world_pos: [0.0; 3],
+            dir: [0.0, 0.0, 1.0],
+            frame_world_dir: [0.0, 0.0, 1.0],
+            target: [0.0; 3],
+            way: [[0.0; 3]; 3],
+            way_dir: [0.0; 3],
+            num_way: -1,
+            detour: false,
+            car: None,
+            look_at: None,
+            model_type: [0; 3],
+            energy: 60.0,
+            anim: TRAFFIC_ANIM_WALK1,
+            alpha: 1.0,
+            child_world_positions: Vec::new(),
+        }
+    }
+}
+
+/// Reverse lookup matching `C_traffic_generator::GetElemFromFrame`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1352-1360`).
+fn find_element_index_by_frame(
+    elements: &[TrafficPedestrian],
+    frame: TrafficFrameId,
+) -> Option<usize> {
+    (0..elements.len())
+        .rev()
+        .find(|&index| elements[index].frame == Some(frame))
+}
+
+/// Reverse predicate matching `C_traffic_generator::IsCarHasOcas` over typed
+/// pedestrians (`mafia-re/game/ai/C_person_traffic.cpp:928-936`).
+fn pedestrians_have_car_ocas(elements: &[TrafficPedestrian], car: TrafficCarId) -> bool {
+    for index in (0..elements.len()).rev() {
+        let e = &elements[index];
+        if e.active && !e.dead && !e.fleeing && e.car == Some(car) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Player snapshot read by `C_traffic_generator::PlayerHoMaVytaseneho`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:680-695`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficPlayerWeaponView {
+    pub world_pos: [f32; 3],
+    pub neck_frame: Option<TrafficFrameId>,
+}
+
+/// `C_traffic_generator::PlayerHoMaVytaseneho` (`Game.exe` VA `0x44e890`, RVA
+/// `0x4e890`, `mafia-re/game/ai/C_person_traffic.cpp:680-695`):
+/// when the player has a weapon drawn, every active pedestrian with a frame
+/// and no existing `look_at` within 25 m (`dist^2 < 625.0`) sets its `look_at`
+/// to the player's `"neck"` child frame. Returns the matched element indices
+/// in reverse scan order.
+pub fn player_ho_ma_vytaseneho(
+    player: Option<TrafficPlayerWeaponView>,
+    elements: &mut [TrafficPedestrian],
+) -> Vec<usize> {
+    let Some(player) = player else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for index in (0..elements.len()).rev() {
+        let element = &mut elements[index];
+        if element.active && element.frame.is_some() && element.look_at.is_none() {
+            let d = vec3_sub(element.pos, player.world_pos);
+            if vec3_square(d) < PLAYER_WEAPON_LOOK_AT_RADIUS_SQ {
+                element.look_at = player.neck_frame;
+                matched.push(index);
+            }
+        }
+    }
+    matched
+}
+
+/// Parked car candidate read by `C_traffic_generator::TryGoToAssHole`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:957-1029`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficParkedCarView {
+    pub car: TrafficCarId,
+    pub model_name: String,
+    pub frame_world_pos: [f32; 3],
+    pub frame_matrix: SMatrix,
+    pub time_parking_ms: u32,
+    pub is_being_stolen: bool,
+}
+
+/// Output of `C_car::GetPlacementFromTCK1(0, way[0], way_dir, true)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficCarPlacement {
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+}
+
+/// Output of `C_car::GetNavigationPoints(0.5f, p1, p2, p3, p4)` in car local
+/// space prior to transforming by `car->frame->GetMatrix()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficCarNavPoints {
+    pub p1: [f32; 3],
+    pub p2: [f32; 3],
+    pub p3: [f32; 3],
+    pub p4: [f32; 3],
+}
+
+/// Backend boundary for `C_traffic_generator::TryGoToAssHole`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:957-1029`).
+pub trait TrafficParkingBackend {
+    fn civil_mask_by_model(&mut self, car_model: &str) -> u32;
+    fn player_civil_mask_by_model(&mut self, ped_model_basename: &str) -> u32;
+    fn get_placement_from_tck1(
+        &mut self,
+        car: TrafficCarId,
+        seat: i32,
+        flag: bool,
+    ) -> Option<TrafficCarPlacement>;
+    fn get_navigation_points(&mut self, car: TrafficCarId, margin: f32) -> TrafficCarNavPoints;
+    fn test_line_v(&mut self, start: [f32; 3], delta: [f32; 3]) -> Option<[f32; 3]>;
+    fn set_new_node(&mut self, element_index: usize);
+}
+
+/// Pedestrian-to-parked-car assignment made by [`try_go_to_ass_hole`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficAssHoleAssignment {
+    pub element_index: usize,
+    pub car: TrafficCarId,
+}
+
+/// `C_traffic_generator::TryGoToAssHole` (`Game.exe` VA `0x44f0e0`, RVA
+/// `0x4f0e0`, `mafia-re/game/ai/C_person_traffic.cpp:957-1029`):
+/// scans free generator pedestrians in reverse and sends at most one to the
+/// nearest eligible parked car (matching civil masks, parked > 15 000 ms, not
+/// being stolen, no other pedestrian walking to it, within 20 m and ahead of
+/// the pedestrian, within 5 m of its walk line). Computes the 3-point route
+/// (`way[0..3]`), snaps each point to ground via `TestLineV`, and arms the
+/// next node via `SetNewNode`.
+pub fn try_go_to_ass_hole<B: TrafficParkingBackend + ?Sized>(
+    all_visible: bool,
+    elements: &mut [TrafficPedestrian],
+    parked_cars: &[TrafficParkedCarView],
+    backend: &mut B,
+) -> Option<TrafficAssHoleAssignment> {
+    if !all_visible {
+        return None;
+    }
+    for i in (0..elements.len()).rev() {
+        let eligible = {
+            let e = &elements[i];
+            e.active && !e.dead && !e.fleeing && e.has_generator && e.car.is_none()
+        };
+        if !eligible {
+            continue;
+        }
+        let ped_frame_pos = elements[i].frame_world_pos;
+        let ped_dir = elements[i].dir;
+        let ped_basename = elements[i]
+            .frame_file_name
+            .rsplit_once('\\')
+            .map_or(elements[i].frame_file_name.as_str(), |(_, tail)| tail)
+            .to_owned();
+
+        let mut best = f32::MAX;
+        let mut best_j: Option<usize> = None;
+        for j in (0..parked_cars.len()).rev() {
+            let parked = &parked_cars[j];
+            let mask = backend.civil_mask_by_model(&parked.model_name);
+            let player_mask = backend.player_civil_mask_by_model(&ped_basename);
+            if (mask & player_mask) != 0
+                && parked.time_parking_ms > 15_000
+                && !parked.is_being_stolen
+                && !pedestrians_have_car_ocas(elements, parked.car)
+            {
+                let d = vec3_sub(parked.frame_world_pos, ped_frame_pos);
+                let dist = vec3_square(d);
+                if dist < best
+                    && dist < 400.0
+                    && vec3_angle_to(d, ped_dir) < core::f32::consts::FRAC_PI_2
+                {
+                    best_j = Some(j);
+                    best = dist;
+                }
+            }
+        }
+
+        if let Some(j) = best_j {
+            let parked = &parked_cars[j];
+            let p2 = parked.frame_world_pos;
+            let ped_target = elements[i].target;
+            let line_dir = vec3_sub(ped_target, ped_frame_pos);
+            if dist_to_line(ped_target, line_dir, p2) < 5.0 {
+                if let Some(placement) = backend.get_placement_from_tck1(parked.car, 0, true) {
+                    let nav = backend.get_navigation_points(parked.car, 0.5);
+                    let p1 = parked.frame_matrix.transform_point(nav.p1);
+                    let p2_world = parked.frame_matrix.transform_point(nav.p2);
+                    let p3 = parked.frame_matrix.transform_point(nav.p3);
+                    let p4 = parked.frame_matrix.transform_point(nav.p4);
+
+                    let element = &mut elements[i];
+                    element.way[0] = placement.position;
+                    element.way_dir = placement.direction;
+                    element.car = Some(parked.car);
+
+                    if vec3_square(vec3_sub(p1, element.pos))
+                        < vec3_square(vec3_sub(p3, element.pos))
+                    {
+                        element.way[2] = p2_world;
+                        element.way[1] = p1;
+                    } else {
+                        element.way[2] = p4;
+                        element.way[1] = p3;
+                    }
+                    element.num_way = 3;
+                    element.detour = false;
+
+                    for way_point in &mut element.way {
+                        let start = [way_point[0], way_point[1] + 1.0, way_point[2]];
+                        if let Some(hit) = backend.test_line_v(start, [0.0, -3.0, 0.0]) {
+                            *way_point = [hit[0], hit[1] + 0.01, hit[2]];
+                        }
+                    }
+
+                    backend.set_new_node(i);
+                    return Some(TrafficAssHoleAssignment {
+                        element_index: i,
+                        car: parked.car,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Game/player/taxi context read by `C_traffic_generator::GeneratePassengerForTaxi`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1072-1158`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficTaxiContext {
+    pub has_player: bool,
+    pub player_car_type: Option<u32>,
+    pub timer_indicator_shown: bool,
+    pub player_seat: i32,
+    pub car_speed: f32,
+    pub taxi_point_count: usize,
+    pub police_active: bool,
+    pub police_angry_at_player: u32,
+    /// Seat occupancy (`0` = driver, `1..` = passenger seats).
+    pub car_seat_occupied: Vec<bool>,
+    pub car_world_pos: [f32; 3],
+    pub car_world_dir: [f32; 3],
+}
+
+/// Backend boundary for `C_traffic_generator::GeneratePassengerForTaxi`.
+pub trait TrafficTaxiBackend {
+    /// Uniform random integer in `0..limit` matching Mafia's `rnd(limit)`.
+    fn rnd(&mut self, limit: u32) -> u32;
+    /// Loads `anim_name` and applies `SetExtendedAnim(set, blend, start_time,
+    /// looped)` + `SetExtId(ext_id)` on `element_index`; returns `true` when
+    /// the animation set existed and was applied.
+    fn apply_wave_animation(
+        &mut self,
+        element_index: usize,
+        anim_name: &'static str,
+        blend: f32,
+        start_time: f32,
+        looped: bool,
+        ext_id: u32,
+    ) -> bool;
+}
+
+/// Taxi passenger wave spawn reported by [`generate_passenger_for_taxi`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficTaxiPassengerSpawn {
+    pub element_index: usize,
+    pub anim_name: &'static str,
+    pub anim_applied: bool,
+}
+
+/// `C_traffic_generator::GeneratePassengerForTaxi` (`Game.exe` VA `0x44f7d0`,
+/// RVA `0x4f7d0`, `mafia-re/game/ai/C_person_traffic.cpp:1072-1158`):
+/// always resets `taxi_timer = rnd(4) * 524 + 500`, validates player/taxi/
+/// police/seat/waving preconditions, then picks the first eligible sidewalk
+/// pedestrian (reverse scan, non-police/non-mafioso, `ANIM_WALK1`,
+/// `alpha >= 1.0`, distance in `(20 m, 90 m)`, within `PI / 5` ahead of car),
+/// marks it waving, adds `4000` to `taxi_timer`, and triggers one of the three
+/// `Mavani01..03 HPT.i3d` extended animations (`WAVE_ANIM_ID = 0xdca9`).
+pub fn generate_passenger_for_taxi<B: TrafficTaxiBackend + ?Sized>(
+    taxi_timer: &mut i32,
+    context: &TrafficTaxiContext,
+    elements: &mut [TrafficPedestrian],
+    backend: &mut B,
+) -> Option<TrafficTaxiPassengerSpawn> {
+    *taxi_timer = (backend.rnd(4) as i32).wrapping_mul(524).wrapping_add(500);
+    if !context.has_player {
+        return None;
+    }
+    if context.player_car_type != Some(TRAFFIC_ACTOR_CAR) {
+        return None;
+    }
+    if context.timer_indicator_shown {
+        return None;
+    }
+    if context.player_seat != 0 {
+        return None;
+    }
+    if context.car_speed > 20.0 {
+        return None;
+    }
+    if context.taxi_point_count < 1 {
+        return None;
+    }
+    if context.police_active && context.police_angry_at_player > 0 {
+        return None;
+    }
+    if context.car_seat_occupied.iter().skip(1).any(|&occ| occ) {
+        return None;
+    }
+
+    let mut waving_count = 0usize;
+    for index in (0..elements.len()).rev() {
+        if elements[index].waving {
+            waving_count += 1;
+        }
+    }
+    if waving_count > 1 {
+        *taxi_timer = taxi_timer.wrapping_add(4000);
+        return None;
+    }
+
+    let mut found: Option<usize> = None;
+    for index in (0..elements.len()).rev() {
+        let e = &elements[index];
+        let kind = e.model_type[2];
+        if !is_police_kind(kind)
+            && kind != TRAFFIC_KIND_MAFIOSO
+            && e.active
+            && !e.dead
+            && !e.fleeing
+            && e.has_generator
+            && e.car.is_none()
+            && !e.waving
+            && e.anim == TRAFFIC_ANIM_WALK1
+            && e.alpha >= 1.0
+            && e.on_sidewalk
+        {
+            let d = vec3_sub(e.frame_world_pos, context.car_world_pos);
+            let dist = vec3_square(d);
+            if dist > 400.0
+                && dist < 8100.0
+                && vec3_angle_to(context.car_world_dir, d) < core::f32::consts::PI / 5.0
+            {
+                found = Some(index);
+                break;
+            }
+        }
+    }
+
+    let found_index = found?;
+    elements[found_index].waving = true;
+    *taxi_timer = taxi_timer.wrapping_add(4000);
+    let anim_name = match backend.rnd(3) {
+        0 => TRAFFIC_WAVE_ANIM_NAMES[0],
+        1 => TRAFFIC_WAVE_ANIM_NAMES[1],
+        _ => TRAFFIC_WAVE_ANIM_NAMES[2],
+    };
+    let anim_applied = backend.apply_wave_animation(
+        found_index,
+        anim_name,
+        0.9,
+        0.0,
+        false,
+        TRAFFIC_WAVE_ANIM_ID,
+    );
+    Some(TrafficTaxiPassengerSpawn {
+        element_index: found_index,
+        anim_name,
+        anim_applied,
     })
 }
 
-/// Original `C_traffic_generator::TryGoToAssHole` (mafia-re
-/// game/ai/C_person_traffic.cpp:163-236 at pin 113b5b6; `FUNCTION: GAME` VA
-/// 0x44f0e0, RVA 0x4f0e0): sends one free pedestrian to the nearest parked
-/// car. The parking, navigation, ground-collision and node owners stay
-/// outside this contract, so the boundary is explicit; the reached call is
-/// reported through [`TrafficTickOutcome::needs_try_go_to_ass_hole`].
-pub fn try_go_to_ass_hole() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: TRY_GO_TO_ASS_HOLE_ENTRY,
-    })
+/// Backend boundary for `C_traffic_generator::AddFreePerson`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1502-1507`).
+pub trait TrafficFreePersonBackend {
+    /// Allocates a freshly constructed `C_traffic_element` (`generator = NULL`,
+    /// `active = false`, `frame = NULL`, `machine = NULL`) and returns its slot.
+    fn allocate_element(&mut self) -> usize;
+    /// `C_traffic_element::SetModel(model)`.
+    fn set_model(&mut self, element: usize, model: TrafficModelId) -> bool;
+    /// `C_traffic_element::ActivateFree(both_nets, look_ahead)`.
+    fn activate_free(&mut self, element: usize, both_nets: bool, look_ahead: bool) -> bool;
 }
 
-/// Original `C_traffic_generator::GeneratePassengerForTaxi` (mafia-re
-/// game/ai/C_person_traffic.cpp:238-242 at pin 113b5b6; `STUB: GAME` VA
-/// 0x44f7d0, RVA 0x4f7d0): the original only logs. The taxi-passenger-spawn
-/// owner stays outside this contract, so the boundary is explicit; the
-/// reached call is reported through
-/// [`TrafficTickOutcome::needs_taxi_passenger`].
-pub fn generate_passenger_for_taxi() -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: GENERATE_PASSENGER_FOR_TAXI_ENTRY,
-    })
+/// Outcome of [`add_free_person`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficFreePersonOutcome {
+    pub element: usize,
+    pub model_bound: bool,
+    pub activated: bool,
 }
 
-/// Original `C_traffic_generator::AddFreePerson` (mafia-re
-/// game/ai/C_person_traffic.cpp:322-326 at pin 113b5b6; `STUB: GAME` VA
-/// 0x450f00, RVA 0x50f00; a script command's): gives a pedestrian of that
-/// model, or the actor, to the generators. The original only logs; the model
-/// and pedestrian owners stay outside this contract, so the boundary is
-/// explicit. Identities are opaque and never dereferenced.
-pub fn add_free_person(
-    _model: u32,
-    _actor: u32,
-    _unknown: bool,
-) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: ADD_FREE_PERSON_ENTRY,
-    })
+/// `C_traffic_generator::AddFreePerson` (`Game.exe` VA `0x450f00`, RVA
+/// `0x50f00`, `mafia-re/game/ai/C_person_traffic.cpp:1502-1507`):
+/// allocates a free `C_traffic_element`, binds `model` via `SetModel`, and on
+/// success activates it via `ActivateFree(true, look_ahead)`. As documented in
+/// `C_person_traffic.h:635`, `actor` is accepted for call-site parity and never
+/// read.
+pub fn add_free_person<B: TrafficFreePersonBackend + ?Sized>(
+    model: TrafficModelId,
+    actor: Option<TrafficActorId>,
+    look_ahead: bool,
+    backend: &mut B,
+) -> TrafficFreePersonOutcome {
+    let _ = actor;
+    let element = backend.allocate_element();
+    let model_bound = backend.set_model(element, model);
+    let activated = if model_bound {
+        backend.activate_free(element, true, look_ahead)
+    } else {
+        false
+    };
+    TrafficFreePersonOutcome {
+        element,
+        model_bound,
+        activated,
+    }
 }
 
-/// Original `C_traffic_generator::VyfunOdTeMasiny` (mafia-re
-/// game/ai/C_person_traffic.cpp:482-485 at pin 113b5b6; `STUB: GAME` VA
-/// 0x4512a0, RVA 0x512a0; "blow off from that machine": the pedestrians
-/// walking to the car sent away): the original only logs. The pedestrian
-/// owner stays outside this contract, so the boundary is explicit.
-pub fn vyfun_od_te_masiny(_car: TrafficCarId) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: VYFUN_OD_TE_MASINY_ENTRY,
-    })
+/// Backend boundary for `C_traffic_generator::VyfunOdTeMasiny`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1569-1595`).
+pub trait TrafficCarDismissBackend {
+    fn set_new_node(&mut self, element_index: usize);
+}
+
+/// `C_traffic_generator::VyfunOdTeMasiny` (`Game.exe` VA `0x4512a0`, RVA
+/// `0x512a0`, `mafia-re/game/ai/C_person_traffic.cpp:1569-1595`):
+/// dismisses every active, living pedestrian walking toward `car` (reverse
+/// scan), rewriting its remaining waypoint count (`0 => way[0]=way[2], num=2`;
+/// `1 => way[0]=way[2], num=1`; `_ => num=0`), clearing `car`, and calling
+/// `SetNewNode`. Returns dismissed element indices in reverse scan order.
+pub fn vyfun_od_te_masiny<B: TrafficCarDismissBackend + ?Sized>(
+    car: Option<TrafficCarId>,
+    elements: &mut [TrafficPedestrian],
+    backend: &mut B,
+) -> Vec<usize> {
+    let Some(car) = car else {
+        return Vec::new();
+    };
+    let mut dismissed = Vec::new();
+    for index in (0..elements.len()).rev() {
+        let e = &mut elements[index];
+        if e.active && !e.dead && e.car == Some(car) {
+            match e.num_way {
+                0 => {
+                    e.way[0] = e.way[2];
+                    e.num_way = 2;
+                }
+                1 => {
+                    e.way[0] = e.way[2];
+                    e.num_way = 1;
+                }
+                _ => {
+                    e.num_way = 0;
+                }
+            }
+            e.car = None;
+            backend.set_new_node(index);
+            dismissed.push(index);
+        }
+    }
+    dismissed
 }
 
 /// `C_traffic_generator::Explosion` entry, GAME RVA 0x50450 (VA 0x450450;
-/// mafia-re game/ai/C_person_traffic.cpp:311-315 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): hits the
-/// pedestrians in range of an explosion at `pos`.
+/// `mafia-re/game/ai/C_person_traffic.cpp:1293-1331`): hits the pedestrians in
+/// range of an explosion at `pos`.
 pub const EXPLOSION_ENTRY: u32 = 0x450450;
 /// `C_traffic_generator::NewPanic` entry, GAME RVA 0x509d0 (VA 0x4509d0;
-/// mafia-re game/ai/C_person_traffic.cpp:328-332 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): panics the
-/// pedestrians at a shot or an explosion at `pos`.
+/// `mafia-re/game/ai/C_person_traffic.cpp:1420-1429`): panics the pedestrians
+/// at a shot or an explosion at `pos`.
 pub const NEW_PANIC_ENTRY: u32 = 0x4509d0;
 /// `C_traffic_generator::PlayerPromluvilNaTehoChuja` entry, GAME RVA 0x4e870
-/// (VA 0x44e870; mafia-re game/ai/C_person_traffic.cpp:500-502 at pin fe7e746;
-/// `STUB: GAME` code in Game.exe, not a data offset and not another binary):
-/// the player talks to the pedestrian of `frame` (opaque identity, never
-/// dereferenced).
+/// (VA 0x44e870; `mafia-re/game/ai/C_person_traffic.cpp:670-675`): the player
+/// talks to the pedestrian of `frame`.
 pub const PLAYER_PROMLUVIL_NA_TEHO_CHUJA_ENTRY: u32 = 0x44e870;
 /// `C_traffic_element::ActivateFree` entry, GAME RVA 0x56fa0 (VA 0x456fa0;
 /// mafia-re game/ai/C_person_traffic.cpp:488-492 at pin fe7e746; `STUB: GAME`
@@ -987,40 +1560,158 @@ pub const END_MAVANI_NA_TAXI_ENTRY: u32 = 0x452ca0;
 /// pedestrian out of the game.
 pub const DEACTIVATE_TRAFFIC_ELEMENT_ENTRY: u32 = 0x4587c0;
 
-/// Original `C_traffic_generator::Explosion` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:311-315 at pin fe7e746; `STUB: GAME` VA
-/// 0x450450, RVA 0x50450): the original only logs. The pedestrian,
-/// collision and scene owners stay outside this contract, so the boundary is
-/// explicit. Positions are staged `[f32; 3]` triples, never native pointers.
-pub fn traffic_explosion(
-    _pos: [f32; 3],
-    _range: f32,
-    _power: f32,
-) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: EXPLOSION_ENTRY,
-    })
+/// Backend boundary for `C_traffic_generator::Explosion`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1293-1331`).
+pub trait TrafficExplosionBackend {
+    /// `gifCollision.TestLineHStatic(origin, delta, ...)`: returns `true` when
+    /// static world geometry obstructs the ray.
+    fn test_line_h_static(&mut self, origin: [f32; 3], delta: [f32; 3]) -> bool;
+    /// `C_traffic_element::Hit(type, dir, part, act, damage)`.
+    fn hit_element(
+        &mut self,
+        element_index: usize,
+        hit_type: i32,
+        hit_dir: [f32; 3],
+        part: u32,
+        attacker: Option<TrafficActorId>,
+        damage: f32,
+    );
 }
 
-/// Original `C_traffic_generator::NewPanic` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:328-332 at pin fe7e746; `STUB: GAME` VA
-/// 0x4509d0, RVA 0x509d0): the original only logs. The pedestrian owner
-/// stays outside this contract, so the boundary is explicit.
-pub fn traffic_new_panic(_pos: [f32; 3]) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: NEW_PANIC_ENTRY,
-    })
+/// Recorded pedestrian hit produced by [`traffic_explosion`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficExplosionHit {
+    pub element_index: usize,
+    pub direction: [f32; 3],
+    pub damage: f32,
 }
 
-/// Original `C_traffic_generator::PlayerPromluvilNaTehoChuja` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:500-502 at pin fe7e746; `STUB: GAME` VA
-/// 0x44e870, RVA 0x4e870; "the player spoke to that dude"): the original only
-/// logs. The frame/human owners stay outside this contract, so the boundary
-/// is explicit. The frame identity is opaque and never dereferenced.
-pub fn player_promluvil_na_teho_chuja(_frame: u32) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: PLAYER_PROMLUVIL_NA_TEHO_CHUJA_ENTRY,
-    })
+/// `C_traffic_generator::Explosion` (`Game.exe` VA `0x450450`, RVA `0x50450`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:1293-1331`):
+/// when `all_visible` is true, scans active pedestrians in reverse within
+/// `range`, verifies line-of-sight against static geometry (falling back to
+/// child frame world positions if the root ray is obstructed), and hits each
+/// visible pedestrian with `HIT_EXPLOSION`, normalized direction,
+/// `HIT_PART_BODY`, and linear falloff `max(0, 1 - dist / range) * power`.
+pub fn traffic_explosion<B: TrafficExplosionBackend + ?Sized>(
+    all_visible: bool,
+    pos: [f32; 3],
+    range: f32,
+    power: f32,
+    elements: &[TrafficPedestrian],
+    backend: &mut B,
+) -> Vec<TrafficExplosionHit> {
+    if !all_visible {
+        return Vec::new();
+    }
+    let range_sq = range * range;
+    let mut hits = Vec::new();
+    for index in (0..elements.len()).rev() {
+        let e = &elements[index];
+        if !e.active {
+            continue;
+        }
+        let dir = vec3_sub(e.pos, pos);
+        if vec3_square(dir) > range_sq {
+            continue;
+        }
+        if backend.test_line_h_static(pos, dir) {
+            let mut visible = false;
+            for &wp in &e.child_world_positions {
+                let to_part = vec3_sub(wp, pos);
+                if !backend.test_line_h_static(pos, to_part) {
+                    visible = true;
+                    break;
+                }
+            }
+            if !visible {
+                continue;
+            }
+        }
+        let mut k = 1.0 - vec3_magnitude(dir) / range;
+        if k < 0.0 {
+            k = 0.0;
+        }
+        let norm_dir = vec3_normalize(dir);
+        let damage = k * power;
+        backend.hit_element(
+            index,
+            TRAFFIC_HIT_EXPLOSION,
+            norm_dir,
+            TRAFFIC_HIT_PART_BODY,
+            None,
+            damage,
+        );
+        hits.push(TrafficExplosionHit {
+            element_index: index,
+            direction: norm_dir,
+            damage,
+        });
+    }
+    hits
+}
+
+/// Backend boundary for `C_traffic_generator::NewPanic`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:1420-1429`).
+pub trait TrafficPanicBackend {
+    fn end_mavani_na_taxi(&mut self, element_index: usize);
+    fn set_panic(&mut self, element_index: usize);
+}
+
+/// Outcome of [`traffic_new_panic`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrafficPanicOutcome {
+    pub last_panic: [f32; 3],
+    pub ended_waving_count: usize,
+    pub panicked_indices: Vec<usize>,
+}
+
+/// `C_traffic_generator::NewPanic(S_vector &pos)` (`Game.exe` VA `0x4509d0`,
+/// RVA `0x509d0`, `mafia-re/game/ai/C_person_traffic.cpp:1420-1429`):
+/// stores `last_panic = pos`, then reverse-scans every pedestrian, invoking
+/// `EndMavaniNaTaxi` unconditionally on every slot and `SetPanic` on every
+/// active, living slot.
+pub fn traffic_new_panic<B: TrafficPanicBackend + ?Sized>(
+    last_panic: &mut [f32; 3],
+    pos: [f32; 3],
+    elements: &mut [TrafficPedestrian],
+    backend: &mut B,
+) -> TrafficPanicOutcome {
+    *last_panic = pos;
+    let mut panicked_indices = Vec::new();
+    for index in (0..elements.len()).rev() {
+        elements[index].waving = false;
+        backend.end_mavani_na_taxi(index);
+        if elements[index].active && !elements[index].dead {
+            backend.set_panic(index);
+            panicked_indices.push(index);
+        }
+    }
+    TrafficPanicOutcome {
+        last_panic: pos,
+        ended_waving_count: elements.len(),
+        panicked_indices,
+    }
+}
+
+/// Backend boundary for `C_traffic_generator::PlayerPromluvilNaTehoChuja`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:670-675`).
+pub trait TrafficTalkBackend {
+    fn player_na_mne_mluvi(&mut self, element_index: usize);
+}
+
+/// `C_traffic_generator::PlayerPromluvilNaTehoChuja` (`Game.exe` VA
+/// `0x44e870`, RVA `0x4e870`, `mafia-re/game/ai/C_person_traffic.cpp:670-675`):
+/// looks up the pedestrian owning `frame` via reverse scan (`GetElemFromFrame`)
+/// and invokes `PlayerNaMneMluvi` on it. Returns `Some(index)` when matched.
+pub fn player_promluvil_na_teho_chuja<B: TrafficTalkBackend + ?Sized>(
+    frame: TrafficFrameId,
+    elements: &[TrafficPedestrian],
+    backend: &mut B,
+) -> Option<usize> {
+    let index = find_element_index_by_frame(elements, frame)?;
+    backend.player_na_mne_mluvi(index);
+    Some(index)
 }
 
 /// Original `C_traffic_element::ActivateFree` stub (mafia-re
@@ -1067,48 +1758,155 @@ pub fn deactivate_traffic_element() -> Result<(), TrafficGeneratorError> {
     })
 }
 
-/// `C_don_ocas::Hit` entry, GAME RVA 0x4ccf0 (VA 0x44ccf0; mafia-re
-/// game/ai/C_person_traffic.cpp:473-479 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): forwards to
-/// `C_actor::Hit`.
+/// `C_don_ocas::Hit` entry, GAME RVA 0x4ccf0 (VA 0x44ccf0;
+/// `mafia-re/game/ai/C_person_traffic.cpp:222-262`): dispatches pedestrian
+/// melee strokes (with stealth bat/knife backstab kill) and shot-skeleton hits.
 pub const DON_OCAS_HIT_ENTRY: u32 = 0x44ccf0;
 /// `C_don_ocas::GetBoundPoints2D` entry, GAME RVA 0x4d1c0 (VA 0x44d1c0;
-/// mafia-re game/ai/C_person_traffic.cpp:481-486 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): forwards to
-/// `C_actor::GetBoundPoints2D`.
+/// `mafia-re/game/ai/C_person_traffic.cpp:266-274`): appends the four diamond
+/// bounding points `±0.7` around the frame's world `(x, z)`.
 pub const DON_OCAS_GET_BOUND_POINTS_2D_ENTRY: u32 = 0x44d1c0;
 
-/// Original `C_don_ocas::Hit` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:473-479 at pin fe7e746; `STUB: GAME` VA
-/// 0x44ccf0, RVA 0x4ccf0): the original only logs and the `C_actor` base
-/// owner stays outside this contract, so the boundary is explicit. Positions
-/// are staged `[f32; 3]` triples and actor/frame identities are opaque `u32`
-/// values, never dereferenced.
-pub fn don_ocas_hit(
-    _kind: i32,
-    _v1: [f32; 3],
-    _v2: [f32; 3],
-    _v3: [f32; 3],
-    _power: f32,
-    _actor: u32,
-    _unknown: u32,
-    _frame: u32,
-) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: DON_OCAS_HIT_ENTRY,
-    })
+/// Attacker snapshot inspected by `C_don_ocas::Hit` on `HIT_STROKE`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:231-244`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DonOcasAttackerView {
+    pub actor_id: TrafficActorId,
+    pub actor_type: u32,
+    pub strike_index: i32,
+    pub right_hand_item_id: u32,
+    pub world_pos: [f32; 3],
+    pub world_dir: [f32; 3],
 }
 
-/// Original `C_don_ocas::GetBoundPoints2D` stub (mafia-re
-/// game/ai/C_person_traffic.cpp:481-486 at pin fe7e746; `STUB: GAME` VA
-/// 0x44d1c0, RVA 0x4d1c0): the original only logs and the `C_actor` base
-/// owner stays outside this contract, so the boundary is explicit. The frame
-/// identity is opaque and never dereferenced; the output point list has no
-/// typed owner here.
-pub fn don_ocas_get_bound_points_2d(_frame: u32) -> Result<(), TrafficGeneratorError> {
-    Err(TrafficGeneratorError::Unsupported {
-        entry: DON_OCAS_GET_BOUND_POINTS_2D_ENTRY,
-    })
+/// Call parameters for `C_don_ocas::Hit`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:222-262`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DonOcasHitParams {
+    pub hit_type: i32,
+    pub v1: [f32; 3],
+    pub v2: [f32; 3],
+    pub v3: [f32; 3],
+    pub damage: f32,
+    pub attacker: Option<DonOcasAttackerView>,
+    pub flags: u32,
+    pub frame: TrafficFrameId,
+    /// `act_mission->GetOptions().particles` (`OPTION_LOW=0`, `OPTION_MEDIUM=1`,
+    /// `OPTION_HIGH=2`).
+    pub particles_option: u32,
+}
+
+/// Backend boundary for `C_don_ocas::Hit`
+/// (`mafia-re/game/ai/C_person_traffic.cpp:222-262`).
+pub trait DonOcasHitBackend {
+    fn end_mavani_na_taxi(&mut self, element_index: usize);
+    fn hit_element(
+        &mut self,
+        element_index: usize,
+        hit_type: i32,
+        hit_dir: [f32; 3],
+        part: u32,
+        attacker: Option<TrafficActorId>,
+        damage: f32,
+    );
+    fn create_particle(&mut self, particle_id: u32, pos: [f32; 3], normal: [f32; 3], flags: u32);
+    fn police_assault_reported(&mut self, attacker: Option<TrafficActorId>);
+    /// `C_ShotSkeleton::Init(frame); skeleton.TestCollision(origin, dir, max_dist)`:
+    /// returns hit body part (`HIT_PART_*`), or `0` on miss.
+    fn test_shot_skeleton(
+        &mut self,
+        frame: TrafficFrameId,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+    ) -> u32;
+}
+
+/// `C_don_ocas::Hit` (`Game.exe` VA `0x44ccf0`, RVA `0x4ccf0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:222-262`):
+/// resolves the pedestrian for `params.frame`, cancels any taxi waving, then:
+/// - for `HIT_STROKE`: checks the bat/knife behind-the-back stealth kill
+///   (`angle < PI * 0.4 && angle_to < PI * 0.3 => damage = energy + 1.0`),
+///   applies `HIT_STROKE` on `HIT_PART_BODY`, spawns `SHOTPARTICLE_BODY` when
+///   `particles_option >= OPTION_MEDIUM`, reports police assault if the
+///   pedestrian is a policeman, and returns `true`;
+/// - for all other hit types: runs `C_ShotSkeleton::TestCollision(v2, v1,
+///   FLT_MAX)` and forwards non-zero part hits to `e->Hit`, returning `true`
+///   only when a skeleton part was hit.
+pub fn don_ocas_hit<B: DonOcasHitBackend + ?Sized>(
+    params: &DonOcasHitParams,
+    elements: &mut [TrafficPedestrian],
+    backend: &mut B,
+) -> bool {
+    let _ = params.flags;
+    let Some(index) = find_element_index_by_frame(elements, params.frame) else {
+        return false;
+    };
+    elements[index].waving = false;
+    backend.end_mavani_na_taxi(index);
+    let attacker_id = params.attacker.map(|a| a.actor_id);
+
+    if params.hit_type == TRAFFIC_HIT_STROKE {
+        let mut damage = params.damage;
+        if let Some(att) = params.attacker {
+            let is_human_attacker =
+                att.actor_type == TRAFFIC_ACTOR_PLAYER || att.actor_type == TRAFFIC_ACTOR_ENTITY;
+            let is_stealth_weapon = att.right_hand_item_id == TRAFFIC_GAMEITEM_BASEBALL_BAT
+                || att.right_hand_item_id == TRAFFIC_GAMEITEM_KNIFE;
+            if is_human_attacker && att.strike_index == -1 && is_stealth_weapon {
+                let dir = elements[index].frame_world_dir;
+                let angle = vec3_angle_to(dir, att.world_dir);
+                let diff = vec3_sub(elements[index].frame_world_pos, att.world_pos);
+                let angle_to = vec3_angle_to(dir, diff);
+                if angle < core::f32::consts::PI * 0.4 && angle_to < core::f32::consts::PI * 0.3 {
+                    damage = elements[index].energy + 1.0;
+                }
+            }
+        }
+        backend.hit_element(
+            index,
+            TRAFFIC_HIT_STROKE,
+            params.v1,
+            TRAFFIC_HIT_PART_BODY,
+            attacker_id,
+            damage,
+        );
+        if params.particles_option >= TRAFFIC_OPTION_MEDIUM {
+            backend.create_particle(TRAFFIC_SHOTPARTICLE_BODY, params.v2, params.v3, 0);
+        }
+        if is_police_kind(elements[index].model_type[2]) {
+            backend.police_assault_reported(attacker_id);
+        }
+        return true;
+    }
+
+    let part = backend.test_shot_skeleton(params.frame, params.v2, params.v1, f32::MAX);
+    if part != 0 {
+        backend.hit_element(
+            index,
+            params.hit_type,
+            params.v1,
+            part,
+            attacker_id,
+            params.damage,
+        );
+        return true;
+    }
+    false
+}
+
+/// `C_don_ocas::GetBoundPoints2D` (`Game.exe` VA `0x44d1c0`, RVA `0x4d1c0`,
+/// `mafia-re/game/ai/C_person_traffic.cpp:266-274`):
+/// appends the four diamond bounding points `±0.7` around `frame_world_pos`'s
+/// horizontal `(x, z)` coordinates and returns `true`.
+pub fn don_ocas_get_bound_points_2d(points: &mut Vec<[f32; 2]>, frame_world_pos: [f32; 3]) -> bool {
+    let x = frame_world_pos[0];
+    let z = frame_world_pos[2];
+    points.push([x + DON_OCAS_BOUND_HALF_EXTENT, z]);
+    points.push([x - DON_OCAS_BOUND_HALF_EXTENT, z]);
+    points.push([x, z + DON_OCAS_BOUND_HALF_EXTENT]);
+    points.push([x, z - DON_OCAS_BOUND_HALF_EXTENT]);
+    true
 }
 
 /// `C_don_ocas` actor-kind marker, GAME RVA 0x44c640
@@ -1487,90 +2285,340 @@ mod tests {
     }
 
     #[test]
-    fn rva_4e890_player_ho_ma_vytaseneho_reports_unsupported() {
-        // C_traffic_generator::PlayerHoMaVytaseneho GAME VA 0x44e890 (RVA
-        // 0x4e890).
+    fn rva_4e890_player_ho_ma_vytaseneho_sets_look_at_within_radius() {
         assert_eq!(PLAYER_HO_MA_VYTASENEHO_ENTRY, 0x44e890);
-        assert_eq!(
-            player_ho_ma_vytaseneho(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44e890 })
+        let mut peds = [
+            TrafficPedestrian {
+                active: true,
+                frame: Some(10),
+                pos: [24.0, 0.0, 0.0],
+                ..TrafficPedestrian::default()
+            },
+            TrafficPedestrian {
+                active: true,
+                frame: Some(11),
+                pos: [25.0, 0.0, 0.0], // exact 625.0 boundary: excluded (< 625.0)
+                ..TrafficPedestrian::default()
+            },
+        ];
+        let matched = player_ho_ma_vytaseneho(
+            Some(TrafficPlayerWeaponView {
+                world_pos: [0.0, 0.0, 0.0],
+                neck_frame: Some(99),
+            }),
+            &mut peds,
         );
+        assert_eq!(matched, vec![0]);
+        assert_eq!(peds[0].look_at, Some(99));
+        assert_eq!(peds[1].look_at, None);
     }
 
     #[test]
-    fn rva_4f0e0_try_go_to_ass_hole_reports_unsupported() {
-        // C_traffic_generator::TryGoToAssHole GAME VA 0x44f0e0 (RVA 0x4f0e0).
+    fn rva_4f0e0_try_go_to_ass_hole_assigns_route_on_ground() {
         assert_eq!(TRY_GO_TO_ASS_HOLE_ENTRY, 0x44f0e0);
+        #[derive(Default)]
+        struct ParkingBackend {
+            set_nodes: Vec<usize>,
+        }
+        impl TrafficParkingBackend for ParkingBackend {
+            fn civil_mask_by_model(&mut self, _: &str) -> u32 {
+                0x1
+            }
+            fn player_civil_mask_by_model(&mut self, ped_model_basename: &str) -> u32 {
+                assert_eq!(ped_model_basename, "civ01.i3d");
+                0x1
+            }
+            fn get_placement_from_tck1(
+                &mut self,
+                _: TrafficCarId,
+                seat: i32,
+                flag: bool,
+            ) -> Option<TrafficCarPlacement> {
+                assert_eq!(seat, 0);
+                assert!(flag);
+                Some(TrafficCarPlacement {
+                    position: [10.0, 0.0, 0.0],
+                    direction: [0.0, 0.0, 1.0],
+                })
+            }
+            fn get_navigation_points(
+                &mut self,
+                _: TrafficCarId,
+                margin: f32,
+            ) -> TrafficCarNavPoints {
+                assert_eq!(margin, 0.5);
+                TrafficCarNavPoints {
+                    p1: [1.0, 0.0, 0.0],
+                    p2: [2.0, 0.0, 0.0],
+                    p3: [20.0, 0.0, 0.0],
+                    p4: [21.0, 0.0, 0.0],
+                }
+            }
+            fn test_line_v(&mut self, start: [f32; 3], delta: [f32; 3]) -> Option<[f32; 3]> {
+                assert_eq!(delta, [0.0, -3.0, 0.0]);
+                Some([start[0], 0.5, start[2]])
+            }
+            fn set_new_node(&mut self, element_index: usize) {
+                self.set_nodes.push(element_index);
+            }
+        }
+        let mut peds = [TrafficPedestrian {
+            active: true,
+            frame: Some(1),
+            frame_file_name: r"models\civ01.i3d".into(),
+            pos: [0.0, 0.0, 0.0],
+            frame_world_pos: [0.0, 0.0, 0.0],
+            dir: [1.0, 0.0, 0.0],
+            target: [15.0, 0.0, 0.0],
+            ..TrafficPedestrian::default()
+        }];
+        let cars = [TrafficParkedCarView {
+            car: 42,
+            model_name: "bolt_ace".into(),
+            frame_world_pos: [10.0, 0.0, 1.0],
+            frame_matrix: SMatrix::identity(),
+            time_parking_ms: 15_001,
+            is_being_stolen: false,
+        }];
+        let mut backend = ParkingBackend::default();
+        let assigned = try_go_to_ass_hole(true, &mut peds, &cars, &mut backend);
         assert_eq!(
-            try_go_to_ass_hole(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44f0e0 })
+            assigned,
+            Some(TrafficAssHoleAssignment {
+                element_index: 0,
+                car: 42
+            })
         );
+        assert_eq!(peds[0].car, Some(42));
+        assert_eq!(peds[0].num_way, 3);
+        assert!(!peds[0].detour);
+        assert_eq!(peds[0].way[0], [10.0, 0.51, 0.0]);
+        assert_eq!(peds[0].way[1], [1.0, 0.51, 0.0]);
+        assert_eq!(peds[0].way[2], [2.0, 0.51, 0.0]);
+        assert_eq!(backend.set_nodes, vec![0]);
     }
 
     #[test]
-    fn rva_4f7d0_generate_passenger_for_taxi_reports_unsupported() {
-        // C_traffic_generator::GeneratePassengerForTaxi GAME VA 0x44f7d0
-        // (RVA 0x4f7d0).
+    fn rva_4f7d0_generate_passenger_for_taxi_picks_sidewalk_waver() {
         assert_eq!(GENERATE_PASSENGER_FOR_TAXI_ENTRY, 0x44f7d0);
+        struct TaxiStub {
+            rolls: std::collections::VecDeque<u32>,
+        }
+        impl TrafficTaxiBackend for TaxiStub {
+            fn rnd(&mut self, _: u32) -> u32 {
+                self.rolls.pop_front().unwrap_or(0)
+            }
+            fn apply_wave_animation(
+                &mut self,
+                _: usize,
+                _: &'static str,
+                blend: f32,
+                start: f32,
+                looped: bool,
+                ext_id: u32,
+            ) -> bool {
+                assert_eq!(blend, 0.9);
+                assert_eq!(start, 0.0);
+                assert!(!looped);
+                assert_eq!(ext_id, TRAFFIC_WAVE_ANIM_ID);
+                true
+            }
+        }
+        let mut timer = -1;
+        let ctx = TrafficTaxiContext {
+            has_player: true,
+            player_car_type: Some(TRAFFIC_ACTOR_CAR),
+            timer_indicator_shown: false,
+            player_seat: 0,
+            car_speed: 10.0,
+            taxi_point_count: 1,
+            police_active: false,
+            police_angry_at_player: 0,
+            car_seat_occupied: vec![true, false],
+            car_world_pos: [0.0, 0.0, 0.0],
+            car_world_dir: [0.0, 0.0, 1.0],
+        };
+        let mut peds = [TrafficPedestrian {
+            active: true,
+            on_sidewalk: true,
+            frame_world_pos: [0.0, 0.0, 30.0],
+            ..TrafficPedestrian::default()
+        }];
+        let mut backend = TaxiStub {
+            rolls: [2, 1].into_iter().collect(),
+        };
+        let spawned = generate_passenger_for_taxi(&mut timer, &ctx, &mut peds, &mut backend);
         assert_eq!(
-            generate_passenger_for_taxi(),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44f7d0 })
+            spawned,
+            Some(TrafficTaxiPassengerSpawn {
+                element_index: 0,
+                anim_name: "Mavani02 HPT.i3d",
+                anim_applied: true,
+            })
         );
+        assert!(peds[0].waving);
+        assert_eq!(timer, 2 * 524 + 500 + 4000);
     }
 
     #[test]
-    fn rva_50f00_add_free_person_reports_unsupported() {
-        // C_traffic_generator::AddFreePerson GAME VA 0x450f00 (RVA 0x50f00).
+    fn rva_50f00_add_free_person_binds_and_activates() {
         assert_eq!(ADD_FREE_PERSON_ENTRY, 0x450f00);
+        #[derive(Default)]
+        struct FreeStub {
+            next: usize,
+            calls: Vec<(usize, bool, bool)>,
+        }
+        impl TrafficFreePersonBackend for FreeStub {
+            fn allocate_element(&mut self) -> usize {
+                let id = self.next;
+                self.next += 1;
+                id
+            }
+            fn set_model(&mut self, _: usize, model: TrafficModelId) -> bool {
+                model != 0
+            }
+            fn activate_free(&mut self, element: usize, both_nets: bool, look_ahead: bool) -> bool {
+                self.calls.push((element, both_nets, look_ahead));
+                true
+            }
+        }
+        let mut backend = FreeStub::default();
         assert_eq!(
-            add_free_person(1, 2, false),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x450f00 })
+            add_free_person(7, Some(2), true, &mut backend),
+            TrafficFreePersonOutcome {
+                element: 0,
+                model_bound: true,
+                activated: true,
+            }
         );
+        assert_eq!(backend.calls, vec![(0, true, true)]);
     }
 
     #[test]
-    fn rva_512a0_vyfun_od_te_masiny_reports_unsupported() {
-        // C_traffic_generator::VyfunOdTeMasiny GAME VA 0x4512a0 (RVA 0x512a0).
+    fn rva_512a0_vyfun_od_te_masiny_dismisses_car_walkers() {
         assert_eq!(VYFUN_OD_TE_MASINY_ENTRY, 0x4512a0);
+        #[derive(Default)]
+        struct DismissStub(Vec<usize>);
+        impl TrafficCarDismissBackend for DismissStub {
+            fn set_new_node(&mut self, element_index: usize) {
+                self.0.push(element_index);
+            }
+        }
+        let mut peds = [TrafficPedestrian {
+            active: true,
+            car: Some(7),
+            num_way: 0,
+            way: [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 4.0, 5.0]],
+            ..TrafficPedestrian::default()
+        }];
+        let mut backend = DismissStub::default();
         assert_eq!(
-            vyfun_od_te_masiny(7),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x4512a0 })
+            vyfun_od_te_masiny(Some(7), &mut peds, &mut backend),
+            vec![0]
         );
+        assert_eq!(peds[0].car, None);
+        assert_eq!(peds[0].way[0], [3.0, 4.0, 5.0]);
+        assert_eq!(peds[0].num_way, 2);
+        assert_eq!(backend.0, vec![0]);
     }
 
     #[test]
-    fn rva_50450_explosion_reports_unsupported() {
-        // C_traffic_generator::Explosion GAME RVA 0x50450 (VA 0x450450).
+    fn rva_50450_explosion_applies_falloff_hit() {
         assert_eq!(EXPLOSION_ENTRY, 0x450450);
+        #[derive(Default)]
+        struct ExpStub(Vec<(usize, i32, u32, f32)>);
+        impl TrafficExplosionBackend for ExpStub {
+            fn test_line_h_static(&mut self, _: [f32; 3], _: [f32; 3]) -> bool {
+                false
+            }
+            fn hit_element(
+                &mut self,
+                element_index: usize,
+                hit_type: i32,
+                _: [f32; 3],
+                part: u32,
+                attacker: Option<TrafficActorId>,
+                damage: f32,
+            ) {
+                assert_eq!(attacker, None);
+                self.0.push((element_index, hit_type, part, damage));
+            }
+        }
+        let peds = [TrafficPedestrian {
+            active: true,
+            pos: [5.0, 0.0, 0.0],
+            ..TrafficPedestrian::default()
+        }];
+        let mut backend = ExpStub::default();
+        let hits = traffic_explosion(true, [0.0, 0.0, 0.0], 10.0, 100.0, &peds, &mut backend);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].direction, [1.0, 0.0, 0.0]);
+        assert!((hits[0].damage - 50.0).abs() < 1e-5);
         assert_eq!(
-            traffic_explosion([0.0, 0.0, 0.0], 10.0, 5.0),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x450450 })
-        );
-        assert_eq!(
-            traffic_explosion([1.0, -2.0, 3.0], 0.0, 0.0),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x450450 })
+            backend.0,
+            vec![(0, TRAFFIC_HIT_EXPLOSION, TRAFFIC_HIT_PART_BODY, 50.0)]
         );
     }
 
     #[test]
-    fn rva_509d0_new_panic_reports_unsupported() {
-        // C_traffic_generator::NewPanic GAME RVA 0x509d0 (VA 0x4509d0).
+    fn rva_509d0_new_panic_stores_pos_and_panics_living_active() {
         assert_eq!(NEW_PANIC_ENTRY, 0x4509d0);
-        assert_eq!(
-            traffic_new_panic([4.0, 5.0, 6.0]),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x4509d0 })
-        );
+        #[derive(Default)]
+        struct PanicStub {
+            ended: Vec<usize>,
+            panicked: Vec<usize>,
+        }
+        impl TrafficPanicBackend for PanicStub {
+            fn end_mavani_na_taxi(&mut self, element_index: usize) {
+                self.ended.push(element_index);
+            }
+            fn set_panic(&mut self, element_index: usize) {
+                self.panicked.push(element_index);
+            }
+        }
+        let mut last_panic = [0.0; 3];
+        let mut peds = [
+            TrafficPedestrian {
+                active: true,
+                waving: true,
+                ..TrafficPedestrian::default()
+            },
+            TrafficPedestrian {
+                active: true,
+                dead: true,
+                waving: true,
+                ..TrafficPedestrian::default()
+            },
+        ];
+        let mut backend = PanicStub::default();
+        let outcome = traffic_new_panic(&mut last_panic, [4.0, 5.0, 6.0], &mut peds, &mut backend);
+        assert_eq!(last_panic, [4.0, 5.0, 6.0]);
+        assert_eq!(outcome.ended_waving_count, 2);
+        assert_eq!(outcome.panicked_indices, vec![0]);
+        assert_eq!(backend.ended, vec![1, 0]);
+        assert_eq!(backend.panicked, vec![0]);
     }
 
     #[test]
-    fn rva_4e870_player_promluvil_reports_unsupported() {
-        // C_traffic_generator::PlayerPromluvilNaTehoChuja GAME RVA 0x4e870
-        // (VA 0x44e870).
+    fn rva_4e870_player_promluvil_dispatches_to_matching_frame() {
         assert_eq!(PLAYER_PROMLUVIL_NA_TEHO_CHUJA_ENTRY, 0x44e870);
+        #[derive(Default)]
+        struct TalkStub(Vec<usize>);
+        impl TrafficTalkBackend for TalkStub {
+            fn player_na_mne_mluvi(&mut self, element_index: usize) {
+                self.0.push(element_index);
+            }
+        }
+        let peds = [TrafficPedestrian {
+            frame: Some(0x1234),
+            ..TrafficPedestrian::default()
+        }];
+        let mut backend = TalkStub::default();
         assert_eq!(
-            player_promluvil_na_teho_chuja(0x1234),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44e870 })
+            player_promluvil_na_teho_chuja(0x1234, &peds, &mut backend),
+            Some(0)
         );
+        assert_eq!(backend.0, vec![0]);
     }
 
     #[test]
@@ -1618,31 +2666,80 @@ mod tests {
     }
 
     #[test]
-    fn rva_4ccf0_don_ocas_hit_reports_unsupported() {
-        // C_don_ocas::Hit GAME RVA 0x4ccf0 (VA 0x44ccf0).
+    fn rva_4ccf0_don_ocas_hit_dispatches_stroke_and_skeleton() {
         assert_eq!(DON_OCAS_HIT_ENTRY, 0x44ccf0);
+        #[derive(Default)]
+        struct HitStub {
+            hits: Vec<(usize, i32, u32, f32)>,
+            particles: usize,
+            police_reports: usize,
+        }
+        impl DonOcasHitBackend for HitStub {
+            fn end_mavani_na_taxi(&mut self, _: usize) {}
+            fn hit_element(
+                &mut self,
+                element_index: usize,
+                hit_type: i32,
+                _: [f32; 3],
+                part: u32,
+                _: Option<TrafficActorId>,
+                damage: f32,
+            ) {
+                self.hits.push((element_index, hit_type, part, damage));
+            }
+            fn create_particle(&mut self, _: u32, _: [f32; 3], _: [f32; 3], _: u32) {
+                self.particles += 1;
+            }
+            fn police_assault_reported(&mut self, _: Option<TrafficActorId>) {
+                self.police_reports += 1;
+            }
+            fn test_shot_skeleton(
+                &mut self,
+                _: TrafficFrameId,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: f32,
+            ) -> u32 {
+                6
+            }
+        }
+        let mut peds = [TrafficPedestrian {
+            frame: Some(9),
+            waving: true,
+            energy: 75.0,
+            model_type: [0, 0, TRAFFIC_KIND_POLICE_B],
+            ..TrafficPedestrian::default()
+        }];
+        let mut backend = HitStub::default();
+        let params = DonOcasHitParams {
+            hit_type: TRAFFIC_HIT_STROKE,
+            v1: [0.0, 0.0, 1.0],
+            v2: [1.0, 0.0, 0.0],
+            v3: [0.0, 1.0, 0.0],
+            damage: 5.0,
+            attacker: None,
+            flags: 0,
+            frame: 9,
+            particles_option: TRAFFIC_OPTION_MEDIUM,
+        };
+        assert!(don_ocas_hit(&params, &mut peds, &mut backend));
+        assert!(!peds[0].waving);
         assert_eq!(
-            don_ocas_hit(
-                1,
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                5.0,
-                7,
-                0,
-                9
-            ),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44ccf0 })
+            backend.hits,
+            vec![(0, TRAFFIC_HIT_STROKE, TRAFFIC_HIT_PART_BODY, 5.0)]
         );
+        assert_eq!(backend.particles, 1);
+        assert_eq!(backend.police_reports, 1);
     }
 
     #[test]
-    fn rva_4d1c0_don_ocas_get_bound_points_reports_unsupported() {
-        // C_don_ocas::GetBoundPoints2D GAME RVA 0x4d1c0 (VA 0x44d1c0).
+    fn rva_4d1c0_don_ocas_get_bound_points_appends_diamond() {
         assert_eq!(DON_OCAS_GET_BOUND_POINTS_2D_ENTRY, 0x44d1c0);
+        let mut pts = Vec::new();
+        assert!(don_ocas_get_bound_points_2d(&mut pts, [3.0, 99.0, -2.0]));
         assert_eq!(
-            don_ocas_get_bound_points_2d(3),
-            Err(TrafficGeneratorError::Unsupported { entry: 0x44d1c0 })
+            pts,
+            vec![[3.7, -2.0], [2.3, -2.0], [3.0, -1.3], [3.0, -2.7]]
         );
     }
 }

@@ -11,6 +11,8 @@
 //! [`RailwayState::load_payload`] implement that round-trip over caller-owned
 //! bytes.
 
+#![forbid(unsafe_code)]
+
 #[path = "railway_game_init.rs"]
 pub mod game_init;
 pub use game_init::{
@@ -19,6 +21,14 @@ pub use game_init::{
     RailMeshId, RailSeatRow, RailSeats, RailSemaphore, RailTimer, RailWindow, RailwayGlobalState,
     RailwayRuntimeState, ScheduleItem, SeatOccupant, SemaphoreAxis,
 };
+
+use crate::actor_world::ACTSTATE_NONE;
+use crate::frame_sound::SoundKey;
+use crate::frame_transform::FrameKey;
+use crate::game_collision::{DynamicCollisionKey, DynamicCollisionObject};
+use crate::native_transform::{vector_length, SMatrix};
+use crate::script_scheduler::ActorReferenceId;
+use crate::using_object::UsingObjects;
 
 /// Actual untouched allocation bytes after the inherited0x70-byte C_actor.
 /// Pointer words overwritten by construction are not promoted into owners.
@@ -289,169 +299,390 @@ pub fn railway_material_id(state: &RailwayState) -> u32 {
     state.material_word()
 }
 
-/// Explicit boundary for the still-unimplemented small railway setters and
-/// queries below. The entries name the original PC addresses (VA); the
-/// frame, sound, collision and switch owners stay outside this contract, so
-/// each reports the boundary instead of staging a value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RailwaySmallStubError {
-    Unsupported { entry: u32 },
-}
-
 /// `C_railway::Lock` entry, GAME RVA 0x97980 (VA 0x497980; mafia-re
-/// game/vehicles/C_railway.cpp:206-210 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): the native body only
-/// logs, so no RVA beyond this entry is claimed.
+/// `game/vehicles/C_railway.cpp:4688-4692`).
 pub const RAILWAY_LOCK_ENTRY: u32 = 0x497980;
 /// `C_railway::Unlock` entry, GAME RVA 0x97990 (VA 0x497990; mafia-re
-/// game/vehicles/C_railway.cpp:180-184 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): the native body only
-/// logs, so no RVA beyond this entry is claimed.
+/// `game/vehicles/C_railway.cpp:4695-4700`).
 pub const RAILWAY_UNLOCK_ENTRY: u32 = 0x497990;
 /// `C_railway::GetVagon` entry, GAME RVA 0x96e10 (VA 0x496e10; mafia-re
-/// game/vehicles/C_railway.cpp:199-204 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): the native body only
-/// logs and returns NULL, so no RVA beyond this entry is claimed.
+/// `game/vehicles/C_railway.cpp:4550-4558`).
 pub const RAILWAY_GET_VAGON_ENTRY: u32 = 0x496e10;
 /// `C_railway::GetEntry` entry, GAME RVA 0x95d30 (VA 0x495d30; mafia-re
-/// game/vehicles/C_railway.cpp:192-197 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): the native body only
-/// logs and returns false, so no RVA beyond this entry is claimed.
+/// `game/vehicles/C_railway.cpp:4165-4174`).
 pub const RAILWAY_GET_ENTRY_ENTRY: u32 = 0x495d30;
 /// `C_railway::SetRainDummy` entry, GAME RVA 0x989a0 (VA 0x4989a0; mafia-re
-/// game/vehicles/C_railway.cpp:186-190 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): sets the rain dummy.
+/// `game/vehicles/C_railway.cpp:4961-4980`).
 pub const RAILWAY_SET_RAIN_DUMMY_ENTRY: u32 = 0x4989a0;
 /// `C_railway::AddOuterEntries` entry, GAME RVA 0x95100 (VA 0x495100; mafia-re
-/// game/vehicles/C_railway.cpp:156-160 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): registers the outer
-/// entries.
+/// `game/vehicles/C_railway.cpp:4015-4020`).
 pub const RAILWAY_ADD_OUTER_ENTRIES_ENTRY: u32 = 0x495100;
 /// `C_railway::AddInnerEntries` entry, GAME RVA 0x95160 (VA 0x495160; mafia-re
-/// game/vehicles/C_railway.cpp:162-166 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): registers the inner
-/// entries.
+/// `game/vehicles/C_railway.cpp:4023-4028`).
 pub const RAILWAY_ADD_INNER_ENTRIES_ENTRY: u32 = 0x495160;
 /// `C_railway::RemoveOuterEntries` entry, GAME RVA 0x951c0 (VA 0x4951c0;
-/// mafia-re game/vehicles/C_railway.cpp:168-172 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): unregisters
-/// the outer entries.
+/// mafia-re `game/vehicles/C_railway.cpp:4031-4036`).
 pub const RAILWAY_REMOVE_OUTER_ENTRIES_ENTRY: u32 = 0x4951c0;
 /// `C_railway::RemoveInnerEntries` entry, GAME RVA 0x95220 (VA 0x495220;
-/// mafia-re game/vehicles/C_railway.cpp:174-178 at pin fe7e746; `STUB: GAME`
-/// code in Game.exe, not a data offset and not another binary): unregisters
-/// the inner entries.
+/// mafia-re `game/vehicles/C_railway.cpp:4039-4044`).
 pub const RAILWAY_REMOVE_INNER_ENTRIES_ENTRY: u32 = 0x495220;
 /// `C_railway::ChangeState` entry, GAME RVA 0x98060 (VA 0x498060; mafia-re
-/// game/vehicles/C_railway.cpp:124-129 at pin fe7e746; `STUB: GAME` code in
-/// Game.exe, not a data offset and not another binary): delegates to the base
-/// `C_actor::ChangeState`.
+/// `game/vehicles/C_railway.cpp:4779-4814`).
 pub const RAILWAY_CHANGE_STATE_ENTRY: u32 = 0x498060;
 
+/// Actor type discriminants tested by `C_railway::GetEntry` (`C_actor.h:19,20,46`).
+pub const RAILWAY_ACTOR_PLAYER: u32 = 2;
+pub const RAILWAY_ACTOR_HUMAN: u32 = 3;
+pub const RAILWAY_ACTOR_ENTITY: u32 = 0x1b;
+
+/// Actor snapshot passed to [`railway_get_entry`] (`C_railway::GetEntry`
+/// `0x495d30`, `GetInnerEntry` `0x495ab0`, `GetOuterEntry` `0x495280`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RailwayEntryActor {
+    /// `act->GetType()` (`ACTOR_PLAYER` = 2, `ACTOR_HUMAN` = 3, `ACTOR_ENTITY` = 0x1b).
+    pub actor_type: u32,
+    /// `((C_human *)act)->GetCar() != NULL`: true when the human is aboard a vehicle.
+    pub in_car: bool,
+    /// `act->frame->GetPos()` / `act->GetPos()`.
+    pub pos: [f32; 3],
+    /// `act->GetFrame()->GetWorldPos()`.
+    pub world_pos: [f32; 3],
+    /// `act->GetDir()`.
+    pub dir: [f32; 3],
+    /// `((C_human *)act)->wagon` (0 for main vehicle, 1..=num_wagons for wagons).
+    pub wagon: u32,
+}
+
+/// Resolved boarding/exiting entry returned by [`railway_get_entry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RailwayEntryResult {
+    /// Entry stand point (local for inner entry, world for outer entry).
+    pub pos: [f32; 3],
+    /// Normalized direction (out of vehicle for inner entry, into vehicle for outer entry).
+    pub dir: [f32; 3],
+    /// Wagon index (0 for the vehicle itself, 1..=num_wagons for wagons).
+    pub wagon: u32,
+}
+
+/// Backend hooks for [`railway_change_state`] (`C_railway::ChangeState` `0x498060`,
+/// `mafia-re/game/vehicles/C_railway.cpp:4779-4814`).
+pub trait RailwayChangeStateBackend {
+    type Error;
+    /// Equivalent of `sound->LinkTo(NULL, 0); sound->SetOn(false); sound->Release();`.
+    fn release_sound(&mut self, sound: SoundKey) -> Result<(), Self::Error>;
+    /// Equivalent of `extra_sound->LinkTo(NULL, 0); extra_sound->SetOn(false); extra_sound->Release();`.
+    fn release_extra_sound(&mut self, frame: FrameKey) -> Result<(), Self::Error>;
+    /// Equivalent of `mafiaIndicators.RadarRemoveObject(&colls[idx])`.
+    fn radar_remove_object(&mut self, key: DynamicCollisionKey) -> Result<(), Self::Error>;
+    /// Equivalent of `gifCollision.DynErase(&colls[idx])`.
+    fn dyn_erase(&mut self, coll: &mut DynamicCollisionObject) -> Result<(), Self::Error>;
+    /// Equivalent of `frame->SetOn(on)`.
+    fn set_frame_on(&mut self, frame: FrameKey, on: bool) -> Result<(), Self::Error>;
+}
+
+/// Backend hooks for [`railway_set_rain_dummy`] (`C_railway::SetRainDummy`
+/// `0x4989a0`, `mafia-re/game/vehicles/C_railway.cpp:4961-4980`).
+pub trait RailwayRainDummyBackend {
+    type Error;
+    /// Equivalent of `act_mission->GetScene()->GetWeatherSystemParam(WS_PARAM_ON) != 0`.
+    fn weather_system_on(&self) -> bool;
+    /// Equivalent of `frm->GetHRBoundVolume(bvol)` returning `bvol.bbox`.
+    fn get_hr_bound_box(&mut self, frame: FrameKey) -> Result<[[f32; 3]; 2], Self::Error>;
+    /// Equivalent of `rain_dummy->SetBBox(bbox)`.
+    fn set_dummy_bbox(&mut self, dummy: FrameKey, bbox: [[f32; 3]; 2]) -> Result<(), Self::Error>;
+    /// Equivalent of `rain_dummy->LinkTo(parent, flags)`.
+    fn link_frame(
+        &mut self,
+        child: FrameKey,
+        parent: Option<FrameKey>,
+        flags: u32,
+    ) -> Result<(), Self::Error>;
+    /// Equivalent of `act_mission->GetScene()->WeatherSystemAddDummy(rain_dummy)`.
+    fn weather_add_dummy(&mut self, dummy: FrameKey) -> Result<(), Self::Error>;
+    /// Equivalent of `act_mission->GetScene()->WeatherSystemDelDummy(rain_dummy)`.
+    fn weather_del_dummy(&mut self, dummy: FrameKey) -> Result<(), Self::Error>;
+}
+
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec3_square(v: [f32; 3]) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = vector_length(v);
+    if len > 0.0 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Helper matching `C_railway::GetNearestVagon` (`0x492d60`,
+/// `mafia-re/game/vehicles/C_railway.cpp:3486-3502`): returns `0` for the main
+/// vehicle or `1..=num_wagons` for the wagon whose position is nearest to `point`.
+fn nearest_vagon(runtime: &RailwayRuntimeState, point: [f32; 3]) -> u32 {
+    let mut best = vec3_square(vec3_sub(runtime.pos, point));
+    let mut nearest = 0u32;
+    let num_wagons = runtime.num_wagons.max(0) as usize;
+    for (i, &wpos) in runtime.wagon_pos.iter().take(num_wagons).enumerate() {
+        let dist = vec3_square(vec3_sub(wpos, point));
+        if dist < best {
+            best = dist;
+            nearest = (i + 1) as u32;
+        }
+    }
+    nearest
+}
+
 /// Original `C_railway::Lock`, GAME RVA 0x97980 (VA 0x497980; mafia-re
-/// game/vehicles/C_railway.cpp:206-210 at pin fe7e746): the original only
-/// logs (STUB: GAME in Game.exe). No lock owner exists here, so the
-/// boundary is explicit.
-pub fn railway_lock() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_LOCK_ENTRY,
-    })
+/// `game/vehicles/C_railway.cpp:4688-4692`): increments `lock_count` for a
+/// passenger boarding or leaving the rail vehicle.
+pub fn railway_lock(runtime: &mut RailwayRuntimeState) {
+    runtime.lock();
 }
 
 /// Original `C_railway::Unlock`, GAME RVA 0x97990 (VA 0x497990; mafia-re
-/// game/vehicles/C_railway.cpp:180-184 at pin fe7e746): the original only
-/// logs (STUB: GAME in Game.exe). No lock owner exists here, so the
-/// boundary is explicit.
-pub fn railway_unlock() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_UNLOCK_ENTRY,
+/// `game/vehicles/C_railway.cpp:4695-4700`): decrements `lock_count` down to 0
+/// when a passenger finishes boarding/leaving or dies in transit.
+pub fn railway_unlock(runtime: &mut RailwayRuntimeState) {
+    runtime.unlock();
+}
+
+/// Original `C_railway::GetVagon`, GAME RVA 0x96e10 (VA 0x496e10; mafia-re
+/// `game/vehicles/C_railway.cpp:4550-4558`): returns the main vehicle's frame
+/// when `wagon == 0`, `None` when `wagon > num_wagons`, or `wagon_frames[wagon - 1]`.
+pub fn railway_get_vagon(
+    runtime: &RailwayRuntimeState,
+    main_frame: Option<FrameKey>,
+    wagon: u32,
+) -> Option<FrameKey> {
+    if wagon == 0 {
+        return main_frame;
+    }
+    if runtime.num_wagons < 0 || wagon > runtime.num_wagons as u32 {
+        return None;
+    }
+    runtime
+        .wagon_frames
+        .get((wagon - 1) as usize)
+        .copied()
+        .flatten()
+}
+
+/// Original `C_railway::GetEntry`, GAME RVA 0x95d30 (VA 0x495d30; mafia-re
+/// `game/vehicles/C_railway.cpp:4165-4174`): selects the nearest inner entry
+/// (`GetInnerEntry`, `0x495ab0`) when `actor` is `ACTOR_PLAYER`, `ACTOR_HUMAN`,
+/// or `ACTOR_ENTITY` and currently aboard a vehicle (`in_car`); otherwise selects
+/// the nearest outer entry (`GetOuterEntry`, `0x495280`) on the nearest wagon.
+pub fn railway_get_entry(
+    runtime: &RailwayRuntimeState,
+    actor: &RailwayEntryActor,
+    main_frame_matrix: &SMatrix,
+    wagon_frame_matrices: &[SMatrix],
+) -> Option<RailwayEntryResult> {
+    let is_human_actor = matches!(
+        actor.actor_type,
+        RAILWAY_ACTOR_PLAYER | RAILWAY_ACTOR_HUMAN | RAILWAY_ACTOR_ENTITY
+    );
+    if is_human_actor && actor.in_car {
+        // C_railway::GetInnerEntry (0x495ab0, C_railway.cpp:4139-4162).
+        let mut best: Option<usize> = None;
+        let mut best_dist = 1000.0_f32;
+        let mut out_pos = [0.0_f32; 3];
+        let p = vec3_add(actor.pos, actor.dir);
+        for (i, entry) in runtime.entries.entries.iter().enumerate() {
+            let dist = vec3_square(vec3_sub(entry.inner_pos, p));
+            if dist < best_dist {
+                best_dist = dist;
+                out_pos = entry.inner_pos;
+                best = Some(i);
+            }
+        }
+        let best_idx = best?;
+        let best_entry = runtime.entries.entries[best_idx];
+        let dir = vec3_normalize(vec3_sub(best_entry.outer_pos, best_entry.inner_pos));
+        return Some(RailwayEntryResult {
+            pos: out_pos,
+            dir,
+            wagon: actor.wagon,
+        });
+    }
+
+    // C_railway::GetOuterEntry (0x495280, C_railway.cpp:4048-4102).
+    let wagon = nearest_vagon(runtime, actor.pos);
+    if runtime.num_wagons < 0
+        || wagon > runtime.num_wagons as u32
+        || runtime.entries.entries.is_empty()
+    {
+        return None;
+    }
+    let matrix = if wagon != 0 {
+        wagon_frame_matrices.get((wagon - 1) as usize)?
+    } else {
+        main_frame_matrix
+    };
+
+    let mut best: Option<usize> = None;
+    let mut best_dist = 1000.0_f32;
+    let mut out_pos = [0.0_f32; 3];
+    for (i, entry) in runtime.entries.entries.iter().enumerate() {
+        let p = matrix.transform_point(entry.outer_pos);
+        let d = vec3_sub(p, actor.world_pos);
+        // Preserve C++ summation order: wagon branch sums y*y + x*x + z*z, main sums x*x + y*y + z*z.
+        let dist = if wagon != 0 {
+            d[1] * d[1] + d[0] * d[0] + d[2] * d[2]
+        } else {
+            vec3_square(d)
+        };
+        if dist < best_dist {
+            best_dist = dist;
+            out_pos = p;
+            best = Some(i);
+        }
+    }
+    let best_idx = best?;
+    let inner_world = matrix.transform_point(runtime.entries.entries[best_idx].inner_pos);
+    let dir = vec3_normalize(vec3_sub(inner_world, out_pos));
+    Some(RailwayEntryResult {
+        pos: out_pos,
+        dir,
+        wagon,
     })
 }
 
-/// Original `C_railway::GetVagon` stub (mafia-re
-/// game/vehicles/C_railway.cpp:199-204 at pin fe7e746; `STUB: GAME` VA
-/// 0x496e10, RVA 0x96e10): the original only logs and returns NULL. The
-/// wagon-frame owner stays outside this contract, so the boundary is
-/// explicit; the native frame answer is an opaque identity that is never
-/// dereferenced.
-pub fn railway_get_vagon(_wagon: u32) -> Result<u32, RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_GET_VAGON_ENTRY,
-    })
+/// Original `C_railway::SetRainDummy`, GAME RVA 0x989a0 (VA 0x4989a0; mafia-re
+/// `game/vehicles/C_railway.cpp:4961-4980`): when `inside` is true and the scene
+/// weather system is on, copies `frame`'s hierarchical bounding box onto
+/// `globals.rain_dummy`, links it to `frame` with flags `0`, and registers it
+/// with the weather system; when `inside` is false, unlinks `rain_dummy` and
+/// removes it from the weather system. Returns whether an action was applied.
+pub fn railway_set_rain_dummy<B: RailwayRainDummyBackend>(
+    globals: &RailwayGlobalState,
+    inside: bool,
+    frame: Option<FrameKey>,
+    backend: &mut B,
+) -> Result<bool, B::Error> {
+    let Some(dummy) = globals.rain_dummy else {
+        return Ok(false);
+    };
+    if inside {
+        if backend.weather_system_on() {
+            if let Some(frm) = frame {
+                let bbox = backend.get_hr_bound_box(frm)?;
+                backend.set_dummy_bbox(dummy, bbox)?;
+                backend.link_frame(dummy, Some(frm), 0)?;
+                backend.weather_add_dummy(dummy)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    } else {
+        backend.link_frame(dummy, None, 0)?;
+        backend.weather_del_dummy(dummy)?;
+        Ok(true)
+    }
 }
 
-/// Original `C_railway::GetEntry` stub (mafia-re
-/// game/vehicles/C_railway.cpp:192-197 at pin fe7e746; `STUB: GAME` VA
-/// 0x495d30, RVA 0x95d30): the original only logs and returns false. The
-/// actor/frame/placement owners stay outside this contract, so the boundary
-/// is explicit; the native `bool` answer is preserved in the return type.
-/// The actor identity is opaque and never dereferenced.
-pub fn railway_get_entry(_actor: u32) -> Result<bool, RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_GET_ENTRY_ENTRY,
-    })
+/// Original `C_railway::AddOuterEntries`, GAME RVA 0x95100 (VA 0x495100;
+/// mafia-re `game/vehicles/C_railway.cpp:4015-4020`): registers all
+/// `(num_wagons + 1) * entries.num_entries` outer boarding using objects.
+pub fn railway_add_outer_entries(
+    runtime: &RailwayRuntimeState,
+    actor: ActorReferenceId,
+    using_objects: &mut UsingObjects,
+) {
+    runtime.add_outer_entries(actor, using_objects);
 }
 
-/// Original `C_railway::SetRainDummy` stub (mafia-re
-/// game/vehicles/C_railway.cpp:186-190 at pin fe7e746; `STUB: GAME` VA
-/// 0x4989a0, RVA 0x989a0): the original only logs. The frame owner stays
-/// outside this contract, so the boundary is explicit. The frame identity is
-/// opaque and never dereferenced.
-pub fn railway_set_rain_dummy(_inside: bool, _frame: u32) -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_SET_RAIN_DUMMY_ENTRY,
-    })
+/// Original `C_railway::AddInnerEntries`, GAME RVA 0x95160 (VA 0x495160;
+/// mafia-re `game/vehicles/C_railway.cpp:4023-4028`): registers all
+/// `(num_wagons + 1) * entries.num_entries` inner exit using objects.
+pub fn railway_add_inner_entries(
+    runtime: &RailwayRuntimeState,
+    actor: ActorReferenceId,
+    using_objects: &mut UsingObjects,
+) {
+    runtime.add_inner_entries(actor, using_objects);
 }
 
-/// Original `C_railway::AddOuterEntries` stub (mafia-re
-/// game/vehicles/C_railway.cpp:156-160 at pin fe7e746; `STUB: GAME` VA
-/// 0x495100, RVA 0x95100): the original only logs. The sound/entry owners
-/// stay outside this contract, so the boundary is explicit.
-pub fn railway_add_outer_entries() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_ADD_OUTER_ENTRIES_ENTRY,
-    })
+/// Original `C_railway::RemoveOuterEntries`, GAME RVA 0x951c0 (VA 0x4951c0;
+/// mafia-re `game/vehicles/C_railway.cpp:4031-4036`): unregisters all outer
+/// boarding using objects.
+pub fn railway_remove_outer_entries(
+    runtime: &RailwayRuntimeState,
+    actor: ActorReferenceId,
+    using_objects: &mut UsingObjects,
+) -> Result<(), String> {
+    runtime.remove_outer_entries(actor, using_objects)
 }
 
-/// Original `C_railway::AddInnerEntries` stub (mafia-re
-/// game/vehicles/C_railway.cpp:162-166 at pin fe7e746; `STUB: GAME` VA
-/// 0x495160, RVA 0x95160): the original only logs. The sound/entry owners
-/// stay outside this contract, so the boundary is explicit.
-pub fn railway_add_inner_entries() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_ADD_INNER_ENTRIES_ENTRY,
-    })
+/// Original `C_railway::RemoveInnerEntries`, GAME RVA 0x95220 (VA 0x495220;
+/// mafia-re `game/vehicles/C_railway.cpp:4039-4044`): unregisters all inner
+/// exit using objects.
+pub fn railway_remove_inner_entries(
+    runtime: &RailwayRuntimeState,
+    actor: ActorReferenceId,
+    using_objects: &mut UsingObjects,
+) -> Result<(), String> {
+    runtime.remove_inner_entries(actor, using_objects)
 }
 
-/// Original `C_railway::RemoveOuterEntries` stub (mafia-re
-/// game/vehicles/C_railway.cpp:168-172 at pin fe7e746; `STUB: GAME` VA
-/// 0x4951c0, RVA 0x951c0): the original only logs. The sound/entry owners
-/// stay outside this contract, so the boundary is explicit.
-pub fn railway_remove_outer_entries() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_REMOVE_OUTER_ENTRIES_ENTRY,
-    })
-}
-
-/// Original `C_railway::RemoveInnerEntries` stub (mafia-re
-/// game/vehicles/C_railway.cpp:174-178 at pin fe7e746; `STUB: GAME` VA
-/// 0x495220, RVA 0x95220): the original only logs. The sound/entry owners
-/// stay outside this contract, so the boundary is explicit.
-pub fn railway_remove_inner_entries() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_REMOVE_INNER_ENTRIES_ENTRY,
-    })
-}
-
-/// Original `C_railway::ChangeState` stub (mafia-re
-/// game/vehicles/C_railway.cpp:124-129 at pin fe7e746; `STUB: GAME` VA
-/// 0x498060, RVA 0x98060): the original only logs and runs the base
-/// `C_actor::ChangeState`. The base state owner stays outside this contract,
-/// so the boundary is explicit.
-pub fn railway_change_state() -> Result<(), RailwaySmallStubError> {
-    Err(RailwaySmallStubError::Unsupported {
-        entry: RAILWAY_CHANGE_STATE_ENTRY,
-    })
+/// Original `C_railway::ChangeState`, GAME RVA 0x98060 (VA 0x498060; mafia-re
+/// `game/vehicles/C_railway.cpp:4779-4814`): when `act_state == ACTSTATE_NONE`,
+/// unlinks/stops/releases all three sound slots and `extra_sound`, removes radar
+/// markers (when `!metro`), erases main and wagon dynamic collisions, and turns
+/// off main and wagon frames. Returns `Ok(true)` when the `ACTSTATE_NONE`
+/// teardown ran, `Ok(false)` otherwise.
+pub fn railway_change_state<B: RailwayChangeStateBackend>(
+    runtime: &mut RailwayRuntimeState,
+    act_state: u32,
+    main_frame: Option<FrameKey>,
+    backend: &mut B,
+) -> Result<bool, B::Error> {
+    if act_state != ACTSTATE_NONE {
+        return Ok(false);
+    }
+    for slot in &mut runtime.sounds {
+        if let Some(sound) = slot.take() {
+            backend.release_sound(sound)?;
+        }
+    }
+    if let Some(extra) = runtime.extra_sound.take() {
+        backend.release_extra_sound(extra)?;
+    }
+    if !runtime.metro {
+        if let Some(coll) = runtime.colls.first() {
+            backend.radar_remove_object(coll.key())?;
+        }
+    }
+    if let Some(coll) = runtime.colls.first_mut() {
+        backend.dyn_erase(coll)?;
+    }
+    if let Some(frame) = main_frame {
+        backend.set_frame_on(frame, false)?;
+    }
+    let num_wagons = runtime.num_wagons.max(0) as usize;
+    for i in 0..num_wagons {
+        if let Some(Some(wagon_frame)) = runtime.wagon_frames.get(i).copied() {
+            backend.set_frame_on(wagon_frame, false)?;
+        }
+        if !runtime.metro {
+            if let Some(coll) = runtime.colls.get(i + 1) {
+                backend.radar_remove_object(coll.key())?;
+            }
+        }
+        if let Some(coll) = runtime.colls.get_mut(i + 1) {
+            backend.dyn_erase(coll)?;
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -533,110 +764,419 @@ mod tests {
     }
 
     #[test]
-    fn rva_97980_lock_reports_unsupported() {
+    fn rva_97980_lock_increments_lock_count() {
         // C_railway::Lock GAME RVA 0x97980 (VA 0x497980).
         assert_eq!(RAILWAY_LOCK_ENTRY, 0x497980);
-        assert_eq!(
-            railway_lock(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x497980 })
-        );
+        let mut rt = RailwayRuntimeState::new();
+        assert_eq!(rt.lock_count, 0);
+        railway_lock(&mut rt);
+        assert_eq!(rt.lock_count, 1);
+        railway_lock(&mut rt);
+        assert_eq!(rt.lock_count, 2);
     }
 
     #[test]
-    fn rva_97990_unlock_reports_unsupported() {
+    fn rva_97990_unlock_decrements_and_clamps_at_zero() {
         // C_railway::Unlock GAME RVA 0x97990 (VA 0x497990).
         assert_eq!(RAILWAY_UNLOCK_ENTRY, 0x497990);
-        assert_eq!(
-            railway_unlock(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x497990 })
-        );
+        let mut rt = RailwayRuntimeState::new();
+        railway_unlock(&mut rt);
+        assert_eq!(rt.lock_count, 0);
+        railway_lock(&mut rt);
+        railway_lock(&mut rt);
+        railway_unlock(&mut rt);
+        assert_eq!(rt.lock_count, 1);
+        railway_unlock(&mut rt);
+        assert_eq!(rt.lock_count, 0);
+        railway_unlock(&mut rt);
+        assert_eq!(rt.lock_count, 0);
     }
 
     #[test]
-    fn rva_96e10_get_vagon_reports_unsupported() {
+    fn rva_96e10_get_vagon_resolves_main_wagons_and_bounds() {
         // C_railway::GetVagon GAME RVA 0x96e10 (VA 0x496e10).
         assert_eq!(RAILWAY_GET_VAGON_ENTRY, 0x496e10);
-        assert_eq!(
-            railway_get_vagon(0),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x496e10 })
-        );
-        assert_eq!(
-            railway_get_vagon(1),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x496e10 })
-        );
+        let mut rt = RailwayRuntimeState::new();
+        rt.num_wagons = 2;
+        let main = FrameKey(10);
+        let w1 = FrameKey(11);
+        let w2 = FrameKey(12);
+        rt.wagon_frames = vec![Some(w1), Some(w2)];
+
+        assert_eq!(railway_get_vagon(&rt, Some(main), 0), Some(main));
+        assert_eq!(railway_get_vagon(&rt, None, 0), None);
+        assert_eq!(railway_get_vagon(&rt, Some(main), 1), Some(w1));
+        assert_eq!(railway_get_vagon(&rt, Some(main), 2), Some(w2));
+        assert_eq!(railway_get_vagon(&rt, Some(main), 3), None);
+        assert_eq!(railway_get_vagon(&rt, Some(main), u32::MAX), None);
     }
 
     #[test]
-    fn rva_95d30_get_entry_reports_unsupported() {
+    fn rva_95d30_get_entry_dispatches_inner_and_outer_entries() {
         // C_railway::GetEntry GAME RVA 0x95d30 (VA 0x495d30).
         assert_eq!(RAILWAY_GET_ENTRY_ENTRY, 0x495d30);
+        let mut rt = RailwayRuntimeState::new();
+        rt.num_wagons = 1;
+        rt.pos = [0.0, 0.0, 0.0];
+        rt.wagon_pos = vec![[0.0, 0.0, -20.0]];
+        rt.entries.add_entry(RailEntry {
+            inner_pos: [1.0, 0.0, 2.0],
+            outer_pos: [3.0, 0.0, 2.0],
+        });
+        rt.entries.add_entry(RailEntry {
+            inner_pos: [-1.0, 0.0, -2.0],
+            outer_pos: [-3.0, 0.0, -2.0],
+        });
+
+        let main_mat = SMatrix::identity();
+        let mut wagon_mat = SMatrix::identity();
+        wagon_mat.elements[14] = -20.0;
+
+        // Player inside car -> GetInnerEntry selects nearest local inner_pos and dir = normalize(outer - inner).
+        let aboard_player = RailwayEntryActor {
+            actor_type: RAILWAY_ACTOR_PLAYER,
+            in_car: true,
+            pos: [0.5, 0.0, 1.5],
+            world_pos: [0.5, 0.0, 1.5],
+            dir: [0.5, 0.0, 0.5],
+            wagon: 1,
+        };
+        let inner = railway_get_entry(&rt, &aboard_player, &main_mat, &[wagon_mat]).unwrap();
+        assert_eq!(inner.pos, [1.0, 0.0, 2.0]);
+        assert!((inner.dir[0] - 1.0).abs() < 1e-5);
+        assert!(inner.dir[1].abs() < 1e-5);
+        assert!(inner.dir[2].abs() < 1e-5);
+        assert_eq!(inner.wagon, 1);
+
+        // Human outside near wagon 1 -> GetOuterEntry transforms by wagon_mat and points inward (-X).
+        let outside_human = RailwayEntryActor {
+            actor_type: RAILWAY_ACTOR_HUMAN,
+            in_car: false,
+            pos: [3.5, 0.0, -18.0],
+            world_pos: [3.5, 0.0, -18.0],
+            dir: [0.0, 0.0, 1.0],
+            wagon: 0,
+        };
+        let outer = railway_get_entry(&rt, &outside_human, &main_mat, &[wagon_mat]).unwrap();
+        assert_eq!(outer.wagon, 1);
+        assert_eq!(outer.pos, [3.0, 0.0, -18.0]);
+        assert!((outer.dir[0] + 1.0).abs() < 1e-5);
+
+        // Non-human actor (even with in_car=true) takes outer path on wagon 0.
+        let non_human = RailwayEntryActor {
+            actor_type: 99,
+            in_car: true,
+            pos: [-3.2, 0.0, -2.0],
+            world_pos: [-3.2, 0.0, -2.0],
+            dir: [0.0, 0.0, 1.0],
+            wagon: 1,
+        };
+        let outer0 = railway_get_entry(&rt, &non_human, &main_mat, &[wagon_mat]).unwrap();
+        assert_eq!(outer0.wagon, 0);
+        assert_eq!(outer0.pos, [-3.0, 0.0, -2.0]);
+        assert!((outer0.dir[0] - 1.0).abs() < 1e-5);
+
+        // Empty entries -> None.
+        rt.entries.destroy();
         assert_eq!(
-            railway_get_entry(0x1234),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x495d30 })
+            railway_get_entry(&rt, &outside_human, &main_mat, &[wagon_mat]),
+            None
         );
     }
 
+    #[derive(Default)]
+    struct MockRainDummyBackend {
+        weather_on: bool,
+        bbox: [[f32; 3]; 2],
+        events: Vec<String>,
+    }
+
+    impl RailwayRainDummyBackend for MockRainDummyBackend {
+        type Error = &'static str;
+
+        fn weather_system_on(&self) -> bool {
+            self.weather_on
+        }
+
+        fn get_hr_bound_box(&mut self, frame: FrameKey) -> Result<[[f32; 3]; 2], Self::Error> {
+            self.events.push(format!("bbox:{}", frame.0));
+            Ok(self.bbox)
+        }
+
+        fn set_dummy_bbox(
+            &mut self,
+            dummy: FrameKey,
+            bbox: [[f32; 3]; 2],
+        ) -> Result<(), Self::Error> {
+            self.events.push(format!("set_bbox:{}:{:?}", dummy.0, bbox));
+            Ok(())
+        }
+
+        fn link_frame(
+            &mut self,
+            child: FrameKey,
+            parent: Option<FrameKey>,
+            flags: u32,
+        ) -> Result<(), Self::Error> {
+            self.events.push(format!(
+                "link:{}:{:?}:{}",
+                child.0,
+                parent.map(|f| f.0),
+                flags
+            ));
+            Ok(())
+        }
+
+        fn weather_add_dummy(&mut self, dummy: FrameKey) -> Result<(), Self::Error> {
+            self.events.push(format!("add:{}", dummy.0));
+            Ok(())
+        }
+
+        fn weather_del_dummy(&mut self, dummy: FrameKey) -> Result<(), Self::Error> {
+            self.events.push(format!("del:{}", dummy.0));
+            Ok(())
+        }
+    }
+
     #[test]
-    fn rva_989a0_set_rain_dummy_reports_unsupported() {
+    fn rva_989a0_set_rain_dummy_attaches_and_detaches() {
         // C_railway::SetRainDummy GAME RVA 0x989a0 (VA 0x4989a0).
         assert_eq!(RAILWAY_SET_RAIN_DUMMY_ENTRY, 0x4989a0);
+        let mut globals = RailwayGlobalState::new();
+        let mut backend = MockRainDummyBackend {
+            weather_on: true,
+            bbox: [[-1.0, 0.0, -4.0], [1.0, 3.0, 4.0]],
+            events: Vec::new(),
+        };
+        // No rain_dummy allocated -> no-op.
         assert_eq!(
-            railway_set_rain_dummy(true, 0x1234),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x4989a0 })
+            railway_set_rain_dummy(&globals, true, Some(FrameKey(5)), &mut backend),
+            Ok(false)
+        );
+        assert!(backend.events.is_empty());
+
+        globals.rain_dummy = Some(FrameKey(77));
+        // Weather off -> entering does nothing.
+        backend.weather_on = false;
+        assert_eq!(
+            railway_set_rain_dummy(&globals, true, Some(FrameKey(5)), &mut backend),
+            Ok(false)
+        );
+        assert!(backend.events.is_empty());
+
+        // Weather on -> bbox, set_bbox, link to wagon, add dummy.
+        backend.weather_on = true;
+        assert_eq!(
+            railway_set_rain_dummy(&globals, true, Some(FrameKey(5)), &mut backend),
+            Ok(true)
         );
         assert_eq!(
-            railway_set_rain_dummy(false, 0),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x4989a0 })
+            backend.events,
+            vec![
+                "bbox:5".to_string(),
+                "set_bbox:77:[[-1.0, 0.0, -4.0], [1.0, 3.0, 4.0]]".to_string(),
+                "link:77:Some(5):0".to_string(),
+                "add:77".to_string(),
+            ]
+        );
+
+        // Exiting -> unlink and remove dummy regardless of weather_on.
+        backend.events.clear();
+        backend.weather_on = false;
+        assert_eq!(
+            railway_set_rain_dummy(&globals, false, None, &mut backend),
+            Ok(true)
+        );
+        assert_eq!(
+            backend.events,
+            vec!["link:77:None:0".to_string(), "del:77".to_string()]
         );
     }
 
+    fn runtime_with_generated_entries(actor: ActorReferenceId) -> RailwayRuntimeState {
+        use crate::script_scheduler::FrameReferenceId;
+        let mut rt = RailwayRuntimeState::new();
+        rt.num_wagons = 1;
+        rt.entries.add_entry(RailEntry {
+            inner_pos: [1.0, 0.0, 0.0],
+            outer_pos: [2.0, 0.0, 0.0],
+        });
+        rt.gen_entries(
+            actor,
+            FrameReferenceId::from_existing(10),
+            &[FrameReferenceId::from_existing(11)],
+        );
+        rt
+    }
+
     #[test]
-    fn rva_95100_add_outer_entries_reports_unsupported() {
-        // C_railway::AddOuterEntries GAME RVA 0x95100 (VA 0x495100).
+    fn rva_95100_951c0_outer_entries_add_and_remove() {
+        // C_railway::AddOuterEntries (0x95100) & RemoveOuterEntries (0x951c0).
         assert_eq!(RAILWAY_ADD_OUTER_ENTRIES_ENTRY, 0x495100);
-        assert_eq!(
-            railway_add_outer_entries(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x495100 })
-        );
-    }
-
-    #[test]
-    fn rva_95160_add_inner_entries_reports_unsupported() {
-        // C_railway::AddInnerEntries GAME RVA 0x95160 (VA 0x495160).
-        assert_eq!(RAILWAY_ADD_INNER_ENTRIES_ENTRY, 0x495160);
-        assert_eq!(
-            railway_add_inner_entries(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x495160 })
-        );
-    }
-
-    #[test]
-    fn rva_951c0_remove_outer_entries_reports_unsupported() {
-        // C_railway::RemoveOuterEntries GAME RVA 0x951c0 (VA 0x4951c0).
         assert_eq!(RAILWAY_REMOVE_OUTER_ENTRIES_ENTRY, 0x4951c0);
+        let actor = ActorReferenceId::from_existing(42);
+        let rt = runtime_with_generated_entries(actor);
+        let mut using_objects = UsingObjects::default();
+
+        railway_add_outer_entries(&rt, actor, &mut using_objects);
+        assert_eq!(using_objects.objects().len(), 2);
+        // Idempotent duplicate add (C_using_object::AddObject dedupes).
+        railway_add_outer_entries(&rt, actor, &mut using_objects);
+        assert_eq!(using_objects.objects().len(), 2);
+
         assert_eq!(
-            railway_remove_outer_entries(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x4951c0 })
+            railway_remove_outer_entries(&rt, actor, &mut using_objects),
+            Ok(())
         );
+        assert!(using_objects.objects().is_empty());
     }
 
     #[test]
-    fn rva_95220_remove_inner_entries_reports_unsupported() {
-        // C_railway::RemoveInnerEntries GAME RVA 0x95220 (VA 0x495220).
+    fn rva_95160_95220_inner_entries_add_and_remove() {
+        // C_railway::AddInnerEntries (0x95160) & RemoveInnerEntries (0x95220).
+        assert_eq!(RAILWAY_ADD_INNER_ENTRIES_ENTRY, 0x495160);
         assert_eq!(RAILWAY_REMOVE_INNER_ENTRIES_ENTRY, 0x495220);
+        let actor = ActorReferenceId::from_existing(43);
+        let rt = runtime_with_generated_entries(actor);
+        let mut using_objects = UsingObjects::default();
+
+        railway_add_inner_entries(&rt, actor, &mut using_objects);
+        assert_eq!(using_objects.objects().len(), 2);
+
         assert_eq!(
-            railway_remove_inner_entries(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x495220 })
+            railway_remove_inner_entries(&rt, actor, &mut using_objects),
+            Ok(())
         );
+        assert!(using_objects.objects().is_empty());
+    }
+
+    #[derive(Default)]
+    struct MockChangeStateBackend {
+        events: Vec<String>,
+    }
+
+    impl RailwayChangeStateBackend for MockChangeStateBackend {
+        type Error = &'static str;
+
+        fn release_sound(&mut self, sound: SoundKey) -> Result<(), Self::Error> {
+            self.events
+                .push(format!("release_sound:{}", sound.frame().0));
+            Ok(())
+        }
+
+        fn release_extra_sound(&mut self, frame: FrameKey) -> Result<(), Self::Error> {
+            self.events.push(format!("release_extra:{}", frame.0));
+            Ok(())
+        }
+
+        fn radar_remove_object(&mut self, key: DynamicCollisionKey) -> Result<(), Self::Error> {
+            self.events.push(format!("radar_remove:{key:?}"));
+            Ok(())
+        }
+
+        fn dyn_erase(&mut self, coll: &mut DynamicCollisionObject) -> Result<(), Self::Error> {
+            self.events.push(format!("dyn_erase:{:?}", coll.key()));
+            Ok(())
+        }
+
+        fn set_frame_on(&mut self, frame: FrameKey, on: bool) -> Result<(), Self::Error> {
+            self.events.push(format!("frame_on:{}:{on}", frame.0));
+            Ok(())
+        }
     }
 
     #[test]
-    fn rva_98060_change_state_reports_unsupported() {
+    fn rva_98060_change_state_tears_down_on_actstate_none_only() {
         // C_railway::ChangeState GAME RVA 0x98060 (VA 0x498060).
         assert_eq!(RAILWAY_CHANGE_STATE_ENTRY, 0x498060);
+        let actor = ActorReferenceId::from_existing(7);
+        let mut rt = RailwayRuntimeState::new();
+        rt.num_wagons = 1;
+        rt.metro = false;
+        rt.sounds = [
+            Some(SoundKey::for_test(
+                FrameKey(1),
+                crate::script_scheduler::FrameReferenceId::from_existing(1),
+            )),
+            None,
+            Some(SoundKey::for_test(
+                FrameKey(3),
+                crate::script_scheduler::FrameReferenceId::from_existing(3),
+            )),
+        ];
+        rt.extra_sound = Some(FrameKey(99));
+        rt.wagon_frames = vec![Some(FrameKey(20))];
+        rt.colls = vec![
+            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 }),
+            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 1 }),
+        ];
+
+        let mut backend = MockChangeStateBackend::default();
+        // Active state -> no-op.
         assert_eq!(
-            railway_change_state(),
-            Err(RailwaySmallStubError::Unsupported { entry: 0x498060 })
+            railway_change_state(&mut rt, 0, Some(FrameKey(10)), &mut backend),
+            Ok(false)
         );
+        assert!(backend.events.is_empty());
+        assert!(rt.sounds[0].is_some());
+
+        // ACTSTATE_NONE -> releases sounds, extra_sound, radar marks, collisions, frames.
+        assert_eq!(
+            railway_change_state(&mut rt, ACTSTATE_NONE, Some(FrameKey(10)), &mut backend),
+            Ok(true)
+        );
+        assert_eq!(rt.sounds, [None, None, None]);
+        assert_eq!(rt.extra_sound, None);
+        assert_eq!(
+            backend.events,
+            vec![
+                "release_sound:1".to_string(),
+                "release_sound:3".to_string(),
+                "release_extra:99".to_string(),
+                format!(
+                    "radar_remove:{:?}",
+                    DynamicCollisionKey::Actor { actor, slot: 0 }
+                ),
+                format!(
+                    "dyn_erase:{:?}",
+                    DynamicCollisionKey::Actor { actor, slot: 0 }
+                ),
+                "frame_on:10:false".to_string(),
+                "frame_on:20:false".to_string(),
+                format!(
+                    "radar_remove:{:?}",
+                    DynamicCollisionKey::Actor { actor, slot: 1 }
+                ),
+                format!(
+                    "dyn_erase:{:?}",
+                    DynamicCollisionKey::Actor { actor, slot: 1 }
+                ),
+            ]
+        );
+
+        // Metro skips radar removal.
+        let mut metro_rt = RailwayRuntimeState::new();
+        metro_rt.num_wagons = 1;
+        metro_rt.metro = true;
+        metro_rt.wagon_frames = vec![Some(FrameKey(31))];
+        metro_rt.colls = vec![
+            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 0 }),
+            DynamicCollisionObject::zeroed(DynamicCollisionKey::Actor { actor, slot: 1 }),
+        ];
+        let mut metro_backend = MockChangeStateBackend::default();
+        assert_eq!(
+            railway_change_state(
+                &mut metro_rt,
+                ACTSTATE_NONE,
+                Some(FrameKey(30)),
+                &mut metro_backend
+            ),
+            Ok(true)
+        );
+        assert!(metro_backend
+            .events
+            .iter()
+            .all(|e| !e.starts_with("radar_remove:")));
+        assert_eq!(metro_backend.events.len(), 4);
     }
 }
