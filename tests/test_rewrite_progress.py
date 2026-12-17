@@ -605,9 +605,12 @@ class RewriteProgressTests(unittest.TestCase):
         # plus -35 stubs graduated to real ports (10 G_IndicatorsClass, 5 C_pumper,
         # 8 C_shvestky, 12 C_sledovacka) in M11,
         # plus -46 stubs graduated to real ports (10 C_railway, 15 C_traffic_car,
-        # 15 C_traffic_generator, 5 C_don_ocas, 1 C_pumper::ScriptCanPump) in M12.
-        self.assertEqual(game["stubs"], 209)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 209,
+        # 15 C_traffic_generator, 5 C_don_ocas, 1 C_pumper::ScriptCanPump) in M12,
+        # plus -129 stubs graduated to real ports (35 C_Vehicle/C_car, 39 C_game,
+        # 12 C_ai_driver, 7 C_airplane, 4 C_car_ex, 3 C_rail_generator, 3 C_turnout,
+        # 2 C_door, 11 Menu, 5 C_player, 4 IShow, 2 C_Vehicle engine, 2 Police) in M13.
+        self.assertEqual(game["stubs"], 80)
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 80,
                          "stubs excluded from Implemented")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

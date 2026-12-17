@@ -86,6 +86,8 @@ struct Options {
     gameplay_capture: Option<PathBuf>,
     gameplay_script: live_gameplay_host::ScriptedAction,
     gameplay_ticks: u32,
+    gameplay_sequence_dir: Option<PathBuf>,
+    gameplay_sequence_stride: u32,
     /// Diagnostic: the probe's Open device refuses this loading-screen
     /// Present (0-based), to exercise the stop and its disposal.
     probe_refuse_loading_present: Option<usize>,
@@ -149,6 +151,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         gameplay_capture: None,
         gameplay_script: live_gameplay_host::ScriptedAction::Idle,
         gameplay_ticks: 60,
+        gameplay_sequence_dir: None,
+        gameplay_sequence_stride: 3,
         probe_refuse_loading_present: None,
         root: None,
         model: None,
@@ -208,6 +212,27 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                     .parse()
                     .map_err(|_| "Invalid gameplay tick count")?;
             }
+            "--gameplay-sequence-dir" => {
+                let dir: PathBuf = args
+                    .next()
+                    .ok_or("Missing gameplay sequence output directory")?
+                    .into();
+                if dir.as_os_str().is_empty() {
+                    return Err("Gameplay sequence output directory must not be empty".into());
+                }
+                result.gameplay_sequence_dir = Some(dir);
+            }
+            "--gameplay-sequence-stride" => {
+                let stride: u32 = args
+                    .next()
+                    .ok_or("Missing gameplay sequence stride")?
+                    .parse()
+                    .map_err(|_| "Invalid gameplay sequence stride")?;
+                if stride == 0 {
+                    return Err("Gameplay sequence stride must be at least 1".into());
+                }
+                result.gameplay_sequence_stride = stride;
+            }
             "--probe-refuse-loading-present" => result.probe_refuse_loading_present = Some(args.next().ok_or("Missing loading-screen present index")?.parse().map_err(|_| "Invalid loading-screen present index")?),
             "--textures" => result.textures = args.next().ok_or("Missing textures argument")?,
             "--root" => result.root = Some(args.next().ok_or("Missing root argument")?.into()),
@@ -250,7 +275,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [[--probe-render-capture PNG] [--probe-refuse-loading-present N] | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] runs the shared load-session diagnostic. The window presents the Open and Init loading frames and the reached Init Scene on one swapchain, then stops at the first unowned step; it is not playable. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
                 "--play-mission --root DIRECTORY [--mission NAME] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--linear] opens the live interactive DX12 gameplay window (WASD move/drive, Shift sprint, Space handbrake, E enter/exit car, arrows orbit camera, C cycle camera, F12 screenshot with HUD, Esc exit). ",
-                "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--linear] runs scripted 16 ms ticks, captures a DX12 frame with HUD, and verifies zero leaks on disposal. ",
+                "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--gameplay-sequence-dir DIR [--gameplay-sequence-stride N]] [--linear] runs scripted 16 ms ticks, captures a DX12 frame (plus optional strided sequence frames) with HUD, and verifies zero leaks on disposal. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
                 "--car-inspection requires --root and --model; constructs and initializes the CPU car, then renders that same live arena's camera-selected owned LOD and source distance fade, with unlit materials. A/D previews the original wheel-steering update; arrows/W/S control the camera. R explicitly reloads the car and resets live input. Lighting, other material effects, body simulation, driving and mission execution are unavailable. ",
@@ -291,6 +316,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                     | "--freeride-selection"
                     | "--gameplay-script"
                     | "--gameplay-ticks"
+                    | "--gameplay-sequence-dir"
+                    | "--gameplay-sequence-stride"
                     | "--linear"
             ) {
                 return Err(format!(
@@ -301,13 +328,36 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         if result.root.is_none() {
             return Err("--gameplay-capture requires --root".into());
         }
+        if provided_options
+            .iter()
+            .any(|o| o == "--gameplay-sequence-stride")
+            && result.gameplay_sequence_dir.is_none()
+        {
+            return Err("--gameplay-sequence-stride requires --gameplay-sequence-dir".into());
+        }
+        if result.gameplay_sequence_dir.is_some() {
+            let count = result.gameplay_ticks / result.gameplay_sequence_stride;
+            if count > 600 {
+                return Err(format!(
+                    "Gameplay sequence frame count {count} exceeds maximum 600"
+                ));
+            }
+        }
         return Ok(result);
     }
-    if provided_options
-        .iter()
-        .any(|o| matches!(o.as_str(), "--gameplay-script" | "--gameplay-ticks"))
-    {
-        return Err("--gameplay-script and --gameplay-ticks require --gameplay-capture".into());
+    if provided_options.iter().any(|o| {
+        matches!(
+            o.as_str(),
+            "--gameplay-script"
+                | "--gameplay-ticks"
+                | "--gameplay-sequence-dir"
+                | "--gameplay-sequence-stride"
+        )
+    }) {
+        return Err(
+            "--gameplay-script, --gameplay-ticks, and --gameplay-sequence-* require --gameplay-capture"
+                .into(),
+        );
     }
     if result.freeride_selection.is_some() && !result.freeride_start_probe {
         return Err("--freeride-selection requires --freeride-start-probe".into());
@@ -3600,6 +3650,26 @@ fn run() -> Result<(), String> {
         );
         cfg.freeride_selection = options.freeride_selection;
         cfg.linear_filtering = options.linear;
+        if let Some(seq_dir) = options.gameplay_sequence_dir.as_ref() {
+            std::fs::create_dir_all(seq_dir).map_err(|error| {
+                format!(
+                    "Failed to create gameplay sequence directory {}: {error}",
+                    seq_dir.display()
+                )
+            })?;
+            let stride = options.gameplay_sequence_stride.max(1);
+            let mut frame_index = 0u32;
+            let mut tick = stride;
+            while tick <= options.gameplay_ticks {
+                cfg.extra_captures
+                    .push((tick, seq_dir.join(format!("frame_{frame_index:04}.png"))));
+                frame_index += 1;
+                tick = match tick.checked_add(stride) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+        }
         let report = live_gameplay_host::run_scripted_gameplay_capture(cfg)?;
         println!(
             "Gameplay capture complete: mission={} script={:?} ticks={} in_car={} speed={:.1}km/h pos={:?} anim_ticks={} captures={:?} zero_leaks={}",
@@ -4767,6 +4837,56 @@ mod mission_probe_option_tests {
         .unwrap();
         assert_eq!(cap.gameplay_capture, Some(PathBuf::from("out.png")));
         assert_eq!(cap.gameplay_ticks, 45);
+        assert_eq!(cap.gameplay_sequence_dir, None);
+        assert_eq!(cap.gameplay_sequence_stride, 3);
+        let seq = parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-ticks",
+            "60",
+            "--gameplay-sequence-dir",
+            "frames",
+            "--gameplay-sequence-stride",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(seq.gameplay_sequence_dir, Some(PathBuf::from("frames")));
+        assert_eq!(seq.gameplay_sequence_stride, 2);
+        assert!(parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-sequence-stride",
+            "2",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-sequence-dir",
+            "frames",
+            "--gameplay-sequence-stride",
+            "0",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-ticks",
+            "1000",
+            "--gameplay-sequence-dir",
+            "frames",
+            "--gameplay-sequence-stride",
+            "1",
+        ])
+        .is_err());
         assert!(parse(&["--gameplay-capture", "out.png", "--synthetic"]).is_err());
         args.extend(["--probe-refuse-loading-present", "19"]);
         assert_eq!(parse(&args).unwrap().probe_refuse_loading_present, Some(19));

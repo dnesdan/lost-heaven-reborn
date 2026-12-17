@@ -24,9 +24,13 @@
 //!   - `C_bridge::Update` (`GAME 0x568540`, RVA `0x168540`)
 //!
 //! Host ownership invariant: [`tick_city_actors`] creates zero new arena
-//! frames, sounds, animation sets, poses, dynamic collisions, or using-objects.
-//! Every pre-existing frame whose visibility or parent link is modified is
-//! recorded in [`CityTickState::saved_frames`] and cleanly restored by
+//! frames, sounds, poses, dynamic collisions, or using-objects, and lazily
+//! loads at most one shared pedestrian walk `AnimationSetKey` (cached in
+//! [`CityTickState::pedestrian_walk_anim_set`] and released by
+//! [`release_city_tick_state`]). Every pre-existing frame whose visibility or
+//! parent link is modified is recorded in [`CityTickState::saved_frames`], and
+//! every masked animation callback flag is recorded in
+//! [`CityTickState::saved_ped_callback_flags`]; all are cleanly restored by
 //! [`release_city_tick_state`], guaranteeing zero leaks across all 44
 //! `MissionOwnedCounts` fields on terminal disposal.
 
@@ -35,17 +39,20 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::actor_world::{ActorSource, ActorVtable};
+use crate::animation_blending::I3DANIMOP_LOOP;
+use crate::animation_catalog::original_anim_info_name;
+use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
 use crate::bridge_actor::{PARNIKS, PARNIK_NODES, PARNIK_ROUTES};
 use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
-use crate::frame_transform::FrameKey;
+use crate::frame_transform::{FrameKey, FrameKind};
 use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
 use crate::human_actor::ACTOR_PLAYER;
 use crate::mesh_bounds::MeshBoundVolume;
 use crate::mission_components::WebPathView;
 use crate::mission_load_session::MissionLoadSession;
 use crate::mission_session_navigation::{WEBF_BLOCKED, WEBF_ONEWAY, WEBF_RAIL};
-use crate::model_loading::ModelArena;
+use crate::model_loading::{ModelArena, ModelKey};
 use crate::native_precision::{self, Pc24PrecisionState};
 use crate::native_transform::{SMatrix, SQuat};
 use crate::railway_actor::game_init::{
@@ -100,6 +107,15 @@ const PED_MAX_ACTIVE_PER_GEN: usize = 32;
 const PED_SIDEWALK_SEARCH_RADIUS_M: f32 = 120.0;
 const PED_MAX_PATH_NODES: usize = 8;
 
+/// `ORIGINAL_ANIMATION_CATALOG` codes for generated pedestrian walk loops.
+const ANIM_PED_WALK_PRIMARY: u32 = 0x0006; // "walk1.i3d"
+const ANIM_PED_WALK_FALLBACK: u32 = 0x0005; // "run1.i3d"
+
+/// Unowned note/boundary callback flags (`0x1200 | 0x800`) masked off
+/// pedestrian bone child frames while walk playback runs, restored cleanly
+/// in [`release_city_tick_state`].
+const UNOWNED_ANIM_CALLBACK_FLAGS: u32 = 0x1200 | 0x800;
+
 /// Railway (tram/train) constants.
 const RAILWAY_DEFAULT_MAX_SPEED_MPS: f32 = 11.0;
 const RAILWAY_DEFAULT_ACCEL_MPS2: f32 = 3.0;
@@ -119,6 +135,8 @@ pub struct CityTickReport {
     pub traffic_cars_active: usize,
     pub traffic_cars_moved: usize,
     pub pedestrians_moved: usize,
+    pub pedestrians_animated: usize,
+    pub headlights_lit: usize,
     pub railways_moved: usize,
     pub bridges_updated: usize,
 }
@@ -174,6 +192,20 @@ pub struct CityTickState {
     pub traffic_cars: Vec<ActiveTrafficCarState>,
     pub pedestrians: Vec<ActivePedestrianState>,
     pub saved_frames: Vec<SavedFrameState>,
+    /// Shared looping walk `.5ds` animation set lazily loaded for generated
+    /// pedestrians and released cleanly in [`release_city_tick_state`].
+    pub pedestrian_walk_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::pedestrian_walk_anim_set`].
+    pub pedestrian_walk_anim_attempted: bool,
+    /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
+    /// pedestrian child frames while walk playback runs, restored cleanly in
+    /// [`release_city_tick_state`].
+    pub saved_ped_callback_flags: Vec<(FrameKey, u32)>,
+    /// Pedestrian models currently bound to [`Self::pedestrian_walk_anim_set`].
+    pub animated_ped_models: Vec<ModelKey>,
+    /// Cached headlight/taillight frame lists per inspected car root so
+    /// nighttime headlight activation avoids walking car hierarchies every tick.
+    pub lit_car_headlights: Vec<(FrameKey, Vec<FrameKey>)>,
     pub initialized: bool,
 }
 
@@ -214,6 +246,35 @@ pub fn tick_city_actors(
 /// `BridgeRelease`, `TrafficCarRelease`, or `RailwayRelease` during terminal
 /// disposal; guarantees zero resource leaks across all 44 `MissionOwnedCounts`.
 pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut CityTickState) {
+    // Stop and unbind looping walk animations on every animated pedestrian model
+    // before releasing the shared animation set so refcounts return to zero.
+    for model in state.animated_ped_models.drain(..) {
+        let root = model.root();
+        if session
+            .arena
+            .state(root)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+            && session.arena.model(model).is_ok()
+        {
+            let _ = session.arena.stop_original_model_animation(model, 0);
+            let _ = session
+                .arena
+                .set_model_animation_set_host(model, None, 0, 0.0, 0);
+        }
+    }
+
+    // Restore original unowned callback flag bits on still-live pedestrian bones.
+    for (child, bits) in state.saved_ped_callback_flags.drain(..) {
+        if session.arena.frame(child).is_ok() {
+            let _ = session.arena.graph.change_flags(child, 0, bits);
+        }
+    }
+
+    // Release caller reference on the shared pedestrian walk animation set.
+    if let Some(walk_key) = state.pedestrian_walk_anim_set.take() {
+        let _ = session.arena.animation_sets_mut().release(walk_key);
+    }
+
     // Clear activation flags on pooled traffic cars still tracked by statics.
     for active in &state.traffic_cars {
         if let Some(elem) = session
@@ -247,7 +308,14 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
             let restore_parent = saved
                 .orig_parent
                 .filter(|&parent| session.arena.frame(parent).is_ok());
-            let _ = session.arena.link_frame(saved.frame, restore_parent, 0);
+            let current_parent = session
+                .arena
+                .links(saved.frame)
+                .ok()
+                .and_then(|links| links.parent);
+            if current_parent != restore_parent {
+                let _ = session.arena.link_frame(saved.frame, restore_parent, 0);
+            }
             let _ = session.arena.set_frame_on(saved.frame, saved.orig_on);
             let _ = session.arena.update_frame(saved.frame);
         }
@@ -286,12 +354,15 @@ fn tick_city_actors_inner(
         dt_sec,
     )?;
 
-    let pedestrians_moved = tick_pedestrians(
+    let headlights_lit = tick_night_headlights(session, state);
+
+    let (pedestrians_moved, pedestrians_animated) = tick_pedestrians(
         session,
         state,
         primary_sector,
         anchor_pos,
         player_pos,
+        dt_ms,
         dt_sec,
     )?;
 
@@ -303,6 +374,8 @@ fn tick_city_actors_inner(
         traffic_cars_active,
         traffic_cars_moved,
         pedestrians_moved,
+        pedestrians_animated,
+        headlights_lit,
         railways_moved,
         bridges_updated,
     })
@@ -640,6 +713,207 @@ fn collect_wheel_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey
         }
     }
     wheels
+}
+
+fn bytes_contain_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_upper.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_upper))
+}
+
+fn trim_nul_and_local_name(name: &[u8]) -> &[u8] {
+    let trimmed = match name.iter().position(|&b| b == 0) {
+        Some(nul) => &name[..nul],
+        None => name,
+    };
+    match trimmed.iter().rposition(|&b| b == b'.') {
+        Some(dot) => &trimmed[dot + 1..],
+        None => trimmed,
+    }
+}
+
+/// Returns `true` for brake (`STOP`/`LIGHTBR*`), reverse (`LIGHTBA*`),
+/// blinker (`LIGHTBI*`), or interior (`LIGHTIN*`) car light frames that should
+/// remain off during normal nighttime cruising.
+fn frame_name_is_excluded_car_light(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    if local.is_empty() {
+        return false;
+    }
+    bytes_contain_ascii_ci(local, b"STOP")
+        || bytes_contain_ascii_ci(local, b"LIGHTBR")
+        || bytes_contain_ascii_ci(local, b"LIGHTBA")
+        || bytes_contain_ascii_ci(local, b"LIGHTBI")
+        || bytes_contain_ascii_ci(local, b"LIGHTIN")
+}
+
+/// Returns `true` for headlight/taillight glow or light child frames on a car
+/// (`LIGHTLI*`, `LIGHTRE*`, generic `LIGHT*`, `SVETLO*`, `GLOW*`, `HEADLIGHT*`),
+/// excluding brake, reverse, blinker, and interior frames.
+fn frame_name_is_night_headlight(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    if local.is_empty() || frame_name_is_excluded_car_light(local) {
+        return false;
+    }
+    bytes_contain_ascii_ci(local, b"HEADLIGHT")
+        || bytes_contain_ascii_ci(local, b"LIGHT")
+        || bytes_contain_ascii_ci(local, b"SVETLO")
+        || bytes_contain_ascii_ci(local, b"GLOW")
+}
+
+fn frame_name_is_billboard(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    local.len() >= 9 && local[..9].eq_ignore_ascii_case(b"BILLBOARD")
+}
+
+fn collect_car_headlight_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey> {
+    let mut lights = Vec::new();
+    // Stack entries: (frame_key, inside_matched_headlight_subtree)
+    let mut stack: Vec<(FrameKey, bool)> = Vec::new();
+    if let Ok(links) = arena.links(car_frame) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push((c, false));
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some((key, under_headlight)) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        let name = arena.frame_name_or_empty(key).unwrap_or(&[]);
+        if frame_name_is_excluded_car_light(name) {
+            // Skip brake, reverse, blinker, and interior subtrees completely.
+            continue;
+        }
+        let is_headlight = frame_name_is_night_headlight(name);
+        let is_headlight_billboard = under_headlight && frame_name_is_billboard(name);
+        if (is_headlight || is_headlight_billboard) && !lights.contains(&key) {
+            lights.push(key);
+        }
+        let child_under_headlight = under_headlight || is_headlight;
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push((c, child_under_headlight));
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    lights
+}
+
+fn resolve_player_car_frame(session: &MissionLoadSession) -> Option<FrameKey> {
+    if let Some(car_actor) = session.gameplay_tick.in_car {
+        if let Some(frame) = resolve_live_actor_frame(session, car_actor) {
+            return Some(frame);
+        }
+    }
+    if let Some(player) = resolve_player_actor(session) {
+        if let Some(loader) = session.loader.as_ref() {
+            if let Ok(human) = loader.content.actors.world.human(player) {
+                if let Some(car_actor) = human.car() {
+                    if let Some(frame) = resolve_live_actor_frame(session, car_actor) {
+                        return Some(frame);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Enable headlight/taillight glow frames on active traffic cars and the
+/// player's car during night missions (`session.game_inline.night_mission()`).
+///
+/// Every modified child frame's original `(orig_on, orig_parent)` is saved once
+/// in [`CityTickState::saved_frames`] and cleanly restored by
+/// [`release_city_tick_state`].
+fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickState) -> usize {
+    if !session.game_inline.night_mission() {
+        if !state.lit_car_headlights.is_empty() {
+            for (_, light_frames) in state.lit_car_headlights.drain(..) {
+                for light_frame in light_frames {
+                    if let Some(saved) = state
+                        .saved_frames
+                        .iter()
+                        .find(|entry| entry.frame == light_frame)
+                    {
+                        if session.arena.frame(light_frame).is_ok() {
+                            let _ = session.arena.set_frame_on(light_frame, saved.orig_on);
+                            let _ = session.arena.update_frame(light_frame);
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Prune any car roots whose frames are no longer live.
+    state
+        .lit_car_headlights
+        .retain(|(car_frame, _)| session.arena.frame(*car_frame).is_ok());
+
+    let mut car_roots: Vec<FrameKey> = Vec::with_capacity(state.traffic_cars.len() + 1);
+    for car in &state.traffic_cars {
+        if session.arena.frame(car.frame).is_ok() && !car_roots.contains(&car.frame) {
+            car_roots.push(car.frame);
+        }
+    }
+    if let Some(player_car_frame) = resolve_player_car_frame(session) {
+        if !car_roots.contains(&player_car_frame) {
+            car_roots.push(player_car_frame);
+        }
+    }
+
+    let mut total_lit = 0usize;
+    for car_frame in car_roots {
+        let light_frames = if let Some((_, cached)) = state
+            .lit_car_headlights
+            .iter()
+            .find(|(root, _)| *root == car_frame)
+        {
+            cached.clone()
+        } else {
+            let discovered = collect_car_headlight_frames(&session.arena, car_frame);
+            state
+                .lit_car_headlights
+                .push((car_frame, discovered.clone()));
+            discovered
+        };
+
+        for light_frame in light_frames {
+            if session.arena.frame(light_frame).is_err() {
+                continue;
+            }
+            save_frame_state_once(&session.arena, &mut state.saved_frames, light_frame);
+            if !session
+                .arena
+                .graph
+                .frame_is_on(light_frame)
+                .unwrap_or(false)
+            {
+                let _ = session.arena.set_frame_on(light_frame, 1);
+                let _ = session.arena.update_frame(light_frame);
+            }
+            if session
+                .arena
+                .graph
+                .frame_is_on(light_frame)
+                .unwrap_or(false)
+            {
+                total_lit += 1;
+            }
+        }
+    }
+
+    total_lit
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,23 +1735,128 @@ fn build_sidewalk_waypoints(
         .collect()
 }
 
+fn load_pedestrian_anim_set(
+    session: &mut MissionLoadSession,
+    anim_code: u32,
+) -> Option<AnimationSetKey> {
+    session.host_message_pump.mode()?;
+    let idx = session.anim_index.get_anim_index(anim_code);
+    if idx <= -1 {
+        return None;
+    }
+    let name = original_anim_info_name(idx)?;
+    let installation = &session.installation;
+    let loading_anim = &mut session.ls3df_loading_anim;
+    let pump = &mut session.host_message_pump;
+    match session.caches.create_animation_set(
+        &mut session.arena,
+        name,
+        &mut session.cache_memory,
+        &mut |set, path| {
+            let path = std::str::from_utf8(path)
+                .map_err(|_| "animation path outside ASCII admission".to_string())?;
+            open_animation_set_from_installation(set, path, 0, installation, loading_anim, pump)
+        },
+    ) {
+        Ok(created) => created.set,
+        Err(_) => None,
+    }
+}
+
+fn ensure_pedestrian_walk_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.pedestrian_walk_anim_set.is_some() {
+        return state.pedestrian_walk_anim_set;
+    }
+    if state.pedestrian_walk_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.pedestrian_walk_anim_attempted = true;
+    let walk_set = load_pedestrian_anim_set(session, ANIM_PED_WALK_PRIMARY)
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_PED_WALK_FALLBACK));
+    if let Some(key) = walk_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_LOOP);
+        }
+    }
+    state.pedestrian_walk_anim_set = walk_set;
+    walk_set
+}
+
+fn bind_pedestrian_walk_animation(
+    arena: &mut ModelArena,
+    saved_ped_callback_flags: &mut Vec<(FrameKey, u32)>,
+    animated_ped_models: &mut Vec<ModelKey>,
+    prng_state: &mut u32,
+    ped_frame: FrameKey,
+    walk_set: AnimationSetKey,
+) -> bool {
+    if !arena
+        .state(ped_frame)
+        .is_ok_and(|st| st.kind == FrameKind::Model)
+    {
+        return false;
+    }
+    let model = ModelKey(ped_frame);
+    if animated_ped_models.contains(&model) {
+        return true;
+    }
+    let Ok(model_frames) = arena.model(model).map(|m| m.frames.clone()) else {
+        return false;
+    };
+    for child in model_frames {
+        if !saved_ped_callback_flags.iter().any(|&(f, _)| f == child) {
+            if let Ok(st) = arena.state(child) {
+                let bits = st.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
+                if bits != 0 && arena.graph.change_flags(child, bits, 0).is_ok() {
+                    saved_ped_callback_flags.push((child, bits));
+                }
+            }
+        }
+    }
+    if arena
+        .set_model_animation_set_host(model, Some(walk_set), 0, 1.0, I3DANIMOP_LOOP as i32)
+        .is_ok()
+    {
+        let duration_ms = arena
+            .animation_sets()
+            .get(walk_set)
+            .map(|owner| owner.end_time_ms())
+            .unwrap_or(0);
+        if duration_ms > 0 {
+            let stagger_ms = ((next_prng(prng_state) as usize) % (duration_ms as usize)) as i32;
+            let _ = arena.set_original_model_animation_time(model, 0, stagger_ms);
+        }
+        animated_ped_models.push(model);
+        true
+    } else {
+        false
+    }
+}
+
 fn tick_pedestrians(
     session: &mut MissionLoadSession,
     state: &mut CityTickState,
     primary_sector: Option<FrameKey>,
     anchor_pos: [f32; 3],
     player_pos: Option<[f32; 3]>,
+    dt_ms: u32,
     dt_sec: f32,
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     // Respect `C_traffic_generator::all_visible` (`C_person_traffic.cpp:841,892`).
     if !session.traffic_generator.tick().all_visible() {
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     // Prune any pedestrian whose model frame is no longer live.
     state
         .pedestrians
         .retain(|ped| session.arena.frame(ped.frame).is_ok());
+    state
+        .animated_ped_models
+        .retain(|&model| session.arena.model(model).is_ok());
 
     // Discover generated pedestrian elements not yet activated.
     let mut to_spawn: Vec<ActivePedestrianState> = Vec::new();
@@ -1637,10 +2016,48 @@ fn tick_pedestrians(
         state.pedestrians.push(ped);
     }
 
+    // Lazily load the shared looping walk `.5ds` animation set once any
+    // pedestrian is active, then bind unbound pedestrian models with staggered
+    // phases so pedestrians walk naturally instead of marching in lockstep.
+    let walk_anim_set = if state.pedestrians.is_empty() {
+        None
+    } else {
+        ensure_pedestrian_walk_anim_set(session, state)
+    };
+    if let Some(walk_set) = walk_anim_set {
+        let CityTickState {
+            pedestrians,
+            saved_ped_callback_flags,
+            animated_ped_models,
+            prng_state,
+            ..
+        } = state;
+        for ped in pedestrians.iter() {
+            if session.arena.frame(ped.frame).is_ok() {
+                bind_pedestrian_walk_animation(
+                    &mut session.arena,
+                    saved_ped_callback_flags,
+                    animated_ped_models,
+                    prng_state,
+                    ped.frame,
+                    walk_set,
+                );
+            }
+        }
+    }
+
     let mut moved_count = 0usize;
+    let mut animated_count = 0usize;
     let yield_r2 = PED_YIELD_DIST_M * PED_YIELD_DIST_M;
 
-    for ped in &mut state.pedestrians {
+    let CityTickState {
+        pedestrians,
+        traffic_cars,
+        animated_ped_models,
+        ..
+    } = state;
+
+    for ped in pedestrians.iter_mut() {
         if ped.waypoints.is_empty() || session.arena.frame(ped.frame).is_err() {
             continue;
         }
@@ -1666,7 +2083,7 @@ fn tick_pedestrians(
             }
         }
         if !blocked {
-            for car in &state.traffic_cars {
+            for car in traffic_cars.iter() {
                 let cdx = car.pos[0] - ped.pos[0];
                 let cdz = car.pos[2] - ped.pos[2];
                 if cdx * cdx + cdz * cdz < yield_r2 && (cdx * dir_x + cdz * dir_z) > 0.0 {
@@ -1676,6 +2093,7 @@ fn tick_pedestrians(
             }
         }
         if blocked {
+            // Pause walk animation smoothly at current pose while yielding.
             continue;
         }
 
@@ -1713,10 +2131,20 @@ fn tick_pedestrians(
 
         if moved {
             moved_count += 1;
+            let model = ModelKey(ped.frame);
+            if animated_ped_models.contains(&model)
+                && session.arena.model(model).is_ok()
+                && session
+                    .arena
+                    .tick_original_model_animation(model, dt_ms as i32)
+                    .unwrap_or(false)
+            {
+                animated_count += 1;
+            }
         }
     }
 
-    Ok(moved_count)
+    Ok((moved_count, animated_count))
 }
 
 // ---------------------------------------------------------------------------
@@ -2150,14 +2578,16 @@ fn tick_bridges(session: &mut MissionLoadSession, dt_ms: u32) -> Result<usize, S
 mod tests {
     use super::*;
     use crate::actor_world::TrafficGameInitOwners;
+    use crate::animation_set_keys::ANIMF_ROT;
     use crate::frame_camera::CameraKey;
     use crate::game_camera_projection::GameCameraProjection;
+    use crate::host_message_pump::HostMessagePumpMode;
     use crate::host_scene_adapters::InspectionScreen;
     use crate::indicators::{IndicatorsState, TimerClock};
     use crate::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
     use crate::mission_load_session::MissionOwnedCounts;
     use crate::mission_open_order::{OpenAttempt, OpenResult};
-    use crate::model_loading::{ModelError, ModelKey};
+    use crate::model_loading::ModelError;
     use crate::road_network::{
         ROAD_LANE_FLAG_OFFSET, ROAD_LANE_NEIGHBOR_OFFSET, ROAD_LANE_STRIDE,
         ROAD_LINK_ENDPOINT_OFFSET, ROAD_LINK_SIZE, ROAD_NODE_SIZE, ROAD_VERSION,
@@ -3055,6 +3485,384 @@ mod tests {
         for frame in car_frames {
             assert!(!session.arena.graph.frame_is_on(frame).unwrap());
         }
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    fn synthetic_5ds(bone_name: &[u8]) -> Vec<u8> {
+        let mut key_words: Vec<u16> = vec![ANIMF_ROT as u16, 0, 1, 0];
+        for bits in [1.0f32.to_bits(), 0u32, 0u32, 0u32] {
+            key_words.push((bits & 0xffff) as u16);
+            key_words.push((bits >> 16) as u16);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_le_bytes()); // num_anims
+        payload.extend_from_slice(&10u16.to_le_bytes()); // end_time (400 ms)
+        let table = payload.len();
+        payload.resize(table + 8, 0);
+        let name_at = payload.len() as u32;
+        payload.extend_from_slice(bone_name);
+        payload.push(0);
+        if !payload.len().is_multiple_of(2) {
+            payload.push(0);
+        }
+        let keys_at = payload.len() as u32;
+        for word in key_words {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload[table..table + 4].copy_from_slice(&name_at.to_le_bytes());
+        payload[table + 4..table + 8].copy_from_slice(&keys_at.to_le_bytes());
+
+        let mut bytes = b"5DS\0".to_vec();
+        bytes.extend_from_slice(&20u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    #[test]
+    fn pedestrian_walk_animation_binds_staggers_pauses_on_yield_and_releases_zero_leaks() {
+        let fixture = TestFixture::new("pedestrian-walk-anim");
+        fixture.write("Models/ped01.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/walk1.5ds", &synthetic_5ds(b"base"));
+        let walk_nodes = [
+            ([0.0, 0.0, 0.0], 0x0001, vec![(1, 0, 20.0)]),
+            ([0.0, 0.0, 20.0], 0x0001, vec![(2, 0, 20.0)]),
+            ([20.0, 0.0, 20.0], 0x0001, vec![(3, 0, 20.0)]),
+            ([20.0, 0.0, 0.0], 0x0001, vec![(0, 0, 20.0)]),
+        ];
+        fixture.write("missions/mise01/check.bin", &build_check_bin(&walk_nodes));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        let (player, player_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            2,
+            Some(b"Tommy"),
+            [-100.0, 0.0, -100.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        let (gen_actor, _gen_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            18,
+            Some(b"ped_gen"),
+            [10.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0],
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes()); // version 1
+        payload.push(1u8); // enabled
+        for scalar in [100.0f32, 100.0, 50.0, 90.0, 50.0] {
+            payload.extend_from_slice(&scalar.to_le_bytes());
+        }
+        payload.extend_from_slice(&2u32.to_le_bytes()); // total
+        payload.extend_from_slice(&1u32.to_le_bytes()); // count
+        let mut name_rec = [0u8; 17];
+        name_rec[..9].copy_from_slice(b"ped01.i3d");
+        payload.extend_from_slice(&name_rec);
+        payload.extend_from_slice(&2u32.to_le_bytes()); // weight (2 elements)
+
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .load_traffic_generator_for_test(gen_actor, &payload);
+
+        {
+            let driver = &mut session.driver;
+            let resources = &session.resources;
+            let mut create_model = |arena: &mut ModelArena| {
+                driver
+                    .create_model_frame(arena, resources, scene)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let caches = &mut session.caches;
+            let installation = &session.installation;
+            let cache_memory = &mut session.cache_memory;
+            let mut open_model = |arena: &mut ModelArena, target: ModelKey, name: &[u8]| {
+                caches
+                    .open_static_model(arena, installation, target, name, cache_memory)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let mut rng = session.game_inline.random_source();
+            let mut rand = || rng.next_raw().ok_or_else(|| "rng gone".to_string());
+            let mut owners = TrafficGameInitOwners {
+                arena: &mut session.arena,
+                scene,
+                frame_actor_buffer: &mut session.frame_actor_buffer,
+                create_model: &mut create_model,
+                open_model: &mut open_model,
+                rand: &mut rand,
+                ratios: &session.traffic_ratios,
+                statics: &mut session.traffic_generator,
+                don_ocas: session.game_inline.don_ocas(),
+            };
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .traffic_generator_game_init(&mut owners, gen_actor)
+                .unwrap();
+        }
+
+        // Plant unowned callback flags (`0x1200 | 0x800`) on the first pedestrian's
+        // bone child to verify masking during playback and exact restoration on release.
+        let first_ped_model = session
+            .loader
+            .as_ref()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .traffic_generator(gen_actor)
+            .unwrap()
+            .elements()
+            .unwrap()[0]
+            .frame()
+            .unwrap();
+        let bone_child = session.arena.model(first_ped_model).unwrap().frames[0];
+        session
+            .arena
+            .graph
+            .change_flags(bone_child, 0, UNOWNED_ANIM_CALLBACK_FLAGS)
+            .unwrap();
+        assert_eq!(
+            session.arena.state(bone_child).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
+            UNOWNED_ANIM_CALLBACK_FLAGS
+        );
+
+        let mut city_state = CityTickState::default();
+        let r1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r1.pedestrians_moved, 2);
+        assert_eq!(r1.pedestrians_animated, 2);
+        assert!(city_state.pedestrian_walk_anim_attempted);
+        assert!(city_state.pedestrian_walk_anim_set.is_some());
+        assert_eq!(city_state.animated_ped_models.len(), 2);
+
+        // Callback flags must be masked off during active walk animation playback.
+        assert_eq!(
+            session.arena.state(bone_child).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
+            0
+        );
+        assert!(city_state
+            .saved_ped_callback_flags
+            .iter()
+            .any(|&(f, bits)| f == bone_child && bits == UNOWNED_ANIM_CALLBACK_FLAGS));
+
+        let m0 = ModelKey(city_state.pedestrians[0].frame);
+        let m1 = ModelKey(city_state.pedestrians[1].frame);
+        let t0_after_1 = session.arena.original_model_animation_time(m0, 0).unwrap();
+        let t1_after_1 = session.arena.original_model_animation_time(m1, 0).unwrap();
+        assert_ne!(
+            t0_after_1, t1_after_1,
+            "pedestrians should start with staggered walk phases: t0={t0_after_1} t1={t1_after_1}"
+        );
+
+        // Tick 2: both pedestrians walk and advance their animation clocks.
+        let r2 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r2.pedestrians_moved, 2);
+        assert_eq!(r2.pedestrians_animated, 2);
+        let t0_after_2 = session.arena.original_model_animation_time(m0, 0).unwrap();
+        assert_ne!(t0_after_2, t0_after_1);
+
+        // Place Tommy directly ahead of pedestrian 0 so pedestrian 0 yields and pauses
+        // its walk animation, while pedestrian 1 remains far away and keeps animating.
+        city_state.pedestrians[1].pos = [50.0, 0.0, 50.0];
+        city_state.pedestrians[1].waypoints = vec![[50.0, 0.0, 50.0], [50.0, 0.0, 80.0]];
+        city_state.pedestrians[1].waypoint_idx = 1;
+
+        let p0 = &city_state.pedestrians[0];
+        let wp0 = p0.waypoints[p0.waypoint_idx % p0.waypoints.len()];
+        let dir0 = sanitize_direction([wp0[0] - p0.pos[0], 0.0, wp0[2] - p0.pos[2]]);
+        let block_pos = [
+            p0.pos[0] + dir0[0] * 1.0,
+            p0.pos[1],
+            p0.pos[2] + dir0[2] * 1.0,
+        ];
+        session
+            .arena
+            .set_frame_position(player_frame, block_pos)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+
+        let t0_before_yield = session.arena.original_model_animation_time(m0, 0).unwrap();
+        let t1_before_yield = session.arena.original_model_animation_time(m1, 0).unwrap();
+        let r_yield = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_yield.pedestrians_moved, 1);
+        assert_eq!(r_yield.pedestrians_animated, 1);
+        assert_eq!(
+            session.arena.original_model_animation_time(m0, 0).unwrap(),
+            t0_before_yield,
+            "yielding pedestrian must pause walk animation cleanly"
+        );
+        assert_ne!(
+            session.arena.original_model_animation_time(m1, 0).unwrap(),
+            t1_before_yield,
+            "unblocked pedestrian must keep advancing walk animation"
+        );
+
+        // Clean release unbinds animations, restores callback flags, and releases anim set.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        assert_eq!(
+            session.arena.state(bone_child).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
+            UNOWNED_ANIM_CALLBACK_FLAGS
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(m0, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(m1, 0)
+                .unwrap(),
+            None
+        );
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn nighttime_car_headlights_activate_and_restore_with_zero_leaks() {
+        let fixture = TestFixture::new("night-headlights");
+        let nodes = [
+            build_road_node([0.0, 0.0, 0.0], 11.0, &[(0x8000, 1)]),
+            build_road_node([0.0, 0.0, 60.0], 11.0, &[(0x8000, 0)]),
+        ];
+        let links = [build_road_link([0.0, 0.0, 30.0], 11.0, 0, 1)];
+        fixture.write("missions/mise01/road.bin", &build_road_bin(&nodes, &links));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        let (player, _player_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            2,
+            Some(b"Tommy"),
+            [-60.0, 0.0, -60.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        // Player's car seated via `gameplay_tick.in_car`.
+        let (player_car, player_car_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            4,
+            Some(b"YellowCab"),
+            [-60.0, 0.0, -60.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.gameplay_tick.in_car = Some(player_car);
+
+        // Helper to attach an initially-off child dummy frame under a parent.
+        let attach_child =
+            |session: &mut MissionLoadSession, parent: FrameKey, name: &[u8]| -> FrameKey {
+                let child = session.arena.create_dummy_frame().unwrap();
+                session.arena.set_frame_name(child, Some(name)).unwrap();
+                session.arena.link_frame(child, Some(parent), 0).unwrap();
+                session.arena.set_frame_on(child, 0).unwrap();
+                session.arena.scene_add_frame(scene, child).unwrap();
+                session.arena.release(child).unwrap();
+                child
+            };
+
+        let player_headlight = attach_child(&mut session, player_car_frame, b"cab.LIGHTLI0");
+        let player_stop = attach_child(&mut session, player_car_frame, b"cab.STOP_R");
+
+        let (_traffic_actor, traffic_frame, _wheels) =
+            attach_pooled_traffic_car(&mut session, scene, false);
+        let front_light = attach_child(&mut session, traffic_frame, b"car.LIGHTLI0");
+        let front_billboard = attach_child(&mut session, front_light, b"BILLBOARD");
+        let rear_light = attach_child(&mut session, traffic_frame, b"car.LIGHTRE0");
+        let svetlo = attach_child(&mut session, traffic_frame, b"car.SVETLO_L");
+        let headlight = attach_child(&mut session, traffic_frame, b"car.HEADLIGHT_R");
+        let glow = attach_child(&mut session, traffic_frame, b"car.GLOW_FRONT");
+        let brake_light = attach_child(&mut session, traffic_frame, b"car.LIGHTBR0");
+        let brake_billboard = attach_child(&mut session, brake_light, b"BILLBOARD");
+        let stop_light = attach_child(&mut session, traffic_frame, b"car.STOP_LIGHT");
+
+        let should_light = [
+            player_headlight,
+            front_light,
+            front_billboard,
+            rear_light,
+            svetlo,
+            headlight,
+            glow,
+        ];
+        let should_stay_off = [player_stop, brake_light, brake_billboard, stop_light];
+
+        let mut city_state = CityTickState::default();
+
+        // Daytime mission: headlights must stay off.
+        session.game_inline.set_night_mission(false);
+        let r_day = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_day.traffic_cars_active, 1);
+        assert_eq!(r_day.headlights_lit, 0);
+        for &f in should_light.iter().chain(should_stay_off.iter()) {
+            assert!(!session.arena.graph.frame_is_on(f).unwrap());
+        }
+
+        // Nighttime mission (`MISE01`): headlights/taillights/glows light up, brakes stay off.
+        session.game_inline.set_night_mission(true);
+        let r_night = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_night.headlights_lit, should_light.len());
+        for &f in &should_light {
+            assert!(
+                session.arena.graph.frame_is_on(f).unwrap(),
+                "expected headlight frame {f:?} to be lit at night"
+            );
+        }
+        for &f in &should_stay_off {
+            assert!(
+                !session.arena.graph.frame_is_on(f).unwrap(),
+                "excluded brake/stop frame {f:?} must remain off while cruising"
+            );
+        }
+
+        // Clean release restores original off state & parent links with zero leaks.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        for &f in should_light.iter().chain(should_stay_off.iter()) {
+            assert!(
+                !session.arena.graph.frame_is_on(f).unwrap(),
+                "headlight frame {f:?} must be restored to off on release"
+            );
+        }
+        assert_eq!(
+            session.arena.links(front_billboard).unwrap().parent,
+            Some(front_light)
+        );
+        assert_eq!(
+            session.arena.links(player_headlight).unwrap().parent,
+            Some(player_car_frame)
+        );
+
+        session.gameplay_tick.in_car = None;
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

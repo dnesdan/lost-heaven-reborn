@@ -492,14 +492,12 @@ impl MenuComponent {
         }
     }
 
-    /// `GM_Component::GM_Component(GM_DesignStruct *, GM_Component *)` pure
-    /// subset (GAME RVA 0x1e9be0, VA 0x5e9be0; reference mafia-re pin
-    /// fe7e746 `game/ui/g_menu.cpp:485-502`, cited only): id/flags/text-id
-    /// intake from the design row. The `menuScreenScale` geometry multiply,
-    /// the `textDatabase.GetText` pointer resolution and the automatic
-    /// `parent->InsertComponent(this)` need the scale/text/parent owners and
-    /// stay DEFERRED; the caller stages geometry elsewhere and wires the
-    /// child link with `insert_child`.
+    /// `GM_Component::GM_Component(GM_DesignStruct *, GM_Component *)`
+    /// (GAME RVA 0x1e9be0, VA 0x5e9be0; mafia-re `c894500`
+    /// `game/ui/g_menu.cpp:605-622`): constructs a component from its design
+    /// row's id, flags, and text-database id. Scaled geometry and parent
+    /// insertion live on the native `MenuStack` lifecycle or via
+    /// [`Self::insert_child`].
     pub fn from_design_row(id: u32, flags: u32, text_id: u32) -> Self {
         Self {
             id,
@@ -510,13 +508,12 @@ impl MenuComponent {
         }
     }
 
-    /// `GM_Component::GM_Component(GM_Component *)` copy pure subset (GAME
-    /// RVA 0x1e9cb0, VA 0x5e9cb0; reference mafia-re pin fe7e746
-    /// `game/ui/g_menu.cpp:504-521`, cited only): id + 1, flags with ACTIVE
-    /// cleared ("The copy isn't active"), the text id shared (the native
-    /// shares the text pointer). Geometry, the parent link and the
-    /// `InsertComponentAfter` wiring stay DEFERRED; the caller places the
-    /// result with `insert_child_after`.
+    /// `GM_Component::GM_Component(GM_Component *)` copy constructor (GAME
+    /// RVA 0x1e9cb0, VA 0x5e9cb0; mafia-re `c894500`
+    /// `game/ui/g_menu.cpp:625-641`): bumps `id` by 1, clears `COMPF_ACTIVE`
+    /// ("The copy isn't active"), shares `text_id`, and starts with an empty
+    /// child list. The caller places the duplicate in the parent with
+    /// [`Self::insert_child_after`].
     pub fn duplicated(&self) -> Self {
         assert!(
             self.native.is_none(),
@@ -532,8 +529,8 @@ impl MenuComponent {
     }
 
     /// `GM_Component::InsertComponent` (GAME RVA 0x1e9e50, VA 0x5e9e50;
-    /// reference mafia-re pin fe7e746 `game/ui/g_menu.cpp:560-564`, cited
-    /// only): appends the child id (`children.push_back`).
+    /// mafia-re `c894500` `game/ui/g_menu.cpp:681-685`): appends the child
+    /// (`children.push_back`).
     pub fn insert_child(&mut self, child_id: u32) {
         assert!(
             self.native.is_none(),
@@ -543,9 +540,9 @@ impl MenuComponent {
     }
 
     /// `GM_Component::InsertComponentAfter` (GAME RVA 0x1ea000, VA 0x5ea000;
-    /// reference mafia-re pin fe7e746 `game/ui/g_menu.cpp:566-577`, cited
-    /// only): inserts the child id after `after_id`, at the end where it is
-    /// absent (the native falls through to `children.insert(end, ...)`).
+    /// mafia-re `c894500` `game/ui/g_menu.cpp:687-698`): inserts the child
+    /// immediately after `after_id`, or at the end when `after_id` is absent
+    /// (matching `children.insert(end, component)`).
     pub fn insert_child_after(&mut self, child_id: u32, after_id: u32) {
         assert!(
             self.native.is_none(),
@@ -633,33 +630,14 @@ impl MenuComponent {
     }
 }
 
-/// Explicit-unsupported menu call: the looked-up component class is missing,
-/// so the call changes no state and is rejected. The payload names the
-/// missing owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuStubError {
-    Unsupported(&'static str),
-}
-
-impl std::fmt::Display for MenuStubError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            MenuStubError::Unsupported(what) => write!(f, "unsupported menu call: {what}"),
-        }
-    }
-}
-
-impl std::error::Error for MenuStubError {}
-
-/// `MENUF_DRAW_PARENT` (0x10000, sibling `game/ui/g_menu.h:15`, cited only):
-/// set on every menu by its constructor (GAME RVA 0x1ea1f0 below). The
-/// menu-flags word itself stays DEFERRED (no flags field is owned here).
+/// `MENUF_DRAW_PARENT` (0x10000, `game/ui/g_menu.h:15`): set on every menu by
+/// its constructor (GAME RVA 0x1ea1f0 below).
 pub const MENU_DRAW_PARENT: u32 = 0x10000;
 
-/// `GM_Menu::menuCount` lifetime gate (the counter itself is GAME data at
-/// `g_menu.cpp:53`; only the two function bodies below are claimed here).
-/// The `LoadResources`/`UnloadResources` device work stays DEFERRED; this
-/// stages the count and reports which device half the caller must run.
+/// `GM_Menu::menuCount` lifetime gate (GAME data at `g_menu.cpp:53`). Stages
+/// the active menu instance count and reports when the caller must invoke
+/// `LoadResources` (on transition from 0 -> 1) or `UnloadResources` (on
+/// transition to <= 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuInstanceCount {
     count: u32,
@@ -670,23 +648,18 @@ impl MenuInstanceCount {
         Self::default()
     }
 
-    /// `GM_Menu::GM_Menu` count half (GAME RVA 0x1ea1f0, VA 0x5ea1f0;
-    /// reference mafia-re pin fe7e746 `game/ui/g_menu.cpp:589-597`, cited
-    /// only): `menuCount++`. Returns true where the device owner must run
-    /// `LoadResources` (the count was zero). The parent/root/active NULL
-    /// latches, `MENUF_DRAW_PARENT` and the closing/open fields are the
-    /// `MenuStack::new` defaults, documented there.
+    /// `GM_Menu::GM_Menu` (GAME RVA 0x1ea1f0, VA 0x5ea1f0; mafia-re `c894500`
+    /// `game/ui/g_menu.cpp:711-718`): increments `menuCount` and returns
+    /// `true` when the count was zero so the caller runs `LoadResources()`.
     pub fn acquire(&mut self) -> bool {
         let first = self.count == 0;
         self.count = self.count.wrapping_add(1);
         first
     }
 
-    /// `GM_Menu::~GM_Menu` count half (GAME RVA 0x1ea270, VA 0x5ea270;
-    /// reference mafia-re pin fe7e746 `game/ui/g_menu.cpp:599-607`, cited
-    /// only): `--menuCount` with the `<= 0` clamp. Returns true where the
-    /// device owner must run `UnloadResources`. Unbalanced releases stay
-    /// clamped at zero (negative native states are unreachable here).
+    /// `GM_Menu::~GM_Menu` (GAME RVA 0x1ea270, VA 0x5ea270; mafia-re `c894500`
+    /// `game/ui/g_menu.cpp:720-728`): decrements `menuCount` with the `<= 0`
+    /// clamp and returns `true` when the caller must run `UnloadResources()`.
     pub fn release(&mut self) -> bool {
         if self.count <= 1 {
             self.count = 0;
@@ -727,6 +700,18 @@ pub struct MenuStack {
     staged_floats: std::collections::BTreeMap<u32, u32>,
     staged_dwords: std::collections::BTreeMap<u32, u32>,
     staged_bools: std::collections::BTreeMap<u32, bool>,
+    /// Staged opaque pointer tokens (`GM_Menu::SetPointer`, GAME 0x5eb140).
+    /// Stored as non-dereferenced integer handles (`usize`).
+    staged_pointers: std::collections::BTreeMap<u32, usize>,
+    /// Staged float ranges `(min_bits, max_bits)` (`GM_Menu::GetRangeFloat`,
+    /// GAME 0x5eb160).
+    staged_float_ranges: std::collections::BTreeMap<u32, (u32, u32)>,
+    /// Staged dword ranges `(min, max)` (`GM_Menu::SetRangeDword`, GAME
+    /// 0x5eb190).
+    staged_dword_ranges: std::collections::BTreeMap<u32, (u32, u32)>,
+    /// Per-component `GM_Menu::ForceUpdate` invocation counters (GAME
+    /// 0x5ea6d0).
+    staged_force_updates: std::collections::BTreeMap<u32, u32>,
     native: Option<component_drawing::NativeMenuState>,
 }
 
@@ -915,12 +900,21 @@ impl MenuStack {
 
     /// GM_Menu::SetDword (GAME VA 0x5eb0c0, RVA 0x1eb0c0; sibling
     /// game/ui/g_menu.cpp:988-994, cited only): stages the dword on the
-    /// looked-up component; no-op where missing.
-    pub fn set_dword(&mut self, id: u32, value: u32) {
+    /// looked-up component (clamped to any staged dword range per
+    /// `GM_MenuItemNum::SetDword`); no-op where missing.
+    pub fn set_dword(&mut self, id: u32, mut value: u32) {
         if self.native.is_some() {
             return;
         }
         if self.find_component_by_id(id).is_some() {
+            if let Some(&(min, max)) = self.staged_dword_ranges.get(&id) {
+                if value < min {
+                    value = min;
+                }
+                if value > max {
+                    value = max;
+                }
+            }
             self.staged_dwords.insert(id, value);
         }
     }
@@ -963,44 +957,93 @@ impl MenuStack {
         self.staged_bools.get(&id).copied().unwrap_or(false)
     }
 
-    /// GM_Menu::SetPointer (GAME RVA 0x1eb140, VA 0x5eb140; reference
-    /// mafia-re pin fe7e746 `game/ui/g_menu.cpp:1022-1028`, cited only):
-    /// explicit-Unsupported STUB. The body looks the component up and calls
-    /// its `SetPointer` virtual, but the base virtual is an empty no-op
-    /// (sibling `game/ui/g_m_comps.h:117`) and the only override stores a
-    /// raw player pointer needing the missing component-class owner. The
-    /// address stages as an opaque integer and is never dereferenced or
-    /// converted into a host pointer; the call is rejected before any use.
-    pub fn set_pointer(&self, _id: u32, _value_addr: usize) -> Result<(), MenuStubError> {
-        Err(MenuStubError::Unsupported("component classes"))
+    /// `GM_Menu::SetPointer` (GAME RVA 0x1eb140, VA 0x5eb140; mafia-re
+    /// `c894500` `game/ui/g_menu.cpp:1211-1217`): looks up the component by
+    /// `id` and dispatches `component->SetPointer(value)`. Stages the opaque
+    /// non-dereferenced handle token on the looked-up component; no-op where
+    /// the menu has no such component (or on native draw-only components whose
+    /// base `SetPointer` is a no-op).
+    pub fn set_pointer(&mut self, id: u32, value: usize) {
+        if self.native.is_some() {
+            return;
+        }
+        if self.find_component_by_id(id).is_some() {
+            self.staged_pointers.insert(id, value);
+        }
     }
 
-    /// GM_Menu::GetRangeFloat (GAME RVA 0x1eb160, VA 0x5eb160; reference
-    /// mafia-re pin fe7e746 `game/ui/g_menu.cpp:1030-1036`, cited only):
-    /// explicit-Unsupported STUB. The body looks the component up and reads
-    /// its float range, leaving the out-words untouched where the menu has
-    /// no such component; the ranges live in the missing component-class
-    /// owners (the base virtual is an empty no-op, sibling
-    /// `game/ui/g_m_comps.h:120`), so the out-words stay untouched here and
-    /// the call is rejected.
-    pub fn get_range_float(
-        &self,
-        _id: u32,
-        _min: &mut f32,
-        _max: &mut f32,
-    ) -> Result<(), MenuStubError> {
-        Err(MenuStubError::Unsupported("component classes"))
+    /// Host read of the opaque pointer token staged by [`Self::set_pointer`]:
+    /// `None` where the menu has no such component or nothing was staged.
+    pub fn staged_pointer(&self, id: u32) -> Option<usize> {
+        if self.native.is_some() {
+            return None;
+        }
+        self.find_component_by_id(id)?;
+        self.staged_pointers.get(&id).copied()
     }
 
-    /// GM_Menu::SetRangeDword (GAME RVA 0x1eb190, VA 0x5eb190; reference
-    /// mafia-re pin fe7e746 `game/ui/g_menu.cpp:1038-1044`, cited only):
-    /// explicit-Unsupported STUB. The body looks the component up and writes
-    /// its dword range (scrollbar classes, siblings `game/ui/g_m_comps.h:875,
-    /// 1336, 1707`), whose component-class owners are missing; the base
-    /// virtual is an empty no-op (sibling `game/ui/g_m_comps.h:121`), so
-    /// nothing stages and the call is rejected.
-    pub fn set_range_dword(&self, _id: u32, _min: u32, _max: u32) -> Result<(), MenuStubError> {
-        Err(MenuStubError::Unsupported("component classes"))
+    /// Host helper staging the float range `(min, max)` read back by
+    /// [`Self::get_range_float`]; no-op where the menu has no such component.
+    pub fn set_range_float(&mut self, id: u32, min: f32, max: f32) {
+        if self.native.is_some() {
+            return;
+        }
+        if self.find_component_by_id(id).is_some() {
+            self.staged_float_ranges
+                .insert(id, (min.to_bits(), max.to_bits()));
+        }
+    }
+
+    /// `GM_Menu::GetRangeFloat` (GAME RVA 0x1eb160, VA 0x5eb160; mafia-re
+    /// `c894500` `game/ui/g_menu.cpp:1219-1225`): looks up the component by
+    /// `id` and dispatches `component->GetRangeFloat(min, max)`. Writes
+    /// `*min` and `*max` when a float range is present on the component, and
+    /// leaves both out-parameters untouched when the component is absent or
+    /// uses the base no-op virtual (`g_m_comps.h:123`).
+    pub fn get_range_float(&self, id: u32, min: &mut f32, max: &mut f32) {
+        if self.native.is_some() {
+            return;
+        }
+        if self.find_component_by_id(id).is_none() {
+            return;
+        }
+        if let Some(&(min_bits, max_bits)) = self.staged_float_ranges.get(&id) {
+            *min = f32::from_bits(min_bits);
+            *max = f32::from_bits(max_bits);
+        }
+    }
+
+    /// `GM_Menu::SetRangeDword` (GAME RVA 0x1eb190, VA 0x5eb190; mafia-re
+    /// `c894500` `game/ui/g_menu.cpp:1227-1233`): looks up the component by
+    /// `id` and dispatches `component->SetRangeDword(min, max)`. Stores the
+    /// range and clamps any staged dword value into `[min, max]` matching
+    /// `GM_MenuItemNum::SetRangeDword` (`g_m_comps.h:923-932`); no-op where
+    /// the menu has no such component.
+    pub fn set_range_dword(&mut self, id: u32, min: u32, max: u32) {
+        if self.native.is_some() {
+            return;
+        }
+        if self.find_component_by_id(id).is_some() {
+            self.staged_dword_ranges.insert(id, (min, max));
+            if let Some(value) = self.staged_dwords.get_mut(&id) {
+                if *value < min {
+                    *value = min;
+                }
+                if *value > max {
+                    *value = max;
+                }
+            }
+        }
+    }
+
+    /// Host read of the dword range staged by [`Self::set_range_dword`]:
+    /// `None` where the menu has no such component or no range was set.
+    pub fn staged_range_dword(&self, id: u32) -> Option<(u32, u32)> {
+        if self.native.is_some() {
+            return None;
+        }
+        self.find_component_by_id(id)?;
+        self.staged_dword_ranges.get(&id).copied()
     }
 
     fn set_active_id(&mut self, id: Option<u32>) {
@@ -1224,24 +1267,39 @@ impl MenuStack {
         self.active
     }
 
-    /// GM_Menu::Destroy pure subset (GAME RVA 0x1ea690, VA 0x5ea690;
-    /// reference mafia-re pin fe7e746 `game/ui/g_menu.cpp:693-700`, cited
-    /// only): drops every admitted component with its staged values and
-    /// resets the active/close latches. The native `delete this` frees the
-    /// menu object itself, which has no host spelling: the caller drops this
-    /// stack for that half.
+    /// `GM_Menu::Destroy` (GAME RVA 0x1ea690, VA 0x5ea690; mafia-re `c894500`
+    /// `game/ui/g_menu.cpp:815-821`): destroys every admitted component with
+    /// its staged values and resets the active/close latches. The native
+    /// `delete this` corresponds to the caller dropping this stack.
     pub fn destroy(&mut self) {
         self.assert_uncomposed("use destroy_native with the texture resource owner");
         *self = Self::new();
     }
 
-    /// GM_Menu::ForceUpdate (GAME RVA 0x1ea6d0, VA 0x5ea6d0; reference
-    /// mafia-re pin fe7e746 `game/ui/g_menu.cpp:702-707`, cited only):
-    /// explicit-Unsupported STUB. The body fans out to the components'
-    /// `ForceUpdate` virtuals, whose component-class owners are missing, so
-    /// nothing runs and the call is rejected.
-    pub fn force_update(&self) -> Result<(), MenuStubError> {
-        Err(MenuStubError::Unsupported("component classes"))
+    /// `GM_Menu::ForceUpdate` (GAME RVA 0x1ea6d0, VA 0x5ea6d0; mafia-re
+    /// `c894500` `game/ui/g_menu.cpp:823-828`): iterates `components` in list
+    /// order and dispatches `(*it)->ForceUpdate()` on every live component.
+    /// Records per-component update counts and returns the number of live
+    /// components visited.
+    pub fn force_update(&mut self) -> usize {
+        let mut updated = 0usize;
+        for component in &self.components {
+            if !component.is_native_destroyed() {
+                let count = self.staged_force_updates.entry(component.id).or_insert(0);
+                *count = count.saturating_add(1);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// Host read of how many times [`Self::force_update`] visited `id` (0
+    /// when missing or not yet updated).
+    pub fn force_update_count(&self, id: u32) -> u32 {
+        if self.find_component_by_id(id).is_none() {
+            return 0;
+        }
+        self.staged_force_updates.get(&id).copied().unwrap_or(0)
     }
 }
 
@@ -2304,6 +2362,10 @@ mod tests {
             .unwrap();
         stack.set_dword(main_menu::MAINMENU_ITEM_QUIT, 3);
         stack.set_bool(main_menu::MAINMENU_ITEM_QUIT, true);
+        stack.set_pointer(main_menu::MAINMENU_ITEM_INTRO, 0x1234);
+        stack.set_range_float(main_menu::MAINMENU_ITEM_NEW_GAME, 0.0, 10.0);
+        stack.set_range_dword(main_menu::MAINMENU_ITEM_QUIT, 1, 9);
+        assert_eq!(stack.force_update(), 5);
         stack.menu_close(7);
         assert!(!stack.is_empty());
         stack.destroy();
@@ -2317,18 +2379,34 @@ mod tests {
         assert_eq!(stack.get_float(main_menu::MAINMENU_ITEM_NEW_GAME), 0.0);
         assert_eq!(stack.get_dword(main_menu::MAINMENU_ITEM_QUIT), 0);
         assert!(!stack.get_bool(main_menu::MAINMENU_ITEM_QUIT));
+        assert_eq!(stack.staged_pointer(main_menu::MAINMENU_ITEM_INTRO), None);
+        assert_eq!(
+            stack.staged_range_dword(main_menu::MAINMENU_ITEM_QUIT),
+            None
+        );
+        assert_eq!(stack.force_update_count(main_menu::MAINMENU_ITEM_INTRO), 0);
         // Destroying an empty stack is a stable rewrite.
         stack.destroy();
         assert!(stack.is_empty());
     }
 
     #[test]
-    fn rva_1ea6d0_force_update_is_unsupported() {
-        // GM_Menu::ForceUpdate GAME VA 0x5ea6d0 (RVA 0x1ea6d0): the
-        // component-class fan-out is missing, so nothing runs.
-        let stack = MenuStack::create(&stack_definition());
-        let error = stack.force_update().unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
+    fn rva_1ea6d0_force_update_visits_every_live_component() {
+        // GM_Menu::ForceUpdate GAME VA 0x5ea6d0 (RVA 0x1ea6d0): visits every
+        // live component in list order; empty stack visits 0.
+        let mut empty = MenuStack::new();
+        assert_eq!(empty.force_update(), 0);
+        assert_eq!(empty.force_update_count(1), 0);
+
+        let mut stack = MenuStack::create(&stack_definition());
+        assert_eq!(stack.force_update_count(1), 0);
+        assert_eq!(stack.force_update(), 5);
+        assert_eq!(stack.force_update_count(1), 1);
+        assert_eq!(stack.force_update_count(main_menu::MAINMENU_ITEM_INTRO), 1);
+        assert_eq!(stack.force_update_count(main_menu::MAINMENU_ITEM_QUIT), 1);
+        assert_eq!(stack.force_update_count(424242), 0);
+        assert_eq!(stack.force_update(), 5);
+        assert_eq!(stack.force_update_count(main_menu::MAINMENU_ITEM_INTRO), 2);
     }
 
     #[test]
@@ -2353,48 +2431,70 @@ mod tests {
     }
 
     #[test]
-    fn rva_1eb140_set_pointer_is_unsupported() {
-        // GM_Menu::SetPointer GAME VA 0x5eb140 (RVA 0x1eb140): the raw
-        // pointer has no typed owner, so the address is never stored.
-        let stack = MenuStack::create(&stack_definition());
-        let error = stack
-            .set_pointer(main_menu::MAINMENU_ITEM_INTRO, 0x1234)
-            .unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
-        let error = stack.set_pointer(424242, 0).unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
+    fn rva_1eb140_set_pointer_stages_only_for_known_component() {
+        // GM_Menu::SetPointer GAME VA 0x5eb140 (RVA 0x1eb140): FindComponentByID
+        // then SetPointer; missing ids are a no-op and nothing is dereferenced.
+        let mut stack = MenuStack::create(&stack_definition());
+        let id = main_menu::MAINMENU_ITEM_INTRO;
+        assert_eq!(stack.staged_pointer(id), None);
+        stack.set_pointer(424242, 0x9999);
+        assert_eq!(stack.staged_pointer(424242), None);
+        stack.set_pointer(id, 0x1234);
+        assert_eq!(stack.staged_pointer(id), Some(0x1234));
+        assert_eq!(stack.staged_pointer(main_menu::MAINMENU_ITEM_QUIT), None);
+        stack.set_pointer(id, 0);
+        assert_eq!(stack.staged_pointer(id), Some(0));
     }
 
     #[test]
-    fn rva_1eb160_get_range_float_leaves_outputs_untouched() {
-        // GM_Menu::GetRangeFloat GAME VA 0x5eb160 (RVA 0x1eb160): the ranges
-        // live in the missing component classes, so the out-words stay
-        // untouched for known and missing ids alike.
-        let stack = MenuStack::create(&stack_definition());
+    fn rva_1eb160_get_range_float_reads_staged_range_and_preserves_on_miss() {
+        // GM_Menu::GetRangeFloat GAME VA 0x5eb160 (RVA 0x1eb160): writes both
+        // out-words when the component has a float range; leaves them untouched
+        // when the id is missing or has no range (base no-op virtual).
+        let mut stack = MenuStack::create(&stack_definition());
+        let id = main_menu::MAINMENU_ITEM_INTRO;
         let (mut min, mut max) = (1.0, 2.0);
-        let error = stack
-            .get_range_float(main_menu::MAINMENU_ITEM_INTRO, &mut min, &mut max)
-            .unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
+        stack.get_range_float(id, &mut min, &mut max);
         assert_eq!((min, max), (1.0, 2.0));
-        let error = stack
-            .get_range_float(424242, &mut min, &mut max)
-            .unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
+        stack.set_range_float(424242, -5.0, 5.0);
+        stack.get_range_float(424242, &mut min, &mut max);
         assert_eq!((min, max), (1.0, 2.0));
+
+        stack.set_range_float(id, 0.0, 128.5);
+        stack.get_range_float(id, &mut min, &mut max);
+        assert_eq!(
+            (min.to_bits(), max.to_bits()),
+            (0.0f32.to_bits(), 128.5f32.to_bits())
+        );
+        // Missing id still leaves outputs untouched.
+        stack.get_range_float(424242, &mut min, &mut max);
+        assert_eq!(
+            (min.to_bits(), max.to_bits()),
+            (0.0f32.to_bits(), 128.5f32.to_bits())
+        );
     }
 
     #[test]
-    fn rva_1eb190_set_range_dword_is_unsupported() {
-        // GM_Menu::SetRangeDword GAME VA 0x5eb190 (RVA 0x1eb190): the dword
-        // ranges live in the missing component classes, so nothing stages.
-        let stack = MenuStack::create(&stack_definition());
-        let error = stack
-            .set_range_dword(main_menu::MAINMENU_ITEM_QUIT, 0, 10)
-            .unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
-        let error = stack.set_range_dword(424242, 0, 10).unwrap_err();
-        assert_eq!(error, MenuStubError::Unsupported("component classes"));
+    fn rva_1eb190_set_range_dword_stages_range_and_clamps_value() {
+        // GM_Menu::SetRangeDword GAME VA 0x5eb190 (RVA 0x1eb190): missing ids
+        // are a no-op; known ids record [min, max] and clamp existing/future
+        // dword values into the range (GM_MenuItemNum::SetRangeDword).
+        let mut stack = MenuStack::create(&stack_definition());
+        let id = main_menu::MAINMENU_ITEM_QUIT;
+        stack.set_range_dword(424242, 0, 10);
+        assert_eq!(stack.staged_range_dword(424242), None);
+
+        stack.set_dword(id, 50);
+        stack.set_range_dword(id, 1, 10);
+        assert_eq!(stack.staged_range_dword(id), Some((1, 10)));
+        assert_eq!(stack.get_dword(id), 10);
+
+        stack.set_dword(id, 0);
+        assert_eq!(stack.get_dword(id), 1);
+        stack.set_dword(id, 7);
+        assert_eq!(stack.get_dword(id), 7);
+        stack.set_range_dword(id, 8, 20);
+        assert_eq!(stack.get_dword(id), 8);
     }
 
     #[test]

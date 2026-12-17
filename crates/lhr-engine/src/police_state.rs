@@ -822,6 +822,27 @@ impl PoliceGameInitState {
         true
     }
 
+    /// Original `C_shvestky::DriveCar` car association update: when the police
+    /// manager is active and `human` already has a pursuit record, updates its
+    /// tracked vehicle to `Some(car)` (matching `CMD_POLICEMANAGER_ADD` calling
+    /// `AddPerson` followed unconditionally by `DriveCar`).
+    pub fn drive_car(&mut self, human: PoliceHumanId, car: PoliceActorId) -> bool {
+        if human == 0 || !self.active {
+            return false;
+        }
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| record.human == human)
+        {
+            record.car = Some(car);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Original `C_shvestky::DelPerson` 0x49ca50 registry transition: the
     /// same null/inactive/empty guards as `AddPerson`, then a back-to-front
     /// search for the human's record. The found record is removed with
@@ -1103,14 +1124,10 @@ impl PoliceGameInitState {
             .count() as u32
     }
 
-    /// Road-block policeman checkout at GAME VA 0x49e560 (RVA 0x9e560):
-    /// Ghidra procedure with a 28-instruction body (REA ev_4c9c3cd8) taking
-    /// the last free `road_block_iris` (`S_road_block_iris`, actor plus
-    /// `free` at +0x4, mafia-re game/ai/C_shvestky.h:125-129), marking it
-    /// used and returning its actor (`None` for the native null when none is
-    /// free). Working name: the PS2 `FreeTempIris`/`GetTempIris` pair
-    /// (header lines 228-231) documents the family; no PC symbol is
-    /// evidenced for this outline.
+    /// `C_shvestky::GetTempIris` (GAME VA `0x49e560`, RVA `0x9e560`; mafia-re
+    /// `c894500` `game/ai/C_shvestky.cpp:1778-1794`): takes the last free
+    /// `road_block_iris`, marks it used, and returns its actor (`None` when
+    /// none is free).
     pub fn take_free_road_block_iris(&mut self) -> Option<PoliceActorId> {
         let index = self
             .road_block_irises
@@ -1118,6 +1135,56 @@ impl PoliceGameInitState {
             .rposition(|entry| entry.free)?;
         self.road_block_irises[index].free = false;
         Some(self.road_block_irises[index].actor)
+    }
+
+    /// `C_shvestky::FreeTempIris` (GAME VA `0x49e5a0`, RVA `0x9e5a0`; mafia-re
+    /// `c894500` `game/ai/C_shvestky.cpp:1797-1814`): scans `road_block_irises`
+    /// back-to-front for `actor`. When found, if `!entry.free`, marks
+    /// `entry.free = true`, removes it from the game's temporary actors
+    /// (`InternTempActDel`), and deactivates it (`Deactivate`). Returns `true`
+    /// whenever `actor` was found (even if already free), `false` otherwise.
+    pub fn free_road_block_iris(
+        &mut self,
+        actor: PoliceActorId,
+        host: &mut impl FreeRoadBlockIrisHost,
+    ) -> bool {
+        for entry in self.road_block_irises.iter_mut().rev() {
+            if entry.actor == actor {
+                if !entry.free {
+                    entry.free = true;
+                    host.intern_temp_act_del(entry.actor);
+                    host.deactivate_iris(entry.actor);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `C_shvestky::IdePoliciePoPlayeroviBoPumper` (GAME VA `0x4a01c0`, RVA
+    /// `0xa01c0`; mafia-re `c894500` `game/ai/C_shvestky.cpp:2468-2482`):
+    /// returns `false` when `player` is `None`; returns `true` if
+    /// `PocetNasranychZivych(player)` is nonzero; otherwise scans `records`
+    /// back-to-front and returns `true` if any record for `player` has
+    /// `(record.state != 0 || record.alerted) && !record.nevi`.
+    pub fn player_pursuit_active(
+        &self,
+        player: Option<PoliceHumanId>,
+        angry: &[Vec<PoliceActorId>],
+        is_dead: impl Fn(PoliceActorId) -> bool,
+    ) -> bool {
+        let Some(player) = player else {
+            return false;
+        };
+        if self.angry_alive_count_for_human(angry, player, is_dead) != 0 {
+            return true;
+        }
+        for record in self.records.iter().rev() {
+            if record.human == player && (record.state != 0 || record.alerted) && !record.nevi {
+                return true;
+            }
+        }
+        false
     }
 
     /// Road-block enemy checkout at GAME VA 0x49e610 (RVA 0x9e610):
@@ -2326,13 +2393,6 @@ pub enum WantedClockAction {
     RefreshSchedule { announce_full_bar: bool },
 }
 
-/// Still-unimplemented police dispatch. Entries name the original PC
-/// addresses; the vulgar working names are retired.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PoliceDispatchError {
-    Unsupported { entry: u32 },
-}
-
 /// `C_shvestky::SetActive` 0x49b860 (`POLICEMANAGER_ON`).
 pub const SET_ACTIVE_ENTRY: u32 = 0x49b860;
 /// `C_shvestky::AddPerson` 0x49c7e0 (`POLICEMANAGER_ADD`).
@@ -2416,6 +2476,13 @@ pub struct PoliceWeaponLoadout {
 pub struct PoliceRoadBlockSlot {
     pub node: u16,
     pub actors: Vec<PoliceActorId>,
+}
+
+/// Host callbacks for `C_shvestky::FreeTempIris` (GAME VA `0x49e5a0`,
+/// RVA `0x9e5a0`; mafia-re `c894500` `game/ai/C_shvestky.cpp:1797-1814`).
+pub trait FreeRoadBlockIrisHost {
+    fn intern_temp_act_del(&mut self, actor: PoliceActorId);
+    fn deactivate_iris(&mut self, actor: PoliceActorId);
 }
 
 /// Host contract for `C_shvestky::GameDone` (`0x499dc0`, `C_shvestky.cpp:71-150`).
@@ -3130,35 +3197,6 @@ pub fn police_game_done(
         }
     }
     state.road_block_enemies.clear();
-}
-
-/// Road-block iris release at GAME VA 0x49e5a0 (RVA 0x9e5a0): Ghidra
-/// procedure with a 44-instruction body (REA ev_ea3337a2) scanning the
-/// road-block irises for the actor; where found, it marks the entry free and
-/// notifies the game (`STUB: GAME` callee 0x5a7d40 through the mission global)
-/// and radar (`STUB: GAME` callee 0x445bb0) owners before reporting success.
-/// Both owners stay outside this contract, so the boundary is explicit.
-/// Working name: the PS2 `FreeTempIris` documents the family (mafia-re
-/// game/ai/C_shvestky.h:228-231); no PC symbol is evidenced for this
-/// outline.
-pub fn free_road_block_iris(_actor: PoliceActorId) -> Result<bool, PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: FREE_ROAD_BLOCK_IRIS_ENTRY,
-    })
-}
-
-/// Player-pursuit predicate at GAME VA 0x4a01c0 (RVA 0xa01c0): Ghidra
-/// procedure with a 48-instruction body (REA ev_db6707a2) reading the mission
-/// player through the game owner (`STUB: GAME` global 0x63788c), reporting
-/// whether any `PocetNasranychZivych` 0x49d4b0 angry survivor exists, else
-/// whether some record is filed (`state` nonzero or `alerted`) without
-/// `nevi`. The mission player owner stays outside this contract, so the
-/// boundary is explicit. Working name: no upstream symbol is evidenced for
-/// this outline.
-pub fn player_pursuit_active() -> Result<bool, PoliceDispatchError> {
-    Err(PoliceDispatchError::Unsupported {
-        entry: PLAYER_PURSUIT_ACTIVE_ENTRY,
-    })
 }
 
 /// Chase-status word of `C_sledovacka::S_ELEMENT` (`E_STATUS`, mafia-re
@@ -5442,29 +5480,104 @@ mod tests {
     }
 
     #[test]
-    fn rva_9e5a0_free_road_block_iris_reports_unsupported() {
-        // GAME VA 0x49e5a0 (RVA 0x9e5a0): the game/radar notify owners stay
-        // outside this contract.
+    fn rva_9e5a0_free_road_block_iris_marks_free_and_notifies_host_in_order() {
+        // GAME VA 0x49e5a0 (RVA 0x9e5a0) C_shvestky::FreeTempIris: scans
+        // back-to-front; frees non-free match calling InternTempActDel then
+        // Deactivate; already-free match returns true without calling host;
+        // missing actor returns false.
         assert_eq!(FREE_ROAD_BLOCK_IRIS_ENTRY, 0x49e5a0);
-        assert_eq!(
-            free_road_block_iris(5),
-            Err(PoliceDispatchError::Unsupported {
-                entry: FREE_ROAD_BLOCK_IRIS_ENTRY
-            })
-        );
+        #[derive(Default)]
+        struct LogHost {
+            events: Vec<(&'static str, PoliceActorId)>,
+        }
+        impl FreeRoadBlockIrisHost for LogHost {
+            fn intern_temp_act_del(&mut self, actor: PoliceActorId) {
+                self.events.push(("del", actor));
+            }
+            fn deactivate_iris(&mut self, actor: PoliceActorId) {
+                self.events.push(("deactivate", actor));
+            }
+        }
+
+        let mut state = PoliceGameInitState::default();
+        state.road_block_irises.push(PoliceRoadBlockIris {
+            actor: 10,
+            free: true,
+        });
+        state.road_block_irises.push(PoliceRoadBlockIris {
+            actor: 20,
+            free: false,
+        });
+        let mut host = LogHost::default();
+
+        assert!(!state.free_road_block_iris(99, &mut host));
+        assert!(host.events.is_empty());
+
+        // Already free: returns true without calling host.
+        assert!(state.free_road_block_iris(10, &mut host));
+        assert!(host.events.is_empty());
+
+        // In-use iris: marks free, then InternTempActDel, then Deactivate.
+        assert!(state.free_road_block_iris(20, &mut host));
+        assert!(state.road_block_irises[1].free);
+        assert_eq!(host.events, vec![("del", 20), ("deactivate", 20)]);
+
+        // Calling again now sees it already free and does not re-notify host.
+        host.events.clear();
+        assert!(state.free_road_block_iris(20, &mut host));
+        assert!(host.events.is_empty());
     }
 
     #[test]
-    fn rva_a01c0_player_pursuit_active_reports_unsupported() {
-        // GAME VA 0x4a01c0 (RVA 0xa01c0): the mission player owner stays
-        // outside this contract.
+    fn rva_a01c0_player_pursuit_active_checks_alive_angry_then_record_flags() {
+        // GAME VA 0x4a01c0 (RVA 0xa01c0) C_shvestky::IdePoliciePoPlayeroviBoPumper:
+        // false without player; true if any living angry policeman exists;
+        // otherwise true iff a player record has (state != 0 || alerted) && !nevi.
         assert_eq!(PLAYER_PURSUIT_ACTIVE_ENTRY, 0x4a01c0);
-        assert_eq!(
-            player_pursuit_active(),
-            Err(PoliceDispatchError::Unsupported {
-                entry: PLAYER_PURSUIT_ACTIVE_ENTRY
-            })
-        );
+        let mut state = PoliceGameInitState::default();
+        let mut angry: Vec<Vec<PoliceActorId>> = Vec::new();
+
+        // No player -> false.
+        assert!(!state.player_pursuit_active(None, &angry, |_| false));
+        // Player with no record -> false.
+        assert!(!state.player_pursuit_active(Some(1), &angry, |_| false));
+
+        // Add record for player (state=0, alerted=false, nevi=false) and one dead angry actor.
+        state.records.push(PolicePursuitRecord::new(1));
+        angry.push(vec![50]);
+        assert!(!state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+
+        // Living angry actor -> true even when state==0 && !alerted && nevi==true.
+        state.records[0].nevi = true;
+        assert!(state.player_pursuit_active(Some(1), &angry, |_| false));
+
+        // With angry actor dead and nevi==true -> false even if state != 0 and alerted.
+        state.records[0].state = SHVSTATE_ARREST;
+        state.records[0].alerted = true;
+        assert!(!state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+
+        // Clearing nevi with state != 0 -> true.
+        state.records[0].nevi = false;
+        assert!(state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+
+        // state == 0, alerted == true, nevi == false -> true.
+        state.records[0].state = 0;
+        state.records[0].alerted = true;
+        assert!(state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+
+        // state == 0, alerted == false, nevi == false -> false.
+        state.records[0].alerted = false;
+        assert!(!state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+
+        // Another human's active record does not trigger pursuit for player 1.
+        let mut other = PolicePursuitRecord::new(2);
+        other.state = SHVSTATE_KILL;
+        other.alerted = true;
+        other.nevi = false;
+        state.records.push(other);
+        angry.push(Vec::new());
+        assert!(!state.player_pursuit_active(Some(1), &angry, |a| a == 50));
+        assert!(state.player_pursuit_active(Some(2), &angry, |a| a == 50));
     }
 
     #[test]

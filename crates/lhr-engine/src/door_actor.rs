@@ -428,11 +428,11 @@ impl Default for DoorControlState {
     }
 }
 
-/// RVA 0x39390, VA 0x439390 (`C_door::~C_door`, mafia-re fe7e746
-/// `game/actors/C_door.cpp:15-19`).
-/// FUNCTION marker: the declared destructor body is empty apart from the
-/// compiler-emitted vtable store handled by construction; no byte is read or
-/// written, so the host drop path performs no additional work.
+/// RVA 0x39390, VA 0x439390 (`C_door::~C_door`, mafia-re c894500
+/// `game/actors/C_door.cpp:39-41`).
+///
+/// The declared destructor body is empty (the compiler emits only the vtable
+/// reset before `C_actor::~C_actor()` runs in the caller's destruction chain).
 pub fn door_destructor_empty() {}
 
 /// Working-name projection of `C_door::ResetUnknown110` (mafia-re fe7e746
@@ -461,12 +461,28 @@ impl DoorState {
     }
 }
 
-/// RVA 0x3bab0, VA 0x43bab0 (`C_door::GetBoundPoints2D`, mafia-re fe7e746
-/// `game/actors/C_door.cpp:125-131`).
-/// STUB: explicit Unsupported. The native body logs and delegates to
-/// `C_actor::GetBoundPoints2D`; the frame/sector owners that resolve the
-/// hierarchy points do not exist here, so no points are produced.
-pub fn door_bound_points_2d_unsupported() {}
+/// RVA 0x3bab0, VA 0x43bab0 (`C_door::GetBoundPoints2D`, mafia-re c894500
+/// `game/actors/C_door.cpp:590-598`).
+///
+/// Transforms `door.leaf_end` (+0x174) by `frame->GetMatrix()` when the door's
+/// frame is present (`leaf_end * frame->GetMatrix()`), appends the XZ world
+/// projection `[v.x, v.z]` to `points`, and returns `true`. Returns `false`
+/// without mutating `points` when `frame_world_matrix` is `None` (native
+/// `!frame`). Matches the native body where the second `I3D_frame*` parameter
+/// is ignored.
+pub fn door_get_bound_points_2d(
+    door: &DoorState,
+    frame_world_matrix: Option<&SMatrix>,
+    points: &mut Vec<[f32; 2]>,
+) -> bool {
+    let matrix = match frame_world_matrix {
+        Some(matrix) => matrix,
+        None => return false,
+    };
+    let world = matrix.transform_point(door.leaf_end);
+    points.push([world[0], world[2]]);
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -641,9 +657,42 @@ mod tests {
     }
 
     #[test]
-    fn door_bound_points_rva_3bab0_is_unsupported_stub() {
-        // STUB: GAME 0x43bab0 (VA 0x43bab0), mafia-re fe7e746
-        // game/actors/C_door.cpp:125-131: frame owner deferred.
-        door_bound_points_2d_unsupported();
+    fn door_bound_points_rva_3bab0_transforms_leaf_end_to_xz() {
+        // FUNCTION: GAME 0x43bab0 (RVA 0x3bab0), mafia-re c894500
+        // game/actors/C_door.cpp:590-598.
+        let mut state = constructed();
+        state.leaf_end = [1.5, 2.0, -0.75];
+
+        // Null frame returns false and leaves points untouched.
+        let mut points = vec![[9.0, 8.0]];
+        assert!(!door_get_bound_points_2d(&state, None, &mut points));
+        assert_eq!(points, vec![[9.0, 8.0]]);
+
+        // Identity matrix pushes [leaf_end.x, leaf_end.z] directly.
+        let identity = SMatrix::identity();
+        assert!(door_get_bound_points_2d(
+            &state,
+            Some(&identity),
+            &mut points
+        ));
+        assert_eq!(points, vec![[9.0, 8.0], [1.5, -0.75]]);
+
+        // 90-degree Y rotation + translation: row-vector * row-major matrix.
+        // row0 = (0, 0, -1, 0), row1 = (0, 1, 0, 0), row2 = (1, 0, 0, 0), row3 = (10, 20, 30, 1)
+        // v = (1.5, 2.0, -0.75) -> x' = -0.75 + 10 = 9.25, z' = -1.5 + 30 = 28.5
+        let rot_translate = SMatrix {
+            elements: [
+                0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 10.0, 20.0, 30.0, 1.0,
+            ],
+        };
+        let mut transformed = Vec::new();
+        assert!(door_get_bound_points_2d(
+            &state,
+            Some(&rot_translate),
+            &mut transformed
+        ));
+        assert_eq!(transformed.len(), 1);
+        assert_eq!(transformed[0][0].to_bits(), 9.25f32.to_bits());
+        assert_eq!(transformed[0][1].to_bits(), 28.5f32.to_bits());
     }
 }

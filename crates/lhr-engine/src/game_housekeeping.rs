@@ -234,18 +234,70 @@ pub fn cb_del_frame(frame: &HousekeepingFrame, list: &mut Vec<FramePlacement>) {
     }
 }
 
-/// STUB: GAME RVA 0x1b0300, VA 0x5b0300 (`game.cpp:3226-3230`,
-/// `C_game::AddFramePlacement`): unwritten upstream. The full placement
-/// record (position, rotation, scale and parent per `game.h`
-/// `S_frame_placement`) stays with the placement owner; the minimal
-/// [`FramePlacement`] cannot represent the add, so no list write is claimed.
+/// Native `C_game::AddFramePlacement` entry (GAME RVA 0x1b0300, VA 0x5b0300).
 pub const ADD_FRAME_PLACEMENT_ENTRY: u32 = 0x5b0300;
 
-/// Original `C_game::AddFramePlacement` stub: always reports the boundary.
-pub fn add_frame_placement(_frame: FrameId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_FRAME_PLACEMENT_ENTRY,
-    })
+/// Full value record of `C_game::S_frame_placement` (`game.h:363-371`) used by
+/// [`add_frame_placement`]: frame handle, parent (`None` for native NULL),
+/// local position, PC-layout quaternion `[s, x, y, z]`, local scale, and
+/// visibility flag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FramePlacementRecord {
+    pub frame: FrameId,
+    pub parent: Option<FrameId>,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    pub on: bool,
+}
+
+/// Frame-state reader for [`add_frame_placement`] (`game.cpp:4504-4525`).
+pub trait FramePlacementBackend {
+    /// Returns `true` when `GetFrameActor(frm)` holds a non-NULL actor pointer.
+    fn frame_has_actor(&self, frame: FrameId) -> bool;
+    fn get_parent(&self, frame: FrameId) -> Option<FrameId>;
+    fn get_pos(&self, frame: FrameId) -> [f32; 3];
+    fn get_rot(&self, frame: FrameId) -> [f32; 4];
+    fn get_scale(&self, frame: FrameId) -> [f32; 3];
+    fn is_on(&self, frame: FrameId) -> bool;
+}
+
+/// FUNCTION: GAME RVA 0x1b0300, VA 0x5b0300 (`game.cpp:4503-4525`,
+/// `C_game::AddFramePlacement`).
+/// Records a non-actor frame's current placement once in `placements` (reverse
+/// scan for duplicates), reading `parent`, `pos`, `rot`, `scale`, and `on` in
+/// native order. Returns `true` when appended, `false` when `frame` is `None`,
+/// belongs to an actor, or is already listed.
+pub fn add_frame_placement(
+    placements: &mut Vec<FramePlacementRecord>,
+    frame: Option<FrameId>,
+    backend: &impl FramePlacementBackend,
+) -> bool {
+    let Some(frame) = frame else {
+        return false;
+    };
+    if backend.frame_has_actor(frame) {
+        return false;
+    }
+    for existing in placements.iter().rev() {
+        if existing.frame == frame {
+            return false;
+        }
+    }
+    let parent = backend.get_parent(frame);
+    let pos = backend.get_pos(frame);
+    let rot = backend.get_rot(frame);
+    let scale = backend.get_scale(frame);
+    let on = backend.is_on(frame);
+    placements.push(FramePlacementRecord {
+        frame,
+        parent,
+        pos,
+        rot,
+        scale,
+        on,
+    });
+    true
 }
 
 /// FUNCTION: GAME 0x5b1da0 (`game.cpp:3252`, `C_game::InventoryStackClear`).
@@ -265,77 +317,280 @@ pub fn character_stack_clear(stack: &mut Vec<u32>) {
     stack.clear();
 }
 
-/// STUB: GAME RVA 0x1b1e10, VA 0x5b1e10 (`game.cpp:3259-3263`,
-/// `C_game::InventoryStackPush`): unwritten upstream; the human inventory
-/// owner is deferred.
+/// `HUMAN_PROPERTY_*` indices (`game/actors/C_human.h:19-91`).
+pub const HUMAN_PROPERTY_STRENGTH: usize = 0;
+pub const HUMAN_PROPERTY_ENERGY: usize = 1;
+pub const HUMAN_PROPERTY_ENERGY_HAND_L: usize = 2;
+pub const HUMAN_PROPERTY_ENERGY_HAND_R: usize = 3;
+pub const HUMAN_PROPERTY_ENERGY_LEG_L: usize = 4;
+pub const HUMAN_PROPERTY_ENERGY_LEG_R: usize = 5;
+pub const HUMAN_PROPERTY_REACTIONS: usize = 6;
+pub const HUMAN_PROPERTY_SPEED: usize = 7;
+pub const HUMAN_PROPERTY_AGGRESIVITY: usize = 8;
+pub const HUMAN_PROPERTY_INTELLIGENCE: usize = 9;
+pub const HUMAN_PROPERTY_SHOOTING: usize = 10;
+pub const HUMAN_PROPERTY_SIGHT: usize = 11;
+pub const HUMAN_PROPERTY_HEARING: usize = 12;
+pub const HUMAN_PROPERTY_DRIVING: usize = 13;
+pub const HUMAN_PROPERTY_MASS: usize = 14;
+pub const HUMAN_PROPERTY_MORALE: usize = 15;
+pub const NUM_HUMAN_PROPERTIES: usize = 16;
+
+/// Native push order of the 16 human properties in `C_game::CharacterStackPush`
+/// (`game.cpp:4953-4968`), popped in reverse by `C_game::CharacterStackPop`.
+pub const CHARACTER_STACK_PROPERTY_ORDER: [usize; NUM_HUMAN_PROPERTIES] = [
+    HUMAN_PROPERTY_STRENGTH,
+    HUMAN_PROPERTY_SPEED,
+    HUMAN_PROPERTY_SIGHT,
+    HUMAN_PROPERTY_SHOOTING,
+    HUMAN_PROPERTY_REACTIONS,
+    HUMAN_PROPERTY_MORALE,
+    HUMAN_PROPERTY_MASS,
+    HUMAN_PROPERTY_INTELLIGENCE,
+    HUMAN_PROPERTY_HEARING,
+    HUMAN_PROPERTY_ENERGY_LEG_R,
+    HUMAN_PROPERTY_ENERGY_LEG_L,
+    HUMAN_PROPERTY_ENERGY_HAND_R,
+    HUMAN_PROPERTY_ENERGY_HAND_L,
+    HUMAN_PROPERTY_ENERGY,
+    HUMAN_PROPERTY_DRIVING,
+    HUMAN_PROPERTY_AGGRESIVITY,
+];
+
+/// Inter-mission stacks (`C_game::stacks_clear`, `inventory_stack`,
+/// `float_stack`, `character_stack`; `game.h:594-599`). The first push after
+/// `Init` (`stacks_clear == true`) clears all three stacks before pushing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterMissionStacks<I = InventorySnapshot> {
+    pub stacks_clear: bool,
+    pub inventory_stack: Vec<I>,
+    pub float_stack: Vec<f32>,
+    pub character_stack: Vec<f32>,
+}
+
+impl<I> Default for InterMissionStacks<I> {
+    fn default() -> Self {
+        Self {
+            stacks_clear: false,
+            inventory_stack: Vec::new(),
+            float_stack: Vec::new(),
+            character_stack: Vec::new(),
+        }
+    }
+}
+
+impl<I> InterMissionStacks<I> {
+    fn clear_if_armed(&mut self) {
+        if self.stacks_clear {
+            self.stacks_clear = false;
+            self.float_stack.clear();
+            self.character_stack.clear();
+            self.inventory_stack.clear();
+        }
+    }
+}
+
+/// Human inventory backend for [`inventory_stack_push`] and
+/// [`inventory_stack_pop`] (`game.cpp:4867-4902`).
+pub trait InventoryStackBackend<I> {
+    fn clone_inventory(&self, human: ActorId) -> I;
+    fn set_inventory(&mut self, human: ActorId, inventory: I);
+    fn get_player(&self) -> Option<ActorId>;
+    /// Mirrors `human->car && human->car->GetType() == ACTOR_CAR && human->seat != -1`.
+    fn is_human_in_car_seat(&self, human: ActorId) -> bool;
+    /// Mirrors `inventory.SetInCar(in_car, in_car ? NULL : &dropped)`.
+    fn set_inventory_in_car(&mut self, human: ActorId, in_car: bool);
+}
+
+/// Native `C_game::InventoryStackPush` entry (GAME RVA 0x1b1e10, VA 0x5b1e10).
 pub const INVENTORY_STACK_PUSH_ENTRY: u32 = 0x5b1e10;
 
-/// Original `C_game::InventoryStackPush` stub: always reports the boundary.
-pub fn inventory_stack_push(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: INVENTORY_STACK_PUSH_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b1e10, VA 0x5b1e10 (`game.cpp:4866-4879`,
+/// `C_game::InventoryStackPush`).
+/// No-op (`false`) when `human` is `None`. When `stacks.stacks_clear` is set,
+/// clears the float, character, and inventory stacks first and clears the flag,
+/// then clones `human`'s inventory onto `stacks.inventory_stack`.
+pub fn inventory_stack_push<I>(
+    stacks: &mut InterMissionStacks<I>,
+    human: Option<ActorId>,
+    backend: &impl InventoryStackBackend<I>,
+) -> bool {
+    let Some(human) = human else {
+        return false;
+    };
+    stacks.clear_if_armed();
+    stacks.inventory_stack.push(backend.clone_inventory(human));
+    true
 }
 
-/// STUB: GAME RVA 0x1b20b0, VA 0x5b20b0 (`game.cpp:3265-3269`,
-/// `C_game::InventoryStackPop`): unwritten upstream; the human inventory
-/// owner is deferred.
+/// Native `C_game::InventoryStackPop` entry (GAME RVA 0x1b20b0, VA 0x5b20b0).
 pub const INVENTORY_STACK_POP_ENTRY: u32 = 0x5b20b0;
 
-/// Original `C_game::InventoryStackPop` stub: always reports the boundary.
-pub fn inventory_stack_pop(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: INVENTORY_STACK_POP_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b20b0, VA 0x5b20b0 (`game.cpp:4883-4902`,
+/// `C_game::InventoryStackPop`).
+/// Restores the last pushed inventory onto `human` and pops it. When `human`
+/// is the active player, updates `SetInCar(true)` if seated in an `ACTOR_CAR`,
+/// or `SetInCar(false)` otherwise. Returns `false` if `human` is `None` or the
+/// stack is empty.
+pub fn inventory_stack_pop<I>(
+    stacks: &mut InterMissionStacks<I>,
+    human: Option<ActorId>,
+    backend: &mut impl InventoryStackBackend<I>,
+) -> bool {
+    let Some(human) = human else {
+        return false;
+    };
+    let Some(saved) = stacks.inventory_stack.pop() else {
+        return false;
+    };
+    backend.set_inventory(human, saved);
+    if backend.get_player() == Some(human) {
+        let in_car = backend.is_human_in_car_seat(human);
+        backend.set_inventory_in_car(human, in_car);
+    }
+    true
 }
 
-/// STUB: GAME RVA 0x1b2350, VA 0x5b2350 (`game.cpp:3277-3281`,
-/// `C_game::FloatStackPush`): unwritten upstream; the float-stack store is
-/// deferred with the script owner.
+/// Native `C_game::FloatStackPush` entry (GAME RVA 0x1b2350, VA 0x5b2350).
 pub const FLOAT_STACK_PUSH_ENTRY: u32 = 0x5b2350;
 
-/// Original `C_game::FloatStackPush` stub: always reports the boundary.
-pub fn float_stack_push(_value: f32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: FLOAT_STACK_PUSH_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b2350, VA 0x5b2350 (`game.cpp:4911-4922`,
+/// `C_game::FloatStackPush`).
+/// Clears all inter-mission stacks if `stacks_clear` is armed, then pushes
+/// `value` onto `stacks.float_stack`.
+pub fn float_stack_push<I>(stacks: &mut InterMissionStacks<I>, value: f32) {
+    stacks.clear_if_armed();
+    stacks.float_stack.push(value);
 }
 
-/// STUB: GAME RVA 0x1b2530, VA 0x5b2530 (`game.cpp:3283-3287`,
-/// `C_game::FloatStackPop`): unwritten upstream; the float-stack store is
-/// deferred with the script owner.
+/// Native `C_game::FloatStackPop` entry (GAME RVA 0x1b2530, VA 0x5b2530).
 pub const FLOAT_STACK_POP_ENTRY: u32 = 0x5b2530;
 
-/// Original `C_game::FloatStackPop` stub: always reports the boundary,
-/// mirroring the native unwritten body without inventing the pop.
-pub fn float_stack_pop(_value: &mut f32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: FLOAT_STACK_POP_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b2530, VA 0x5b2530 (`game.cpp:4924-4932`,
+/// `C_game::FloatStackPop`).
+/// Pops the top float into `*value` and returns `true`; leaves `*value`
+/// untouched and returns `false` when the stack is empty.
+pub fn float_stack_pop<I>(stacks: &mut InterMissionStacks<I>, value: &mut f32) -> bool {
+    if let Some(top) = stacks.float_stack.pop() {
+        *value = top;
+        true
+    } else {
+        false
+    }
 }
 
-/// STUB: GAME RVA 0x1b25c0, VA 0x5b25c0 (`game.cpp:3295-3299`,
-/// `C_game::CharacterStackPush`): unwritten upstream; the human owner is
-/// deferred.
+/// Human property and HUD backend for [`character_stack_push`] and
+/// [`character_stack_pop`] (`game.cpp:4942-5017`).
+pub trait CharacterStackBackend {
+    fn get_property(&self, human: ActorId, property: usize) -> f32;
+    fn set_property(&mut self, human: ActorId, property: usize, value: f32);
+    fn get_max_property(&self, human: ActorId, property: usize) -> f32;
+    fn is_dead(&self, human: ActorId) -> bool;
+    fn intern_force_death(&mut self, human: ActorId);
+    fn get_player(&self) -> Option<ActorId>;
+    fn get_wingman(&self, human: ActorId) -> i32;
+    fn player_set_lives(&mut self, lives: u32);
+    fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32);
+}
+
+/// Native `C_game::CharacterStackPush` entry (GAME RVA 0x1b25c0, VA 0x5b25c0).
 pub const CHARACTER_STACK_PUSH_ENTRY: u32 = 0x5b25c0;
 
-/// Original `C_game::CharacterStackPush` stub: always reports the boundary.
-pub fn character_stack_push(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: CHARACTER_STACK_PUSH_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b25c0, VA 0x5b25c0 (`game.cpp:4941-4969`,
+/// `C_game::CharacterStackPush`).
+/// Pushes all 16 human properties onto `stacks.character_stack` in exact native
+/// order (`STRENGTH`, `SPEED`, `SIGHT`, `SHOOTING`, `REACTIONS`, `MORALE`,
+/// `MASS`, `INTELLIGENCE`, `HEARING`, `ENERGY_LEG_R`, `ENERGY_LEG_L`,
+/// `ENERGY_HAND_R`, `ENERGY_HAND_L`, `ENERGY`, `DRIVING`, `AGGRESIVITY`),
+/// clearing all stacks first if `stacks_clear` is armed.
+pub fn character_stack_push<I>(
+    stacks: &mut InterMissionStacks<I>,
+    human: Option<ActorId>,
+    backend: &impl CharacterStackBackend,
+) -> bool {
+    let Some(human) = human else {
+        return false;
+    };
+    stacks.clear_if_armed();
+    for property in CHARACTER_STACK_PROPERTY_ORDER {
+        stacks
+            .character_stack
+            .push(backend.get_property(human, property));
+    }
+    true
 }
 
-/// STUB: GAME RVA 0x1b2740, VA 0x5b2740 (`game.cpp:3301-3305`,
-/// `C_game::CharacterStackPop`): unwritten upstream; the human owner is
-/// deferred.
+/// Native `C_game::CharacterStackPop` entry (GAME RVA 0x1b2740, VA 0x5b2740).
 pub const CHARACTER_STACK_POP_ENTRY: u32 = 0x5b2740;
 
-/// Original `C_game::CharacterStackPop` stub: always reports the boundary.
-pub fn character_stack_pop(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: CHARACTER_STACK_POP_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b2740, VA 0x5b2740 (`game.cpp:4973-5017`,
+/// `C_game::CharacterStackPop`).
+/// Pops 16 property values from `stacks.character_stack` (no-op if `human` is
+/// `None` or fewer than 16 entries remain), restoring only the five energy
+/// properties (`ENERGY`, `ENERGY_HAND_L`, `ENERGY_HAND_R`, `ENERGY_LEG_L`,
+/// `ENERGY_LEG_R`). Forces death when restored energy is `< 0.01`, and refreshes
+/// player and/or wingman HUD life gauges.
+pub fn character_stack_pop<I>(
+    stacks: &mut InterMissionStacks<I>,
+    human: Option<ActorId>,
+    backend: &mut impl CharacterStackBackend,
+) -> bool {
+    let Some(human) = human else {
+        return false;
+    };
+    if stacks.character_stack.len() < NUM_HUMAN_PROPERTIES {
+        return false;
+    }
+    let _ = stacks.character_stack.pop(); // AGGRESIVITY
+    let _ = stacks.character_stack.pop(); // DRIVING
+    if let Some(v) = stacks.character_stack.pop() {
+        backend.set_property(human, HUMAN_PROPERTY_ENERGY, v);
+    }
+    if let Some(v) = stacks.character_stack.pop() {
+        backend.set_property(human, HUMAN_PROPERTY_ENERGY_HAND_L, v);
+    }
+    if let Some(v) = stacks.character_stack.pop() {
+        backend.set_property(human, HUMAN_PROPERTY_ENERGY_HAND_R, v);
+    }
+    if let Some(v) = stacks.character_stack.pop() {
+        backend.set_property(human, HUMAN_PROPERTY_ENERGY_LEG_L, v);
+    }
+    if let Some(v) = stacks.character_stack.pop() {
+        backend.set_property(human, HUMAN_PROPERTY_ENERGY_LEG_R, v);
+    }
+    for _ in 0..9 {
+        let _ = stacks.character_stack.pop();
+    }
+    let cur_energy = backend.get_property(human, HUMAN_PROPERTY_ENERGY);
+    if cur_energy < 0.01f32 {
+        backend.intern_force_death(human);
+    }
+    let max_energy = backend.get_max_property(human, HUMAN_PROPERTY_ENERGY);
+    if backend.get_player() == Some(human) {
+        let raw_lives = if max_energy != 0.0 {
+            ((cur_energy / max_energy) * 100.0f32) as i32
+        } else {
+            0
+        };
+        let mut lives = raw_lives as u32;
+        if !backend.is_dead(human) && lives < 1 {
+            lives = 1;
+        }
+        backend.player_set_lives(lives);
+    }
+    let wingman = backend.get_wingman(human);
+    if wingman > -1 {
+        let mut lives = if max_energy != 0.0 {
+            ((cur_energy / max_energy) * 100.0f32) as i32
+        } else {
+            0
+        };
+        if !backend.is_dead(human) && lives < 1 {
+            lives = 1;
+        }
+        backend.player_set_wingman_lives(wingman, lives);
+    }
+    true
 }
 
 /// Marker-only projection of `C_game::S_shadow_item` (mafia-re
@@ -387,16 +642,144 @@ pub fn lightness_clear(lightness: &mut Vec<LightnessEntry>) {
     lightness.clear();
 }
 
-/// STUB: GAME RVA 0x1b57e0, VA 0x5b57e0 (`game.cpp:3426-3430`,
-/// `C_game::LightnessTick`): unwritten upstream; the lightness list and the
-/// actor/time owners are deferred.
+/// `I3D_LIGHTNESS_TESTCOL` (`ls3df/I3D/I3d_scene.h:20`).
+pub const I3D_LIGHTNESS_TESTCOL: u32 = 0x1;
+
+/// Native `C_game::LightnessTick` entry (GAME RVA 0x1b57e0, VA 0x5b57e0).
 pub const LIGHTNESS_TICK_ENTRY: u32 = 0x5b57e0;
 
-/// Original `C_game::LightnessTick` stub: always reports the boundary.
-pub fn lightness_tick(_time: u32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: LIGHTNESS_TICK_ENTRY,
-    })
+/// Full `S_lightness` record (`game.h:327-336`) using `ActorId` / `FrameId`
+/// handles for [`lightness_tick`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightnessTickItem {
+    pub actor: Option<ActorId>,
+    pub frame: FrameId,
+    pub flags: u16,
+    pub pos: [f32; 3],
+    pub lightness: f32,
+    pub target: f32,
+    pub time: u32,
+}
+
+/// Scene/frame/actor backend for [`lightness_tick`] (`game.cpp:5835-5914`).
+pub trait LightnessTickBackend {
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn frame_world_pos(&self, frame: FrameId) -> [f32; 3];
+    fn actor_frame(&self, actor: ActorId) -> Option<FrameId>;
+    fn actor_is_rendered(&self, actor: ActorId) -> bool;
+    fn actor_act_state(&self, actor: ActorId) -> i32;
+    fn frame_is_sector(&self, frame: FrameId) -> bool;
+    fn frame_parent(&self, frame: FrameId) -> Option<FrameId>;
+    fn frame_is_on(&self, frame: FrameId) -> bool;
+    fn frame_set_on(&mut self, frame: FrameId, on: bool);
+    fn scene_get_lightness(
+        &mut self,
+        pos: [f32; 3],
+        sector: Option<FrameId>,
+        flags: u32,
+        exclude_frame: FrameId,
+    ) -> f32;
+    fn set_frame_lightness(&mut self, frame: FrameId, lightness: f32);
+    fn set_subtree_lightness(&mut self, frame: FrameId, lightness: f32);
+}
+
+/// FUNCTION: GAME RVA 0x1b57e0, VA 0x5b57e0 (`game.cpp:5834-5894`,
+/// `C_game::LightnessTick`).
+/// Round-robins one lightness entry per tick: when more than 250 ms have
+/// elapsed since its last measurement and it lies within 40 m of the camera,
+/// measures scene lightness at the actor's frame world position plus `pos`
+/// (hiding the actor frame while measuring, skipping non-rendered, non-active,
+/// or `LIGHTNESSF_SUBTREE` entries). Then moves every entry's `lightness`
+/// towards `target` at `4.0 / s` (`time * 0.004`) in reverse order.
+pub fn lightness_tick(
+    entries: &mut [LightnessTickItem],
+    lightness_next: &mut usize,
+    game_time: u32,
+    time: u32,
+    backend: &mut impl LightnessTickBackend,
+) {
+    const MRG_ZERO: f32 = 1e-8;
+    const MAX_SECTOR_WALK: usize = 256;
+    if entries.is_empty() {
+        return;
+    }
+    if *lightness_next >= entries.len() {
+        *lightness_next = 0;
+    }
+    let idx = *lightness_next;
+    let cam_pos = backend.camera_world_pos();
+    let frame_pos = backend.frame_world_pos(entries[idx].frame);
+    let diff = sub_vec3(cam_pos, frame_pos);
+    let dist_sq = dot_vec3(diff, diff);
+    if game_time.wrapping_sub(entries[idx].time) > 250 && dist_sq < 40.0 * 40.0 {
+        entries[idx].time = game_time;
+        let mut frm: Option<FrameId> = None;
+        let mut sector: Option<FrameId> = None;
+        let mut pos = entries[idx].pos;
+        let mut measure = true;
+        if let Some(actor) = entries[idx].actor {
+            frm = backend.actor_frame(actor);
+            if let Some(actor_frm) = frm {
+                let actor_pos = backend.frame_world_pos(actor_frm);
+                pos = [
+                    pos[0] + actor_pos[0],
+                    pos[1] + actor_pos[1],
+                    pos[2] + actor_pos[2],
+                ];
+                let mut cur = Some(actor_frm);
+                let mut steps = 0usize;
+                while let Some(node) = cur {
+                    if backend.frame_is_sector(node) {
+                        sector = Some(node);
+                        break;
+                    }
+                    steps += 1;
+                    if steps >= MAX_SECTOR_WALK {
+                        break;
+                    }
+                    cur = backend.frame_parent(node);
+                }
+            }
+            if !backend.actor_is_rendered(actor)
+                || backend.actor_act_state(actor) != ACTOR_STATE_ACTIVE
+                || (entries[idx].flags & LIGHTNESSF_SUBTREE) != 0
+            {
+                measure = false;
+            }
+        }
+        if measure {
+            if let Some(actor_frm) = frm {
+                let was_on = backend.frame_is_on(actor_frm);
+                backend.frame_set_on(actor_frm, false);
+                entries[idx].target = backend.scene_get_lightness(
+                    pos,
+                    sector,
+                    I3D_LIGHTNESS_TESTCOL,
+                    entries[idx].frame,
+                );
+                backend.frame_set_on(actor_frm, was_on);
+            }
+        }
+    }
+    *lightness_next = lightness_next.wrapping_add(1);
+    let step = time as f32 * 0.004f32;
+    for entry in entries.iter_mut().rev() {
+        let delta = (entry.target - entry.lightness).abs();
+        if delta > MRG_ZERO {
+            if delta < step {
+                entry.lightness = entry.target;
+            } else if entry.target > entry.lightness {
+                entry.lightness += step;
+            } else {
+                entry.lightness -= step;
+            }
+            if (entry.flags & LIGHTNESSF_SUBTREE) != 0 {
+                backend.set_subtree_lightness(entry.frame, entry.lightness);
+            } else {
+                backend.set_frame_lightness(entry.frame, entry.lightness);
+            }
+        }
+    }
 }
 
 /// Current score and its HUD switch (`game.h`, `score` / `score_on`).
@@ -2065,92 +2448,238 @@ pub fn del_all_hydrants<B: HydrantBackend>(
     Ok(())
 }
 
-/// STUB: GAME RVA 0x1b6d10, VA 0x5b6d10 (`game.cpp:3634-3639`,
-/// `C_game::IsValidTaxiPassenger`): the native body is unwritten (`StubLog` +
-/// `false`). The taxi-passenger human and the car/seat checks stay with
-/// the actor owner. Verified: `.text` entry loads the `taxi_passenger`
-/// field at `game.h:347` (`mov eax,[ecx+0x204]`) before the null test.
-pub fn is_valid_taxi_passenger() -> bool {
-    false
+/// Actor type constants from `game/actors/C_actor.h:19-46`.
+pub const ACTOR_TYPE_PLAYER: u32 = 2;
+pub const ACTOR_TYPE_UNKNOWN_B: u32 = 0xb;
+pub const ACTOR_TYPE_ENTITY: u32 = 0x1b;
+/// `ACTSTATE_NONE` (`game/actors/C_actor.h:68`).
+pub const ACTOR_STATE_NONE: i32 = 2;
+/// `HIT_EXPLOSION` (`game/actors/C_actor.h:78`).
+pub const HIT_EXPLOSION: i32 = 2;
+/// `OPTION_LOW` / `OPTION_MEDIUM` / `OPTION_HIGH` (`common/settings.h:21-25`).
+pub const OPTION_LOW: i32 = 0;
+pub const OPTION_MEDIUM: i32 = 1;
+pub const OPTION_HIGH: i32 = 2;
+/// `NUM_DELAYED_SOUNDS` (`game/mission/game.h:553`).
+pub const NUM_DELAYED_SOUNDS: usize = 3;
+/// `COLF2_SHOT_PASS_HALF` / `COLF2_SHOT_PASS` (`game/collision/g_colls.h:45-46`).
+pub const COLF2_SHOT_PASS_HALF: u32 = 0x200000;
+pub const COLF2_SHOT_PASS: u32 = 0x400000;
+/// `COLLHF_*` collision header flags (`game/collision/g_colls.h:137-146`).
+pub const COLLHF_DISABLED: u32 = 0x20;
+pub const COLLHF_DYNAMIC: u32 = 0x40;
+pub const COLLHF_NONFACE: u32 = 0x80;
+pub const COLLHF_CONTROL_SIGNAL: u32 = 0x20000;
+/// `MAT_GLASS` / `MAT_CRASH` (`game/g_material.h:16,19`).
+pub const MAT_GLASS: u8 = 24;
+pub const MAT_CRASH: u8 = 41;
+/// `PARTICLE_EXPLOSION` / `PARTICLE_EXPLOSION_BIG` (`game/mission/game.h:118-119`).
+pub const PARTICLE_EXPLOSION: i32 = 7;
+pub const PARTICLE_EXPLOSION_BIG: i32 = 0x14;
+/// `I3D_FRAME_TYPE` values (`ls3df/I3D/I3d_common.h:66-86`).
+pub const FRAME_TYPE_VISUAL: i32 = 1;
+pub const FRAME_TYPE_LIGHT: i32 = 2;
+pub const FRAME_TYPE_SOUND: i32 = 4;
+pub const FRAME_TYPE_SECTOR: i32 = 5;
+pub const FRAME_TYPE_DUMMY: i32 = 6;
+pub const FRAME_TYPE_MODEL: i32 = 9;
+pub const FRAME_TYPE_JOINT: i32 = 10;
+
+/// Minimal human state observed by [`is_valid_taxi_passenger`] (`game.cpp:6223-6230`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TaxiHumanView {
+    pub dead: bool,
+    pub car: Option<ActorId>,
 }
 
-/// STUB: GAME RVA 0x1b7560, VA 0x5b7560 (`game.cpp:3717-3721`,
-/// `C_game::AddHumanTalk`): unwritten upstream; the human owner is deferred.
+/// FUNCTION: GAME RVA 0x1b6d10, VA 0x5b6d10 (`game.cpp:6222-6230`,
+/// `C_game::IsValidTaxiPassenger`).
+/// Returns `true` iff `taxi_passenger` is present, alive, and seated in a car,
+/// `player` is present, and either the player is not in a car or is in the
+/// same car as the taxi passenger.
+pub fn is_valid_taxi_passenger(
+    taxi_passenger: Option<TaxiHumanView>,
+    player: Option<TaxiHumanView>,
+) -> bool {
+    let (Some(passenger), Some(player)) = (taxi_passenger, player) else {
+        return false;
+    };
+    if passenger.dead || passenger.car.is_none() {
+        return false;
+    }
+    if let Some(player_car) = player.car {
+        if Some(player_car) != passenger.car {
+            return false;
+        }
+    }
+    true
+}
+
+/// Native `C_game::AddHumanTalk` entry (GAME RVA 0x1b7560, VA 0x5b7560).
 pub const ADD_HUMAN_TALK_ENTRY: u32 = 0x5b7560;
 
-/// Original `C_game::AddHumanTalk` stub: always reports the boundary.
-pub fn add_human_talk(_human: ActorId, _channel: i32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_HUMAN_TALK_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b7560, VA 0x5b7560 (`game.cpp:6352-6359`,
+/// `C_game::AddHumanTalk`).
+/// Appends a `(human, channel)` entry to `enemy_talks`.
+pub fn add_human_talk(enemy_talks: &mut Vec<EnemyTalk>, human: ActorId, channel: i32) {
+    enemy_talks.push(EnemyTalk {
+        human,
+        chanel: channel,
+    });
 }
 
-/// STUB: GAME RVA 0x1b7730, VA 0x5b7730 (`game.cpp:3723-3727`,
-/// `C_game::DelHumanTalk`): unwritten upstream; the human owner is deferred.
+/// Native `C_game::DelHumanTalk` entry (GAME RVA 0x1b7730, VA 0x5b7730).
 pub const DEL_HUMAN_TALK_ENTRY: u32 = 0x5b7730;
 
-/// Original `C_game::DelHumanTalk` stub: always reports the boundary.
-pub fn del_human_talk(_human: ActorId, _channel: i32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DEL_HUMAN_TALK_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b7730, VA 0x5b7730 (`game.cpp:6363-6376`,
+/// `C_game::DelHumanTalk`).
+/// Swap-removes entries matching `channel` (`_human` is ignored, matching
+/// native) while preserving the native `for (uint i = 0; i < size(); i++)`
+/// plus `else i++` stepping quirk. Returns the count of removed entries.
+pub fn del_human_talk(enemy_talks: &mut Vec<EnemyTalk>, _human: ActorId, channel: i32) -> usize {
+    let mut removed = 0;
+    let mut i = 0;
+    while i < enemy_talks.len() {
+        if enemy_talks[i].chanel == channel {
+            enemy_talks.swap_remove(i);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+        i += 1;
+    }
+    removed
 }
 
-/// STUB: GAME RVA 0x1b77c0, VA 0x5b77c0 (`game.cpp:3729-3733`,
-/// `C_game::DeathHumanTalk`): unwritten upstream; the human owner is
-/// deferred.
+/// Dubbing stop sink for [`death_human_talk`] (`game.cpp:6381-6394`).
+pub trait HumanTalkStopBackend {
+    fn dabing_stop(&mut self, channel: i32);
+}
+
+/// Native `C_game::DeathHumanTalk` entry (GAME RVA 0x1b77c0, VA 0x5b77c0).
 pub const DEATH_HUMAN_TALK_ENTRY: u32 = 0x5b77c0;
 
-/// Original `C_game::DeathHumanTalk` stub: always reports the boundary.
-pub fn death_human_talk(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DEATH_HUMAN_TALK_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b77c0, VA 0x5b77c0 (`game.cpp:6380-6394`,
+/// `C_game::DeathHumanTalk`).
+/// Stops dubbing (`DabingStop`) and swap-removes matching entries for `human`,
+/// preserving the native `for (uint i = 0; i < size(); i++)` plus `else i++`
+/// stepping quirk. Returns the number of stopped/removed talks.
+pub fn death_human_talk(
+    enemy_talks: &mut Vec<EnemyTalk>,
+    human: ActorId,
+    backend: &mut impl HumanTalkStopBackend,
+) -> usize {
+    let mut stopped = 0;
+    let mut i = 0;
+    while i < enemy_talks.len() {
+        if enemy_talks[i].human == human {
+            let channel = enemy_talks[i].chanel;
+            backend.dabing_stop(channel);
+            enemy_talks.swap_remove(i);
+            stopped += 1;
+        } else {
+            i += 1;
+        }
+        i += 1;
+    }
+    stopped
 }
 
-/// STUB: GAME RVA 0x1b4560, VA 0x5b4560 (`game.cpp:3370-3374`,
-/// `C_game::DeathActorAdd`): unwritten upstream; the death-actor list owner
-/// is deferred.
+/// Native `C_game::DeathActorAdd` entry (GAME RVA 0x1b4560, VA 0x5b4560).
 pub const DEATH_ACTOR_ADD_ENTRY: u32 = 0x5b4560;
 
-/// Original `C_game::DeathActorAdd` stub: always reports the boundary.
-pub fn death_actor_add(_actor: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DEATH_ACTOR_ADD_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b4560, VA 0x5b4560 (`game.cpp:5480-5488`,
+/// `C_game::DeathActorAdd`).
+/// Appends `actor` to `death_actors` unless already present (reverse scan).
+/// Returns `true` when appended, `false` when deduplicated.
+pub fn death_actor_add(death_actors: &mut Vec<ActorId>, actor: ActorId) -> bool {
+    for &existing in death_actors.iter().rev() {
+        if existing == actor {
+            return false;
+        }
+    }
+    death_actors.push(actor);
+    true
 }
 
-/// STUB: GAME RVA 0x1b4720, VA 0x5b4720 (`game.cpp:3376-3380`,
-/// `C_game::DeathActorProcess`): unwritten upstream; death-actor processing
-/// stays with the actor owner.
+/// Actor death-dispatch sink for [`death_actor_process`] (`game.cpp:5493-5506`).
+pub trait DeathActorProcessBackend {
+    fn actor_type(&self, actor: ActorId) -> u32;
+    fn intern_force_death(&mut self, actor: ActorId);
+}
+
+/// Native `C_game::DeathActorProcess` entry (GAME RVA 0x1b4720, VA 0x5b4720).
 pub const DEATH_ACTOR_PROCESS_ENTRY: u32 = 0x5b4720;
 
-/// Original `C_game::DeathActorProcess` stub: always reports the boundary.
-pub fn death_actor_process() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DEATH_ACTOR_PROCESS_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b4720, VA 0x5b4720 (`game.cpp:5492-5506`,
+/// `C_game::DeathActorProcess`).
+/// Reverse-walks `death_actors`, calls `_intern_ForceDeath` on every
+/// `ACTOR_PLAYER` or `ACTOR_ENTITY`, and clears `death_actors`. Returns the
+/// count of forced deaths.
+pub fn death_actor_process(
+    death_actors: &mut Vec<ActorId>,
+    backend: &mut impl DeathActorProcessBackend,
+) -> usize {
+    let mut killed = 0;
+    for &actor in death_actors.iter().rev() {
+        let actor_type = backend.actor_type(actor);
+        if actor_type == ACTOR_TYPE_PLAYER || actor_type == ACTOR_TYPE_ENTITY {
+            backend.intern_force_death(actor);
+            killed += 1;
+        }
+    }
+    death_actors.clear();
+    killed
 }
 
-/// STUB: GAME RVA 0x1b4790, VA 0x5b4790 (`game.cpp:3382-3387`,
-/// `C_game::GetActorFromGUID`): the native body is unwritten (`StubLog` +
-/// NULL). The GUID registry stays with the actor owner; the native NULL is
-/// mirrored without inventing a registry entry.
-pub fn get_actor_from_guid(_id: u32) -> Option<ActorId> {
+/// Global-actor entry pairing an actor handle with its `C_actor::number` GUID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActorGuidEntry {
+    pub actor: ActorId,
+    pub number: u32,
+}
+
+/// FUNCTION: GAME RVA 0x1b4790, VA 0x5b4790 (`game.cpp:5509-5516`,
+/// `C_game::GetActorFromGUID`).
+/// Reverse-scans `global_actors` and returns the last actor whose `number`
+/// equals `id`, or `None` when absent.
+pub fn get_actor_from_guid(global_actors: &[ActorGuidEntry], id: u32) -> Option<ActorId> {
+    for entry in global_actors.iter().rev() {
+        if entry.number == id {
+            return Some(entry.actor);
+        }
+    }
     None
 }
 
-/// STUB: GAME RVA 0x1a7b70, VA 0x5a7b70 (`game.cpp:2434-2438`,
-/// `C_game::InternTempActAdd`): unwritten upstream; the temporary-actor
-/// lists stay with the actor owner (see `crash_actor` for the covered
-/// removal side).
+/// Native `C_game::InternTempActAdd` entry (GAME RVA 0x1a7b70, VA 0x5a7b70).
 pub const INTERN_TEMP_ACT_ADD_ENTRY: u32 = 0x5a7b70;
 
-/// Original `C_game::InternTempActAdd` stub: always reports the boundary.
-pub fn intern_temp_act_add(_actor: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: INTERN_TEMP_ACT_ADD_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1a7b70, VA 0x5a7b70 (`game.cpp:2479-2492`,
+/// `C_game::InternTempActAdd`).
+/// Deduplicates `actor` against `temporary_actors` (reverse scan), appends it
+/// to `active_actors` when `act_state == ACTOR_STATE_ACTIVE` or
+/// `inactive_actors` when `act_state == ACTOR_STATE_INACTIVE`, then appends it
+/// to `temporary_actors` without calling `GameInit`. Returns `true` if added.
+pub fn intern_temp_act_add(
+    temporary_actors: &mut Vec<ActorId>,
+    active_actors: &mut Vec<ActorId>,
+    inactive_actors: &mut Vec<ActorId>,
+    actor: ActorId,
+    act_state: i32,
+) -> bool {
+    for &existing in temporary_actors.iter().rev() {
+        if existing == actor {
+            return false;
+        }
+    }
+    if act_state == ACTOR_STATE_ACTIVE {
+        active_actors.push(actor);
+    } else if act_state == ACTOR_STATE_INACTIVE {
+        inactive_actors.push(actor);
+    }
+    temporary_actors.push(actor);
+    true
 }
 
 /// Inline-constructed `C_game` flag words (FUNCTION: GAME RVA 0x1472f0, VA
@@ -2212,87 +2741,597 @@ impl GameCtorState {
     }
 }
 
-/// STUB: GAME RVA 0x1a77c0, VA 0x5a77c0 (`game.cpp:2416-2420`,
-/// `C_game::AddTemporaryActor`): stages the actor as temporary. Unwritten
-/// upstream; the temporary-actor owner is deferred.
+/// Backend for [`add_temporary_actor`] (`game.cpp:2451-2464`).
+pub trait AddTemporaryActorBackend {
+    fn game_init(&mut self, actor: ActorId);
+    fn get_act_state(&self, actor: ActorId) -> i32;
+}
+
+/// Native `C_game::AddTemporaryActor` entry (GAME RVA 0x1a77c0, VA 0x5a77c0).
 pub const ADD_TEMPORARY_ACTOR_ENTRY: u32 = 0x5a77c0;
 
-/// Original `C_game::AddTemporaryActor` stub: always reports the boundary.
-pub fn add_temporary_actor(_actor: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_TEMPORARY_ACTOR_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1a77c0, VA 0x5a77c0 (`game.cpp:2450-2464`,
+/// `C_game::AddTemporaryActor`).
+/// Deduplicates `actor` against `temporary_actors` (reverse scan), calls
+/// `GameInit()`, appends `actor` to `active_actors` or `inactive_actors`
+/// according to its resulting `GetActState()`, and pushes `actor` to
+/// `temporary_actors`. Returns `true` if added.
+pub fn add_temporary_actor(
+    temporary_actors: &mut Vec<ActorId>,
+    active_actors: &mut Vec<ActorId>,
+    inactive_actors: &mut Vec<ActorId>,
+    actor: ActorId,
+    backend: &mut impl AddTemporaryActorBackend,
+) -> bool {
+    for &existing in temporary_actors.iter().rev() {
+        if existing == actor {
+            return false;
+        }
+    }
+    backend.game_init(actor);
+    let act_state = backend.get_act_state(actor);
+    if act_state == ACTOR_STATE_ACTIVE {
+        active_actors.push(actor);
+    } else if act_state == ACTOR_STATE_INACTIVE {
+        inactive_actors.push(actor);
+    }
+    temporary_actors.push(actor);
+    true
 }
 
-/// STUB: GAME RVA 0x1a7ec0, VA 0x5a7ec0 (`game.cpp:2478-2482`,
-/// `C_game::_RemoveTemporaryActor`, leading underscore as in the
-/// reference): the private temporary-actor removal. Unwritten upstream;
-/// the temporary-actor owner is deferred. Distinct from the outlined
-/// `RemoveTemporaryActor` (GAME 0x5a79a0).
+/// Backend for [`remove_temporary_actor_private`] (`game.cpp:2535-2553`).
+pub trait RemoveTemporaryActorBackend {
+    fn invalidate_actor(&mut self, actor: ActorId, keep_regs: bool);
+    fn game_done(&mut self, actor: ActorId);
+    fn release(&mut self, actor: ActorId);
+}
+
+/// Native `C_game::_RemoveTemporaryActor` entry (GAME RVA 0x1a7ec0, VA 0x5a7ec0).
 pub const REMOVE_TEMPORARY_ACTOR_PRIVATE_ENTRY: u32 = 0x5a7ec0;
 
-/// Original `C_game::_RemoveTemporaryActor` stub: always reports the
-/// boundary.
-pub fn remove_temporary_actor_private(_actor: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: REMOVE_TEMPORARY_ACTOR_PRIVATE_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1a7ec0, VA 0x5a7ec0 (`game.cpp:2534-2553`,
+/// `C_game::_RemoveTemporaryActor`).
+/// Reverse-scans `temporary_actors` for `actor`; if present, swap-removes it,
+/// then invokes `InvalidateActor(act, false)`, `GameDone()`, and `Release()`
+/// in exact native order. Returns `true` if removed.
+pub fn remove_temporary_actor_private(
+    temporary_actors: &mut Vec<ActorId>,
+    actor: ActorId,
+    backend: &mut impl RemoveTemporaryActorBackend,
+) -> bool {
+    let mut found_index = None;
+    for index in (0..temporary_actors.len()).rev() {
+        if temporary_actors[index] == actor {
+            found_index = Some(index);
+            break;
+        }
+    }
+    let Some(index) = found_index else {
+        return false;
+    };
+    temporary_actors.swap_remove(index);
+    backend.invalidate_actor(actor, false);
+    backend.game_done(actor);
+    backend.release(actor);
+    true
 }
 
-/// STUB: GAME RVA 0x1a84a0, VA 0x5a84a0 (`game.cpp:2519-2525`,
-/// `C_game::NewShoot`): fires a shot from the actor along the direction
-/// with the given power. Unwritten upstream; the shot list, collision and
-/// frame owners are deferred. The reference stub returns `true`; the host
-/// reports the boundary instead of inventing the shot.
+/// One `C_game::S_delayed_sound` slot (`game.h:397-401`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DelayedSoundSlot {
+    pub sound: Option<FrameId>,
+    pub time: i32,
+}
+
+/// Static-line collision hit returned to [`new_shoot`] (`game.cpp:2814-2848`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticLineHit {
+    pub coll: u32,
+    pub hit_pos: [f32; 3],
+    pub hit_normal: [f32; 3],
+    pub material: u8,
+    pub flags: u32,
+    pub frame: Option<FrameId>,
+}
+
+/// One `S_shoot` entry appended by [`new_shoot`] (`game.h:93-108`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShootRecord {
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub range: f32,
+    pub curr_pos: [f32; 3],
+    pub power: f32,
+    pub actor: Option<ActorId>,
+    pub frame: Option<FrameId>,
+    pub coll: Option<u32>,
+    pub hit_pos: [f32; 3],
+    pub hit_normal: [f32; 3],
+    pub hit: bool,
+    pub sound: i32,
+    pub material: u8,
+}
+
+/// Input parameters for [`new_shoot`] (`game.cpp:2757-2758`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewShootParams {
+    pub actor: Option<ActorId>,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub power: f32,
+    pub particle: i32,
+    pub frame: Option<FrameId>,
+    pub count: i32,
+}
+
+/// Backend callbacks for [`new_shoot`] (`game.cpp:2757-2861`).
+pub trait NewShootBackend {
+    fn game_sounds_option(&self) -> i32;
+    fn particles_option(&self) -> i32;
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn sound_is_playing(&self, sound: FrameId, flag: bool) -> bool;
+    fn sound_set_pos(&mut self, sound: FrameId, pos: [f32; 3]);
+    fn sound_update(&mut self, sound: FrameId);
+    fn sound_link_to_null(&mut self, sound: FrameId);
+    fn scene_set_frame_sector(&mut self, frame: FrameId);
+    fn rnd_unit(&mut self) -> f32;
+    fn test_line_h_static(
+        &mut self,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        flags: u32,
+    ) -> Option<StaticLineHit>;
+    fn material_shot_sound(&self, material: u8) -> i32;
+    fn create_particle(
+        &mut self,
+        particle: i32,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        flags: u32,
+        frame: Option<FrameId>,
+    );
+    fn sound_arena_emit(
+        &mut self,
+        pos: [f32; 3],
+        radius: f32,
+        volume: f32,
+        kind: i32,
+        actor: Option<ActorId>,
+    );
+    fn traffic_new_panic(&mut self, pos: [f32; 3]);
+}
+
+/// Native `C_game::NewShoot` entry (GAME RVA 0x1a84a0, VA 0x5a84a0).
 pub const NEW_SHOOT_ENTRY: u32 = 0x5a84a0;
 
-/// Original `C_game::NewShoot` stub: always reports the boundary.
+/// FUNCTION: GAME RVA 0x1a84a0, VA 0x5a84a0 (`game.cpp:2756-2861`,
+/// `C_game::NewShoot`).
+/// Schedules camera-whiz delayed sounds when `game_sounds >= OPTION_HIGH` and
+/// the shot passes within 10 m of the camera beyond 12 m along `n`; casts one
+/// shot (or `count` scattered shotgun pellets of `power / count` each when
+/// `count > 1`) against static level collision; emits muzzle particle (when
+/// `particle > 0 && particles >= OPTION_MEDIUM`), sound-arena alert, and
+/// pedestrian panic. Returns `true`.
 pub fn new_shoot(
-    _actor: ActorId,
-    _pos: [f32; 3],
-    _dir: [f32; 3],
-    _power: f32,
-    _unknown1: i32,
-    _frame: FrameId,
-    _unknown2: i32,
-) -> Result<bool, UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: NEW_SHOOT_ENTRY,
-    })
+    shoots: &mut Vec<ShootRecord>,
+    delayed_sounds: &mut [DelayedSoundSlot; NUM_DELAYED_SOUNDS],
+    params: NewShootParams,
+    backend: &mut impl NewShootBackend,
+) -> bool {
+    let dir = params.dir;
+    let range = dot_vec3(dir, dir).sqrt();
+    let mut s = ShootRecord {
+        pos: params.pos,
+        dir: [0.0; 3],
+        range,
+        curr_pos: params.pos,
+        power: params.power,
+        actor: params.actor,
+        frame: None,
+        coll: None,
+        hit_pos: [0.0; 3],
+        hit_normal: [0.0; 3],
+        hit: false,
+        sound: -1,
+        material: 0,
+    };
+    let mut n = dir;
+    normalize_vec3_mrg(&mut n);
+
+    if backend.game_sounds_option() >= OPTION_HIGH {
+        let cam = backend.camera_world_pos();
+        // S_vector::DistanceToPlane(pos, n) = cam.Dot(n) - pos.Dot(n).
+        let t = dot_vec3(cam, n) - dot_vec3(params.pos, n);
+        if t > 12.0f32 {
+            let p = [
+                params.pos[0] + n[0] * t,
+                params.pos[1] + n[1] * t,
+                params.pos[2] + n[2] * t,
+            ];
+            let delta = sub_vec3(p, cam);
+            if dot_vec3(delta, delta) < 100.0f32 {
+                for slot in delayed_sounds.iter_mut().rev() {
+                    if let Some(snd) = slot.sound {
+                        if slot.time < 0 && !backend.sound_is_playing(snd, false) {
+                            slot.time = (t * 3.3333f32) as i32;
+                            backend.sound_set_pos(snd, p);
+                            backend.sound_update(snd);
+                            backend.sound_link_to_null(snd);
+                            backend.scene_set_frame_sector(snd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let test_flags = COLF2_SHOT_PASS_HALF | COLF2_SHOT_PASS;
+    if params.count > 1 {
+        s.power /= params.count as f32;
+        let up_seed = [n[2], n[1], -n[0]];
+        let side_unit = cross_vec(n, up_seed);
+        let up_unit = cross_vec(side_unit, n);
+        let len = dot_vec3(dir, dir).sqrt();
+        let d = [n[0] * len, n[1] * len, n[2] * len];
+        let scatter = len * 0.05f32;
+        let side = [
+            side_unit[0] * scatter,
+            side_unit[1] * scatter,
+            side_unit[2] * scatter,
+        ];
+        let up = [
+            up_unit[0] * scatter,
+            up_unit[1] * scatter,
+            up_unit[2] * scatter,
+        ];
+        for _ in 0..params.count {
+            let r_side = backend.rnd_unit() * 2.0f32 - 1.0f32;
+            let r_up = backend.rnd_unit() * 2.0f32 - 1.0f32;
+            let ray_dir = [
+                d[0] + side[0] * r_side + up[0] * r_up,
+                d[1] + side[1] * r_side + up[1] * r_up,
+                d[2] + side[2] * r_side + up[2] * r_up,
+            ];
+            if let Some(hit) = backend.test_line_h_static(params.pos, ray_dir, test_flags) {
+                s.coll = Some(hit.coll);
+                s.hit_pos = hit.hit_pos;
+                s.hit_normal = hit.hit_normal;
+                s.hit = true;
+                s.sound = backend.material_shot_sound(hit.material);
+                s.material = hit.material;
+                s.dir = sub_vec3(hit.hit_pos, params.pos);
+                if (hit.material == MAT_GLASS || hit.material == MAT_CRASH)
+                    && (hit.flags & (COLLHF_DYNAMIC | COLLHF_NONFACE)) != 0
+                {
+                    s.frame = hit.frame;
+                }
+            } else {
+                s.coll = None;
+                s.hit = false;
+                s.dir = ray_dir;
+            }
+            shoots.push(s);
+        }
+    } else {
+        if let Some(hit) = backend.test_line_h_static(params.pos, dir, test_flags) {
+            s.coll = Some(hit.coll);
+            s.hit_pos = hit.hit_pos;
+            s.hit_normal = hit.hit_normal;
+            s.hit = true;
+            s.sound = backend.material_shot_sound(hit.material);
+            s.material = hit.material;
+            s.dir = sub_vec3(hit.hit_pos, params.pos);
+            if (hit.material == MAT_GLASS || hit.material == MAT_CRASH)
+                && (hit.flags & (COLLHF_DYNAMIC | COLLHF_NONFACE)) != 0
+            {
+                s.frame = hit.frame;
+            }
+        } else {
+            s.coll = None;
+            s.hit = false;
+            s.dir = dir;
+        }
+        shoots.push(s);
+    }
+
+    if params.particle > 0 && backend.particles_option() >= OPTION_MEDIUM {
+        backend.create_particle(
+            params.particle,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0,
+            params.frame,
+        );
+    }
+    backend.sound_arena_emit(params.pos, 50.0f32, 1.0f32, 2, params.actor);
+    backend.traffic_new_panic(params.pos);
+    true
 }
 
-/// STUB: GAME RVA 0x1aae10, VA 0x5aae10 (`game.cpp:2824-2829`,
-/// `C_game::NewExplosion`): spawns an explosion at the position with the
-/// given parameters. Unwritten upstream; the effect/actor owners are
-/// deferred.
+/// Static locality collision entry returned to [`new_explosion`] (`game.cpp:3205-3235`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionLocalityColl {
+    pub coll: u32,
+    pub frame: Option<FrameId>,
+    pub frame_world_pos: [f32; 3],
+    pub flags: u32,
+}
+
+/// Child frame view tested by `_explosion` line-of-sight (`game.cpp:3276-3286`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionChildView {
+    pub frame_type: i32,
+    pub world_pos: [f32; 3],
+}
+
+/// Input parameters for [`new_explosion`] (`game.cpp:3167-3168`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewExplosionParams {
+    pub actor: Option<ActorId>,
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub power: f32,
+    pub damage: bool,
+    pub big: bool,
+    pub smoke: bool,
+    pub sound: i32,
+}
+
+/// Hit payload delivered to an actor by [`new_explosion`] (`game.cpp:3179, 3192, 3294`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExplosionActorHit {
+    pub target: ActorId,
+    pub hit_type: i32,
+    pub v1: [f32; 3],
+    pub v2: [f32; 3],
+    pub v3: [f32; 3],
+    pub power: f32,
+    pub attacker: Option<ActorId>,
+}
+
+/// Backend callbacks for [`new_explosion`] (`game.cpp:3167-3295`).
+pub trait NewExplosionBackend {
+    fn actor_type(&self, actor: ActorId) -> u32;
+    fn actor_world_pos(&self, actor: ActorId) -> [f32; 3];
+    fn actor_children(&self, actor: ActorId) -> Vec<ExplosionChildView>;
+    fn test_line_h_static_blocked(&mut self, pos: [f32; 3], dir: [f32; 3]) -> bool;
+    fn actor_hit(&mut self, hit: ExplosionActorHit);
+    fn traffic_explosion(&mut self, pos: [f32; 3], range: f32, power: f32);
+    fn find_static_colls_in_locality(
+        &mut self,
+        pos: [f32; 3],
+        radius: f32,
+        mat_min: u8,
+        mat_max: u8,
+    ) -> Vec<ExplosionLocalityColl>;
+    fn disable_static_coll(&mut self, coll: u32);
+    fn break_glass(&mut self, frame: FrameId, dir: [f32; 3], sound_name: &str, flag: bool);
+    fn create_crash_model(&mut self, frame: FrameId, pos: [f32; 3], dir: [f32; 3], power: f32);
+    fn create_particle(&mut self, particle: i32, pos: [f32; 3], dir: [f32; 3], flags: u32);
+    fn game_effects_option(&self) -> i32;
+    fn game_sounds_option(&self) -> i32;
+    fn rnd_mod(&mut self, n: i32) -> i32;
+    fn new_smoke_trail(&mut self, pos: [f32; 3], min_speed: f32, max_speed: f32);
+    fn create_track_effect_grenade(&mut self, pos: [f32; 3]);
+    fn traffic_new_panic(&mut self, pos: [f32; 3]);
+    fn create_sound_frame(&mut self) -> Option<FrameId>;
+    fn sound_set_pos(&mut self, sound: FrameId, pos: [f32; 3]);
+    fn sound_update(&mut self, sound: FrameId);
+    fn sound_table_construct(&mut self, sound: FrameId, sound_id: i32) -> bool;
+    fn play_3d_sound(&mut self, sound: FrameId);
+    fn release_sound(&mut self, sound: FrameId);
+    fn add_shoot_light(&mut self, pos: [f32; 3], range: f32, time: i32, flags: u16);
+}
+
+fn explosion_apply_actor(
+    target: ActorId,
+    dist2: f32,
+    pos: [f32; 3],
+    range: f32,
+    power: f32,
+    backend: &mut impl NewExplosionBackend,
+) {
+    let mut dir = sub_vec3(backend.actor_world_pos(target), pos);
+    let mut blocked = backend.test_line_h_static_blocked(pos, dir);
+    if blocked {
+        for child in backend.actor_children(target) {
+            if child.frame_type == FRAME_TYPE_VISUAL || child.frame_type == FRAME_TYPE_JOINT {
+                blocked = backend.test_line_h_static_blocked(pos, sub_vec3(child.world_pos, pos));
+                if !blocked {
+                    break;
+                }
+            }
+        }
+        if blocked {
+            return;
+        }
+    }
+    let mut f = if range != 0.0f32 {
+        1.0f32 - (f64::from(dist2).sqrt() as f32) / range
+    } else {
+        0.0f32
+    };
+    if f < 0.0f32 {
+        f = 0.0f32;
+    }
+    normalize_vec3_mrg(&mut dir);
+    backend.actor_hit(ExplosionActorHit {
+        target,
+        hit_type: HIT_EXPLOSION,
+        v1: dir,
+        v2: pos,
+        v3: pos,
+        power: f * power,
+        attacker: None,
+    });
+}
+
+/// Native `C_game::NewExplosion` entry (GAME RVA 0x1aae10, VA 0x5aae10).
 pub const NEW_EXPLOSION_ENTRY: u32 = 0x5aae10;
 
-/// Original `C_game::NewExplosion` stub: always reports the boundary.
+/// FUNCTION: GAME RVA 0x1aae10, VA 0x5aae10 (`game.cpp:3166-3262`,
+/// `C_game::NewExplosion`).
+/// When `damage` is set, damages active and inactive actors (excluding the
+/// source actor), notifies pedestrian traffic, breaks glass within `range * 0.3`
+/// with `"lustr1.wav"`, and spawns crash models for non-disabled `MAT_CRASH`
+/// frames. Always emits explosion particle (`PARTICLE_EXPLOSION_BIG` or
+/// `PARTICLE_EXPLOSION`), 8..=13 smoke trails at `game_effects >= OPTION_HIGH`
+/// when `smoke` is set, grenade track effect, pedestrian panic, 3D sound at
+/// `game_sounds >= OPTION_MEDIUM`, and a 12 m / 100 ms shoot light.
 pub fn new_explosion(
-    _actor: ActorId,
-    _pos: [f32; 3],
-    _unknown1: f32,
-    _unknown2: f32,
-    _unknown3: bool,
-    _unknown4: bool,
-    _unknown5: bool,
-    _unknown6: i32,
-) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: NEW_EXPLOSION_ENTRY,
-    })
+    active_actors: &[ActorId],
+    inactive_actors: &[ActorId],
+    params: NewExplosionParams,
+    backend: &mut impl NewExplosionBackend,
+) {
+    let range2 = params.range * params.range;
+    if params.damage {
+        for list in [active_actors, inactive_actors] {
+            for &target in list.iter().rev() {
+                if params.actor == Some(target) {
+                    continue;
+                }
+                let actor_type = backend.actor_type(target);
+                if actor_type == ACTOR_TYPE_TRAFFIC_CAR || actor_type == ACTOR_TYPE_UNKNOWN_B {
+                    backend.actor_hit(ExplosionActorHit {
+                        target,
+                        hit_type: HIT_EXPLOSION,
+                        v1: params.pos,
+                        v2: params.pos,
+                        v3: [params.range, params.range, params.range],
+                        power: params.power,
+                        attacker: params.actor,
+                    });
+                } else {
+                    let delta = sub_vec3(backend.actor_world_pos(target), params.pos);
+                    let dist2 = dot_vec3(delta, delta);
+                    if dist2 < range2 {
+                        explosion_apply_actor(
+                            target,
+                            dist2,
+                            params.pos,
+                            params.range,
+                            params.power,
+                            backend,
+                        );
+                    }
+                }
+            }
+        }
+        backend.traffic_explosion(params.pos, params.range, params.power);
+
+        let r = params.range * 0.3f32;
+        let glass_colls =
+            backend.find_static_colls_in_locality(params.pos, r, MAT_GLASS, MAT_GLASS);
+        for item in glass_colls.iter().rev() {
+            if let Some(frame) = item.frame {
+                let mut dir = sub_vec3(item.frame_world_pos, params.pos);
+                normalize_vec3_mrg(&mut dir);
+                dir = [dir[0] * 2.0, dir[1] * 2.0, dir[2] * 2.0];
+                backend.disable_static_coll(item.coll);
+                backend.break_glass(frame, dir, "lustr1.wav", true);
+            }
+        }
+
+        let crash_colls =
+            backend.find_static_colls_in_locality(params.pos, r, MAT_CRASH, MAT_CRASH);
+        for item in crash_colls.iter().rev() {
+            if let Some(frame) = item.frame {
+                if (item.flags & COLLHF_DISABLED) == 0 {
+                    let mut dir = sub_vec3(item.frame_world_pos, params.pos);
+                    normalize_vec3_mrg(&mut dir);
+                    dir = [dir[0] * 5.0, dir[1] * 5.0, dir[2] * 5.0];
+                    let to_frame = sub_vec3(params.pos, item.frame_world_pos);
+                    let dist = dot_vec3(to_frame, to_frame).sqrt();
+                    let mut f = if r != 0.0f32 {
+                        1.0f32 - dist / r
+                    } else {
+                        0.0f32
+                    };
+                    if f < 0.0f32 {
+                        f = 0.0f32;
+                    }
+                    f *= params.power;
+                    backend.create_crash_model(frame, params.pos, dir, f);
+                }
+            }
+        }
+    }
+
+    let particle = if params.big {
+        PARTICLE_EXPLOSION_BIG
+    } else {
+        PARTICLE_EXPLOSION
+    };
+    backend.create_particle(particle, params.pos, [0.0, 0.0, 1.0], 0);
+    if backend.game_effects_option() >= OPTION_HIGH && params.smoke {
+        let count = backend.rnd_mod(6).saturating_add(8).max(0);
+        for _ in 0..count {
+            backend.new_smoke_trail(params.pos, 10.0f32, 15.0f32);
+        }
+    }
+    backend.create_track_effect_grenade(params.pos);
+    backend.traffic_new_panic(params.pos);
+    if backend.game_sounds_option() >= OPTION_MEDIUM {
+        if let Some(snd) = backend.create_sound_frame() {
+            backend.sound_set_pos(snd, params.pos);
+            backend.sound_update(snd);
+            if backend.sound_table_construct(snd, params.sound) {
+                backend.play_3d_sound(snd);
+            } else {
+                backend.release_sound(snd);
+            }
+        }
+    }
+    backend.add_shoot_light(params.pos, 12.0f32, 100, 0);
 }
 
-/// STUB: GAME RVA 0x1acc00, VA 0x5acc00 (`game.cpp:2845-2849`,
-/// `C_game::Stop3DSound`): stops the numbered 3D sound with the fade/time
-/// shape. Unwritten upstream; the sound owner is deferred.
+/// One `C_game::S_sound_play` record (`game.h:263-271`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundPlayEntry {
+    pub sound: FrameId,
+    pub number: i32,
+    pub volume: f32,
+    pub fade: f32,
+    pub fading: bool,
+    pub time: u32,
+}
+
+/// Sound-off backend for [`stop_3d_sound`] (`game.cpp:3580-3597`).
+pub trait Stop3DSoundBackend {
+    fn sound_set_on(&mut self, sound: FrameId, on: bool, immediate: bool);
+}
+
+/// Native `C_game::Stop3DSound` entry (GAME RVA 0x1acc00, VA 0x5acc00).
 pub const STOP_3D_SOUND_ENTRY: u32 = 0x5acc00;
 
-/// Original `C_game::Stop3DSound` stub: always reports the boundary.
-pub fn stop_3d_sound(_sound: i32, _fade: bool, _time: f32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: STOP_3D_SOUND_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1acc00, VA 0x5acc00 (`game.cpp:3579-3597`,
+/// `C_game::Stop3DSound`).
+/// Reverse-scans `sound_play` for `sound`: marks `fading = fade`; when `fade`
+/// is true sets `fade = -speed` and increments `*sounds_fading`; otherwise
+/// stops the sound immediately via `SetOn(false, true)`. Returns `true` if a
+/// matching entry was found.
+pub fn stop_3d_sound(
+    sound_play: &mut [SoundPlayEntry],
+    sounds_fading: &mut i32,
+    sound: i32,
+    fade: bool,
+    speed: f32,
+    backend: &mut impl Stop3DSoundBackend,
+) -> bool {
+    for entry in sound_play.iter_mut().rev() {
+        if entry.number == sound {
+            entry.fading = fade;
+            if fade {
+                entry.fade = -speed;
+                *sounds_fading = sounds_fading.wrapping_add(1);
+            } else {
+                backend.sound_set_on(entry.sound, false, true);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// STUB: GAME RVA 0x1ad2a0, VA 0x5ad2a0 (`game.cpp:2909-2915`,
@@ -3542,18 +4581,468 @@ pub fn inter_city_box_count(mission_name: &str) -> usize {
     }
 }
 
-/// STUB: GAME RVA 0x1ae480, VA 0x5ae480 (`game.cpp:3056-3061`,
-/// `C_game::LoadDiffData`): loads the mission's diff data by name. Unwritten
-/// upstream; the mission save/load owner is DEFERRED. Explicit unsupported
-/// boundary.
+/// Diff-file chunk IDs (`game/mission/game.cpp:3962-3966`).
+pub const CT_DIFF: u16 = 1234;
+pub const CT_DIFF_FRAME: u16 = 100;
+pub const CT_DIFF_FRAME_ACTOR: u16 = 200;
+pub const CT_DIFF_ACTOR: u16 = 400;
+pub const CT_DIFF_PROGRAMS: u16 = 500;
+
+/// Native `C_game::LoadDiffData` entry (GAME RVA 0x1ae480, VA 0x5ae480).
 pub const LOAD_DIFF_DATA_ENTRY: u32 = 0x5ae480;
 
-/// Original `C_game::LoadDiffData` stub: always reports the boundary instead
-/// of inventing diff-data loading.
-pub fn load_diff_data(_name: &str) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: LOAD_DIFF_DATA_ENTRY,
-    })
+/// Error returned by [`load_diff_data`] on malformed or untrusted diff bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffDataError {
+    Truncated,
+    InvalidChunkSize,
+    InvalidStringLength,
+    InvalidSectorCount,
+    ChunkNestingOverflow,
+    FrameUnavailable,
+    ProgramLoadNoProgress,
+    ActorLoadOverflow,
+}
+
+/// Sound parameters decoded from a `CT_DIFF_FRAME` `FRAME_SOUND` entry
+/// (`game.cpp:4047-4078`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffSoundConfig {
+    pub file_name: String,
+    pub sound_type: i32,
+    pub on: bool,
+    pub range: [f32; 4],
+    pub cone: [f32; 2],
+    pub volume: f32,
+    pub out_vol: f32,
+    pub looped: bool,
+    pub frequency: f32,
+}
+
+/// Light parameters decoded from a `CT_DIFF_FRAME` `FRAME_LIGHT` entry
+/// (`game.cpp:4079-4117`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffLightConfig {
+    pub light_type: i32,
+    pub diffuse: [f32; 3],
+    pub diffuse_power: f32,
+    pub on: bool,
+    pub range: [f32; 2],
+    pub cone: [f32; 2],
+    pub mode: u32,
+    pub sector_names: Vec<String>,
+}
+
+/// Output collections populated by [`load_diff_data`] (`game.cpp:3980-4199`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffDataState {
+    pub diff_frames: Vec<FrameId>,
+    pub diff_actors: Vec<ActorId>,
+    pub active_actors: Vec<ActorId>,
+    pub diff_programs: Vec<DiffProgram>,
+}
+
+/// Scene/file/actor/program backend for [`load_diff_data`] (`game.cpp:3980-4199`).
+pub trait LoadDiffDataBackend {
+    fn clear_diff_data(&mut self);
+    fn open_diff_file(&mut self, path: &str) -> Option<Vec<u8>>;
+    fn find_frame(&self, name: &str, sector_only: bool) -> Option<FrameId>;
+    fn primary_sector(&self) -> FrameId;
+    fn frame_has_actor(&self, frame: FrameId) -> bool;
+    fn create_frame(&mut self, frame_type: i32) -> Option<FrameId>;
+    fn frame_type(&self, frame: FrameId) -> i32;
+    fn frame_set_transform(
+        &mut self,
+        frame: FrameId,
+        pos: [f32; 3],
+        scale: [f32; 3],
+        rot: [f32; 4],
+        name: &str,
+    );
+    fn frame_link_to(&mut self, frame: FrameId, parent: FrameId);
+    fn model_cache_open(&mut self, frame: FrameId, file_name: &str);
+    fn apply_sound_config(&mut self, frame: FrameId, config: &DiffSoundConfig);
+    fn apply_light_config(&mut self, frame: FrameId, config: &DiffLightConfig);
+    fn sector_add_light(&mut self, sector: FrameId, light: FrameId);
+    fn frame_update(&mut self, frame: FrameId);
+    fn scene_add_frame(&mut self, frame: FrameId);
+    fn frame_release(&mut self, frame: FrameId);
+    fn create_actor(&mut self, actor_type: i32) -> Option<ActorId>;
+    fn actor_init(&mut self, actor: ActorId, frame: FrameId) -> bool;
+    fn set_frame_actor(&mut self, frame: FrameId, actor: ActorId);
+    fn actor_load_data(&mut self, actor: ActorId, as_human: bool, chunk_bytes: &[u8]) -> usize;
+    fn actor_game_init(&mut self, actor: ActorId);
+    fn mission_add_actor(&mut self, actor: ActorId, flag: bool);
+    fn actor_set_not_saved(&mut self, actor: ActorId, not_saved: bool);
+    fn actor_release(&mut self, actor: ActorId);
+    /// Parses one script from `chunk_bytes` and returns `(program, bytes_consumed)`.
+    fn load_program_from_chunk(&mut self, chunk_bytes: &[u8]) -> Option<(DiffProgram, usize)>;
+}
+
+struct DiffChunkReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    stack: Vec<usize>,
+}
+
+impl<'a> DiffChunkReader<'a> {
+    const MAX_STACK_DEPTH: usize = 64;
+    const MAX_FIXED_STRING_LEN: usize = 255;
+    const MAX_SECTOR_NAME_LEN: usize = 4096;
+
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn current_end(&self) -> usize {
+        self.stack.last().copied().unwrap_or(self.data.len())
+    }
+
+    fn size(&self) -> usize {
+        self.current_end().saturating_sub(self.pos)
+    }
+
+    fn remaining_slice(&self) -> &'a [u8] {
+        let end = self.current_end().min(self.data.len());
+        let start = self.pos.min(end);
+        &self.data[start..end]
+    }
+
+    fn advance(&mut self, n: usize) -> Result<(), DiffDataError> {
+        if n > self.size() {
+            return Err(DiffDataError::Truncated);
+        }
+        self.pos = self.pos.checked_add(n).ok_or(DiffDataError::Truncated)?;
+        Ok(())
+    }
+
+    fn r_ascend(&mut self) -> Result<u16, DiffDataError> {
+        if self.stack.len() >= Self::MAX_STACK_DEPTH {
+            return Err(DiffDataError::ChunkNestingOverflow);
+        }
+        let parent_end = self.current_end();
+        let start = self.pos;
+        if self.size() < 6 {
+            return Err(DiffDataError::Truncated);
+        }
+        let chunk_type = u16::from_le_bytes([self.data[start], self.data[start + 1]]);
+        let chunk_size = i32::from_le_bytes([
+            self.data[start + 2],
+            self.data[start + 3],
+            self.data[start + 4],
+            self.data[start + 5],
+        ]);
+        if chunk_size < 6 {
+            return Err(DiffDataError::InvalidChunkSize);
+        }
+        let end = start
+            .checked_add(chunk_size as usize)
+            .ok_or(DiffDataError::InvalidChunkSize)?;
+        if end > parent_end {
+            return Err(DiffDataError::InvalidChunkSize);
+        }
+        self.pos = start + 6;
+        self.stack.push(end);
+        Ok(chunk_type)
+    }
+
+    fn descend(&mut self) {
+        if let Some(end) = self.stack.pop() {
+            self.pos = end;
+        }
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], DiffDataError> {
+        if len > self.size() {
+            return Err(DiffDataError::Truncated);
+        }
+        let next = self.pos.checked_add(len).ok_or(DiffDataError::Truncated)?;
+        if next > self.data.len() {
+            return Err(DiffDataError::Truncated);
+        }
+        let slice = &self.data[self.pos..next];
+        self.pos = next;
+        Ok(slice)
+    }
+
+    fn read_i32(&mut self) -> Result<i32, DiffDataError> {
+        let b = self.read_exact(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DiffDataError> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, DiffDataError> {
+        let b = self.read_exact(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_bool(&mut self) -> Result<bool, DiffDataError> {
+        let b = self.read_exact(1)?;
+        Ok(b[0] != 0)
+    }
+
+    fn read_vec3(&mut self) -> Result<[f32; 3], DiffDataError> {
+        Ok([self.read_f32()?, self.read_f32()?, self.read_f32()?])
+    }
+
+    fn read_quat(&mut self) -> Result<[f32; 4], DiffDataError> {
+        Ok([
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+            self.read_f32()?,
+        ])
+    }
+
+    fn read_len_string(&mut self) -> Result<String, DiffDataError> {
+        let len = self.read_i32()?;
+        if len < 0 || (len as usize) > Self::MAX_FIXED_STRING_LEN {
+            return Err(DiffDataError::InvalidStringLength);
+        }
+        let bytes = self.read_exact(len as usize)?;
+        let nul_trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+        Ok(String::from_utf8_lossy(nul_trimmed).into_owned())
+    }
+
+    fn read_nul_string(&mut self) -> Result<String, DiffDataError> {
+        let len = self.read_i32()?;
+        if len < 0 || (len as usize) > Self::MAX_SECTOR_NAME_LEN {
+            return Err(DiffDataError::InvalidStringLength);
+        }
+        let total = (len as usize)
+            .checked_add(1)
+            .ok_or(DiffDataError::InvalidStringLength)?;
+        let bytes = self.read_exact(total)?;
+        let nul_trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+        Ok(String::from_utf8_lossy(nul_trimmed).into_owned())
+    }
+}
+
+/// FUNCTION: GAME RVA 0x1ae480, VA 0x5ae480 (`game.cpp:3979-4199`,
+/// `C_game::LoadDiffData`).
+/// Clears previous diff data, opens `"diff\\{name}"`, and decodes the `CT_DIFF`
+/// (`1234`) chunk stream (`CT_DIFF_FRAME`, `CT_DIFF_FRAME_ACTOR`,
+/// `CT_DIFF_ACTOR`, `CT_DIFF_PROGRAMS`). All untrusted chunk headers, string
+/// lengths, and light-sector counts are bounds-checked against remaining chunk
+/// bytes to prevent OOM, underflow, or infinite loops. Returns `Ok(false)` when
+/// the file does not exist, `Ok(true)` when processed, or `Err(DiffDataError)`
+/// on malformed input.
+pub fn load_diff_data(
+    name: &str,
+    state: &mut DiffDataState,
+    backend: &mut impl LoadDiffDataBackend,
+) -> Result<bool, DiffDataError> {
+    backend.clear_diff_data();
+    let path = format!("diff\\{name}");
+    let Some(bytes) = backend.open_diff_file(&path) else {
+        return Ok(false);
+    };
+    let mut ck = DiffChunkReader::new(&bytes);
+    let root_type = ck.r_ascend()?;
+    if root_type != CT_DIFF {
+        ck.descend();
+        return Ok(true);
+    }
+
+    let mut last_frame: Option<FrameId> = None;
+    while ck.size() > 0 {
+        let chunk_type = ck.r_ascend()?;
+        match chunk_type {
+            CT_DIFF_FRAME => {
+                let frame_type = ck.read_i32()?;
+                let pos = ck.read_vec3()?;
+                let scale = ck.read_vec3()?;
+                let rot = ck.read_quat()?;
+                let frame_name = ck.read_len_string()?;
+                let mut created = true;
+                let frm = if let Some(existing) = backend.find_frame(&frame_name, false) {
+                    if backend.frame_has_actor(existing) {
+                        None
+                    } else {
+                        created = false;
+                        Some(existing)
+                    }
+                } else {
+                    backend.create_frame(frame_type)
+                };
+                let Some(frm) = frm else {
+                    return Err(DiffDataError::FrameUnavailable);
+                };
+                let configure_result = (|| -> Result<(), DiffDataError> {
+                    backend.frame_set_transform(frm, pos, scale, rot, &frame_name);
+                    let parent_name = ck.read_len_string()?;
+                    let parent = backend
+                        .find_frame(&parent_name, false)
+                        .unwrap_or_else(|| backend.primary_sector());
+                    backend.frame_link_to(frm, parent);
+
+                    match backend.frame_type(frm) {
+                        FRAME_TYPE_MODEL => {
+                            let model_file = ck.read_len_string()?;
+                            backend.model_cache_open(frm, &model_file);
+                        }
+                        FRAME_TYPE_SOUND => {
+                            let file_name = ck.read_len_string()?;
+                            let sound_type = ck.read_i32()?;
+                            let on = ck.read_bool()?;
+                            let range = [
+                                ck.read_f32()?,
+                                ck.read_f32()?,
+                                ck.read_f32()?,
+                                ck.read_f32()?,
+                            ];
+                            let cone = [ck.read_f32()?, ck.read_f32()?];
+                            let volume = ck.read_f32()?;
+                            let out_vol = ck.read_f32()?;
+                            let looped = ck.read_bool()?;
+                            let frequency = ck.read_f32()?;
+                            let config = DiffSoundConfig {
+                                file_name,
+                                sound_type,
+                                on,
+                                range,
+                                cone,
+                                volume,
+                                out_vol,
+                                looped,
+                                frequency,
+                            };
+                            backend.apply_sound_config(frm, &config);
+                        }
+                        FRAME_TYPE_LIGHT => {
+                            let light_type = ck.read_i32()?;
+                            let diffuse = ck.read_vec3()?;
+                            let diffuse_power = ck.read_f32()?;
+                            let on = ck.read_bool()?;
+                            let range = [ck.read_f32()?, ck.read_f32()?];
+                            let cone = [ck.read_f32()?, ck.read_f32()?];
+                            let mode = ck.read_u32()?;
+                            let sector_count = ck.read_i32()?;
+                            if sector_count < 0 || (sector_count as usize) > ck.size() / 5 {
+                                return Err(DiffDataError::InvalidSectorCount);
+                            }
+                            let mut sector_names = Vec::with_capacity(sector_count as usize);
+                            for _ in 0..sector_count {
+                                sector_names.push(ck.read_nul_string()?);
+                            }
+                            let config = DiffLightConfig {
+                                light_type,
+                                diffuse,
+                                diffuse_power,
+                                on,
+                                range,
+                                cone,
+                                mode,
+                                sector_names,
+                            };
+                            backend.apply_light_config(frm, &config);
+                            for sector_name in &config.sector_names {
+                                if let Some(sector) = backend.find_frame(sector_name, true) {
+                                    backend.sector_add_light(sector, frm);
+                                }
+                            }
+                            backend.frame_update(frm);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = configure_result {
+                    if created {
+                        backend.frame_release(frm);
+                    }
+                    return Err(err);
+                }
+
+                last_frame = Some(frm);
+                state.diff_frames.push(frm);
+                backend.scene_add_frame(frm);
+                if created {
+                    backend.frame_release(frm);
+                }
+            }
+            CT_DIFF_FRAME_ACTOR => {
+                if let Some(frm) = last_frame {
+                    let file_type = ck.read_i32()?;
+                    let act_type = if file_type == ACTOR_TYPE_PLAYER as i32 {
+                        ACTOR_TYPE_ENTITY as i32
+                    } else {
+                        file_type
+                    };
+                    if let Some(act) = backend.create_actor(act_type) {
+                        if backend.actor_init(act, frm) {
+                            let consumed = backend.actor_load_data(
+                                act,
+                                file_type == ACTOR_TYPE_PLAYER as i32,
+                                ck.remaining_slice(),
+                            );
+                            if consumed > ck.size() {
+                                backend.actor_release(act);
+                                return Err(DiffDataError::ActorLoadOverflow);
+                            }
+                            if let Err(err) = ck.advance(consumed) {
+                                backend.actor_release(act);
+                                return Err(err);
+                            }
+                            backend.set_frame_actor(frm, act);
+                            backend.actor_game_init(act);
+                            state.active_actors.push(act);
+                            backend.mission_add_actor(act, true);
+                            backend.actor_set_not_saved(act, true);
+                        } else {
+                            backend.actor_release(act);
+                        }
+                    }
+                }
+            }
+            CT_DIFF_ACTOR => {
+                let frame_name = ck.read_len_string()?;
+                if let Some(frame) = backend.find_frame(&frame_name, false) {
+                    if !backend.frame_has_actor(frame) {
+                        let act_type = ck.read_i32()?;
+                        if let Some(act) = backend.create_actor(act_type) {
+                            if backend.actor_init(act, frame) {
+                                backend.set_frame_actor(frame, act);
+                                backend.actor_game_init(act);
+                                state.active_actors.push(act);
+                                backend.mission_add_actor(act, true);
+                                state.diff_actors.push(act);
+                                backend.actor_set_not_saved(act, true);
+                            } else {
+                                backend.actor_release(act);
+                            }
+                        }
+                    }
+                }
+            }
+            CT_DIFF_PROGRAMS => {
+                while ck.size() > 0 {
+                    let Some((program, consumed)) =
+                        backend.load_program_from_chunk(ck.remaining_slice())
+                    else {
+                        return Err(DiffDataError::ProgramLoadNoProgress);
+                    };
+                    if consumed == 0 || consumed > ck.size() {
+                        return Err(DiffDataError::ProgramLoadNoProgress);
+                    }
+                    ck.advance(consumed)?;
+                    state.diff_programs.push(program);
+                }
+            }
+            _ => {}
+        }
+        ck.descend();
+    }
+    ck.descend();
+    Ok(true)
 }
 
 /// Intern-load handshake flags (`game.h:520-521`, `intern_load` /
@@ -4264,222 +5753,370 @@ pub fn add_to_cutscene() -> Result<bool, UnwrittenGameEntry> {
     })
 }
 
-/// STUB: GAME RVA 0x1b9390, VA 0x5b9390 (`game.cpp:3887-3891`,
-/// `game.h:703`, `C_game::TickScreamAreas`): unwritten upstream (`StubLog`
-/// only). The camera-area id accumulation (`camera_scream_areas`,
-/// `scream_areas_time`) stays with the scene owner (DEFERRED). Explicit
-/// unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b9390` (code, not a data offset and not
-/// another binary). RVA `0x1b9390` = `0x5b9390 - 0x400000`; VA
-/// `0x400000 + 0x1b9390` = `0x5b9390`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Native `C_game::TickScreamAreas` entry (GAME RVA 0x1b9390, VA 0x5b9390).
 pub const TICK_SCREAM_AREAS_ENTRY: u32 = 0x5b9390;
 
-/// Original `C_game::TickScreamAreas` stub: always reports the boundary
-/// instead of inventing the scene tick.
-pub fn tick_scream_areas() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TICK_SCREAM_AREAS_ENTRY,
-    })
+/// Scene/area/actor backend for [`tick_scream_areas`] (`game.cpp:6889-6926`).
+pub trait ScreamAreasTickBackend {
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn area_check_point(&self, area_frame: FrameId, pos: [f32; 3]) -> bool;
+    fn actor_type(&self, actor: ActorId) -> u32;
+    fn actor_world_pos(&self, actor: ActorId) -> [f32; 3];
+    fn human_set_scream_areas(&mut self, actor: ActorId, ids: u16);
 }
 
-/// STUB: GAME RVA 0x1baa40, VA 0x5baa40 (`game.cpp:4010-4014`,
-/// `game.h:446`, `C_game::RemoveDeathHumanFade`): unwritten upstream
-/// (`StubLog` only). The per-entry fade owner stays with its owner
-/// (DEFERRED); `ClearDeathHumanFade` (GAME 0x5ba310, already ported) only
-/// observes the emptied list plus the cleared blur switch. Explicit
-/// unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5baa40` (code, not a data offset and not
-/// another binary). RVA `0x1baa40` = `0x5baa40 - 0x400000`; VA
-/// `0x400000 + 0x1baa40` = `0x5baa40`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// FUNCTION: GAME RVA 0x1b9390, VA 0x5b9390 (`game.cpp:6888-6926`,
+/// `C_game::TickScreamAreas`).
+/// Computes the bitwise OR of all `scream_areas` containing the active camera
+/// (`1` when in none) and writes it into `*camera_scream_areas`. Then reverse-
+/// scans `active_actors`: for each `ACTOR_PLAYER` or `ACTOR_ENTITY`, checks
+/// `actor_world_pos + (0, 1, 0)` against `scream_areas` (`1` when in none) and
+/// stores the mask via `SetScreamAreas`.
+pub fn tick_scream_areas(
+    scream_areas: &[ScreamAreaEntry],
+    active_actors: &[ActorId],
+    camera_scream_areas: &mut u16,
+    backend: &mut impl ScreamAreasTickBackend,
+) {
+    let cam_pos = backend.camera_world_pos();
+    let mut none = true;
+    let mut cam_ids: u16 = 0;
+    for area in scream_areas.iter().rev() {
+        if backend.area_check_point(area.frame, cam_pos) {
+            cam_ids |= area.id;
+            none = false;
+        }
+    }
+    *camera_scream_areas = if none { 1 } else { cam_ids };
+
+    for &actor in active_actors.iter().rev() {
+        let actor_type = backend.actor_type(actor);
+        if actor_type == ACTOR_TYPE_PLAYER || actor_type == ACTOR_TYPE_ENTITY {
+            let mut human_none = true;
+            let mut ids: u16 = 0;
+            let mut pos = backend.actor_world_pos(actor);
+            pos[1] += 1.0f32;
+            for area in scream_areas.iter().rev() {
+                if backend.area_check_point(area.frame, pos) {
+                    human_none = false;
+                    ids |= area.id;
+                }
+            }
+            if human_none {
+                ids = 1;
+            }
+            backend.human_set_scream_areas(actor, ids);
+        }
+    }
+}
+
+/// Native `C_game::ItemBlurDelItem` (legacy alias `RemoveDeathHumanFade`) entry
+/// (GAME RVA 0x1baa40, VA 0x5baa40).
 pub const REMOVE_DEATH_HUMAN_FADE_ENTRY: u32 = 0x5baa40;
 
-/// Original `C_game::RemoveDeathHumanFade` stub: always reports the
-/// boundary instead of inventing fade ownership.
-pub fn remove_death_human_fade(_index: i32, _flag: bool) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: REMOVE_DEATH_HUMAN_FADE_ENTRY,
-    })
+/// One `C_game::S_item_blur` record (`game.h:420-430`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemBlurEntry {
+    pub actor: ActorId,
+    pub frame: FrameId,
+    pub frames: Vec<Option<FrameId>>,
+    pub last_pos: [f32; 3],
+    pub speed: f32,
+    pub on: bool,
+    pub spread: f32,
 }
 
-/// STUB: GAME RVA 0x1b7f70, VA 0x5b7f70 (`game.cpp:3804-3808`,
-/// `game.h:809`, `C_game::AddInvisibleActor`): unwritten upstream
-/// (`StubLog` only). The invisible-actor list and the actor owner stay
-/// with their owners (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b7f70` (code, not a data offset and not
-/// another binary). RVA `0x1b7f70` = `0x5b7f70 - 0x400000`; VA
-/// `0x400000 + 0x1b7f70` = `0x5b7f70`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Frame release sink for [`remove_death_human_fade`] (`game.cpp:7290-7305`).
+pub trait ItemBlurReleaseBackend {
+    fn release_frame(&mut self, frame: FrameId);
+}
+
+/// FUNCTION: GAME RVA 0x1baa40, VA 0x5baa40 (`game.cpp:7289-7305`,
+/// `C_game::ItemBlurDelItem`, legacy name `C_game::RemoveDeathHumanFade`).
+/// Rejects out-of-range `index`; otherwise releases every present trailing
+/// frame copy in reverse order, drops the frame array, and when `remove` is
+/// `true` swap-removes the entry from `item_blurs`. Returns `true` when `index`
+/// was valid.
+pub fn remove_death_human_fade(
+    item_blurs: &mut Vec<ItemBlurEntry>,
+    index: i32,
+    remove: bool,
+    backend: &mut impl ItemBlurReleaseBackend,
+) -> bool {
+    if index < 0 || (index as usize) >= item_blurs.len() {
+        return false;
+    }
+    let idx = index as usize;
+    for frame in item_blurs[idx].frames.iter().rev() {
+        if let Some(frame_id) = *frame {
+            backend.release_frame(frame_id);
+        }
+    }
+    item_blurs[idx].frames.clear();
+    if remove {
+        item_blurs.swap_remove(idx);
+    }
+    true
+}
+
+/// Native `C_game::AddInvisibleActor` entry (GAME RVA 0x1b7f70, VA 0x5b7f70).
 pub const ADD_INVISIBLE_ACTOR_ENTRY: u32 = 0x5b7f70;
 
-/// Original `C_game::AddInvisibleActor` stub: always reports the boundary
-/// instead of inventing the invisible-actor owner.
-pub fn add_invisible_actor(_actor: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_INVISIBLE_ACTOR_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b7f70, VA 0x5b7f70 (`game.cpp:6522-6536`,
+/// `C_game::AddInvisibleActor`).
+/// Ignores `None` or already-listed actors (reverse scan); otherwise appends
+/// `InvisibleActor { actor, frame: 0 }` and returns `true`.
+pub fn add_invisible_actor(
+    invisible_actors: &mut Vec<InvisibleActor>,
+    actor: Option<ActorId>,
+) -> bool {
+    let Some(actor) = actor else {
+        return false;
+    };
+    for existing in invisible_actors.iter().rev() {
+        if existing.actor == actor {
+            return false;
+        }
+    }
+    invisible_actors.push(InvisibleActor { actor, frame: 0 });
+    true
 }
 
-/// STUB: GAME RVA 0x1b8150, VA 0x5b8150 (`game.cpp:3810-3814`,
-/// `game.h:673`, `C_game::FindActorsVect`): unwritten upstream (`StubLog`
-/// only). The actor-vector scan stays with the mission owner (DEFERRED).
-/// Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b8150` (code, not a data offset and not
-/// another binary). RVA `0x1b8150` = `0x5b8150 - 0x400000`; VA
-/// `0x400000 + 0x1b8150` = `0x5b8150`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Deferred actor-register resolver for [`find_actors_vect`] (`game.cpp:6541-6549`).
+pub trait FindActorsVectBackend {
+    fn find_actor_later(&mut self, program: u32, reg: i32, id: u32);
+}
+
+/// Native `C_game::FindActorsVect` entry (GAME RVA 0x1b8150, VA 0x5b8150).
 pub const FIND_ACTORS_VECT_ENTRY: u32 = 0x5b8150;
 
-/// Original `C_game::FindActorsVect` stub: always reports the boundary
-/// instead of inventing the actor-vector scan.
-pub fn find_actors_vect() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: FIND_ACTORS_VECT_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b8150, VA 0x5b8150 (`game.cpp:6540-6549`,
+/// `C_game::FindActorsVect`).
+/// Reverse-walks `find_actors`, calls `FindActorLater(reg, id)` for each entry
+/// with a non-zero program handle, and clears `find_actors`. Returns the count
+/// of dispatched entries.
+pub fn find_actors_vect(
+    find_actors: &mut Vec<FindActor>,
+    backend: &mut impl FindActorsVectBackend,
+) -> usize {
+    let mut resolved = 0;
+    for entry in find_actors.iter().rev() {
+        if entry.program != 0 {
+            backend.find_actor_later(entry.program, entry.reg, entry.id);
+            resolved += 1;
+        }
+    }
+    find_actors.clear();
+    resolved
 }
 
-/// STUB: GAME RVA 0x1b81e0, VA 0x5b81e0 (`game.cpp:3816-3820`,
-/// `game.h:812`, `C_game::AddCutsceneParticle`): unwritten upstream
-/// (`StubLog` only). The cutscene-particle list stays with the cutscene
-/// owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b81e0` (code, not a data offset and not
-/// another binary). RVA `0x1b81e0` = `0x5b81e0 - 0x400000`; VA
-/// `0x400000 + 0x1b81e0` = `0x5b81e0`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Native `C_game::AddCutsceneParticle` entry (GAME RVA 0x1b81e0, VA 0x5b81e0).
 pub const ADD_CUTSCENE_PARTICLE_ENTRY: u32 = 0x5b81e0;
 
-/// Original `C_game::AddCutsceneParticle` stub: always reports the
-/// boundary instead of inventing cutscene-particle ownership.
-pub fn add_cutscene_particle(_particle: i32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_CUTSCENE_PARTICLE_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b81e0, VA 0x5b81e0 (`game.cpp:6552-6556`,
+/// `C_game::AddCutsceneParticle`).
+/// Appends `particle` to `cutscene_particles`.
+pub fn add_cutscene_particle(cutscene_particles: &mut Vec<i32>, particle: i32) {
+    cutscene_particles.push(particle);
 }
 
-/// STUB: GAME RVA 0x1b8390, VA 0x5b8390 (`game.cpp:3822-3826`,
-/// `game.h:813`, `C_game::DestroyCutsceneParticles`): unwritten upstream
-/// (`StubLog` only). The cutscene-particle list stays with the cutscene
-/// owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b8390` (code, not a data offset and not
-/// another binary). RVA `0x1b8390` = `0x5b8390 - 0x400000`; VA
-/// `0x400000 + 0x1b8390` = `0x5b8390`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Particle destruction sink for [`destroy_cutscene_particles`] (`game.cpp:6560-6566`).
+pub trait CutsceneParticlesBackend {
+    fn destroy_particle(&mut self, particle: i32);
+}
+
+/// Native `C_game::DestroyCutsceneParticles` entry (GAME RVA 0x1b8390, VA 0x5b8390).
 pub const DESTROY_CUTSCENE_PARTICLES_ENTRY: u32 = 0x5b8390;
 
-/// Original `C_game::DestroyCutsceneParticles` stub: always reports the
-/// boundary instead of inventing cutscene-particle ownership.
-pub fn destroy_cutscene_particles() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DESTROY_CUTSCENE_PARTICLES_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b8390, VA 0x5b8390 (`game.cpp:6559-6566`,
+/// `C_game::DestroyCutsceneParticles`).
+/// Destroys every particle in forward order (`begin()` to `end()`) and clears
+/// `cutscene_particles`. Returns the number of destroyed particles.
+pub fn destroy_cutscene_particles(
+    cutscene_particles: &mut Vec<i32>,
+    backend: &mut impl CutsceneParticlesBackend,
+) -> usize {
+    let count = cutscene_particles.len();
+    for &particle in cutscene_particles.iter() {
+        backend.destroy_particle(particle);
+    }
+    cutscene_particles.clear();
+    count
 }
 
-/// STUB: GAME RVA 0x1b8e70, VA 0x5b8e70 (`game.cpp:3836-3840`,
-/// `game.h:816`, `C_game::AddCreatedFrameToVector`): unwritten upstream
-/// (`StubLog` only). The created-frames vector stays with the scene owner
-/// (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b8e70` (code, not a data offset and not
-/// another binary). RVA `0x1b8e70` = `0x5b8e70 - 0x400000`; VA
-/// `0x400000 + 0x1b8e70` = `0x5b8e70`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Native `C_game::AddCreatedFrameToVector` entry (GAME RVA 0x1b8e70, VA 0x5b8e70).
 pub const ADD_CREATED_FRAME_TO_VECTOR_ENTRY: u32 = 0x5b8e70;
 
-/// Original `C_game::AddCreatedFrameToVector` stub: always reports the
-/// boundary instead of inventing created-frame ownership.
-pub fn add_created_frame_to_vector(_frame: FrameId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_CREATED_FRAME_TO_VECTOR_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b8e70, VA 0x5b8e70 (`game.cpp:6814-6826`,
+/// `C_game::AddCreatedFrameToVector`).
+/// Returns `false` when `frame` is `None` or already in `created_frames`
+/// (reverse scan); otherwise appends `frame` and returns `true`.
+pub fn add_created_frame_to_vector(
+    created_frames: &mut Vec<FrameId>,
+    frame: Option<FrameId>,
+) -> bool {
+    let Some(frame) = frame else {
+        return false;
+    };
+    for &existing in created_frames.iter().rev() {
+        if existing == frame {
+            return false;
+        }
+    }
+    created_frames.push(frame);
+    true
 }
 
-/// STUB: GAME RVA 0x1b9040, VA 0x5b9040 (`game.cpp:3842-3847`,
-/// `game.h:817`, `C_game::DelCreatedFrameToVector`): unwritten upstream
-/// (`StubLog` + `false`). The created-frames vector stays with the scene
-/// owner (DEFERRED); the host mirrors the native `false` without inventing
-/// the removal, like `is_valid_taxi_passenger` (GAME 0x5b6d10).
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b9040` (code, not a data offset and not
-/// another binary). RVA `0x1b9040` = `0x5b9040 - 0x400000`; VA
-/// `0x400000 + 0x1b9040` = `0x5b9040`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
-pub fn del_created_frame_to_vector(_frame: FrameId) -> bool {
+/// FUNCTION: GAME RVA 0x1b9040, VA 0x5b9040 (`game.cpp:6830-6845`,
+/// `C_game::DelCreatedFrameToVector`).
+/// Returns `false` when `frame` is `None` or absent; otherwise swap-removes
+/// the last matching entry from `created_frames` (reverse scan) and returns
+/// `true`.
+pub fn del_created_frame_to_vector(
+    created_frames: &mut Vec<FrameId>,
+    frame: Option<FrameId>,
+) -> bool {
+    let Some(frame) = frame else {
+        return false;
+    };
+    for index in (0..created_frames.len()).rev() {
+        if created_frames[index] == frame {
+            created_frames.swap_remove(index);
+            return true;
+        }
+    }
     false
 }
 
-/// STUB: GAME RVA 0x1ba010, VA 0x5ba010 (`game.cpp:3976-3980`,
-/// `game.h:820`, `C_game::SetCameraRotRepair`): unwritten upstream
-/// (`StubLog` only). The camera-rotation repair flag stays with the camera
-/// owner (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5ba010` (code, not a data offset and not
-/// another binary). RVA `0x1ba010` = `0x5ba010 - 0x400000`; VA
-/// `0x400000 + 0x1ba010` = `0x5ba010`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// Native `C_game::SetCameraRotRepair` entry (GAME RVA 0x1ba010, VA 0x5ba010).
 pub const SET_CAMERA_ROT_REPAIR_ENTRY: u32 = 0x5ba010;
 
-/// Original `C_game::SetCameraRotRepair` stub: always reports the boundary
-/// instead of inventing camera ownership.
-pub fn set_camera_rot_repair() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: SET_CAMERA_ROT_REPAIR_ENTRY,
-    })
+/// Stored camera-rotation repair state (`C_game::camera_rot_repair` +
+/// `camera_rot`; `game.h:676-678`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraRotRepairState {
+    pub camera_rot_repair: bool,
+    pub camera_rot: [f32; 4],
 }
 
-/// STUB: GAME RVA 0x1ba080, VA 0x5ba080 (`game.cpp:3982-3986`,
-/// `game.h:821`, `C_game::ClearCartridges`): unwritten upstream (`StubLog`
-/// only). The cartridge frames stay with the actor owner (DEFERRED).
-/// Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5ba080` (code, not a data offset and not
-/// another binary). RVA `0x1ba080` = `0x5ba080 - 0x400000`; VA
-/// `0x400000 + 0x1ba080` = `0x5ba080`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// FUNCTION: GAME RVA 0x1ba010, VA 0x5ba010 (`game.cpp:7105-7114`,
+/// `C_game::SetCameraRotRepair`).
+/// When an active camera rotation is present, sets `camera_rot_repair = true`,
+/// stores `camera_rot`, and returns `true`; leaves `state` unchanged and
+/// returns `false` when there is no active camera.
+pub fn set_camera_rot_repair(
+    state: &mut CameraRotRepairState,
+    active_camera_rot: Option<[f32; 4]>,
+) -> bool {
+    let Some(rot) = active_camera_rot else {
+        return false;
+    };
+    state.camera_rot_repair = true;
+    state.camera_rot = rot;
+    true
+}
+
+/// `MAX_CARTRIDGES` / `MAX_SHOTGUN_SHELLS` (`game/mission/game.h:523,526`).
+pub const MAX_CARTRIDGES: usize = 100;
+pub const MAX_SHOTGUN_SHELLS: usize = 30;
+
+/// Native `C_game::ClearCartridges` entry (GAME RVA 0x1ba080, VA 0x5ba080).
 pub const CLEAR_CARTRIDGES_ENTRY: u32 = 0x5ba080;
 
-/// Original `C_game::ClearCartridges` stub: always reports the boundary
-/// instead of inventing cartridge ownership.
-pub fn clear_cartridges() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: CLEAR_CARTRIDGES_ENTRY,
-    })
+/// Frame-unlink sink for [`clear_cartridges`] (`game.cpp:7118-7131`).
+pub trait ClearCartridgesBackend {
+    fn unlink_frame(&mut self, frame: FrameId);
 }
 
-/// STUB: GAME RVA 0x1ba110, VA 0x5ba110 (`game.cpp:3988-3992`,
-/// `game.h:674`, `C_game::TickCarSoundManager`): unwritten upstream
-/// (`StubLog` only). The car-sound tick stays with the sound owner
-/// (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5ba110` (code, not a data offset and not
-/// another binary). RVA `0x1ba110` = `0x5ba110 - 0x400000`; VA
-/// `0x400000 + 0x1ba110` = `0x5ba110`. The RVA appears in neither
-/// `docs/rewrite-overlay.json` nor `docs/progress.json`.
+/// FUNCTION: GAME RVA 0x1ba080, VA 0x5ba080 (`game.cpp:7117-7131`,
+/// `C_game::ClearCartridges`).
+/// Unlinks (`LinkTo(NULL, 0)`) every present cartridge frame (up to
+/// `MAX_CARTRIDGES = 100`) and then every present shotgun-shell frame (up to
+/// `MAX_SHOTGUN_SHELLS = 30`) in forward index order. Returns the count of
+/// unlinked frames.
+pub fn clear_cartridges(
+    cartridges: &[Option<FrameId>],
+    shotgun_shells: &[Option<FrameId>],
+    backend: &mut impl ClearCartridgesBackend,
+) -> usize {
+    let mut unlinked = 0;
+    for frame in cartridges.iter().take(MAX_CARTRIDGES).flatten() {
+        backend.unlink_frame(*frame);
+        unlinked += 1;
+    }
+    for frame in shotgun_shells.iter().take(MAX_SHOTGUN_SHELLS).flatten() {
+        backend.unlink_frame(*frame);
+        unlinked += 1;
+    }
+    unlinked
+}
+
+/// `SOUNDS_ON` (`game/mission/game.h:693`).
+pub const SOUNDS_ON: u32 = 0x7b;
+
+/// Native `C_game::TickCarSoundManager` entry (GAME RVA 0x1ba110, VA 0x5ba110).
 pub const TICK_CAR_SOUND_MANAGER_ENTRY: u32 = 0x5ba110;
 
-/// Original `C_game::TickCarSoundManager` stub: always reports the
-/// boundary instead of inventing car-sound ownership.
-pub fn tick_car_sound_manager() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TICK_CAR_SOUND_MANAGER_ENTRY,
-    })
+/// Scene/actor/sound backend for [`tick_car_sound_manager`] (`game.cpp:7156-7194`).
+pub trait CarSoundManagerBackend {
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn actor_type(&self, actor: ActorId) -> u32;
+    fn actor_act_state(&self, actor: ActorId) -> i32;
+    fn actor_world_pos(&self, actor: ActorId) -> [f32; 3];
+    fn car_sounds_enabled(&self, car: ActorId) -> bool;
+    fn car_sounds_change(&mut self, car: ActorId, mode: u32);
+}
+
+/// FUNCTION: GAME RVA 0x1ba110, VA 0x5ba110 (`game.cpp:7155-7194`,
+/// `C_game::TickCarSoundManager`).
+/// No-op when `car_sounds < 1`. Collects every `ACTOR_CAR` in `global_actors`
+/// (reverse scan) whose state is not `ACTSTATE_NONE`, sorts by squared
+/// distance from the camera ascending (`compare_car_snd`), then either enables
+/// `SOUNDS_ON` (`0x7b`) on the nearest `car_sounds` cars (`car_sounds_short ==
+/// true`) or disables (`0`) sounds on the remaining farther cars (`false`).
+pub fn tick_car_sound_manager(
+    global_actors: &[ActorId],
+    car_sounds: i32,
+    car_sounds_short: bool,
+    backend: &mut impl CarSoundManagerBackend,
+) {
+    if car_sounds < 1 {
+        return;
+    }
+    let cam_pos = backend.camera_world_pos();
+    let mut cars: Vec<(ActorId, f32)> = Vec::new();
+    for &actor in global_actors.iter().rev() {
+        if backend.actor_type(actor) == ACTOR_TYPE_CAR
+            && backend.actor_act_state(actor) != ACTOR_STATE_NONE
+        {
+            let diff = sub_vec3(backend.actor_world_pos(actor), cam_pos);
+            let dist_sq = dot_vec3(diff, diff);
+            cars.push((actor, dist_sq));
+        }
+    }
+    cars.sort_by(|a, b| {
+        if a.1 == b.1 {
+            core::cmp::Ordering::Equal
+        } else if a.1 < b.1 {
+            core::cmp::Ordering::Less
+        } else {
+            core::cmp::Ordering::Greater
+        }
+    });
+    let limit = car_sounds as usize;
+    if car_sounds_short {
+        for &(car, _) in cars.iter().take(limit) {
+            if !backend.car_sounds_enabled(car) {
+                backend.car_sounds_change(car, SOUNDS_ON);
+            }
+        }
+    } else {
+        for &(car, _) in cars.iter().skip(limit) {
+            if backend.car_sounds_enabled(car) {
+                backend.car_sounds_change(car, 0);
+            }
+        }
+    }
 }
 
 /// STUB: GAME RVA 0x1b5450, VA 0x5b5450 (`game.cpp:4127-4131`,
@@ -4529,139 +6166,608 @@ pub fn lightness_del(_frame: FrameId) -> Result<(), UnwrittenGameEntry> {
     })
 }
 
-/// STUB: GAME RVA 0x1b7be0, VA 0x5b7be0 (`game.cpp:3771-3776`,
-/// `C_game::DestroyControlSignal`): unwritten upstream (`StubLog` only).
-/// The collision object, the signal frames and the human owner stay with
-/// their owners (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b7be0` (code, not a data offset and not
-/// another binary). RVA `0x1b7be0` = `0x5b7be0 - 0x400000`; VA
-/// `0x400000 + 0x1b7be0` = `0x5b7be0`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+/// Native `C_game::DestroyControlSignal` entry (GAME RVA 0x1b7be0, VA 0x5b7be0).
 pub const DESTROY_CONTROL_SIGNAL_ENTRY: u32 = 0x5b7be0;
 
-/// Original `C_game::DestroyControlSignal` stub: always reports the
-/// boundary instead of inventing collision/signal ownership.
-pub fn destroy_control_signal(
-    _coll: u32,
-    _pos: [f32; 3],
-    _from: [f32; 3],
-    _dir: [f32; 3],
-    _human: ActorId,
-) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: DESTROY_CONTROL_SIGNAL_ENTRY,
-    })
+/// One base-cache model instance scanned by [`destroy_control_signal`]
+/// (`S_cache_model_inbb`; `game.cpp:6450-6488`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlSignalCacheModel {
+    pub model: u16,
+    pub instance: u16,
+    pub visible: bool,
+    pub pos: [f32; 3],
 }
 
-/// STUB: GAME RVA 0x1b9690, VA 0x5b9690 (`game.cpp:4203-4206`,
-/// `C_game::AddDeadHumanForTick`): unwritten upstream (`StubLog` only).
-/// The dead-human fade list and the human owner stay with their owners
-/// (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b9690` (code, not a data offset and not
-/// another binary). RVA `0x1b9690` = `0x5b9690 - 0x400000`; VA
-/// `0x400000 + 0x1b9690` = `0x5b9690`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+/// One base-cache block scanned by [`destroy_control_signal`] (`game.cpp:6446-6475`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlSignalCacheBlock {
+    pub active: bool,
+    pub models: Vec<ControlSignalCacheModel>,
+}
+
+/// Mutable collision header flags passed to [`destroy_control_signal`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlSignalColl {
+    pub flags: u32,
+}
+
+/// Hit payload passed to [`destroy_control_signal`] (`game.cpp:6437`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlSignalHitParams {
+    pub pos: [f32; 3],
+    pub from: [f32; 3],
+    pub dir: [f32; 3],
+    pub human: Option<ActorId>,
+}
+
+/// Crash-actor request emitted by [`destroy_control_signal`] (`game.cpp:6485`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlSignalCrashRequest {
+    pub frame: FrameId,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub speed: f32,
+    pub file_name: String,
+}
+
+/// Base-cache/crash/police backend for [`destroy_control_signal`] (`game.cpp:6437-6492`).
+pub trait DestroyControlSignalBackend {
+    fn base_cache_is_open(&self) -> bool;
+    fn base_cache_find_model(&self, model: u16, instance: u16) -> Option<(FrameId, String)>;
+    fn create_crash_actors(&mut self, request: ControlSignalCrashRequest);
+    fn base_cache_destroy_frame(&mut self, block_index: usize, model_index: usize);
+    fn police_is_active(&self) -> bool;
+    fn police_destroy_signal_mark(&mut self, human: Option<ActorId>);
+}
+
+/// FUNCTION: GAME RVA 0x1b7be0, VA 0x5b7be0 (`game.cpp:6436-6492`,
+/// `C_game::DestroyControlSignal`).
+/// Guards that `coll` is present, has `COLLHF_CONTROL_SIGNAL`, is not
+/// `COLLHF_DISABLED`, and that `base_cache` is open. Reverse-scans active
+/// blocks, visible models, and `signal_mark_idx` for the nearest sign within
+/// 5 m vertically and 10 m horizontally; spawns crash actors along `dir`, marks
+/// `coll.flags |= COLLHF_DISABLED`, destroys the base-cache frame, and notifies
+/// active police. Returns `true` when a signal was destroyed.
+pub fn destroy_control_signal(
+    coll: Option<&mut ControlSignalColl>,
+    blocks: &[ControlSignalCacheBlock],
+    signal_mark_idx: &[u16],
+    params: ControlSignalHitParams,
+    backend: &mut impl DestroyControlSignalBackend,
+) -> bool {
+    let Some(coll) = coll else {
+        return false;
+    };
+    if (coll.flags & COLLHF_CONTROL_SIGNAL) == 0 || (coll.flags & COLLHF_DISABLED) != 0 {
+        return false;
+    }
+    if !backend.base_cache_is_open() {
+        return false;
+    }
+    let mut best = f32::MAX;
+    let mut found: Option<(usize, usize)> = None;
+    for bi in (0..blocks.len()).rev() {
+        if !blocks[bi].active {
+            continue;
+        }
+        let models = &blocks[bi].models;
+        for mi in (0..models.len()).rev() {
+            let model = &models[mi];
+            if !model.visible {
+                continue;
+            }
+            for &sig_idx in signal_mark_idx.iter().rev() {
+                if model.model == sig_idx && model.visible {
+                    let d = sub_vec3(model.pos, params.pos);
+                    if d[1] * d[1] < 25.0f32 {
+                        let dist = d[0] * d[0] + d[2] * d[2];
+                        if dist < best {
+                            found = Some((bi, mi));
+                            best = dist;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((bi, mi)) = found {
+        if best < 100.0f32 {
+            let item = blocks[bi].models[mi];
+            if let Some((frame, raw_name)) =
+                backend.base_cache_find_model(item.model, item.instance)
+            {
+                let base = raw_name
+                    .rsplit('\\')
+                    .next()
+                    .unwrap_or(&raw_name)
+                    .to_string();
+                let speed = dot_vec3(params.dir, params.dir).sqrt();
+                backend.create_crash_actors(ControlSignalCrashRequest {
+                    frame,
+                    pos: params.pos,
+                    dir: params.dir,
+                    speed,
+                    file_name: base,
+                });
+            }
+            coll.flags |= COLLHF_DISABLED;
+            backend.base_cache_destroy_frame(bi, mi);
+            if backend.police_is_active() {
+                backend.police_destroy_signal_mark(params.human);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Native `C_game::AddDeadHumanForTick` entry (GAME RVA 0x1b9690, VA 0x5b9690).
 pub const ADD_DEAD_HUMAN_FOR_TICK_ENTRY: u32 = 0x5b9690;
 
-/// Original `C_game::AddDeadHumanForTick` stub: always reports the boundary
-/// instead of inventing fade-list ownership.
-pub fn add_dead_human_for_tick(_human: ActorId) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_DEAD_HUMAN_FOR_TICK_ENTRY,
-    })
+/// FUNCTION: GAME RVA 0x1b9690, VA 0x5b9690 (`game.cpp:6970-6978`,
+/// `C_game::AddDeadHumanForTick`).
+/// Appends `human` to `dead_humans` unless already present (reverse scan).
+/// Returns `true` when appended, `false` when deduplicated.
+pub fn add_dead_human_for_tick(dead_humans: &mut Vec<ActorId>, human: ActorId) -> bool {
+    for &existing in dead_humans.iter().rev() {
+        if existing == human {
+            return false;
+        }
+    }
+    dead_humans.push(human);
+    true
 }
 
-/// STUB: GAME RVA 0x1b98c0, VA 0x5b98c0 (`game.cpp:3934-3938`,
-/// `C_game::TickDeadHumanForTick`): unwritten upstream (`StubLog` only).
-/// The dead-human fade tick stays with its owner (DEFERRED). Explicit
-/// unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5b98c0` (code, not a data offset and not
-/// another binary). RVA `0x1b98c0` = `0x5b98c0 - 0x400000`; VA
-/// `0x400000 + 0x1b98c0` = `0x5b98c0`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+/// `GAMEITEM_SPECIAL_ACTION` (`game/g_material.h:174`) and
+/// `USING_ACTION_SEARCH_DEAD_BODY` (`game/tools.h:61`).
+pub const GAMEITEM_SPECIAL_ACTION: i32 = 1;
+pub const USING_ACTION_SEARCH_DEAD_BODY: i32 = 2012;
+
+/// Native `C_game::TickDeadHumanForTick` entry (GAME RVA 0x1b98c0, VA 0x5b98c0).
 pub const TICK_DEAD_HUMAN_FOR_TICK_ENTRY: u32 = 0x5b98c0;
 
-/// Original `C_game::TickDeadHumanForTick` stub: always reports the
-/// boundary instead of inventing fade-tick ownership.
-pub fn tick_dead_human_for_tick(_time: u32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: TICK_DEAD_HUMAN_FOR_TICK_ENTRY,
-    })
+/// "Search dead body" using-object descriptor staged by [`tick_dead_human_for_tick`]
+/// (`game.cpp:7022-7034`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeadBodyUsingObject {
+    pub pos: [f32; 3],
+    pub radius_sq: f32,
+    pub flags: u32,
+    pub actor: ActorId,
+    pub item_id: i32,
+    pub action: i32,
 }
 
-/// STUB: GAME RVA 0x1ba390, VA 0x5ba390 (`game.cpp:4004-4008`,
-/// `C_game::ItemBlurTick`): unwritten upstream (`StubLog` only). The blur
-/// switch it reads (`item_blur`, cleared by the ported
-/// `ClearDeathHumanFade`, GAME 0x5ba310) and the effect owner stay with
-/// their owners (DEFERRED). Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5ba390` (code, not a data offset and not
-/// another binary). RVA `0x1ba390` = `0x5ba390 - 0x400000`; VA
-/// `0x400000 + 0x1ba390` = `0x5ba390`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+/// Human/model/animation/using-object backend for [`tick_dead_human_for_tick`]
+/// (`game.cpp:7000-7039`).
+pub trait DeadHumanTickBackend {
+    fn model_tick(&mut self, human: ActorId, time: u32);
+    fn anim_machine_is_active(&self, human: ActorId) -> bool;
+    fn anim_machine_tick(&mut self, human: ActorId, time: u32);
+    fn human_pos(&self, human: ActorId) -> [f32; 3];
+    fn human_dir(&self, human: ActorId) -> [f32; 3];
+    fn frame_set_pos(&mut self, human: ActorId, pos: [f32; 3]);
+    fn frame_set_dir(&mut self, human: ActorId, dir: [f32; 3], roll: f32);
+    fn frame_update(&mut self, human: ActorId);
+    fn anim_machine_anim_index(&self, human: ActorId) -> u32;
+    fn model_anim_is_on(&self, human: ActorId, anim_index: u32) -> bool;
+    fn find_back1_world_pos(&self, human: ActorId) -> Option<[f32; 3]>;
+    fn setup_search_dead_body_using_object(&mut self, human: ActorId, obj: DeadBodyUsingObject);
+    fn human_in_car(&self, human: ActorId) -> bool;
+    fn add_using_object(&mut self, human: ActorId);
+}
+
+/// FUNCTION: GAME RVA 0x1b98c0, VA 0x5b98c0 (`game.cpp:6999-7039`,
+/// `C_game::TickDeadHumanForTick`).
+/// Walks `dead_humans` forward: ticks each dead human's model, ticks his
+/// animation machine and syncs frame pose while active, keeps him listed while
+/// `AnimIsOn(anim_index)` holds, and once finished installs the `"back1"`
+/// `"Search dead body"` using object (registering it unless in a car) and
+/// swap-removes him from `dead_humans`.
+pub fn tick_dead_human_for_tick(
+    dead_humans: &mut Vec<ActorId>,
+    time: u32,
+    backend: &mut impl DeadHumanTickBackend,
+) {
+    let mut i = 0;
+    while i < dead_humans.len() {
+        let human = dead_humans[i];
+        backend.model_tick(human, time);
+        if backend.anim_machine_is_active(human) {
+            backend.anim_machine_tick(human, time);
+            let pos = backend.human_pos(human);
+            let dir = backend.human_dir(human);
+            backend.frame_set_pos(human, pos);
+            backend.frame_set_dir(human, dir, 0.0f32);
+            backend.frame_update(human);
+        }
+        let anim_index = backend.anim_machine_anim_index(human);
+        if backend.model_anim_is_on(human, anim_index) {
+            i += 1;
+            continue;
+        }
+        if let Some(mut back_pos) = backend.find_back1_world_pos(human) {
+            back_pos[1] += 0.5f32;
+            backend.setup_search_dead_body_using_object(
+                human,
+                DeadBodyUsingObject {
+                    pos: back_pos,
+                    radius_sq: 0.7f32,
+                    flags: 0,
+                    actor: human,
+                    item_id: GAMEITEM_SPECIAL_ACTION,
+                    action: USING_ACTION_SEARCH_DEAD_BODY,
+                },
+            );
+            if !backend.human_in_car(human) {
+                backend.add_using_object(human);
+            }
+        }
+        dead_humans.swap_remove(i);
+    }
+}
+
+/// Native `C_game::ItemBlurTick` entry (GAME RVA 0x1ba390, VA 0x5ba390).
 pub const ITEM_BLUR_TICK_ENTRY: u32 = 0x5ba390;
 
-/// Original `C_game::ItemBlurTick` stub: always reports the boundary
-/// instead of inventing effect ownership.
-pub fn item_blur_tick(_time: u32) -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ITEM_BLUR_TICK_ENTRY,
-    })
+/// Scene/camera/frame backend for [`item_blur_tick`] (`game.cpp:7211-7285`).
+pub trait ItemBlurTickBackend {
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn camera_matrix(&self) -> [[f32; 4]; 4];
+    fn actor_is_rendered(&self, actor: ActorId) -> bool;
+    fn actor_frame_is_on(&self, actor: ActorId) -> bool;
+    fn actor_frame_has_parent(&self, actor: ActorId) -> bool;
+    fn actor_world_pos(&self, actor: ActorId) -> [f32; 3];
+    fn frame_world_pos(&self, frame: FrameId) -> [f32; 3];
+    fn frame_world_rot_quat(&self, frame: FrameId) -> [f32; 4];
+    fn frame_unlink(&mut self, frame: FrameId);
+    fn frame_set_pos(&mut self, frame: FrameId, pos: [f32; 3]);
+    fn frame_set_rot(&mut self, frame: FrameId, rot: [f32; 4]);
+    fn frame_update(&mut self, frame: FrameId);
+    fn scene_set_frame_sector(&mut self, frame: FrameId);
 }
 
-/// STUB: GAME RVA 0x1bab20, VA 0x5bab20 (`game.cpp:4016-4020`,
-/// `C_game::RecPrepareHumans`): unwritten upstream (`StubLog` only). The
-/// human/recording preparation stays with the actor owner (DEFERRED).
-/// Explicit unsupported boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5bab20` (code, not a data offset and not
-/// another binary). RVA `0x1bab20` = `0x5bab20 - 0x400000`; VA
-/// `0x400000 + 0x1bab20` = `0x5bab20`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+fn i3d_identity_matrix() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn i3d_matrix_inverse(mat: &[[f32; 4]; 4]) -> ([[f32; 4]; 4], bool) {
+    const MRG_ZERO: f32 = 1e-8;
+    let c00 = mat[1][1] * mat[2][2] - mat[2][1] * mat[1][2];
+    let c10 = mat[2][2] * mat[1][0] - mat[2][0] * mat[1][2];
+    let c20 = mat[2][1] * mat[1][0] - mat[1][1] * mat[2][0];
+    let det = mat[0][0] * c00 - c10 * mat[0][1] + c20 * mat[0][2];
+    if det.abs() < MRG_ZERO {
+        return (i3d_identity_matrix(), false);
+    }
+    let inv_det = 1.0f32 / det;
+    let mut out = i3d_identity_matrix();
+    out[0][0] = inv_det * c00;
+    out[0][1] = -(mat[2][2] * mat[0][1] - mat[2][1] * mat[0][2]) * inv_det;
+    out[0][2] = (mat[1][2] * mat[0][1] - mat[0][2] * mat[1][1]) * inv_det;
+    out[0][3] = 0.0;
+    out[1][0] = -inv_det * c10;
+    out[1][1] = (mat[0][0] * mat[2][2] - mat[0][2] * mat[2][0]) * inv_det;
+    out[1][2] = -(mat[0][0] * mat[1][2] - mat[0][2] * mat[1][0]) * inv_det;
+    out[1][3] = 0.0;
+    out[2][0] = inv_det * c20;
+    out[2][1] = -(mat[2][1] * mat[0][0] - mat[2][0] * mat[0][1]) * inv_det;
+    out[2][2] = (mat[1][1] * mat[0][0] - mat[1][0] * mat[0][1]) * inv_det;
+    out[2][3] = 0.0;
+    out[3][0] = -(mat[3][0] * out[0][0] + mat[3][1] * out[1][0] + mat[3][2] * out[2][0]);
+    out[3][1] = -(mat[3][0] * out[0][1] + mat[3][1] * out[1][1] + mat[3][2] * out[2][1]);
+    out[3][2] = -(mat[3][0] * out[0][2] + mat[3][1] * out[1][2] + mat[3][2] * out[2][2]);
+    out[3][3] = 1.0;
+    (out, true)
+}
+
+fn i3d_transform_point(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0] + m[3][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1] + m[3][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2] + m[3][2],
+    ]
+}
+
+fn i3d_quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
+    const MRG_ZERO: f32 = 1e-8;
+    let half = angle_rad * 0.5f32;
+    let mut s = half.cos();
+    let sin_half = half.sin();
+    let mut vx = axis[0] * sin_half;
+    let mut vy = axis[1] * sin_half;
+    let mut vz = axis[2] * sin_half;
+    let sq = vx * vx + vy * vy + vz * vz + s * s;
+    if (sq - 1.0f32).abs() < MRG_ZERO {
+        return [s, vx, vy, vz];
+    }
+    if sq < MRG_ZERO {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let inv = 1.0f32 / sq.sqrt();
+    vx *= inv;
+    vy *= inv;
+    vz *= inv;
+    s *= inv;
+    [s, vx, vy, vz]
+}
+
+fn i3d_quat_rotation_matrix(q: [f32; 4]) -> [[f32; 4]; 4] {
+    let [s, vx, vy, vz] = q;
+    if s.abs() >= 1.0f32 {
+        return i3d_identity_matrix();
+    }
+    let x2 = vx + vx;
+    let y2 = vy + vy;
+    let z2 = vz + vz;
+    let xx = vx * x2;
+    let xy = vx * y2;
+    let xz = vx * z2;
+    let yy = vy * y2;
+    let yz = vy * z2;
+    let zz = vz * z2;
+    let wx = s * x2;
+    let wy = s * y2;
+    let wz = s * z2;
+    [
+        [1.0 - (yy + zz), xy - wz, xz + wy, 0.0],
+        [xy + wz, 1.0 - (xx + zz), yz - wx, 0.0],
+        [xz - wy, yz + wx, 1.0 - (xx + yy), 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// FUNCTION: GAME RVA 0x1ba390, VA 0x5ba390 (`game.cpp:7210-7285`,
+/// `C_game::ItemBlurTick`).
+/// No-op when `time < 1`. Reverse-walks `item_blurs`: unlinks trailing copies
+/// whenever an item's actor is unrendered, off, unparented, >= 30 m from the
+/// camera, or averaging `< 1.0 m/s` in camera space; otherwise spreads the
+/// copies behind `entry.frame` over `min(v * speed * 0.01, spread)` along its
+/// world-space motion delta and registers each copy's sector.
+pub fn item_blur_tick(
+    item_blurs: &mut [ItemBlurEntry],
+    time: u32,
+    backend: &mut impl ItemBlurTickBackend,
+) {
+    if time < 1 {
+        return;
+    }
+    let dt = time as f32 * 0.001f32;
+    let cam_pos = backend.camera_world_pos();
+    let mut m = backend.camera_matrix();
+    let (inv, _) = i3d_matrix_inverse(&m);
+    m[3][0] = 0.0;
+    m[3][1] = 0.0;
+    m[3][2] = 0.0;
+
+    for entry in item_blurs.iter_mut().rev() {
+        let actor_pos = backend.actor_world_pos(entry.actor);
+        let to_cam = sub_vec3(actor_pos, cam_pos);
+        let ok = backend.actor_is_rendered(entry.actor)
+            && backend.actor_frame_is_on(entry.actor)
+            && backend.actor_frame_has_parent(entry.actor)
+            && dot_vec3(to_cam, to_cam) < 30.0f32 * 30.0f32;
+        if !ok {
+            if entry.on {
+                for frame in entry.frames.iter().rev() {
+                    if let Some(frame_id) = *frame {
+                        backend.frame_unlink(frame_id);
+                    }
+                }
+                entry.on = false;
+            }
+            continue;
+        }
+        let p = i3d_transform_point(actor_pos, &inv);
+        let d_cam = sub_vec3(p, entry.last_pos);
+        entry.last_pos = p;
+        let v = dot_vec3(d_cam, d_cam).sqrt() / dt;
+        entry.speed = (entry.speed + v) * 0.5f32;
+        let mut d = i3d_transform_point(d_cam, &m);
+        if entry.speed < 1.0f32 {
+            if entry.on {
+                for frame in entry.frames.iter().rev() {
+                    if let Some(frame_id) = *frame {
+                        backend.frame_unlink(frame_id);
+                    }
+                }
+                entry.on = false;
+            }
+            continue;
+        }
+        for frame in entry.frames.iter().rev() {
+            if let Some(frame_id) = *frame {
+                backend.frame_unlink(frame_id);
+            }
+        }
+        entry.on = true;
+        if entry.frames.is_empty() {
+            continue;
+        }
+        let s = (v * entry.speed * 0.01f32).min(entry.spread);
+        normalize_vec3_mrg(&mut d);
+        let step_scale = s / (entry.frames.len() as f32);
+        d = [d[0] * step_scale, d[1] * step_scale, d[2] * step_scale];
+        let mut pos = backend.frame_world_pos(entry.frame);
+        let q = backend.frame_world_rot_quat(entry.frame);
+        for frame in &entry.frames {
+            pos = sub_vec3(pos, d);
+            if let Some(frame_id) = *frame {
+                backend.frame_set_pos(frame_id, pos);
+                backend.frame_set_rot(frame_id, q);
+                backend.frame_update(frame_id);
+                backend.scene_set_frame_sector(frame_id);
+            }
+        }
+    }
+}
+
+/// Native `C_game::RecPrepareHumans` entry (GAME RVA 0x1bab20, VA 0x5bab20).
 pub const REC_PREPARE_HUMANS_ENTRY: u32 = 0x5bab20;
 
-/// Original `C_game::RecPrepareHumans` stub: always reports the boundary
-/// instead of inventing human preparation.
-pub fn rec_prepare_humans() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: REC_PREPARE_HUMANS_ENTRY,
-    })
+/// Human weapon-reset backend for [`rec_prepare_humans`] (`game.cpp:7310-7325`).
+pub trait RecPrepareHumansBackend {
+    fn actor_type(&self, actor: ActorId) -> u32;
+    fn reset_weapon_effects(&mut self, human: ActorId);
+    fn set_weapon_displaced(&mut self, human: ActorId, displaced: bool);
+    fn repair_weapon_position(&mut self, human: ActorId);
 }
 
-/// STUB: GAME RVA 0x1bb570, VA 0x5bb570 (`game.cpp:4075-4080`, the static
-/// `AddInterCityBox` helper of `C_game::InterCity_GameInit`): unwritten
-/// upstream (`StubLog` only). The collision arrays, matrices, frames and
-/// the scene dummy frame stay with the collision and scene owners
-/// (DEFERRED), so no parameter is staged here. Explicit unsupported
-/// boundary.
-///
-/// Verified in reference: `game/mission/game.cpp` belongs to Game.exe and
-/// the marker is `// STUB: GAME 0x5bb570` (code, not a data offset and not
-/// another binary). RVA `0x1bb570` = `0x5bb570 - 0x400000`; VA
-/// `0x400000 + 0x1bb570` = `0x5bb570`. The RVA is not taken as a ported
-/// entry by `docs/rewrite-overlay.json` or by any Rust symbol in this tree
-/// (the frozen `docs/progress.json` inventory row carries no port).
+/// FUNCTION: GAME RVA 0x1bab20, VA 0x5bab20 (`game.cpp:7309-7325`,
+/// `C_game::RecPrepareHumans`).
+/// Reverse-walks `global_actors`; for every `ACTOR_PLAYER` or `ACTOR_ENTITY`,
+/// calls `ResetWeaponEffects()`, `SetWeaponDisplaced(true)`, and
+/// `RepairWeaponPosition()`. Returns the count of prepared humans.
+pub fn rec_prepare_humans(
+    global_actors: &[ActorId],
+    backend: &mut impl RecPrepareHumansBackend,
+) -> usize {
+    let mut prepared = 0;
+    for &actor in global_actors.iter().rev() {
+        let actor_type = backend.actor_type(actor);
+        if actor_type == ACTOR_TYPE_PLAYER || actor_type == ACTOR_TYPE_ENTITY {
+            backend.reset_weapon_effects(actor);
+            backend.set_weapon_displaced(actor, true);
+            backend.repair_weapon_position(actor);
+            prepared += 1;
+        }
+    }
+    prepared
+}
+
+/// `DYNCOLL_OBB` (`game/collision/g_colls.h:52`) and `DYNCOLLF_TRIGGER` (`g_colls.h:98`).
+pub const DYNCOLL_OBB: u32 = 0x40;
+pub const DYNCOLLF_TRIGGER: u32 = 0x4000;
+
+/// Native `AddInterCityBox` entry (GAME RVA 0x1bb570, VA 0x5bb570).
 pub const ADD_INTER_CITY_BOX_ENTRY: u32 = 0x5bb570;
 
-/// Original `AddInterCityBox` stub: always reports the boundary instead of
-/// inventing collision/scene ownership.
-pub fn add_inter_city_box() -> Result<(), UnwrittenGameEntry> {
-    Err(UnwrittenGameEntry::Unsupported {
-        entry: ADD_INTER_CITY_BOX_ENTRY,
-    })
+/// Pose parameters passed to [`add_inter_city_box`] (`game.cpp:7331-7332`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterCityBoxParams {
+    pub pos: [f32; 3],
+    pub axis: [f32; 3],
+    pub angle_deg: f32,
+    pub scale: [f32; 3],
+}
+
+/// Dynamic OBB collision descriptor built and inserted by [`add_inter_city_box`]
+/// (`game.cpp:7347-7365`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterCityCollRecord {
+    pub coll_type: u32,
+    pub flags: u32,
+    pub bsphere_pos: [f32; 3],
+    pub bsphere_radius: f32,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub matrix: [[f32; 4]; 4],
+    pub inv_matrix: [[f32; 4]; 4],
+}
+
+/// Dummy-frame / collision backend for [`add_inter_city_box`] (`game.cpp:7331-7367`).
+pub trait AddInterCityBoxBackend {
+    fn create_dummy_frame(&mut self) -> Option<FrameId>;
+    fn dummy_set_bbox(&mut self, frame: FrameId, min: [f32; 3], max: [f32; 3]);
+    fn frame_set_pos(&mut self, frame: FrameId, pos: [f32; 3]);
+    fn frame_set_rot(&mut self, frame: FrameId, rot: [f32; 4]);
+    fn frame_set_scale(&mut self, frame: FrameId, scale: [f32; 3]);
+    fn frame_update(&mut self, frame: FrameId);
+    fn frame_world_pos(&self, frame: FrameId) -> [f32; 3];
+    fn frame_world_rot(&self, frame: FrameId) -> [f32; 4];
+    fn frame_world_scale(&self, frame: FrameId) -> [f32; 3];
+    fn dyn_insert(&mut self, coll: InterCityCollRecord) -> u32;
+}
+
+/// FUNCTION: GAME RVA 0x1bb570, VA 0x5bb570 (`game.cpp:7330-7367`,
+/// `AddInterCityBox`).
+/// Creates a unit-bbox (`[-0.5, 0.5]^3`) dummy frame at `pos`, rotated by
+/// `angle_deg` degrees about `axis` and scaled by `scale`, builds the
+/// `DYNCOLL_OBB | DYNCOLLF_TRIGGER` collision record with world matrix and
+/// inverse, inserts it via `DynInsert`, records the frame and collision handle
+/// into `boxes` at slot `boxes.num`, and increments `boxes.num`. Returns `true`
+/// on success, `false` if dummy creation fails.
+pub fn add_inter_city_box(
+    boxes: &mut InterCityBoxes,
+    params: InterCityBoxParams,
+    backend: &mut impl AddInterCityBoxBackend,
+) -> bool {
+    let Some(frame) = backend.create_dummy_frame() else {
+        return false;
+    };
+    let bb_min = [-0.5f32, -0.5f32, -0.5f32];
+    let bb_max = [0.5f32, 0.5f32, 0.5f32];
+    backend.dummy_set_bbox(frame, bb_min, bb_max);
+    backend.frame_set_pos(frame, params.pos);
+    let q = i3d_quat_from_axis_angle(
+        params.axis,
+        params.angle_deg * core::f32::consts::PI / 180.0f32,
+    );
+    backend.frame_set_rot(frame, q);
+    backend.frame_set_scale(frame, params.scale);
+    backend.frame_update(frame);
+
+    let world_scale = backend.frame_world_scale(frame);
+    let world_pos = backend.frame_world_pos(frame);
+    let world_rot = backend.frame_world_rot(frame);
+
+    let diag = sub_vec3(bb_max, bb_min);
+    let base_radius = dot_vec3(diag, diag).sqrt() * 0.5f32;
+    let ws_mag = dot_vec3(world_scale, world_scale).sqrt();
+    let radius = base_radius * (ws_mag * 0.5f32);
+
+    let scaled_min = [
+        bb_min[0] * world_scale[0],
+        bb_min[1] * world_scale[1],
+        bb_min[2] * world_scale[2],
+    ];
+    let scaled_max = [
+        bb_max[0] * world_scale[0],
+        bb_max[1] * world_scale[1],
+        bb_max[2] * world_scale[2],
+    ];
+
+    let mut matrix = i3d_quat_rotation_matrix(world_rot);
+    matrix[3][0] = world_pos[0];
+    matrix[3][1] = world_pos[1];
+    matrix[3][2] = world_pos[2];
+    let (inv_matrix, _) = i3d_matrix_inverse(&matrix);
+
+    let coll_id = backend.dyn_insert(InterCityCollRecord {
+        coll_type: DYNCOLL_OBB,
+        flags: DYNCOLLF_TRIGGER,
+        bsphere_pos: world_pos,
+        bsphere_radius: radius,
+        bbox_min: scaled_min,
+        bbox_max: scaled_max,
+        matrix,
+        inv_matrix,
+    });
+
+    let slot = boxes.num;
+    let frames = boxes.frames.get_or_insert_with(Vec::new);
+    if frames.len() <= slot {
+        frames.resize(slot + 1, None);
+    }
+    frames[slot] = Some(frame);
+
+    let colls = boxes.colls.get_or_insert_with(Vec::new);
+    if colls.len() <= slot {
+        colls.resize(slot + 1, None);
+    }
+    colls[slot] = Some(coll_id);
+
+    boxes.matrices_present = true;
+    boxes.inv_matrices_present = true;
+    boxes.num += 1;
+    true
 }
 
 /// `ACTOR_CAR` (mafia-re c894500 `game/actors/C_actor.h:21`).
@@ -7562,38 +9668,128 @@ mod tests {
     }
 
     #[test]
-    fn rva_1b6d10_is_valid_taxi_passenger_returns_false() {
-        // C_game::IsValidTaxiPassenger GAME RVA 0x1b6d10 (VA 0x5b6d10): STUB.
-        assert!(!is_valid_taxi_passenger());
+    fn rva_1b6d10_is_valid_taxi_passenger_checks_passenger_and_player_cars() {
+        // C_game::IsValidTaxiPassenger GAME RVA 0x1b6d10 (VA 0x5b6d10).
+        let alive_in_car = Some(TaxiHumanView {
+            dead: false,
+            car: Some(10),
+        });
+        let player_on_foot = Some(TaxiHumanView {
+            dead: false,
+            car: None,
+        });
+        let player_same_car = Some(TaxiHumanView {
+            dead: false,
+            car: Some(10),
+        });
+        let player_other_car = Some(TaxiHumanView {
+            dead: false,
+            car: Some(20),
+        });
+        assert!(!is_valid_taxi_passenger(None, player_on_foot));
+        assert!(!is_valid_taxi_passenger(alive_in_car, None));
+        assert!(!is_valid_taxi_passenger(
+            Some(TaxiHumanView {
+                dead: true,
+                car: Some(10)
+            }),
+            player_same_car
+        ));
+        assert!(!is_valid_taxi_passenger(
+            Some(TaxiHumanView {
+                dead: false,
+                car: None
+            }),
+            player_on_foot
+        ));
+        assert!(is_valid_taxi_passenger(alive_in_car, player_on_foot));
+        assert!(is_valid_taxi_passenger(alive_in_car, player_same_car));
+        assert!(!is_valid_taxi_passenger(alive_in_car, player_other_car));
     }
 
     #[test]
-    fn rva_1b7560_add_human_talk_reports_unsupported() {
-        // C_game::AddHumanTalk GAME RVA 0x1b7560 (VA 0x5b7560): STUB.
+    fn rva_1b7560_add_human_talk_appends_entry() {
+        // C_game::AddHumanTalk GAME RVA 0x1b7560 (VA 0x5b7560).
         assert_eq!(ADD_HUMAN_TALK_ENTRY, 0x5b7560);
+        let mut talks = Vec::new();
+        add_human_talk(&mut talks, 4, 2);
+        add_human_talk(&mut talks, 9, 5);
         assert_eq!(
-            add_human_talk(4, 2),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b7560 })
+            talks,
+            vec![
+                EnemyTalk {
+                    human: 4,
+                    chanel: 2
+                },
+                EnemyTalk {
+                    human: 9,
+                    chanel: 5
+                }
+            ]
         );
     }
 
     #[test]
-    fn rva_1b7730_del_human_talk_reports_unsupported() {
-        // C_game::DelHumanTalk GAME RVA 0x1b7730 (VA 0x5b7730): STUB.
+    fn rva_1b7730_del_human_talk_removes_channel_ignoring_human() {
+        // C_game::DelHumanTalk GAME RVA 0x1b7730 (VA 0x5b7730).
         assert_eq!(DEL_HUMAN_TALK_ENTRY, 0x5b7730);
-        assert_eq!(
-            del_human_talk(4, 2),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b7730 })
-        );
+        let mut talks = vec![
+            EnemyTalk {
+                human: 4,
+                chanel: 2,
+            },
+            EnemyTalk {
+                human: 7,
+                chanel: 9,
+            },
+            EnemyTalk {
+                human: 8,
+                chanel: 2,
+            },
+        ];
+        // Native ignores human and matches channel; idx 0 swaps with idx 2 (ch 2),
+        // then loop advances to idx 1 (ch 9, mismatch -> +2 -> exit).
+        let removed = del_human_talk(&mut talks, 999, 2);
+        assert_eq!(removed, 1);
+        assert_eq!(talks.len(), 2);
+        assert_eq!(talks[1].chanel, 9);
     }
 
     #[test]
-    fn rva_1b77c0_death_human_talk_reports_unsupported() {
-        // C_game::DeathHumanTalk GAME RVA 0x1b77c0 (VA 0x5b77c0): STUB.
+    fn rva_1b77c0_death_human_talk_stops_dubbing_and_removes() {
+        // C_game::DeathHumanTalk GAME RVA 0x1b77c0 (VA 0x5b77c0).
         assert_eq!(DEATH_HUMAN_TALK_ENTRY, 0x5b77c0);
+        #[derive(Default)]
+        struct StopLog(Vec<i32>);
+        impl HumanTalkStopBackend for StopLog {
+            fn dabing_stop(&mut self, channel: i32) {
+                self.0.push(channel);
+            }
+        }
+        let mut talks = vec![
+            EnemyTalk {
+                human: 9,
+                chanel: 11,
+            },
+            EnemyTalk {
+                human: 9,
+                chanel: 22,
+            },
+            EnemyTalk {
+                human: 3,
+                chanel: 33,
+            },
+        ];
+        let mut log = StopLog::default();
+        let stopped = death_human_talk(&mut talks, 9, &mut log);
+        assert_eq!(stopped, 2);
+        assert_eq!(log.0, vec![11, 22]);
         assert_eq!(
-            death_human_talk(9),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b77c0 })
+            talks,
+            vec![EnemyTalk {
+                human: 3,
+                chanel: 33
+            }]
         );
     }
 
@@ -8322,12 +10518,308 @@ mod tests {
     }
 
     #[test]
-    fn rva_1ae480_load_diff_data_reports_boundary() {
+    fn rva_1ae480_load_diff_data_parses_chunks_and_rejects_malformed_bytes() {
         // C_game::LoadDiffData GAME RVA 0x1ae480 (VA 0x5ae480).
         assert_eq!(LOAD_DIFF_DATA_ENTRY, 0x5ae480);
+
+        fn make_chunk(chunk_type: u16, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + payload.len());
+            out.extend_from_slice(&chunk_type.to_le_bytes());
+            out.extend_from_slice(&((6 + payload.len()) as i32).to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn push_len_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as i32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+
+        #[derive(Default)]
+        struct FakeDiffBackend {
+            file_bytes: Option<Vec<u8>>,
+            cleared: usize,
+            opened_path: Option<String>,
+            next_frame: FrameId,
+            next_actor: ActorId,
+            frame_types: std::collections::BTreeMap<FrameId, i32>,
+            named_frames: std::collections::BTreeMap<String, FrameId>,
+            frame_actors: std::collections::BTreeMap<FrameId, ActorId>,
+            models_opened: Vec<(FrameId, String)>,
+            lights_added: Vec<(FrameId, FrameId)>,
+            created_actor_types: Vec<i32>,
+            human_loads: Vec<(ActorId, bool)>,
+            released_frames: Vec<FrameId>,
+            sounds_applied: Vec<DiffSoundConfig>,
+        }
+        impl LoadDiffDataBackend for FakeDiffBackend {
+            fn clear_diff_data(&mut self) {
+                self.cleared += 1;
+            }
+            fn open_diff_file(&mut self, path: &str) -> Option<Vec<u8>> {
+                self.opened_path = Some(path.to_string());
+                self.file_bytes.clone()
+            }
+            fn find_frame(&self, name: &str, _sector_only: bool) -> Option<FrameId> {
+                self.named_frames.get(name).copied()
+            }
+            fn primary_sector(&self) -> FrameId {
+                1
+            }
+            fn frame_has_actor(&self, frame: FrameId) -> bool {
+                self.frame_actors.contains_key(&frame)
+            }
+            fn create_frame(&mut self, frame_type: i32) -> Option<FrameId> {
+                self.next_frame += 1;
+                let id = 100 + self.next_frame;
+                self.frame_types.insert(id, frame_type);
+                Some(id)
+            }
+            fn frame_type(&self, frame: FrameId) -> i32 {
+                self.frame_types.get(&frame).copied().unwrap_or(0)
+            }
+            fn frame_set_transform(
+                &mut self,
+                frame: FrameId,
+                _pos: [f32; 3],
+                _scale: [f32; 3],
+                _rot: [f32; 4],
+                name: &str,
+            ) {
+                self.named_frames.insert(name.to_string(), frame);
+            }
+            fn frame_link_to(&mut self, _frame: FrameId, _parent: FrameId) {}
+            fn model_cache_open(&mut self, frame: FrameId, file_name: &str) {
+                self.models_opened.push((frame, file_name.to_string()));
+            }
+            fn apply_sound_config(&mut self, _frame: FrameId, config: &DiffSoundConfig) {
+                self.sounds_applied.push(config.clone());
+            }
+            fn apply_light_config(&mut self, _frame: FrameId, _config: &DiffLightConfig) {}
+            fn sector_add_light(&mut self, sector: FrameId, light: FrameId) {
+                self.lights_added.push((sector, light));
+            }
+            fn frame_update(&mut self, _frame: FrameId) {}
+            fn scene_add_frame(&mut self, _frame: FrameId) {}
+            fn frame_release(&mut self, frame: FrameId) {
+                self.released_frames.push(frame);
+            }
+            fn create_actor(&mut self, actor_type: i32) -> Option<ActorId> {
+                self.next_actor += 1;
+                self.created_actor_types.push(actor_type);
+                Some(200 + self.next_actor)
+            }
+            fn actor_init(&mut self, _actor: ActorId, _frame: FrameId) -> bool {
+                true
+            }
+            fn set_frame_actor(&mut self, frame: FrameId, actor: ActorId) {
+                self.frame_actors.insert(frame, actor);
+            }
+            fn actor_load_data(
+                &mut self,
+                actor: ActorId,
+                as_human: bool,
+                chunk_bytes: &[u8],
+            ) -> usize {
+                self.human_loads.push((actor, as_human));
+                chunk_bytes.len()
+            }
+            fn actor_game_init(&mut self, _actor: ActorId) {}
+            fn mission_add_actor(&mut self, _actor: ActorId, _flag: bool) {}
+            fn actor_set_not_saved(&mut self, _actor: ActorId, _not_saved: bool) {}
+            fn actor_release(&mut self, _actor: ActorId) {}
+            fn load_program_from_chunk(
+                &mut self,
+                chunk_bytes: &[u8],
+            ) -> Option<(DiffProgram, usize)> {
+                if chunk_bytes.len() < 4 {
+                    return None;
+                }
+                let n = u32::from_le_bytes([
+                    chunk_bytes[0],
+                    chunk_bytes[1],
+                    chunk_bytes[2],
+                    chunk_bytes[3],
+                ]) as usize;
+                if 4 + n > chunk_bytes.len() {
+                    return None;
+                }
+                let name = String::from_utf8_lossy(&chunk_bytes[4..4 + n]).into_owned();
+                Some((DiffProgram { name }, 4 + n))
+            }
+        }
+
+        // Missing file clears diff data and returns Ok(false).
+        let mut backend = FakeDiffBackend::default();
+        let mut state = DiffDataState::default();
         assert_eq!(
-            load_diff_data("diff"),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ae480 })
+            load_diff_data("missing.bin", &mut state, &mut backend),
+            Ok(false)
+        );
+        assert_eq!(backend.cleared, 1);
+        assert_eq!(backend.opened_path.as_deref(), Some("diff\\missing.bin"));
+
+        // Valid diff stream with model frame + player-remapped frame actor + light + sound + diff actor + program.
+        let mut model_payload = Vec::new();
+        model_payload.extend_from_slice(&FRAME_TYPE_MODEL.to_le_bytes());
+        for f in [1.0f32, 2.0, 3.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            model_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        push_len_str(&mut model_payload, "crate01");
+        push_len_str(&mut model_payload, "Primary");
+        push_len_str(&mut model_payload, "bedna.i3d");
+
+        let mut frame_actor_payload = Vec::new();
+        frame_actor_payload.extend_from_slice(&(ACTOR_TYPE_PLAYER as i32).to_le_bytes());
+        frame_actor_payload.extend_from_slice(&[0xaa, 0xbb]);
+
+        let mut light_payload = Vec::new();
+        light_payload.extend_from_slice(&FRAME_TYPE_LIGHT.to_le_bytes());
+        for f in [0.0f32; 10] {
+            light_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        push_len_str(&mut light_payload, "lamp01");
+        push_len_str(&mut light_payload, "Primary");
+        light_payload.extend_from_slice(&1i32.to_le_bytes()); // ltype
+        for f in [1.0f32, 0.5, 0.25, 2.0] {
+            light_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        light_payload.push(1); // on
+        for f in [1.0f32, 10.0, 0.5, 1.0] {
+            light_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        light_payload.extend_from_slice(&0x3u32.to_le_bytes()); // mode
+        light_payload.extend_from_slice(&1i32.to_le_bytes()); // 1 sector
+        light_payload.extend_from_slice(&4i32.to_le_bytes());
+        light_payload.extend_from_slice(b"sec1\0");
+
+        let mut sound_payload = Vec::new();
+        sound_payload.extend_from_slice(&FRAME_TYPE_SOUND.to_le_bytes());
+        for f in [0.0f32; 10] {
+            sound_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        push_len_str(&mut sound_payload, "snd01");
+        push_len_str(&mut sound_payload, "Primary");
+        push_len_str(&mut sound_payload, "amb.wav");
+        sound_payload.extend_from_slice(&2i32.to_le_bytes());
+        sound_payload.push(1);
+        for f in [1.0f32, 2.0, 3.0, 4.0, 0.2, 0.8, 0.9, 0.4] {
+            sound_payload.extend_from_slice(&f.to_le_bytes());
+        }
+        sound_payload.push(1);
+        sound_payload.extend_from_slice(&1.0f32.to_le_bytes());
+
+        let mut diff_actor_payload = Vec::new();
+        push_len_str(&mut diff_actor_payload, "existing_frm");
+        diff_actor_payload.extend_from_slice(&(ACTOR_TYPE_CAR as i32).to_le_bytes());
+
+        let mut prog_payload = Vec::new();
+        prog_payload.extend_from_slice(&5u32.to_le_bytes());
+        prog_payload.extend_from_slice(b"sub01");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&make_chunk(CT_DIFF_FRAME, &model_payload));
+        body.extend_from_slice(&make_chunk(CT_DIFF_FRAME_ACTOR, &frame_actor_payload));
+        body.extend_from_slice(&make_chunk(CT_DIFF_FRAME, &light_payload));
+        body.extend_from_slice(&make_chunk(CT_DIFF_FRAME, &sound_payload));
+        body.extend_from_slice(&make_chunk(CT_DIFF_ACTOR, &diff_actor_payload));
+        body.extend_from_slice(&make_chunk(CT_DIFF_PROGRAMS, &prog_payload));
+        let full = make_chunk(CT_DIFF, &body);
+
+        let mut backend = FakeDiffBackend {
+            file_bytes: Some(full),
+            ..FakeDiffBackend::default()
+        };
+        backend.named_frames.insert("sec1".to_string(), 77);
+        backend.named_frames.insert("existing_frm".to_string(), 88);
+        let mut state = DiffDataState::default();
+        assert_eq!(
+            load_diff_data("m01.dif", &mut state, &mut backend),
+            Ok(true)
+        );
+        assert_eq!(state.diff_frames.len(), 3);
+        assert_eq!(backend.released_frames.len(), 3);
+        assert_eq!(backend.models_opened, vec![(101, "bedna.i3d".to_string())]);
+        assert_eq!(backend.lights_added, vec![(77, 102)]);
+        assert_eq!(backend.sounds_applied.len(), 1);
+        assert_eq!(backend.sounds_applied[0].file_name, "amb.wav");
+        assert_eq!(
+            backend.created_actor_types,
+            vec![ACTOR_TYPE_ENTITY as i32, ACTOR_TYPE_CAR as i32]
+        );
+        assert_eq!(backend.human_loads, vec![(201, true)]);
+        assert_eq!(state.diff_actors, vec![202]);
+        assert_eq!(state.active_actors, vec![201, 202]);
+        assert_eq!(
+            state.diff_programs,
+            vec![DiffProgram {
+                name: "sub01".to_string()
+            }]
+        );
+
+        // Untrusted / malformed inputs rejected cleanly without panic or OOM.
+        let bad_cases: &[(&[u8], DiffDataError)] = &[
+            (&[0x01, 0x02], DiffDataError::Truncated),
+            (
+                &[0xd2, 0x04, 0x02, 0x00, 0x00, 0x00],
+                DiffDataError::InvalidChunkSize,
+            ),
+            (
+                &[0xd2, 0x04, 0xff, 0xff, 0xff, 0x7f],
+                DiffDataError::InvalidChunkSize,
+            ),
+        ];
+        for (bytes, expected) in bad_cases {
+            let mut b = FakeDiffBackend {
+                file_bytes: Some(bytes.to_vec()),
+                ..FakeDiffBackend::default()
+            };
+            let mut st = DiffDataState::default();
+            assert_eq!(load_diff_data("bad", &mut st, &mut b), Err(*expected));
+        }
+
+        // Hostile negative string length inside CT_DIFF_FRAME rejected.
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(&FRAME_TYPE_MODEL.to_le_bytes());
+        for f in [0.0f32; 10] {
+            bad_str.extend_from_slice(&f.to_le_bytes());
+        }
+        bad_str.extend_from_slice(&(-5i32).to_le_bytes());
+        let bad_str_file = make_chunk(CT_DIFF, &make_chunk(CT_DIFF_FRAME, &bad_str));
+        let mut b = FakeDiffBackend {
+            file_bytes: Some(bad_str_file),
+            ..FakeDiffBackend::default()
+        };
+        assert_eq!(
+            load_diff_data("bad_str", &mut DiffDataState::default(), &mut b),
+            Err(DiffDataError::InvalidStringLength)
+        );
+
+        // Hostile huge sector count inside FRAME_LIGHT rejected (anti-OOM).
+        let mut bad_sectors = Vec::new();
+        bad_sectors.extend_from_slice(&FRAME_TYPE_LIGHT.to_le_bytes());
+        for f in [0.0f32; 10] {
+            bad_sectors.extend_from_slice(&f.to_le_bytes());
+        }
+        push_len_str(&mut bad_sectors, "l_oom");
+        push_len_str(&mut bad_sectors, "Primary");
+        bad_sectors.extend_from_slice(&1i32.to_le_bytes());
+        for f in [0.0f32; 4] {
+            bad_sectors.extend_from_slice(&f.to_le_bytes());
+        }
+        bad_sectors.push(1);
+        for f in [0.0f32; 4] {
+            bad_sectors.extend_from_slice(&f.to_le_bytes());
+        }
+        bad_sectors.extend_from_slice(&0u32.to_le_bytes());
+        bad_sectors.extend_from_slice(&i32::MAX.to_le_bytes());
+        let bad_sec_file = make_chunk(CT_DIFF, &make_chunk(CT_DIFF_FRAME, &bad_sectors));
+        let mut b = FakeDiffBackend {
+            file_bytes: Some(bad_sec_file),
+            ..FakeDiffBackend::default()
+        };
+        assert_eq!(
+            load_diff_data("bad_sec", &mut DiffDataState::default(), &mut b),
+            Err(DiffDataError::InvalidSectorCount)
         );
     }
 
@@ -8822,114 +11314,301 @@ mod tests {
     }
 
     #[test]
-    fn rva_1b9390_tick_scream_areas_reports_unsupported() {
-        // C_game::TickScreamAreas GAME RVA 0x1b9390 (VA 0x5b9390): STUB.
+    fn rva_1b9390_tick_scream_areas_or_masks_camera_and_active_humans() {
+        // C_game::TickScreamAreas GAME RVA 0x1b9390 (VA 0x5b9390).
         assert_eq!(TICK_SCREAM_AREAS_ENTRY, 0x5b9390);
-        assert_eq!(
-            tick_scream_areas(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b9390 })
-        );
+        struct FakeScream {
+            cam: [f32; 3],
+            written: Vec<(ActorId, u16)>,
+        }
+        impl ScreamAreasTickBackend for FakeScream {
+            fn camera_world_pos(&self) -> [f32; 3] {
+                self.cam
+            }
+            fn area_check_point(&self, area_frame: FrameId, pos: [f32; 3]) -> bool {
+                match area_frame {
+                    10 => pos[0] >= 0.0 && pos[1] >= 1.0,
+                    20 => pos[0] >= 5.0,
+                    _ => false,
+                }
+            }
+            fn actor_type(&self, actor: ActorId) -> u32 {
+                match actor {
+                    1 => ACTOR_TYPE_PLAYER,
+                    2 => ACTOR_TYPE_ENTITY,
+                    _ => ACTOR_TYPE_CAR,
+                }
+            }
+            fn actor_world_pos(&self, actor: ActorId) -> [f32; 3] {
+                match actor {
+                    1 => [6.0, 0.5, 0.0],  // +1.0y => 1.5 -> hits 10 (0x2) and 20 (0x4)
+                    2 => [-5.0, 0.0, 0.0], // hits neither -> defaults to 1
+                    _ => [10.0, 10.0, 0.0],
+                }
+            }
+            fn human_set_scream_areas(&mut self, actor: ActorId, ids: u16) {
+                self.written.push((actor, ids));
+            }
+        }
+        let areas = [
+            ScreamAreaEntry { frame: 10, id: 0x2 },
+            ScreamAreaEntry { frame: 20, id: 0x4 },
+        ];
+        let mut cam_ids = 0u16;
+        let mut backend = FakeScream {
+            cam: [-1.0, 0.0, 0.0],
+            written: Vec::new(),
+        };
+        tick_scream_areas(&areas, &[1, 2, 3], &mut cam_ids, &mut backend);
+        assert_eq!(cam_ids, 1);
+        assert_eq!(backend.written, vec![(2, 1), (1, 0x6)]);
+
+        backend.cam = [6.0, 2.0, 0.0];
+        backend.written.clear();
+        tick_scream_areas(&areas, &[1], &mut cam_ids, &mut backend);
+        assert_eq!(cam_ids, 0x6);
     }
 
     #[test]
-    fn rva_1baa40_remove_death_human_fade_reports_unsupported() {
-        // C_game::RemoveDeathHumanFade GAME RVA 0x1baa40 (VA 0x5baa40): STUB.
+    fn rva_1baa40_remove_death_human_fade_releases_and_swap_removes() {
+        // C_game::ItemBlurDelItem (legacy RemoveDeathHumanFade) GAME RVA 0x1baa40 (VA 0x5baa40).
         assert_eq!(REMOVE_DEATH_HUMAN_FADE_ENTRY, 0x5baa40);
-        assert_eq!(
-            remove_death_human_fade(0, false),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5baa40 })
-        );
-        assert_eq!(
-            remove_death_human_fade(-1, true),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5baa40 })
-        );
+        #[derive(Default)]
+        struct ReleaseLog(Vec<FrameId>);
+        impl ItemBlurReleaseBackend for ReleaseLog {
+            fn release_frame(&mut self, frame: FrameId) {
+                self.0.push(frame);
+            }
+        }
+        let mut blurs = vec![
+            ItemBlurEntry {
+                actor: 1,
+                frame: 10,
+                frames: vec![Some(100), None, Some(102)],
+                last_pos: [0.0; 3],
+                speed: 0.0,
+                on: true,
+                spread: 1.0,
+            },
+            ItemBlurEntry {
+                actor: 2,
+                frame: 20,
+                frames: vec![Some(200)],
+                last_pos: [0.0; 3],
+                speed: 0.0,
+                on: false,
+                spread: 1.0,
+            },
+        ];
+        let mut log = ReleaseLog::default();
+        assert!(!remove_death_human_fade(&mut blurs, -1, true, &mut log));
+        assert!(!remove_death_human_fade(&mut blurs, 2, true, &mut log));
+        assert!(remove_death_human_fade(&mut blurs, 0, false, &mut log));
+        assert_eq!(log.0, vec![102, 100]);
+        assert!(blurs[0].frames.is_empty());
+        assert_eq!(blurs.len(), 2);
+
+        log.0.clear();
+        assert!(remove_death_human_fade(&mut blurs, 0, true, &mut log));
+        assert_eq!(blurs.len(), 1);
+        assert_eq!(blurs[0].actor, 2);
     }
 
     #[test]
-    fn rva_1b7f70_add_invisible_actor_reports_unsupported() {
-        // C_game::AddInvisibleActor GAME RVA 0x1b7f70 (VA 0x5b7f70): STUB.
+    fn rva_1b7f70_add_invisible_actor_deduplicates_and_guards_none() {
+        // C_game::AddInvisibleActor GAME RVA 0x1b7f70 (VA 0x5b7f70).
         assert_eq!(ADD_INVISIBLE_ACTOR_ENTRY, 0x5b7f70);
+        let mut list = Vec::new();
+        assert!(!add_invisible_actor(&mut list, None));
+        assert!(add_invisible_actor(&mut list, Some(7)));
+        assert!(!add_invisible_actor(&mut list, Some(7)));
+        assert!(add_invisible_actor(&mut list, Some(9)));
         assert_eq!(
-            add_invisible_actor(7),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b7f70 })
+            list,
+            vec![
+                InvisibleActor { actor: 7, frame: 0 },
+                InvisibleActor { actor: 9, frame: 0 }
+            ]
         );
     }
 
     #[test]
-    fn rva_1b8150_find_actors_vect_reports_unsupported() {
-        // C_game::FindActorsVect GAME RVA 0x1b8150 (VA 0x5b8150): STUB.
+    fn rva_1b8150_find_actors_vect_resolves_in_reverse_and_clears() {
+        // C_game::FindActorsVect GAME RVA 0x1b8150 (VA 0x5b8150).
         assert_eq!(FIND_ACTORS_VECT_ENTRY, 0x5b8150);
-        assert_eq!(
-            find_actors_vect(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b8150 })
-        );
+        #[derive(Default)]
+        struct Log(Vec<(u32, i32, u32)>);
+        impl FindActorsVectBackend for Log {
+            fn find_actor_later(&mut self, program: u32, reg: i32, id: u32) {
+                self.0.push((program, reg, id));
+            }
+        }
+        let mut pending = vec![
+            FindActor {
+                program: 10,
+                reg: 1,
+                id: 100,
+            },
+            FindActor {
+                program: 0,
+                reg: 2,
+                id: 200,
+            },
+            FindActor {
+                program: 30,
+                reg: 3,
+                id: 300,
+            },
+        ];
+        let mut log = Log::default();
+        assert_eq!(find_actors_vect(&mut pending, &mut log), 2);
+        assert!(pending.is_empty());
+        assert_eq!(log.0, vec![(30, 3, 300), (10, 1, 100)]);
     }
 
     #[test]
-    fn rva_1b81e0_add_cutscene_particle_reports_unsupported() {
-        // C_game::AddCutsceneParticle GAME RVA 0x1b81e0 (VA 0x5b81e0): STUB.
+    fn rva_1b81e0_add_cutscene_particle_pushes_id() {
+        // C_game::AddCutsceneParticle GAME RVA 0x1b81e0 (VA 0x5b81e0).
         assert_eq!(ADD_CUTSCENE_PARTICLE_ENTRY, 0x5b81e0);
-        assert_eq!(
-            add_cutscene_particle(3),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b81e0 })
-        );
+        let mut particles = Vec::new();
+        add_cutscene_particle(&mut particles, 3);
+        add_cutscene_particle(&mut particles, 8);
+        assert_eq!(particles, vec![3, 8]);
     }
 
     #[test]
-    fn rva_1b8390_destroy_cutscene_particles_reports_unsupported() {
+    fn rva_1b8390_destroy_cutscene_particles_destroys_forward_and_clears() {
         // C_game::DestroyCutsceneParticles GAME RVA 0x1b8390 (VA 0x5b8390).
         assert_eq!(DESTROY_CUTSCENE_PARTICLES_ENTRY, 0x5b8390);
-        assert_eq!(
-            destroy_cutscene_particles(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b8390 })
-        );
+        #[derive(Default)]
+        struct Log(Vec<i32>);
+        impl CutsceneParticlesBackend for Log {
+            fn destroy_particle(&mut self, particle: i32) {
+                self.0.push(particle);
+            }
+        }
+        let mut particles = vec![3, 8, 12];
+        let mut log = Log::default();
+        assert_eq!(destroy_cutscene_particles(&mut particles, &mut log), 3);
+        assert!(particles.is_empty());
+        assert_eq!(log.0, vec![3, 8, 12]);
     }
 
     #[test]
-    fn rva_1b8e70_add_created_frame_to_vector_reports_unsupported() {
+    fn rva_1b8e70_add_created_frame_to_vector_deduplicates() {
         // C_game::AddCreatedFrameToVector GAME RVA 0x1b8e70 (VA 0x5b8e70).
         assert_eq!(ADD_CREATED_FRAME_TO_VECTOR_ENTRY, 0x5b8e70);
-        assert_eq!(
-            add_created_frame_to_vector(11),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b8e70 })
-        );
+        let mut frames = Vec::new();
+        assert!(!add_created_frame_to_vector(&mut frames, None));
+        assert!(add_created_frame_to_vector(&mut frames, Some(11)));
+        assert!(!add_created_frame_to_vector(&mut frames, Some(11)));
+        assert!(add_created_frame_to_vector(&mut frames, Some(22)));
+        assert_eq!(frames, vec![11, 22]);
     }
 
     #[test]
-    fn rva_1b9040_del_created_frame_to_vector_returns_false() {
+    fn rva_1b9040_del_created_frame_to_vector_swap_removes() {
         // C_game::DelCreatedFrameToVector GAME RVA 0x1b9040 (VA 0x5b9040).
-        assert!(!del_created_frame_to_vector(11));
-        assert!(!del_created_frame_to_vector(0));
+        let mut frames = vec![11, 22, 33];
+        assert!(!del_created_frame_to_vector(&mut frames, None));
+        assert!(!del_created_frame_to_vector(&mut frames, Some(99)));
+        assert!(del_created_frame_to_vector(&mut frames, Some(11)));
+        assert_eq!(frames, vec![33, 22]);
     }
 
     #[test]
-    fn rva_1ba010_set_camera_rot_repair_reports_unsupported() {
-        // C_game::SetCameraRotRepair GAME RVA 0x1ba010 (VA 0x5ba010): STUB.
+    fn rva_1ba010_set_camera_rot_repair_captures_active_camera_rot() {
+        // C_game::SetCameraRotRepair GAME RVA 0x1ba010 (VA 0x5ba010).
         assert_eq!(SET_CAMERA_ROT_REPAIR_ENTRY, 0x5ba010);
-        assert_eq!(
-            set_camera_rot_repair(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ba010 })
-        );
+        let mut state = CameraRotRepairState::default();
+        assert!(!set_camera_rot_repair(&mut state, None));
+        assert!(!state.camera_rot_repair);
+        assert!(set_camera_rot_repair(
+            &mut state,
+            Some([1.0, 0.0, 0.5, 0.0])
+        ));
+        assert!(state.camera_rot_repair);
+        assert_eq!(state.camera_rot, [1.0, 0.0, 0.5, 0.0]);
     }
 
     #[test]
-    fn rva_1ba080_clear_cartridges_reports_unsupported() {
-        // C_game::ClearCartridges GAME RVA 0x1ba080 (VA 0x5ba080): STUB.
+    fn rva_1ba080_clear_cartridges_unlinks_present_frames_in_order() {
+        // C_game::ClearCartridges GAME RVA 0x1ba080 (VA 0x5ba080).
         assert_eq!(CLEAR_CARTRIDGES_ENTRY, 0x5ba080);
-        assert_eq!(
-            clear_cartridges(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ba080 })
-        );
+        #[derive(Default)]
+        struct Log(Vec<FrameId>);
+        impl ClearCartridgesBackend for Log {
+            fn unlink_frame(&mut self, frame: FrameId) {
+                self.0.push(frame);
+            }
+        }
+        let cartridges = [Some(1), None, Some(3)];
+        let shells = [None, Some(10), Some(11)];
+        let mut log = Log::default();
+        assert_eq!(clear_cartridges(&cartridges, &shells, &mut log), 4);
+        assert_eq!(log.0, vec![1, 3, 10, 11]);
     }
 
     #[test]
-    fn rva_1ba110_tick_car_sound_manager_reports_unsupported() {
-        // C_game::TickCarSoundManager GAME RVA 0x1ba110 (VA 0x5ba110): STUB.
+    fn rva_1ba110_tick_car_sound_manager_toggles_near_and_far_cars() {
+        // C_game::TickCarSoundManager GAME RVA 0x1ba110 (VA 0x5ba110).
         assert_eq!(TICK_CAR_SOUND_MANAGER_ENTRY, 0x5ba110);
-        assert_eq!(
-            tick_car_sound_manager(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ba110 })
-        );
+        struct FakeCarSound {
+            enabled: std::collections::BTreeMap<ActorId, bool>,
+            changes: Vec<(ActorId, u32)>,
+        }
+        impl CarSoundManagerBackend for FakeCarSound {
+            fn camera_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 0.0]
+            }
+            fn actor_type(&self, actor: ActorId) -> u32 {
+                if actor == 99 {
+                    ACTOR_TYPE_ENTITY
+                } else {
+                    ACTOR_TYPE_CAR
+                }
+            }
+            fn actor_act_state(&self, actor: ActorId) -> i32 {
+                if actor == 4 {
+                    ACTOR_STATE_NONE
+                } else {
+                    ACTOR_STATE_ACTIVE
+                }
+            }
+            fn actor_world_pos(&self, actor: ActorId) -> [f32; 3] {
+                match actor {
+                    1 => [30.0, 0.0, 0.0],
+                    2 => [5.0, 0.0, 0.0],
+                    3 => [15.0, 0.0, 0.0],
+                    _ => [1.0, 0.0, 0.0],
+                }
+            }
+            fn car_sounds_enabled(&self, car: ActorId) -> bool {
+                self.enabled.get(&car).copied().unwrap_or(false)
+            }
+            fn car_sounds_change(&mut self, car: ActorId, mode: u32) {
+                self.enabled.insert(car, mode != 0);
+                self.changes.push((car, mode));
+            }
+        }
+        let actors = [1, 2, 3, 4, 99];
+        let mut backend = FakeCarSound {
+            enabled: std::collections::BTreeMap::new(),
+            changes: Vec::new(),
+        };
+        // car_sounds < 1 -> no-op.
+        tick_car_sound_manager(&actors, 0, true, &mut backend);
+        assert!(backend.changes.is_empty());
+
+        // Short period: enables nearest 2 (cars 2 and 3).
+        tick_car_sound_manager(&actors, 2, true, &mut backend);
+        assert_eq!(backend.changes, vec![(2, SOUNDS_ON), (3, SOUNDS_ON)]);
+
+        // Long period: disables farther car (car 1 if enabled).
+        backend.enabled.insert(1, true);
+        backend.changes.clear();
+        tick_car_sound_manager(&actors, 2, false, &mut backend);
+        assert_eq!(backend.changes, vec![(1, 0)]);
     }
 
     #[test]
@@ -8957,67 +11636,365 @@ mod tests {
     }
 
     #[test]
-    fn rva_1b7be0_destroy_control_signal_reports_unsupported() {
-        // C_game::DestroyControlSignal GAME RVA 0x1b7be0 (VA 0x5b7be0): STUB.
+    fn rva_1b7be0_destroy_control_signal_breaks_nearest_sign_and_notifies_police() {
+        // C_game::DestroyControlSignal GAME RVA 0x1b7be0 (VA 0x5b7be0).
         assert_eq!(DESTROY_CONTROL_SIGNAL_ENTRY, 0x5b7be0);
-        assert_eq!(
-            destroy_control_signal(1, [0.0; 3], [0.0; 3], [0.0; 3], 4),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b7be0 })
-        );
+        #[derive(Default)]
+        struct FakeSignal {
+            open: bool,
+            police: bool,
+            crashes: Vec<ControlSignalCrashRequest>,
+            destroyed: Vec<(usize, usize)>,
+            police_hits: Vec<Option<ActorId>>,
+        }
+        impl DestroyControlSignalBackend for FakeSignal {
+            fn base_cache_is_open(&self) -> bool {
+                self.open
+            }
+            fn base_cache_find_model(
+                &self,
+                model: u16,
+                instance: u16,
+            ) -> Option<(FrameId, String)> {
+                Some((
+                    u32::from(model) * 100 + u32::from(instance),
+                    "models\\dopravni1B.I3D".to_string(),
+                ))
+            }
+            fn create_crash_actors(&mut self, request: ControlSignalCrashRequest) {
+                self.crashes.push(request);
+            }
+            fn base_cache_destroy_frame(&mut self, block_index: usize, model_index: usize) {
+                self.destroyed.push((block_index, model_index));
+            }
+            fn police_is_active(&self) -> bool {
+                self.police
+            }
+            fn police_destroy_signal_mark(&mut self, human: Option<ActorId>) {
+                self.police_hits.push(human);
+            }
+        }
+        let blocks = [ControlSignalCacheBlock {
+            active: true,
+            models: vec![
+                ControlSignalCacheModel {
+                    model: 3,
+                    instance: 1,
+                    visible: true,
+                    pos: [8.0, 0.0, 0.0],
+                },
+                ControlSignalCacheModel {
+                    model: 3,
+                    instance: 2,
+                    visible: true,
+                    pos: [2.0, 1.0, 0.0],
+                },
+            ],
+        }];
+        let params = ControlSignalHitParams {
+            pos: [0.0, 0.0, 0.0],
+            from: [0.0; 3],
+            dir: [3.0, 0.0, 4.0],
+            human: Some(4),
+        };
+        let mut coll = ControlSignalColl {
+            flags: COLLHF_CONTROL_SIGNAL,
+        };
+        let mut backend = FakeSignal {
+            open: true,
+            police: true,
+            ..FakeSignal::default()
+        };
+        assert!(destroy_control_signal(
+            Some(&mut coll),
+            &blocks,
+            &[3],
+            params,
+            &mut backend
+        ));
+        assert_ne!(coll.flags & COLLHF_DISABLED, 0);
+        assert_eq!(backend.destroyed, vec![(0, 1)]);
+        assert_eq!(backend.crashes.len(), 1);
+        assert_eq!(backend.crashes[0].file_name, "dopravni1B.I3D");
+        assert!((backend.crashes[0].speed - 5.0).abs() < 1e-5);
+        assert_eq!(backend.police_hits, vec![Some(4)]);
+        // Second call rejected because COLLHF_DISABLED is now set.
+        assert!(!destroy_control_signal(
+            Some(&mut coll),
+            &blocks,
+            &[3],
+            params,
+            &mut backend
+        ));
     }
 
     #[test]
-    fn rva_1b9690_add_dead_human_for_tick_reports_unsupported() {
-        // C_game::AddDeadHumanForTick GAME RVA 0x1b9690 (VA 0x5b9690): STUB.
+    fn rva_1b9690_add_dead_human_for_tick_deduplicates() {
+        // C_game::AddDeadHumanForTick GAME RVA 0x1b9690 (VA 0x5b9690).
         assert_eq!(ADD_DEAD_HUMAN_FOR_TICK_ENTRY, 0x5b9690);
-        assert_eq!(
-            add_dead_human_for_tick(7),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b9690 })
-        );
+        let mut dead = Vec::new();
+        assert!(add_dead_human_for_tick(&mut dead, 7));
+        assert!(!add_dead_human_for_tick(&mut dead, 7));
+        assert!(add_dead_human_for_tick(&mut dead, 8));
+        assert_eq!(dead, vec![7, 8]);
     }
 
     #[test]
-    fn rva_1b98c0_tick_dead_human_for_tick_reports_unsupported() {
-        // C_game::TickDeadHumanForTick GAME RVA 0x1b98c0 (VA 0x5b98c0): STUB.
+    fn rva_1b98c0_tick_dead_human_for_tick_registers_search_body_when_anim_ends() {
+        // C_game::TickDeadHumanForTick GAME RVA 0x1b98c0 (VA 0x5b98c0).
         assert_eq!(TICK_DEAD_HUMAN_FOR_TICK_ENTRY, 0x5b98c0);
-        assert_eq!(
-            tick_dead_human_for_tick(100),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5b98c0 })
-        );
+        #[derive(Default)]
+        struct FakeDeadTick {
+            anim_on: std::collections::BTreeMap<ActorId, bool>,
+            in_car: std::collections::BTreeMap<ActorId, bool>,
+            ticked: Vec<(ActorId, u32)>,
+            setups: Vec<DeadBodyUsingObject>,
+            added_using: Vec<ActorId>,
+        }
+        impl DeadHumanTickBackend for FakeDeadTick {
+            fn model_tick(&mut self, human: ActorId, time: u32) {
+                self.ticked.push((human, time));
+            }
+            fn anim_machine_is_active(&self, _human: ActorId) -> bool {
+                true
+            }
+            fn anim_machine_tick(&mut self, _human: ActorId, _time: u32) {}
+            fn human_pos(&self, _human: ActorId) -> [f32; 3] {
+                [1.0, 2.0, 3.0]
+            }
+            fn human_dir(&self, _human: ActorId) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn frame_set_pos(&mut self, _human: ActorId, _pos: [f32; 3]) {}
+            fn frame_set_dir(&mut self, _human: ActorId, _dir: [f32; 3], _roll: f32) {}
+            fn frame_update(&mut self, _human: ActorId) {}
+            fn anim_machine_anim_index(&self, _human: ActorId) -> u32 {
+                0
+            }
+            fn model_anim_is_on(&self, human: ActorId, _anim_index: u32) -> bool {
+                self.anim_on.get(&human).copied().unwrap_or(false)
+            }
+            fn find_back1_world_pos(&self, _human: ActorId) -> Option<[f32; 3]> {
+                Some([4.0, 1.0, 2.0])
+            }
+            fn setup_search_dead_body_using_object(
+                &mut self,
+                _human: ActorId,
+                obj: DeadBodyUsingObject,
+            ) {
+                self.setups.push(obj);
+            }
+            fn human_in_car(&self, human: ActorId) -> bool {
+                self.in_car.get(&human).copied().unwrap_or(false)
+            }
+            fn add_using_object(&mut self, human: ActorId) {
+                self.added_using.push(human);
+            }
+        }
+        let mut dead = vec![10, 20, 30];
+        let mut backend = FakeDeadTick::default();
+        backend.anim_on.insert(10, true);
+        backend.anim_on.insert(20, false);
+        backend.anim_on.insert(30, false);
+        backend.in_car.insert(30, true);
+
+        tick_dead_human_for_tick(&mut dead, 100, &mut backend);
+        assert_eq!(dead, vec![10]);
+        assert_eq!(backend.setups.len(), 2);
+        assert_eq!(backend.setups[0].pos, [4.0, 1.5, 2.0]);
+        assert_eq!(backend.setups[0].action, USING_ACTION_SEARCH_DEAD_BODY);
+        assert_eq!(backend.added_using, vec![20]);
     }
 
     #[test]
-    fn rva_1ba390_item_blur_tick_reports_unsupported() {
-        // C_game::ItemBlurTick GAME RVA 0x1ba390 (VA 0x5ba390): STUB.
+    fn rva_1ba390_item_blur_tick_spreads_copies_and_unlinks_when_slow_or_off() {
+        // C_game::ItemBlurTick GAME RVA 0x1ba390 (VA 0x5ba390).
         assert_eq!(ITEM_BLUR_TICK_ENTRY, 0x5ba390);
-        assert_eq!(
-            item_blur_tick(0),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ba390 })
-        );
-        assert_eq!(
-            item_blur_tick(u32::MAX),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5ba390 })
-        );
+        #[derive(Default)]
+        struct FakeBlur {
+            actor_pos: [f32; 3],
+            rendered: bool,
+            unlinked: Vec<FrameId>,
+            placed: Vec<(FrameId, [f32; 3])>,
+        }
+        impl ItemBlurTickBackend for FakeBlur {
+            fn camera_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 0.0]
+            }
+            fn camera_matrix(&self) -> [[f32; 4]; 4] {
+                i3d_identity_matrix()
+            }
+            fn actor_is_rendered(&self, _actor: ActorId) -> bool {
+                self.rendered
+            }
+            fn actor_frame_is_on(&self, _actor: ActorId) -> bool {
+                true
+            }
+            fn actor_frame_has_parent(&self, _actor: ActorId) -> bool {
+                true
+            }
+            fn actor_world_pos(&self, _actor: ActorId) -> [f32; 3] {
+                self.actor_pos
+            }
+            fn frame_world_pos(&self, _frame: FrameId) -> [f32; 3] {
+                self.actor_pos
+            }
+            fn frame_world_rot_quat(&self, _frame: FrameId) -> [f32; 4] {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+            fn frame_unlink(&mut self, frame: FrameId) {
+                self.unlinked.push(frame);
+            }
+            fn frame_set_pos(&mut self, frame: FrameId, pos: [f32; 3]) {
+                self.placed.push((frame, pos));
+            }
+            fn frame_set_rot(&mut self, _frame: FrameId, _rot: [f32; 4]) {}
+            fn frame_update(&mut self, _frame: FrameId) {}
+            fn scene_set_frame_sector(&mut self, _frame: FrameId) {}
+        }
+        let mut blurs = vec![ItemBlurEntry {
+            actor: 1,
+            frame: 10,
+            frames: vec![Some(101), Some(102)],
+            last_pos: [0.0, 0.0, 0.0],
+            speed: 10.0,
+            on: false,
+            spread: 1.0,
+        }];
+        let mut backend = FakeBlur {
+            actor_pos: [10.0, 0.0, 0.0],
+            rendered: true,
+            ..FakeBlur::default()
+        };
+        // time == 0 -> no-op.
+        item_blur_tick(&mut blurs, 0, &mut backend);
+        assert!(!blurs[0].on);
+
+        // Moving 10 m in 500 ms -> v = 20, speed = 15, s = min(3.0, 1.0) = 1.0 -> step = 0.5 along +x.
+        item_blur_tick(&mut blurs, 500, &mut backend);
+        assert!(blurs[0].on);
+        assert_eq!(backend.placed.len(), 2);
+        assert!((backend.placed[0].1[0] - 9.5).abs() < 1e-4);
+        assert!((backend.placed[1].1[0] - 9.0).abs() < 1e-4);
+
+        // When no longer rendered, unlinks in reverse and turns off.
+        backend.rendered = false;
+        backend.unlinked.clear();
+        item_blur_tick(&mut blurs, 500, &mut backend);
+        assert!(!blurs[0].on);
+        assert_eq!(backend.unlinked, vec![102, 101]);
     }
 
     #[test]
-    fn rva_1bab20_rec_prepare_humans_reports_unsupported() {
-        // C_game::RecPrepareHumans GAME RVA 0x1bab20 (VA 0x5bab20): STUB.
+    fn rva_1bab20_rec_prepare_humans_resets_only_players_and_entities() {
+        // C_game::RecPrepareHumans GAME RVA 0x1bab20 (VA 0x5bab20).
         assert_eq!(REC_PREPARE_HUMANS_ENTRY, 0x5bab20);
+        #[derive(Default)]
+        struct Log(Vec<(&'static str, ActorId)>);
+        impl RecPrepareHumansBackend for Log {
+            fn actor_type(&self, actor: ActorId) -> u32 {
+                match actor {
+                    1 => ACTOR_TYPE_PLAYER,
+                    2 => ACTOR_TYPE_CAR,
+                    _ => ACTOR_TYPE_ENTITY,
+                }
+            }
+            fn reset_weapon_effects(&mut self, human: ActorId) {
+                self.0.push(("reset", human));
+            }
+            fn set_weapon_displaced(&mut self, human: ActorId, displaced: bool) {
+                assert!(displaced);
+                self.0.push(("displace", human));
+            }
+            fn repair_weapon_position(&mut self, human: ActorId) {
+                self.0.push(("repair", human));
+            }
+        }
+        let mut log = Log::default();
+        assert_eq!(rec_prepare_humans(&[1, 2, 3], &mut log), 2);
         assert_eq!(
-            rec_prepare_humans(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5bab20 })
+            log.0,
+            vec![
+                ("reset", 3),
+                ("displace", 3),
+                ("repair", 3),
+                ("reset", 1),
+                ("displace", 1),
+                ("repair", 1),
+            ]
         );
     }
 
     #[test]
-    fn rva_1bb570_add_inter_city_box_reports_unsupported() {
-        // AddInterCityBox GAME RVA 0x1bb570 (VA 0x5bb570): STUB.
+    fn rva_1bb570_add_inter_city_box_creates_dummy_and_inserts_obb() {
+        // AddInterCityBox GAME RVA 0x1bb570 (VA 0x5bb570).
         assert_eq!(ADD_INTER_CITY_BOX_ENTRY, 0x5bb570);
-        assert_eq!(
-            add_inter_city_box(),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5bb570 })
+        #[derive(Default)]
+        struct FakeBoxBackend {
+            next_frame: FrameId,
+            next_coll: u32,
+            pos: [f32; 3],
+            rot: [f32; 4],
+            scale: [f32; 3],
+            inserted: Vec<InterCityCollRecord>,
+        }
+        impl AddInterCityBoxBackend for FakeBoxBackend {
+            fn create_dummy_frame(&mut self) -> Option<FrameId> {
+                self.next_frame += 1;
+                Some(500 + self.next_frame)
+            }
+            fn dummy_set_bbox(&mut self, _frame: FrameId, _min: [f32; 3], _max: [f32; 3]) {}
+            fn frame_set_pos(&mut self, _frame: FrameId, pos: [f32; 3]) {
+                self.pos = pos;
+            }
+            fn frame_set_rot(&mut self, _frame: FrameId, rot: [f32; 4]) {
+                self.rot = rot;
+            }
+            fn frame_set_scale(&mut self, _frame: FrameId, scale: [f32; 3]) {
+                self.scale = scale;
+            }
+            fn frame_update(&mut self, _frame: FrameId) {}
+            fn frame_world_pos(&self, _frame: FrameId) -> [f32; 3] {
+                self.pos
+            }
+            fn frame_world_rot(&self, _frame: FrameId) -> [f32; 4] {
+                self.rot
+            }
+            fn frame_world_scale(&self, _frame: FrameId) -> [f32; 3] {
+                self.scale
+            }
+            fn dyn_insert(&mut self, coll: InterCityCollRecord) -> u32 {
+                self.inserted.push(coll);
+                self.next_coll += 1;
+                700 + self.next_coll
+            }
+        }
+        let mut boxes = InterCityBoxes::default();
+        let mut backend = FakeBoxBackend::default();
+        let ok = add_inter_city_box(
+            &mut boxes,
+            InterCityBoxParams {
+                pos: [10.0, 2.0, -5.0],
+                axis: [0.0, 1.0, 0.0],
+                angle_deg: 90.0,
+                scale: [4.0, 6.0, 2.0],
+            },
+            &mut backend,
         );
+        assert!(ok);
+        assert_eq!(boxes.num, 1);
+        assert_eq!(boxes.frames, Some(vec![Some(501)]));
+        assert_eq!(boxes.colls, Some(vec![Some(701)]));
+        assert!(boxes.matrices_present && boxes.inv_matrices_present);
+        let rec = backend.inserted[0];
+        assert_eq!(rec.coll_type, DYNCOLL_OBB);
+        assert_eq!(rec.flags, DYNCOLLF_TRIGGER);
+        assert_eq!(rec.bsphere_pos, [10.0, 2.0, -5.0]);
+        assert_eq!(rec.bbox_min, [-2.0, -3.0, -1.0]);
+        assert_eq!(rec.bbox_max, [2.0, 3.0, 1.0]);
+        // Verify matrix * inv_matrix transforms world_pos back to origin.
+        let back = i3d_transform_point(rec.bsphere_pos, &rec.inv_matrix);
+        assert!(back[0].abs() < 1e-4 && back[1].abs() < 1e-4 && back[2].abs() < 1e-4);
     }
 
     #[test]
@@ -10210,130 +13187,388 @@ mod tests {
     }
 
     #[test]
-    fn inventory_stack_push_rva_1b1e10_reports_unsupported() {
-        assert_eq!(
-            inventory_stack_push(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: INVENTORY_STACK_PUSH_ENTRY
-            })
-        );
+    fn inventory_stack_push_and_pop_rva_1b1e10_1b20b0_round_trip_and_clear_on_first_push() {
         assert_eq!(INVENTORY_STACK_PUSH_ENTRY, 0x5b1e10);
-    }
-
-    #[test]
-    fn inventory_stack_pop_rva_1b20b0_reports_unsupported() {
-        assert_eq!(
-            inventory_stack_pop(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: INVENTORY_STACK_POP_ENTRY
-            })
-        );
         assert_eq!(INVENTORY_STACK_POP_ENTRY, 0x5b20b0);
+        #[derive(Default)]
+        struct FakeInvBackend {
+            invs: std::collections::BTreeMap<ActorId, InventorySnapshot>,
+            player: Option<ActorId>,
+            in_car: bool,
+            car_calls: Vec<(ActorId, bool)>,
+        }
+        impl InventoryStackBackend<InventorySnapshot> for FakeInvBackend {
+            fn clone_inventory(&self, human: ActorId) -> InventorySnapshot {
+                self.invs
+                    .get(&human)
+                    .cloned()
+                    .unwrap_or(InventorySnapshot { marker: 0 })
+            }
+            fn set_inventory(&mut self, human: ActorId, inventory: InventorySnapshot) {
+                self.invs.insert(human, inventory);
+            }
+            fn get_player(&self) -> Option<ActorId> {
+                self.player
+            }
+            fn is_human_in_car_seat(&self, _human: ActorId) -> bool {
+                self.in_car
+            }
+            fn set_inventory_in_car(&mut self, human: ActorId, in_car: bool) {
+                self.car_calls.push((human, in_car));
+            }
+        }
+        let mut stacks = InterMissionStacks {
+            stacks_clear: true,
+            inventory_stack: vec![InventorySnapshot { marker: 999 }],
+            float_stack: vec![1.0],
+            character_stack: vec![2.0],
+        };
+        let mut backend = FakeInvBackend {
+            player: Some(7),
+            in_car: true,
+            ..FakeInvBackend::default()
+        };
+        backend.invs.insert(7, InventorySnapshot { marker: 42 });
+        assert!(!inventory_stack_push(&mut stacks, None, &backend));
+        assert!(stacks.stacks_clear); // None did not trigger clear
+        assert!(inventory_stack_push(&mut stacks, Some(7), &backend));
+        assert!(!stacks.stacks_clear);
+        assert!(stacks.float_stack.is_empty());
+        assert!(stacks.character_stack.is_empty());
+        assert_eq!(
+            stacks.inventory_stack,
+            vec![InventorySnapshot { marker: 42 }]
+        );
+
+        backend.invs.insert(7, InventorySnapshot { marker: 0 });
+        assert!(inventory_stack_pop(&mut stacks, Some(7), &mut backend));
+        assert_eq!(
+            backend.invs.get(&7),
+            Some(&InventorySnapshot { marker: 42 })
+        );
+        assert_eq!(backend.car_calls, vec![(7, true)]);
+        assert!(!inventory_stack_pop(&mut stacks, Some(7), &mut backend));
     }
 
     #[test]
-    fn float_stack_push_rva_1b2350_reports_unsupported() {
-        assert_eq!(
-            float_stack_push(1.5),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: FLOAT_STACK_PUSH_ENTRY
-            })
-        );
+    fn float_stack_push_and_pop_rva_1b2350_1b2530_lifo_and_empty_noop() {
         assert_eq!(FLOAT_STACK_PUSH_ENTRY, 0x5b2350);
-    }
-
-    #[test]
-    fn float_stack_pop_rva_1b2530_reports_unsupported() {
-        let mut value = 0.0f32;
-        assert_eq!(
-            float_stack_pop(&mut value),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: FLOAT_STACK_POP_ENTRY
-            })
-        );
         assert_eq!(FLOAT_STACK_POP_ENTRY, 0x5b2530);
+        let mut stacks: InterMissionStacks = InterMissionStacks {
+            stacks_clear: true,
+            float_stack: vec![99.0],
+            ..InterMissionStacks::default()
+        };
+        float_stack_push(&mut stacks, 1.5);
+        float_stack_push(&mut stacks, 2.5);
+        assert!(!stacks.stacks_clear);
+        let mut value = -1.0f32;
+        assert!(float_stack_pop(&mut stacks, &mut value));
+        assert_eq!(value, 2.5);
+        assert!(float_stack_pop(&mut stacks, &mut value));
+        assert_eq!(value, 1.5);
+        assert!(!float_stack_pop(&mut stacks, &mut value));
+        assert_eq!(value, 1.5);
     }
 
     #[test]
-    fn character_stack_push_rva_1b25c0_reports_unsupported() {
-        assert_eq!(
-            character_stack_push(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: CHARACTER_STACK_PUSH_ENTRY
-            })
-        );
+    fn character_stack_push_and_pop_rva_1b25c0_1b2740_restores_energies_and_updates_hud() {
         assert_eq!(CHARACTER_STACK_PUSH_ENTRY, 0x5b25c0);
-    }
-
-    #[test]
-    fn character_stack_pop_rva_1b2740_reports_unsupported() {
-        assert_eq!(
-            character_stack_pop(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: CHARACTER_STACK_POP_ENTRY
-            })
-        );
         assert_eq!(CHARACTER_STACK_POP_ENTRY, 0x5b2740);
+        struct FakeCharBackend {
+            props: [f32; NUM_HUMAN_PROPERTIES],
+            max_energy: f32,
+            dead: bool,
+            forced_deaths: Vec<ActorId>,
+            player_lives: Vec<u32>,
+            wingman_lives: Vec<(i32, i32)>,
+        }
+        impl CharacterStackBackend for FakeCharBackend {
+            fn get_property(&self, _human: ActorId, property: usize) -> f32 {
+                self.props[property]
+            }
+            fn set_property(&mut self, _human: ActorId, property: usize, value: f32) {
+                self.props[property] = value;
+            }
+            fn get_max_property(&self, _human: ActorId, _property: usize) -> f32 {
+                self.max_energy
+            }
+            fn is_dead(&self, _human: ActorId) -> bool {
+                self.dead
+            }
+            fn intern_force_death(&mut self, human: ActorId) {
+                self.dead = true;
+                self.forced_deaths.push(human);
+            }
+            fn get_player(&self) -> Option<ActorId> {
+                Some(7)
+            }
+            fn get_wingman(&self, _human: ActorId) -> i32 {
+                1
+            }
+            fn player_set_lives(&mut self, lives: u32) {
+                self.player_lives.push(lives);
+            }
+            fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32) {
+                self.wingman_lives.push((wingman, lives));
+            }
+        }
+        let mut backend = FakeCharBackend {
+            props: [
+                10.0, 50.0, 20.0, 30.0, 40.0, 60.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+                11.0,
+            ],
+            max_energy: 100.0,
+            dead: false,
+            forced_deaths: Vec::new(),
+            player_lives: Vec::new(),
+            wingman_lives: Vec::new(),
+        };
+        let mut stacks: InterMissionStacks = InterMissionStacks::default();
+        assert!(character_stack_push(&mut stacks, Some(7), &backend));
+        assert_eq!(stacks.character_stack.len(), 16);
+
+        // Mutate every property; pop must restore ONLY the 5 energy properties.
+        backend.props = [999.0; NUM_HUMAN_PROPERTIES];
+        assert!(character_stack_pop(&mut stacks, Some(7), &mut backend));
+        assert!(stacks.character_stack.is_empty());
+        assert_eq!(backend.props[HUMAN_PROPERTY_ENERGY], 50.0);
+        assert_eq!(backend.props[HUMAN_PROPERTY_ENERGY_HAND_L], 20.0);
+        assert_eq!(backend.props[HUMAN_PROPERTY_ENERGY_HAND_R], 30.0);
+        assert_eq!(backend.props[HUMAN_PROPERTY_ENERGY_LEG_L], 40.0);
+        assert_eq!(backend.props[HUMAN_PROPERTY_ENERGY_LEG_R], 60.0);
+        assert_eq!(backend.props[HUMAN_PROPERTY_STRENGTH], 999.0);
+        assert_eq!(backend.player_lives, vec![50]);
+        assert_eq!(backend.wingman_lives, vec![(1, 50)]);
+        assert!(backend.forced_deaths.is_empty());
+
+        // Energy < 0.01 triggers _intern_ForceDeath.
+        backend.props[HUMAN_PROPERTY_ENERGY] = 0.005;
+        assert!(character_stack_push(&mut stacks, Some(7), &backend));
+        assert!(character_stack_pop(&mut stacks, Some(7), &mut backend));
+        assert_eq!(backend.forced_deaths, vec![7]);
     }
 
     #[test]
-    fn lightness_tick_rva_1b57e0_reports_unsupported() {
-        assert_eq!(
-            lightness_tick(16),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: LIGHTNESS_TICK_ENTRY
-            })
-        );
+    fn lightness_tick_rva_1b57e0_measures_and_interpolates_towards_target() {
         assert_eq!(LIGHTNESS_TICK_ENTRY, 0x5b57e0);
+        #[derive(Default)]
+        struct FakeLight {
+            on_events: Vec<(FrameId, bool)>,
+            measured_pos: Option<[f32; 3]>,
+            measured_sector: Option<FrameId>,
+            set_frame: Vec<(FrameId, f32)>,
+            set_subtree: Vec<(FrameId, f32)>,
+        }
+        impl LightnessTickBackend for FakeLight {
+            fn camera_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 0.0]
+            }
+            fn frame_world_pos(&self, frame: FrameId) -> [f32; 3] {
+                match frame {
+                    10 => [5.0, 0.0, 0.0],
+                    20 => [10.0, 1.0, 0.0],
+                    _ => [0.0; 3],
+                }
+            }
+            fn actor_frame(&self, _actor: ActorId) -> Option<FrameId> {
+                Some(20)
+            }
+            fn actor_is_rendered(&self, _actor: ActorId) -> bool {
+                true
+            }
+            fn actor_act_state(&self, _actor: ActorId) -> i32 {
+                ACTOR_STATE_ACTIVE
+            }
+            fn frame_is_sector(&self, frame: FrameId) -> bool {
+                frame == 99
+            }
+            fn frame_parent(&self, frame: FrameId) -> Option<FrameId> {
+                if frame == 20 {
+                    Some(99)
+                } else {
+                    None
+                }
+            }
+            fn frame_is_on(&self, _frame: FrameId) -> bool {
+                true
+            }
+            fn frame_set_on(&mut self, frame: FrameId, on: bool) {
+                self.on_events.push((frame, on));
+            }
+            fn scene_get_lightness(
+                &mut self,
+                pos: [f32; 3],
+                sector: Option<FrameId>,
+                flags: u32,
+                _exclude_frame: FrameId,
+            ) -> f32 {
+                assert_eq!(flags, I3D_LIGHTNESS_TESTCOL);
+                self.measured_pos = Some(pos);
+                self.measured_sector = sector;
+                0.2
+            }
+            fn set_frame_lightness(&mut self, frame: FrameId, lightness: f32) {
+                self.set_frame.push((frame, lightness));
+            }
+            fn set_subtree_lightness(&mut self, frame: FrameId, lightness: f32) {
+                self.set_subtree.push((frame, lightness));
+            }
+        }
+        let mut entries = vec![
+            LightnessTickItem {
+                actor: Some(1),
+                frame: 10,
+                flags: 0,
+                pos: [0.0, 2.0, 0.0],
+                lightness: 1.0,
+                target: 1.0,
+                time: 0,
+            },
+            LightnessTickItem {
+                actor: Some(2),
+                frame: 11,
+                flags: LIGHTNESSF_SUBTREE,
+                pos: [0.0; 3],
+                lightness: 0.5,
+                target: 1.0,
+                time: 0,
+            },
+        ];
+        let mut next = 0usize;
+        let mut backend = FakeLight::default();
+        lightness_tick(&mut entries, &mut next, 300, 100, &mut backend);
+        assert_eq!(next, 1);
+        assert_eq!(backend.measured_pos, Some([10.0, 3.0, 0.0]));
+        assert_eq!(backend.measured_sector, Some(99));
+        assert_eq!(backend.on_events, vec![(20, false), (20, true)]);
+        // Step = 100 * 0.004 = 0.4: entry 0 moves 1.0 -> 0.6; entry 1 moves 0.5 -> 0.9.
+        assert!((entries[0].lightness - 0.6).abs() < 1e-5);
+        assert!((entries[1].lightness - 0.9).abs() < 1e-5);
+        assert_eq!(backend.set_frame.len(), 1);
+        assert_eq!(backend.set_subtree.len(), 1);
     }
 
     #[test]
-    fn add_frame_placement_rva_1b0300_reports_unsupported() {
-        assert_eq!(
-            add_frame_placement(9),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: ADD_FRAME_PLACEMENT_ENTRY
-            })
-        );
+    fn add_frame_placement_rva_1b0300_records_once_and_skips_actor_frames() {
         assert_eq!(ADD_FRAME_PLACEMENT_ENTRY, 0x5b0300);
+        struct FakePlacement;
+        impl FramePlacementBackend for FakePlacement {
+            fn frame_has_actor(&self, frame: FrameId) -> bool {
+                frame == 50
+            }
+            fn get_parent(&self, _frame: FrameId) -> Option<FrameId> {
+                Some(1)
+            }
+            fn get_pos(&self, _frame: FrameId) -> [f32; 3] {
+                [1.0, 2.0, 3.0]
+            }
+            fn get_rot(&self, _frame: FrameId) -> [f32; 4] {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+            fn get_scale(&self, _frame: FrameId) -> [f32; 3] {
+                [2.0, 2.0, 2.0]
+            }
+            fn is_on(&self, _frame: FrameId) -> bool {
+                true
+            }
+        }
+        let mut list = Vec::new();
+        assert!(!add_frame_placement(&mut list, None, &FakePlacement));
+        assert!(!add_frame_placement(&mut list, Some(50), &FakePlacement));
+        assert!(add_frame_placement(&mut list, Some(9), &FakePlacement));
+        assert!(!add_frame_placement(&mut list, Some(9), &FakePlacement));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].frame, 9);
+        assert_eq!(list[0].parent, Some(1));
+        assert_eq!(list[0].pos, [1.0, 2.0, 3.0]);
     }
 
     #[test]
-    fn death_actor_add_rva_1b4560_reports_unsupported() {
-        assert_eq!(
-            death_actor_add(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: DEATH_ACTOR_ADD_ENTRY
-            })
-        );
+    fn death_actor_add_and_process_rva_1b4560_1b4720_dedupe_and_force_death() {
         assert_eq!(DEATH_ACTOR_ADD_ENTRY, 0x5b4560);
-    }
-
-    #[test]
-    fn death_actor_process_rva_1b4720_reports_unsupported() {
-        assert_eq!(
-            death_actor_process(),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: DEATH_ACTOR_PROCESS_ENTRY
-            })
-        );
         assert_eq!(DEATH_ACTOR_PROCESS_ENTRY, 0x5b4720);
+        #[derive(Default)]
+        struct KillLog(Vec<ActorId>);
+        impl DeathActorProcessBackend for KillLog {
+            fn actor_type(&self, actor: ActorId) -> u32 {
+                match actor {
+                    7 => ACTOR_TYPE_PLAYER,
+                    8 => ACTOR_TYPE_CAR,
+                    _ => ACTOR_TYPE_ENTITY,
+                }
+            }
+            fn intern_force_death(&mut self, actor: ActorId) {
+                self.0.push(actor);
+            }
+        }
+        let mut death_actors = Vec::new();
+        assert!(death_actor_add(&mut death_actors, 7));
+        assert!(!death_actor_add(&mut death_actors, 7));
+        assert!(death_actor_add(&mut death_actors, 8));
+        assert!(death_actor_add(&mut death_actors, 9));
+        let mut log = KillLog::default();
+        assert_eq!(death_actor_process(&mut death_actors, &mut log), 2);
+        assert!(death_actors.is_empty());
+        assert_eq!(log.0, vec![9, 7]);
     }
 
     #[test]
-    fn get_actor_from_guid_rva_1b4790_mirrors_native_null() {
-        assert_eq!(get_actor_from_guid(0x1234), None);
+    fn get_actor_from_guid_rva_1b4790_returns_last_match_or_none() {
+        let actors = [
+            ActorGuidEntry {
+                actor: 1,
+                number: 0x1234,
+            },
+            ActorGuidEntry {
+                actor: 2,
+                number: 0x5678,
+            },
+            ActorGuidEntry {
+                actor: 3,
+                number: 0x1234,
+            },
+        ];
+        assert_eq!(get_actor_from_guid(&actors, 0x1234), Some(3));
+        assert_eq!(get_actor_from_guid(&actors, 0x5678), Some(2));
+        assert_eq!(get_actor_from_guid(&actors, 0x9999), None);
     }
 
     #[test]
-    fn intern_temp_act_add_rva_1a7b70_reports_unsupported() {
-        assert_eq!(
-            intern_temp_act_add(7),
-            Err(UnwrittenGameEntry::Unsupported {
-                entry: INTERN_TEMP_ACT_ADD_ENTRY
-            })
-        );
+    fn intern_temp_act_add_rva_1a7b70_routes_by_state_and_deduplicates() {
         assert_eq!(INTERN_TEMP_ACT_ADD_ENTRY, 0x5a7b70);
+        let (mut temp, mut active, mut inactive) = (Vec::new(), Vec::new(), Vec::new());
+        assert!(intern_temp_act_add(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            7,
+            ACTOR_STATE_ACTIVE
+        ));
+        assert!(!intern_temp_act_add(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            7,
+            ACTOR_STATE_ACTIVE
+        ));
+        assert!(intern_temp_act_add(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            8,
+            ACTOR_STATE_INACTIVE
+        ));
+        assert!(intern_temp_act_add(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            9,
+            ACTOR_STATE_NONE
+        ));
+        assert_eq!(temp, vec![7, 8, 9]);
+        assert_eq!(active, vec![7]);
+        assert_eq!(inactive, vec![8]);
     }
 
     #[test]
@@ -10350,54 +13585,403 @@ mod tests {
     }
 
     #[test]
-    fn rva_1a77c0_add_temporary_actor_reports_unsupported() {
-        // C_game::AddTemporaryActor GAME RVA 0x1a77c0 (VA 0x5a77c0): STUB.
+    fn rva_1a77c0_add_temporary_actor_inits_and_routes_by_state() {
+        // C_game::AddTemporaryActor GAME RVA 0x1a77c0 (VA 0x5a77c0).
         assert_eq!(ADD_TEMPORARY_ACTOR_ENTRY, 0x5a77c0);
-        assert_eq!(
-            add_temporary_actor(7),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5a77c0 })
-        );
+        #[derive(Default)]
+        struct FakeTemp {
+            inited: Vec<ActorId>,
+        }
+        impl AddTemporaryActorBackend for FakeTemp {
+            fn game_init(&mut self, actor: ActorId) {
+                self.inited.push(actor);
+            }
+            fn get_act_state(&self, actor: ActorId) -> i32 {
+                if actor == 7 {
+                    ACTOR_STATE_ACTIVE
+                } else {
+                    ACTOR_STATE_INACTIVE
+                }
+            }
+        }
+        let (mut temp, mut active, mut inactive) = (Vec::new(), Vec::new(), Vec::new());
+        let mut backend = FakeTemp::default();
+        assert!(add_temporary_actor(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            7,
+            &mut backend
+        ));
+        assert!(!add_temporary_actor(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            7,
+            &mut backend
+        ));
+        assert!(add_temporary_actor(
+            &mut temp,
+            &mut active,
+            &mut inactive,
+            8,
+            &mut backend
+        ));
+        assert_eq!(backend.inited, vec![7, 8]);
+        assert_eq!(active, vec![7]);
+        assert_eq!(inactive, vec![8]);
+        assert_eq!(temp, vec![7, 8]);
     }
 
     #[test]
-    fn rva_1a7ec0_remove_temporary_actor_private_reports_unsupported() {
-        // C_game::_RemoveTemporaryActor GAME RVA 0x1a7ec0 (VA 0x5a7ec0):
-        // STUB, distinct from RemoveTemporaryActor 0x5a79a0.
+    fn rva_1a7ec0_remove_temporary_actor_private_invalidates_ends_and_releases() {
+        // C_game::_RemoveTemporaryActor GAME RVA 0x1a7ec0 (VA 0x5a7ec0).
         assert_eq!(REMOVE_TEMPORARY_ACTOR_PRIVATE_ENTRY, 0x5a7ec0);
-        assert_eq!(
-            remove_temporary_actor_private(7),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5a7ec0 })
-        );
+        #[derive(Default)]
+        struct Log(Vec<(&'static str, ActorId)>);
+        impl RemoveTemporaryActorBackend for Log {
+            fn invalidate_actor(&mut self, actor: ActorId, keep_regs: bool) {
+                assert!(!keep_regs);
+                self.0.push(("invalidate", actor));
+            }
+            fn game_done(&mut self, actor: ActorId) {
+                self.0.push(("done", actor));
+            }
+            fn release(&mut self, actor: ActorId) {
+                self.0.push(("release", actor));
+            }
+        }
+        let mut temp = vec![5, 7, 9];
+        let mut log = Log::default();
+        assert!(!remove_temporary_actor_private(&mut temp, 99, &mut log));
+        assert!(remove_temporary_actor_private(&mut temp, 7, &mut log));
+        assert_eq!(temp, vec![5, 9]);
+        assert_eq!(log.0, vec![("invalidate", 7), ("done", 7), ("release", 7)]);
     }
 
     #[test]
-    fn rva_1a84a0_new_shoot_reports_unsupported() {
-        // C_game::NewShoot GAME RVA 0x1a84a0 (VA 0x5a84a0): STUB.
+    fn rva_1a84a0_new_shoot_handles_whiz_shotgun_scatter_and_glass_hit() {
+        // C_game::NewShoot GAME RVA 0x1a84a0 (VA 0x5a84a0).
         assert_eq!(NEW_SHOOT_ENTRY, 0x5a84a0);
-        assert_eq!(
-            new_shoot(1, [0.0; 3], [1.0, 0.0, 0.0], 2.5, 0, 9, 0),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5a84a0 })
-        );
+        #[derive(Default)]
+        struct FakeShoot {
+            particles: Vec<i32>,
+            emits: usize,
+            panics: usize,
+            whiz_pos: Vec<[f32; 3]>,
+        }
+        impl NewShootBackend for FakeShoot {
+            fn game_sounds_option(&self) -> i32 {
+                OPTION_HIGH
+            }
+            fn particles_option(&self) -> i32 {
+                OPTION_HIGH
+            }
+            fn camera_world_pos(&self) -> [f32; 3] {
+                [20.0, 2.0, 0.0]
+            }
+            fn sound_is_playing(&self, _sound: FrameId, _flag: bool) -> bool {
+                false
+            }
+            fn sound_set_pos(&mut self, _sound: FrameId, pos: [f32; 3]) {
+                self.whiz_pos.push(pos);
+            }
+            fn sound_update(&mut self, _sound: FrameId) {}
+            fn sound_link_to_null(&mut self, _sound: FrameId) {}
+            fn scene_set_frame_sector(&mut self, _frame: FrameId) {}
+            fn rnd_unit(&mut self) -> f32 {
+                0.5
+            }
+            fn test_line_h_static(
+                &mut self,
+                _pos: [f32; 3],
+                _dir: [f32; 3],
+                flags: u32,
+            ) -> Option<StaticLineHit> {
+                assert_eq!(flags, COLF2_SHOT_PASS_HALF | COLF2_SHOT_PASS);
+                Some(StaticLineHit {
+                    coll: 42,
+                    hit_pos: [10.0, 0.0, 0.0],
+                    hit_normal: [-1.0, 0.0, 0.0],
+                    material: MAT_GLASS,
+                    flags: COLLHF_DYNAMIC,
+                    frame: Some(77),
+                })
+            }
+            fn material_shot_sound(&self, _material: u8) -> i32 {
+                123
+            }
+            fn create_particle(
+                &mut self,
+                particle: i32,
+                _pos: [f32; 3],
+                _dir: [f32; 3],
+                _flags: u32,
+                _frame: Option<FrameId>,
+            ) {
+                self.particles.push(particle);
+            }
+            fn sound_arena_emit(
+                &mut self,
+                _pos: [f32; 3],
+                _radius: f32,
+                _volume: f32,
+                _kind: i32,
+                _actor: Option<ActorId>,
+            ) {
+                self.emits += 1;
+            }
+            fn traffic_new_panic(&mut self, _pos: [f32; 3]) {
+                self.panics += 1;
+            }
+        }
+        let mut shoots = Vec::new();
+        let mut delayed = [
+            DelayedSoundSlot {
+                sound: Some(501),
+                time: -1,
+            },
+            DelayedSoundSlot::default(),
+            DelayedSoundSlot::default(),
+        ];
+        let mut backend = FakeShoot::default();
+        assert!(new_shoot(
+            &mut shoots,
+            &mut delayed,
+            NewShootParams {
+                actor: Some(1),
+                pos: [0.0, 0.0, 0.0],
+                dir: [50.0, 0.0, 0.0],
+                power: 12.0,
+                particle: 5,
+                frame: Some(9),
+                count: 4,
+            },
+            &mut backend,
+        ));
+        assert_eq!(shoots.len(), 4);
+        assert_eq!(shoots[0].power, 3.0);
+        assert_eq!(shoots[0].frame, Some(77));
+        assert_eq!(shoots[0].sound, 123);
+        assert_eq!(delayed[0].time, (20.0f32 * 3.3333f32) as i32);
+        assert_eq!(backend.particles, vec![5]);
+        assert_eq!(backend.emits, 1);
+        assert_eq!(backend.panics, 1);
     }
 
     #[test]
-    fn rva_1aae10_new_explosion_reports_unsupported() {
-        // C_game::NewExplosion GAME RVA 0x1aae10 (VA 0x5aae10): STUB.
+    fn rva_1aae10_new_explosion_damages_actors_breaks_glass_and_spawns_effects() {
+        // C_game::NewExplosion GAME RVA 0x1aae10 (VA 0x5aae10).
         assert_eq!(NEW_EXPLOSION_ENTRY, 0x5aae10);
-        assert_eq!(
-            new_explosion(1, [0.0; 3], 1.0, 2.0, false, true, false, 0),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5aae10 })
+        #[derive(Default)]
+        struct FakeExplosion {
+            hits: Vec<ExplosionActorHit>,
+            glass_broken: Vec<FrameId>,
+            crashes: Vec<FrameId>,
+            particles: Vec<i32>,
+            smoke_trails: usize,
+            played_sounds: Vec<FrameId>,
+            lights: usize,
+        }
+        impl NewExplosionBackend for FakeExplosion {
+            fn actor_type(&self, actor: ActorId) -> u32 {
+                if actor == 2 {
+                    ACTOR_TYPE_TRAFFIC_CAR
+                } else {
+                    ACTOR_TYPE_ENTITY
+                }
+            }
+            fn actor_world_pos(&self, _actor: ActorId) -> [f32; 3] {
+                [5.0, 0.0, 0.0]
+            }
+            fn actor_children(&self, _actor: ActorId) -> Vec<ExplosionChildView> {
+                vec![ExplosionChildView {
+                    frame_type: FRAME_TYPE_VISUAL,
+                    world_pos: [5.0, 1.0, 0.0],
+                }]
+            }
+            fn test_line_h_static_blocked(&mut self, _pos: [f32; 3], dir: [f32; 3]) -> bool {
+                // Direct line blocked, visual child line clear!
+                dir[1] == 0.0
+            }
+            fn actor_hit(&mut self, hit: ExplosionActorHit) {
+                self.hits.push(hit);
+            }
+            fn traffic_explosion(&mut self, _pos: [f32; 3], _range: f32, _power: f32) {}
+            fn find_static_colls_in_locality(
+                &mut self,
+                _pos: [f32; 3],
+                _radius: f32,
+                mat_min: u8,
+                _mat_max: u8,
+            ) -> Vec<ExplosionLocalityColl> {
+                if mat_min == MAT_GLASS {
+                    vec![ExplosionLocalityColl {
+                        coll: 10,
+                        frame: Some(200),
+                        frame_world_pos: [1.0, 0.0, 0.0],
+                        flags: 0,
+                    }]
+                } else {
+                    vec![ExplosionLocalityColl {
+                        coll: 11,
+                        frame: Some(300),
+                        frame_world_pos: [1.0, 0.0, 0.0],
+                        flags: 0,
+                    }]
+                }
+            }
+            fn disable_static_coll(&mut self, _coll: u32) {}
+            fn break_glass(
+                &mut self,
+                frame: FrameId,
+                _dir: [f32; 3],
+                sound_name: &str,
+                _flag: bool,
+            ) {
+                assert_eq!(sound_name, "lustr1.wav");
+                self.glass_broken.push(frame);
+            }
+            fn create_crash_model(
+                &mut self,
+                frame: FrameId,
+                _pos: [f32; 3],
+                _dir: [f32; 3],
+                _power: f32,
+            ) {
+                self.crashes.push(frame);
+            }
+            fn create_particle(
+                &mut self,
+                particle: i32,
+                _pos: [f32; 3],
+                _dir: [f32; 3],
+                _flags: u32,
+            ) {
+                self.particles.push(particle);
+            }
+            fn game_effects_option(&self) -> i32 {
+                OPTION_HIGH
+            }
+            fn game_sounds_option(&self) -> i32 {
+                OPTION_MEDIUM
+            }
+            fn rnd_mod(&mut self, _n: i32) -> i32 {
+                2
+            }
+            fn new_smoke_trail(&mut self, _pos: [f32; 3], _min_speed: f32, _max_speed: f32) {
+                self.smoke_trails += 1;
+            }
+            fn create_track_effect_grenade(&mut self, _pos: [f32; 3]) {}
+            fn traffic_new_panic(&mut self, _pos: [f32; 3]) {}
+            fn create_sound_frame(&mut self) -> Option<FrameId> {
+                Some(900)
+            }
+            fn sound_set_pos(&mut self, _sound: FrameId, _pos: [f32; 3]) {}
+            fn sound_update(&mut self, _sound: FrameId) {}
+            fn sound_table_construct(&mut self, _sound: FrameId, _sound_id: i32) -> bool {
+                true
+            }
+            fn play_3d_sound(&mut self, sound: FrameId) {
+                self.played_sounds.push(sound);
+            }
+            fn release_sound(&mut self, _sound: FrameId) {}
+            fn add_shoot_light(&mut self, _pos: [f32; 3], _range: f32, _time: i32, _flags: u16) {
+                self.lights += 1;
+            }
+        }
+        let mut backend = FakeExplosion::default();
+        new_explosion(
+            &[1, 2],
+            &[3],
+            NewExplosionParams {
+                actor: Some(1),
+                pos: [0.0; 3],
+                range: 10.0,
+                power: 100.0,
+                damage: true,
+                big: true,
+                smoke: true,
+                sound: 0x12,
+            },
+            &mut backend,
         );
+        // Actor 1 skipped (self), actor 2 hit directly (traffic), actor 3 hit via child LOS with 0.5 falloff.
+        assert_eq!(backend.hits.len(), 2);
+        assert_eq!(backend.hits[0].target, 2);
+        assert_eq!(backend.hits[0].power, 100.0);
+        assert_eq!(backend.hits[1].target, 3);
+        assert!((backend.hits[1].power - 50.0).abs() < 1e-4);
+        assert_eq!(backend.glass_broken, vec![200]);
+        assert_eq!(backend.crashes, vec![300]);
+        assert_eq!(backend.particles, vec![PARTICLE_EXPLOSION_BIG]);
+        assert_eq!(backend.smoke_trails, 10);
+        assert_eq!(backend.played_sounds, vec![900]);
+        assert_eq!(backend.lights, 1);
     }
 
     #[test]
-    fn rva_1acc00_stop_3d_sound_reports_unsupported() {
-        // C_game::Stop3DSound GAME RVA 0x1acc00 (VA 0x5acc00): STUB.
+    fn rva_1acc00_stop_3d_sound_fades_or_stops_immediately() {
+        // C_game::Stop3DSound GAME RVA 0x1acc00 (VA 0x5acc00).
         assert_eq!(STOP_3D_SOUND_ENTRY, 0x5acc00);
-        assert_eq!(
-            stop_3d_sound(3, true, 1.5),
-            Err(UnwrittenGameEntry::Unsupported { entry: 0x5acc00 })
-        );
+        #[derive(Default)]
+        struct SoundLog(Vec<(FrameId, bool, bool)>);
+        impl Stop3DSoundBackend for SoundLog {
+            fn sound_set_on(&mut self, sound: FrameId, on: bool, immediate: bool) {
+                self.0.push((sound, on, immediate));
+            }
+        }
+        let mut sounds = [
+            SoundPlayEntry {
+                sound: 10,
+                number: 3,
+                volume: 1.0,
+                fade: 0.0,
+                fading: false,
+                time: 0,
+            },
+            SoundPlayEntry {
+                sound: 20,
+                number: 4,
+                volume: 1.0,
+                fade: 0.0,
+                fading: false,
+                time: 0,
+            },
+        ];
+        let mut fading = 0;
+        let mut log = SoundLog::default();
+        assert!(stop_3d_sound(
+            &mut sounds,
+            &mut fading,
+            3,
+            true,
+            1.5,
+            &mut log
+        ));
+        assert!(sounds[0].fading);
+        assert_eq!(sounds[0].fade, -1.5);
+        assert_eq!(fading, 1);
+        assert!(log.0.is_empty());
+
+        assert!(stop_3d_sound(
+            &mut sounds,
+            &mut fading,
+            4,
+            false,
+            0.0,
+            &mut log
+        ));
+        assert!(!sounds[1].fading);
+        assert_eq!(log.0, vec![(20, false, true)]);
+        assert!(!stop_3d_sound(
+            &mut sounds,
+            &mut fading,
+            99,
+            false,
+            0.0,
+            &mut log
+        ));
     }
 
     #[test]

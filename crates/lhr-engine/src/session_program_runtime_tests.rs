@@ -167,9 +167,10 @@ fn zatmyse_reaches_the_installed_indicators() {
 
 #[test]
 fn policemanager_add_follows_the_live_manager_activity() {
+    // Inactive: `"nobody"` resolves to nothing and AddPerson returns at once
+    // on an inactive manager; the script advances cleanly.
     let source =
         b"commandblock 1\npolicemanager_add \"nobody\"\ngame_nightmission 1\ncommandblock 0";
-    // Inactive: AddPerson and DriveCar return at once, the script goes on.
     let owner = fixture(source);
     let mut session = owner.session();
     load(&mut session, &[]).unwrap();
@@ -177,16 +178,72 @@ fn policemanager_add_follows_the_live_manager_activity() {
     assert!(!session.police_init().active());
     run(&mut session).unwrap();
     assert!(session.game_state().night_mission());
+    assert_eq!(session.police_init().record_count(), 0);
     finish(&mut session);
-    // Active: the person registry is not wired, so the script stops there.
+
+    // Active + missing actor `"nobody"`: native scan finds no matching human
+    // in `act_mission->GetActors()` and advances without adding any record.
     let owner = fixture(source);
     let mut session = owner.session();
     load(&mut session, &[]).unwrap();
     session.initialize_owned_global_programs().unwrap();
     assert!(session.police_init.apply_set_active(true, 0, false));
-    let error = run(&mut session).unwrap_err();
-    assert!(format!("{error:?}").contains("POLICEMANAGER_ADD person registry not wired"));
-    assert!(!session.game_state().night_mission());
+    run(&mut session).unwrap();
+    assert!(session.game_state().night_mission());
+    assert_eq!(session.police_init().record_count(), 0);
+    finish(&mut session);
+
+    // Active + real ACTOR_ENTITY human: registers in `police_init`, responds
+    // to `GET_PM_*` and `POLICEMANAGER_SETSPEED`, and removes via `POLICEMANAGER_DEL`.
+    let entity_script = b"commandblock 1\ndim_act 1\ndim_flt 4\nfindactor 0,\"guard\"\npolicemanager_on 980001,0\npolicemanager_setspeed 72,108\npolicemanager_add \"guard\"\nget_pm_crashtime 0,0\nget_pm_firetime 0,1\nget_pm_state 0,2,0\nget_pm_humanstate 0,3\ncommandblock 0\ncommandblock 1\npolicemanager_del \"guard\"\ncommandblock 0";
+    let entity_data = [
+        vec![6u8],
+        1u32.to_le_bytes().to_vec(),
+        0u32.to_le_bytes().to_vec(),
+        vec![0u8; 64],
+        vec![0u8],
+        program_record(b"guard_prog", b"")[6..].to_vec(),
+    ]
+    .concat();
+    let input = scene2(
+        &[
+            chunk(0x4000, &object(9, b"guard", &[])),
+            chunk(0xae20, &actor_record(b"guard", 27, &entity_data)),
+            chunk(0xae50, &program_record(b"main", entity_script)),
+        ]
+        .concat(),
+    );
+    let owner = Fixture::new(Some(&world(&[])), Some(&input), None);
+    let mut session = owner.session();
+    load(&mut session, &[]).unwrap();
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+    assert!(session.police_init().active());
+    assert_eq!(session.police_init().record_count(), 1);
+    let guard_id = session
+        .loader()
+        .unwrap()
+        .content
+        .actors
+        .world
+        .source(ActorSource::Primary)[0]
+        .unwrap()
+        .identity();
+    assert!(session.police_init().has_record_for_human(guard_id));
+    assert!((session.police_init().speed_limit() - 20.0).abs() < 1e-4);
+    assert!((session.police_init().speed_limit_arrest() - 30.0).abs() < 1e-4);
+    let floats = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap()
+        .fields
+        .floats
+        .as_deref()
+        .unwrap();
+    assert_eq!(floats, &[0.0, 0.0, 0.0, 0.0]);
+    // Second tick runs `policemanager_del "guard"`.
+    run(&mut session).unwrap();
+    assert_eq!(session.police_init().record_count(), 0);
+    assert!(!session.police_init().has_record_for_human(guard_id));
     finish(&mut session);
 }
 
@@ -537,5 +594,45 @@ fn compareownerwithex_branches_on_live_human_car_ownership() {
         .as_deref()
         .unwrap();
     assert_eq!(floats, &[1.0]);
+    finish(&mut session);
+}
+
+#[test]
+fn freeride_score_hud_timer_interval_and_save_meta_opcodes_update_session() {
+    let fixture = fixture(
+        b"commandblock 1\ndim_flt 4\nfreeride_scoreon 1\nfreeride_scoreset 1000\nfreeride_scoreadd 250\nfreeride_scoreget 0\nsetmissionnameid 5570\ngetlastsavenum 1\nenablemap 1\npm_showsymbol 3\npm_showprogress 1\nlet flt[3] = 0.75\npm_setprogress 3\nweather_preparebuffer 4\ntimeron 0,1,30,15\ntimer_getinterval 2\nlet flt[3] = 45\ntimer_setinterval 3\ncommandblock 0",
+    );
+    let mut session = fixture.session();
+    load(&mut session, &[]).unwrap();
+    session.game_inline.autosave_state.savegame.number = 7;
+    session
+        .indicators
+        .as_mut()
+        .unwrap()
+        .add_flags(crate::indicators::INDF_TIMER);
+    session.indicators.as_mut().unwrap().timer_set_interval(15);
+    session.initialize_owned_global_programs().unwrap();
+    run(&mut session).unwrap();
+
+    assert!(session.game_state().score().is_score_on());
+    assert_eq!(session.game_state().score().get_score(), 1250);
+    assert_eq!(session.game_state().autosave_state().mission_name_id, 5570);
+    assert_eq!(session.game_state().weather_buffer(), 4);
+    let hud = session.indicators.as_ref().unwrap();
+    assert_eq!(hud.bonus_count(), 1250);
+    assert!(hud.map_enabled());
+    assert!(hud.is_shown(crate::indicators::INDF_SYMBOL));
+    assert_eq!(hud.symbol().0, 3);
+    assert!(hud.is_shown(crate::indicators::INDF_PROGRESS));
+    assert!((hud.progress() - 0.75).abs() < 1e-6);
+    assert_eq!(hud.timer_get_interval(), 45);
+    let floats = session.loader().unwrap().content.programs()[0]
+        .runtime()
+        .unwrap()
+        .fields
+        .floats
+        .as_deref()
+        .unwrap();
+    assert_eq!(&floats[..3], &[1250.0, 7.0, 15.0]);
     finish(&mut session);
 }

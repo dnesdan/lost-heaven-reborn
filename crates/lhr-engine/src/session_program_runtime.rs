@@ -64,6 +64,14 @@ pub enum SessionActorProgramError {
 struct NoPedestrians;
 impl crate::traffic_generator::TrafficElementBackend for NoPedestrians {}
 
+/// Adapter forwarding `C_game::ScoreSet`/`ScoreSetOn` updates to the live HUD.
+struct IndicatorsBonusSink<'a>(&'a mut crate::indicators::IndicatorsState);
+impl crate::game_housekeeping::HudBonusBackend for IndicatorsBonusSink<'_> {
+    fn bonus_set_count(&mut self, count: i32) {
+        self.0.bonus_set_count(count);
+    }
+}
+
 impl RuntimeBackend for SessionProgramEffects<'_> {
     fn game_act_state_changed(&mut self) -> Option<&mut bool> {
         Some(self.game.act_state_changed_mut())
@@ -179,13 +187,188 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
             HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
             HudAddFlags(flags) => self.hud()?.add_flags(flags),
-            PoliceManagerAdd => {
-                // AddPerson and DriveCar return at once on an inactive
-                // manager, so the name lookup has nothing to hand over.
-                if self.police.active() {
-                    return Err(
-                        "active police manager: POLICEMANAGER_ADD person registry not wired".into(),
-                    );
+            PoliceManagerAdd { human, car } => {
+                self.police.add_person(human, car);
+                if let Some(car_id) = car {
+                    self.police.drive_car(human, car_id);
+                }
+            }
+            PoliceManagerDel(human) => {
+                self.police.del_person(human);
+            }
+            PoliceManagerSetSpeed {
+                limit_bits,
+                arrest_bits,
+            } => {
+                self.police
+                    .apply_set_speed(f32::from_bits(limit_bits), f32::from_bits(arrest_bits));
+            }
+            GetPoliceHumanStatusBit {
+                human,
+                float_register,
+                mask,
+            } => {
+                if self.police.human_status_for_human(human) & mask != 0 {
+                    if let Some(bank) = fields.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(float_register) {
+                            *slot = 1.0;
+                        }
+                    }
+                }
+            }
+            GetPoliceCrashTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.crash_time_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = time;
+                    }
+                }
+            }
+            GetPoliceFireTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.fire_time_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = time;
+                    }
+                }
+            }
+            GetPoliceHumanState {
+                human,
+                float_register,
+            } => {
+                let state = self.police.status_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = state;
+                    }
+                }
+            }
+            SetMissionNameId(id) => {
+                self.game.autosave_state.mission_name_id = id;
+            }
+            GetActivePlayer(register) => {
+                let player = self.game.get_player();
+                if let Some(bank) = fields.actors.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = player.map_or(
+                            crate::original_program::RuntimeReferenceSlot::Empty,
+                            crate::original_program::RuntimeReferenceSlot::Reference,
+                        );
+                    }
+                }
+            }
+            HudEnableMap(on) => {
+                self.hud()?.map_enable(on);
+            }
+            PmShowSymbol(symbol) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    match symbol {
+                        1..=4 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol(symbol as u32, 1.0);
+                        }
+                        5..=8 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol((symbol - 4) as u32, 0.4);
+                        }
+                        _ => {
+                            hud.remove_flags(crate::indicators::INDF_SYMBOL);
+                        }
+                    }
+                }
+            }
+            PmShowProgress(on) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    if on {
+                        hud.add_flags(crate::indicators::INDF_PROGRESS);
+                    } else {
+                        hud.remove_flags(crate::indicators::INDF_PROGRESS);
+                    }
+                }
+            }
+            PmSetProgress(progress_bits) => {
+                if !self.police.active() {
+                    self.hud()?.set_progress(f32::from_bits(progress_bits));
+                }
+            }
+            WeatherPrepareBuffer(value) => {
+                self.game.set_weather_buffer(value);
+            }
+            FreerideScoreOn(on) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set_on(
+                    self.game.score_mut(),
+                    on,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreSet(value) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    value,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreGet(register) => {
+                let score = self.game.score().get_score() as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = score;
+                    }
+                }
+            }
+            FreerideScoreAdd(delta) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                let next = self.game.score().get_score().wrapping_add(delta);
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    next,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            TimerGetInterval(register) => {
+                let hud = self.hud()?;
+                let value = if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_get_interval() as f32
+                } else {
+                    0.0
+                };
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = value;
+                    }
+                }
+            }
+            TimerSetInterval(interval) => {
+                let hud = self.hud()?;
+                if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_set_interval(interval);
+                }
+            }
+            GetLastSaveNum(register) => {
+                let num = self.game.autosave_state.savegame.number as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = num;
+                    }
                 }
             }
             // Exhaustive storage-only list: adding another gameplay effect

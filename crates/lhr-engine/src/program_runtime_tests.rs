@@ -57,6 +57,27 @@ struct FakeEntityWorld {
     fail_candidate: Option<ActorReferenceId>,
     collision_flags: HashMap<ActorReferenceId, DetectorCollisionFlags>,
     fail_collision_flags: Option<ActorReferenceId>,
+    primary_actors: Vec<Option<ActorReferenceId>>,
+    frame_names: FakeFrameNames,
+}
+#[derive(Default)]
+struct FakeFrameNames {
+    names: HashMap<FrameReferenceId, Vec<u8>>,
+}
+impl crate::frame_lookup::FrameLookupBackend for FakeFrameNames {
+    fn default_c_locale(&self) -> bool {
+        true
+    }
+    fn frame(
+        &self,
+        frame: FrameReferenceId,
+    ) -> Result<crate::frame_lookup::FrameView<'_>, crate::frame_lookup::FrameLookupError> {
+        Ok(crate::frame_lookup::FrameView {
+            name: self.names.get(&frame).map(Vec::as_slice),
+            child: None,
+            next: None,
+        })
+    }
 }
 impl LookupWorldBackend for FakeEntityWorld {
     fn diagnostic_default_c_locale(&self) -> bool {
@@ -75,7 +96,7 @@ impl LookupWorldBackend for FakeEntityWorld {
         Err(LookupError::StaleActor(actor))
     }
     fn primary(&self) -> Result<&[Option<ActorReferenceId>], LookupError> {
-        Err(LookupError::UnsupportedWorldBackend)
+        Ok(&self.primary_actors)
     }
     fn players(&self) -> Result<[Option<ActorReferenceId>; 2], LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
@@ -84,7 +105,7 @@ impl LookupWorldBackend for FakeEntityWorld {
         Err(LookupError::UnsupportedWorldBackend)
     }
     fn frames(&self) -> Result<&dyn crate::frame_lookup::FrameLookupBackend, LookupError> {
-        Err(LookupError::UnsupportedWorldBackend)
+        Ok(&self.frame_names)
     }
     fn scene(&self) -> Result<crate::frame_lookup::SceneRoots, LookupError> {
         Err(LookupError::UnsupportedWorldBackend)
@@ -1965,18 +1986,64 @@ fn commands_without_reconstructed_owners_stop_instead_of_advancing() {
     }
 }
 #[test]
-fn policemanager_add_hands_the_decision_to_the_game_owner() {
+fn policemanager_add_and_del_resolve_human_and_car_back_to_front() {
     let mut memory = Memory::default();
-    let mut p = program(b"policemanager_add \"Paulie\"", &mut memory);
+    let human_a = ActorReferenceId::from_existing(10);
+    let human_b = ActorReferenceId::from_existing(11);
+    let car = ActorReferenceId::from_existing(12);
+    let non_human = ActorReferenceId::from_existing(13);
+    let frame_a = FrameReferenceId::from_existing(110);
+    let frame_b = FrameReferenceId::from_existing(111);
+    let frame_nh = FrameReferenceId::from_existing(113);
+    memory.entity_world.primary_actors = vec![Some(human_a), Some(human_b), Some(non_human)];
+    memory.entity_world.actor_frames.insert(human_a, frame_a);
+    memory.entity_world.actor_frames.insert(human_b, frame_b);
+    memory.entity_world.actor_frames.insert(non_human, frame_nh);
+    memory
+        .entity_world
+        .frame_names
+        .names
+        .insert(frame_a, b"Paulie".to_vec());
+    memory
+        .entity_world
+        .frame_names
+        .names
+        .insert(frame_b, b"paulie".to_vec());
+    memory
+        .entity_world
+        .frame_names
+        .names
+        .insert(frame_nh, b"Paulie".to_vec());
+    memory.entity_world.human_cars.insert(human_a, None);
+    memory.entity_world.human_cars.insert(human_b, Some(car));
+    memory.entity_world.car_speeds.insert(car, 0.0);
+    memory.entity_world.non_humans.insert(non_human);
+    // `car` is a live car (`is_car_usable` returns Some(false) when not in non_cars).
+
+    let mut p = program(
+        b"commandblock 1\npolicemanager_add \"Paulie\"\npolicemanager_del \"PAULIE\"\npolicemanager_add \"Missing\"\ncommandblock 0",
+        &mut memory,
+    );
     let progress = p.init_fresh_runtime(&mut memory).unwrap();
-    assert_eq!((progress.accepted, progress.errors), (1, 0));
-    p.call_owned_process(1, &mut DispatchBudget::new(8).unwrap(), &mut memory)
+    assert_eq!((progress.accepted, progress.errors), (5, 0));
+    p.call_owned_process(1, &mut DispatchBudget::new(16).unwrap(), &mut memory)
         .unwrap();
-    assert_eq!(p.runtime().unwrap().fields.program_counter(), 1);
-    assert!(memory
-        .events
-        .iter()
-        .any(|event| event.0 == RuntimeEffect::PoliceManagerAdd));
+    assert_eq!(p.runtime().unwrap().fields.program_counter(), 5);
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    // Reverse scan skips trailing `non_human` and matches `human_b` (with `car`),
+    // not `human_a`; `"Missing"` emits nothing.
+    assert!(effects.contains(&RuntimeEffect::PoliceManagerAdd {
+        human: 11,
+        car: Some(12),
+    }));
+    assert!(effects.contains(&RuntimeEffect::PoliceManagerDel(11)));
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|e| matches!(e, RuntimeEffect::PoliceManagerAdd { .. }))
+            .count(),
+        1
+    );
 }
 #[test]
 fn unimplemented_mission_flow_refuses_execution_without_advancing() {
@@ -4630,6 +4697,121 @@ fn compareownerwithex_branches_on_equal_unequal_and_empty_car() {
         );
         p.discard_runtime_host().unwrap();
     }
+}
+
+#[test]
+fn police_queries_math_compare_null_score_and_hud_opcodes_execute_faithfully() {
+    let mut memory = Memory::default();
+    let human = ActorReferenceId::from_existing(31);
+    let other = ActorReferenceId::from_existing(32);
+    let frame_a = FrameReferenceId::from_existing(41);
+    let frame_b = FrameReferenceId::from_existing(42);
+    memory.entity_world.human_cars.insert(human, None);
+    memory.entity_world.non_humans.insert(other);
+
+    let source = b"commandblock 1\ndim_flt 8\ndim_act 2\ndim_frm 2\nlet flt[0] = 60\nmath_cos 0\nlet flt[1] = 30\nmath_sin 1\nlet flt[2] = -7.5\nmath_abs 2\nlet flt[3] = 0.5\nmath_acos 3\nlet flt[4] = 0.5\nmath_asin 4\nlet flt[5] = 1.0\nmath_atan 5\nversion_is_germany 6\nversion_is_editor 7\npolicemanager_setspeed 72.0,108.0\nget_pm_state 0,6,3\nget_pm_crashtime 0,6\nget_pm_firetime 0,6\nget_pm_humanstate 0,6\nsetmissionnameid 5001\ngetactiveplayer 1\nenablemap 1\npm_showsymbol 2\npm_showprogress 1\nlet flt[7] = 1.5\npm_setprogress 7\nweather_preparebuffer 3\nfreeride_scoreon 1\nfreeride_scoreset 500\nfreeride_scoreadd 250\nfreeride_scoreget 6\ntimer_getinterval 6\nlet flt[7] = 10\ntimer_setinterval 7\ngetlastsavenum 6\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    let progress = p.init_fresh_runtime(&mut memory).unwrap();
+    assert_eq!(progress.errors, 0);
+    // Run `dim_*` first by stepping once? Easier: pre-populate actor/frame regs after dim_act/dim_frm?
+    // Actually `dim_act 2` allocates fresh Empty slots, so put actor/frame compare in a second test.
+    p.call_owned_process(16, &mut DispatchBudget::new(128).unwrap(), &mut memory)
+        .unwrap();
+    let floats = p.runtime().unwrap().fields.floats.as_deref().unwrap();
+    assert!((floats[0] - 0.5).abs() < 1e-5, "cos(60)={}", floats[0]);
+    assert!((floats[1] - 0.5).abs() < 1e-5, "sin(30)={}", floats[1]);
+    assert!((floats[2] - 7.5).abs() < 1e-5, "abs(-7.5)={}", floats[2]);
+    assert!((floats[3] - 60.0).abs() < 1e-4, "acos(0.5)={}", floats[3]);
+    assert!((floats[4] - 30.0).abs() < 1e-4, "asin(0.5)={}", floats[4]);
+    assert!((floats[5] - 45.0).abs() < 1e-4, "atan(1.0)={}", floats[5]);
+    assert_eq!(floats[6], 0.0);
+
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::PoliceManagerSetSpeed {
+        limit_bits: (72.0f32 / 3.6).to_bits(),
+        arrest_bits: (108.0f32 / 3.6).to_bits(),
+    }));
+    assert!(effects.contains(&RuntimeEffect::SetMissionNameId(5001)));
+    assert!(effects.contains(&RuntimeEffect::GetActivePlayer(1)));
+    assert!(effects.contains(&RuntimeEffect::HudEnableMap(true)));
+    assert!(effects.contains(&RuntimeEffect::PmShowSymbol(2)));
+    assert!(effects.contains(&RuntimeEffect::PmShowProgress(true)));
+    assert!(effects.contains(&RuntimeEffect::PmSetProgress(1.0f32.to_bits())));
+    assert!(effects.contains(&RuntimeEffect::WeatherPrepareBuffer(3)));
+    assert!(effects.contains(&RuntimeEffect::FreerideScoreOn(true)));
+    assert!(effects.contains(&RuntimeEffect::FreerideScoreSet(500)));
+    assert!(effects.contains(&RuntimeEffect::FreerideScoreAdd(250)));
+    assert!(effects.contains(&RuntimeEffect::FreerideScoreGet(6)));
+    assert!(effects.contains(&RuntimeEffect::TimerGetInterval(6)));
+    assert!(effects.contains(&RuntimeEffect::TimerSetInterval(10)));
+    assert!(effects.contains(&RuntimeEffect::GetLastSaveNum(6)));
+    p.discard_runtime_host().unwrap();
+
+    // Test COMPAREACTORS, COMPAREFRAMES, SETNULLACTOR, SETNULLFRAME, and GET_PM_* with live actor slots.
+    let mut memory2 = Memory::default();
+    memory2.entity_world.human_cars.insert(human, None);
+    let source2 = b"commandblock 1\ndim_flt 6\ncompareactors 0,1,0\nsetnullactor 1\ncompareactors 0,1,1\nsetnullactor 0\ncompareactors 0,1,2\ncompareframes 0,1,3\nsetnullframe 1\ncompareframes 0,1,4\ncommandblock 0";
+    let mut p2 = program(source2, &mut memory2);
+    p2.init_fresh_runtime(&mut memory2).unwrap();
+    {
+        let fields = &mut p2.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 2;
+        fields.actors = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(human),
+                RuntimeReferenceSlot::Reference(human),
+            ]
+            .into_boxed_slice(),
+        );
+        fields.frame_count = 2;
+        fields.frames = Some(
+            vec![
+                RuntimeReferenceSlot::Reference(frame_a),
+                RuntimeReferenceSlot::Reference(frame_b),
+            ]
+            .into_boxed_slice(),
+        );
+    }
+    p2.call_owned_process(16, &mut DispatchBudget::new(64).unwrap(), &mut memory2)
+        .unwrap();
+    let f2 = p2.runtime().unwrap().fields.floats.as_deref().unwrap();
+    // Same actor -> 1.0; after setnullactor 1 -> 0.0; after setnullactor 0 (NULL==NULL) -> 1.0.
+    // Different frames -> 0.0; frame_a vs NULL -> 0.0.
+    assert_eq!(&f2[..5], &[1.0, 0.0, 1.0, 0.0, 0.0]);
+    p2.discard_runtime_host().unwrap();
+
+    // Test GET_PM_STATE / GET_PM_CRASHTIME / GET_PM_FIRETIME / GET_PM_HUMANSTATE emit exact effects for a human.
+    let mut memory3 = Memory::default();
+    memory3.entity_world.human_cars.insert(human, None);
+    let source3 = b"commandblock 1\ndim_flt 4\nget_pm_state 0,0,5\nget_pm_crashtime 0,1\nget_pm_firetime 0,2\nget_pm_humanstate 0,3\ncommandblock 0";
+    let mut p3 = program(source3, &mut memory3);
+    p3.init_fresh_runtime(&mut memory3).unwrap();
+    {
+        let fields = &mut p3.runtime.as_mut().unwrap().fields;
+        fields.actor_count = 1;
+        fields.actors = Some(vec![RuntimeReferenceSlot::Reference(human)].into_boxed_slice());
+    }
+    p3.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory3)
+        .unwrap();
+    let e3: Vec<RuntimeEffect> = memory3.events.iter().map(|e| e.0).collect();
+    assert!(e3.contains(&RuntimeEffect::GetPoliceHumanStatusBit {
+        human: 31,
+        float_register: 0,
+        mask: 1 << 5,
+    }));
+    assert!(e3.contains(&RuntimeEffect::GetPoliceCrashTime {
+        human: 31,
+        float_register: 1,
+    }));
+    assert!(e3.contains(&RuntimeEffect::GetPoliceFireTime {
+        human: 31,
+        float_register: 2,
+    }));
+    assert!(e3.contains(&RuntimeEffect::GetPoliceHumanState {
+        human: 31,
+        float_register: 3,
+    }));
+    p3.discard_runtime_host().unwrap();
 }
 
 #[path = "program_flow_register_guards_tests.rs"]

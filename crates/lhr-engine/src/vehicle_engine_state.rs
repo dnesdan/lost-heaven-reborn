@@ -321,12 +321,12 @@ pub fn vehicle_get_head_pos<B: VehicleInitBackend>(
     ])
 }
 
-/// RVA 0xcd590, VA 0x4cd590 (`C_Vehicle::GetRotations`, mafia-re fe7e746
-/// game/vehicles/C_Vehicle.cpp:170-177 FUNCTION: GAME 0x4cd590; contract
-/// game/vehicles/C_Vehicle.h:222-223): the engine's revolutions a minute,
-/// 0.0 while it is off. Reads the `engine_on` byte at vehicle+0xc2c and the
-/// `rotations` float at vehicle+0x548; when on, returns `rotations * 60.0`.
-/// A NaN `rotations` propagates through the product like the original multiply.
+/// RVA 0xcd590, VA 0x4cd590 (`C_Vehicle::GetRotations`, mafia-re `c894500`
+/// `game/vehicles/C_Vehicle.cpp:4700-4706`; declaration
+/// `game/vehicles/C_Vehicle.h:222-223`): the engine's revolutions per minute,
+/// `0.0` while off. Reads `engine_on` at `vehicle + 0xc2c` and `rotations` at
+/// `vehicle + 0x548`; when on, returns `rotations * 60.0`. A NaN `rotations`
+/// propagates through the product like the original multiply.
 pub fn vehicle_get_rotations<B: VehicleInitBackend>(
     backend: &mut B,
     vehicle: u32,
@@ -479,28 +479,48 @@ pub fn car_get_color<B: VehicleInitBackend>(
     backend.read_word(vehicle + layout::COLOR)
 }
 
-/// RVA 0x1c790, VA 0x41c790 (`C_car::GetUSindex`, mafia-re fe7e746
-/// game/vehicles/C_car.cpp:704-708 STUB: GAME 0x41c790; declaration
-/// game/vehicles/C_car.h:168-169): the seat of the car's using object, -1 for
-/// one of no seat. The using-object-to-seat mapping owner is missing here, so
-/// this is an explicit unsupported boundary; no `-1` default is invented.
+/// Original entry VA for `C_car::GetUSindex` (GAME RVA `0x1c790`).
 pub const CAR_GET_USINDEX_ENTRY: u32 = 0x41c790;
+/// Native `C_car::S_INPOINT` stride in bytes (mafia-re `c894500`
+/// `game/vehicles/C_car.h:476`).
+pub const CAR_SEAT_STRIDE: u32 = 0xa0;
+/// Offset of `S_INPOINT::using_object` within a seat record (`C_car.h:486`).
+pub const CAR_SEAT_USING_OBJECT_OFFSET: u32 = 0x14;
+/// Offset of `S_INPOINT::using_object_2` within a seat record (`C_car.h:487`).
+pub const CAR_SEAT_USING_OBJECT_2_OFFSET: u32 = 0x4c;
 
-/// Host failure for the `C_car::GetUSindex` boundary: the original seat mapping
-/// is unavailable, distinct from a found seat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CarUsindexStubError {
-    /// The original mapping owner is missing.
-    Unsupported {
-        /// Original entry VA, [`CAR_GET_USINDEX_ENTRY`].
-        entry: u32,
-    },
+/// Using-object identities belonging to one `C_car::S_INPOINT` seat record
+/// (`using_object` at `+0x14` and `using_object_2` at `+0x4c`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CarSeatUsingObjects {
+    pub using_object: u32,
+    pub using_object_2: u32,
 }
 
-pub fn car_get_usindex_unsupported(_object: u32) -> Result<i32, CarUsindexStubError> {
-    Err(CarUsindexStubError::Unsupported {
-        entry: CAR_GET_USINDEX_ENTRY,
-    })
+impl CarSeatUsingObjects {
+    /// Derives the two using-object addresses for a seat record at `seat_base`.
+    pub const fn from_seat_address(seat_base: u32) -> Self {
+        Self {
+            using_object: seat_base.wrapping_add(CAR_SEAT_USING_OBJECT_OFFSET),
+            using_object_2: seat_base.wrapping_add(CAR_SEAT_USING_OBJECT_2_OFFSET),
+        }
+    }
+}
+
+/// RVA 0x1c790, VA 0x41c790 (`C_car::GetUSindex`, mafia-re `c894500`
+/// `game/vehicles/C_car.cpp:341-351`; declaration `game/vehicles/C_car.h:540`):
+/// scans `v_seats` back-to-front (`while (i) { i--; ... }`) and returns the
+/// seat index whose `using_object` (`+0x14`) or `using_object_2` (`+0x4c`)
+/// matches `object`, or `-1` when no seat owns `object`.
+pub fn car_get_usindex(seats: &[CarSeatUsingObjects], object: u32) -> i32 {
+    let mut i = seats.len();
+    while i > 0 {
+        i -= 1;
+        if object == seats[i].using_object || object == seats[i].using_object_2 {
+            return i as i32;
+        }
+    }
+    -1
 }
 
 // PC storage mapping stays local to this view. Accessors deliberately read on
@@ -805,14 +825,30 @@ mod latch_tests {
     }
 
     #[test]
-    fn rva_1c790_get_usindex_reports_unsupported() {
-        // C_car::GetUSindex GAME RVA 0x1c790 (VA 0x41c790): the seat mapping
-        // owner is missing, so the boundary reports unsupported.
+    fn rva_1c790_get_usindex_scans_seats_back_to_front() {
+        // C_car::GetUSindex GAME RVA 0x1c790 (VA 0x41c790): scans v_seats
+        // back-to-front matching either using_object (+0x14) or using_object_2
+        // (+0x4c), returning -1 when absent.
         assert_eq!(CAR_GET_USINDEX_ENTRY, 0x41c790);
-        assert_eq!(
-            car_get_usindex_unsupported(0x1000),
-            Err(CarUsindexStubError::Unsupported { entry: 0x41c790 })
-        );
+        assert_eq!(car_get_usindex(&[], 0x1014), -1);
+
+        let seat0 = CarSeatUsingObjects::from_seat_address(0x2000);
+        let seat1 = CarSeatUsingObjects::from_seat_address(0x2000 + CAR_SEAT_STRIDE);
+        let seat2 = CarSeatUsingObjects::from_seat_address(0x2000 + 2 * CAR_SEAT_STRIDE);
+        let seats = [seat0, seat1, seat2];
+
+        assert_eq!(car_get_usindex(&seats, seat0.using_object), 0);
+        assert_eq!(car_get_usindex(&seats, seat0.using_object_2), 0);
+        assert_eq!(car_get_usindex(&seats, seat1.using_object), 1);
+        assert_eq!(car_get_usindex(&seats, seat1.using_object_2), 1);
+        assert_eq!(car_get_usindex(&seats, seat2.using_object), 2);
+        assert_eq!(car_get_usindex(&seats, seat2.using_object_2), 2);
+        assert_eq!(car_get_usindex(&seats, 0x2000), -1);
+        assert_eq!(car_get_usindex(&seats, 0), -1);
+
+        // Back-to-front scan returns the highest index on duplicate entries.
+        let dup = [seat0, seat0];
+        assert_eq!(car_get_usindex(&dup, seat0.using_object_2), 1);
     }
 
     #[test]

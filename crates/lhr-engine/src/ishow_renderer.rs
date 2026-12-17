@@ -169,6 +169,10 @@ mod tests {
 /// Tick restarts the stream at its end while set.
 pub const ISHOWF_LOOP: u32 = 0x1;
 
+/// Playing event value returned by `IShow::GetEvent()` (mafia-re
+/// `ls3df/IGraph/IGraph.h:400`).
+pub const ISHOW_EVENT_PLAYING: i32 = 0;
+
 /// File-not-found word (mafia-re ls3df/ls3df.h:22): OpenIShow retries an .ogg
 /// miss as .mp3 only on exactly this code.
 pub const I3DERR_NOFILE: i32 = 0x8000_0001u32 as i32;
@@ -1176,53 +1180,69 @@ pub fn cgame_ishow_fade(
     })
 }
 
-/// GAME 0x5b6660. `C_game::IShowFadeDownAll` (mafia-re
-/// game/mission/game.cpp:3582-3586): native body is an empty StubLog stub,
-/// so this iteration over the fades returns explicit Unsupported; both the
-/// walk and the fade device owner stay deferred.
+/// GAME 0x5b6660 (RVA 0x1b6660). `C_game::IShowFadeDownAll` (mafia-re
+/// `c894500` `game/mission/game.cpp:6135-6149`): walks `shows` back-to-front,
+/// polls `GetEvent()` twice per entry (matching the original double poll), and
+/// for each `ISHOW_EVENT_PLAYING` stream either stops it immediately when
+/// `music_volume < 0.1` or fades it from its stored `volume` to `0.0` over
+/// `time_ms`.
 pub fn cgame_ishow_fade_down_all(
-    _list: &CGameVideolist,
-    _time_ms: i32,
-) -> Result<(), CGameIshowStubError> {
-    Err(CGameIshowStubError::Unsupported {
-        entry: ISHOW_FADE_DOWN_ALL_ENTRY,
-    })
+    list: &CGameVideolist,
+    backend: &mut impl CGameVideolistBackend,
+    time_ms: i32,
+    music_volume: f32,
+) {
+    for i in (0..list.shows.len()).rev() {
+        let show = list.shows[i].show;
+        let id = list.shows[i].id;
+        let volume = list.shows[i].volume;
+        let _ = backend.ishow_event(show);
+        if backend.ishow_event(show) == ISHOW_EVENT_PLAYING {
+            if music_volume < 0.1 {
+                backend.ishow_stop(show);
+            } else {
+                backend.ishow_fade(id, volume, 0.0, time_ms);
+            }
+        }
+    }
 }
 
-/// GAME 0x5ae1d0. `C_game::SetFilmMusic` (mafia-re game/mission/game.cpp:
-/// 3037-3041): native body is an empty StubLog stub, so this film-music
-/// register returns explicit Unsupported; the stream device op stays
-/// deferred.
-pub fn cgame_set_film_music(
-    _list: &CGameVideolist,
-    _music: i32,
-) -> Result<(), CGameIshowStubError> {
-    Err(CGameIshowStubError::Unsupported {
-        entry: SET_FILM_MUSIC_ENTRY,
-    })
+/// GAME 0x5ae1d0 (RVA 0x1ae1d0). `C_game::SetFilmMusic` (mafia-re `c894500`
+/// `game/mission/game.cpp:3910-3919`): scans `film_music_streams` back-to-front
+/// and appends `music` only if not already present.
+pub fn cgame_set_film_music(list: &mut CGameVideolist, music: i32) {
+    let token = music as u32;
+    for i in (0..list.film_music_streams.len()).rev() {
+        if list.film_music_streams[i] == token {
+            return;
+        }
+    }
+    list.film_music_streams.push(token);
 }
 
-/// GAME 0x5ae390. `C_game::GetFilmMusic` (mafia-re game/mission/game.cpp:
-/// 3043-3048): native stub body only logs and returns the -1 placeholder, so
-/// this film-music read returns explicit Unsupported instead of replaying
-/// the placeholder; the stream register stays deferred.
-pub fn cgame_get_film_music(
-    _list: &CGameVideolist,
-    _index: i32,
-) -> Result<i32, CGameIshowStubError> {
-    Err(CGameIshowStubError::Unsupported {
-        entry: GET_FILM_MUSIC_ENTRY,
-    })
+/// GAME 0x5ae390 (RVA 0x1ae390). `C_game::GetFilmMusic` (mafia-re `c894500`
+/// `game/mission/game.cpp:3922-3928`): returns `film_music_streams[index]`
+/// when `0 <= index < film_music_streams.len()`, otherwise `-1`.
+pub fn cgame_get_film_music(list: &CGameVideolist, index: i32) -> i32 {
+    if index >= 0 && (index as usize) < list.film_music_streams.len() {
+        list.film_music_streams[index as usize] as i32
+    } else {
+        -1
+    }
 }
 
-/// GAME 0x5ae3d0. `C_game::StreamDestroyAll` (mafia-re
-/// game/mission/game.cpp:3050-3054): native body is an empty StubLog stub,
-/// so this stream teardown returns explicit Unsupported; the film-music
-/// stream tokens are kept and the device teardown stays deferred.
-pub fn cgame_stream_destroy_all(_list: &CGameVideolist) -> Result<(), CGameIshowStubError> {
-    Err(CGameIshowStubError::Unsupported {
-        entry: STREAM_DESTROY_ALL_ENTRY,
-    })
+/// GAME 0x5ae3d0 (RVA 0x1ae3d0). `C_game::StreamDestroyAll` (mafia-re
+/// `c894500` `game/mission/game.cpp:3931-3937`): destroys each film-music
+/// stream back-to-front via `DestroyIShow` and clears `film_music_streams`.
+pub fn cgame_stream_destroy_all(
+    list: &mut CGameVideolist,
+    backend: &mut impl CGameVideolistBackend,
+) {
+    for i in (0..list.film_music_streams.len()).rev() {
+        let id = list.film_music_streams[i] as i32;
+        destroy_entry(list, backend, id);
+    }
+    list.film_music_streams.clear();
 }
 
 #[cfg(test)]
@@ -1273,51 +1293,176 @@ mod cgame_ishow_stub_tests {
         assert_eq!(list, before);
     }
 
-    #[test]
-    fn stub_0x5b6660_ishow_fade_down_all_is_unsupported_and_keeps_fades() {
-        let list = stubbed_list();
-        let before = list.clone();
-        assert_eq!(
-            cgame_ishow_fade_down_all(&list, 5000),
-            Err(CGameIshowStubError::Unsupported { entry: 0x5b6660 })
-        );
-        assert!(cgame_ishow_fade_down_all(&list, 5000).is_err());
-        assert_eq!(list, before);
+    struct TestBackend {
+        event_calls: Vec<u32>,
+        event_queue: Vec<i32>,
+        stops: Vec<u32>,
+        fades: Vec<(i32, f32, f32, i32)>,
+        destroyed: Vec<(i32, u32)>,
+    }
+
+    impl TestBackend {
+        fn new() -> Self {
+            Self {
+                event_calls: Vec::new(),
+                event_queue: Vec::new(),
+                stops: Vec::new(),
+                fades: Vec::new(),
+                destroyed: Vec::new(),
+            }
+        }
+    }
+
+    impl CGameVideolistBackend for TestBackend {
+        fn create_ishow(&mut self) -> Option<u32> {
+            None
+        }
+        fn open_ishow(&mut self, _show: u32, _path: &[u8]) -> i32 {
+            0
+        }
+        fn set_ishow_volume(&mut self, _show: u32, _volume: f32) {}
+        fn ishow_event(&mut self, show: u32) -> i32 {
+            self.event_calls.push(show);
+            if self.event_queue.is_empty() {
+                1
+            } else {
+                self.event_queue.remove(0)
+            }
+        }
+        fn ishow_get_volume(&mut self, _show: u32) -> f32 {
+            0.0
+        }
+        fn ishow_play(&mut self, _show: u32) {}
+        fn ishow_stop(&mut self, show: u32) {
+            self.stops.push(show);
+        }
+        fn destroy_ishow_device(&mut self, id: i32, show: u32) {
+            self.destroyed.push((id, show));
+        }
+        fn ishow_fade(&mut self, id: i32, from: f32, to: f32, time_ms: i32) {
+            self.fades.push((id, from, to, time_ms));
+        }
+        fn active_camera_pos(&mut self) -> Option<[f32; 3]> {
+            None
+        }
+        fn area_contains_point(&mut self, _area: u32, _pos: [f32; 3]) -> bool {
+            false
+        }
+        fn area_name(&mut self, _area: u32) -> Option<Vec<u8>> {
+            None
+        }
+        fn enum_frames(&mut self, _visit: &mut dyn FnMut(u32, bool, &[u8])) {}
     }
 
     #[test]
-    fn stub_0x5ae1d0_set_film_music_is_unsupported_and_keeps_streams() {
-        let list = stubbed_list();
-        let before = list.clone();
-        assert_eq!(
-            cgame_set_film_music(&list, 2),
-            Err(CGameIshowStubError::Unsupported { entry: 0x5ae1d0 })
-        );
-        assert!(cgame_set_film_music(&list, 2).is_err());
-        assert_eq!(list, before);
+    fn rva_1b6660_ishow_fade_down_all_stops_low_volume_and_fades_playing_back_to_front() {
+        let mut list = CGameVideolist::fresh();
+        list.shows.push(CGameIshowEntry {
+            show: 11,
+            id: 1,
+            flags: 0,
+            name: None,
+            volume: 0.4,
+        });
+        list.shows.push(CGameIshowEntry {
+            show: 22,
+            id: 2,
+            flags: 0,
+            name: None,
+            volume: 0.7,
+        });
+        list.shows.push(CGameIshowEntry {
+            show: 33,
+            id: 3,
+            flags: 0,
+            name: None,
+            volume: 0.9,
+        });
+
+        // Walks back-to-front (33, 22, 11), calling GetEvent twice per entry:
+        // show 33 playing (second poll == 0), show 22 idle (second poll == 1),
+        // show 11 playing (second poll == 0).
+        let mut backend = TestBackend::new();
+        backend.event_queue = vec![9, ISHOW_EVENT_PLAYING, 0, 1, 5, ISHOW_EVENT_PLAYING];
+        cgame_ishow_fade_down_all(&list, &mut backend, 2500, 0.5);
+        assert_eq!(backend.event_calls, vec![33, 33, 22, 22, 11, 11]);
+        assert!(backend.stops.is_empty());
+        assert_eq!(backend.fades.len(), 2);
+        assert_eq!(backend.fades[0].0, 3);
+        assert_eq!(backend.fades[0].1.to_bits(), 0.9f32.to_bits());
+        assert_eq!(backend.fades[0].2.to_bits(), 0.0f32.to_bits());
+        assert_eq!(backend.fades[0].3, 2500);
+        assert_eq!(backend.fades[1].0, 1);
+        assert_eq!(backend.fades[1].1.to_bits(), 0.4f32.to_bits());
+        assert_eq!(backend.fades[1].2.to_bits(), 0.0f32.to_bits());
+        assert_eq!(backend.fades[1].3, 2500);
+
+        // music_volume < 0.1 stops playing streams immediately instead of fading.
+        let mut low_vol_backend = TestBackend::new();
+        low_vol_backend.event_queue = vec![0, ISHOW_EVENT_PLAYING, 0, 1, 0, ISHOW_EVENT_PLAYING];
+        cgame_ishow_fade_down_all(&list, &mut low_vol_backend, 2500, 0.05);
+        assert_eq!(low_vol_backend.stops, vec![33, 11]);
+        assert!(low_vol_backend.fades.is_empty());
     }
 
     #[test]
-    fn stub_0x5ae390_get_film_music_is_unsupported_not_placeholder() {
-        let list = stubbed_list();
-        let before = list.clone();
-        assert_eq!(
-            cgame_get_film_music(&list, 0),
-            Err(CGameIshowStubError::Unsupported { entry: 0x5ae390 })
-        );
-        assert!(cgame_get_film_music(&list, 0).is_err());
-        assert_eq!(list, before);
+    fn rva_1ae1d0_set_film_music_deduplicates_and_appends() {
+        let mut list = CGameVideolist::fresh();
+        cgame_set_film_music(&mut list, 7);
+        cgame_set_film_music(&mut list, 12);
+        cgame_set_film_music(&mut list, 7);
+        cgame_set_film_music(&mut list, 12);
+        cgame_set_film_music(&mut list, 3);
+        assert_eq!(list.film_music_streams, vec![7, 12, 3]);
     }
 
     #[test]
-    fn stub_0x5ae3d0_stream_destroy_all_is_unsupported_and_keeps_streams() {
-        let list = stubbed_list();
-        let before = list.clone();
-        assert_eq!(
-            cgame_stream_destroy_all(&list),
-            Err(CGameIshowStubError::Unsupported { entry: 0x5ae3d0 })
-        );
-        assert!(cgame_stream_destroy_all(&list).is_err());
-        assert_eq!(list, before);
+    fn rva_1ae390_get_film_music_bounds_checked_returns_minus_one_out_of_range() {
+        let mut list = CGameVideolist::fresh();
+        assert_eq!(cgame_get_film_music(&list, 0), -1);
+        assert_eq!(cgame_get_film_music(&list, -1), -1);
+        cgame_set_film_music(&mut list, 42);
+        cgame_set_film_music(&mut list, 99);
+        assert_eq!(cgame_get_film_music(&list, 0), 42);
+        assert_eq!(cgame_get_film_music(&list, 1), 99);
+        assert_eq!(cgame_get_film_music(&list, 2), -1);
+        assert_eq!(cgame_get_film_music(&list, -5), -1);
+    }
+
+    #[test]
+    fn rva_1ae3d0_stream_destroy_all_destroys_back_to_front_and_clears() {
+        let mut list = CGameVideolist::fresh();
+        list.shows.push(CGameIshowEntry {
+            show: 100,
+            id: 5,
+            flags: 0,
+            name: None,
+            volume: 1.0,
+        });
+        list.shows.push(CGameIshowEntry {
+            show: 200,
+            id: 8,
+            flags: 0,
+            name: None,
+            volume: 1.0,
+        });
+        list.shows.push(CGameIshowEntry {
+            show: 300,
+            id: 11,
+            flags: 0,
+            name: None,
+            volume: 1.0,
+        });
+        cgame_set_film_music(&mut list, 5);
+        cgame_set_film_music(&mut list, 999); // absent id is a no-op
+        cgame_set_film_music(&mut list, 11);
+
+        let mut backend = TestBackend::new();
+        cgame_stream_destroy_all(&mut list, &mut backend);
+        assert_eq!(backend.destroyed, vec![(11, 300), (5, 100)]);
+        assert!(list.film_music_streams.is_empty());
+        // Non-film show 8 stays intact.
+        assert_eq!(list.shows.len(), 1);
+        assert_eq!(list.shows[0].id, 8);
     }
 }

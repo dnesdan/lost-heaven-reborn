@@ -11,10 +11,10 @@
 use crate::frame_sound::SoundKey;
 use crate::frame_transform::FrameKey;
 use crate::human_actor::{
-    EmptyHumanCollection, HumanSeed, HumanState, HUMAN_SEAT_NONE, WEAPON_KIND_FISTS,
-    WEAPON_KIND_THROWN,
+    EmptyHumanCollection, FireActionTable, HumanSeed, HumanState, HUMAN_SEAT_NONE, ITEMF_SCOPE,
+    WEAPON_KIND_FISTS, WEAPON_KIND_THROWN,
 };
-use crate::indicators::{INDF_AMMO, INDF_CROSSHAIR};
+use crate::indicators::{INDF_AMMO, INDF_CAR_DAMAGE, INDF_CROSSHAIR};
 use crate::script_scheduler::FrameReferenceId;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +30,15 @@ pub const PLAYER_SAVEGAME_BYTES: usize = 0x22;
 /// Aim hold written by ShootDeAimed (mafia-re fe7e746
 /// game/actors/C_player.cpp:1517-1530).
 pub const SHOOT_AIM_TIME: i32 = 3000;
+/// HUD car-damage display duration written by `C_player::SetCarDamage`
+/// (GAME `0x595c30`, mafia-re `c894500` `game/actors/C_player.cpp:1728`).
+pub const CAR_DAMAGE_TIME: i32 = 3000;
+/// Camera FOV written by `C_player::SetSniperMode(true)`
+/// (GAME `0x595440`, mafia-re `c894500` `game/actors/C_player.cpp:1615`).
+pub const SNIPER_CAMERA_FOV: f32 = 0.12;
+/// Hand child-frame names scaled in order by `C_player::SetBoxer`
+/// (GAME `0x596090`, mafia-re `c894500` `game/actors/C_player.cpp:1900-1911`).
+pub const BOXER_HAND_NAMES: [&[u8]; 2] = [b"r_hand", b"l_hand"];
 /// Console text id base added to the item id by ShowWeaponName (mafia-re
 /// fe7e746 game/actors/C_player.cpp:1749-1762).
 pub const WEAPON_TEXT_BASE: u32 = 0xce4;
@@ -120,6 +129,14 @@ pub struct IndicatorAimedContext {
     pub using_car_is_car: bool,
 }
 
+/// Host callbacks for `C_player::SetBoxer` (GAME `0x596090`, mafia-re
+/// `c894500` `game/actors/C_player.cpp:1890-1912`).
+pub trait BoxerHandFrameHost {
+    fn find_child_frame(&mut self, name: &[u8]) -> Option<FrameKey>;
+    fn set_scale(&mut self, frame: FrameKey, scale: [f32; 3]);
+    fn update(&mut self, frame: FrameKey);
+}
+
 /// Renderer, camera, and frame effects requested when
 /// `C_player::SetSniperMode(false)` (GAME `0x595440`, mafia-re `c894500`
 /// `game/actors/C_player.cpp:1593-1606`) exits sniper mode.
@@ -128,6 +145,31 @@ pub struct SniperModeOffEffects {
     pub restore_w_buffer: bool,
     pub disable_camera_sniper_mode: bool,
     pub frame_visible: Option<bool>,
+}
+
+/// Staged inputs for full `C_player::SetSniperMode(bool)` (GAME `0x595440`,
+/// mafia-re `c894500` `game/actors/C_player.cpp:1592-1626`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SniperModeContext {
+    pub camera_is_sniper: bool,
+    pub has_frame: bool,
+    pub camera_is_inside_view: bool,
+    pub in_car: bool,
+    pub weapon_flags: u32,
+}
+
+/// Renderer, camera, frame, and aim effects emitted by
+/// `C_player::SetSniperMode(bool)` (GAME `0x595440`, mafia-re `c894500`
+/// `game/actors/C_player.cpp:1592-1626`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SniperModeEffects {
+    pub w_buffer: bool,
+    pub camera_sniper_mode: bool,
+    pub sniper_fov: Option<f32>,
+    pub frame_visible: Option<bool>,
+    pub entered_aimed: bool,
+    pub fire_action: Option<FireActionTable>,
+    pub fire_step: Option<i32>,
 }
 
 /// Default `C_player::use_timer` reset interval from `C_player::GameInit`
@@ -220,35 +262,102 @@ impl PlayerState {
         self.fade_alpha = 1.0;
         self.fade_target = 1.0;
     }
-    /// GAME 0x595440 (RVA 0x195440) C_player::SetSniperMode EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_player.h:51,
-    /// game/actors/C_player.cpp:40-43: body not reconstructed, STUB): the
-    /// sniper-mode latch and its camera/aim owners do not exist here, so no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while those owners stay DEFERRED.
-    pub fn set_sniper_mode_unsupported(_on: bool) {}
-    /// GAME 0x595e10 (RVA 0x195e10) C_player::SetAlpha EXPLICIT UNSUPPORTED
-    /// STUB (mafia-re 113b5b6 game/actors/C_player.h:55,
-    /// game/actors/C_player.cpp:45-49: body not reconstructed, STUB): the
-    /// frame alpha effect belongs to the frame owner, which does not exist
-    /// here, so the staged fade words above are left untouched and no owner
-    /// is filed; the stub exists only to pin the address while that owner
-    /// stays DEFERRED.
-    pub fn set_alpha_unsupported(_alpha: f32) {}
-    /// GAME 0x5952f0 (RVA 0x1952f0) C_player::IndicatorSetAimed EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_player.h:58,
-    /// game/actors/C_player.cpp:33-37: body not reconstructed, STUB): the HUD
-    /// indicator owner does not exist here, so no state is touched and no
-    /// owner is filed; the stub exists only to pin the address while that
-    /// owner stays DEFERRED.
-    pub fn indicator_set_aimed_unsupported() {}
-    /// GAME 0x595c30 (RVA 0x195c30) C_player::SetCarDamage EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_player.h:62,
-    /// game/actors/C_player.cpp:157-161: body not reconstructed, STUB): the
-    /// car argument plus the card-damage HUD/model owners do not exist here,
-    /// so no state is touched and no owner is filed; the stub exists only to
-    /// pin the address while those owners stay DEFERRED.
-    pub fn set_car_damage_unsupported() {}
+    /// GAME 0x595440 (RVA 0x195440) `C_player::SetSniperMode` (mafia-re
+    /// `c894500` `game/actors/C_player.cpp:1592-1626`): toggles sniper mode on
+    /// or off. Turning off requires the camera to be in `CAMERA_CP_SNIPER`,
+    /// restores the w-buffer, clears `human.sniper_mode`, leaves camera sniper
+    /// mode, and updates frame visibility (`!inside_view`). Turning on
+    /// requires a non-sniper camera, player on foot (`!in_car`), and a scoped
+    /// right-hand weapon (`weapon_flags & ITEMF_SCOPE != 0`); sets
+    /// `RS_WBUFFER`, sets `human.sniper_mode`, sets camera sniper mode and FOV
+    /// `0.12`, updates frame visibility, and enters aimed state
+    /// (`_fire_action_aimed_`, `fire_step = 0`) when not already aimed.
+    pub fn set_sniper_mode(
+        on: bool,
+        human: &mut HumanState,
+        ctx: SniperModeContext,
+    ) -> Option<SniperModeEffects> {
+        if !on {
+            let off = Self::set_sniper_mode_off(
+                human,
+                ctx.camera_is_sniper,
+                ctx.has_frame,
+                ctx.camera_is_inside_view,
+            )?;
+            return Some(SniperModeEffects {
+                w_buffer: off.restore_w_buffer,
+                camera_sniper_mode: !off.disable_camera_sniper_mode,
+                sniper_fov: None,
+                frame_visible: off.frame_visible,
+                entered_aimed: false,
+                fire_action: None,
+                fire_step: None,
+            });
+        }
+        if ctx.camera_is_sniper || ctx.in_car || (ctx.weapon_flags & ITEMF_SCOPE) == 0 {
+            return None;
+        }
+        human.set_sniper_mode(true);
+        let entered_aimed = !human.aimed();
+        if entered_aimed {
+            human.apply_do_aimed(true);
+        }
+        Some(SniperModeEffects {
+            w_buffer: true,
+            camera_sniper_mode: true,
+            sniper_fov: Some(SNIPER_CAMERA_FOV),
+            frame_visible: ctx.has_frame.then_some(!ctx.camera_is_inside_view),
+            entered_aimed,
+            fire_action: entered_aimed.then_some(FireActionTable::Aimed),
+            fire_step: entered_aimed.then_some(0),
+        })
+    }
+
+    /// GAME 0x595e10 (RVA 0x195e10) `C_player::SetAlpha` (mafia-re `c894500`
+    /// `game/actors/C_player.cpp:1804-1811`): applies `alpha` via
+    /// `SetTransparency(alpha)` to `runtime.alpha_base` (if present) and then
+    /// to each entry in `runtime.alpha_objects` from back to front
+    /// (`for (int i = alpha_objects.size(); i--;)`).
+    pub fn set_alpha(&self, alpha: f32, mut set_transparency: impl FnMut(FrameKey, f32)) {
+        if let Some(base) = self.runtime.alpha_base {
+            set_transparency(base, alpha);
+        }
+        for &object in self.runtime.alpha_objects.iter().rev() {
+            set_transparency(object, alpha);
+        }
+    }
+
+    /// GAME 0x595c30 (RVA 0x195c30) `C_player::SetCarDamage` (mafia-re
+    /// `c894500` `game/actors/C_player.cpp:1722-1731`): when `car` is non-null
+    /// (`Some(id)` with `id != 0`) and `show_damage` (`car->IsShowDamage()`)
+    /// is true, latches `damage_car`, sets `car_damage_time = 3000`, and adds
+    /// `INDF_CAR_DAMAGE` to `indicator_flags`. Returns `true` when latched.
+    pub fn set_car_damage(
+        &mut self,
+        car: Option<u32>,
+        show_damage: bool,
+        indicator_flags: &mut u32,
+    ) -> bool {
+        if let Some(car_id) = car {
+            if car_id != 0 && show_damage {
+                self.damage_car = Some(car_id);
+                self.car_damage_time = CAR_DAMAGE_TIME;
+                *indicator_flags |= INDF_CAR_DAMAGE;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Watched car id staged by [`Self::set_car_damage`], if any.
+    pub fn damage_car(&self) -> Option<u32> {
+        self.damage_car
+    }
+
+    /// Remaining HUD car-damage time in ms staged by [`Self::set_car_damage`].
+    pub fn car_damage_time(&self) -> i32 {
+        self.car_damage_time
+    }
     /// Player alpha staged by FadeReset (1.0 fully visible).
     pub fn fade_alpha(&self) -> f32 {
         self.fade_alpha
@@ -366,12 +475,23 @@ impl PlayerState {
             None
         }
     }
-    /// GAME 0x596090 (RVA 0x196090) C_player::SetBoxer EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re fe7e746 game/actors/C_player.cpp:1824-1843):
-    /// scales the r_hand/l_hand frames; the frame owner with
-    /// FindChildFrame/SetScale/Update does not exist here, so no state is
-    /// touched and no owner is filed.
-    pub fn set_boxer_unsupported(_on: bool) {}
+    /// GAME 0x596090 (RVA 0x196090) `C_player::SetBoxer` (mafia-re `c894500`
+    /// `game/actors/C_player.cpp:1890-1912`): looks up child frames `"r_hand"`
+    /// then `"l_hand"` (`ENUMF_ALL`), sets their scale to `(2.0, 2.0, 2.0)`
+    /// when `on` is true or `(1.0, 1.0, 1.0)` when `on` is false, and calls
+    /// `Update()` on each found frame. Returns the count of scaled hand frames.
+    pub fn set_boxer(on: bool, host: &mut impl BoxerHandFrameHost) -> usize {
+        let scale = if on { [2.0, 2.0, 2.0] } else { [1.0, 1.0, 1.0] };
+        let mut updated = 0usize;
+        for name in BOXER_HAND_NAMES {
+            if let Some(frm) = host.find_child_frame(name) {
+                host.set_scale(frm, scale);
+                host.update(frm);
+                updated += 1;
+            }
+        }
+        updated
+    }
     /// GAME 0x595e70 (RVA 0x195e70) C_player::ShowWeaponName (mafia-re
     /// fe7e746 game/actors/C_player.cpp:1749-1762): reports the console
     /// text id once per weapon. `None` means no console update (same
@@ -628,39 +748,175 @@ mod lock_tests {
         assert_eq!((player.fade_alpha(), player.fade_target()), (1.0, 1.0));
     }
     #[test]
-    // GAME 0x595440 (RVA 0x195440) C_player::SetSniperMode (mafia-re 113b5b6
-    // game/actors/C_player.cpp:40-43): body not reconstructed (STUB);
-    // invoking it touches no staged words.
-    fn sniper_mode_rva_195440_stub_runs_without_state() {
-        PlayerState::set_sniper_mode_unsupported(true);
-        PlayerState::set_sniper_mode_unsupported(false);
+    // GAME 0x595440 (RVA 0x195440) C_player::SetSniperMode (mafia-re c894500
+    // game/actors/C_player.cpp:1592-1626): full on/off transitions, scope &
+    // on-foot guards, FOV 0.12, w-buffer, frame visibility, and auto-aim.
+    fn sniper_mode_rva_195440_gates_on_scope_foot_and_camera() {
+        let mut human = HumanState::construct(human_seed());
+        // Cannot enter sniper mode without ITEMF_SCOPE or while in a car.
+        assert_eq!(
+            PlayerState::set_sniper_mode(
+                true,
+                &mut human,
+                SniperModeContext {
+                    camera_is_sniper: false,
+                    has_frame: true,
+                    camera_is_inside_view: true,
+                    in_car: false,
+                    weapon_flags: 0,
+                },
+            ),
+            None
+        );
+        assert!(!human.sniper_mode());
+        assert_eq!(
+            PlayerState::set_sniper_mode(
+                true,
+                &mut human,
+                SniperModeContext {
+                    camera_is_sniper: false,
+                    has_frame: true,
+                    camera_is_inside_view: true,
+                    in_car: true,
+                    weapon_flags: ITEMF_SCOPE,
+                },
+            ),
+            None
+        );
+        assert!(!human.sniper_mode());
+
+        // Scoped weapon on foot enters sniper mode and raises aimed + fire action.
+        let entered = PlayerState::set_sniper_mode(
+            true,
+            &mut human,
+            SniperModeContext {
+                camera_is_sniper: false,
+                has_frame: true,
+                camera_is_inside_view: true,
+                in_car: false,
+                weapon_flags: ITEMF_SCOPE,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            entered,
+            SniperModeEffects {
+                w_buffer: true,
+                camera_sniper_mode: true,
+                sniper_fov: Some(0.12),
+                frame_visible: Some(false),
+                entered_aimed: true,
+                fire_action: Some(FireActionTable::Aimed),
+                fire_step: Some(0),
+            }
+        );
+        assert!(human.sniper_mode());
+        assert!(human.aimed());
+
+        // Already in sniper camera: entering again is a no-op.
+        assert_eq!(
+            PlayerState::set_sniper_mode(
+                true,
+                &mut human,
+                SniperModeContext {
+                    camera_is_sniper: true,
+                    has_frame: true,
+                    camera_is_inside_view: true,
+                    in_car: false,
+                    weapon_flags: ITEMF_SCOPE,
+                },
+            ),
+            None
+        );
+
+        // Exiting sniper mode restores w-buffer, clears sniper_mode, unhides frame.
+        let exited = PlayerState::set_sniper_mode(
+            false,
+            &mut human,
+            SniperModeContext {
+                camera_is_sniper: true,
+                has_frame: true,
+                camera_is_inside_view: false,
+                in_car: false,
+                weapon_flags: ITEMF_SCOPE,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exited,
+            SniperModeEffects {
+                w_buffer: true,
+                camera_sniper_mode: false,
+                sniper_fov: None,
+                frame_visible: Some(true),
+                entered_aimed: false,
+                fire_action: None,
+                fire_step: None,
+            }
+        );
+        assert!(!human.sniper_mode());
+
+        // Re-entering while already aimed does not re-trigger aimed transition.
+        let reentered = PlayerState::set_sniper_mode(
+            true,
+            &mut human,
+            SniperModeContext {
+                camera_is_sniper: false,
+                has_frame: false,
+                camera_is_inside_view: false,
+                in_car: false,
+                weapon_flags: ITEMF_SCOPE,
+            },
+        )
+        .unwrap();
+        assert!(!reentered.entered_aimed);
+        assert_eq!(reentered.fire_action, None);
+        assert_eq!(reentered.fire_step, None);
+        assert_eq!(reentered.frame_visible, None);
     }
     #[test]
-    // GAME 0x595e10 (RVA 0x195e10) C_player::SetAlpha (mafia-re 113b5b6
-    // game/actors/C_player.cpp:45-49): body not reconstructed (STUB);
-    // invoking it leaves the staged fade words untouched.
-    fn set_alpha_rva_195e10_stub_preserves_fade_words() {
+    // GAME 0x595e10 (RVA 0x195e10) C_player::SetAlpha (mafia-re c894500
+    // game/actors/C_player.cpp:1804-1811): applies transparency to alpha_base
+    // first, then alpha_objects back-to-front.
+    fn set_alpha_rva_195e10_sets_base_then_objects_in_reverse() {
         let mut human = HumanState::construct(human_seed());
         let mut player = PlayerState::construct(0xd7, &mut human);
-        PlayerState::set_alpha_unsupported(0.0);
-        assert_eq!((player.fade_alpha(), player.fade_target()), (1.0, 1.0));
-        player.apply_fade_reset();
-        PlayerState::set_alpha_unsupported(1.0);
-        assert_eq!((player.fade_alpha(), player.fade_target()), (1.0, 1.0));
+        let mut calls = Vec::new();
+        player.set_alpha(0.5, |k, a| calls.push((k, a.to_bits())));
+        assert!(calls.is_empty());
+
+        player.apply_game_init_pre_human(Some(FrameKey(10)));
+        player.add_alpha_object(FrameKey(20));
+        player.add_alpha_object(FrameKey(30));
+        player.set_alpha(0.25, |k, a| calls.push((k, a.to_bits())));
+        assert_eq!(
+            calls,
+            vec![
+                (FrameKey(10), 0.25f32.to_bits()),
+                (FrameKey(30), 0.25f32.to_bits()),
+                (FrameKey(20), 0.25f32.to_bits()),
+            ]
+        );
     }
     #[test]
-    // GAME 0x5952f0 (RVA 0x1952f0) C_player::IndicatorSetAimed (mafia-re
-    // 113b5b6 game/actors/C_player.cpp:33-37): body not reconstructed
-    // (STUB); invoking it touches no staged words.
-    fn indicator_aimed_rva_1952f0_stub_runs_without_state() {
-        PlayerState::indicator_set_aimed_unsupported();
-    }
-    #[test]
-    // GAME 0x595c30 (RVA 0x195c30) C_player::SetCarDamage (mafia-re 113b5b6
-    // game/actors/C_player.cpp:157-161): body not reconstructed (STUB);
-    // invoking it touches no staged words.
-    fn car_damage_rva_195c30_stub_runs_without_state() {
-        PlayerState::set_car_damage_unsupported();
+    // GAME 0x595c30 (RVA 0x195c30) C_player::SetCarDamage (mafia-re c894500
+    // game/actors/C_player.cpp:1722-1731): latches car + 3000ms + INDF_CAR_DAMAGE
+    // only when car is non-null and IsShowDamage() is true.
+    fn car_damage_rva_195c30_latches_only_when_car_shows_damage() {
+        let mut human = HumanState::construct(human_seed());
+        let mut player = PlayerState::construct(0xd7, &mut human);
+        let mut flags = 0u32;
+        assert!(!player.set_car_damage(None, true, &mut flags));
+        assert!(!player.set_car_damage(Some(0), true, &mut flags));
+        assert!(!player.set_car_damage(Some(9), false, &mut flags));
+        assert_eq!(player.damage_car(), None);
+        assert_eq!(player.car_damage_time(), -1);
+        assert_eq!(flags, 0);
+
+        assert!(player.set_car_damage(Some(9), true, &mut flags));
+        assert_eq!(player.damage_car(), Some(9));
+        assert_eq!(player.car_damage_time(), CAR_DAMAGE_TIME);
+        assert_eq!(flags, INDF_CAR_DAMAGE);
     }
     #[test]
     // GAME 0x58f2e0 (RVA 0x18f2e0) C_player::SaveGameGetSize (mafia-re
@@ -770,12 +1026,64 @@ mod lock_tests {
         assert_eq!(player.invalidate_car_damage(0, false), None);
     }
     #[test]
-    // GAME 0x596090 (RVA 0x196090) C_player::SetBoxer (mafia-re fe7e746
-    // game/actors/C_player.cpp:1824-1843): frame owner missing (STUB);
-    // invoking it touches no staged words.
-    fn boxer_rva_196090_stub_runs_without_state() {
-        PlayerState::set_boxer_unsupported(true);
-        PlayerState::set_boxer_unsupported(false);
+    // GAME 0x596090 (RVA 0x196090) C_player::SetBoxer (mafia-re c894500
+    // game/actors/C_player.cpp:1890-1912): scales r_hand then l_hand to
+    // (2,2,2) when on or (1,1,1) when off and updates each found frame.
+    fn boxer_rva_196090_scales_and_updates_r_hand_then_l_hand() {
+        struct FakeHandHost {
+            r_hand: Option<FrameKey>,
+            l_hand: Option<FrameKey>,
+            lookups: Vec<Vec<u8>>,
+            log: Vec<(&'static str, FrameKey, [f32; 3])>,
+        }
+        impl BoxerHandFrameHost for FakeHandHost {
+            fn find_child_frame(&mut self, name: &[u8]) -> Option<FrameKey> {
+                self.lookups.push(name.to_vec());
+                match name {
+                    b"r_hand" => self.r_hand,
+                    b"l_hand" => self.l_hand,
+                    _ => None,
+                }
+            }
+            fn set_scale(&mut self, frame: FrameKey, scale: [f32; 3]) {
+                self.log.push(("scale", frame, scale));
+            }
+            fn update(&mut self, frame: FrameKey) {
+                self.log.push(("update", frame, [0.0; 3]));
+            }
+        }
+
+        let mut host = FakeHandHost {
+            r_hand: Some(FrameKey(1)),
+            l_hand: Some(FrameKey(2)),
+            lookups: Vec::new(),
+            log: Vec::new(),
+        };
+        let count = PlayerState::set_boxer(true, &mut host);
+        assert_eq!(count, 2);
+        assert_eq!(host.lookups, vec![b"r_hand".to_vec(), b"l_hand".to_vec()]);
+        assert_eq!(
+            host.log,
+            vec![
+                ("scale", FrameKey(1), [2.0, 2.0, 2.0]),
+                ("update", FrameKey(1), [0.0; 3]),
+                ("scale", FrameKey(2), [2.0, 2.0, 2.0]),
+                ("update", FrameKey(2), [0.0; 3]),
+            ]
+        );
+
+        // Turning off restores unit scale; missing r_hand still scales l_hand.
+        host.r_hand = None;
+        host.log.clear();
+        let count = PlayerState::set_boxer(false, &mut host);
+        assert_eq!(count, 1);
+        assert_eq!(
+            host.log,
+            vec![
+                ("scale", FrameKey(2), [1.0, 1.0, 1.0]),
+                ("update", FrameKey(2), [0.0; 3]),
+            ]
+        );
     }
     #[test]
     // GAME 0x595e70 (RVA 0x195e70) C_player::ShowWeaponName (mafia-re

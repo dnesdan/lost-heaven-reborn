@@ -175,6 +175,14 @@ impl MissionProgramDiagnostic for LiveMissionScriptDiagnostic {
 struct NoPedestrians;
 impl crate::traffic_generator::TrafficElementBackend for NoPedestrians {}
 
+/// Adapter forwarding `C_game::ScoreSet`/`ScoreSetOn` updates to the live HUD.
+struct IndicatorsBonusSink<'a>(&'a mut crate::indicators::IndicatorsState);
+impl crate::game_housekeeping::HudBonusBackend for IndicatorsBonusSink<'_> {
+    fn bonus_set_count(&mut self, count: i32) {
+        self.0.bonus_set_count(count);
+    }
+}
+
 /// Live [`RuntimeBackend`] over `MissionLoadSession`'s actual owners, matching
 /// [`super::SessionProgramEffects`] exhaustively so every gameplay effect
 /// reaches its authoritative session owner.
@@ -308,11 +316,188 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
             HudWingmanName(slot, name) => self.hud()?.player_set_wingman_name(slot, name),
             HudWingmanLives(slot, lives) => self.hud()?.player_set_wingman_lives(slot, lives),
             HudAddFlags(flags) => self.hud()?.add_flags(flags),
-            PoliceManagerAdd => {
-                if self.police.active() {
-                    return Err(
-                        "active police manager: POLICEMANAGER_ADD person registry not wired".into(),
-                    );
+            PoliceManagerAdd { human, car } => {
+                self.police.add_person(human, car);
+                if let Some(car_id) = car {
+                    self.police.drive_car(human, car_id);
+                }
+            }
+            PoliceManagerDel(human) => {
+                self.police.del_person(human);
+            }
+            PoliceManagerSetSpeed {
+                limit_bits,
+                arrest_bits,
+            } => {
+                self.police
+                    .apply_set_speed(f32::from_bits(limit_bits), f32::from_bits(arrest_bits));
+            }
+            GetPoliceHumanStatusBit {
+                human,
+                float_register,
+                mask,
+            } => {
+                if self.police.human_status_for_human(human) & mask != 0 {
+                    if let Some(bank) = fields.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(float_register) {
+                            *slot = 1.0;
+                        }
+                    }
+                }
+            }
+            GetPoliceCrashTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.crash_time_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = time;
+                    }
+                }
+            }
+            GetPoliceFireTime {
+                human,
+                float_register,
+            } => {
+                let time = self.police.fire_time_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = time;
+                    }
+                }
+            }
+            GetPoliceHumanState {
+                human,
+                float_register,
+            } => {
+                let state = self.police.status_for_human(human) as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = state;
+                    }
+                }
+            }
+            SetMissionNameId(id) => {
+                self.game.autosave_state.mission_name_id = id;
+            }
+            GetActivePlayer(register) => {
+                let player = self.game.get_player();
+                if let Some(bank) = fields.actors.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = player.map_or(
+                            crate::original_program::RuntimeReferenceSlot::Empty,
+                            crate::original_program::RuntimeReferenceSlot::Reference,
+                        );
+                    }
+                }
+            }
+            HudEnableMap(on) => {
+                self.hud()?.map_enable(on);
+            }
+            PmShowSymbol(symbol) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    match symbol {
+                        1..=4 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol(symbol as u32, 1.0);
+                        }
+                        5..=8 => {
+                            hud.add_flags(crate::indicators::INDF_SYMBOL);
+                            hud.set_symbol((symbol - 4) as u32, 0.4);
+                        }
+                        _ => {
+                            hud.remove_flags(crate::indicators::INDF_SYMBOL);
+                        }
+                    }
+                }
+            }
+            PmShowProgress(on) => {
+                if !self.police.active() {
+                    let hud = self.hud()?;
+                    if on {
+                        hud.add_flags(crate::indicators::INDF_PROGRESS);
+                    } else {
+                        hud.remove_flags(crate::indicators::INDF_PROGRESS);
+                    }
+                }
+            }
+            PmSetProgress(progress_bits) => {
+                if !self.police.active() {
+                    self.hud()?.set_progress(f32::from_bits(progress_bits));
+                }
+            }
+            WeatherPrepareBuffer(value) => {
+                self.game.set_weather_buffer(value);
+            }
+            FreerideScoreOn(on) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set_on(
+                    self.game.score_mut(),
+                    on,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreSet(value) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    value,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            FreerideScoreGet(register) => {
+                let score = self.game.score().get_score() as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = score;
+                    }
+                }
+            }
+            FreerideScoreAdd(delta) => {
+                let hud = self
+                    .indicators
+                    .as_deref_mut()
+                    .ok_or_else(|| "session mafiaIndicators unavailable".to_string())?;
+                let next = self.game.score().get_score().wrapping_add(delta);
+                crate::game_housekeeping::score_set(
+                    self.game.score_mut(),
+                    next,
+                    &mut IndicatorsBonusSink(hud),
+                );
+            }
+            TimerGetInterval(register) => {
+                let hud = self.hud()?;
+                let value = if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_get_interval() as f32
+                } else {
+                    0.0
+                };
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = value;
+                    }
+                }
+            }
+            TimerSetInterval(interval) => {
+                let hud = self.hud()?;
+                if hud.is_shown(crate::indicators::INDF_TIMER) {
+                    hud.timer_set_interval(interval);
+                }
+            }
+            GetLastSaveNum(register) => {
+                let num = self.game.autosave_state.savegame.number as f32;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(register) {
+                        *slot = num;
+                    }
                 }
             }
             // Exhaustive storage-only list matching `SessionProgramEffects`.
@@ -1410,6 +1595,187 @@ mod tests {
         session_b.discard_terminal().unwrap();
         assert_eq!(
             session_b.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn live_script_tick_executes_supervisor_police_loop_and_freeride_score_with_zero_leaks() {
+        let fixture = ScriptTestFixture::new("supervisor-police-loop");
+        let mut body = Vec::new();
+        body.extend(chunk(
+            0xae50,
+            &program_record(
+                b"GameInitStart",
+                b"commandblock 1\npolicemanager_on 980000,0\ncommandblock 0",
+            ),
+        ));
+        body.extend(entity_actor_chunks(
+            b"Paulie",
+            b"paulie_prog",
+            b"commandblock 1\nact_setstate -1,inactive\ncommandblock 0",
+        ));
+        body.extend(detector_actor_chunk(
+            b"supervisor",
+            b"supervisor_prog",
+            b"commandblock 1\ndim_act 1\ndim_flt 5\nfindactor 0,\"Paulie\"\npolicemanager_add \"Paulie\"\npolicemanager_setspeed 72,108\nget_pm_crashtime 0,0\nget_pm_firetime 0,1\nget_pm_state 0,2,0\nget_pm_humanstate 0,3\nfreeride_scoreon 1\nfreeride_scoreset 250\nfreeride_scoreadd 150\nfreeride_scoreget 4\ncommandblock 0",
+        ));
+        fixture.write_mission(
+            "mise01",
+            &four_ds(&[dummy_frame(b"supervisor")]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise01");
+        let mut script_state = MissionScriptTickState::new();
+        let report = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(report.total_isolated_actors, 0);
+        assert!(script_state.frontiers.is_empty());
+        assert!(session.police_init().active());
+        assert_eq!(session.police_init().record_count(), 1);
+        assert_eq!(session.game_state().score().get_score(), 400);
+        assert!(session.game_state().score().is_score_on());
+        assert_eq!(session.indicators.as_ref().unwrap().bonus_count(), 400);
+
+        let world = &session.loader().unwrap().content.actors.world;
+        let det = world
+            .owned_actor_references()
+            .find(|&a| world.detector(a).is_ok())
+            .unwrap();
+        let floats = world
+            .detector(det)
+            .unwrap()
+            .program()
+            .unwrap()
+            .runtime()
+            .unwrap()
+            .fields
+            .floats
+            .as_deref()
+            .unwrap();
+        assert_eq!(floats, &[0.0, 0.0, 0.0, 0.0, 400.0]);
+
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_mise01_120_ticks_has_zero_frontiers_and_zero_leaks() {
+        use crate::game_init_order::{InitStep, PresentedFrame};
+        use crate::game_loadsave_controls::profile_bindings_after_load_save_init;
+        use crate::game_loadsave_lifecycle::ProfileFileIntake;
+        use crate::host_message_pump::HostMessagePumpMode;
+        use crate::mission_new_game_order::{
+            NewMissionAttempt, NewMissionRequest, NewMissionResult,
+        };
+        use crate::scene_render::SceneSnapshotSequence;
+        use crate::session_input::KeyboardMouseInput;
+
+        struct RealOpenDevice;
+        impl LoadingScreenDevice for RealOpenDevice {
+            fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn present_loading_screen(&mut self, _: LoadingScreenFrame<'_>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        impl SceneRenderBackend for RealOpenDevice {
+            fn render_scene(
+                &mut self,
+                arena: &ModelArena,
+                scene: SceneKey,
+            ) -> Result<u32, ModelError> {
+                match arena.scene_active_camera(scene)? {
+                    None => Ok(0x8000_0005),
+                    Some(_) => Err(ModelError::Asset("unexpected camera".into())),
+                }
+            }
+        }
+
+        let Some(root_os) = std::env::var_os("LHR_GAME_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root_os);
+        if !root.exists() {
+            return;
+        }
+
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 12,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.run_startup_prefix().unwrap();
+        session
+            .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+            .unwrap();
+        let bindings =
+            profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
+        let input = KeyboardMouseInput::from_profile(bindings).unwrap();
+        session.adopt_keyboard_mouse_input(input).unwrap();
+
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        let mut open_device = RealOpenDevice;
+        let mut seq = SceneSnapshotSequence::default();
+        let dirs: &[&[u8]] = &[b"Models"];
+        let proj = GameCameraProjection {
+            global_mode: 0,
+            screen_flag_46f4: false,
+        };
+        let mut attempt = NewMissionAttempt::default();
+        let req = NewMissionRequest {
+            mission: "MISE01",
+            model_directories: dirs,
+            projection: proj,
+        };
+        let res = session
+            .start_new_game_mission_presented(
+                &mut attempt,
+                req,
+                &mut screen,
+                &mut open_device,
+                [800, 600],
+                &mut seq,
+                |_: PresentedFrame<'_>| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(res, NewMissionResult::InitReturned);
+        assert_eq!(attempt.init().last(), Some(InitStep::MarkInitialized));
+
+        let mut script_state = MissionScriptTickState::new();
+        for _ in 0..120 {
+            tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        }
+        assert_eq!(script_state.global_init_frontier, None);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "unexpected MISE01 frontiers: {:?}",
+            script_state.frontiers
+        );
+        assert!(session.police_init().active());
+        assert_eq!(session.police_init().record_count(), 5);
+
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
     }

@@ -289,6 +289,8 @@ pub struct ScriptedCaptureReport {
     pub final_traffic_cars_active: usize,
     pub final_traffic_cars_moved: usize,
     pub final_pedestrians_moved: usize,
+    pub final_pedestrians_animated: usize,
+    pub final_headlights_lit: usize,
     pub final_railways_moved: usize,
     pub final_bridges_updated: usize,
     pub captured_paths: Vec<PathBuf>,
@@ -496,6 +498,8 @@ struct TickSummary {
     traffic_cars_active: usize,
     traffic_cars_moved: usize,
     pedestrians_moved: usize,
+    pedestrians_animated: usize,
+    headlights_lit: usize,
     railways_moved: usize,
     bridges_updated: usize,
 }
@@ -514,6 +518,8 @@ impl TickSummary {
             traffic_cars_active: report.city_tick.traffic_cars_active,
             traffic_cars_moved: report.city_tick.traffic_cars_moved,
             pedestrians_moved: report.city_tick.pedestrians_moved,
+            pedestrians_animated: report.city_tick.pedestrians_animated,
+            headlights_lit: report.city_tick.headlights_lit,
             railways_moved: report.city_tick.railways_moved,
             bridges_updated: report.city_tick.bridges_updated,
         }
@@ -1149,12 +1155,14 @@ pub fn run_scripted_gameplay_capture(
                 ));
             }
             println!(
-                "Gameplay city summary: mission={} ticks={} traffic_cars={} (moved={}) pedestrians={} railways={} bridges={}",
+                "Gameplay city summary: mission={} ticks={} traffic_cars={} (moved={}) pedestrians={} (animated={}) headlights_lit={} railways={} bridges={}",
                 report.mission,
                 report.ticks_executed,
                 report.final_traffic_cars_active,
                 report.final_traffic_cars_moved,
                 report.final_pedestrians_moved,
+                report.final_pedestrians_animated,
+                report.final_headlights_lit,
                 report.final_railways_moved,
                 report.final_bridges_updated,
             );
@@ -1276,6 +1284,8 @@ fn execute_scripted_capture(
         final_traffic_cars_active: summary.traffic_cars_active,
         final_traffic_cars_moved: summary.traffic_cars_moved,
         final_pedestrians_moved: summary.pedestrians_moved,
+        final_pedestrians_animated: summary.pedestrians_animated,
+        final_headlights_lit: summary.headlights_lit,
         final_railways_moved: summary.railways_moved,
         final_bridges_updated: summary.bridges_updated,
         captured_paths,

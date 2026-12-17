@@ -484,6 +484,10 @@ impl RuntimeFields {
 /// - `SOUNDFADE` (36) / `STREAM_FADEVOL` (187): `S_fade_params { int value1, value2; float value3, value4; }` (:1372-1383)
 /// - `COMPAREOWNERWITHEX` (101): `S_compareowner_params { int value1, value2; char name1[16], name2[16]; }` (:1581-1592)
 /// - `POLICEMANAGER_ON` (135): `int[2]` with 0..=2 args defaulting to `(TEXT_ARRESTED=980000, 0)` (:788-803)
+/// - `POLICEMANAGER_SETSPEED` (138): `float[2]` (:1384-1393)
+/// - `GET_PM_STATE` (175): `int[3]` with third word `1 << clamp(atoi(p[2]), 0, 12)` (:934-950)
+/// - `COMPAREACTORS` (308) / `COMPAREFRAMES` (310): `int[3]` (:1311-1321)
+/// - `FREERIDE_SCORESET` (365) / `FREERIDE_SCOREADD` (367): `S_operand` (:878-888)
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendedParameter {
     StreamCreate {
@@ -507,10 +511,21 @@ pub enum ExtendedParameter {
         arrest_text: i32,
         unknown2: i32,
     },
+    FloatPair(f32, f32),
+    GetPmState {
+        actor_reg: i32,
+        float_reg: i32,
+        mask: u32,
+    },
+    TripleInt(i32, i32, i32),
+    Operand(FlowOperand),
 }
 
 fn supports_extended_opcode(opcode: u32) -> bool {
-    matches!(opcode, 36 | 101 | 135 | 181 | 187)
+    matches!(
+        opcode,
+        36 | 101 | 135 | 138 | 175 | 181 | 187 | 308 | 310 | 365 | 367
+    )
 }
 
 fn decode_extended_parameter(
@@ -627,6 +642,79 @@ fn decode_extended_parameter(
                 arrest_text,
                 unknown2,
             }))
+        }
+        138 => {
+            // C_program.cpp:1384-1393: float[2] speed limits in km/h.
+            if params.count != 2 {
+                return Ok(None);
+            }
+            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
+                let off = params.offsets[idx].expect("counted token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                Ok(&source[off..off + len])
+            };
+            let first = ascii_float_prefix(tok(0)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let second = ascii_float_prefix(tok(1)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            Ok(Some(ExtendedParameter::FloatPair(first, second)))
+        }
+        175 => {
+            // C_program.cpp:934-950: int[3] with bit clamped to 0..=12, stored as 1 << bit.
+            if params.count != 3 {
+                return Ok(None);
+            }
+            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
+                let off = params.offsets[idx].expect("counted token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                Ok(&source[off..off + len])
+            };
+            let actor_reg = ascii_integer_prefix(tok(0)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let float_reg = ascii_integer_prefix(tok(1)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let bit = ascii_integer_prefix(tok(2)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?
+                .clamp(0, 12);
+            Ok(Some(ExtendedParameter::GetPmState {
+                actor_reg,
+                float_reg,
+                mask: 1u32 << (bit as u32),
+            }))
+        }
+        308 | 310 => {
+            // C_program.cpp:1311-1321: int[3] for COMPAREACTORS / COMPAREFRAMES.
+            if params.count != 3 {
+                return Ok(None);
+            }
+            let tok = |idx: usize| -> Result<&[u8], RuntimeError> {
+                let off = params.offsets[idx].expect("counted token");
+                let len = c_length(&source[off..])
+                    .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
+                Ok(&source[off..off + len])
+            };
+            let v0 = ascii_integer_prefix(tok(0)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let v1 = ascii_integer_prefix(tok(1)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            let v2 = ascii_integer_prefix(tok(2)?)
+                .map_err(|error| RuntimeError::Parameter(error.to_string()))?;
+            Ok(Some(ExtendedParameter::TripleInt(v0, v1, v2)))
+        }
+        365 | 367 => {
+            // C_program.cpp:878-888: S_operand for FREERIDE_SCORESET / FREERIDE_SCOREADD.
+            if params.count != 1 {
+                return Ok(None);
+            }
+            let first = params.offsets[0].expect("first token");
+            let Some(operand) = flow_parameters::decode_flow_operand(&mut source[first..])
+                .map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ExtendedParameter::Operand(operand)))
         }
         _ => Err(RuntimeError::UnsupportedParameters(opcode)),
     }
@@ -847,8 +935,82 @@ pub enum RuntimeEffect {
     AllocateGetActorsDist,
     ConvertGetActorsDist(usize),
     ReleaseGetActorsDist(u32),
-    /// POLICEMANAGER_ADD: the game's police manager takes the named human.
-    PoliceManagerAdd,
+    /// POLICEMANAGER_ADD (136): registers the resolved human (and optional car)
+    /// with `C_shvestky::AddPerson` (GAME `0x49c7e0`, `C_program.cpp:5060-5078`).
+    PoliceManagerAdd {
+        human: u32,
+        car: Option<u32>,
+    },
+    /// POLICEMANAGER_DEL (137): removes the resolved human from
+    /// `C_shvestky::DelPerson` (GAME `0x49ca50`, `C_program.cpp:5079-5094`).
+    PoliceManagerDel(u32),
+    /// POLICEMANAGER_SETSPEED (138): stores `(limit, arrest)` m/s on
+    /// `C_shvestky::SetSpeed` (GAME `0x47b4f0`, `C_program.cpp:5817-5823`).
+    PoliceManagerSetSpeed {
+        limit_bits: u32,
+        arrest_bits: u32,
+    },
+    /// GET_PM_STATE (175): writes `1.0` into `float_register` when
+    /// `GetHumanStatus(human) & mask != 0` (`C_program.cpp:5447-5459`).
+    GetPoliceHumanStatusBit {
+        human: u32,
+        float_register: usize,
+        mask: u32,
+    },
+    /// GET_PM_CRASHTIME (176): writes `GetCrashTime(human)` into `float_register`
+    /// (`C_program.cpp:5460-5471`).
+    GetPoliceCrashTime {
+        human: u32,
+        float_register: usize,
+    },
+    /// GET_PM_FIRETIME (177): writes `GetFireTime(human)` into `float_register`
+    /// (`C_program.cpp:5887-5899`).
+    GetPoliceFireTime {
+        human: u32,
+        float_register: usize,
+    },
+    /// GET_PM_HUMANSTATE (179): writes `JakPicusNaTomJest(human)` into `float_register`
+    /// (`C_program.cpp:7965-7977`).
+    GetPoliceHumanState {
+        human: u32,
+        float_register: usize,
+    },
+    /// SETMISSIONNAMEID (121): `mafiaLoadSave.SetMissionNameID(id)` (`C_program.cpp:4823-4825`).
+    SetMissionNameId(u32),
+    /// GETACTIVEPLAYER (211): writes `act_mission->GetGame()->GetPlayer()` into
+    /// `actor_register` (`C_program.cpp:5830-5837`).
+    GetActivePlayer(usize),
+    /// ENABLEMAP (313): `mafiaIndicators.MapEnable(on)` (`C_program.cpp:7010-7012`).
+    HudEnableMap(bool),
+    /// PM_SHOWSYMBOL (332): shows or hides HUD police symbol when police manager
+    /// is inactive (`C_program.cpp:7214-7255`).
+    PmShowSymbol(i32),
+    /// PM_SHOWPROGRESS (333): toggles `INDF_PROGRESS` when police manager is
+    /// inactive (`C_program.cpp:7256-7263`).
+    PmShowProgress(bool),
+    /// PM_SETPROGRESS (334): stores clamped progress `[0.0, 1.0]` when police
+    /// manager is inactive (`C_program.cpp:7264-7278`).
+    PmSetProgress(u32),
+    /// WEATHER_PREPAREBUFFER (350): `SetWeatherBuffer(value)` (`C_program.cpp:7442-7444`).
+    WeatherPrepareBuffer(i32),
+    /// FREERIDE_SCOREON (364): `ScoreSetOn(on)` (`C_program.cpp:7578-7580`).
+    FreerideScoreOn(bool),
+    /// FREERIDE_SCORESET (365): `ScoreSet(value)` (`C_program.cpp:7589-7600`).
+    FreerideScoreSet(i32),
+    /// FREERIDE_SCOREGET (366): writes `GetScore()` into `float_register`
+    /// (`C_program.cpp:7581-7588`).
+    FreerideScoreGet(usize),
+    /// FREERIDE_SCOREADD (367): `ScoreSet(GetScore() + delta)` (`C_program.cpp:7601-7611`).
+    FreerideScoreAdd(i32),
+    /// TIMER_GETINTERVAL (370): writes `TimerGetInterval` (or `0.0` if hidden)
+    /// into `float_register` (`C_program.cpp:7636-7651`).
+    TimerGetInterval(usize),
+    /// TIMER_SETINTERVAL (371): `TimerSetInterval(interval)` when `INDF_TIMER`
+    /// is shown (`C_program.cpp:7652-7661`).
+    TimerSetInterval(u32),
+    /// GETLASTSAVENUM (388): writes `SaveGameGetSelectedNumber()` into
+    /// `float_register` (`C_program.cpp:7887-7894`).
+    GetLastSaveNum(usize),
     /// mafiaIndicators.FadeInOut(fade to dark, time ms, colour 0) (ZATMYSE).
     HudFadeInOut(bool, u32),
     /// mafiaIndicators.PlayerSetLives(lives).
@@ -2975,6 +3137,60 @@ impl<B: RuntimeBackend> Process<'_, B> {
             _ => None,
         }
     }
+    /// Original frame-register read shared by register-addressed commands:
+    /// negative or out-of-range registers and empty slots resolve to no frame.
+    fn frame_register(&self, register: i32) -> Option<FrameReferenceId> {
+        if register < 0 {
+            return None;
+        }
+        match self.frames.as_deref()?.get(register as usize)? {
+            RuntimeReferenceSlot::Reference(frame) => Some(*frame),
+            _ => None,
+        }
+    }
+    /// Original reverse scan over `act_mission->GetActors()` for
+    /// `POLICEMANAGER_ADD` (136) and `POLICEMANAGER_DEL` (137)
+    /// (`C_program.cpp:5060-5094`): matches the last `ACTOR_ENTITY | ACTOR_PLAYER`
+    /// whose frame name equals `name` ASCII case-insensitively (`_stricmp`),
+    /// returning the actor plus its car when that car is `ACTOR_CAR`.
+    fn find_named_human_in_primary(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<(ActorReferenceId, Option<ActorReferenceId>)>, RuntimeError> {
+        let world = self.backend.lookup_world().map_err(RuntimeError::Lookup)?;
+        let primary: Vec<Option<ActorReferenceId>> =
+            world.primary().map_err(RuntimeError::Lookup)?.to_vec();
+        for actor in primary.into_iter().rev().flatten() {
+            let Some(car) = world.human_car(actor).map_err(RuntimeError::Lookup)? else {
+                continue;
+            };
+            let Some(frame) = world.actor_frame(actor).map_err(RuntimeError::Lookup)? else {
+                continue;
+            };
+            let frame_view = world
+                .frames()
+                .map_err(RuntimeError::Lookup)?
+                .frame(frame)
+                .map_err(|error| RuntimeError::Lookup(error.into()))?;
+            if let Some(frame_name) = frame_view.name {
+                if frame_name.eq_ignore_ascii_case(name) {
+                    let valid_car = match car {
+                        Some(car_id)
+                            if world
+                                .is_car_usable(car_id)
+                                .map_err(RuntimeError::Lookup)?
+                                .is_some() =>
+                        {
+                            Some(car_id)
+                        }
+                        _ => None,
+                    };
+                    return Ok(Some((actor, valid_car)));
+                }
+            }
+        }
+        Ok(None)
+    }
     /// The HUD lives value the property and wingman commands show: current
     /// energy as a whole percentage of its maximum, at least 1 unless the
     /// human is dead (C_program.cpp:4489-4500, 4837-4840).
@@ -4624,18 +4840,413 @@ impl<B: RuntimeBackend> Process<'_, B> {
             136 => {
                 // POLICEMANAGER_ADD (mafia-re c894500
                 // game/mission/C_program.cpp:5060-5078): find the mission
-                // human by frame name, then C_shvestky::AddPerson (GAME
-                // 0x49c7e0) and DriveCar (0x49cbb0), which both return at
-                // once while the manager is inactive. The game owner decides.
-                if !matches!(
-                    self.flow_payload(state)?,
-                    FlowParameter::QuotedName(Some(_))
-                ) {
+                // human by frame name (back to front), then C_shvestky::AddPerson
+                // (GAME 0x49c7e0) with its ACTOR_CAR if driving one.
+                let FlowParameter::QuotedName(Some(name)) = self.flow_payload(state)? else {
                     return Err(RuntimeError::Domain(
                         "current policemanager_add name unavailable",
                     ));
+                };
+                if let Some((actor, car)) = self.find_named_human_in_primary(&name)? {
+                    self.effect(
+                        state,
+                        RuntimeEffect::PoliceManagerAdd {
+                            human: actor.identity(),
+                            car: car.map(ActorReferenceId::identity),
+                        },
+                    )?;
                 }
-                self.effect(state, RuntimeEffect::PoliceManagerAdd)?;
+            }
+            137 => {
+                // POLICEMANAGER_DEL (mafia-re c894500
+                // game/mission/C_program.cpp:5079-5094): find the mission
+                // human by frame name (back to front), then C_shvestky::DelPerson
+                // (GAME 0x49ca50).
+                let FlowParameter::QuotedName(Some(name)) = self.flow_payload(state)? else {
+                    return Err(RuntimeError::Domain(
+                        "current policemanager_del name unavailable",
+                    ));
+                };
+                if let Some((actor, _)) = self.find_named_human_in_primary(&name)? {
+                    self.effect(state, RuntimeEffect::PoliceManagerDel(actor.identity()))?;
+                }
+            }
+            138 => {
+                // POLICEMANAGER_SETSPEED (mafia-re c894500
+                // game/mission/C_program.cpp:5817-5823): converts km/h limits
+                // to m/s and calls C_shvestky::SetSpeed (GAME 0x47b4f0).
+                let Some(&ExtendedParameter::FloatPair(limit_kmh, arrest_kmh)) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current policemanager_setspeed parameter unavailable",
+                    ));
+                };
+                self.effect(
+                    state,
+                    RuntimeEffect::PoliceManagerSetSpeed {
+                        limit_bits: (limit_kmh / 3.6).to_bits(),
+                        arrest_bits: (arrest_kmh / 3.6).to_bits(),
+                    },
+                )?;
+            }
+            175 => {
+                // GET_PM_STATE (mafia-re c894500
+                // game/mission/C_program.cpp:5447-5459): tests bit `mask` in
+                // C_shvestky::GetHumanStatus (GAME 0x49d340).
+                let Some(&ExtendedParameter::GetPmState {
+                    actor_reg,
+                    float_reg,
+                    mask,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current get_pm_state parameter unavailable",
+                    ));
+                };
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(bank) = self.floats.as_mut() {
+                            if let Some(slot) = bank.get_mut(float_reg as usize) {
+                                *slot = 0.0;
+                            }
+                        }
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                        {
+                            self.effect(
+                                state,
+                                RuntimeEffect::GetPoliceHumanStatusBit {
+                                    human: actor.identity(),
+                                    float_register: float_reg as usize,
+                                    mask,
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            176 | 177 => {
+                // GET_PM_CRASHTIME (176, C_program.cpp:5460-5471, GAME 0x49d3e0)
+                // and GET_PM_FIRETIME (177, C_program.cpp:5887-5899, GAME 0x49d420).
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0
+                    && (*self.actor_count as i32) > actor_reg
+                    && float_reg >= 0
+                    && (*self.float_count as i32) > float_reg
+                {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if let Some(bank) = self.floats.as_mut() {
+                            if let Some(slot) = bank.get_mut(float_reg as usize) {
+                                *slot = 0.0;
+                            }
+                        }
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                        {
+                            let effect = if opcode == 176 {
+                                RuntimeEffect::GetPoliceCrashTime {
+                                    human: actor.identity(),
+                                    float_register: float_reg as usize,
+                                }
+                            } else {
+                                RuntimeEffect::GetPoliceFireTime {
+                                    human: actor.identity(),
+                                    float_register: float_reg as usize,
+                                }
+                            };
+                            self.effect(state, effect)?;
+                        }
+                    }
+                }
+            }
+            179 => {
+                // GET_PM_HUMANSTATE (179, C_program.cpp:7965-7977,
+                // C_shvestky::JakPicusNaTomJest GAME 0x49d390).
+                let [actor_reg, float_reg] = self.pair_ints(state)?;
+                if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    if let Some(actor) = self.actor_register(actor_reg) {
+                        if self
+                            .backend
+                            .lookup_world()
+                            .map_err(RuntimeError::Lookup)?
+                            .human_car(actor)
+                            .map_err(RuntimeError::Lookup)?
+                            .is_some()
+                            && float_reg >= 0
+                            && (*self.float_count as i32) > float_reg
+                        {
+                            self.effect(
+                                state,
+                                RuntimeEffect::GetPoliceHumanState {
+                                    human: actor.identity(),
+                                    float_register: float_reg as usize,
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            121 => {
+                // SETMISSIONNAMEID (C_program.cpp:4823-4825):
+                // mafiaLoadSave.SetMissionNameID(p[0]).
+                let id = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::SetMissionNameId(id as u32))?;
+            }
+            211 => {
+                // GETACTIVEPLAYER (C_program.cpp:5830-5837):
+                // actor_regs[reg] = act_mission->GetGame()->GetPlayer().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::GetActivePlayer(reg as usize))?;
+                }
+            }
+            241..=246 => {
+                // MATH_COS (241) / MATH_SIN (242) / MATH_ACOS (243) /
+                // MATH_ASIN (244) / MATH_ATAN (245) / MATH_ABS (246)
+                // (C_program.cpp:6225-6273): in-place degree math on float_regs[reg].
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    if let Some(bank) = self.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(reg as usize) {
+                            let val = *slot;
+                            let deg_to_rad = std::f32::consts::PI / 180.0;
+                            let rad_to_deg = 180.0 / std::f32::consts::PI;
+                            *slot = match opcode {
+                                241 => ((val * deg_to_rad) as f64).cos() as f32,
+                                242 => ((val * deg_to_rad) as f64).sin() as f32,
+                                243 => ((val as f64).clamp(-1.0, 1.0).acos() as f32) * rad_to_deg,
+                                244 => ((val as f64).clamp(-1.0, 1.0).asin() as f32) * rad_to_deg,
+                                245 => ((val as f64).atan() as f32) * rad_to_deg,
+                                _ => val.abs(),
+                            };
+                        }
+                    }
+                }
+            }
+            308 => {
+                // COMPAREACTORS (C_program.cpp:6989-6997):
+                // float_regs[p[2]] = (actor_regs[p[0]] == actor_regs[p[1]]) ? 1.0f : 0.0f.
+                let Some(&ExtendedParameter::TripleInt(a0, a1, freg)) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current compareactors parameter unavailable",
+                    ));
+                };
+                let act_num = *self.actor_count as i32;
+                let flt_num = *self.float_count as i32;
+                if a0 >= 0 && a0 < act_num && a1 >= 0 && a1 < act_num && freg >= 0 && freg < flt_num
+                {
+                    let equal = self.actor_register(a0) == self.actor_register(a1);
+                    if let Some(bank) = self.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(freg as usize) {
+                            *slot = if equal { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            309 => {
+                // SETNULLACTOR (C_program.cpp:6970-6977): actor_regs[p[0]] = NULL.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.actor_count as i32) > reg {
+                    if let Some(bank) = self.actors.as_mut() {
+                        if let Some(slot) = bank.get_mut(reg as usize) {
+                            *slot = RuntimeReferenceSlot::Empty;
+                        }
+                    }
+                }
+            }
+            310 => {
+                // COMPAREFRAMES (C_program.cpp:6998-7009):
+                // float_regs[p[2]] = (frame_regs[p[0]] == frame_regs[p[1]]) ? 1.0f : 0.0f.
+                let Some(&ExtendedParameter::TripleInt(f0, f1, freg)) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current compareframes parameter unavailable",
+                    ));
+                };
+                let frm_num = *self.frame_count as i32;
+                let flt_num = *self.float_count as i32;
+                if f0 >= 0 && f0 < frm_num && f1 >= 0 && f1 < frm_num && freg >= 0 && freg < flt_num
+                {
+                    let equal = self.frame_register(f0) == self.frame_register(f1);
+                    if let Some(bank) = self.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(freg as usize) {
+                            *slot = if equal { 1.0 } else { 0.0 };
+                        }
+                    }
+                }
+            }
+            311 => {
+                // SETNULLFRAME (C_program.cpp:6978-6985): frame_regs[p[0]] = NULL.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.frame_count as i32) > reg {
+                    if let Some(bank) = self.frames.as_mut() {
+                        if let Some(slot) = bank.get_mut(reg as usize) {
+                            *slot = RuntimeReferenceSlot::Empty;
+                        }
+                    }
+                }
+            }
+            313 => {
+                // ENABLEMAP (C_program.cpp:7010-7012):
+                // mafiaIndicators.MapEnable(p[0] != 0).
+                let value = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::HudEnableMap(value != 0))?;
+            }
+            332 => {
+                // PM_SHOWSYMBOL (C_program.cpp:7214-7255).
+                let value = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::PmShowSymbol(value))?;
+            }
+            333 => {
+                // PM_SHOWPROGRESS (C_program.cpp:7256-7263).
+                let value = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::PmShowProgress(value != 0))?;
+            }
+            334 => {
+                // PM_SETPROGRESS (C_program.cpp:7264-7278).
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    let raw = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(reg as usize).copied())
+                        .unwrap_or(0.0);
+                    let progress = if raw.is_finite() {
+                        raw.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    self.effect(state, RuntimeEffect::PmSetProgress(progress.to_bits()))?;
+                }
+            }
+            350 => {
+                // WEATHER_PREPAREBUFFER (C_program.cpp:7442-7444).
+                let value = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::WeatherPrepareBuffer(value))?;
+            }
+            353 | 354 => {
+                // VERSION_IS_GERMANY (353) / VERSION_IS_EDITOR (354)
+                // (C_program.cpp:7448-7456): stores 0.0f on retail PC.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    if let Some(bank) = self.floats.as_mut() {
+                        if let Some(slot) = bank.get_mut(reg as usize) {
+                            *slot = 0.0;
+                        }
+                    }
+                }
+            }
+            364 => {
+                // FREERIDE_SCOREON (C_program.cpp:7578-7580):
+                // act_mission->GetGame()->ScoreSetOn(p[0] != 0).
+                let value = self.value_at(state)?;
+                self.effect(state, RuntimeEffect::FreerideScoreOn(value != 0))?;
+            }
+            365 | 367 => {
+                // FREERIDE_SCORESET (365, C_program.cpp:7589-7600) and
+                // FREERIDE_SCOREADD (367, C_program.cpp:7601-7611).
+                let Some(&ExtendedParameter::Operand(operand)) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current freeride score operand unavailable",
+                    ));
+                };
+                let score = if operand.register == -1 {
+                    operand.value
+                } else if operand.register >= 0 && (*self.float_count as i32) > operand.register {
+                    self.resolve_float(operand.register, operand.value)?
+                } else {
+                    0.0
+                };
+                let rounded = (score + 0.5) as i32;
+                let effect = if opcode == 365 {
+                    RuntimeEffect::FreerideScoreSet(rounded)
+                } else {
+                    RuntimeEffect::FreerideScoreAdd(rounded)
+                };
+                self.effect(state, effect)?;
+            }
+            366 => {
+                // FREERIDE_SCOREGET (C_program.cpp:7581-7588):
+                // float_regs[reg] = (float)act_mission->GetGame()->GetScore().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::FreerideScoreGet(reg as usize))?;
+                }
+            }
+            370 => {
+                // TIMER_GETINTERVAL (C_program.cpp:7636-7651):
+                // writes TimerGetInterval when INDF_TIMER is shown, else 0.0.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::TimerGetInterval(reg as usize))?;
+                }
+            }
+            371 => {
+                // TIMER_SETINTERVAL (C_program.cpp:7652-7661):
+                // sets TimerSetInterval((int)float_regs[reg]) when INDF_TIMER is shown.
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    let raw = self
+                        .floats
+                        .as_deref()
+                        .and_then(|bank| bank.get(reg as usize).copied())
+                        .unwrap_or(0.0);
+                    let interval = if raw.is_finite() {
+                        raw.max(0.0) as u32
+                    } else {
+                        0
+                    };
+                    self.effect(state, RuntimeEffect::TimerSetInterval(interval))?;
+                }
+            }
+            388 => {
+                // GETLASTSAVENUM (C_program.cpp:7887-7894):
+                // float_regs[reg] = (float)mafiaLoadSave.SaveGameGetSelectedNumber().
+                let reg = self.value_at(state)?;
+                if reg >= 0 && (*self.float_count as i32) > reg {
+                    self.effect(state, RuntimeEffect::GetLastSaveNum(reg as usize))?;
+                }
             }
             129 | 130 => {
                 // AUTOSAVEGAME (129) / AUTOSAVEGAMEFULL (130) (mafia-re
