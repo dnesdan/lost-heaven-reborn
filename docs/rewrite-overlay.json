@@ -18580,6 +18580,15 @@
       "symbol": "lhr_engine::rmorf::RmorfState::tick",
       "tier": "contract",
       "evidence": "Ported from mafia-re c894500 game/mission/C_rmorf.cpp:228 (GAME 0x4995b0) in rmorf.rs: advances rmorf cycle/bounce/once morph weights and applies them to bound scene visuals. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20eef0",
+      "va": "0x60eef0",
+      "name": "G_LoadSaveClass::FreerideSetupAfter",
+      "symbol": "lhr_engine::mission_load_session::MissionLoadSession::setup_freeride_after",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re c894500 game/ui/g_loadsave.cpp:4005-4014 (GAME 0x60eef0) in session_freeride_setup_after.rs: resolves Tommy and TomyhoAuto, runs Intern_UseCar seating, binds chase camera to car, updates radar/tachometer HUD flags and densities, clears mission numbers and freeride.location. Verified on real Freeride DX12 data with zero leaks. Contract tier: no differential run."
     }
   ],
   "vm": {

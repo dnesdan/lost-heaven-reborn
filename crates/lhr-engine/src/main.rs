@@ -23,6 +23,8 @@ mod lab_playback;
 mod lab_preset;
 mod lab_scene;
 mod lab_state;
+#[path = "live_gameplay_host.rs"]
+mod live_gameplay_host;
 #[path = "mission_load_probe.rs"]
 mod mission_load_probe;
 use lhr_engine::loading_surface::LoadingSwapchain;
@@ -80,6 +82,10 @@ struct Options {
     probe_model_directories: Vec<String>,
     probe_render_capture: Option<PathBuf>,
     probe_post_init_capture: Option<PathBuf>,
+    play_mission: bool,
+    gameplay_capture: Option<PathBuf>,
+    gameplay_script: live_gameplay_host::ScriptedAction,
+    gameplay_ticks: u32,
     /// Diagnostic: the probe's Open device refuses this loading-screen
     /// Present (0-based), to exercise the stop and its disposal.
     probe_refuse_loading_present: Option<usize>,
@@ -139,6 +145,10 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         probe_model_directories: Vec::new(),
         probe_render_capture: None,
         probe_post_init_capture: None,
+        play_mission: false,
+        gameplay_capture: None,
+        gameplay_script: live_gameplay_host::ScriptedAction::Idle,
+        gameplay_ticks: 60,
         probe_refuse_loading_present: None,
         root: None,
         model: None,
@@ -185,6 +195,19 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--probe-model-dir" => result.probe_model_directories.push(args.next().ok_or("Missing probe model directory")?),
             "--probe-render-capture" => result.probe_render_capture = Some(args.next().ok_or("Missing probe GPU capture output")?.into()),
             "--probe-post-init-capture" => result.probe_post_init_capture = Some(args.next().ok_or("Missing post-Init GPU capture output")?.into()),
+            "--play-mission" => result.play_mission = true,
+            "--gameplay-capture" => result.gameplay_capture = Some(args.next().ok_or("Missing gameplay capture output")?.into()),
+            "--gameplay-script" => {
+                let raw = args.next().ok_or("Missing gameplay script name")?;
+                result.gameplay_script = live_gameplay_host::ScriptedAction::parse(&raw)?;
+            }
+            "--gameplay-ticks" => {
+                result.gameplay_ticks = args
+                    .next()
+                    .ok_or("Missing gameplay tick count")?
+                    .parse()
+                    .map_err(|_| "Invalid gameplay tick count")?;
+            }
             "--probe-refuse-loading-present" => result.probe_refuse_loading_present = Some(args.next().ok_or("Missing loading-screen present index")?.parse().map_err(|_| "Invalid loading-screen present index")?),
             "--textures" => result.textures = args.next().ok_or("Missing textures argument")?,
             "--root" => result.root = Some(args.next().ok_or("Missing root argument")?.into()),
@@ -226,6 +249,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--lab requires --features engine-lab and a native window. It opens scenes/models, environment previews, camera and model tools, presets and actual driving input. F1 panel, F2 pause, F3 16 ms step, F4 reload. --synthetic --lab starts the public gallery; --root may also supply its asset browser. --lab-scene gallery|courtyard|primitives|lights selects a public --synthetic scene, including headless captures. --lab-preset FILE.lhr-lab loads presentation settings for --lab or --headless. --capture omits the Lab overlay. ",
                 "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [[--probe-render-capture PNG] [--probe-refuse-loading-present N] | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] runs the shared load-session diagnostic. The window presents the Open and Init loading frames and the reached Init Scene on one swapchain, then stops at the first unowned step; it is not playable. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
+                "--play-mission --root DIRECTORY [--mission NAME] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--linear] opens the live interactive DX12 gameplay window (WASD move/drive, Shift sprint, Space handbrake, E enter/exit car, arrows orbit camera, C cycle camera, F12 screenshot with HUD, Esc exit). ",
+                "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--linear] runs scripted 16 ms ticks, captures a DX12 frame with HUD, and verifies zero leaks on disposal. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
                 "--car-inspection requires --root and --model; constructs and initializes the CPU car, then renders that same live arena's camera-selected owned LOD and source distance fade, with unlit materials. A/D previews the original wheel-steering update; arrows/W/S control the camera. R explicitly reloads the car and resets live input. Lighting, other material effects, body simulation, driving and mission execution are unavailable. ",
@@ -238,6 +263,51 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             ).into()),
             _ => return Err("Unknown command option".into()),
         }
+    }
+    if result.play_mission && result.gameplay_capture.is_some() {
+        return Err("--play-mission excludes --gameplay-capture".into());
+    }
+    if result.play_mission {
+        for option in &provided_options {
+            if !matches!(
+                option.as_str(),
+                "--play-mission" | "--root" | "--mission" | "--freeride-selection" | "--linear"
+            ) {
+                return Err(format!("{option} is not used by --play-mission; omit it"));
+            }
+        }
+        if result.root.is_none() {
+            return Err("--play-mission requires --root".into());
+        }
+        return Ok(result);
+    }
+    if result.gameplay_capture.is_some() {
+        for option in &provided_options {
+            if !matches!(
+                option.as_str(),
+                "--gameplay-capture"
+                    | "--root"
+                    | "--mission"
+                    | "--freeride-selection"
+                    | "--gameplay-script"
+                    | "--gameplay-ticks"
+                    | "--linear"
+            ) {
+                return Err(format!(
+                    "{option} is not used by --gameplay-capture; omit it"
+                ));
+            }
+        }
+        if result.root.is_none() {
+            return Err("--gameplay-capture requires --root".into());
+        }
+        return Ok(result);
+    }
+    if provided_options
+        .iter()
+        .any(|o| matches!(o.as_str(), "--gameplay-script" | "--gameplay-ticks"))
+    {
+        return Err("--gameplay-script and --gameplay-ticks require --gameplay-capture".into());
     }
     if result.freeride_selection.is_some() && !result.freeride_start_probe {
         return Err("--freeride-selection requires --freeride-start-probe".into());
@@ -2849,6 +2919,47 @@ impl lhr_engine::clock::ClockBackend for InspectionClock {
 }
 fn run() -> Result<(), String> {
     let options = options()?;
+    if let Some(output_path) = options.gameplay_capture.clone() {
+        let root = options
+            .root
+            .clone()
+            .ok_or("--gameplay-capture requires --root")?;
+        let mission = options.mission.clone().unwrap_or_else(|| "MISE01".into());
+        let mut cfg = live_gameplay_host::ScriptedCaptureConfig::new(
+            root,
+            mission,
+            options.gameplay_script,
+            options.gameplay_ticks,
+            output_path,
+        );
+        cfg.freeride_selection = options.freeride_selection;
+        cfg.linear_filtering = options.linear;
+        let report = live_gameplay_host::run_scripted_gameplay_capture(cfg)?;
+        println!(
+            "Gameplay capture complete: mission={} script={:?} ticks={} in_car={} speed={:.1}km/h pos={:?} anim_ticks={} captures={:?} zero_leaks={}",
+            report.mission,
+            report.script,
+            report.ticks_executed,
+            report.final_in_car,
+            report.final_car_speed_kmh,
+            report.final_player_pos,
+            report.player_anim_ticked_frames,
+            report.captured_paths,
+            report.zero_leaks,
+        );
+        return Ok(());
+    }
+    if options.play_mission {
+        let root = options
+            .root
+            .clone()
+            .ok_or("--play-mission requires --root")?;
+        let mission = options.mission.clone().unwrap_or_else(|| "MISE01".into());
+        let mut cfg = live_gameplay_host::InteractiveGameplayConfig::new(root, mission);
+        cfg.freeride_selection = options.freeride_selection;
+        cfg.linear_filtering = options.linear;
+        return live_gameplay_host::run_interactive_gameplay_window(cfg);
+    }
     if options.freeride_start_probe {
         use mission_load_probe::FreerideProbePresentation;
         let root = options
@@ -3951,6 +4062,38 @@ mod mission_probe_option_tests {
             Some(PathBuf::from("post.png"))
         );
         assert!(parse(&["--probe-post-init-capture", "post.png"]).is_err());
+
+        // Gameplay mode option validation.
+        let play = parse(&["--play-mission", "--root", "game", "--mission", "freeride"]).unwrap();
+        assert!(play.play_mission);
+        assert!(parse(&["--play-mission"]).is_err());
+        assert!(parse(&["--play-mission", "--root", "game", "--model", "car.4ds"]).is_err());
+        assert!(parse(&[
+            "--play-mission",
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game"
+        ])
+        .is_err());
+        assert!(parse(&["--gameplay-script", "walk-forward", "--root", "game"]).is_err());
+        assert!(parse(&["--gameplay-ticks", "30", "--root", "game"]).is_err());
+        let cap = parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--mission",
+            "mise01",
+            "--gameplay-script",
+            "walk-forward",
+            "--gameplay-ticks",
+            "45",
+        ])
+        .unwrap();
+        assert_eq!(cap.gameplay_capture, Some(PathBuf::from("out.png")));
+        assert_eq!(cap.gameplay_ticks, 45);
+        assert!(parse(&["--gameplay-capture", "out.png", "--synthetic"]).is_err());
         args.extend(["--probe-refuse-loading-present", "19"]);
         assert_eq!(parse(&args).unwrap().probe_refuse_loading_present, Some(19));
         assert!(parse(&["--probe-refuse-loading-present", "19"]).is_err());

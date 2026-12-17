@@ -1,0 +1,2875 @@
+//! Live 1930s Mafia HUD overlay renderer and session telemetry bridge.
+//!
+//! Provides two complementary `#![forbid(unsafe_code)]` rendering paths:
+//! 1. **GPU 2D overlay builder**: [`build_hud_overlay_vertices`],
+//!    [`hud_quad_to_render_mesh`], [`push_hud_overlay_to_batch`] (for
+//!    [`lhr_render::OrderedScreenBatch`]), plus [`build_hud_overlay_texture`] /
+//!    [`build_hud_overlay_mesh`] for uploading a single fullscreen RGBA8 overlay
+//!    texture via `Renderer::update_texture` + `render_scene_frame_with_overlay`.
+//! 2. **Direct RGBA8 software HUD compositor**: [`composite_hud_rgba8`] and
+//!    [`composite_hud_on_png`] for compositing the 1930s brass/cream/crimson
+//!    Mafia HUD directly onto RGBA8 framebuffers or PNG screenshots with zero
+//!    external crate additions.
+
+#![forbid(unsafe_code)]
+
+use crate::frame_lookup::ModelFrameLookup;
+use crate::frame_transform::{frm_wmat_valid, FrameKey};
+use crate::mission_load_session::MissionLoadSession;
+use std::f32::consts::TAU;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Default world radius (in meters) mapped onto the circular mini-radar disc.
+pub const RADAR_WORLD_RANGE_METERS: f32 = 120.0;
+
+/// Live per-frame gameplay HUD telemetry snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveHudTelemetry {
+    /// Current player health (`0..=100`).
+    pub health: i32,
+    /// Maximum player health (typically `100`).
+    pub max_health: i32,
+    /// Whether the player is currently driving / seated in a vehicle.
+    pub in_car: bool,
+    /// Current vehicle forward speed in km/h.
+    pub speed_kmh: f32,
+    /// `true` to display MPH, `false` to display KM/H.
+    pub speedometer_mph: bool,
+    /// Active gearbox selection (`-1` = R, `0` = N, `1..=5` = forward gears).
+    pub car_gear: i32,
+    /// Normalized engine RPM (`0.0..=1.0`).
+    pub car_rpm_norm: f32,
+    /// Player world position `[x, y, z]`.
+    pub player_pos: [f32; 3],
+    /// Player heading yaw in radians (`0.0` = facing world `+Z` / North,
+    /// `+PI/2` = facing world `+X` / East).
+    pub player_yaw_rad: f32,
+    /// World `[x, z]` coordinates of nearby radar-tracked cars.
+    pub radar_cars: Vec<[f32; 2]>,
+    /// Active mission / mode label (e.g. `"MISE01"`, `"FREERIDE"`).
+    pub mission_label: String,
+    /// Active camera mode label (e.g. `"CHASE"`, `"FAR"`, `"HOOD"`).
+    pub camera_mode_label: &'static str,
+    /// Frame counter, FPS readout, or simulation tick.
+    pub fps_or_tick: u64,
+}
+
+/// A single screen-space solid-color quad produced by
+/// [`build_hud_overlay_vertices`].
+///
+/// Vertices are ordered `[top_left, top_right, bottom_right, bottom_left]`
+/// (for rotated shapes, the 4 corners of an oriented quad) so triangles
+/// `[0, 1, 2]` and `[0, 2, 3]` triangulate cleanly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudQuad {
+    /// Four quad corners in top-left-origin viewport pixels.
+    pub pixel_positions: [[f32; 2]; 4],
+    /// Corresponding four quad corners in Normalized Device Coordinates
+    /// (`x in [-1, 1]` left-to-right, `y in [-1, 1]` bottom-to-top).
+    pub ndc_positions: [[f32; 2]; 4],
+    /// Normalized RGBA color (`0.0..=1.0`).
+    pub color: [f32; 4],
+}
+
+/// Build a [`LiveHudTelemetry`] snapshot from a live [`MissionLoadSession`],
+/// pulling real health, speedometer unit preference, and radar-tracked car
+/// world positions from `IndicatorsState` and the mission's `ActorWorld`.
+pub fn telemetry_from_session(
+    session: &MissionLoadSession,
+    in_car: bool,
+    speed_kmh: f32,
+    gear: i32,
+    rpm_norm: f32,
+    player_pos: [f32; 3],
+    player_yaw_rad: f32,
+    mission_label: &str,
+    camera_mode_label: &'static str,
+    tick: u64,
+) -> LiveHudTelemetry {
+    let indicators = session.indicators();
+    let health = match indicators {
+        Some(ind) => ind.lives().min(100) as i32,
+        None => 100,
+    };
+
+    let speedometer_mph = if let Some(settings) = session.load_save_progress().settings {
+        settings.speedometer_mph
+    } else if let Some(ind) = indicators {
+        match ind.dial_asset() {
+            Some(asset) => asset.contains("mph"),
+            None => true,
+        }
+    } else {
+        true
+    };
+
+    let mut radar_cars = Vec::new();
+    if let Some(ind) = indicators {
+        if let Some(loader) = session.loader() {
+            let world = &loader.content.actors.world;
+            let arena = session.arena();
+            let lookup = ModelFrameLookup::borrow(arena, true);
+            for entry in ind.radar_cars() {
+                if let Ok(base) = world.state(entry.car) {
+                    let mut xz = None;
+                    if let Some(frame_ref) = base.frame_id() {
+                        let key = FrameKey(frame_ref.identity());
+                        if let Ok(live_ref) = lookup.reference(key) {
+                            if live_ref == frame_ref {
+                                if let Ok(frame_state) = arena.state(key) {
+                                    let pos = if frm_wmat_valid(frame_state.flags) {
+                                        [
+                                            frame_state.world.elements[12],
+                                            frame_state.world.elements[14],
+                                        ]
+                                    } else {
+                                        [
+                                            frame_state.local.elements[12],
+                                            frame_state.local.elements[14],
+                                        ]
+                                    };
+                                    if pos[0].is_finite() && pos[1].is_finite() {
+                                        xz = Some(pos);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let fallback = base.pos();
+                    let chosen = match xz {
+                        Some(p) => p,
+                        None => [fallback[0], fallback[2]],
+                    };
+                    if chosen[0].is_finite() && chosen[1].is_finite() {
+                        radar_cars.push(chosen);
+                    }
+                }
+            }
+        }
+    }
+
+    LiveHudTelemetry {
+        health: health.clamp(0, 100),
+        max_health: 100,
+        in_car,
+        speed_kmh: sanitize_non_negative(speed_kmh),
+        speedometer_mph,
+        car_gear: gear.clamp(-1, 5),
+        car_rpm_norm: sanitize_unit(rpm_norm),
+        player_pos: [
+            sanitize_finite(player_pos[0]),
+            sanitize_finite(player_pos[1]),
+            sanitize_finite(player_pos[2]),
+        ],
+        player_yaw_rad: sanitize_finite(player_yaw_rad),
+        radar_cars,
+        mission_label: mission_label.to_string(),
+        camera_mode_label,
+        fps_or_tick: tick,
+    }
+}
+
+/// Convert a [`HudQuad`] into an untextured solid-color [`lhr_render::Mesh`]
+/// suitable for [`lhr_render::OrderedScreenBatch::push`].
+pub fn hud_quad_to_render_mesh(quad: &HudQuad) -> lhr_render::Mesh {
+    let vertices = [
+        lhr_render::Vertex {
+            position: [quad.pixel_positions[0][0], quad.pixel_positions[0][1], 0.0],
+            uv: [0.0, 0.0],
+        },
+        lhr_render::Vertex {
+            position: [quad.pixel_positions[1][0], quad.pixel_positions[1][1], 0.0],
+            uv: [1.0, 0.0],
+        },
+        lhr_render::Vertex {
+            position: [quad.pixel_positions[2][0], quad.pixel_positions[2][1], 0.0],
+            uv: [1.0, 1.0],
+        },
+        lhr_render::Vertex {
+            position: [quad.pixel_positions[3][0], quad.pixel_positions[3][1], 0.0],
+            uv: [0.0, 1.0],
+        },
+    ]
+    .to_vec();
+
+    lhr_render::Mesh {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: None,
+        material: lhr_render::RenderMaterial::OriginalNull {
+            color: [
+                sanitize_unit(quad.color[0]),
+                sanitize_unit(quad.color[1]),
+                sanitize_unit(quad.color[2]),
+                sanitize_unit(quad.color[3]),
+            ],
+            sort_center: [0.0, 0.0, 0.0],
+            visual_z_bias: false,
+        },
+    }
+}
+
+/// Build solid-color screen-space HUD quads with finite NDC and pixel
+/// coordinates for GPU overlay rendering.
+pub fn build_hud_overlay_vertices(
+    telemetry: &LiveHudTelemetry,
+    viewport: [u32; 2],
+) -> Vec<HudQuad> {
+    if viewport[0] == 0 || viewport[1] == 0 {
+        return Vec::new();
+    }
+    let layout = HudLayout::for_viewport(viewport[0], viewport[1]);
+    let w = viewport[0] as f32;
+    let h = viewport[1] as f32;
+    let mut quads = Vec::with_capacity(96);
+
+    // 1. Top-left circular brass-rimmed mini-radar.
+    push_polygon_disc_quads(
+        &mut quads,
+        w,
+        h,
+        layout.radar_cx,
+        layout.radar_cy,
+        layout.radar_outer_r,
+        16,
+        rgba_u8_to_f32(COL_BRASS_OUTER),
+    );
+    push_polygon_disc_quads(
+        &mut quads,
+        w,
+        h,
+        layout.radar_cx,
+        layout.radar_cy,
+        layout.radar_inner_r,
+        16,
+        rgba_u8_to_f32(COL_RADAR_DISC),
+    );
+    // Subtle crosshairs.
+    let cross_t = (1.0 * layout.scale).max(0.75);
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        layout.radar_cx - layout.radar_inner_r + 2.0 * layout.scale,
+        layout.radar_cy - cross_t * 0.5,
+        (layout.radar_inner_r - 2.0 * layout.scale).max(1.0) * 2.0,
+        cross_t,
+        rgba_u8_to_f32(COL_RADAR_CROSSHAIR),
+    );
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        layout.radar_cx - cross_t * 0.5,
+        layout.radar_cy - layout.radar_inner_r + 2.0 * layout.scale,
+        cross_t,
+        (layout.radar_inner_r - 2.0 * layout.scale).max(1.0) * 2.0,
+        rgba_u8_to_f32(COL_RADAR_CROSSHAIR),
+    );
+    // North marker rotated by player yaw.
+    let yaw = sanitize_finite(telemetry.player_yaw_rad);
+    let (sy, cy) = yaw.sin_cos();
+    let north_r = (layout.radar_inner_r - 5.0 * layout.scale).max(1.0);
+    let nx = layout.radar_cx + (-sy) * north_r;
+    let ny = layout.radar_cy + (-cy) * north_r;
+    let n_half = (3.5 * layout.scale).max(1.0);
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        nx - n_half,
+        ny - n_half,
+        n_half * 2.0,
+        n_half * 2.0,
+        rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
+    );
+    // Radar car blips (clipped strictly inside radar circle).
+    let blip_half = (2.6 * layout.scale).max(1.0);
+    for (idx, &car_xz) in telemetry.radar_cars.iter().enumerate() {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            car_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        ) {
+            let color = if idx % 2 == 0 {
+                COL_RADAR_CAR_CYAN
+            } else {
+                COL_RADAR_CAR_GOLD
+            };
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                layout.radar_cx + ox - blip_half,
+                layout.radar_cy + oy - blip_half,
+                blip_half * 2.0,
+                blip_half * 2.0,
+                rgba_u8_to_f32(color),
+            );
+        }
+    }
+    // Player chevron at center (two angled segments forming upward '^').
+    let chev_len = (7.0 * layout.scale).max(2.0);
+    let chev_w = (2.0 * layout.scale).max(0.9);
+    push_segment_quad(
+        &mut quads,
+        w,
+        h,
+        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
+        [
+            layout.radar_cx - chev_len * 0.65,
+            layout.radar_cy + chev_len * 0.55,
+        ],
+        chev_w,
+        rgba_u8_to_f32(COL_IVORY_BRIGHT),
+    );
+    push_segment_quad(
+        &mut quads,
+        w,
+        h,
+        [layout.radar_cx, layout.radar_cy - chev_len * 0.7],
+        [
+            layout.radar_cx + chev_len * 0.65,
+            layout.radar_cy + chev_len * 0.55,
+        ],
+        chev_w,
+        rgba_u8_to_f32(COL_IVORY_BRIGHT),
+    );
+
+    // 2. Bottom-left health & status card.
+    let bw = (2.0 * layout.scale).max(1.0);
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        layout.card_x,
+        layout.card_y,
+        layout.card_w,
+        layout.card_h,
+        rgba_u8_to_f32(COL_BRASS_OUTER),
+    );
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        layout.card_x + bw,
+        layout.card_y + bw,
+        (layout.card_w - 2.0 * bw).max(1.0),
+        (layout.card_h - 2.0 * bw).max(1.0),
+        rgba_u8_to_f32(COL_PANEL_BG),
+    );
+    // Health bar track.
+    push_rect_quad(
+        &mut quads,
+        w,
+        h,
+        layout.bar_x,
+        layout.bar_y,
+        layout.bar_w,
+        layout.bar_h,
+        rgba_u8_to_f32(COL_PANEL_RECESS),
+    );
+    let health_frac = health_fraction(telemetry.health, telemetry.max_health);
+    if health_frac > 0.0 {
+        let fill_w = (layout.bar_w * health_frac).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            layout.bar_x,
+            layout.bar_y,
+            fill_w,
+            layout.bar_h,
+            rgba_u8_to_f32(health_bar_color(health_frac)),
+        );
+    }
+
+    // 3. Bottom-right analog speedometer dial (only when in_car).
+    if telemetry.in_car {
+        push_polygon_disc_quads(
+            &mut quads,
+            w,
+            h,
+            layout.speedo_cx,
+            layout.speedo_cy,
+            layout.speedo_outer_r,
+            20,
+            rgba_u8_to_f32(COL_BRASS_OUTER),
+        );
+        push_polygon_disc_quads(
+            &mut quads,
+            w,
+            h,
+            layout.speedo_cx,
+            layout.speedo_cy,
+            layout.speedo_inner_r,
+            20,
+            rgba_u8_to_f32(COL_DIAL_FACE),
+        );
+        // 13 major tick marks (0..=120).
+        for step in 0..=12 {
+            let t = step as f32 / 12.0;
+            let angle = dial_angle_for_norm(t);
+            let (dx, dy) = dial_dir(angle);
+            let r_out = layout.speedo_inner_r - 2.5 * layout.scale;
+            let r_in = layout.speedo_inner_r - 9.5 * layout.scale;
+            let color = if step >= 10 {
+                COL_CRIMSON_BRIGHT
+            } else {
+                COL_IVORY
+            };
+            push_segment_quad(
+                &mut quads,
+                w,
+                h,
+                [layout.speedo_cx + dx * r_in, layout.speedo_cy + dy * r_in],
+                [layout.speedo_cx + dx * r_out, layout.speedo_cy + dy * r_out],
+                (1.6 * layout.scale).max(0.8),
+                rgba_u8_to_f32(color),
+            );
+        }
+        // Redline arc segments (75%..100%).
+        let redline_color = if sanitize_unit(telemetry.car_rpm_norm) > 0.78 {
+            COL_CRIMSON_BRIGHT
+        } else {
+            COL_CRIMSON
+        };
+        let r_arc = layout.speedo_inner_r - 4.0 * layout.scale;
+        for seg in 0..6 {
+            let t0 = 0.75 + 0.25 * (seg as f32 / 6.0);
+            let t1 = 0.75 + 0.25 * ((seg + 1) as f32 / 6.0);
+            let (x0, y0) = dial_dir(dial_angle_for_norm(t0));
+            let (x1, y1) = dial_dir(dial_angle_for_norm(t1));
+            push_segment_quad(
+                &mut quads,
+                w,
+                h,
+                [layout.speedo_cx + x0 * r_arc, layout.speedo_cy + y0 * r_arc],
+                [layout.speedo_cx + x1 * r_arc, layout.speedo_cy + y1 * r_arc],
+                (2.4 * layout.scale).max(1.0),
+                rgba_u8_to_f32(redline_color),
+            );
+        }
+        // Crimson speedometer needle.
+        let speed_norm = speed_dial_norm(telemetry.speed_kmh, telemetry.speedometer_mph);
+        let needle_angle = dial_angle_for_norm(speed_norm);
+        let (nx, ny) = dial_dir(needle_angle);
+        let tip_r = layout.speedo_inner_r - 11.0 * layout.scale;
+        let tail_r = 9.0 * layout.scale;
+        push_segment_quad(
+            &mut quads,
+            w,
+            h,
+            [
+                layout.speedo_cx - nx * tail_r,
+                layout.speedo_cy - ny * tail_r,
+            ],
+            [layout.speedo_cx + nx * tip_r, layout.speedo_cy + ny * tip_r],
+            (2.8 * layout.scale).max(1.0),
+            rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
+        );
+        // Brass center cap.
+        let cap_r = (4.5 * layout.scale).max(1.5);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            layout.speedo_cx - cap_r,
+            layout.speedo_cy - cap_r,
+            cap_r * 2.0,
+            cap_r * 2.0,
+            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
+        );
+        // Gear badge frame.
+        let gb_w = (20.0 * layout.scale).max(5.0);
+        let gb_h = (14.0 * layout.scale).max(4.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            layout.speedo_cx - gb_w * 0.5,
+            layout.speedo_cy + 14.0 * layout.scale,
+            gb_w,
+            gb_h,
+            rgba_u8_to_f32(COL_BRASS_SHADOW),
+        );
+    }
+
+    quads
+}
+
+/// Push all GPU overlay quads for `telemetry` into an existing
+/// [`lhr_render::OrderedScreenBatch`].
+pub fn push_hud_overlay_to_batch(
+    batch: &mut lhr_render::OrderedScreenBatch<'_>,
+    telemetry: &LiveHudTelemetry,
+    viewport: [u32; 2],
+) -> Result<(), String> {
+    for quad in build_hud_overlay_vertices(telemetry, viewport) {
+        batch.push(hud_quad_to_render_mesh(&quad))?;
+    }
+    Ok(())
+}
+
+/// Render the full 1930s Mafia HUD (including crisp 5x7 bitmap typography and
+/// anti-aliased speedometer needle) into a transparent RGBA8
+/// [`lhr_render::Texture`] ready for `Renderer::update_texture` +
+/// `Renderer::render_scene_frame_with_overlay`.
+pub fn build_hud_overlay_texture(
+    width: u32,
+    height: u32,
+    telemetry: &LiveHudTelemetry,
+) -> lhr_render::Texture {
+    let w = width.max(1);
+    let h = height.max(1);
+    let mut rgba = vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)];
+    composite_hud_rgba8(&mut rgba, w, h, telemetry);
+    lhr_render::Texture {
+        width: w,
+        height: h,
+        rgba,
+        repeat: [false, false],
+    }
+}
+
+/// Create a fullscreen design-canvas overlay [`lhr_render::Mesh`] carrying a
+/// HUD [`lhr_render::Texture`] for `Renderer::render_scene_frame_with_overlay`.
+pub fn build_hud_overlay_mesh(
+    design: [f32; 2],
+    texture: Arc<lhr_render::Texture>,
+) -> lhr_render::Mesh {
+    let dw = if design[0].is_finite() && design[0] > 0.0 {
+        design[0]
+    } else {
+        texture.width as f32
+    };
+    let dh = if design[1].is_finite() && design[1] > 0.0 {
+        design[1]
+    } else {
+        texture.height as f32
+    };
+    lhr_render::Mesh {
+        vertices: vec![
+            lhr_render::Vertex {
+                position: [0.0, 0.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            lhr_render::Vertex {
+                position: [dw, 0.0, 0.0],
+                uv: [1.0, 0.0],
+            },
+            lhr_render::Vertex {
+                position: [dw, dh, 0.0],
+                uv: [1.0, 1.0],
+            },
+            lhr_render::Vertex {
+                position: [0.0, dh, 0.0],
+                uv: [0.0, 1.0],
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: Some(texture),
+        material: lhr_render::RenderMaterial::Legacy,
+    }
+}
+
+/// Alpha-composite the 1930s Mafia HUD directly onto an RGBA8 framebuffer.
+///
+/// Safely handles arbitrary viewport sizes (including tiny `64x64` targets and
+/// degenerate zero-sized or short buffers) without out-of-bounds panics.
+pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: &LiveHudTelemetry) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return;
+    };
+    if rgba.len() < byte_len {
+        return;
+    }
+
+    let layout = HudLayout::for_viewport(width, height);
+    let mut canvas = Canvas {
+        rgba: &mut rgba[..byte_len],
+        width: width as i32,
+        height: height as i32,
+    };
+
+    draw_radar_widget(&mut canvas, &layout, telemetry);
+    draw_health_card(&mut canvas, &layout, telemetry);
+    if telemetry.in_car {
+        draw_speedometer_dial(&mut canvas, &layout, telemetry);
+    }
+}
+
+/// Load a PNG from `png_path`, alpha-composite the 1930s Mafia HUD onto its
+/// RGBA8 pixels, and write the updated PNG back to `png_path`.
+pub fn composite_hud_on_png(png_path: &Path, telemetry: &LiveHudTelemetry) -> Result<(), String> {
+    let bytes = std::fs::read(png_path)
+        .map_err(|e| format!("Cannot read PNG '{}': {e}", png_path.display()))?;
+    let (width, height, mut rgba) = decode_png_to_rgba8(&bytes)?;
+    composite_hud_rgba8(&mut rgba, width, height, telemetry);
+    let encoded = encode_rgba8_to_png_bytes(width, height, &rgba)?;
+    std::fs::write(png_path, encoded)
+        .map_err(|e| format!("Cannot write PNG '{}': {e}", png_path.display()))?;
+    Ok(())
+}
+
+/// Encode an RGBA8 pixel buffer into standard PNG bytes (pure safe Rust, zero
+/// external dependencies).
+pub fn encode_rgba8_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    png_codec::encode_png_rgba8(width, height, rgba)
+}
+
+/// Decode a standard non-interlaced 8-bit PNG into `(width, height, rgba8)`
+/// (pure safe Rust, zero external dependencies).
+pub fn decode_png_to_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    png_codec::decode_png_rgba8(bytes)
+}
+
+// ============================================================================
+// 1930s Mafia Color Palette
+// ============================================================================
+
+const COL_PANEL_BG: [u8; 4] = [18, 15, 13, 212];
+const COL_PANEL_RECESS: [u8; 4] = [9, 8, 7, 232];
+const COL_BRASS_OUTER: [u8; 4] = [186, 146, 74, 245];
+const COL_BRASS_HIGHLIGHT: [u8; 4] = [228, 194, 120, 250];
+const COL_BRASS_SHADOW: [u8; 4] = [92, 68, 32, 240];
+const COL_IVORY: [u8; 4] = [240, 230, 204, 255];
+const COL_IVORY_BRIGHT: [u8; 4] = [252, 249, 240, 255];
+const COL_CREAM_MUTED: [u8; 4] = [196, 182, 152, 235];
+const COL_CRIMSON: [u8; 4] = [166, 26, 22, 255];
+const COL_CRIMSON_BRIGHT: [u8; 4] = [224, 42, 32, 255];
+const COL_RADAR_DISC: [u8; 4] = [14, 21, 18, 208];
+const COL_RADAR_CROSSHAIR: [u8; 4] = [146, 126, 84, 96];
+const COL_RADAR_RING: [u8; 4] = [146, 126, 84, 76];
+const COL_RADAR_CAR_CYAN: [u8; 4] = [84, 220, 236, 255];
+const COL_RADAR_CAR_GOLD: [u8; 4] = [246, 204, 86, 255];
+const COL_DIAL_FACE: [u8; 4] = [14, 12, 11, 232];
+const COL_SHADOW: [u8; 4] = [0, 0, 0, 165];
+
+// ============================================================================
+// Shared HUD Layout & Math Helpers
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct HudLayout {
+    scale: f32,
+    radar_cx: f32,
+    radar_cy: f32,
+    radar_outer_r: f32,
+    radar_inner_r: f32,
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    bar_x: f32,
+    bar_y: f32,
+    bar_w: f32,
+    bar_h: f32,
+    speedo_cx: f32,
+    speedo_cy: f32,
+    speedo_outer_r: f32,
+    speedo_inner_r: f32,
+}
+
+impl HudLayout {
+    fn for_viewport(width: u32, height: u32) -> Self {
+        let w = width as f32;
+        let h = height as f32;
+        let scale = (w / 360.0).min(h / 260.0).clamp(0.14, 1.0);
+
+        // Top-left 112x112 circular radar at scale = 1.0 (radius 56, margin 16).
+        let radar_outer_r = (56.0 * scale).max(4.0);
+        let radar_bezel = (5.5 * scale).max(1.2);
+        let radar_inner_r = (radar_outer_r - radar_bezel).max(2.0);
+        let radar_margin = (16.0 * scale).max(2.0);
+        let radar_cx = radar_margin + radar_outer_r;
+        let radar_cy = radar_margin + radar_outer_r;
+
+        // Bottom-left health & status card (216x72 at scale = 1.0).
+        let card_margin = (16.0 * scale).max(2.0);
+        let card_w = (216.0 * scale).min((w * 0.48).max(12.0));
+        let card_h = (72.0 * scale).min((h * 0.36).max(10.0));
+        let card_x = card_margin;
+        let card_y = (h - card_margin - card_h).max(0.0);
+
+        let pad_x = (12.0 * scale).max(2.0);
+        let bar_x = card_x + pad_x;
+        let bar_y = card_y + card_h * 0.38;
+        let bar_w = (card_w - 2.0 * pad_x).max(4.0);
+        let bar_h = (15.0 * scale).max(3.0);
+
+        // Bottom-right analog speedometer dial (radius 64 at scale = 1.0).
+        let speedo_outer_r = (64.0 * scale).max(5.0);
+        let speedo_bezel = (6.5 * scale).max(1.4);
+        let speedo_inner_r = (speedo_outer_r - speedo_bezel).max(2.5);
+        let speedo_margin = (18.0 * scale).max(2.0);
+        let speedo_cx = (w - speedo_margin - speedo_outer_r).max(speedo_outer_r);
+        let speedo_cy = (h - speedo_margin - speedo_outer_r).max(speedo_outer_r);
+
+        Self {
+            scale,
+            radar_cx,
+            radar_cy,
+            radar_outer_r,
+            radar_inner_r,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            speedo_cx,
+            speedo_cy,
+            speedo_outer_r,
+            speedo_inner_r,
+        }
+    }
+}
+
+fn sanitize_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_non_negative(v: f32) -> f32 {
+    let f = sanitize_finite(v);
+    if f < 0.0 {
+        0.0
+    } else {
+        f
+    }
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    sanitize_finite(v).clamp(0.0, 1.0)
+}
+
+fn health_fraction(health: i32, max_health: i32) -> f32 {
+    if max_health <= 0 {
+        return 0.0;
+    }
+    (health.clamp(0, max_health) as f32 / max_health as f32).clamp(0.0, 1.0)
+}
+
+/// Crimson-to-gold gradient across normalized health `0.0..=1.0`.
+fn health_bar_color(t: f32) -> [u8; 4] {
+    let t = sanitize_unit(t);
+    let r = lerp_u8(184, 224, t);
+    let g = lerp_u8(30, 174, t);
+    let b = lerp_u8(26, 62, t);
+    [r, g, b, 248]
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0);
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn rgba_u8_to_f32(c: [u8; 4]) -> [f32; 4] {
+    [
+        c[0] as f32 / 255.0,
+        c[1] as f32 / 255.0,
+        c[2] as f32 / 255.0,
+        c[3] as f32 / 255.0,
+    ]
+}
+
+/// Project a world `[x, z]` point into the radar's local pixel offset
+/// `[ox, oy]` (`+X` right, `-Y` forward/up), returning `None` if outside the
+/// radar range.
+fn world_to_radar_offset(
+    player_pos: [f32; 3],
+    player_yaw_rad: f32,
+    car_xz: [f32; 2],
+    max_range_m: f32,
+    inner_radius: f32,
+    scale: f32,
+) -> Option<[f32; 2]> {
+    if !car_xz[0].is_finite()
+        || !car_xz[1].is_finite()
+        || !player_pos[0].is_finite()
+        || !player_pos[2].is_finite()
+        || !player_yaw_rad.is_finite()
+        || max_range_m <= 0.0
+    {
+        return None;
+    }
+    let dx = car_xz[0] - player_pos[0];
+    let dz = car_xz[1] - player_pos[2];
+    let dist_sq = dx * dx + dz * dz;
+    if !dist_sq.is_finite() || dist_sq > max_range_m * max_range_m {
+        return None;
+    }
+    let (sy, cy) = player_yaw_rad.sin_cos();
+    let rel_right = dx * cy - dz * sy;
+    let rel_forward = dx * sy + dz * cy;
+    let usable_r = (inner_radius - 3.5 * scale).max(1.0);
+    let ox = (rel_right / max_range_m) * usable_r;
+    let oy = -(rel_forward / max_range_m) * usable_r;
+    if ox * ox + oy * oy > usable_r * usable_r {
+        return None;
+    }
+    Some([ox, oy])
+}
+
+/// Speedometer sweep angle (radians from 12-o'clock, clockwise positive):
+/// spans `-135 deg` (7:30) through `0 deg` (12:00) to `+135 deg` (4:30).
+fn dial_angle_for_norm(t: f32) -> f32 {
+    let clamped = sanitize_unit(t);
+    (-135.0_f32 + clamped * 270.0_f32).to_radians()
+}
+
+/// Unit direction vector in screen space (`+X` right, `+Y` down) for a
+/// clockwise-from-up dial angle.
+fn dial_dir(angle_rad: f32) -> (f32, f32) {
+    let (s, c) = angle_rad.sin_cos();
+    (s, -c)
+}
+
+fn displayed_speed(speed_kmh: f32, mph: bool) -> f32 {
+    let kmh = sanitize_non_negative(speed_kmh);
+    if mph {
+        kmh * 0.621_371_2
+    } else {
+        kmh
+    }
+}
+
+fn speed_dial_norm(speed_kmh: f32, mph: bool) -> f32 {
+    let val = displayed_speed(speed_kmh, mph);
+    let max_dial = if mph { 120.0 } else { 200.0 };
+    (val / max_dial).clamp(0.0, 1.0)
+}
+
+fn format_gear_badge(gear: i32) -> &'static str {
+    match gear {
+        g if g < 0 => "R",
+        0 => "N",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        _ => "5",
+    }
+}
+
+fn format_speed_readout(speed_kmh: f32, mph: bool) -> String {
+    let val = displayed_speed(speed_kmh, mph).round().clamp(0.0, 999.0) as u32;
+    if mph {
+        format!("{val} MPH")
+    } else {
+        format!("{val} KM/H")
+    }
+}
+
+// ============================================================================
+// GPU Quad Helpers
+// ============================================================================
+
+fn pixel_to_ndc(px: f32, py: f32, vw: f32, vh: f32) -> [f32; 2] {
+    let x = ((sanitize_finite(px) / vw) * 2.0 - 1.0).clamp(-2.0, 2.0);
+    let y = (1.0 - (sanitize_finite(py) / vh) * 2.0).clamp(-2.0, 2.0);
+    [x, y]
+}
+
+fn make_hud_quad(corners: [[f32; 2]; 4], vw: f32, vh: f32, color: [f32; 4]) -> HudQuad {
+    let pixel_positions = [
+        [
+            sanitize_finite(corners[0][0]),
+            sanitize_finite(corners[0][1]),
+        ],
+        [
+            sanitize_finite(corners[1][0]),
+            sanitize_finite(corners[1][1]),
+        ],
+        [
+            sanitize_finite(corners[2][0]),
+            sanitize_finite(corners[2][1]),
+        ],
+        [
+            sanitize_finite(corners[3][0]),
+            sanitize_finite(corners[3][1]),
+        ],
+    ];
+    let ndc_positions = [
+        pixel_to_ndc(pixel_positions[0][0], pixel_positions[0][1], vw, vh),
+        pixel_to_ndc(pixel_positions[1][0], pixel_positions[1][1], vw, vh),
+        pixel_to_ndc(pixel_positions[2][0], pixel_positions[2][1], vw, vh),
+        pixel_to_ndc(pixel_positions[3][0], pixel_positions[3][1], vw, vh),
+    ];
+    HudQuad {
+        pixel_positions,
+        ndc_positions,
+        color: [
+            sanitize_unit(color[0]),
+            sanitize_unit(color[1]),
+            sanitize_unit(color[2]),
+            sanitize_unit(color[3]),
+        ],
+    }
+}
+
+fn push_rect_quad(
+    out: &mut Vec<HudQuad>,
+    vw: f32,
+    vh: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    out.push(make_hud_quad(
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+        vw,
+        vh,
+        color,
+    ));
+}
+
+fn push_segment_quad(
+    out: &mut Vec<HudQuad>,
+    vw: f32,
+    vh: f32,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() || len < 1e-4 {
+        return;
+    }
+    let half = (thickness * 0.5).max(0.4);
+    let nx = -dy / len * half;
+    let ny = dx / len * half;
+    out.push(make_hud_quad(
+        [
+            [p0[0] + nx, p0[1] + ny],
+            [p1[0] + nx, p1[1] + ny],
+            [p1[0] - nx, p1[1] - ny],
+            [p0[0] - nx, p0[1] - ny],
+        ],
+        vw,
+        vh,
+        color,
+    ));
+}
+
+/// Approximate a filled disc as radial trapezoid/triangle-pair quads around
+/// `(cx, cy)`.
+fn push_polygon_disc_quads(
+    out: &mut Vec<HudQuad>,
+    vw: f32,
+    vh: f32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    segments: usize,
+    color: [f32; 4],
+) {
+    if radius <= 0.0 || segments < 4 {
+        return;
+    }
+    // Pair adjacent wedges into quads `[center, v0, v1, v2]`.
+    let pairs = (segments / 2).max(2);
+    let total = pairs * 2;
+    for i in 0..pairs {
+        let a0 = (i * 2) as f32 / total as f32 * TAU;
+        let a1 = (i * 2 + 1) as f32 / total as f32 * TAU;
+        let a2 = (i * 2 + 2) as f32 / total as f32 * TAU;
+        let v0 = [cx + a0.cos() * radius, cy + a0.sin() * radius];
+        let v1 = [cx + a1.cos() * radius, cy + a1.sin() * radius];
+        let v2 = [cx + a2.cos() * radius, cy + a2.sin() * radius];
+        out.push(make_hud_quad([[cx, cy], v0, v1, v2], vw, vh, color));
+    }
+}
+
+// ============================================================================
+// Software RGBA8 Canvas & Anti-Aliased Primitives
+// ============================================================================
+
+struct Canvas<'a> {
+    rgba: &'a mut [u8],
+    width: i32,
+    height: i32,
+}
+
+impl Canvas<'_> {
+    #[inline]
+    fn blend_pixel(&mut self, x: i32, y: i32, color: [u8; 4], coverage: f32) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cov = coverage.clamp(0.0, 1.0);
+        if cov <= 0.0 || color[3] == 0 {
+            return;
+        }
+        let src_a = (color[3] as f32 / 255.0) * cov;
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let dst = &mut self.rgba[idx..idx + 4];
+        let dst_a = dst[3] as f32 / 255.0;
+        let out_a = src_a + dst_a * (1.0 - src_a);
+        if out_a <= 1e-6 {
+            return;
+        }
+        let inv_out_a = 1.0 / out_a;
+        for ch in 0..3 {
+            let s = color[ch] as f32;
+            let d = dst[ch] as f32;
+            let blended = (s * src_a + d * dst_a * (1.0 - src_a)) * inv_out_a;
+            dst[ch] = blended.round().clamp(0.0, 255.0) as u8;
+        }
+        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    fn fill_rect(&mut self, x0: f32, y0: f32, w: f32, h: f32, color: [u8; 4]) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let ix0 = (x0.floor() as i32).max(0);
+        let iy0 = (y0.floor() as i32).max(0);
+        let ix1 = ((x0 + w).ceil() as i32).min(self.width);
+        let iy1 = ((y0 + h).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let cy = ((y as f32 + 1.0).min(y0 + h) - (y as f32).max(y0)).clamp(0.0, 1.0);
+            for x in ix0..ix1 {
+                let cx = ((x as f32 + 1.0).min(x0 + w) - (x as f32).max(x0)).clamp(0.0, 1.0);
+                self.blend_pixel(x, y, color, cx * cy);
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, thickness: f32, color: [u8; 4]) {
+        let t = thickness.max(1.0).min(w * 0.5).min(h * 0.5);
+        self.fill_rect(x, y, w, t, color);
+        self.fill_rect(x, y + h - t, w, t, color);
+        self.fill_rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
+        self.fill_rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
+    }
+
+    fn fill_circle_aa(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+        if radius <= 0.0 {
+            return;
+        }
+        let ix0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + radius + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + radius + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_ring_aa(&mut self, cx: f32, cy: f32, r_inner: f32, r_outer: f32, color: [u8; 4]) {
+        if r_outer <= r_inner || r_outer <= 0.0 {
+            return;
+        }
+        let ix0 = ((cx - r_outer - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - r_outer - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + r_outer + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + r_outer + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov_out = (r_outer + 0.5 - dist).clamp(0.0, 1.0);
+                let cov_in = (dist - (r_inner - 0.5)).clamp(0.0, 1.0);
+                let cov = cov_out.min(cov_in);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased dial arc from `norm_start` to `norm_end` along the 270-deg
+    /// speedometer sweep.
+    fn stroke_dial_arc_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_inner: f32,
+        r_outer: f32,
+        norm_start: f32,
+        norm_end: f32,
+        color: [u8; 4],
+    ) {
+        if r_outer <= r_inner || norm_end <= norm_start {
+            return;
+        }
+        let a_start = dial_angle_for_norm(norm_start);
+        let a_end = dial_angle_for_norm(norm_end);
+        let ix0 = ((cx - r_outer - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - r_outer - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + r_outer + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + r_outer + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < r_inner - 1.0 || dist > r_outer + 1.0 {
+                    continue;
+                }
+                // Angle clockwise from up: atan2(dx, -dy) in [-PI, PI].
+                let angle = dx.atan2(-dy);
+                if angle < a_start || angle > a_end {
+                    continue;
+                }
+                let cov_out = (r_outer + 0.5 - dist).clamp(0.0, 1.0);
+                let cov_in = (dist - (r_inner - 0.5)).clamp(0.0, 1.0);
+                let cov = cov_out.min(cov_in);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased tapered capsule segment (for speedometer needle, dial ticks,
+    /// and player chevron).
+    fn draw_tapered_segment_aa(
+        &mut self,
+        p0: [f32; 2],
+        p1: [f32; 2],
+        r0: f32,
+        r1: f32,
+        color: [u8; 4],
+        clip_circle: Option<(f32, f32, f32)>,
+    ) {
+        let vx = p1[0] - p0[0];
+        let vy = p1[1] - p0[1];
+        let len_sq = vx * vx + vy * vy;
+        let max_r = r0.max(r1).max(0.5);
+        let min_x = p0[0].min(p1[0]) - max_r - 1.5;
+        let max_x = p0[0].max(p1[0]) + max_r + 1.5;
+        let min_y = p0[1].min(p1[1]) - max_r - 1.5;
+        let max_y = p0[1].max(p1[1]) + max_r + 1.5;
+        let ix0 = (min_x.floor() as i32).max(0);
+        let iy0 = (min_y.floor() as i32).max(0);
+        let ix1 = (max_x.ceil() as i32).min(self.width);
+        let iy1 = (max_y.ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                if let Some((ccx, ccy, cr)) = clip_circle {
+                    let cdx = px - ccx;
+                    let cdy = py - ccy;
+                    if cdx * cdx + cdy * cdy > cr * cr {
+                        continue;
+                    }
+                }
+                let t = if len_sq > 1e-6 {
+                    (((px - p0[0]) * vx + (py - p0[1]) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = p0[0] + vx * t;
+                let cy = p0[1] + vy * t;
+                let dx = px - cx;
+                let dy = py - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let rad = r0 + (r1 - r0) * t;
+                let cov = (rad + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    fn fill_circle_clipped_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: [u8; 4],
+        clip_cx: f32,
+        clip_cy: f32,
+        clip_r: f32,
+    ) {
+        let ix0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + radius + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + radius + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let cdx = px - clip_cx;
+                let cdy = py - clip_cy;
+                let clip_cov = (clip_r + 0.5 - (cdx * cdx + cdy * cdy).sqrt()).clamp(0.0, 1.0);
+                if clip_cov <= 0.0 {
+                    continue;
+                }
+                let dx = px - cx;
+                let dy = py - cy;
+                let cov = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * clip_cov;
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Render a crisp 5x7 ASCII bitmap string with a 1px dark drop shadow.
+    fn draw_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        pixel_scale: i32,
+        color: [u8; 4],
+        shadow: bool,
+    ) {
+        let s = pixel_scale.max(1);
+        let advance = 6 * s;
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            let glyph = glyph_5x7(ch);
+            for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5 {
+                    if (row_bits & (1 << (4 - col_idx))) != 0 {
+                        let gx = cursor_x + col_idx * s;
+                        let gy = y + (row_idx as i32) * s;
+                        if shadow {
+                            for sy in 0..s {
+                                for sx in 0..s {
+                                    self.blend_pixel(gx + sx + 1, gy + sy + 1, COL_SHADOW, 1.0);
+                                }
+                            }
+                        }
+                        for sy in 0..s {
+                            for sx in 0..s {
+                                self.blend_pixel(gx + sx, gy + sy, color, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+            cursor_x += advance;
+        }
+    }
+}
+
+fn text_width_px(text: &str, pixel_scale: i32) -> i32 {
+    let count = text.chars().count() as i32;
+    if count <= 0 {
+        return 0;
+    }
+    let s = pixel_scale.max(1);
+    count * 6 * s - s
+}
+
+// ============================================================================
+// HUD Widgets (Software Compositor)
+// ============================================================================
+
+fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let cx = layout.radar_cx;
+    let cy = layout.radar_cy;
+    let r_out = layout.radar_outer_r;
+    let r_in = layout.radar_inner_r;
+    let sc = layout.scale;
+
+    // Soft drop shadow halo.
+    canvas.fill_circle_aa(
+        cx + 1.5 * sc,
+        cy + 2.0 * sc,
+        r_out + 1.5 * sc,
+        [0, 0, 0, 110],
+    );
+    // Dark translucent radar disc.
+    canvas.fill_circle_aa(cx, cy, r_in + 0.5, COL_RADAR_DISC);
+
+    // Subtle concentric range ring and crosshairs inside the disc.
+    canvas.stroke_ring_aa(
+        cx,
+        cy,
+        (r_in * 0.5 - 0.6 * sc).max(0.5),
+        r_in * 0.5 + 0.6 * sc,
+        COL_RADAR_RING,
+    );
+    canvas.draw_tapered_segment_aa(
+        [cx - r_in + 1.5 * sc, cy],
+        [cx + r_in - 1.5 * sc, cy],
+        (0.5 * sc).max(0.35),
+        (0.5 * sc).max(0.35),
+        COL_RADAR_CROSSHAIR,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        [cx, cy - r_in + 1.5 * sc],
+        [cx, cy + r_in - 1.5 * sc],
+        (0.5 * sc).max(0.35),
+        (0.5 * sc).max(0.35),
+        COL_RADAR_CROSSHAIR,
+        Some((cx, cy, r_in)),
+    );
+
+    // Brass Art-Deco multi-stepped bezel.
+    let mid_r = r_in + (r_out - r_in) * 0.35;
+    let hi_r = r_in + (r_out - r_in) * 0.72;
+    canvas.stroke_ring_aa(cx, cy, r_in, mid_r, COL_BRASS_SHADOW);
+    canvas.stroke_ring_aa(cx, cy, mid_r, hi_r, COL_BRASS_OUTER);
+    canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
+
+    // Radar car blips rotated by player_yaw_rad and strictly clipped inside r_in.
+    let yaw = sanitize_finite(telemetry.player_yaw_rad);
+    let blip_r = (3.0 * sc).max(1.2);
+    for (idx, &car_xz) in telemetry.radar_cars.iter().enumerate() {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            car_xz,
+            RADAR_WORLD_RANGE_METERS,
+            r_in,
+            sc,
+        ) {
+            let bx = cx + ox;
+            let by = cy + oy;
+            let blip_color = if idx % 2 == 0 {
+                COL_RADAR_CAR_CYAN
+            } else {
+                COL_RADAR_CAR_GOLD
+            };
+            canvas.fill_circle_clipped_aa(bx, by, blip_r + 1.0 * sc, [8, 8, 8, 220], cx, cy, r_in);
+            canvas.fill_circle_clipped_aa(bx, by, blip_r, blip_color, cx, cy, r_in);
+        }
+    }
+
+    // North 'N' badge on rim rotated by player yaw.
+    let (sy, cy_yaw) = yaw.sin_cos();
+    let north_r = (r_in - 5.5 * sc).max(1.0);
+    let nx = cx + (-sy) * north_r;
+    let ny = cy + (-cy_yaw) * north_r;
+    let badge_r = (6.5 * sc).max(1.8);
+    canvas.fill_circle_aa(nx, ny, badge_r, COL_CRIMSON);
+    canvas.stroke_ring_aa(
+        nx,
+        ny,
+        (badge_r - 1.0 * sc).max(0.5),
+        badge_r,
+        COL_BRASS_HIGHLIGHT,
+    );
+    if sc >= 0.55 {
+        let tx = (nx - 2.5).round() as i32;
+        let ty = (ny - 3.5).round() as i32;
+        canvas.draw_text(tx, ty, "N", 1, COL_IVORY_BRIGHT, true);
+    }
+
+    // Bright ivory player chevron pointing UP at radar center.
+    let tip = [cx, cy - 6.5 * sc];
+    let left_wing = [cx - 5.2 * sc, cy + 4.8 * sc];
+    let right_wing = [cx + 5.2 * sc, cy + 4.8 * sc];
+    let notch = [cx, cy + 1.8 * sc];
+    let shadow_w = (2.1 * sc).max(0.8);
+    let chev_w = (1.3 * sc).max(0.6);
+    canvas.draw_tapered_segment_aa(
+        tip,
+        left_wing,
+        shadow_w,
+        shadow_w,
+        COL_SHADOW,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        tip,
+        right_wing,
+        shadow_w,
+        shadow_w,
+        COL_SHADOW,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        tip,
+        left_wing,
+        chev_w,
+        chev_w,
+        COL_IVORY_BRIGHT,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        tip,
+        right_wing,
+        chev_w,
+        chev_w,
+        COL_IVORY_BRIGHT,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        left_wing,
+        notch,
+        chev_w * 0.85,
+        chev_w * 0.85,
+        COL_IVORY,
+        Some((cx, cy, r_in)),
+    );
+    canvas.draw_tapered_segment_aa(
+        right_wing,
+        notch,
+        chev_w * 0.85,
+        chev_w * 0.85,
+        COL_IVORY,
+        Some((cx, cy, r_in)),
+    );
+}
+
+fn draw_health_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let sc = layout.scale;
+    let x = layout.card_x;
+    let y = layout.card_y;
+    let w = layout.card_w;
+    let h = layout.card_h;
+
+    // Shadow + dark translucent card interior.
+    canvas.fill_rect(x + 2.0 * sc, y + 2.0 * sc, w, h, [0, 0, 0, 120]);
+    canvas.fill_rect(x, y, w, h, COL_PANEL_BG);
+
+    // Double brass Art-Deco border.
+    let outer_t = (2.0 * sc).max(1.0);
+    canvas.stroke_rect(x, y, w, h, outer_t, COL_BRASS_OUTER);
+    if w > 12.0 && h > 10.0 {
+        let inset = outer_t + (1.5 * sc).max(1.0);
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            (w - 2.0 * inset).max(1.0),
+            (h - 2.0 * inset).max(1.0),
+            (1.0 * sc).max(0.7),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    // Recessed health bar track.
+    canvas.fill_rect(
+        layout.bar_x,
+        layout.bar_y,
+        layout.bar_w,
+        layout.bar_h,
+        COL_PANEL_RECESS,
+    );
+    canvas.stroke_rect(
+        layout.bar_x - 1.0,
+        layout.bar_y - 1.0,
+        layout.bar_w + 2.0,
+        layout.bar_h + 2.0,
+        1.0,
+        COL_BRASS_SHADOW,
+    );
+
+    // Crimson-to-gold gradient fill across health bar.
+    let frac = health_fraction(telemetry.health, telemetry.max_health);
+    if frac > 0.0 {
+        let fill_w = (layout.bar_w * frac).max(1.0);
+        let ix0 = layout.bar_x.floor() as i32;
+        let ix1 = (layout.bar_x + fill_w).ceil() as i32;
+        let span = layout.bar_w.max(1.0);
+        for px in ix0..ix1 {
+            let local_t = ((px as f32 - layout.bar_x) / span).clamp(0.0, 1.0);
+            let col = health_bar_color(local_t);
+            canvas.fill_rect(px as f32, layout.bar_y, 1.0, layout.bar_h, col);
+        }
+        // Subtle top highlight strip along the filled bar.
+        let hi_h = (2.5 * sc).max(1.0).min(layout.bar_h * 0.35);
+        canvas.fill_rect(
+            layout.bar_x,
+            layout.bar_y,
+            fill_w,
+            hi_h,
+            [255, 244, 212, 72],
+        );
+    }
+    // Quarter tick dividers (25%, 50%, 75%) across the health bar.
+    if layout.bar_w >= 24.0 {
+        for q in 1..4 {
+            let qx = layout.bar_x + layout.bar_w * (q as f32 * 0.25);
+            canvas.fill_rect(qx, layout.bar_y, 1.0, layout.bar_h, [18, 14, 12, 130]);
+        }
+    }
+
+    // Crisp 5x7 typography when panel is large enough to host readable text.
+    if sc >= 0.55 {
+        let label_x = layout.bar_x.round() as i32;
+        let top_y = (y + 9.0 * sc).round() as i32;
+        canvas.draw_text(label_x, top_y, "HEALTH", 1, COL_IVORY, true);
+
+        let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0));
+        let health_str = format!("{health_val}");
+        let hw = text_width_px(&health_str, 1);
+        let right_x = ((layout.bar_x + layout.bar_w).round() as i32 - hw).max(label_x);
+        let num_color = if frac < 0.28 {
+            COL_CRIMSON_BRIGHT
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        canvas.draw_text(right_x, top_y, &health_str, 1, num_color, true);
+
+        // Bottom row: mission label + ON FOOT / DRIVING + camera mode.
+        let bot_y = (layout.bar_y + layout.bar_h + 7.0 * sc).round() as i32;
+        let mission_clean: String = telemetry.mission_label.chars().take(10).collect();
+        let mode_tag = if telemetry.in_car {
+            "DRIVING"
+        } else {
+            "ON FOOT"
+        };
+        let cam_clean: String = telemetry.camera_mode_label.chars().take(6).collect();
+        let status_left = if mission_clean.is_empty() {
+            mode_tag.to_string()
+        } else {
+            format!("{mission_clean} {mode_tag}")
+        };
+        canvas.draw_text(label_x, bot_y, &status_left, 1, COL_CREAM_MUTED, true);
+
+        if !cam_clean.is_empty() {
+            let cw = text_width_px(&cam_clean, 1);
+            let cam_x = (layout.bar_x + layout.bar_w).round() as i32 - cw;
+            let left_end = label_x + text_width_px(&status_left, 1) + 4;
+            if cam_x > left_end {
+                canvas.draw_text(cam_x, bot_y, &cam_clean, 1, COL_BRASS_OUTER, true);
+            }
+        }
+    }
+}
+
+fn draw_speedometer_dial(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) {
+    let cx = layout.speedo_cx;
+    let cy = layout.speedo_cy;
+    let r_out = layout.speedo_outer_r;
+    let r_in = layout.speedo_inner_r;
+    let sc = layout.scale;
+
+    // Drop shadow + dark vintage dial face.
+    canvas.fill_circle_aa(
+        cx + 2.0 * sc,
+        cy + 2.5 * sc,
+        r_out + 1.5 * sc,
+        [0, 0, 0, 125],
+    );
+    canvas.fill_circle_aa(cx, cy, r_in + 0.5, COL_DIAL_FACE);
+
+    // Subtle inner decorative brass hairline ring.
+    canvas.stroke_ring_aa(
+        cx,
+        cy,
+        (r_in * 0.62 - 0.6 * sc).max(0.5),
+        r_in * 0.62 + 0.6 * sc,
+        [140, 110, 58, 72],
+    );
+
+    // RPM live sweep arc + redline arc zone (0.75..=1.0).
+    let rpm_norm = sanitize_unit(telemetry.car_rpm_norm);
+    let rpm_r_in = (r_in - 6.5 * sc).max(1.0);
+    let rpm_r_out = (r_in - 2.0 * sc).max(rpm_r_in + 0.8);
+    // Static dark-crimson redline track.
+    canvas.stroke_dial_arc_aa(cx, cy, rpm_r_in, rpm_r_out, 0.75, 1.0, [130, 22, 20, 185]);
+    // Live RPM glow arc.
+    if rpm_norm > 0.02 {
+        let live_col = if rpm_norm >= 0.78 {
+            COL_CRIMSON_BRIGHT
+        } else {
+            [208, 162, 70, 170]
+        };
+        canvas.stroke_dial_arc_aa(
+            cx,
+            cy,
+            (rpm_r_in - 2.5 * sc).max(0.8),
+            rpm_r_in,
+            0.0,
+            rpm_norm,
+            live_col,
+        );
+    }
+
+    // Stepped 1930s brass bezel.
+    let mid_r = r_in + (r_out - r_in) * 0.35;
+    let hi_r = r_in + (r_out - r_in) * 0.72;
+    canvas.stroke_ring_aa(cx, cy, r_in, mid_r, COL_BRASS_SHADOW);
+    canvas.stroke_ring_aa(cx, cy, mid_r, hi_r, COL_BRASS_OUTER);
+    canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
+
+    // 13 major ivory tick marks (0..=120) + 12 minor ticks.
+    for step in 0..=24 {
+        let t = step as f32 / 24.0;
+        let is_major = step % 2 == 0;
+        let angle = dial_angle_for_norm(t);
+        let (dx, dy) = dial_dir(angle);
+        let tick_out = r_in - 2.0 * sc;
+        let tick_in = if is_major {
+            r_in - 10.0 * sc
+        } else {
+            r_in - 6.0 * sc
+        };
+        let tick_r = if is_major {
+            (0.95 * sc).max(0.45)
+        } else {
+            (0.55 * sc).max(0.35)
+        };
+        let tick_col = if step >= 18 {
+            COL_CRIMSON_BRIGHT
+        } else if is_major {
+            COL_IVORY
+        } else {
+            COL_CREAM_MUTED
+        };
+        canvas.draw_tapered_segment_aa(
+            [cx + dx * tick_in, cy + dy * tick_in],
+            [cx + dx * tick_out, cy + dy * tick_out],
+            tick_r,
+            tick_r,
+            tick_col,
+            Some((cx, cy, r_in)),
+        );
+    }
+
+    // Dial numerals (0, 60, 120) at normal viewport scales.
+    if sc >= 0.75 {
+        let labels = [
+            (0.0_f32, "0"),
+            (
+                0.5_f32,
+                if telemetry.speedometer_mph {
+                    "60"
+                } else {
+                    "100"
+                },
+            ),
+            (
+                1.0_f32,
+                if telemetry.speedometer_mph {
+                    "120"
+                } else {
+                    "200"
+                },
+            ),
+        ];
+        let num_r = r_in - 17.5 * sc;
+        for (norm, label) in labels {
+            let (dx, dy) = dial_dir(dial_angle_for_norm(norm));
+            let lw = text_width_px(label, 1) as f32;
+            let tx = (cx + dx * num_r - lw * 0.5).round() as i32;
+            let ty = (cy + dy * num_r - 3.5).round() as i32;
+            canvas.draw_text(tx, ty, label, 1, COL_CREAM_MUTED, true);
+        }
+    }
+
+    // Digital speed readout & gear badge in the lower half of the dial.
+    let badge_w = (18.0 * sc).max(5.0);
+    let badge_h = (13.0 * sc).max(4.0);
+    let badge_x = cx - badge_w * 0.5;
+    let badge_y = cy + 12.0 * sc;
+    canvas.fill_rect(badge_x, badge_y, badge_w, badge_h, COL_PANEL_RECESS);
+    canvas.stroke_rect(
+        badge_x,
+        badge_y,
+        badge_w,
+        badge_h,
+        (1.0 * sc).max(0.75),
+        COL_BRASS_OUTER,
+    );
+
+    if sc >= 0.55 {
+        let gear_str = format_gear_badge(telemetry.car_gear);
+        let gw = text_width_px(gear_str, 1) as f32;
+        let gx = (cx - gw * 0.5).round() as i32;
+        let gy = (badge_y + (badge_h - 7.0) * 0.5).round() as i32;
+        let gear_col = if telemetry.car_gear < 0 {
+            COL_CRIMSON_BRIGHT
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        canvas.draw_text(gx, gy, gear_str, 1, gear_col, true);
+
+        let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
+        let sw = text_width_px(&speed_str, 1) as f32;
+        let sx = (cx - sw * 0.5).round() as i32;
+        let sy = (badge_y + badge_h + 5.0 * sc).round() as i32;
+        canvas.draw_text(sx, sy, &speed_str, 1, COL_IVORY_BRIGHT, true);
+    }
+
+    // Anti-aliased tapered crimson speedometer needle (drawn above markings).
+    let speed_norm = speed_dial_norm(telemetry.speed_kmh, telemetry.speedometer_mph);
+    let angle = dial_angle_for_norm(speed_norm);
+    let (dx, dy) = dial_dir(angle);
+    let tail = [cx - dx * 10.0 * sc, cy - dy * 10.0 * sc];
+    let tip = [cx + dx * (r_in - 11.5 * sc), cy + dy * (r_in - 11.5 * sc)];
+    let tail_r = (2.1 * sc).max(0.8);
+    let tip_r = (0.75 * sc).max(0.4);
+    // Needle drop shadow.
+    canvas.draw_tapered_segment_aa(
+        [tail[0] + 1.2 * sc, tail[1] + 1.5 * sc],
+        [tip[0] + 1.2 * sc, tip[1] + 1.5 * sc],
+        tail_r + 0.3,
+        tip_r + 0.2,
+        [0, 0, 0, 140],
+        Some((cx, cy, r_in)),
+    );
+    // Crimson needle body.
+    canvas.draw_tapered_segment_aa(
+        tail,
+        tip,
+        tail_r,
+        tip_r,
+        COL_CRIMSON_BRIGHT,
+        Some((cx, cy, r_in)),
+    );
+
+    // Burnished brass center pivot cap.
+    let cap_r = (5.0 * sc).max(1.6);
+    canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
+    canvas.fill_circle_aa(cx, cy, cap_r * 0.72, COL_BRASS_HIGHLIGHT);
+}
+
+// ============================================================================
+// Built-in 5x7 Pixel ASCII Bitmap Font
+// ============================================================================
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        _ => [0; 7],
+    }
+}
+
+// ============================================================================
+// Pure-Rust PNG Encoder & Decoder (Zero Extra Dependencies)
+// ============================================================================
+
+mod png_codec {
+    const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    const MAX_DIM: u32 = 16384;
+    const MAX_BITS: usize = 15;
+
+    pub fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+            return Err("PNG dimensions out of supported range".into());
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| "PNG buffer size overflow".to_string())?;
+        if rgba.len() != expected_len {
+            return Err(format!(
+                "PNG RGBA buffer length {} does not match {}x{}x4 ({})",
+                rgba.len(),
+                width,
+                height,
+                expected_len
+            ));
+        }
+
+        let row_bytes = (width as usize) * 4;
+        let raw_len = (height as usize)
+            .checked_mul(row_bytes + 1)
+            .ok_or_else(|| "PNG scanline buffer overflow".to_string())?;
+        let mut raw = Vec::with_capacity(raw_len);
+        for y in 0..(height as usize) {
+            raw.push(0u8); // Filter type 0 (None).
+            let start = y * row_bytes;
+            raw.extend_from_slice(&rgba[start..start + row_bytes]);
+        }
+
+        // Wrap raw scanlines in a valid RFC 1950 zlib stream using stored
+        // DEFLATE blocks (RFC 1951 BTYPE=00).
+        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+        zlib.push(0x78); // CMF: deflate, 32K window
+        zlib.push(0x01); // FLG: no dict, check bits ((0x7801 % 31) == 0)
+
+        let mut offset = 0usize;
+        if raw.is_empty() {
+            zlib.push(0x01); // BFINAL=1, BTYPE=00
+            zlib.extend_from_slice(&0u16.to_le_bytes());
+            zlib.extend_from_slice(&(!0u16).to_le_bytes());
+        } else {
+            while offset < raw.len() {
+                let remaining = raw.len() - offset;
+                let chunk_len = remaining.min(65535);
+                let is_final = offset + chunk_len == raw.len();
+                zlib.push(if is_final { 0x01 } else { 0x00 });
+                let len16 = chunk_len as u16;
+                zlib.extend_from_slice(&len16.to_le_bytes());
+                zlib.extend_from_slice(&(!len16).to_le_bytes());
+                zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+                offset += chunk_len;
+            }
+        }
+        let adler = adler32(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut out = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+        out.extend_from_slice(&PNG_SIGNATURE);
+
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8; // Bit depth 8
+        ihdr[9] = 6; // Color type 6 (RGBA)
+        ihdr[10] = 0; // Compression 0 (deflate)
+        ihdr[11] = 0; // Filter 0
+        ihdr[12] = 0; // Interlace 0 (none)
+        write_chunk(&mut out, *b"IHDR", &ihdr);
+        write_chunk(&mut out, *b"IDAT", &zlib);
+        write_chunk(&mut out, *b"IEND", &[]);
+
+        Ok(out)
+    }
+
+    pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        if bytes.len() < 8 || bytes[..8] != PNG_SIGNATURE {
+            return Err("Invalid PNG signature".into());
+        }
+        let mut cursor = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut color_type = 0u8;
+        let mut saw_ihdr = false;
+        let mut saw_iend = false;
+        let mut idat = Vec::new();
+
+        while cursor + 12 <= bytes.len() {
+            let len = u32::from_be_bytes([
+                bytes[cursor],
+                bytes[cursor + 1],
+                bytes[cursor + 2],
+                bytes[cursor + 3],
+            ]) as usize;
+            let chunk_type = [
+                bytes[cursor + 4],
+                bytes[cursor + 5],
+                bytes[cursor + 6],
+                bytes[cursor + 7],
+            ];
+            let data_start = cursor + 8;
+            let data_end = data_start
+                .checked_add(len)
+                .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+            let crc_end = data_end
+                .checked_add(4)
+                .ok_or_else(|| "PNG chunk CRC overflow".to_string())?;
+            if crc_end > bytes.len() {
+                return Err("Truncated PNG chunk".into());
+            }
+            let data = &bytes[data_start..data_end];
+            let stored_crc = u32::from_be_bytes([
+                bytes[data_end],
+                bytes[data_end + 1],
+                bytes[data_end + 2],
+                bytes[data_end + 3],
+            ]);
+            let computed_crc = crc32_chunk(chunk_type, data);
+            if stored_crc != computed_crc {
+                return Err("PNG chunk CRC mismatch".into());
+            }
+            cursor = crc_end;
+
+            match &chunk_type {
+                b"IHDR" => {
+                    if saw_ihdr {
+                        return Err("Duplicate PNG IHDR chunk".into());
+                    }
+                    if data.len() != 13 {
+                        return Err("Invalid PNG IHDR length".into());
+                    }
+                    width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                    let bit_depth = data[8];
+                    color_type = data[9];
+                    let compression = data[10];
+                    let filter = data[11];
+                    let interlace = data[12];
+                    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+                        return Err("Unsupported PNG dimensions".into());
+                    }
+                    if bit_depth != 8 {
+                        return Err(format!("Unsupported PNG bit depth {bit_depth}"));
+                    }
+                    if !matches!(color_type, 0 | 2 | 4 | 6) {
+                        return Err(format!("Unsupported PNG color type {color_type}"));
+                    }
+                    if compression != 0 || filter != 0 || interlace != 0 {
+                        return Err("Unsupported PNG compression/filter/interlace mode".into());
+                    }
+                    saw_ihdr = true;
+                }
+                b"IDAT" => {
+                    if !saw_ihdr {
+                        return Err("PNG IDAT appeared before IHDR".into());
+                    }
+                    idat.extend_from_slice(data);
+                }
+                b"IEND" => {
+                    saw_iend = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if !saw_ihdr || !saw_iend {
+            return Err("PNG missing IHDR or IEND chunk".into());
+        }
+
+        let bpp: usize = match color_type {
+            0 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => return Err("Unsupported PNG color type".into()),
+        };
+        let stride = (width as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| "PNG stride overflow".to_string())?;
+        let expected_raw = (height as usize)
+            .checked_mul(stride + 1)
+            .ok_or_else(|| "PNG decoded size overflow".to_string())?;
+
+        let raw = inflate_zlib(&idat, expected_raw)?;
+        if raw.len() != expected_raw {
+            return Err(format!(
+                "PNG inflated payload length {} != expected {}",
+                raw.len(),
+                expected_raw
+            ));
+        }
+
+        let unfiltered_len = (height as usize)
+            .checked_mul(stride)
+            .ok_or_else(|| "PNG unfiltered size overflow".to_string())?;
+        let rgba_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "PNG RGBA size overflow".to_string())?;
+        let mut unfiltered = vec![0u8; unfiltered_len];
+        let mut prev_row = vec![0u8; stride];
+        for y in 0..(height as usize) {
+            let src_row_start = y * (stride + 1);
+            let filter_type = raw[src_row_start];
+            let src = &raw[src_row_start + 1..src_row_start + 1 + stride];
+            let dst = &mut unfiltered[y * stride..(y + 1) * stride];
+            match filter_type {
+                0 => dst.copy_from_slice(src),
+                1 => {
+                    for i in 0..stride {
+                        let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                        dst[i] = src[i].wrapping_add(a);
+                    }
+                }
+                2 => {
+                    for i in 0..stride {
+                        dst[i] = src[i].wrapping_add(prev_row[i]);
+                    }
+                }
+                3 => {
+                    for i in 0..stride {
+                        let a = if i >= bpp { dst[i - bpp] as u16 } else { 0 };
+                        let b = prev_row[i] as u16;
+                        dst[i] = src[i].wrapping_add(((a + b) >> 1) as u8);
+                    }
+                }
+                4 => {
+                    for i in 0..stride {
+                        let a = if i >= bpp { dst[i - bpp] } else { 0 };
+                        let b = prev_row[i];
+                        let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
+                        dst[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
+                    }
+                }
+                other => return Err(format!("Unknown PNG scanline filter type {other}")),
+            }
+            prev_row.copy_from_slice(dst);
+        }
+
+        let rgba = match color_type {
+            6 => unfiltered,
+            2 => {
+                let mut out = Vec::with_capacity(rgba_len);
+                for rgb in unfiltered.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+                out
+            }
+            4 => {
+                let mut out = Vec::with_capacity(rgba_len);
+                for ga in unfiltered.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+                }
+                out
+            }
+            0 => {
+                let mut out = Vec::with_capacity(rgba_len);
+                for &g in &unfiltered {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            _ => unreachable!(),
+        };
+
+        Ok((width, height, rgba))
+    }
+
+    fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+        let a = a as i32;
+        let b = b as i32;
+        let c = c as i32;
+        let p = a + b - c;
+        let pa = (p - a).abs();
+        let pb = (p - b).abs();
+        let pc = (p - c).abs();
+        if pa <= pb && pa <= pc {
+            a as u8
+        } else if pb <= pc {
+            b as u8
+        } else {
+            c as u8
+        }
+    }
+
+    fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32_chunk(chunk_type, data).to_be_bytes());
+    }
+
+    fn crc32_chunk(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in chunk_type.iter().chain(data.iter()) {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD_ADLER: u32 = 65521;
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in data {
+            s1 = (s1 + b as u32) % MOD_ADLER;
+            s2 = (s2 + s1) % MOD_ADLER;
+        }
+        (s2 << 16) | s1
+    }
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        byte_pos: usize,
+        bit_buf: u64,
+        bit_count: u32,
+    }
+
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                byte_pos: 0,
+                bit_buf: 0,
+                bit_count: 0,
+            }
+        }
+
+        fn ensure_bits(&mut self, n: u32) -> Result<(), String> {
+            while self.bit_count < n {
+                if self.byte_pos >= self.data.len() {
+                    return Err("Unexpected EOF in DEFLATE bitstream".into());
+                }
+                self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_count;
+                self.byte_pos += 1;
+                self.bit_count += 8;
+            }
+            Ok(())
+        }
+
+        fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+            if n == 0 {
+                return Ok(0);
+            }
+            self.ensure_bits(n)?;
+            let mask = (1u64 << n) - 1;
+            let val = (self.bit_buf & mask) as u32;
+            self.bit_buf >>= n;
+            self.bit_count -= n;
+            Ok(val)
+        }
+
+        fn align_to_byte(&mut self) {
+            let discard = self.bit_count % 8;
+            self.bit_buf >>= discard;
+            self.bit_count -= discard;
+        }
+
+        fn read_aligned_u16(&mut self) -> Result<u16, String> {
+            let lo = self.read_bits(8)? as u16;
+            let hi = self.read_bits(8)? as u16;
+            Ok(lo | (hi << 8))
+        }
+
+        fn read_aligned_bytes(&mut self, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+            // Drain any buffered full bytes first.
+            let mut remaining = len;
+            while remaining > 0 && self.bit_count >= 8 {
+                let b = (self.bit_buf & 0xff) as u8;
+                self.bit_buf >>= 8;
+                self.bit_count -= 8;
+                out.push(b);
+                remaining -= 1;
+            }
+            if remaining > self.data.len().saturating_sub(self.byte_pos) {
+                return Err("Truncated stored DEFLATE block".into());
+            }
+            out.extend_from_slice(&self.data[self.byte_pos..self.byte_pos + remaining]);
+            self.byte_pos += remaining;
+            Ok(())
+        }
+
+        fn remaining_aligned_slice(&mut self) -> &'a [u8] {
+            self.align_to_byte();
+            let buffered_bytes = (self.bit_count / 8) as usize;
+            let start = self.byte_pos.saturating_sub(buffered_bytes);
+            self.bit_buf = 0;
+            self.bit_count = 0;
+            self.byte_pos = start;
+            &self.data[start..]
+        }
+    }
+
+    struct HuffmanTree {
+        first_code: [u32; MAX_BITS + 1],
+        first_symbol: [usize; MAX_BITS + 1],
+        count: [u16; MAX_BITS + 1],
+        symbols: Vec<u16>,
+    }
+
+    impl HuffmanTree {
+        fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+            let mut bl_count = [0u16; MAX_BITS + 1];
+            for &len in lengths {
+                if (len as usize) > MAX_BITS {
+                    return Err("Invalid Huffman code length".into());
+                }
+                if len > 0 {
+                    bl_count[len as usize] += 1;
+                }
+            }
+            let mut first_code = [0u32; MAX_BITS + 1];
+            let mut first_symbol = [0usize; MAX_BITS + 1];
+            let mut symbols = Vec::with_capacity(lengths.len());
+            let mut code = 0u32;
+            for bits in 1..=MAX_BITS {
+                first_code[bits] = code;
+                first_symbol[bits] = symbols.len();
+                for (sym, &len) in lengths.iter().enumerate() {
+                    if len as usize == bits {
+                        symbols.push(sym as u16);
+                    }
+                }
+                code = (code + bl_count[bits] as u32) << 1;
+            }
+            Ok(Self {
+                first_code,
+                first_symbol,
+                count: bl_count,
+                symbols,
+            })
+        }
+
+        fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, String> {
+            let mut code = 0u32;
+            for len in 1..=MAX_BITS {
+                let bit = reader.read_bits(1)?;
+                code = (code << 1) | bit;
+                let count = self.count[len] as u32;
+                let first = self.first_code[len];
+                if code >= first && (code - first) < count {
+                    let idx = self.first_symbol[len] + (code - first) as usize;
+                    return Ok(self.symbols[idx]);
+                }
+            }
+            Err("Invalid Huffman code in DEFLATE stream".into())
+        }
+    }
+
+    pub(super) fn inflate_zlib(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
+        if data.len() < 6 {
+            return Err("Zlib stream too short".into());
+        }
+        let cmf = data[0];
+        let flg = data[1];
+        if (cmf & 0x0f) != 8 {
+            return Err("Unsupported zlib compression method".into());
+        }
+        if !(((cmf as u16) << 8) | flg as u16).is_multiple_of(31) {
+            return Err("Invalid zlib header check bits".into());
+        }
+        if (flg & 0x20) != 0 {
+            return Err("Preset zlib dictionaries are not supported".into());
+        }
+
+        let mut reader = BitReader::new(&data[2..]);
+        let mut out = Vec::with_capacity(expected_size.min(64 * 1024 * 1024));
+
+        const LEN_BASE: [usize; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+            115, 131, 163, 195, 227, 258,
+        ];
+        const LEN_EXTRA: [u32; 29] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+        ];
+        const DIST_BASE: [usize; 30] = [
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+            1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+        ];
+        const DIST_EXTRA: [u32; 30] = [
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
+            12, 13, 13,
+        ];
+        const CL_ORDER: [usize; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+
+        loop {
+            let bfinal = reader.read_bits(1)?;
+            let btype = reader.read_bits(2)?;
+            match btype {
+                0 => {
+                    reader.align_to_byte();
+                    let len = reader.read_aligned_u16()?;
+                    let nlen = reader.read_aligned_u16()?;
+                    if len != !nlen {
+                        return Err("Corrupt stored DEFLATE block length".into());
+                    }
+                    if (len as usize) > expected_size.saturating_sub(out.len()) {
+                        return Err("DEFLATE output exceeds expected PNG payload size".into());
+                    }
+                    reader.read_aligned_bytes(len as usize, &mut out)?;
+                }
+                1 | 2 => {
+                    let (lit_tree, dist_tree) = if btype == 1 {
+                        let mut lit_lens = [0u8; 288];
+                        for l in &mut lit_lens[0..144] {
+                            *l = 8;
+                        }
+                        for l in &mut lit_lens[144..256] {
+                            *l = 9;
+                        }
+                        for l in &mut lit_lens[256..280] {
+                            *l = 7;
+                        }
+                        for l in &mut lit_lens[280..288] {
+                            *l = 8;
+                        }
+                        let dist_lens = [5u8; 32];
+                        (
+                            HuffmanTree::from_lengths(&lit_lens)?,
+                            HuffmanTree::from_lengths(&dist_lens)?,
+                        )
+                    } else {
+                        let hlit = reader.read_bits(5)? as usize + 257;
+                        let hdist = reader.read_bits(5)? as usize + 1;
+                        let hclen = reader.read_bits(4)? as usize + 4;
+                        let mut cl_lens = [0u8; 19];
+                        for &slot in CL_ORDER.iter().take(hclen) {
+                            cl_lens[slot] = reader.read_bits(3)? as u8;
+                        }
+                        let cl_tree = HuffmanTree::from_lengths(&cl_lens)?;
+                        let total = hlit + hdist;
+                        let mut all_lens = Vec::with_capacity(total);
+                        while all_lens.len() < total {
+                            let sym = cl_tree.decode(&mut reader)?;
+                            match sym {
+                                0..=15 => all_lens.push(sym as u8),
+                                16 => {
+                                    let prev = *all_lens.last().ok_or_else(|| {
+                                        "Invalid DEFLATE repeat code at start".to_string()
+                                    })?;
+                                    let repeat = reader.read_bits(2)? as usize + 3;
+                                    for _ in 0..repeat {
+                                        all_lens.push(prev);
+                                    }
+                                }
+                                17 => {
+                                    let repeat = reader.read_bits(3)? as usize + 3;
+                                    all_lens.extend(std::iter::repeat_n(0, repeat));
+                                }
+                                18 => {
+                                    let repeat = reader.read_bits(7)? as usize + 11;
+                                    all_lens.extend(std::iter::repeat_n(0, repeat));
+                                }
+                                _ => return Err("Invalid DEFLATE code-length symbol".into()),
+                            }
+                        }
+                        if all_lens.len() != total {
+                            return Err("DEFLATE code-length table overflow".into());
+                        }
+                        (
+                            HuffmanTree::from_lengths(&all_lens[..hlit])?,
+                            HuffmanTree::from_lengths(&all_lens[hlit..])?,
+                        )
+                    };
+
+                    loop {
+                        let sym = lit_tree.decode(&mut reader)? as usize;
+                        if sym < 256 {
+                            if out.len() >= expected_size {
+                                return Err(
+                                    "DEFLATE output exceeds expected PNG payload size".into()
+                                );
+                            }
+                            out.push(sym as u8);
+                        } else if sym == 256 {
+                            break;
+                        } else if sym <= 285 {
+                            let len_idx = sym - 257;
+                            let length =
+                                LEN_BASE[len_idx] + reader.read_bits(LEN_EXTRA[len_idx])? as usize;
+                            let dist_sym = dist_tree.decode(&mut reader)? as usize;
+                            if dist_sym >= DIST_BASE.len() {
+                                return Err("Invalid DEFLATE distance symbol".into());
+                            }
+                            let dist = DIST_BASE[dist_sym]
+                                + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                            if dist == 0 || dist > out.len() {
+                                return Err("DEFLATE back-reference out of range".into());
+                            }
+                            if length > expected_size.saturating_sub(out.len()) {
+                                return Err(
+                                    "DEFLATE output exceeds expected PNG payload size".into()
+                                );
+                            }
+                            for _ in 0..length {
+                                let b = out[out.len() - dist];
+                                out.push(b);
+                            }
+                        } else {
+                            return Err("Invalid DEFLATE literal/length symbol".into());
+                        }
+                    }
+                }
+                _ => return Err("Reserved DEFLATE block type".into()),
+            }
+            if bfinal != 0 {
+                break;
+            }
+        }
+
+        let tail = reader.remaining_aligned_slice();
+        if tail.len() < 4 {
+            return Err("Missing trailing zlib Adler-32 checksum".into());
+        }
+        let stored_adler = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let computed_adler = adler32(&out);
+        if stored_adler != computed_adler {
+            return Err("Zlib Adler-32 checksum mismatch".into());
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    fn sample_telemetry(in_car: bool) -> LiveHudTelemetry {
+        LiveHudTelemetry {
+            health: 78,
+            max_health: 100,
+            in_car,
+            speed_kmh: 77.25,
+            speedometer_mph: true,
+            car_gear: 3,
+            car_rpm_norm: 0.82,
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw_rad: 0.0,
+            radar_cars: vec![[0.0, 45.0], [35.0, -20.0]],
+            mission_label: "MISE01".to_string(),
+            camera_mode_label: "CHASE",
+            fps_or_tick: 120,
+        }
+    }
+
+    fn count_nonzero_alpha(rgba: &[u8], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+                if rgba[idx + 3] > 0 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn composite_hud_draws_expected_quadrants_without_panics_across_viewports() {
+        let telemetry = sample_telemetry(true);
+
+        // Edge cases: zero-sized and undersized buffers must never panic.
+        let mut empty = Vec::new();
+        composite_hud_rgba8(&mut empty, 0, 0, &telemetry);
+        composite_hud_rgba8(&mut empty, 800, 600, &telemetry);
+
+        for (w, h) in [(800u32, 600u32), (1280, 720), (64, 64)] {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba, w, h, &telemetry);
+
+            let mid_x = w / 2;
+            let mid_y = h / 2;
+            let top_left = count_nonzero_alpha(&rgba, w, 0, 0, mid_x, mid_y);
+            let bottom_left = count_nonzero_alpha(&rgba, w, 0, mid_y, mid_x, h);
+            let bottom_right = count_nonzero_alpha(&rgba, w, mid_x, mid_y, w, h);
+
+            assert!(top_left > 0, "radar missing in top-left for {w}x{h}");
+            assert!(
+                bottom_left > 0,
+                "health card missing in bottom-left for {w}x{h}"
+            );
+            assert!(
+                bottom_right > 0,
+                "speedometer missing in bottom-right for {w}x{h}"
+            );
+
+            // On full-sized viewports, the center of the screen remains clear.
+            if w >= 800 {
+                let center =
+                    count_nonzero_alpha(&rgba, w, mid_x - 40, mid_y - 40, mid_x + 40, mid_y + 40);
+                assert_eq!(center, 0, "HUD leaked into screen center for {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn on_foot_omits_speedometer_while_in_car_draws_it() {
+        let (w, h) = (800u32, 600u32);
+        let mut on_foot_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut in_car_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8(&mut on_foot_rgba, w, h, &sample_telemetry(false));
+        composite_hud_rgba8(&mut in_car_rgba, w, h, &sample_telemetry(true));
+
+        let on_foot_br = count_nonzero_alpha(&on_foot_rgba, w, w / 2, h / 2, w, h);
+        let in_car_br = count_nonzero_alpha(&in_car_rgba, w, w / 2, h / 2, w, h);
+
+        assert_eq!(
+            on_foot_br, 0,
+            "on-foot HUD must omit bottom-right speedometer"
+        );
+        assert!(
+            in_car_br > 5_000,
+            "in-car HUD must render analog speedometer dial (got {in_car_br} px)"
+        );
+    }
+
+    #[test]
+    fn radar_blips_rotate_with_yaw_and_clip_inside_radar_circle() {
+        let (w, h) = (800u32, 600u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        // One car due North (60m), one far-away car (5000m) that must clip out.
+        let mut t0 = sample_telemetry(false);
+        t0.player_pos = [0.0, 0.0, 0.0];
+        t0.player_yaw_rad = 0.0;
+        t0.radar_cars = vec![[0.0, 60.0], [0.0, 5000.0]];
+
+        let mut t90 = t0.clone();
+        t90.player_yaw_rad = FRAC_PI_2; // Player turns 90 deg clockwise (faces East).
+
+        // Verify pure math rotation and clipping.
+        let off0 = world_to_radar_offset(
+            t0.player_pos,
+            t0.player_yaw_rad,
+            [0.0, 60.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("nearby car must appear inside radar");
+        assert!(off0[0].abs() < 1e-3 && off0[1] < -10.0);
+
+        let off90 = world_to_radar_offset(
+            t90.player_pos,
+            t90.player_yaw_rad,
+            [0.0, 60.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("rotated nearby car must appear inside radar");
+        // Facing East, due-North car lies directly to the player's LEFT (-X).
+        assert!(off90[0] < -10.0 && off90[1].abs() < 1e-3);
+
+        // Far car must clip completely outside the radar range.
+        assert!(world_to_radar_offset(
+            t0.player_pos,
+            t0.player_yaw_rad,
+            [0.0, 5000.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .is_none());
+
+        // Verify rendered cyan blip pixels move from top half to left half and
+        // never leak outside the outer radar disc.
+        let mut rgba0 = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba90 = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba0, w, h, &t0);
+        composite_hud_rgba8(&mut rgba90, w, h, &t90);
+
+        let is_cyan_blip = |rgba: &[u8], x: i32, y: i32| -> bool {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            rgba[idx + 2] > 180 && rgba[idx + 1] > 170 && rgba[idx] < 130
+        };
+
+        let bx0 = (layout.radar_cx + off0[0]).round() as i32;
+        let by0 = (layout.radar_cy + off0[1]).round() as i32;
+        let bx90 = (layout.radar_cx + off90[0]).round() as i32;
+        let by90 = (layout.radar_cy + off90[1]).round() as i32;
+
+        assert!(
+            is_cyan_blip(&rgba0, bx0, by0),
+            "cyan blip expected at top for yaw=0"
+        );
+        assert!(
+            !is_cyan_blip(&rgba90, bx0, by0),
+            "old top blip location should clear after yaw rotation"
+        );
+        assert!(
+            is_cyan_blip(&rgba90, bx90, by90),
+            "cyan blip expected at left after 90-deg yaw"
+        );
+
+        // No cyan blip pixels anywhere outside the radar outer circle.
+        for y in 0..(h / 2) {
+            for x in 0..(w / 2) {
+                let dx = x as f32 + 0.5 - layout.radar_cx;
+                let dy = y as f32 + 0.5 - layout.radar_cy;
+                if dx * dx + dy * dy > (layout.radar_outer_r + 2.0).powi(2) {
+                    assert!(
+                        !is_cyan_blip(&rgba0, x as i32, y as i32),
+                        "blip pixel leaked outside radar at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_hud_overlay_vertices_produces_finite_ndc_coords_and_valid_meshes() {
+        let mut adversarial = sample_telemetry(true);
+        adversarial.speed_kmh = f32::NAN;
+        adversarial.car_rpm_norm = f32::INFINITY;
+        adversarial.player_yaw_rad = f32::NEG_INFINITY;
+        adversarial.radar_cars.push([f32::NAN, 10.0]);
+
+        let quads_car = build_hud_overlay_vertices(&adversarial, [1280, 720]);
+        let quads_foot = build_hud_overlay_vertices(&sample_telemetry(false), [1280, 720]);
+
+        assert!(!quads_foot.is_empty());
+        assert!(quads_car.len() > quads_foot.len());
+
+        for quad in &quads_car {
+            for p in quad.ndc_positions {
+                assert!(p[0].is_finite() && p[1].is_finite());
+                assert!((-1.5..=1.5).contains(&p[0]) && (-1.5..=1.5).contains(&p[1]));
+            }
+            for p in quad.pixel_positions {
+                assert!(p[0].is_finite() && p[1].is_finite());
+            }
+            for c in quad.color {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+            let mesh = hud_quad_to_render_mesh(quad);
+            assert_eq!(mesh.vertices.len(), 4);
+            assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+            assert!(mesh.texture.is_none());
+        }
+
+        // Zero viewport returns empty list cleanly.
+        assert!(build_hud_overlay_vertices(&adversarial, [0, 720]).is_empty());
+    }
+
+    #[test]
+    fn png_round_trip_and_composite_hud_on_png_updates_screenshot() {
+        let (w, h) = (320u32, 240u32);
+        let base_rgba = [24u8, 28, 34, 255].repeat((w * h) as usize);
+        let png_bytes = encode_rgba8_to_png_bytes(w, h, &base_rgba).unwrap();
+        assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "lhr_hud_overlay_test_{}_{}.png",
+            std::process::id(),
+            PI.to_bits()
+        ));
+        std::fs::write(&temp_path, &png_bytes).unwrap();
+
+        let telemetry = sample_telemetry(true);
+        composite_hud_on_png(&temp_path, &telemetry).unwrap();
+
+        let updated_bytes = std::fs::read(&temp_path).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+
+        let (dw, dh, decoded) = decode_png_to_rgba8(&updated_bytes).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded.len(), base_rgba.len());
+        assert_ne!(
+            decoded, base_rgba,
+            "HUD composite must modify screenshot pixels"
+        );
+        // Center pixel stays untouched from the base scene color.
+        let center_idx = (((h / 2) as usize) * (w as usize) + ((w / 2) as usize)) * 4;
+        assert_eq!(&decoded[center_idx..center_idx + 4], &[24, 28, 34, 255]);
+    }
+
+    #[test]
+    fn inflate_zlib_decodes_fixed_and_dynamic_huffman_streams() {
+        // Real RFC 1950/1951 fixed-Huffman (btype=1) zlib stream for "hello hello hello!".
+        let fixed: &[u8] = &[
+            0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x8a, 0x00, 0x40,
+            0xcc, 0x06, 0x9e,
+        ];
+        let out_fixed = png_codec::inflate_zlib(fixed, 18).unwrap();
+        assert_eq!(out_fixed, b"hello hello hello!");
+
+        // Real RFC 1950/1951 dynamic-Huffman (btype=2) zlib stream.
+        let dynamic: &[u8] = &[
+            0x78, 0x01, 0x05, 0xc1, 0xb1, 0x0a, 0xc2, 0x50, 0x0c, 0x05, 0xd0, 0x5f, 0xb9, 0xee,
+            0x19, 0x14, 0x27, 0xdd, 0xb4, 0x4b, 0x0b, 0x05, 0x29, 0x0a, 0xce, 0x91, 0x06, 0x7d,
+            0xbc, 0x34, 0x81, 0xbc, 0x68, 0xe9, 0xdf, 0x7b, 0xce, 0xe8, 0x2d, 0xd1, 0x0b, 0xff,
+            0xc4, 0x70, 0x38, 0x1d, 0xf7, 0x67, 0x3c, 0x7c, 0x59, 0x36, 0x5c, 0xec, 0x2d, 0xea,
+            0x84, 0x3b, 0x6b, 0x91, 0x28, 0xb8, 0x72, 0x10, 0xc6, 0x92, 0xa9, 0x82, 0x21, 0x59,
+            0x37, 0x42, 0xf7, 0x29, 0xc6, 0xe9, 0xab, 0x11, 0x3a, 0xb1, 0x0c, 0x56, 0x0c, 0x4d,
+            0xd9, 0x66, 0xc2, 0xd3, 0xa3, 0x36, 0x4c, 0x5f, 0x8e, 0x94, 0x20, 0xdc, 0xb8, 0xae,
+            0xee, 0x33, 0xa1, 0xf7, 0x97, 0x57, 0xb1, 0x1d, 0x46, 0x6f, 0x89, 0x5e, 0xf8, 0x27,
+            0x86, 0xc3, 0xe9, 0xb8, 0x3f, 0xe3, 0xe1, 0xcb, 0xb2, 0xe1, 0x62, 0x6f, 0x51, 0x27,
+            0xdc, 0x59, 0x8b, 0x44, 0xc1, 0x95, 0x83, 0x30, 0x96, 0x4c, 0x15, 0x0c, 0xc9, 0xba,
+            0x11, 0xba, 0x4f, 0x31, 0x4e, 0x5f, 0x8d, 0xd0, 0x89, 0x65, 0xb0, 0x62, 0x68, 0xca,
+            0x36, 0x13, 0x9e, 0x1e, 0xb5, 0x61, 0xfa, 0x72, 0xa4, 0x04, 0xe1, 0xc6, 0x75, 0x75,
+            0x9f, 0x09, 0xbd, 0xbf, 0xbc, 0x8a, 0xed, 0x30, 0x7a, 0x4b, 0xf4, 0xc2, 0x3f, 0x31,
+            0x1c, 0x4e, 0xc7, 0xfd, 0x19, 0x0f, 0x5f, 0x96, 0x0d, 0x17, 0x7b, 0x8b, 0x3a, 0xe1,
+            0xce, 0x5a, 0x24, 0x0a, 0xae, 0x1c, 0x84, 0xb1, 0x64, 0xaa, 0x60, 0x48, 0xd6, 0x8d,
+            0xd0, 0x7d, 0x8a, 0x71, 0xfa, 0x6a, 0x84, 0x4e, 0x2c, 0x83, 0x15, 0x43, 0x53, 0xb6,
+            0x99, 0xf0, 0xf4, 0xa8, 0x0d, 0xd3, 0x97, 0x23, 0x25, 0x08, 0x37, 0xae, 0xab, 0xfb,
+            0x4c, 0xe8, 0xfd, 0xe5, 0x55, 0x6c, 0x87, 0x3f, 0x8c, 0xd9, 0x79, 0x5a,
+        ];
+        let expected_dyn =
+            b"Lost Heaven 1930: Tommy Angelo, Salieri Bar, Little Italy, Chinatown, Central Island, Works Quarter, Oakwood, Hoboken! "
+                .repeat(3);
+        let out_dyn = png_codec::inflate_zlib(dynamic, expected_dyn.len()).unwrap();
+        assert_eq!(out_dyn, expected_dyn);
+    }
+
+    #[test]
+    fn overlay_texture_and_mesh_helpers_produce_valid_render_inputs() {
+        let telemetry = sample_telemetry(true);
+        let tex = Arc::new(build_hud_overlay_texture(640, 480, &telemetry));
+        assert_eq!(tex.width, 640);
+        assert_eq!(tex.height, 480);
+        assert_eq!(tex.rgba.len(), 640 * 480 * 4);
+        assert!(count_nonzero_alpha(&tex.rgba, 640, 0, 0, 320, 240) > 0);
+
+        let mesh = build_hud_overlay_mesh([640.0, 480.0], Arc::clone(&tex));
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!(mesh.texture.is_some());
+    }
+
+    #[test]
+    fn inflate_zlib_rejects_oversized_deflate_bomb_before_allocating() {
+        // Real fixed-Huffman stream for "hello hello hello!" (18 bytes) fed
+        // with expected_size=8 must fail cleanly without growing past 8 bytes.
+        let fixed: &[u8] = &[
+            0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x90, 0x8a, 0x00, 0x40,
+            0xcc, 0x06, 0x9e,
+        ];
+        let err = png_codec::inflate_zlib(fixed, 8).unwrap_err();
+        assert!(err.contains("exceeds expected PNG payload size"), "{err}");
+
+        // Stored block claiming 32 bytes when expected_size=4 must also fail.
+        let mut stored = vec![0x78, 0x01, 0x01, 32, 0, !32u8, !0u8];
+        stored.extend([0u8; 36]);
+        let err_stored = png_codec::inflate_zlib(&stored, 4).unwrap_err();
+        assert!(
+            err_stored.contains("exceeds expected PNG payload size"),
+            "{err_stored}"
+        );
+    }
+}

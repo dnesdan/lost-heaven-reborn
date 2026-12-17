@@ -843,9 +843,10 @@ where
             FreerideStep::FreerideSetup => {
                 return self.session.setup_freeride().map_err(FreerideError::Setup)
             }
-            FreerideStep::FreerideSetupAfter
-            | FreerideStep::GameLoopSingle
-            | FreerideStep::Close => Err("native operation is not composed".into()),
+            FreerideStep::FreerideSetupAfter => self.session.setup_freeride_after().map(|_| ()),
+            FreerideStep::GameLoopSingle | FreerideStep::Close => {
+                Err("native operation is not composed".into())
+            }
             FreerideStep::Open | FreerideStep::GameInit => {
                 Err("dispatched through its own entry".into())
             }

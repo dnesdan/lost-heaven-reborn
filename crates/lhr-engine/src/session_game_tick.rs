@@ -1,0 +1,2163 @@
+//! Live interactive gameplay tick loop (`C_game::Tick` `0x5a51c0` host
+//! composition) over [`MissionLoadSession`].
+//!
+//! Coordinates player on-foot locomotion, vehicle boarding/exiting and
+//! arcade-faithful 1930s driving physics, static level ground/wall collision
+//! raycasts (`gifCollision`), live chase/orbit camera updates (`G_Camera`),
+//! Tommy idle/walk `.5ds` animation playback, `C_rmorf` / `C_Debris` /
+//! light-cache ticks, bounded `cache.bin` base-block streaming, live
+//! `mafiaIndicators` HUD telemetry, and leak-free teardown
+//! (`release_gameplay_tick_host`).
+#![forbid(unsafe_code)]
+
+use std::convert::Infallible;
+use std::f32::consts::{PI, TAU};
+
+use super::MissionLoadSession;
+use crate::actor_world::{ActorSource, ActorVtable};
+use crate::animation_blending::I3DANIMOP_LOOP;
+use crate::animation_catalog::original_anim_info_name;
+use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
+use crate::frame_camera::CameraKey;
+use crate::frame_lookup::MAX_LOOKUP_VISITS;
+use crate::frame_transform::{FrameKey, FrameKind};
+use crate::game_camera_begin::{CameraSettings, CAMERA_C_BEHIND_HELLBOY, CAMERA_P_BEHIND};
+use crate::game_collision::NoDynamicCollisionResolver;
+use crate::human_actor::ACTOR_PLAYER;
+use crate::indicators::{INDF_PLAYER, INDF_TACHOMETR};
+use crate::model_loading::{ModelArena, ModelKey};
+use crate::native_precision::Pc24PrecisionState;
+use crate::rmorf::{RmorfVisualBackend, RmorfVisualHandle};
+use crate::scene_ownership::SceneKey;
+use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
+
+/// `ENUMF_ALL` (`I3d_common.h:229`).
+const ENUMF_ALL: u32 = 0xffff;
+/// Native Mafia frame-step clamp matching `C_game::Tick` / `C_Debris::Tick` (`1..=83` ms).
+const GAME_TICK_MIN_MS: u32 = 1;
+const GAME_TICK_MAX_MS: u32 = 83;
+
+/// `ORIGINAL_ANIMATION_CATALOG` codes for Tommy's standing idle & walk loops.
+const ANIM_PLAYER_IDLE_PRIMARY: u32 = 0x0001; // "breath01a.i3d"
+const ANIM_PLAYER_IDLE_FALLBACK: u32 = 0x0002; // "breath01b.i3d"
+const ANIM_PLAYER_WALK_PRIMARY: u32 = 0x0006; // "walk1.i3d"
+const ANIM_PLAYER_WALK_FALLBACK: u32 = 0x0005; // "run1.i3d"
+
+const ANIM_KIND_NONE: u8 = 0;
+const ANIM_KIND_IDLE: u8 = 1;
+const ANIM_KIND_WALK: u8 = 2;
+
+/// On-foot locomotion constants (m/s).
+const FOOT_WALK_SPEED_MPS: f32 = 2.6;
+const FOOT_SPRINT_SPEED_MPS: f32 = 5.2;
+const FOOT_TURN_RATE: f32 = 10.0;
+
+/// Car interaction & driving physics constants.
+const CAR_BOARD_MAX_DIST_SQ: f32 = 4.0 * 4.0;
+const CAR_EXIT_LEFT_OFFSET_M: f32 = 2.0;
+const CAR_MAX_FORWARD_SPEED_MPS: f32 = 32.0;
+const CAR_MAX_REVERSE_SPEED_MPS: f32 = -8.0;
+const CAR_ACCEL_MPS2: f32 = 9.5;
+const CAR_BRAKE_DECEL_MPS2: f32 = 20.0;
+const CAR_HANDBRAKE_DECEL_MPS2: f32 = 24.0;
+const CAR_REVERSE_ACCEL_MPS2: f32 = 6.0;
+const CAR_COAST_DRAG_MPS2: f32 = 2.4;
+const CAR_MAX_STEER_RAD: f32 = 0.52;
+const CAR_WHEELBASE_M: f32 = 2.8;
+const CAR_SLOPE_HALF_SPAN_M: f32 = 1.4;
+
+/// Incremental city `cache.bin` streaming radius & per-tick activation budget.
+const BASE_BLOCK_STREAM_RADIUS_M: f32 = 170.0;
+const BASE_BLOCK_MAX_PER_TICK: usize = 2;
+
+/// Ground raycast vertical envelope (`pos.y + 1.2` down to `pos.y - 3.0`).
+const GROUND_RAY_UP_M: f32 = 1.2;
+const GROUND_RAY_SPAN_M: f32 = 4.2;
+
+/// Camera pitch clamp (radians).
+const CAMERA_PITCH_MIN: f32 = -0.65;
+const CAMERA_PITCH_MAX: f32 = 0.85;
+
+/// Per-frame host player input sampled by the window/runner for [`MissionLoadSession::tick_gameplay`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameplayInputState {
+    pub forward: f32,
+    pub backward: f32,
+    pub left: f32,
+    pub right: f32,
+    pub sprint_or_handbrake: bool,
+    pub enter_exit_car_pressed: bool,
+    pub camera_cycle_pressed: bool,
+    pub look_yaw_delta: f32,
+    pub look_pitch_delta: f32,
+}
+
+/// Persistent interactive gameplay state stored on [`MissionLoadSession`] as `gameplay_tick`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameplaySessionState {
+    pub tick_count: u64,
+    pub elapsed_ms: u64,
+    pub player_yaw: f32,
+    pub camera_yaw_offset: f32,
+    pub camera_pitch: f32,
+    /// `0` = normal behind, `1` = far behind, `2` = hood/first-person.
+    pub camera_distance_mode: u8,
+    pub in_car: Option<ActorReferenceId>,
+    pub car_speed_mps: f32,
+    pub car_steer_rad: f32,
+    pub car_gear: i32,
+    pub car_rpm: f32,
+    pub player_idle_anim_set: Option<AnimationSetKey>,
+    pub player_walk_anim_set: Option<AnimationSetKey>,
+    /// `0` = none, `1` = idle, `2` = walk.
+    pub active_player_anim_kind: u8,
+    pub player_pre_car_parent: Option<FrameKey>,
+    /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
+    /// Tommy's child frames while host gameplay animation playback runs,
+    /// restored cleanly on `release_gameplay_tick_host`.
+    pub saved_player_callback_flags: Vec<(FrameKey, u32)>,
+    pub initialized_from_scene: bool,
+}
+
+/// Observable per-frame summary returned by [`MissionLoadSession::tick_gameplay`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameTickReport {
+    pub tick_count: u64,
+    pub dt_ms: u32,
+    pub player_pos: [f32; 3],
+    pub player_yaw: f32,
+    pub in_car: bool,
+    pub car_speed_kmh: f32,
+    pub car_gear: i32,
+    pub camera_pos: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub streamed_blocks_activated: usize,
+    pub streamed_models_spawned: usize,
+    pub player_anim_ticked: bool,
+    pub rmorf_entries: usize,
+    pub debris_active: usize,
+    pub light_cache_evaluated: bool,
+}
+
+/// Default profile camera modes for `GameCameraRuntime::set_car`.
+struct GameplayCameraSettings;
+
+impl CameraSettings for GameplayCameraSettings {
+    type Error = Infallible;
+
+    fn car_camera(&mut self) -> Result<u32, Self::Error> {
+        Ok(CAMERA_C_BEHIND_HELLBOY)
+    }
+
+    fn foot_camera(&mut self) -> Result<u32, Self::Error> {
+        Ok(CAMERA_P_BEHIND)
+    }
+}
+
+/// Live [`RmorfVisualBackend`] over the session's `ModelArena` and active scene.
+struct GameplayRmorfBackend<'a> {
+    arena: &'a mut ModelArena,
+    scene: Option<SceneKey>,
+}
+
+impl RmorfVisualBackend for GameplayRmorfBackend<'_> {
+    fn find_visual(&self, name: &str) -> Option<RmorfVisualHandle> {
+        let scene = self.scene?;
+        let key = self
+            .arena
+            .scene_find_frame(scene, Some(name.as_bytes()), ENUMF_ALL, MAX_LOOKUP_VISITS)
+            .ok()??;
+        let num_levels = self.arena.morph_level_count(key).ok()? as u32;
+        let num_regions = self.arena.morph_region_count(key).ok()? as u32;
+        Some(RmorfVisualHandle {
+            frame: self.arena.lookup_reference(key),
+            num_levels,
+            num_regions,
+        })
+    }
+
+    fn set_weight(&mut self, frame: FrameReferenceId, region: u32, level: u32, weight: f32) {
+        let key = FrameKey(frame.identity());
+        if self.arena.lookup_reference(key) == frame {
+            let _ = self
+                .arena
+                .set_morph_weight(key, region as i32, level as i32, weight);
+        }
+    }
+}
+
+struct CoreTickOutput {
+    player_pos: [f32; 3],
+    camera_pos: [f32; 3],
+    camera_target: [f32; 3],
+    player_anim_ticked: bool,
+    rmorf_entries: usize,
+    debris_active: usize,
+}
+
+/// Flush non-finite or subnormal floats to `0.0` so every value passed into
+/// LS3DF's PC24 transform and collision pipelines stays strictly normal-or-zero.
+fn flush_pc24(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < 1e-12 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn flush_vec3(v: [f32; 3]) -> [f32; 3] {
+    [flush_pc24(v[0]), flush_pc24(v[1]), flush_pc24(v[2])]
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Wrap an angle in radians into `(-PI, PI]`.
+fn wrap_angle(mut angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    while angle > PI {
+        angle -= TAU;
+    }
+    while angle <= -PI {
+        angle += TAU;
+    }
+    flush_pc24(angle)
+}
+
+/// Normalize a direction vector safely inside LS3DF's PC24 domain, avoiding
+/// subnormals, zero-length vectors, and vertical gimbal lock.
+fn sanitize_direction(raw: [f32; 3]) -> [f32; 3] {
+    let cleaned = raw.map(|c| {
+        if !c.is_finite() || c.abs() < 1e-6 {
+            0.0
+        } else {
+            c
+        }
+    });
+    let len_sq = cleaned[0] * cleaned[0] + cleaned[1] * cleaned[1] + cleaned[2] * cleaned[2];
+    if !len_sq.is_finite() || len_sq < 1e-10 {
+        return [0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let mut dir = [cleaned[0] * inv, cleaned[1] * inv, cleaned[2] * inv];
+    if dir[1].abs() > 0.98 {
+        dir[1] = dir[1].signum() * 0.98;
+        let horiz = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+        let target_horiz = (1.0 - dir[1] * dir[1]).sqrt();
+        if horiz > 1e-5 {
+            let scale = target_horiz / horiz;
+            dir[0] *= scale;
+            dir[2] *= scale;
+        } else {
+            dir[0] = 0.0;
+            dir[2] = target_horiz;
+        }
+    }
+    [
+        if dir[0].abs() < 1e-6 { 0.0 } else { dir[0] },
+        if dir[1].abs() < 1e-6 { 0.0 } else { dir[1] },
+        if dir[2].abs() < 1e-6 { 0.0 } else { dir[2] },
+    ]
+}
+
+fn yaw_from_direction(dir: [f32; 3]) -> f32 {
+    let x = flush_pc24(dir[0]);
+    let z = flush_pc24(dir[2]);
+    if x * x + z * z < 1e-8 {
+        0.0
+    } else {
+        wrap_angle(x.atan2(z))
+    }
+}
+
+fn direction_from_yaw(yaw: f32) -> [f32; 3] {
+    let (s, c) = yaw.sin_cos();
+    sanitize_direction([s, 0.0, c])
+}
+
+fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
+    let diff = target - current;
+    if diff.abs() <= max_delta {
+        target
+    } else {
+        current + diff.signum() * max_delta
+    }
+}
+
+fn compute_gear_and_rpm(speed_mps: f32, throttle: f32) -> (i32, f32) {
+    let kmh = speed_mps.abs() * 3.6;
+    if speed_mps < -0.1 {
+        let rpm = (0.18 + (kmh / 32.0) * 0.72).clamp(0.15, 0.95);
+        return (-1, rpm);
+    }
+    if kmh < 0.5 && throttle <= 0.01 {
+        return (1, 0.15);
+    }
+    if kmh < 30.0 {
+        let rpm = (0.18 + (kmh / 30.0) * 0.72 + throttle * 0.06).clamp(0.15, 0.98);
+        (1, rpm)
+    } else if kmh < 60.0 {
+        let rpm = (0.30 + ((kmh - 30.0) / 30.0) * 0.62 + throttle * 0.05).clamp(0.20, 0.98);
+        (2, rpm)
+    } else if kmh < 90.0 {
+        let rpm = (0.35 + ((kmh - 60.0) / 30.0) * 0.58 + throttle * 0.04).clamp(0.25, 0.98);
+        (3, rpm)
+    } else {
+        let rpm = (0.40 + ((kmh - 90.0) / 35.0) * 0.55 + throttle * 0.03).clamp(0.30, 1.0);
+        (4, rpm)
+    }
+}
+
+fn frame_name_is_front_wheel(name: &[u8]) -> bool {
+    let len = name.len();
+    if len < 4 {
+        return false;
+    }
+    let tail = &name[len - 4..];
+    tail.eq_ignore_ascii_case(b"WHL0") || tail.eq_ignore_ascii_case(b"WHR0")
+}
+
+/// Collect any front-wheel child frames (`WHL0` / `WHR0`, or `*.WHL0` / `*.WHR0`)
+/// inside a car frame's hierarchy.
+fn collect_front_wheel_frames(arena: &ModelArena, car_frame: FrameKey) -> Vec<FrameKey> {
+    let mut wheels = Vec::new();
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(car_frame) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(name) = arena.frame_name_or_empty(key) {
+            if frame_name_is_front_wheel(name) {
+                wheels.push(key);
+                continue;
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    wheels
+}
+
+impl MissionLoadSession {
+    /// Read-only view of the live interactive gameplay tick state.
+    pub fn gameplay_tick_state(&self) -> &GameplaySessionState {
+        &self.gameplay_tick
+    }
+
+    /// Execute one interactive gameplay frame (`C_game::Tick` host composition)
+    /// over this session's live actors, `ModelArena`, `GameCollision`,
+    /// `GameCameraRuntime`, `RmorfState`, `DebrisState`, `IndicatorsState`,
+    /// light cache, and city `cache.bin` streamer.
+    pub fn tick_gameplay(
+        &mut self,
+        dt_ms: u32,
+        input: &GameplayInputState,
+    ) -> Result<GameTickReport, String> {
+        self.open_terminal_guard()?;
+        let clamped_ms = dt_ms.clamp(GAME_TICK_MIN_MS, GAME_TICK_MAX_MS);
+        let dt_sec = clamped_ms as f32 * 0.001_f32;
+
+        let core = Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| session.tick_gameplay_core(clamped_ms, dt_sec, input),
+        )?;
+
+        // Light-cache evaluation and bounded base-block streaming each manage
+        // their own `Pc24PrecisionState::run_owner` scope, so invoke them
+        // outside `tick_gameplay_core` to avoid nested precision scopes.
+        let light_cache_evaluated = self
+            .tick_owned_light_cache(clamped_ms)
+            .map(|outcome| outcome.evaluated)
+            .unwrap_or(false);
+
+        let stream_report = self
+            .tick_base_blocks_in_session_bounded(
+                core.player_pos,
+                BASE_BLOCK_STREAM_RADIUS_M,
+                Some(BASE_BLOCK_MAX_PER_TICK),
+            )
+            .unwrap_or_default();
+
+        Ok(GameTickReport {
+            tick_count: self.gameplay_tick.tick_count,
+            dt_ms: clamped_ms,
+            player_pos: core.player_pos,
+            player_yaw: self.gameplay_tick.player_yaw,
+            in_car: self.gameplay_tick.in_car.is_some(),
+            car_speed_kmh: self.gameplay_tick.car_speed_mps.abs() * 3.6,
+            car_gear: self.gameplay_tick.car_gear,
+            camera_pos: core.camera_pos,
+            camera_target: core.camera_target,
+            streamed_blocks_activated: stream_report.blocks_activated,
+            streamed_models_spawned: stream_report.models_spawned,
+            player_anim_ticked: core.player_anim_ticked,
+            rmorf_entries: core.rmorf_entries,
+            debris_active: core.debris_active,
+            light_cache_evaluated,
+        })
+    }
+
+    fn tick_gameplay_core(
+        &mut self,
+        dt_ms: u32,
+        dt_sec: f32,
+        input: &GameplayInputState,
+    ) -> Result<CoreTickOutput, String> {
+        let scene = self
+            .scene()
+            .map_err(|error| format!("tick_gameplay scene: {error:?}"))?;
+        let active_camera = match scene {
+            Some(scene_key) => self
+                .arena
+                .scene_active_camera(scene_key)
+                .map_err(|error| format!("tick_gameplay active camera: {error:?}"))?,
+            None => None,
+        };
+        let primary_sector = match scene {
+            Some(scene_key) => self
+                .arena
+                .scene_primary_sector(scene_key)
+                .ok()
+                .map(|sector| sector.frame()),
+            None => None,
+        };
+
+        let player_actor = self.resolve_gameplay_player_actor();
+        let player_frame = self.resolve_gameplay_player_frame(player_actor);
+
+        let is_first_tick = !self.gameplay_tick.initialized_from_scene;
+        if is_first_tick {
+            self.initialize_gameplay_from_scene(scene, active_camera, player_actor, player_frame)?;
+        }
+
+        // Advance counters.
+        self.gameplay_tick.tick_count = self.gameplay_tick.tick_count.saturating_add(1);
+        self.gameplay_tick.elapsed_ms = self
+            .gameplay_tick
+            .elapsed_ms
+            .saturating_add(u64::from(dt_ms));
+
+        // Ensure `in_car` still names a live car frame if one is stored.
+        if let Some(car_actor) = self.gameplay_tick.in_car {
+            if self.resolve_live_actor_frame(car_actor).is_none() {
+                self.gameplay_tick.in_car = None;
+                self.gameplay_tick.car_speed_mps = 0.0;
+                self.gameplay_tick.car_steer_rad = 0.0;
+                self.gameplay_tick.car_gear = 0;
+                self.gameplay_tick.car_rpm = 0.0;
+            }
+        }
+
+        // Handle boarding / exiting a vehicle.
+        let mut car_transitioned = false;
+        if input.enter_exit_car_pressed {
+            car_transitioned =
+                self.handle_enter_exit_car(player_actor, player_frame, primary_sector)?;
+        }
+
+        // Handle camera mode cycling and free-look orbit deltas before movement
+        // so WASD moves relative to the updated camera heading.
+        let camera_cycled = input.camera_cycle_pressed;
+        if camera_cycled {
+            self.gameplay_tick.camera_distance_mode =
+                (self.gameplay_tick.camera_distance_mode + 1) % 3;
+        }
+        let look_yaw = finite_or_zero(input.look_yaw_delta);
+        let look_pitch = finite_or_zero(input.look_pitch_delta);
+        let orbit_moved = look_yaw.abs() > 1e-6 || look_pitch.abs() > 1e-6;
+        if orbit_moved {
+            self.gameplay_tick.camera_yaw_offset =
+                wrap_angle(self.gameplay_tick.camera_yaw_offset + look_yaw);
+            self.gameplay_tick.camera_pitch = (self.gameplay_tick.camera_pitch + look_pitch)
+                .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
+        }
+
+        // Locomotion & animation.
+        let mut player_anim_ticked = false;
+        let player_pos = if let Some(car_actor) = self.gameplay_tick.in_car {
+            self.tick_driving_in_car(car_actor, player_actor, player_frame, dt_sec, input)?
+        } else {
+            self.tick_on_foot_movement(
+                player_actor,
+                player_frame,
+                dt_ms,
+                dt_sec,
+                input,
+                &mut player_anim_ticked,
+            )?
+        };
+
+        // Live chase / orbit camera placement.
+        let snap_camera = is_first_tick || car_transitioned || camera_cycled;
+        let (camera_pos, camera_target) = self.tick_chase_camera(
+            active_camera,
+            primary_sector,
+            player_pos,
+            dt_sec,
+            snap_camera,
+            orbit_moved,
+        )?;
+
+        // Subsystem ticks: rmorf and debris.
+        let rmorf_entries = self.rmorf.len();
+        if !self.rmorf.is_empty() {
+            let mut rng = self.game_inline.random_source();
+            let mut backend = GameplayRmorfBackend {
+                arena: &mut self.arena,
+                scene,
+            };
+            self.rmorf.tick(dt_ms as i32, &mut rng, &mut backend);
+        }
+
+        let _ = self.debris.tick_in_arena(&mut self.arena, dt_ms);
+        let debris_active = self.debris.debris().len() + self.debris.flashes().len();
+
+        // Update live HUD telemetry.
+        self.update_gameplay_hud(dt_ms);
+
+        Ok(CoreTickOutput {
+            player_pos,
+            camera_pos,
+            camera_target,
+            player_anim_ticked,
+            rmorf_entries,
+            debris_active,
+        })
+    }
+
+    fn resolve_gameplay_player_actor(&self) -> Option<ActorReferenceId> {
+        if let Some(player) = self.game_inline.get_player() {
+            return Some(player);
+        }
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for slot in world.source(ActorSource::Primary).iter().rev() {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                if let Ok(state) = world.state(actor) {
+                    if state.vtable == ActorVtable::Player || state.actor_type() == ACTOR_PLAYER {
+                        return Some(actor);
+                    }
+                }
+            }
+        }
+        self.freeride_setup.player()
+    }
+
+    fn resolve_live_actor_frame(&self, actor: ActorReferenceId) -> Option<FrameKey> {
+        let loader = self.loader.as_ref()?;
+        let frame_ref = loader.content.actors.world.state(actor).ok()?.frame?;
+        let key = FrameKey(frame_ref.identity());
+        if self.arena.lookup_reference(key) == frame_ref && self.arena.frame(key).is_ok() {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_gameplay_player_frame(
+        &self,
+        player_actor: Option<ActorReferenceId>,
+    ) -> Option<FrameKey> {
+        if let Some(actor) = player_actor {
+            if let Some(frame) = self.resolve_live_actor_frame(actor) {
+                return Some(frame);
+            }
+        }
+        if let Some(frame) = self.camera_runtime.player_frame() {
+            if self.arena.frame(frame).is_ok() {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    fn detect_initial_car(
+        &self,
+        player_actor: Option<ActorReferenceId>,
+        player_frame: Option<FrameKey>,
+    ) -> Option<ActorReferenceId> {
+        let loader = self.loader.as_ref()?;
+        let world = &loader.content.actors.world;
+        if let Some(actor) = player_actor {
+            if let Ok(human) = world.human(actor) {
+                if let Some(car_actor) = human.car() {
+                    if self.resolve_live_actor_frame(car_actor).is_some() {
+                        return Some(car_actor);
+                    }
+                }
+            }
+        }
+        // Also detect if Tommy's frame is already parented to a car actor's frame.
+        if let Some(pframe) = player_frame {
+            if let Ok(links) = self.arena.links(pframe) {
+                if let Some(parent) = links.parent {
+                    for source in [ActorSource::Primary, ActorSource::Static] {
+                        for slot in world.source(source) {
+                            let Some(actor) = *slot else {
+                                continue;
+                            };
+                            let Ok(state) = world.state(actor) else {
+                                continue;
+                            };
+                            if !matches!(state.vtable, ActorVtable::Car | ActorVtable::CarEx) {
+                                continue;
+                            }
+                            if self.resolve_live_actor_frame(actor) == Some(parent) {
+                                return Some(actor);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn initialize_gameplay_from_scene(
+        &mut self,
+        scene: Option<SceneKey>,
+        active_camera: Option<CameraKey>,
+        player_actor: Option<ActorReferenceId>,
+        player_frame: Option<FrameKey>,
+    ) -> Result<(), String> {
+        let initial_car = self.detect_initial_car(player_actor, player_frame);
+        let focus_frame = initial_car
+            .and_then(|car| self.resolve_live_actor_frame(car))
+            .or(player_frame)
+            .or_else(|| active_camera.map(CameraKey::frame));
+
+        let initial_yaw = if let Some(frame) = focus_frame {
+            self.arena
+                .frame_world_direction(frame)
+                .map(yaw_from_direction)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
+        self.gameplay_tick.player_yaw = initial_yaw;
+        self.gameplay_tick.in_car = initial_car;
+        self.gameplay_tick.initialized_from_scene = true;
+
+        // Ensure `G_Camera` runtime knows about the scene, active camera, and player.
+        if self.camera_runtime.scene_key().is_none() && scene.is_some() {
+            self.camera_runtime.set_scene(scene);
+        }
+        if self.camera_runtime.camera_key().is_none() && active_camera.is_some() {
+            let _ = self
+                .camera_runtime
+                .set_camera(&mut self.arena, active_camera);
+        }
+        if self.camera_runtime.player_frame().is_none() && player_frame.is_some() {
+            let _ = self
+                .camera_runtime
+                .set_player(&mut self.arena, player_frame);
+        }
+        if let Some(car_actor) = initial_car {
+            let car_frame = self.resolve_live_actor_frame(car_actor);
+            let mut settings = GameplayCameraSettings;
+            let _ = self
+                .camera_runtime
+                .set_car(&mut self.arena, car_frame, &mut settings);
+            self.gameplay_tick.car_gear = 1;
+            self.gameplay_tick.car_rpm = 0.15;
+            if let Some(indicators) = self.indicators.as_mut() {
+                indicators.radar_set_player_car(Some(car_actor));
+            }
+        }
+
+        // Load Tommy's standing idle & walk `.5ds` animation sets so Tommy
+        // drops out of T-pose immediately on tick 1.
+        let idle_set = self
+            .load_gameplay_anim_set(ANIM_PLAYER_IDLE_PRIMARY)
+            .or_else(|| self.load_gameplay_anim_set(ANIM_PLAYER_IDLE_FALLBACK));
+        let walk_set = self
+            .load_gameplay_anim_set(ANIM_PLAYER_WALK_PRIMARY)
+            .or_else(|| self.load_gameplay_anim_set(ANIM_PLAYER_WALK_FALLBACK));
+
+        if let Some(key) = idle_set {
+            if let Ok(owner) = self.arena.animation_sets_mut().get_mut(key) {
+                owner.set_options(I3DANIMOP_LOOP);
+            }
+        }
+        if let Some(key) = walk_set {
+            if let Ok(owner) = self.arena.animation_sets_mut().get_mut(key) {
+                owner.set_options(I3DANIMOP_LOOP);
+            }
+        }
+
+        self.gameplay_tick.player_idle_anim_set = idle_set;
+        self.gameplay_tick.player_walk_anim_set = walk_set;
+
+        if self.gameplay_tick.in_car.is_none() {
+            if let (Some(pframe), Some(idle_key)) = (player_frame, idle_set) {
+                self.bind_player_animation(pframe, idle_key, ANIM_KIND_IDLE);
+            }
+        } else if let Some(pframe) = player_frame {
+            // Hide unposed standing player frame while seated in a vehicle
+            // (matches `handle_enter_exit_car`; restored on car exit or teardown).
+            let _ = self.arena.set_frame_on(pframe, 0);
+        }
+        Ok(())
+    }
+
+    fn load_gameplay_anim_set(&mut self, anim_code: u32) -> Option<AnimationSetKey> {
+        self.host_message_pump.mode()?;
+        let idx = self.anim_index.get_anim_index(anim_code);
+        if idx <= -1 {
+            return None;
+        }
+        let name = original_anim_info_name(idx)?;
+        let installation = &self.installation;
+        let loading_anim = &mut self.ls3df_loading_anim;
+        let pump = &mut self.host_message_pump;
+        match self.caches.create_animation_set(
+            &mut self.arena,
+            name,
+            &mut self.cache_memory,
+            &mut |set, path| {
+                let path = std::str::from_utf8(path)
+                    .map_err(|_| "animation path outside ASCII admission".to_string())?;
+                open_animation_set_from_installation(set, path, 0, installation, loading_anim, pump)
+            },
+        ) {
+            Ok(created) => created.set,
+            Err(_) => None,
+        }
+    }
+
+    fn bind_player_animation(
+        &mut self,
+        player_frame: FrameKey,
+        anim_set: AnimationSetKey,
+        anim_kind: u8,
+    ) {
+        if !self
+            .arena
+            .state(player_frame)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+        {
+            return;
+        }
+        let model = ModelKey(player_frame);
+        let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) else {
+            return;
+        };
+        if self.gameplay_tick.saved_player_callback_flags.is_empty() {
+            const UNOWNED_ANIM_CALLBACK_FLAGS: u32 = 0x1200 | 0x800;
+            for child in model_frames {
+                if let Ok(state) = self.arena.state(child) {
+                    let bits = state.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
+                    if bits != 0 && self.arena.graph.change_flags(child, bits, 0).is_ok() {
+                        self.gameplay_tick
+                            .saved_player_callback_flags
+                            .push((child, bits));
+                    }
+                }
+            }
+        }
+        if self
+            .arena
+            .set_model_animation_set_host(model, Some(anim_set), 0, 1.0, I3DANIMOP_LOOP as i32)
+            .is_ok()
+        {
+            self.gameplay_tick.active_player_anim_kind = anim_kind;
+        }
+    }
+
+    fn handle_enter_exit_car(
+        &mut self,
+        player_actor: Option<ActorReferenceId>,
+        player_frame: Option<FrameKey>,
+        primary_sector: Option<FrameKey>,
+    ) -> Result<bool, String> {
+        let Some(pframe) = player_frame else {
+            return Ok(false);
+        };
+        if let Some(car_actor) = self.gameplay_tick.in_car {
+            // Exit the car: place Tommy 2.0m to the left of the car at ground height.
+            let car_frame = self.resolve_live_actor_frame(car_actor);
+            let (car_pos, car_dir) = if let Some(cframe) = car_frame {
+                let pos = self
+                    .arena
+                    .frame_world_position(cframe)
+                    .unwrap_or_else(|_| self.game_inline.player_pos());
+                let dir = self
+                    .arena
+                    .frame_world_direction(cframe)
+                    .unwrap_or_else(|_| direction_from_yaw(self.gameplay_tick.player_yaw));
+                (pos, dir)
+            } else {
+                (
+                    self.game_inline.player_pos(),
+                    direction_from_yaw(self.gameplay_tick.player_yaw),
+                )
+            };
+
+            let horiz_dir = sanitize_direction([car_dir[0], 0.0, car_dir[2]]);
+            let left = sanitize_direction([-horiz_dir[2], 0.0, horiz_dir[0]]);
+            let exit_x = flush_pc24(car_pos[0] + left[0] * CAR_EXIT_LEFT_OFFSET_M);
+            let exit_z = flush_pc24(car_pos[2] + left[2] * CAR_EXIT_LEFT_OFFSET_M);
+            let exit_y = self.query_ground_height([exit_x, car_pos[1], exit_z]);
+            let exit_pos = [exit_x, exit_y, exit_z];
+
+            let restore_parent = self
+                .gameplay_tick
+                .player_pre_car_parent
+                .take()
+                .filter(|&parent| self.arena.frame(parent).is_ok())
+                .or(primary_sector);
+
+            self.arena
+                .link_frame(pframe, restore_parent, 0)
+                .map_err(|error| format!("exit car LinkTo: {error:?}"))?;
+            self.arena
+                .set_frame_position(pframe, exit_pos)
+                .map_err(|error| format!("exit car SetPos: {error:?}"))?;
+            self.arena
+                .set_frame_direction(pframe, horiz_dir, 0.0)
+                .map_err(|error| format!("exit car SetDir: {error:?}"))?;
+            self.arena
+                .set_frame_on(pframe, 1)
+                .map_err(|error| format!("exit car SetOn(1): {error:?}"))?;
+            self.arena
+                .update_frame(pframe)
+                .map_err(|error| format!("exit car Update: {error:?}"))?;
+
+            if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                let world = &mut loader.content.actors.world;
+                if let Ok(human) = world.human_mut(actor) {
+                    human.set_car(None);
+                }
+                if let Ok(base) = world.state_mut_inner(actor) {
+                    base.set_pos(exit_pos);
+                    base.set_dir(horiz_dir);
+                }
+            }
+
+            self.gameplay_tick.in_car = None;
+            self.gameplay_tick.player_yaw = yaw_from_direction(horiz_dir);
+            self.gameplay_tick.car_speed_mps = 0.0;
+            self.gameplay_tick.car_steer_rad = 0.0;
+            self.gameplay_tick.car_gear = 0;
+            self.gameplay_tick.car_rpm = 0.0;
+            self.game_inline.set_player_pos(exit_pos);
+            self.game_inline.set_player_speed(0.0);
+
+            let mut settings = GameplayCameraSettings;
+            let _ = self
+                .camera_runtime
+                .set_car(&mut self.arena, None, &mut settings);
+
+            if let Some(indicators) = self.indicators.as_mut() {
+                indicators.radar_set_player_car(None);
+                indicators.remove_flags(INDF_TACHOMETR);
+            }
+
+            if let Some(idle_key) = self.gameplay_tick.player_idle_anim_set {
+                self.bind_player_animation(pframe, idle_key, ANIM_KIND_IDLE);
+            }
+
+            return Ok(true);
+        }
+
+        // On foot: find nearest visible `ActorVtable::Car` (or `CarEx`) within 4.0m.
+        let player_pos = self
+            .arena
+            .frame_world_position(pframe)
+            .unwrap_or_else(|_| self.game_inline.player_pos());
+        let Some((car_actor, car_frame)) = self.find_nearest_boardable_car(player_pos) else {
+            return Ok(false);
+        };
+
+        let seat_local = self
+            .loader
+            .as_ref()
+            .and_then(|loader| loader.content.actors.world.car(car_actor).ok())
+            .and_then(|car| car.v_seat_pos(0).or_else(|| car.seat_pos(0)))
+            .map(flush_vec3)
+            .unwrap_or([0.0, 0.35, 0.0]);
+
+        self.gameplay_tick.player_pre_car_parent =
+            self.arena.links(pframe).ok().and_then(|links| links.parent);
+
+        self.arena
+            .link_frame(pframe, Some(car_frame), 0)
+            .map_err(|error| format!("board car LinkTo: {error:?}"))?;
+        self.arena
+            .set_frame_position(pframe, seat_local)
+            .map_err(|error| format!("board car SetPos: {error:?}"))?;
+        self.arena
+            .set_frame_direction(pframe, [0.0, 0.0, 1.0], 0.0)
+            .map_err(|error| format!("board car SetDir: {error:?}"))?;
+        self.arena
+            .set_frame_on(pframe, 0)
+            .map_err(|error| format!("board car SetOn(0): {error:?}"))?;
+        self.arena
+            .update_frame(pframe)
+            .map_err(|error| format!("board car Update: {error:?}"))?;
+
+        if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+            if let Ok(human) = loader.content.actors.world.human_mut(actor) {
+                human.set_car(Some(car_actor));
+            }
+        }
+
+        let car_dir = self
+            .arena
+            .frame_world_direction(car_frame)
+            .unwrap_or_else(|_| direction_from_yaw(self.gameplay_tick.player_yaw));
+        self.gameplay_tick.in_car = Some(car_actor);
+        self.gameplay_tick.player_yaw = yaw_from_direction(car_dir);
+        self.gameplay_tick.car_speed_mps = 0.0;
+        self.gameplay_tick.car_steer_rad = 0.0;
+        self.gameplay_tick.car_gear = 1;
+        self.gameplay_tick.car_rpm = 0.15;
+
+        let mut settings = GameplayCameraSettings;
+        let _ = self
+            .camera_runtime
+            .set_car(&mut self.arena, Some(car_frame), &mut settings);
+
+        if let Some(indicators) = self.indicators.as_mut() {
+            indicators.radar_set_player_car(Some(car_actor));
+            indicators.add_flags(INDF_TACHOMETR);
+        }
+
+        Ok(true)
+    }
+
+    fn find_nearest_boardable_car(
+        &mut self,
+        player_pos: [f32; 3],
+    ) -> Option<(ActorReferenceId, FrameKey)> {
+        let mut candidates: Vec<(ActorReferenceId, FrameKey)> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(state) = world.state(actor) else {
+                        continue;
+                    };
+                    if !matches!(state.vtable, ActorVtable::Car | ActorVtable::CarEx) {
+                        continue;
+                    }
+                    let Some(frame) = self.resolve_live_actor_frame(actor) else {
+                        continue;
+                    };
+                    if !self.arena.graph.frame_is_on(frame).unwrap_or(false) {
+                        continue;
+                    }
+                    candidates.push((actor, frame));
+                }
+            }
+        }
+
+        let mut best: Option<(ActorReferenceId, FrameKey, f32)> = None;
+        for (actor, frame) in candidates {
+            let Ok(pos) = self.arena.frame_world_position(frame) else {
+                continue;
+            };
+            let dx = pos[0] - player_pos[0];
+            let dy = pos[1] - player_pos[1];
+            let dz = pos[2] - player_pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq <= CAR_BOARD_MAX_DIST_SQ {
+                let is_better = match best {
+                    Some((_, _, best_dist)) => dist_sq < best_dist,
+                    None => true,
+                };
+                if is_better {
+                    best = Some((actor, frame, dist_sq));
+                }
+            }
+        }
+        best.map(|(actor, frame, _)| (actor, frame))
+    }
+
+    fn tick_on_foot_movement(
+        &mut self,
+        player_actor: Option<ActorReferenceId>,
+        player_frame: Option<FrameKey>,
+        dt_ms: u32,
+        dt_sec: f32,
+        input: &GameplayInputState,
+        player_anim_ticked: &mut bool,
+    ) -> Result<[f32; 3], String> {
+        let Some(pframe) = player_frame else {
+            return Ok(self.game_inline.player_pos());
+        };
+        let cur_pos = self
+            .arena
+            .frame_world_position(pframe)
+            .map_err(|error| format!("on-foot GetWorldPos: {error:?}"))?;
+
+        let move_fwd = clamp01(input.forward) - clamp01(input.backward);
+        let move_right = clamp01(input.right) - clamp01(input.left);
+
+        let cam_yaw =
+            wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
+        let (cam_sin, cam_cos) = cam_yaw.sin_cos();
+        let wish_x = cam_sin * move_fwd + cam_cos * move_right;
+        let wish_z = cam_cos * move_fwd - cam_sin * move_right;
+        let wish_len = (wish_x * wish_x + wish_z * wish_z).sqrt();
+
+        let (new_pos, moving) = if wish_len > 1e-4 {
+            let dir_x = wish_x / wish_len;
+            let dir_z = wish_z / wish_len;
+            let speed = if input.sprint_or_handbrake {
+                FOOT_SPRINT_SPEED_MPS
+            } else {
+                FOOT_WALK_SPEED_MPS
+            };
+
+            let target_yaw = wrap_angle(dir_x.atan2(dir_z));
+            let yaw_diff = wrap_angle(target_yaw - self.gameplay_tick.player_yaw);
+            let turn_alpha = (FOOT_TURN_RATE * dt_sec).min(1.0);
+            let yaw_step = yaw_diff * turn_alpha;
+            self.gameplay_tick.player_yaw = wrap_angle(self.gameplay_tick.player_yaw + yaw_step);
+            // Keep camera world heading steady during on-foot turns so strafing
+            // moves cleanly in screen space instead of spinning in circles.
+            self.gameplay_tick.camera_yaw_offset =
+                wrap_angle(self.gameplay_tick.camera_yaw_offset - yaw_step);
+
+            let next_x = flush_pc24(cur_pos[0] + dir_x * speed * dt_sec);
+            let next_z = flush_pc24(cur_pos[2] + dir_z * speed * dt_sec);
+            let next_y = self.query_ground_height([next_x, cur_pos[1], next_z]);
+            let next_pos = [next_x, next_y, next_z];
+            let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
+
+            self.arena
+                .set_frame_position(pframe, next_pos)
+                .map_err(|error| format!("on-foot SetPos: {error:?}"))?;
+            self.arena
+                .set_frame_direction(pframe, facing, 0.0)
+                .map_err(|error| format!("on-foot SetDir: {error:?}"))?;
+            self.arena
+                .update_frame(pframe)
+                .map_err(|error| format!("on-foot Update: {error:?}"))?;
+
+            if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                    base.set_pos(next_pos);
+                    base.set_dir(facing);
+                }
+            }
+            self.game_inline.set_player_pos(next_pos);
+            self.game_inline.set_player_speed(speed);
+            (next_pos, true)
+        } else {
+            let grounded_y = self.query_ground_height(cur_pos);
+            let next_pos = [flush_pc24(cur_pos[0]), grounded_y, flush_pc24(cur_pos[2])];
+            if (grounded_y - cur_pos[1]).abs() > 1e-4 {
+                self.arena
+                    .set_frame_position(pframe, next_pos)
+                    .map_err(|error| format!("on-foot idle ground SetPos: {error:?}"))?;
+                self.arena
+                    .update_frame(pframe)
+                    .map_err(|error| format!("on-foot idle ground Update: {error:?}"))?;
+            }
+            self.game_inline.set_player_pos(next_pos);
+            self.game_inline.set_player_speed(0.0);
+            (next_pos, false)
+        };
+
+        // Switch between idle and walk animation sets and advance Tommy's skeleton.
+        let desired_anim = if moving {
+            if self.gameplay_tick.player_walk_anim_set.is_some() {
+                ANIM_KIND_WALK
+            } else if self.gameplay_tick.player_idle_anim_set.is_some() {
+                ANIM_KIND_IDLE
+            } else {
+                ANIM_KIND_NONE
+            }
+        } else if self.gameplay_tick.player_idle_anim_set.is_some() {
+            ANIM_KIND_IDLE
+        } else {
+            ANIM_KIND_NONE
+        };
+
+        if desired_anim != ANIM_KIND_NONE
+            && desired_anim != self.gameplay_tick.active_player_anim_kind
+        {
+            let target_set = if desired_anim == ANIM_KIND_WALK {
+                self.gameplay_tick.player_walk_anim_set
+            } else {
+                self.gameplay_tick.player_idle_anim_set
+            };
+            if let Some(key) = target_set {
+                self.bind_player_animation(pframe, key, desired_anim);
+            }
+        }
+
+        if self.gameplay_tick.active_player_anim_kind != ANIM_KIND_NONE
+            && self
+                .arena
+                .state(pframe)
+                .is_ok_and(|st| st.kind == FrameKind::Model)
+            && self.arena.model(ModelKey(pframe)).is_ok()
+        {
+            *player_anim_ticked = self
+                .arena
+                .tick_original_model_animation(ModelKey(pframe), dt_ms as i32)
+                .unwrap_or(false);
+        }
+
+        Ok(new_pos)
+    }
+
+    fn tick_driving_in_car(
+        &mut self,
+        car_actor: ActorReferenceId,
+        player_actor: Option<ActorReferenceId>,
+        player_frame: Option<FrameKey>,
+        dt_sec: f32,
+        input: &GameplayInputState,
+    ) -> Result<[f32; 3], String> {
+        let Some(car_frame) = self.resolve_live_actor_frame(car_actor) else {
+            return Ok(self.game_inline.player_pos());
+        };
+        let cur_pos = self
+            .arena
+            .frame_world_position(car_frame)
+            .map_err(|error| format!("car GetWorldPos: {error:?}"))?;
+
+        let throttle = clamp01(input.forward);
+        let brake_or_rev = clamp01(input.backward);
+        let steer_input = clamp01(input.right) - clamp01(input.left);
+
+        let mut speed = self.gameplay_tick.car_speed_mps;
+        if input.sprint_or_handbrake {
+            speed = move_toward(speed, 0.0, CAR_HANDBRAKE_DECEL_MPS2 * dt_sec);
+        } else if throttle > 0.0 {
+            if speed < 0.0 {
+                speed = move_toward(speed, 0.0, CAR_BRAKE_DECEL_MPS2 * throttle * dt_sec);
+            } else {
+                let speed_ratio = (speed / CAR_MAX_FORWARD_SPEED_MPS).clamp(0.0, 1.0);
+                let accel = CAR_ACCEL_MPS2 * (1.0 - 0.45 * speed_ratio);
+                speed += accel * throttle * dt_sec;
+            }
+        } else if brake_or_rev > 0.0 {
+            if speed > 0.2 {
+                speed = move_toward(speed, 0.0, CAR_BRAKE_DECEL_MPS2 * brake_or_rev * dt_sec);
+            } else {
+                speed -= CAR_REVERSE_ACCEL_MPS2 * brake_or_rev * dt_sec;
+            }
+        } else {
+            let drag = (CAR_COAST_DRAG_MPS2 + 0.008 * speed * speed) * dt_sec;
+            speed = move_toward(speed, 0.0, drag);
+            if speed.abs() < 0.02 {
+                speed = 0.0;
+            }
+        }
+        speed = flush_pc24(speed.clamp(CAR_MAX_REVERSE_SPEED_MPS, CAR_MAX_FORWARD_SPEED_MPS));
+
+        // Speed-sensitive front-wheel steering & bicycle-model yaw integration.
+        let speed_norm = speed.abs() / 18.0;
+        let speed_factor = 1.0 / (1.0 + speed_norm * speed_norm);
+        let target_steer = steer_input * CAR_MAX_STEER_RAD * (0.35 + 0.65 * speed_factor);
+        let steer_alpha = (8.0 * dt_sec).min(1.0);
+        let steer = flush_pc24(
+            self.gameplay_tick.car_steer_rad
+                + (target_steer - self.gameplay_tick.car_steer_rad) * steer_alpha,
+        );
+        self.gameplay_tick.car_steer_rad = steer;
+
+        let angular_vel = (speed / CAR_WHEELBASE_M) * steer.tan();
+        self.gameplay_tick.player_yaw =
+            wrap_angle(self.gameplay_tick.player_yaw + angular_vel * dt_sec);
+
+        let (fwd_x, fwd_z) = self.gameplay_tick.player_yaw.sin_cos();
+        let next_x = flush_pc24(cur_pos[0] + fwd_x * speed * dt_sec);
+        let next_z = flush_pc24(cur_pos[2] + fwd_z * speed * dt_sec);
+
+        // Ground height raycast at center plus front/rear samples for slope pitch.
+        let center_y = self.query_ground_height([next_x, cur_pos[1], next_z]);
+        let front_y = self.query_ground_height([
+            next_x + fwd_x * CAR_SLOPE_HALF_SPAN_M,
+            center_y,
+            next_z + fwd_z * CAR_SLOPE_HALF_SPAN_M,
+        ]);
+        let rear_y = self.query_ground_height([
+            next_x - fwd_x * CAR_SLOPE_HALF_SPAN_M,
+            center_y,
+            next_z - fwd_z * CAR_SLOPE_HALF_SPAN_M,
+        ]);
+        let slope_dy = ((front_y - rear_y) / (CAR_SLOPE_HALF_SPAN_M * 2.0)).clamp(-0.45, 0.45);
+        let car_dir = sanitize_direction([fwd_x, slope_dy, fwd_z]);
+        let next_pos = [next_x, center_y, next_z];
+
+        self.arena
+            .set_frame_position(car_frame, next_pos)
+            .map_err(|error| format!("car SetPos: {error:?}"))?;
+        self.arena
+            .set_frame_direction(car_frame, car_dir, 0.0)
+            .map_err(|error| format!("car SetDir: {error:?}"))?;
+        self.arena
+            .update_frame(car_frame)
+            .map_err(|error| format!("car Update: {error:?}"))?;
+
+        // Rotate front wheel frames (`WHL0` / `WHR0`) if present under the car model.
+        let front_wheels = collect_front_wheel_frames(&self.arena, car_frame);
+        if !front_wheels.is_empty() {
+            let wheel_dir = direction_from_yaw(steer);
+            for wheel in front_wheels {
+                let _ = self.arena.set_frame_direction(wheel, wheel_dir, 0.0);
+                let _ = self.arena.update_frame(wheel);
+            }
+        }
+
+        // Keep Tommy's seated frame world transform synchronized with the car.
+        if let Some(pframe) = player_frame {
+            let _ = self.arena.update_frame(pframe);
+        }
+
+        let (gear, rpm) = compute_gear_and_rpm(speed, throttle);
+        self.gameplay_tick.car_speed_mps = speed;
+        self.gameplay_tick.car_gear = gear;
+        self.gameplay_tick.car_rpm = rpm;
+
+        if let Some(loader) = self.loader.as_mut() {
+            let world = &mut loader.content.actors.world;
+            if let Ok(car) = world.car_mut(car_actor) {
+                let _ = car.set_gear(gear);
+            }
+            if let Ok(base) = world.state_mut_inner(car_actor) {
+                base.set_pos(next_pos);
+                base.set_dir(car_dir);
+            }
+            if let Some(pactor) = player_actor {
+                if let Ok(base) = world.state_mut_inner(pactor) {
+                    base.set_pos(next_pos);
+                    base.set_dir(car_dir);
+                }
+            }
+        }
+        self.game_inline.set_player_pos(next_pos);
+        self.game_inline.set_player_speed(speed.abs());
+
+        Ok(next_pos)
+    }
+
+    fn tick_chase_camera(
+        &mut self,
+        active_camera: Option<CameraKey>,
+        primary_sector: Option<FrameKey>,
+        anchor_pos: [f32; 3],
+        dt_sec: f32,
+        snap: bool,
+        orbit_moved: bool,
+    ) -> Result<([f32; 3], [f32; 3]), String> {
+        let orbit_yaw =
+            wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
+        let pitch = self.gameplay_tick.camera_pitch;
+        let in_car = self.gameplay_tick.in_car.is_some();
+        let mode = self.gameplay_tick.camera_distance_mode;
+
+        let (sin_y, cos_y) = orbit_yaw.sin_cos();
+        let (sin_p, cos_p) = pitch.sin_cos();
+
+        let (desired_pos, target) = if mode == 2 {
+            // Mode 2: hood / first-person close camera.
+            let (fwd_offset, eye_height) = if in_car { (0.45, 1.45) } else { (0.15, 1.65) };
+            let cam_pos = [
+                flush_pc24(anchor_pos[0] + sin_y * fwd_offset),
+                flush_pc24(anchor_pos[1] + eye_height),
+                flush_pc24(anchor_pos[2] + cos_y * fwd_offset),
+            ];
+            let look_dir = sanitize_direction([sin_y * cos_p, -sin_p, cos_y * cos_p]);
+            let cam_target = [
+                flush_pc24(cam_pos[0] + look_dir[0] * 10.0),
+                flush_pc24(cam_pos[1] + look_dir[1] * 10.0),
+                flush_pc24(cam_pos[2] + look_dir[2] * 10.0),
+            ];
+            (cam_pos, cam_target)
+        } else {
+            // Mode 0 = normal behind, Mode 1 = far behind.
+            let (dist, height, target_height) = match (in_car, mode) {
+                (true, 1) => (7.8_f32, 2.8_f32, 1.35_f32),
+                (true, _) => (5.8_f32, 2.15_f32, 1.25_f32),
+                (false, 1) => (5.2_f32, 2.2_f32, 1.50_f32),
+                (false, _) => (3.6_f32, 1.85_f32, 1.45_f32),
+            };
+            let cam_target = [
+                flush_pc24(anchor_pos[0]),
+                flush_pc24(anchor_pos[1] + target_height),
+                flush_pc24(anchor_pos[2]),
+            ];
+            let horiz = dist * cos_p.max(0.25);
+            let extra_y = dist * sin_p;
+            let mut cam_pos = [
+                flush_pc24(anchor_pos[0] - sin_y * horiz),
+                flush_pc24(anchor_pos[1] + height + extra_y),
+                flush_pc24(anchor_pos[2] - cos_y * horiz),
+            ];
+
+            // Pull camera forward if static level geometry blocks the line of sight.
+            if let Some(hit_frac) = self.raycast_static_fraction(cam_target, cam_pos) {
+                let safe_frac = (hit_frac - 0.12).clamp(0.2, 1.0);
+                cam_pos = [
+                    flush_pc24(cam_target[0] + (cam_pos[0] - cam_target[0]) * safe_frac),
+                    flush_pc24(cam_target[1] + (cam_pos[1] - cam_target[1]) * safe_frac),
+                    flush_pc24(cam_target[2] + (cam_pos[2] - cam_target[2]) * safe_frac),
+                ];
+            }
+            (cam_pos, cam_target)
+        };
+
+        let Some(cam) = active_camera else {
+            return Ok((desired_pos, target));
+        };
+
+        let final_pos = if snap || mode == 2 {
+            desired_pos
+        } else {
+            let cur_pos = self
+                .arena
+                .frame_world_position(cam.frame())
+                .unwrap_or(desired_pos);
+            let rate = if orbit_moved { 18.0 } else { 10.0 };
+            let alpha = (1.0 - (-rate * dt_sec).exp()).clamp(0.0, 1.0);
+            [
+                flush_pc24(cur_pos[0] + (desired_pos[0] - cur_pos[0]) * alpha),
+                flush_pc24(cur_pos[1] + (desired_pos[1] - cur_pos[1]) * alpha),
+                flush_pc24(cur_pos[2] + (desired_pos[2] - cur_pos[2]) * alpha),
+            ]
+        };
+
+        let look_dir = sanitize_direction([
+            target[0] - final_pos[0],
+            target[1] - final_pos[1],
+            target[2] - final_pos[2],
+        ]);
+
+        // Ensure the camera frame is parented to the primary sector when unlinked.
+        if let Some(primary) = primary_sector {
+            if self
+                .arena
+                .links(cam.frame())
+                .is_ok_and(|links| links.parent.is_none())
+            {
+                let _ = self.arena.link_frame(cam.frame(), Some(primary), 0);
+            }
+        }
+
+        self.arena
+            .set_frame_position(cam.frame(), final_pos)
+            .map_err(|error| format!("chase camera SetPos: {error:?}"))?;
+        self.arena
+            .set_frame_direction(cam.frame(), look_dir, 0.0)
+            .map_err(|error| format!("chase camera SetDir: {error:?}"))?;
+        self.arena
+            .update_frame(cam.frame())
+            .map_err(|error| format!("chase camera Update: {error:?}"))?;
+
+        Ok((final_pos, target))
+    }
+
+    fn query_ground_height(&self, pos: [f32; 3]) -> f32 {
+        let origin = [
+            flush_pc24(pos[0]),
+            flush_pc24(pos[1] + GROUND_RAY_UP_M),
+            flush_pc24(pos[2]),
+        ];
+        let delta = [0.0, -GROUND_RAY_SPAN_M, 0.0];
+        let request = CollisionLineRequest {
+            origin,
+            delta,
+            selector: -1,
+            reject_mask: 0,
+        };
+        let mut outputs = CollisionLineOutputs {
+            point: Some([0.0; 3]),
+            normal: None,
+        };
+        let mut traversal = CollisionTraversalState::default();
+        let mut resolver = NoDynamicCollisionResolver;
+        if let Ok(Some(hit)) =
+            self.collision
+                .test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
+        {
+            if let Some(point) = outputs.point {
+                if point[1].is_finite() {
+                    return flush_pc24(point[1]);
+                }
+            }
+            let hit_y = origin[1] + delta[1] * hit.fraction;
+            if hit_y.is_finite() {
+                return flush_pc24(hit_y);
+            }
+        }
+        flush_pc24(pos[1])
+    }
+
+    fn raycast_static_fraction(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
+        let delta = [
+            flush_pc24(to[0] - from[0]),
+            flush_pc24(to[1] - from[1]),
+            flush_pc24(to[2] - from[2]),
+        ];
+        if delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] < 1e-6 {
+            return None;
+        }
+        let request = CollisionLineRequest {
+            origin: flush_vec3(from),
+            delta,
+            selector: -1,
+            reject_mask: 0,
+        };
+        let mut outputs = CollisionLineOutputs::default();
+        let mut traversal = CollisionTraversalState::default();
+        let mut resolver = NoDynamicCollisionResolver;
+        match self
+            .collision
+            .test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
+        {
+            Ok(Some(hit)) if hit.fraction.is_finite() && hit.fraction < 1.0 => Some(hit.fraction),
+            _ => None,
+        }
+    }
+
+    fn update_gameplay_hud(&mut self, dt_ms: u32) {
+        let Some(indicators) = self.indicators.as_mut() else {
+            return;
+        };
+        indicators.add_flags(INDF_PLAYER);
+        if let Some(car_actor) = self.gameplay_tick.in_car {
+            indicators.add_flags(INDF_TACHOMETR);
+            indicators.radar_set_player_car(Some(car_actor));
+            indicators.tachometr_set_gear(self.gameplay_tick.car_gear, true);
+            indicators.tachometr_set_values(
+                self.gameplay_tick.car_speed_mps.abs(),
+                self.gameplay_tick.car_rpm,
+                1.0,
+                0.0,
+            );
+        } else {
+            indicators.remove_flags(INDF_TACHOMETR);
+            indicators.radar_set_player_car(None);
+            indicators.tachometr_set_gear(0, true);
+            indicators.tachometr_set_values(0.0, 0.0, 1.0, 0.0);
+        }
+        indicators.tick_fade(dt_ms);
+    }
+
+    /// Zero-leak host teardown for interactive gameplay tick state:
+    /// stops and detaches any animation bound on Tommy's model, restores
+    /// Tommy's pre-car parent frame and visibility if currently seated in a
+    /// vehicle, releases caller references on loaded idle/walk animation sets,
+    /// and resets `self.gameplay_tick` to its default state.
+    pub(crate) fn release_gameplay_tick_host(&mut self) -> Result<(), String> {
+        let player_actor = self.resolve_gameplay_player_actor();
+        let player_frame = self.resolve_gameplay_player_frame(player_actor);
+
+        if let Some(pframe) = player_frame {
+            if self.gameplay_tick.active_player_anim_kind != ANIM_KIND_NONE {
+                if self
+                    .arena
+                    .state(pframe)
+                    .is_ok_and(|st| st.kind == FrameKind::Model)
+                    && self.arena.model(ModelKey(pframe)).is_ok()
+                {
+                    let model = ModelKey(pframe);
+                    let _ = self.arena.stop_original_model_animation(model, 0);
+                    let _ = self
+                        .arena
+                        .set_model_animation_set_host(model, None, 0, 0.0, 0);
+                }
+                self.gameplay_tick.active_player_anim_kind = ANIM_KIND_NONE;
+            }
+
+            if self.gameplay_tick.in_car.is_some()
+                || self.gameplay_tick.player_pre_car_parent.is_some()
+            {
+                let primary_sector = self
+                    .scene()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| self.arena.scene_primary_sector(s).ok())
+                    .map(|sector| sector.frame());
+                let restore_parent = self
+                    .gameplay_tick
+                    .player_pre_car_parent
+                    .take()
+                    .filter(|&parent| self.arena.frame(parent).is_ok())
+                    .or(primary_sector);
+                let _ = self.arena.link_frame(pframe, restore_parent, 0);
+                let _ = self.arena.set_frame_on(pframe, 1);
+                let _ = self.arena.update_frame(pframe);
+
+                if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                    if let Ok(human) = loader.content.actors.world.human_mut(actor) {
+                        human.set_car(None);
+                    }
+                }
+            }
+        }
+
+        for (child, bits) in self.gameplay_tick.saved_player_callback_flags.drain(..) {
+            if self.arena.frame(child).is_ok() {
+                let _ = self.arena.graph.change_flags(child, 0, bits);
+            }
+        }
+
+        if let Some(idle_key) = self.gameplay_tick.player_idle_anim_set.take() {
+            if let Err(error) = self.arena.animation_sets_mut().release(idle_key) {
+                self.gameplay_tick.player_idle_anim_set = Some(idle_key);
+                return Err(format!(
+                    "gameplay_tick idle I3D_animation_set::Release: {error:?}"
+                ));
+            }
+        }
+        if let Some(walk_key) = self.gameplay_tick.player_walk_anim_set.take() {
+            if let Err(error) = self.arena.animation_sets_mut().release(walk_key) {
+                self.gameplay_tick.player_walk_anim_set = Some(walk_key);
+                return Err(format!(
+                    "gameplay_tick walk I3D_animation_set::Release: {error:?}"
+                ));
+            }
+        }
+
+        self.gameplay_tick = GameplaySessionState::default();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animation_set_keys::ANIMF_ROT;
+    use crate::game_camera_projection::GameCameraProjection;
+    use crate::host_message_pump::HostMessagePumpMode;
+    use crate::host_scene_adapters::InspectionScreen;
+    use crate::indicators::{IndicatorsState, TimerClock};
+    use crate::load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame};
+    use crate::mission_load_session::MissionOwnedCounts;
+    use crate::mission_open_order::{OpenAttempt, OpenResult};
+    use crate::model_loading::ModelError;
+    use crate::scene_projection::SceneRenderBackend;
+    use std::f32::consts::FRAC_PI_2;
+
+    struct TestFixture(std::path::PathBuf);
+
+    impl TestFixture {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lhr-game-tick-{tag}-{}-{}",
+                std::process::id(),
+                crate::frame_lookup::incarnation()
+            ));
+            std::fs::create_dir_all(path.join("missions/mise01")).unwrap();
+            std::fs::create_dir_all(path.join("Models")).unwrap();
+            std::fs::create_dir_all(path.join("Anims")).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let full = self.0.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct DummyDevice;
+
+    impl SceneRenderBackend for DummyDevice {
+        fn render_scene(
+            &mut self,
+            _arena: &ModelArena,
+            _scene: SceneKey,
+        ) -> Result<u32, ModelError> {
+            Ok(0)
+        }
+    }
+
+    impl LoadingScreenDevice for DummyDevice {
+        fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn present_loading_screen(&mut self, _frame: LoadingScreenFrame<'_>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn frame_prefix(kind: u8, parent: u16, name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![kind];
+        bytes.extend(parent.to_le_bytes());
+        for value in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0); // culling
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend(name);
+        bytes.push(0); // properties
+        bytes
+    }
+
+    fn dummy_frame_bytes(name: &[u8]) -> Vec<u8> {
+        let mut bytes = frame_prefix(6, 0, name);
+        bytes.extend([0u8; 24]);
+        bytes
+    }
+
+    fn four_ds(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0u8; 8]);
+        bytes.extend(0u16.to_le_bytes()); // materials
+        bytes.extend(u16::try_from(frames.len()).unwrap().to_le_bytes());
+        for frame in frames {
+            bytes.extend(frame);
+        }
+        bytes.push(0); // LoadAnimCount
+        bytes
+    }
+
+    fn minimal_scene2() -> Vec<u8> {
+        fn chunk(kind: u16, payload: &[u8]) -> Vec<u8> {
+            [
+                kind.to_le_bytes().as_slice(),
+                &u32::try_from(payload.len() + 6).unwrap().to_le_bytes(),
+                payload,
+            ]
+            .concat()
+        }
+        chunk(0x4c53, &chunk(1, &[5, 0, 1, 0]))
+    }
+
+    fn synthetic_5ds(bone_name: &[u8]) -> Vec<u8> {
+        let mut key_words: Vec<u16> = vec![ANIMF_ROT as u16, 0, 1, 0];
+        for bits in [1.0f32.to_bits(), 0u32, 0u32, 0u32] {
+            key_words.push((bits & 0xffff) as u16);
+            key_words.push((bits >> 16) as u16);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_le_bytes()); // num_anims
+        payload.extend_from_slice(&10u16.to_le_bytes()); // end_time (400 ms)
+        let table = payload.len();
+        payload.resize(table + 8, 0);
+        let name_at = payload.len() as u32;
+        payload.extend_from_slice(bone_name);
+        payload.push(0);
+        if !payload.len().is_multiple_of(2) {
+            payload.push(0);
+        }
+        let keys_at = payload.len() as u32;
+        for word in key_words {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload[table..table + 4].copy_from_slice(&name_at.to_le_bytes());
+        payload[table + 4..table + 8].copy_from_slice(&keys_at.to_le_bytes());
+
+        let mut bytes = b"5DS\0".to_vec();
+        bytes.extend_from_slice(&20u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    fn open_gameplay_test_session(
+        fixture: &TestFixture,
+    ) -> (MissionLoadSession, SceneKey, CameraKey) {
+        fixture.write("tables/version.txt", b"en");
+        let mut language = vec![0; 56 + 256 * 2];
+        language[..4].copy_from_slice(b"Lang");
+        language[4..6].copy_from_slice(b"en");
+        fixture.write("tables/lang_en.def", &language);
+        fixture.write("missions/mise01/scene.4ds", &four_ds(&[]));
+        fixture.write("missions/mise01/scene2.bin", &minimal_scene2());
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        session
+            .install_indicators(IndicatorsState::constructed(TimerClock {
+                hour: 9,
+                minute: 0,
+                second: 0,
+            }))
+            .unwrap();
+        session.select_loading_menu_startup_language().unwrap();
+        session.create_loading_indicator_assets().unwrap();
+        let mut screen = InspectionScreen {
+            size: [800, 600],
+            viewport: [0, 0, 800, 600],
+        };
+        assert_eq!(
+            session.open_source_in_order(
+                &mut OpenAttempt::default(),
+                "mise01",
+                false,
+                &[b"Models"],
+                GameCameraProjection {
+                    global_mode: 0,
+                    screen_flag_46f4: false,
+                },
+                &mut screen,
+                &mut DummyDevice,
+            ),
+            Ok(OpenResult::Opened)
+        );
+        let scene = session.scene().unwrap().unwrap();
+        let cam = session
+            .driver
+            .create_camera_frame(&mut session.arena, &session.resources, scene, &mut screen)
+            .unwrap();
+        session
+            .arena
+            .scene_set_active_camera(scene, Some(cam))
+            .unwrap();
+        session.arena.release(cam.frame()).unwrap();
+        (session, scene, cam)
+    }
+
+    fn spawn_dummy_actor(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        actor_kind: u32,
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> (ActorReferenceId, FrameKey) {
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(actor_kind);
+        let frame = session.arena.create_dummy_frame().unwrap();
+        session.arena.link_frame(frame, Some(primary), 0).unwrap();
+        session.arena.set_frame_position(frame, pos).unwrap();
+        session.arena.set_frame_direction(frame, dir, 0.0).unwrap();
+        session.arena.update_frame(frame).unwrap();
+        session.arena.scene_add_frame(scene, frame).unwrap();
+        session.arena.release(frame).unwrap();
+        let frame_ref = session.arena.lookup_reference(frame);
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(actor)
+            .frame = Some(frame_ref);
+        (actor, frame)
+    }
+
+    #[test]
+    fn on_foot_wasd_movement_yaw_and_camera_chase_follow() {
+        let fixture = TestFixture::new("on-foot");
+        let (mut session, scene, cam) = open_gameplay_test_session(&fixture);
+        let (player, player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [10.0, 0.0, 20.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Tick 1 with zero input snaps chase camera behind Tommy.
+        let r1 = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(r1.tick_count, 1);
+        assert_eq!(r1.dt_ms, 16);
+        assert!(!r1.in_car);
+        assert!((r1.player_pos[0] - 10.0).abs() < 1e-4);
+        assert!((r1.player_pos[2] - 20.0).abs() < 1e-4);
+        assert!(r1.camera_pos[2] < 20.0, "cam_pos={:?}", r1.camera_pos);
+        assert!(r1.camera_pos[1] > 1.5, "cam_pos={:?}", r1.camera_pos);
+
+        // dt_ms clamping: 500 -> 83ms, 0 -> 1ms.
+        let r_clamp_hi = session
+            .tick_gameplay(500, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(r_clamp_hi.dt_ms, 83);
+        let r_clamp_lo = session
+            .tick_gameplay(0, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(r_clamp_lo.dt_ms, 1);
+
+        // Walk forward (+Z) for 10 ticks @ 50ms (= 0.5s -> ~1.3m).
+        let walk_input = GameplayInputState {
+            forward: 1.0,
+            ..GameplayInputState::default()
+        };
+        let mut last = r_clamp_lo;
+        for _ in 0..10 {
+            last = session.tick_gameplay(50, &walk_input).unwrap();
+        }
+        assert!(
+            last.player_pos[2] > 21.1 && last.player_pos[2] < 21.5,
+            "walked pos={:?}",
+            last.player_pos
+        );
+        let cam_world = session.arena.frame_world_position(cam.frame()).unwrap();
+        assert!(cam_world[2] < last.player_pos[2]);
+
+        // Sprint forward (+Z) covers twice the distance per second (~5.2 m/s).
+        let z_before_sprint = last.player_pos[2];
+        let sprint_input = GameplayInputState {
+            forward: 1.0,
+            sprint_or_handbrake: true,
+            ..GameplayInputState::default()
+        };
+        for _ in 0..10 {
+            last = session.tick_gameplay(50, &sprint_input).unwrap();
+        }
+        assert!(
+            last.player_pos[2] - z_before_sprint > 2.4,
+            "sprint delta={}",
+            last.player_pos[2] - z_before_sprint
+        );
+
+        // Strafe right (+X) turns yaw smoothly positive and moves +X.
+        let x_before_right = last.player_pos[0];
+        let right_input = GameplayInputState {
+            right: 1.0,
+            ..GameplayInputState::default()
+        };
+        for _ in 0..5 {
+            last = session.tick_gameplay(50, &right_input).unwrap();
+        }
+        assert!(last.player_pos[0] > x_before_right + 0.3);
+        assert!(last.player_yaw > 0.1, "yaw={}", last.player_yaw);
+        let live_pos = session.arena.frame_world_position(player_frame).unwrap();
+        assert!((live_pos[0] - last.player_pos[0]).abs() < 1e-4);
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn boarding_exiting_car_driving_forward_and_hud_update() {
+        let fixture = TestFixture::new("car-drive");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (car, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Attach a synthetic front wheel `WHL0` child frame to verify steering animation.
+        let wheel_fl = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(wheel_fl, Some(b"car.WHL0"))
+            .unwrap();
+        session
+            .arena
+            .link_frame(wheel_fl, Some(car_frame), 0)
+            .unwrap();
+        session.arena.scene_add_frame(scene, wheel_fl).unwrap();
+        session.arena.release(wheel_fl).unwrap();
+
+        // Tick 1 on foot.
+        let r0 = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(!r0.in_car);
+        assert!(!session.indicators().unwrap().is_shown(INDF_TACHOMETR));
+
+        // Board the nearby car (2.0m away <= 4.0m).
+        let board_input = GameplayInputState {
+            enter_exit_car_pressed: true,
+            ..GameplayInputState::default()
+        };
+        let r_board = session.tick_gameplay(16, &board_input).unwrap();
+        assert!(r_board.in_car);
+        assert_eq!(session.gameplay_tick_state().in_car, Some(car));
+        assert!(!session.arena.graph.frame_is_on(player_frame).unwrap());
+        assert_eq!(session.camera_runtime.car_frame(), Some(car_frame));
+        assert_eq!(session.indicators().unwrap().radar_player_car(), Some(car));
+        assert!(session.indicators().unwrap().is_shown(INDF_TACHOMETR));
+
+        // Drive forward while steering slightly right.
+        let drive_input = GameplayInputState {
+            forward: 1.0,
+            right: 0.4,
+            ..GameplayInputState::default()
+        };
+        let mut r_drive = r_board;
+        for _ in 0..25 {
+            r_drive = session.tick_gameplay(50, &drive_input).unwrap();
+        }
+        assert!(r_drive.in_car);
+        assert!(
+            r_drive.car_speed_kmh > 15.0,
+            "kmh={}",
+            r_drive.car_speed_kmh
+        );
+        assert!(r_drive.car_gear >= 1, "gear={}", r_drive.car_gear);
+        assert!(
+            r_drive.player_pos[2] > 2.0,
+            "car_pos={:?}",
+            r_drive.player_pos
+        );
+        assert!(r_drive.player_yaw > 0.05, "car_yaw={}", r_drive.player_yaw);
+
+        let (hud_speed_kmh, hud_rpm, _) = session.indicators().unwrap().tachometer_values();
+        assert!(hud_speed_kmh > 15.0, "hud_speed_kmh={hud_speed_kmh}");
+        assert!(hud_rpm > 0.15, "hud_rpm={hud_rpm}");
+
+        let wheel_dir = session.arena.frame_local_direction(wheel_fl).unwrap();
+        assert!(wheel_dir[0] > 0.05, "wheel_dir={wheel_dir:?}");
+
+        // Exit the car: Tommy becomes visible 2.0m to the left and tachometer hides.
+        let car_pos_before_exit = session.arena.frame_world_position(car_frame).unwrap();
+        let exit_input = GameplayInputState {
+            enter_exit_car_pressed: true,
+            ..GameplayInputState::default()
+        };
+        let r_exit = session.tick_gameplay(16, &exit_input).unwrap();
+        assert!(!r_exit.in_car);
+        assert!(session.arena.graph.frame_is_on(player_frame).unwrap());
+        assert_eq!(session.camera_runtime.car_frame(), None);
+        assert_eq!(session.indicators().unwrap().radar_player_car(), None);
+        assert!(!session.indicators().unwrap().is_shown(INDF_TACHOMETR));
+        let exit_dx = r_exit.player_pos[0] - car_pos_before_exit[0];
+        let exit_dz = r_exit.player_pos[2] - car_pos_before_exit[2];
+        let exit_dist = (exit_dx * exit_dx + exit_dz * exit_dz).sqrt();
+        assert!((exit_dist - 2.0).abs() < 0.2, "exit_dist={exit_dist}");
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn camera_cycling_and_free_look_orbit() {
+        let fixture = TestFixture::new("camera-orbit");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Mode 0: normal behind (~3.6m behind).
+        let r0 = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(session.gameplay_tick_state().camera_distance_mode, 0);
+        let dist0 = (r0.camera_pos[0].powi(2) + r0.camera_pos[2].powi(2)).sqrt();
+        assert!((dist0 - 3.6).abs() < 0.1, "dist0={dist0}");
+
+        // Cycle -> Mode 1: far behind (~5.2m behind).
+        let cycle = GameplayInputState {
+            camera_cycle_pressed: true,
+            ..GameplayInputState::default()
+        };
+        let r1 = session.tick_gameplay(16, &cycle).unwrap();
+        assert_eq!(session.gameplay_tick_state().camera_distance_mode, 1);
+        let dist1 = (r1.camera_pos[0].powi(2) + r1.camera_pos[2].powi(2)).sqrt();
+        assert!(dist1 > dist0 + 1.0, "dist0={dist0} dist1={dist1}");
+
+        // Cycle -> Mode 2: close / eye-level.
+        let r2 = session.tick_gameplay(16, &cycle).unwrap();
+        assert_eq!(session.gameplay_tick_state().camera_distance_mode, 2);
+        let dist2 = (r2.camera_pos[0].powi(2) + r2.camera_pos[2].powi(2)).sqrt();
+        assert!(dist2 < 0.5, "dist2={dist2}");
+
+        // Cycle -> wraps back to Mode 0.
+        let _r3 = session.tick_gameplay(16, &cycle).unwrap();
+        assert_eq!(session.gameplay_tick_state().camera_distance_mode, 0);
+
+        // Orbit +90 degrees yaw and +0.25 rad pitch around stationary player.
+        let orbit_input = GameplayInputState {
+            look_yaw_delta: FRAC_PI_2,
+            look_pitch_delta: 0.25,
+            ..GameplayInputState::default()
+        };
+        let mut r_orbit = session.tick_gameplay(50, &orbit_input).unwrap();
+        for _ in 0..8 {
+            r_orbit = session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert!((session.gameplay_tick_state().camera_yaw_offset - FRAC_PI_2).abs() < 1e-4);
+        assert!((session.gameplay_tick_state().camera_pitch - 0.25).abs() < 1e-4);
+        // Camera is now behind +X (so at negative X) and elevated by pitch.
+        assert!(r_orbit.camera_pos[0] < -2.0, "cam={:?}", r_orbit.camera_pos);
+        assert!(r_orbit.camera_pos[1] > 2.2, "cam={:?}", r_orbit.camera_pos);
+        // Player's own heading remained 0.
+        assert!(r_orbit.player_yaw.abs() < 1e-4);
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn release_gameplay_tick_host_and_discard_terminal_zero_leaks() {
+        let fixture = TestFixture::new("zero-leaks");
+        fixture.write("Models/Tommy.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/walk1.5ds", &synthetic_5ds(b"base"));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        // Create Tommy as a real loaded `I3D_model` so `.5ds` animations bind & tick.
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let player = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(2);
+        let player_model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        assert_eq!(
+            session
+                .caches
+                .open_static_model(
+                    &mut session.arena,
+                    &session.installation,
+                    player_model,
+                    b"Tommy.i3d",
+                    &mut session.cache_memory,
+                )
+                .unwrap(),
+            0
+        );
+        let player_frame = player_model.root();
+        session
+            .arena
+            .link_frame(player_frame, Some(primary), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_position(player_frame, [0.0, 0.0, 0.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(player_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+        session.arena.scene_add_frame(scene, player_frame).unwrap();
+        session.arena.release(player_frame).unwrap();
+        let player_ref = session.arena.lookup_reference(player_frame);
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(player)
+            .frame = Some(player_ref);
+        session.game_inline.set_player(Some(player));
+
+        // Nearby car so we also exercise teardown while seated inside a car.
+        let (_car, _car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [1.5, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+        // Tick 1: idle animation loads and ticks immediately on Tommy's model.
+        let r_idle = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(r_idle.player_anim_ticked);
+        assert!(session.gameplay_tick_state().player_idle_anim_set.is_some());
+        assert!(session.gameplay_tick_state().player_walk_anim_set.is_some());
+        assert_eq!(session.gameplay_tick_state().active_player_anim_kind, 1);
+
+        // Tick 2: walking switches to walk animation and ticks.
+        let r_walk = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    forward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_walk.player_anim_ticked);
+        assert_eq!(session.gameplay_tick_state().active_player_anim_kind, 2);
+
+        // Tick 3: board car (sets `player_pre_car_parent` and hides Tommy under car).
+        let r_car = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_car.in_car);
+
+        // Host release restores Tommy's parent, releases all animation sets, and resets state.
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        assert!(session.arena.graph.frame_is_on(player_frame).unwrap());
+        assert_eq!(
+            session.arena.links(player_frame).unwrap().parent,
+            Some(primary)
+        );
+
+        // Terminal disposal leaves zero leaked frames, animation sets, or cache allocations.
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+}

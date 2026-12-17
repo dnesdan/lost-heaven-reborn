@@ -145,6 +145,7 @@ pub enum MissionDiscardPhase {
     TrafficGeneratorRelease,
     PumperRelease,
     BridgeRelease,
+    GameplayTickRelease,
     InitTailPart1Release,
     InitTailPart2Release,
     BaseBlocksRelease,
@@ -359,6 +360,8 @@ pub enum MissionDiscardCause {
     InitTailPart1Release(String),
     /// The host release of `Init` tail part 2 (`TrackResources`, `rmorf`, `time_transparent`) stopped.
     InitTailPart2Release(String),
+    /// The host release of live gameplay tick state (Tommy animation sets / parent) stopped.
+    GameplayTickRelease(String),
     /// The host release of streamed `cache.bin` base-block models stopped.
     BaseBlocksRelease(String),
 }
@@ -754,6 +757,8 @@ pub struct MissionLoadSession {
     time_transparent: crate::cheat_detector::TimeTransparentObjects,
     /// Streamed `cache.bin` block model frames currently linked into the scene.
     base_cache_streamed_frames: Vec<(usize, Vec<crate::frame_transform::FrameKey>)>,
+    /// Live gameplay tick runtime state (movement, driving, camera, player animations).
+    gameplay_tick: GameplaySessionState,
     /// The `C_traffic_generator` statics (`all_visible` with the tick
     /// statics `t_horn`, `try_do_rici`, `taxi_timer`, `t_scream` and
     /// `first_frame`, `array`, `anims`; GAME 0x63d730, 0x63d738, 0x63d734,
@@ -1087,6 +1092,10 @@ mod car_calm;
 mod car_game_init;
 #[path = "session_entity_game_init.rs"]
 mod entity_game_init;
+#[path = "session_freeride_setup_after.rs"]
+mod freeride_setup_after;
+#[path = "session_game_tick.rs"]
+mod game_tick;
 #[path = "session_human_player_game_init.rs"]
 mod human_player_game_init;
 #[path = "session_init_tail_part1.rs"]
@@ -1108,6 +1117,8 @@ pub use actors_game_init::{
 pub use base_blocks_stream::BaseBlocksStreamReport;
 pub use car_game_init::CarGameInitSessionReport;
 pub use entity_game_init::EntityGameInitSessionReport;
+pub use freeride_setup_after::FreerideSetupAfterReport;
+pub use game_tick::{GameTickReport, GameplayInputState, GameplaySessionState};
 pub use human_player_game_init::{HumanGameInitSessionReport, PlayerGameInitSessionReport};
 pub use owned_program_runtime::{
     DetectorScheduleFrontier, GameInitProgramDiagnostic, GameInitPrograms,
@@ -1235,6 +1246,7 @@ impl MissionLoadSession {
             rmorf: Default::default(),
             time_transparent: Default::default(),
             base_cache_streamed_frames: Vec::new(),
+            gameplay_tick: GameplaySessionState::default(),
             traffic_generator: Default::default(),
             load_scene_callback: Default::default(),
             vehicle_sectors: Default::default(),
@@ -1267,6 +1279,17 @@ impl MissionLoadSession {
             discard: MissionDiscardProgress::default(),
             discard_failure: None,
         })
+    }
+
+    /// Opt-in RGBA8 color-key cutout texture upload (`MTLF_COLORKEY` alpha
+    /// transparency for foliage/trees/fences). Must be called before mission
+    /// textures are admitted into `ModelArena`.
+    pub fn enable_scene_color_key_cutout(&mut self) -> Result<(), String> {
+        self.arena
+            .visual_resource_owner_mut()
+            .map_err(|error| format!("color-key visual owner: {error:?}"))?
+            .enable_inspection_rgba8_color_key()
+            .map_err(|error| format!("color-key cutout enable: {error:?}"))
     }
 
     fn global_program_source_admission(&self) -> Result<(), String> {
@@ -3765,6 +3788,9 @@ impl MissionLoadSession {
         self.discard.phase = MissionDiscardPhase::BridgeRelease;
         self.release_bridges_for_disposal()
             .map_err(MissionDiscardCause::BridgeRelease)?;
+        self.discard.phase = MissionDiscardPhase::GameplayTickRelease;
+        self.release_gameplay_tick_host()
+            .map_err(MissionDiscardCause::GameplayTickRelease)?;
         self.discard.phase = MissionDiscardPhase::InitTailPart1Release;
         self.release_init_tail_part1_host()
             .map_err(MissionDiscardCause::InitTailPart1Release)?;
