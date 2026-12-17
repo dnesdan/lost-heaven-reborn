@@ -1149,7 +1149,32 @@ pub struct HumanGameInitRuntime {
     pub move_anims: Vec<MoveAnimSlot>,
     pub using_objects: [Option<HumanDeadBodyUsingObject>; 2],
     pub loc: Option<AiLoc>,
+    pub loc_segs: Vec<AiSegStat>,
     pub blob_log: AiBlobLog,
+    pub cutscene_step: i32,
+    pub act_flags: u32,
+    pub actor_type: u32,
+    pub actor_subtype: u32,
+    pub throw_dir: [f32; 3],
+    pub throw_time: i32,
+    pub ground_normal: [f32; 3],
+    pub track_test_pos: [f32; 3],
+    pub bleed_time: i32,
+    pub hit_ratio: f32,
+    pub ratio_time: i32,
+    pub steal_sound: i32,
+    pub strike_pos: [[f32; 3]; 4],
+    pub climb_scale: f32,
+    pub climb_reach: f32,
+    pub death_pos: [f32; 3],
+    pub death_move: [f32; 3],
+    pub death_time: i32,
+    pub death_length: i32,
+    pub net_direct: bool,
+    pub box_index: i32,
+    pub traffic_frame: bool,
+    pub traffic_element: Option<u32>,
+    pub cutscene_records: HumanCutsceneRecordStore,
 }
 
 /// Staged dead-body `using_objects[0..2]` record built by `C_human::ChangeState`
@@ -1509,6 +1534,255 @@ fn quat_rotation_matrix_z(q: [f32; 4]) -> [f32; 3] {
     let wx = s * x2;
     let wy = s * y2;
     [xz - wy, yz + wx, 1.0 - (xx + yy)]
+}
+
+/// LS3DF `S_matrix::SetRot(const S_quat &q)` (`I3d_math.cpp:686-729`), quaternion `[s, x, y, z]`.
+fn mat4_set_rot(q: [f32; 4]) -> [[f32; 4]; 4] {
+    const QUAT_ONE_LIMIT: f32 = 1.0 - MATH_MRG_ZERO;
+    let [s, vx, vy, vz] = q;
+    if !s.is_finite() || !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+        return mat4_identity();
+    }
+    if s.abs() >= QUAT_ONE_LIMIT {
+        return mat4_identity();
+    }
+    let x2 = vx + vx;
+    let y2 = vy + vy;
+    let z2 = vz + vz;
+    let xx = vx * x2;
+    let xy = vx * y2;
+    let xz = vx * z2;
+    let yy = vy * y2;
+    let yz = vy * z2;
+    let zz = vz * z2;
+    let wx = s * x2;
+    let wy = s * y2;
+    let wz = s * z2;
+    [
+        [1.0 - (yy + zz), xy - wz, xz + wy, 0.0],
+        [xy + wz, 1.0 - (xx + zz), yz - wx, 0.0],
+        [xz - wy, yz + wx, 1.0 - (xx + yy), 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// LS3DF `S_matrix::SetDir(const S_vector &dir)` (`I3d_math.cpp:631-649`).
+fn mat4_set_dir(dir: [f32; 3]) -> [[f32; 4]; 4] {
+    let mut m = mat4_identity();
+    let z = vec3_normalize(dir);
+    m[2][0] = z[0];
+    m[2][1] = z[1];
+    m[2][2] = z[2];
+    let sq = dir[2] * dir[2] + dir[0] * dir[0];
+    if sq.is_finite() && sq > MATH_MRG_ZERO {
+        if (sq - 1.0).abs() < MATH_MRG_ZERO {
+            m[0][0] = dir[2];
+            m[0][2] = -dir[0];
+        } else {
+            let f = 1.0 / sq.sqrt();
+            m[0][0] = dir[2] * f;
+            m[0][2] = -(dir[0] * f);
+        }
+    }
+    if dir[2].abs() + dir[0].abs() > MATH_MRG_ZERO {
+        let x = vec3_normalize([dir[2], 0.0, -dir[0]]);
+        m[0][0] = x[0];
+        m[0][1] = x[1];
+        m[0][2] = x[2];
+    }
+    let y = vec3_cross([m[0][0], m[0][1], m[0][2]], dir);
+    m[1][0] = -y[0];
+    m[1][1] = -y[1];
+    m[1][2] = -y[2];
+    m
+}
+
+/// LS3DF `S_quat::operator*` (`[s, x, y, z]`).
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [sa, ax, ay, az] = a;
+    let [sb, bx, by, bz] = b;
+    let s = sa * sb - (ax * bx + ay * by + az * bz);
+    let x = sa * bx + sb * ax + (ay * bz - az * by);
+    let y = sa * by + sb * ay + (az * bx - ax * bz);
+    let z = sa * bz + sb * az + (ax * by - ay * bx);
+    [s, x, y, z]
+}
+
+/// LS3DF `S_quat::Make(const S_matrix &m)` (`I3d_math.cpp:1054-1157`), safe against NaN/Inf.
+fn quat_make_from_mat4(m: &[[f32; 4]; 4]) -> [f32; 4] {
+    const QUAT_ONE_LIMIT: f32 = 1.0 - MATH_MRG_ZERO;
+    let sx = vec3_magnitude([m[0][0], m[0][1], m[0][2]]);
+    let sy = vec3_magnitude([m[1][0], m[1][1], m[1][2]]);
+    let sz = vec3_magnitude([m[2][0], m[2][1], m[2][2]]);
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx + sy + sz < MATH_MRG_ZERO {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let (mm, sx, sy, _sz) = if sx * sy * sz < MATH_MRG_ZERO {
+        let mut mm = *m;
+        let mut sx = sx;
+        let mut sy = sy;
+        let mut sz = sz;
+        if sx < MATH_MRG_ZERO {
+            let c = vec3_cross([m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]);
+            let mag = vec3_magnitude(c);
+            if mag < MATH_MRG_ZERO {
+                mm[0][0] = 1.0;
+                mm[0][1] = 0.0;
+                mm[0][2] = 0.0;
+                sx = 1.0;
+            } else {
+                mm[0][0] = c[0];
+                mm[0][1] = c[1];
+                mm[0][2] = c[2];
+                sx = mag;
+            }
+        }
+        if sy < MATH_MRG_ZERO {
+            let c = vec3_cross([m[0][0], m[0][1], m[0][2]], [m[2][0], m[2][1], m[2][2]]);
+            let mag = vec3_magnitude(c);
+            if mag < MATH_MRG_ZERO {
+                mm[1][0] = 0.0;
+                mm[1][1] = 1.0;
+                mm[1][2] = 0.0;
+                sy = 1.0;
+            } else {
+                mm[1][0] = c[0];
+                mm[1][1] = c[1];
+                mm[1][2] = c[2];
+                sy = mag;
+            }
+        }
+        if sz < MATH_MRG_ZERO {
+            let c = vec3_cross([m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]]);
+            let mag = vec3_magnitude(c);
+            if mag < MATH_MRG_ZERO {
+                mm[2][0] = 0.0;
+                mm[2][1] = 0.0;
+                mm[2][2] = 1.0;
+                sz = 1.0;
+            } else {
+                mm[2][0] = c[0];
+                mm[2][1] = c[1];
+                mm[2][2] = c[2];
+                sz = mag;
+            }
+        }
+        if sx * sy * sz < MATH_MRG_ZERO {
+            return [1.0, 0.0, 0.0, 0.0];
+        }
+        (mm, sx, sy, sz)
+    } else {
+        (*m, sx, sy, sz)
+    };
+    let inv_x = 1.0 / sx;
+    let inv_y = 1.0 / sy;
+    let y_axis = [mm[1][0] * inv_y, mm[1][1] * inv_y, mm[1][2] * inv_y];
+    let diag = [
+        y_axis[0] + mm[0][0] * inv_x,
+        y_axis[1] + mm[0][1] * inv_x,
+        y_axis[2] + mm[0][2] * inv_x,
+    ];
+    let q1 = if y_axis[1].abs() >= QUAT_ONE_LIMIT {
+        if y_axis[1] > 0.0 {
+            [1.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    } else {
+        let axis = vec3_normalize([y_axis[2], 0.0, -y_axis[0]]);
+        quat_make_axis_angle(
+            [-axis[0], -axis[1], -axis[2]],
+            y_axis[1].clamp(-1.0, 1.0).acos(),
+        )
+    };
+    let rot = if q1[0].abs() >= 1.0 {
+        [1.0, 1.0, 0.0]
+    } else {
+        let m1 = mat4_set_rot(q1);
+        [
+            m1[0][0] + m1[1][0],
+            m1[0][1] + m1[1][1],
+            m1[0][2] + m1[1][2],
+        ]
+    };
+    let d1 = vec3_sub(rot, y_axis);
+    let d2 = vec3_sub(diag, y_axis);
+    let d = vec3_dot(d1, d2);
+    let q2 = if d.abs() >= QUAT_ONE_LIMIT {
+        let normal = vec3_cross(y_axis, d1);
+        let ang = if d > 0.0 { 0.0 } else { std::f32::consts::PI };
+        if vec3_dot(normal, diag) > 0.0 {
+            quat_make_axis_angle([-y_axis[0], -y_axis[1], -y_axis[2]], ang)
+        } else {
+            quat_make_axis_angle(y_axis, ang)
+        }
+    } else {
+        let axis = vec3_normalize(vec3_cross(d1, d2));
+        quat_make_axis_angle([-axis[0], -axis[1], -axis[2]], d.clamp(-1.0, 1.0).acos())
+    };
+    quat_mul(q1, q2)
+}
+
+/// LS3DF `S_quat::SetDir(const S_vector &dir, float roll)` (`I3d_math.cpp:1162-1169`).
+fn quat_set_dir(dir: [f32; 3], roll: f32) -> [f32; 4] {
+    let mut m = mat4_set_dir(dir);
+    if roll.is_finite() && roll.abs() > MATH_MRG_ZERO {
+        let c = roll.cos();
+        let s = roll.sin();
+        let rz = [
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut prod = mat4_identity();
+        for r in 0..3 {
+            for col in 0..3 {
+                prod[r][col] = rz[r][0] * m[0][col] + rz[r][1] * m[1][col] + rz[r][2] * m[2][col];
+            }
+        }
+        m = prod;
+    }
+    quat_make_from_mat4(&m)
+}
+
+/// LS3DF `S_quat::Slerp(q, t, true)` (`I3d_math.cpp:1188-1221`), clamping `acos` input.
+fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    const DELTA: f32 = 0.0001;
+    let mut cosom = a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[0] * b[0];
+    let to1 = if cosom < 0.0 {
+        cosom = -cosom;
+        [-b[0], -b[1], -b[2], -b[3]]
+    } else {
+        b
+    };
+    let (scale0, scale1) = if (1.0 - cosom) > DELTA {
+        let omega = cosom.clamp(-1.0, 1.0).acos();
+        let sinom = omega.sin();
+        if sinom.abs() < MATH_MRG_ZERO {
+            (1.0 - t, t)
+        } else {
+            (((1.0 - t) * omega).sin() / sinom, (t * omega).sin() / sinom)
+        }
+    } else {
+        (1.0 - t, t)
+    };
+    [
+        scale0 * a[0] + scale1 * to1[0],
+        scale0 * a[1] + scale1 * to1[1],
+        scale0 * a[2] + scale1 * to1[2],
+        scale0 * a[3] + scale1 * to1[3],
+    ]
+}
+
+/// Y-axis rotation matching `C_human::Update` (`C_human.cpp:2420-2426`).
+fn rotate_dir_y(dir: [f32; 3], angle: f32) -> [f32; 3] {
+    if !angle.is_finite() {
+        return dir;
+    }
+    let c = angle.cos();
+    let s = angle.sin();
+    [dir[0] * c - dir[2] * s, dir[1], dir[0] * s + dir[2] * c]
 }
 
 /// Pure `C_human::GetAnimIDForUseCar` (`C_human.cpp:5580-5601`).
@@ -2139,6 +2413,1068 @@ pub trait HumanUseActorBackend {
     fn call_zasrate_vybliknuti(&mut self);
     fn railway_get_entry(&self, rail: ActorReferenceId) -> Option<([f32; 3], [f32; 3], i32)>;
     fn railway_lock(&mut self, rail: ActorReferenceId);
+}
+
+/// Cutscene record constants (`C_human.h:436-468`).
+pub const HUMAN_REC_ANIM: u32 = 0x7ff;
+pub const HUMAN_REC_ANIM_FLAGS: u32 = 0xf800;
+pub const HUMAN_REC_ANIM_BASE: u32 = 0x800;
+pub const HUMAN_REC_ANIM_TCK: u32 = 0x1000;
+pub const HUMAN_REC_ANIM_LOOP: u32 = 0x2000;
+pub const HUMAN_REC_ANIM_RESET: u32 = 0x4000;
+pub const HUMAN_REC_ANIM_NO_BLEND: u32 = 0x8000;
+pub const HUMAN_REC_ANIM_CUTSCENE: i32 = 0x400;
+pub const HUMAN_REC_LINK_ID_SHIFT: u32 = 16;
+pub const HUMAN_REC_LINK_NONE: u32 = 0xff;
+pub const HUMAN_REC_LINK_KIND_SHIFT: u32 = 24;
+pub const HUMAN_REC_LINK_ID_MASK: u32 = 0xff;
+pub const HUMAN_REC_LINK_KIND_MASK: u32 = 0xf;
+pub const HUMAN_REC_POSE_SHIFT: u32 = 28;
+pub const HUMAN_REC_TYPE_PLAIN: i32 = 1;
+pub const HUMAN_REC_TYPE_TIMED: i32 = 2;
+pub const HUMAN_REC_TYPE_POSED: i32 = 3;
+pub const HUMAN_REC_ANIM_POS_MASK: u32 = 0xfff;
+pub const HUMAN_REC_ANIM_POS_UNIT: u32 = 40;
+pub const HUMAN_REC_SIZE_PLAIN: usize = 0x28;
+pub const HUMAN_REC_SIZE_TIMED: usize = 0x2c;
+pub const HUMAN_REC_SIZE_POSED: usize = 0x38;
+/// Anti-OOM cap on stored cutscene records per human.
+pub const MAX_CUTSCENE_RECORDS: usize = 1_000_000;
+
+/// Animation-note identifiers (`C_human.h:1492-1514`).
+pub const NOTE_STEP_R: u32 = 1;
+pub const NOTE_STEP_L: u32 = 2;
+pub const NOTE_FALL_LOWER: u32 = 8;
+pub const NOTE_DOOR_OPEN: u32 = 0x16;
+pub const NOTE_DOOR_CLOSE: u32 = 0x18;
+pub const NOTE_FIRE_HOLD: u32 = 0x1a;
+pub const NOTE_FIRE_RELEASE: u32 = 0x1b;
+pub const NOTE_WEAPON_TO_TARGET: u32 = 0x1e;
+pub const NOTE_WEAPON_FROM_TARGET: u32 = 0x1f;
+pub const NOTE_WEAPON_TO_LEFT_HAND: u32 = 0x20;
+pub const NOTE_WEAPON_TO_RIGHT_HAND: u32 = 0x21;
+pub const NOTE_CHANGE_WEAPON: u32 = 0x24;
+pub const NOTE_WEAPON_SOUND: u32 = 0x28;
+pub const NOTE_THROW: u32 = 0x29;
+pub const NOTE_STAGE_BLEND_END: u32 = 0x35;
+pub const NOTE_CAR_SIT: u32 = 0x50;
+pub const NOTE_FALL_UPPER: u32 = 0x52;
+pub const NOTE_POLICE_SCREAM_1: u32 = 0x5f;
+pub const NOTE_POLICE_SCREAM_2: u32 = 0x60;
+pub const NOTE_POLICE_SCREAM_3: u32 = 0x61;
+pub const NOTE_SCREAM_88: u32 = 0x62;
+
+/// Sound, voice, particle, camera, actor, material, hit, fire-action and savegame constants.
+pub const SOUND_STRIKE_BAT: i32 = 0x16;
+pub const SOUND_STRIKE_CAR: i32 = 0x17;
+pub const SOUND_STRIKE_PUNCH: i32 = 0x93;
+pub const SOUND_RUN_OVER: u32 = 0xb8;
+pub const SOUND_CAR_SIT: u32 = 0xb9;
+pub const SOUND_FALL_UPPER: u32 = 0xbb;
+pub const SOUND_FALL_LOWER: u32 = 0xbc;
+pub const SOUND_STRIKE_KNIFE: i32 = 0xc4;
+pub const SOUND_SPORTCAR_SIT: u32 = 0xed;
+pub const SOUND_STRIKE_BACK: i32 = 0xf0;
+pub const PARTICLE_LANDING: u32 = 0x4b;
+pub const HITPARTICLE_AIRPLANE: u32 = 0x28;
+pub const SHOTPARTICLE_BODY: u32 = 0;
+pub const VOICE_HIT_LEG: u32 = 0x54;
+pub const VOICE_HIT: u32 = 0x55;
+pub const VOICE_DEATH: u32 = 0x5c;
+pub const VOICE_AGONY: u32 = 0x5e;
+pub const VOICE_UNKNOWN_88: u32 = 0x88;
+pub const VOICE_POLICE_SCREAM1_OFFENCES1: u32 = 0x98;
+pub const VOICE_POLICE_SCREAM2_OFFENCES1: u32 = 0x99;
+pub const VOICE_POLICE_SCREAM3_OFFENCES1: u32 = 0x9a;
+pub const VOICE_POLICE_SCREAM1_OFFENCES2: u32 = 0x9b;
+pub const VOICE_POLICE_SCREAM2_OFFENCES2: u32 = 0x9c;
+pub const VOICE_POLICE_SCREAM3_OFFENCES2: u32 = 0x9d;
+pub const VOICE_POLICE_SCREAM1_OFFENCES3: u32 = 0xa2;
+pub const VOICE_POLICE_SCREAM3_OFFENCES3: u32 = 0xa3;
+pub const HUMAN_VOICE_DEFAULT: u32 = 0xc;
+pub const HUMAN_DATA_VERSION: u8 = 6;
+pub const HUMAN_SAVEGAME_VERSION: u8 = 6;
+pub const HUMAN_SAVEGAME_STRUCT_SIZE: usize = 0x17e;
+pub const HUMAN_TYPE_POLICE: u32 = 4;
+pub const ACTOR_HUMAN: u32 = 3;
+pub const ACTOR_DROP_OUT: u32 = 0x11;
+pub const ACTOR_DON_OCAS: u32 = 0x13;
+pub const ACTOR_AIRPLANE: u32 = 0x16;
+pub const ACTOR_CRASH_OBJ: u32 = 0x1a;
+pub const ACTOR_WAGON: u32 = 0x1e;
+pub const ACTOR_PUBLIC_PHYSICS: u32 = 0x20;
+pub const ACTOR_BOX_NEW: u32 = 0x23;
+pub const ACTORSUB_HUMAN: u32 = 2;
+pub const ACTORSUB_CAR_EX: u32 = 3;
+pub const ACTF_CUTSCENE_PLAYED: u32 = 0x1;
+pub const ACTF_CUTSCENE_PLAY: u32 = 0x4;
+pub const ACTF_CUTSCENE: u32 = 0x10;
+pub const AILOC_UPDATED: u32 = 0x1;
+pub const AILOC_NODE: u32 = 0x2;
+pub const AILOC_CONN: u32 = 0x10;
+pub const I3DLINK_UPDMATRIX: u32 = 0x1;
+pub const CAMERA_DEATH: i32 = 6;
+pub const CAMERA_P_BEHIND_TRUCK: i32 = 23;
+pub const INDF_WINGMAN1: u32 = 0x1000_0000;
+pub const INDF_WINGMAN2: u32 = 0x2000_0000;
+pub const INDF_WINGMAN3: u32 = 0x4000_0000;
+pub const INDF_WINGMAN4: u32 = 0x8000_0000;
+pub const GAMEF_INVULNERABLE: u32 = 0x1;
+pub const GAMEF_GRENADE_GUN: u32 = 0x4;
+pub const GAMEF_INFINITE_AMMO: u32 = 0x100;
+pub const ITEMF_CLOSE_RANGE: u32 = 0x2;
+pub const MAT_GLASS: u8 = 24;
+pub const MAT_CRASH: u8 = 41;
+pub const MAT_MASLOVKA: u8 = 43;
+pub const COLLHF_DISABLED: u32 = 0x20;
+pub const COLLHF_DYNAMIC: u32 = 0x40;
+pub const FIRE_ACTION_NONE: i32 = 0;
+pub const FIRE_ACTION_CARTRIDGE: i32 = 2;
+pub const FIRE_ACTION_RESTART: i32 = 4;
+pub const EXT_ID_SHOTGUN_RELOAD: i32 = 0xc;
+pub const ANIMTICK_END: u32 = 1;
+pub const NUM_SHOOT_SOUNDS: usize = 10;
+pub const NEWGRENADE_GRENADE: i32 = 0;
+pub const NEWGRENADE_SHOT: i32 = 1;
+pub const NEWGRENADE_MOLOTOV: i32 = 3;
+pub const GUN_ANIM_RIFLE: i32 = 3;
+pub const GUN_ANIM_SAWED_OFF: i32 = 7;
+pub const GUN_ANIM_SHOTGUN: i32 = 8;
+pub const HUMAN_PROPERTY_ENERGY_HAND_L: usize = 2;
+pub const HUMAN_PROPERTY_ENERGY_HAND_R: usize = 3;
+pub const HUMAN_PROPERTY_ENERGY_LEG_L: usize = 4;
+pub const HUMAN_PROPERTY_ENERGY_LEG_R: usize = 5;
+pub const HUMAN_PROPERTY_SHOOTING: usize = 10;
+pub const HUMAN_ACTION_AGONY: i32 = 7;
+pub const HUMAN_STEP_AGONY: i32 = 2;
+pub const HUMAN_STEPF_ONCE: i32 = 0x1;
+pub const HUMAN_STEPF_WAIT: i32 = 0x2;
+pub const HUMAN_ANIMSET_CALM: i32 = 1;
+pub const HUMAN_ANIMSET_2: i32 = 2;
+pub const HUMAN_ANIMSET_PANIC: i32 = 3;
+pub const HIT_SHOT: i32 = 0;
+pub const HIT_STROKE: i32 = 1;
+pub const HIT_EXPLOSION: i32 = 2;
+pub const HIT_FIRE: i32 = 3;
+pub const HIT_DOG_BITE: i32 = 4;
+pub const HIT_IN_CAR: i32 = 5;
+pub const HIT_LANDING: i32 = 6;
+pub const HIT_AIRPLANE: i32 = 7;
+pub const HIT_CAR: i32 = 8;
+pub const HIT_UNKNOWN_9: i32 = 9;
+pub const AGONY_STAND_BELLY: i32 = 0;
+pub const AGONY_STAND_BACK: i32 = 4;
+pub const AGONY_CROUCH_BELLY: i32 = 8;
+pub const AGONY_CROUCH_BACK: i32 = 12;
+
+/// Additional animation IDs used by `PersonAnim`, `Update`, `Hit`, `Intern_UseCar`.
+pub const ANIM_SET_PISTOL: i32 = 0x200;
+pub const ANIM_SET_RIFLE: i32 = 0x400;
+pub const ANIM_SET_SMG: i32 = 0x800;
+pub const ANIM_SET_TWO_HANDED: i32 = 0x1000;
+pub const ANIM_SET_CROUCH: i32 = 0x2000;
+pub const ANIM_SET_CROUCH_PISTOL: i32 = 0x4000;
+pub const ANIM_SET_CROUCH_RIFLE: i32 = 0x8000;
+pub const ANIM_SET_LAST: i32 = 0x5d;
+pub const ANIM_ENM_KLID_STAT_A: i32 = 0x15;
+pub const ANIM_ENM_KLID_STAT_B: i32 = 0x16;
+pub const ANIM_ENM_KLID_STAT_C: i32 = 0x17;
+pub const ANIM_ENM_KLID_WALK: i32 = 0x18;
+pub const ANIM_ENM_KLID_BACK: i32 = 0x19;
+pub const ANIM_ENM_KLID_LEFT: i32 = 0x1a;
+pub const ANIM_ENM_KLID_RIGHT: i32 = 0x1b;
+pub const ANIM_ENM_KLID_STRAFL: i32 = 0x1c;
+pub const ANIM_ENM_KLID_STRAFR: i32 = 0x1d;
+pub const ANIM_ENM_KLID_WALKL: i32 = 0x1e;
+pub const ANIM_ENM_KLID_WALKR: i32 = 0x1f;
+pub const ANIM_ENM_KLID_BACKL: i32 = 0x20;
+pub const ANIM_ENM_KLID_BACKR: i32 = 0x21;
+pub const ANIM_ENM_STREH_STAT_A: i32 = 0x22;
+pub const ANIM_ENM_STREH_STAT_B: i32 = 0x23;
+pub const ANIM_ENM_STREH_STAT_C: i32 = 0x24;
+pub const ANIM_ENM_STREH_WALK: i32 = 0x25;
+pub const ANIM_ENM_STREH_BACK: i32 = 0x26;
+pub const ANIM_ENM_STREH_LEFT: i32 = 0x27;
+pub const ANIM_ENM_STREH_RIGHT: i32 = 0x28;
+pub const ANIM_ENM_STREH_STRAFL: i32 = 0x29;
+pub const ANIM_ENM_STREH_STRAFR: i32 = 0x2a;
+pub const ANIM_ENM_STREH_WALKL: i32 = 0x2b;
+pub const ANIM_ENM_STREH_WALKR: i32 = 0x2c;
+pub const ANIM_ENM_STREH_BACKL: i32 = 0x2d;
+pub const ANIM_ENM_STREH_BACKR: i32 = 0x2e;
+pub const ANIM_X_PANIKA_NA4_DOLU: i32 = 0x40;
+pub const ANIM_X_PANIKA_LEH_DOLU: i32 = 0x43;
+pub const ANIM_X_PANIKA_LEH_NAHORU: i32 = 0x45;
+pub const ANIM_DOSKOK: i32 = 0x67;
+pub const ANIM_SMRT_PAD_DOZADU: i32 = 0x6a;
+pub const ANIM_SMRT_PAD_VLEVO: i32 = 0x6b;
+pub const ANIM_SMRT_PAD_VPRAVO: i32 = 0x6c;
+pub const ANIM_SMRT_PAD_END_A: i32 = 0x6d;
+pub const ANIM_SMRT_PAD_END_B: i32 = 0x6e;
+pub const ANIM_SMRT_PAD_END_VSTAVANI: i32 = 0x6f;
+pub const ANIM_SMRT_PAD_DOPREDU_A: i32 = 0x70;
+pub const ANIM_SMRT_PAD_DOPREDU_B: i32 = 0x71;
+pub const ANIM_SMRT_PAD_DOPREDU_C: i32 = 0x72;
+pub const ANIM_SMRT_STOJ_BRICHO_T_PAD: i32 = 0x93;
+pub const ANIM_SMRT_STOJ_BRICHO_T_END: i32 = 0x96;
+pub const ANIM_SMRT_DREP_ZADA_T_END: i32 = 0xa2;
+pub const ANIM_ZASAH_SM_RAMENO_FR: i32 = 0xc4;
+pub const ANIM_ZASAH_SM_RAMENO_BR: i32 = 0xc5;
+pub const ANIM_ZASAH_SM_RAMENO_FL: i32 = 0xc6;
+pub const ANIM_ZASAH_SM_RAMENO_BL: i32 = 0xc7;
+pub const ANIM_ZASAH_SM_NOHA_R: i32 = 0xc8;
+pub const ANIM_ZASAH_SM_NOHA_L: i32 = 0xc9;
+pub const ANIM_ZASAH_SM_BRICHO: i32 = 0xca;
+pub const ANIM_ZASAH_SM_ZADA: i32 = 0xcb;
+pub const ANIM_ZASAH_SM_HLAVA_F: i32 = 0xcc;
+pub const ANIM_ZASAH_SM_HLAVA_B: i32 = 0xcd;
+pub const ANIM_ZASAH_LG_RAMENO_FR: i32 = 0xce;
+pub const ANIM_ZASAH_LG_RAMENO_BR: i32 = 0xcf;
+pub const ANIM_ZASAH_LG_RAMENO_FL: i32 = 0xd0;
+pub const ANIM_ZASAH_LG_RAMENO_BL: i32 = 0xd1;
+pub const ANIM_ZASAH_LG_NOHA_R: i32 = 0xd2;
+pub const ANIM_ZASAH_LG_NOHA_L: i32 = 0xd3;
+pub const ANIM_ZASAH_LG_HLAVA_F: i32 = 0xd4;
+pub const ANIM_ZASAH_LG_HLAVA_B: i32 = 0xd5;
+pub const ANIM_ZASAH_DREP_RAMENO_FR: i32 = 0xd6;
+pub const ANIM_ZASAH_DREP_RAMENO_BR: i32 = 0xd7;
+pub const ANIM_ZASAH_DREP_RAMENO_FL: i32 = 0xd8;
+pub const ANIM_ZASAH_DREP_RAMENO_BL: i32 = 0xd9;
+pub const ANIM_ZASAH_DREP_NOHA_R: i32 = 0xda;
+pub const ANIM_ZASAH_DREP_NOHA_L: i32 = 0xdb;
+pub const ANIM_ZASAH_DREP_BRICHO: i32 = 0xdc;
+pub const ANIM_ZASAH_DREP_ZADA: i32 = 0xdd;
+pub const ANIM_ZASAH_SM_DREP_HLAVA_F: i32 = 0xde;
+pub const ANIM_ZASAH_SM_DREP_HLAVA_B: i32 = 0xdf;
+pub const ANIM_ZASAH_LG_DREP_HLAVA_F: i32 = 0xe0;
+pub const ANIM_ZASAH_LG_DREP_HLAVA_B: i32 = 0xe1;
+pub const ANIM_ZASAH_HPT_NOGUNF: i32 = 0xe2;
+pub const ANIM_ZASAH_HPT_PISTOL1F: i32 = 0xe4;
+pub const ANIM_ZASAH_HPT_PUSKA1F: i32 = 0xe6;
+pub const ANIM_ZASAH_HPT_SAPIKF: i32 = 0xe8;
+pub const ANIM_ZASAH_HPT_PUSKA2F: i32 = 0xea;
+pub const ANIM_BOJ_ZASAH_HL_D: i32 = 0xec;
+pub const ANIM_BOJ_ZASAH_HL_L: i32 = 0xed;
+pub const ANIM_BOJ_ZASAH_HL_R: i32 = 0xee;
+pub const ANIM_BOJ_ZASAH_BR_L: i32 = 0xef;
+pub const ANIM_BOJ_ZASAH_BR_R: i32 = 0xf0;
+pub const ANIM_AUTO_RIDIC_STATIV: i32 = 0xf6;
+pub const ANIM_FORMULE_STATIV: i32 = 0xf7;
+pub const ANIM_AUTO_SPOL_STATIV: i32 = 0xf8;
+pub const ANIM_AUTO_FIRE01_L: i32 = 0xfd;
+pub const ANIM_AUTO_FIRE03_L: i32 = 0x109;
+pub const ANIM_AUTO_PRELEZ_R_TO_L: i32 = 0x131;
+pub const ANIM_VYHOZ_MAN_FRONT_L: i32 = 0x132;
+pub const ANIM_FORMULE_VYSTUP_R: i32 = 0x13f;
+
+/// 3D vector return alias for `get_record_pos` (avoids array `;` in return type).
+pub type HumanVec3 = [f32; 3];
+/// Quaternion `[s, x, y, z]` return alias for `get_record_rot` (avoids array `;` in return type).
+pub type HumanQuat = [f32; 4];
+
+/// One human cutscene record (`S_human_record`, `C_human.h:414-425`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanRecord {
+    pub time: i32,
+    pub rec_type: i32,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub anim: u32,
+    pub anim_pos: u32,
+    pub pose_pos: [f32; 3],
+}
+
+/// Owned cutscene record stream mirroring `C_recorder` per-actor records.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HumanCutsceneRecordStore {
+    pub records: Vec<HumanRecord>,
+    pub cur: Option<usize>,
+    pub last_key_time: i32,
+}
+
+impl HumanCutsceneRecordStore {
+    pub fn push_checked(&mut self, record: HumanRecord) -> bool {
+        if self.records.len() >= MAX_CUTSCENE_RECORDS {
+            return false;
+        }
+        if self.records.try_reserve(1).is_err() {
+            return false;
+        }
+        self.last_key_time = record.time;
+        let idx = self.records.len();
+        self.records.push(record);
+        self.cur = Some(idx);
+        true
+    }
+
+    pub fn current(&self) -> Option<&HumanRecord> {
+        self.cur.and_then(|idx| self.records.get(idx))
+    }
+
+    pub fn next_or_current(&self) -> Option<&HumanRecord> {
+        let idx = self.cur?;
+        self.records.get(idx + 1).or_else(|| self.records.get(idx))
+    }
+}
+
+/// Cutscene `.tck` trajectory sample table (`S_cutscene_tck`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HumanCutsceneTck {
+    pub length: u32,
+    pub key_time: u32,
+    pub positions: Vec<[f32; 3]>,
+    pub directions: Vec<[f32; 3]>,
+    pub has_directions: bool,
+}
+
+impl HumanCutsceneTck {
+    /// Sample `(offset, optional_dir)` safely at `tck_time`, guarding `key_time == 0`
+    /// and out-of-bounds indices.
+    fn sample(&self, tck_time: u32, zero_origin_shortcut: bool) -> ([f32; 3], Option<[f32; 3]>) {
+        if self.positions.is_empty() {
+            let dir = if self.has_directions {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                None
+            };
+            return ([0.0, 0.0, 0.0], dir);
+        }
+        if tck_time >= self.length || self.key_time == 0 {
+            let last_pos = self.positions[self.positions.len() - 1];
+            let dir = if self.has_directions {
+                let d_idx = (self.positions.len() - 1).min(self.directions.len().saturating_sub(1));
+                self.directions
+                    .get(d_idx)
+                    .copied()
+                    .or(Some([0.0, 0.0, 1.0]))
+            } else {
+                None
+            };
+            return (last_pos, dir);
+        }
+        let key = (tck_time / self.key_time) as usize;
+        let rest = tck_time % self.key_time;
+        if zero_origin_shortcut && key == 0 && rest == 0 {
+            let dir = if self.has_directions {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                None
+            };
+            return ([0.0, 0.0, 0.0], dir);
+        }
+        let f = rest as f32 / self.key_time as f32;
+        let p0 = self
+            .positions
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| self.positions[self.positions.len() - 1]);
+        let p1 = self.positions.get(key + 1).copied().unwrap_or(p0);
+        let offset = [
+            (p1[0] - p0[0]) * f + p0[0],
+            (p1[1] - p0[1]) * f + p0[1],
+            (p1[2] - p0[2]) * f + p0[2],
+        ];
+        let dir = if self.has_directions {
+            if self.directions.is_empty() {
+                Some([0.0, 0.0, 1.0])
+            } else {
+                let d0 = self
+                    .directions
+                    .get(key)
+                    .copied()
+                    .unwrap_or_else(|| self.directions[self.directions.len() - 1]);
+                let d1 = self.directions.get(key + 1).copied().unwrap_or(d0);
+                Some([
+                    (d1[0] - d0[0]) * f + d0[0],
+                    (d1[1] - d0[1]) * f + d0[1],
+                    (d1[2] - d0[2]) * f + d0[2],
+                ])
+            }
+        } else {
+            None
+        };
+        (offset, dir)
+    }
+}
+
+/// Cutscene animation entry (`S_cutscene_anim`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HumanCutsceneAnim {
+    pub anim_set_id: u32,
+    pub end_time: u32,
+    pub tck: Option<HumanCutsceneTck>,
+}
+
+/// Formatted dump produced by `C_human::DumpRecords` (GAME `0x56c6e0`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HumanRecordsDump {
+    pub filename: String,
+    pub content: String,
+}
+
+/// Backend for `C_human::RecordKey` (GAME `0x56b1a0`).
+pub trait HumanRecordKeyBackend {
+    fn frame_pos(&self) -> [f32; 3];
+    fn frame_rot(&self) -> [f32; 4];
+    fn cutscene_add_anim_name(&mut self, name: &str) -> i32;
+}
+
+/// Backend for `C_human::PlayRecord` (GAME `0x56b670`).
+pub trait HumanPlayRecordBackend {
+    fn anim_machine_reset(&mut self);
+    fn call_person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn cutscene_get_anim_by_index(&self, index: usize) -> Option<HumanCutsceneAnim>;
+    fn model_set_animation(&mut self, anim_set_id: u32, channel: u32, blend: f32, looping: bool);
+    fn model_set_anim_time(&mut self, channel: u32, time_ms: u32);
+    fn model_clear_base_interpolators(&mut self, other_channel: u32);
+}
+
+/// Backend for `C_human::PlayStep` (GAME `0x56b8d0`).
+pub trait HumanPlayStepBackend {
+    fn cutscene_scaled_time(&self) -> i32;
+    fn call_person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn cutscene_get_anim_by_index(&self, index: usize) -> Option<HumanCutsceneAnim>;
+    fn model_stop_animation(&mut self, channel: u32);
+    fn model_set_anim_blend(&mut self, channel: u32, blend: f32);
+    fn model_tick(&mut self, dt_ms: i32);
+    fn model_update(&mut self);
+    fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], rot: [f32; 4]);
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn base_frame_world_pos(&self) -> Option<[f32; 3]>;
+    fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]);
+}
+
+/// Backend for `C_human::PlaceAtTime` (GAME `0x56bec0`).
+pub trait HumanPlaceAtTimeBackend {
+    fn cutscene_get_anim_by_index(&self, index: usize) -> Option<HumanCutsceneAnim>;
+    fn model_stop_animation(&mut self, channel: u32);
+    fn model_set_animation(&mut self, anim_set_id: u32, channel: u32, blend: f32, flags: u32);
+    fn model_set_anim_time(&mut self, channel: u32, time_ms: i32);
+    fn model_tick(&mut self, dt_ms: i32);
+    fn model_update(&mut self);
+    fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], rot: [f32; 4]);
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn base_frame_world_pos(&self) -> Option<[f32; 3]>;
+    fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]);
+    fn resolve_cutscene_link_actor(&mut self, anim_id: i32) -> Option<ActorReferenceId>;
+    fn set_cutscene_link(&mut self, actor: Option<ActorReferenceId>, kind: i32);
+    fn pose_set_pose_normal(&mut self, pos: [f32; 3]);
+    fn pose_set_pose_aimed(&mut self, pos: [f32; 3]);
+}
+
+/// Backend for `human_notify_callback` (GAME `0x56d130`).
+pub trait HumanNotifyBackend {
+    fn has_frame(&self) -> bool;
+    fn actor_type(&self) -> u32;
+    fn game_time(&self) -> u32;
+    fn game_sounds_option(&self) -> u32;
+    fn particles_option(&self) -> u32;
+    fn camera_world_pos(&self) -> [f32; 3];
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn frame_world_dir(&self) -> [f32; 3];
+    fn notify_frame_world_pos(&self) -> [f32; 3];
+    fn material_step_sound(&self, material: u8) -> u32;
+    fn sound_is_playing(&self, sound: SoundKey) -> bool;
+    fn sound_set_on(&mut self, sound: SoundKey, on: bool, restart: bool);
+    fn sound_construct(&mut self, sound: SoundKey, sound_id: u32) -> bool;
+    fn sound_set_volume(&mut self, sound: SoundKey, volume: f32);
+    fn sound_set_pos_and_update(&mut self, sound: SoundKey, pos: [f32; 3]);
+    fn sound_arena_emit(&mut self, pos: [f32; 3], radius: f32, duration: f32, kind: i32);
+    fn child_world_pos(&self, name: &str) -> Option<[f32; 3]>;
+    fn create_track_effect(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        dir: [f32; 3],
+        size: [f32; 3],
+        texture: u8,
+        alpha: f32,
+    );
+    fn play_3d_sound(&mut self, sound_id: u32, pos: [f32; 3], volume: f32);
+    fn do_snd_car_door(&self) -> bool;
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn car_is_formula(&self, actor: ActorReferenceId) -> bool;
+    fn open_car_door(&mut self, car: ActorReferenceId, seat: i32, ratio: f32, instant: bool);
+    fn target_add_weapon(&mut self, target: FrameKey, weapon: Option<ModelKey>);
+    fn target_delete_weapon(&mut self, target: FrameKey, weapon: Option<ModelKey>);
+    fn link_weapon_to_left_hand(
+        &mut self,
+        weapon: ModelKey,
+        left_hand: Option<FrameKey>,
+        flags: u32,
+    );
+    fn reset_and_link_weapon_to_right_hand(
+        &mut self,
+        weapon: ModelKey,
+        right_hand: Option<FrameKey>,
+    );
+    fn change_weapon_model(&mut self);
+    fn strike_frame_world_pos(&self, index: usize) -> [f32; 3];
+    fn right_hand_weapon_sound_id(&self) -> u32;
+    fn weapon_model_world_pos(&self, weapon: ModelKey) -> [f32; 3];
+    fn spawn_thrown_grenade(&mut self, kind: i32, pos: [f32; 3], dir: [f32; 3]);
+    fn remove_right_hand_item(&mut self);
+    fn anim_machine_stage_blending(&self) -> (bool, f32);
+    fn anim_machine_set_blend(&mut self, blend: f32);
+    fn start_weapon_effect(&mut self, effect: i32);
+    fn create_particle(&mut self, particle_id: u32, pos: [f32; 3], dir: [f32; 3]);
+    fn police_offence_count(&self) -> i32;
+    fn new_scream(&mut self, voice_id: u32);
+}
+
+/// Backend for `ai_loc::Update` (GAME `0x56e3b0`).
+pub trait HumanAiLocUpdateBackend {
+    fn web_path_num_nodes(&self) -> usize;
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn game_time(&self) -> u32;
+    fn wayfind_get_position(&mut self, pos: [f32; 3], max_steps: u32) -> (u32, u32);
+    fn node_num_conns(&self, node: u32) -> usize;
+    fn node_conn_other(&self, node: u32, conn_idx: usize) -> u32;
+    fn is_in_connection(&self, node: u32, conn_idx: usize, pos: [f32; 3]) -> bool;
+    fn num_segments(&self) -> usize;
+    fn segment_num_indexes(&self, seg_idx: usize) -> usize;
+    fn segment_exist_index(&self, seg_idx: usize, node: u32) -> bool;
+    fn segment_num_specials(&self, seg_idx: usize) -> usize;
+    fn segment_get_special(&self, seg_idx: usize, spec_idx: usize) -> (u32, u32);
+    fn segment_is_in_special(&self, seg_idx: usize, pos: [f32; 3]) -> bool;
+}
+
+/// Backend for `C_human::Init` (GAME `0x56f350`).
+pub trait HumanInitBackend {
+    fn actor_init(&mut self) -> bool;
+    fn find_child_target(&self, name: &str) -> Option<FrameReferenceId>;
+    fn find_child_frame(&self, name: &str) -> Option<FrameReferenceId>;
+    fn set_frame_on(&mut self, frame: FrameReferenceId, on: bool);
+}
+
+/// Backend for `C_human::SaveGameSave` (GAME `0x56fa20`).
+pub trait HumanSaveGameSaveBackend {
+    fn actor_save_game_save(&mut self, out: &mut Vec<u8>) -> bool;
+    fn save_actor_ref(&mut self, out: &mut Vec<u8>, actor: Option<ActorReferenceId>);
+    fn save_inventory(&mut self, out: &mut Vec<u8>, inventory: &HumanInventory);
+}
+
+/// Backend for `C_human::SaveGameLoad` (GAME `0x56fd30`).
+pub trait HumanSaveGameLoadBackend {
+    fn actor_save_game_load(&mut self, data: &[u8], cursor: &mut usize) -> bool;
+    fn is_player(&self) -> bool;
+    fn actor_type(&self, actor: ActorReferenceId) -> u32;
+    fn do_aimed(&mut self, aim: bool);
+    fn set_car_free_look(&mut self, on: bool);
+    fn camera_enable_free_look(&mut self, enable: bool, flag: bool);
+    fn camera_leze_do_toyoty(&mut self, on: bool);
+    fn camera_set_car_none(&mut self);
+    fn camera_link(&mut self, frame: Option<FrameKey>);
+    fn frame_link_to_primary_sector(&mut self, flags: u32);
+    fn load_actor_ref(&mut self, data: &[u8], cursor: &mut usize) -> Option<ActorReferenceId>;
+    fn frame_set_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn frame_set_pos_update(&mut self, pos: [f32; 3]);
+    fn person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn intern_use_car(&mut self, car: ActorReferenceId, seat: i32);
+    fn car_speed_limit(&self, car: ActorReferenceId) -> f32;
+    fn set_indicator_flag(&mut self, mask: u32, set: bool);
+    fn intern_use_railway(&mut self, entering: bool);
+    fn car_lock_vehicle(&mut self, car: ActorReferenceId, locked: bool);
+    fn car_open_door(&mut self, car: ActorReferenceId, seat: i32, ratio: f32, instant: bool);
+    fn car_rot_matrix(&self, car: ActorReferenceId) -> [[f32; 4]; 4];
+    fn car_is_seat_left(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn load_inventory(&mut self, data: &[u8], cursor: &mut usize, inventory: &mut HumanInventory);
+    fn change_weapon_model(&mut self);
+    fn player_set_wingman_name(&mut self, wingman: i32, name: u32);
+    fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32);
+    fn intern_force_death(&mut self);
+    fn activate_colls(&mut self, mode: i32);
+    fn deactivate_colls(&mut self, keep_upper: bool);
+    fn car_is_stolen(&mut self, car: ActorReferenceId);
+}
+
+/// Backend for `C_human::Death` (GAME `0x570570`).
+pub trait HumanDeathBackend {
+    fn del_human_shadow(&mut self);
+    fn deactivate_colls(&mut self, keep_upper: bool);
+    fn del_extended_anim(&mut self, blend: f32);
+    fn shvestky_del_person(&mut self);
+    fn is_player(&self) -> bool;
+    fn camera_set_mode(&mut self, mode: i32, immediate: bool);
+    fn lightness_del(&mut self);
+    fn unlock_car(&mut self, car: ActorReferenceId);
+    fn unlock_vehicle(&mut self, car: ActorReferenceId);
+}
+
+/// Backend for `C_human::Extern_AI_Update` (GAME `0x570660`).
+pub trait HumanExternAiUpdateBackend {
+    fn anim_machine_is_active(&self) -> bool;
+    fn anim_machine_tick(&mut self, time_ms: u32);
+    fn frame_tick(&mut self, time_ms: u32);
+    fn update_dyn_coll(&mut self);
+}
+
+/// One step of a weapon fire-action table (`S_fire_action`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FireActionStep {
+    pub action: i32,
+    pub time_ms: i32,
+}
+
+/// Strike ray-test hit descriptor for `C_human::AI`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrikeRayHit {
+    pub is_dynamic: bool,
+    pub hit_pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub material: u8,
+    pub owner: Option<ActorReferenceId>,
+    pub owner_type: u32,
+    pub owner_material: i32,
+    pub owner_human_type: u32,
+    pub owner_angry_focus: bool,
+    pub owner_world_pos: [f32; 3],
+    pub owner_world_dir: [f32; 3],
+    pub owner_energy: f32,
+    pub frame: Option<FrameKey>,
+}
+
+/// Backend for `C_human::AI` (GAME `0x570740`).
+pub trait HumanAiBackend {
+    fn is_player(&self) -> bool;
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn do_climb_in_car_lr(&mut self);
+    fn use_actor_out(&mut self, car: ActorReferenceId);
+    fn anim_machine_ext_id(&self) -> i32;
+    fn anim_machine_del_extended_anim(&mut self, blend: f32);
+    fn fire_step_info(&self, table: FireActionTable, step: i32) -> FireActionStep;
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+    fn stop_3d_sound(&mut self, sound: i32, fade: bool, speed: f32);
+    fn shvestky_car_steal(&mut self, flag1: bool, flag2: bool);
+    fn camera_enable_free_look(&mut self, enable: bool, flag: bool);
+    fn rnd(&mut self, max: u32) -> u32;
+    fn sound_set_on(&mut self, sound: SoundKey, on: bool);
+    fn right_hand_gun_anim(&self) -> i32;
+    fn right_hand_is_close_range(&self) -> bool;
+    fn play_reload_extended_anim(&mut self, name: &str, is_shotgun: bool);
+    fn new_cartridge(&mut self, frame: FrameKey, dir: [f32; 3], close_range: bool, flag: bool);
+    fn game_cheats(&self) -> u32;
+    fn inventory_nabij_jeden(&mut self, inventory: &mut HumanInventory);
+    fn inventory_nabij(&mut self, inventory: &mut HumanInventory);
+    fn inventory_muze_nabit_jeden(&self, inventory: &HumanInventory) -> bool;
+    fn player_set_ammo(&mut self, loaded: u32, spare: i32);
+    fn do_reload(&mut self);
+    fn strike_frame_world_pos(&self, index: usize) -> [f32; 3];
+    fn world_pos(&self) -> [f32; 3];
+    fn world_dir(&self) -> [f32; 3];
+    fn set_next_coll_owners(&mut self);
+    fn clear_next_coll_owner(&mut self);
+    fn test_line_v_inner_dyn(&mut self, from: [f32; 3], dir: [f32; 3]) -> Option<StrikeRayHit>;
+    fn test_shot_collision(
+        &mut self,
+        target: ActorReferenceId,
+        from: [f32; 3],
+        dir: [f32; 3],
+    ) -> bool;
+    fn player_set_car_damage(&mut self, car: ActorReferenceId);
+    fn material_shot_sound(&self, mat: i32) -> i32;
+    fn material_strike_sound(&self, mat: u8, slot: usize) -> i32;
+    fn particles_option(&self) -> u32;
+    fn create_particle(&mut self, id: u32, pos: [f32; 3], normal: [f32; 3]);
+    fn hit_actor(
+        &mut self,
+        target: ActorReferenceId,
+        hit_type: i32,
+        dir: [f32; 3],
+        hit_pos: [f32; 3],
+        normal: [f32; 3],
+        damage: f32,
+        part: u32,
+        frame: Option<FrameKey>,
+    );
+    fn shvestky_active(&self) -> bool;
+    fn shvestky_human_boxing(&mut self);
+    fn create_crash_model(
+        &mut self,
+        frame: Option<FrameKey>,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        power: f32,
+    );
+    fn break_glass(&mut self, frame: Option<FrameKey>, dir: [f32; 3], sound: &str, flag: bool);
+    fn generate_debris(&mut self, pos: [f32; 3], count: i32, min: f32, max: f32, scale: f32);
+    fn play_shoot_sound(&mut self, sound_id: i32, pos: [f32; 3]);
+}
+
+/// Backend for `C_human::Intern_UseCar(bool)` (GAME `0x5716d0`).
+pub trait HumanInternUseCarFlagBackend {
+    fn is_player(&self) -> bool;
+    fn game_initialized(&self) -> bool;
+    fn car_is_formula(&self, car: ActorReferenceId) -> bool;
+    fn car_seat_pos(&self, car: ActorReferenceId, seat: i32) -> [f32; 3];
+    fn person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn car_enable_sounds(&mut self, car: ActorReferenceId, on: bool);
+    fn car_set_engine_on(&mut self, car: ActorReferenceId, on: bool, immediate: bool);
+    fn car_set_speed_limit(&mut self, car: ActorReferenceId, limit: i32);
+    fn car_lock_vehicle(&mut self, car: ActorReferenceId, locked: bool);
+    fn car_set_enter_protect1(&mut self, car: ActorReferenceId, seat: i32, protect: bool);
+    fn frame_set_pos_dir_update_and_link(
+        &mut self,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        car: ActorReferenceId,
+    );
+    fn player_enter_car_setup(&mut self, car: ActorReferenceId, seat: i32, speed_limiter: bool);
+    fn police_move_person(&mut self, old_vehicle: Option<ActorReferenceId>);
+    fn hide_legs(&mut self, hide: bool);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn player_exit_car_cleanup(&mut self);
+    fn inventory_set_in_car_false_dropped(
+        &mut self,
+        inventory: &mut HumanInventory,
+    ) -> Vec<HumanInventoryItem>;
+    fn drop_out_items(&mut self, items: &[HumanInventoryItem]);
+    fn change_weapon_model(&mut self);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+}
+
+/// Backend for `C_human::Intern_UseRailway` (GAME `0x571b90`).
+pub trait HumanInternUseRailwayBackend {
+    fn is_player(&self) -> bool;
+    fn game_initialized(&self) -> bool;
+    fn wagon_matrix(&self, rail: ActorReferenceId, wagon: i32) -> [[f32; 4]; 4];
+    fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]);
+    fn frame_link_to_wagon(&mut self, rail: ActorReferenceId, wagon: i32);
+    fn frame_link_to_primary_sector(&mut self);
+    fn frame_set_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn base_frame_world_pos(&self) -> Option<[f32; 3]>;
+    fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]);
+    fn dyn_get_in_railway(&mut self, slot: usize, rail: ActorReferenceId, wagon: i32);
+    fn dyn_get_out_railway(&mut self, slot: usize, rail: ActorReferenceId, wagon: i32);
+    fn anim_machine_recompile_matrix(&mut self, matrix: &[[f32; 4]; 4]);
+    fn camera_link_wagon(&mut self, rail: ActorReferenceId, wagon: i32);
+    fn camera_unlink(&mut self);
+    fn camera_is_inside_view(&self) -> bool;
+    fn frame_set_on(&mut self, on: bool);
+    fn rail_swap_entries(&mut self, rail: ActorReferenceId, entering: bool);
+    fn rail_unlock(&mut self, rail: ActorReferenceId);
+    fn police_move_person(&mut self, old_rail: Option<ActorReferenceId>);
+    fn rail_set_rain_dummy(&mut self, rail: ActorReferenceId, wagon: i32, on: bool);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+}
+
+/// Backend for `C_human::_intern_UseCarTruck` (GAME `0x5721b0`).
+pub trait HumanInternUseCarTruckBackend: HumanCollisionProbe {
+    fn is_player(&self) -> bool;
+    fn game_initialized(&self) -> bool;
+    fn can_use_truck(&self, truck: ActorReferenceId) -> bool;
+    fn truck_pos_dir(&self, truck: ActorReferenceId) -> ([f32; 3], [f32; 3]);
+    fn truck_matrix(&self, truck: ActorReferenceId) -> [[f32; 4]; 4];
+    fn truck_world_dir(&self, truck: ActorReferenceId) -> [f32; 3];
+    fn truck_nav_exit_pos(&self, truck: ActorReferenceId, margin: f32) -> [f32; 3];
+    fn frame_link_to_truck(&mut self, truck: ActorReferenceId);
+    fn frame_link_to_primary_sector(&mut self);
+    fn frame_set_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn truck_dc_add_person(&mut self, truck: ActorReferenceId);
+    fn truck_dc_del_person(&mut self, truck: ActorReferenceId);
+    fn dyn_get_in_truck(&mut self, slot: usize, truck: ActorReferenceId);
+    fn dyn_get_out_truck(&mut self, slot: usize, truck: ActorReferenceId);
+    fn del_human_shadow(&mut self);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn anim_machine_reset(&mut self);
+    fn camera_link_truck(&mut self, truck: ActorReferenceId);
+    fn camera_set_mode(&mut self, mode: i32, immediate: bool);
+    fn camera_unlink(&mut self);
+    fn police_move_person(&mut self, old_truck: Option<ActorReferenceId>);
+}
+
+/// Backend for `C_human::ThrowFromCarTruck` (GAME `0x572530`).
+pub trait HumanThrowFromCarTruckBackend {
+    fn is_player(&self) -> bool;
+    fn game_initialized(&self) -> bool;
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn frame_link_to_primary_sector_upd(&mut self);
+    fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]);
+    fn frame_set_dir_update(&mut self, dir: [f32; 3]);
+    fn truck_dc_del_person(&mut self, truck: ActorReferenceId);
+    fn dyn_get_out_truck(&mut self, slot: usize, truck: ActorReferenceId);
+    fn add_human_shadow(&mut self) -> Option<FrameKey>;
+    fn camera_unlink(&mut self);
+    fn police_move_person(&mut self, old_truck: Option<ActorReferenceId>);
+    fn death_human_talk(&mut self);
+    fn do_weapon_drop(&mut self);
+    fn free_hand(&mut self);
+    fn rnd(&mut self, max: u32) -> u32;
+    fn movement_1(&mut self);
+    fn new_scream(&mut self, voice_id: u32);
+}
+
+/// Backend for `C_human::GameDone` (GAME `0x5757c0`).
+pub trait HumanGameDoneBackend {
+    fn car_is_truck(&self, car: ActorReferenceId) -> bool;
+    fn dyn_get_out_truck(&mut self, slot: usize, car: ActorReferenceId);
+    fn intern_change_model(&mut self, orig_model: &str, restore: bool);
+    fn hide_legs(&mut self, hide: bool);
+    fn unlink_and_release_frame(&mut self, frame: FrameKey);
+    fn del_using_object(&mut self, slot: usize);
+    fn actor_game_done(&mut self);
+    fn lightness_del(&mut self);
+    fn del_human_shadow(&mut self);
+    fn anim_machine_stop_anims(&mut self);
+    fn has_frame(&self) -> bool;
+    fn frame_set_on(&mut self, on: bool);
+    fn scene_add_frame(&mut self);
+    fn release_main_frame(&mut self);
+    fn detach_and_release_pose(&mut self, bone_name: &str, pose: PoseId);
+    fn erase_dyn_colls(&mut self);
+    fn stop_and_release_sound(&mut self, sound: SoundKey);
+    fn clear_notify_callback(&mut self);
+    fn unlink_and_release_model(&mut self, model: ModelKey);
+    fn relink_target_to_frame(&mut self, target: FrameReferenceId);
+    fn is_game_done(&self) -> bool;
+    fn restore_traffic_element(&mut self, element: u32, pos: [f32; 3], dir: [f32; 3]);
+}
+
+/// Backend for `C_human::Update` (GAME `0x572b80`).
+pub trait HumanUpdateBackend {
+    fn is_player(&self) -> bool;
+    fn call_ai(&mut self, time_ms: u32);
+    fn call_shooting(&mut self);
+    fn call_movement(&mut self, time_ms: u32);
+    fn call_tick_weapon_effect(&mut self, time_ms: u32);
+    fn call_person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn call_intern_use_car(&mut self, entering: bool);
+    fn call_intern_use_railway(&mut self, entering: bool);
+    fn call_pose_set_pose_normal(&mut self, target_pos: [f32; 3]);
+    fn call_pose_interpolate(&mut self, time_ms: u32);
+    fn call_update_dyn_coll(&mut self);
+    fn call_process_death_pos(&mut self, time_ms: u32);
+    fn call_recompile_death_pos(&mut self);
+    fn dead_body_extern_ai_update(&mut self, human_id: u32, time_ms: u32);
+    fn game_time(&self) -> u32;
+    fn ai_loc_update(&mut self);
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn car_is_formula(&self, car: ActorReferenceId) -> bool;
+    fn car_is_seat_left(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn car_seat_pos(&self, car: ActorReferenceId, seat: i32) -> [f32; 3];
+    fn car_seat_change_apply(&mut self, car: ActorReferenceId, seat: i32, speed_limiter: bool);
+    fn play_extended_anim(
+        &mut self,
+        name: &str,
+        blend_in: f32,
+        blend_speed: f32,
+        once: bool,
+    ) -> bool;
+    fn anim_machine_is_active(&self) -> bool;
+    fn anim_machine_is_blocking(&self) -> bool;
+    fn anim_machine_is_ext_on(&self) -> bool;
+    fn anim_machine_tick(&mut self, time_ms: u32) -> u32;
+    fn anim_machine_active_anim_time(&self) -> (u32, u32);
+    fn anim_machine_anim_index(&self) -> i32;
+    fn anim_machine_tracks(&self) -> (i32, i32, bool);
+    fn anim_machine_add_track_offset(&mut self, offset: [f32; 3]);
+    fn shvestky_active(&self) -> bool;
+    fn shvestky_car_steal(&mut self, flag1: bool, flag2: bool);
+    fn frame_tick(&mut self, time_ms: u32);
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn frame_world_dir(&self) -> [f32; 3];
+    fn base_frame_world_pos(&self) -> Option<[f32; 3]>;
+    fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]);
+    fn frame_set_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn frame_set_pos_update(&mut self, pos: [f32; 3]);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+    fn rnd(&mut self, max: u32) -> u32;
+    fn game_effects_option(&self) -> u32;
+    fn add_blood(&mut self, pos: [f32; 3], dir: [f32; 3], size: f32, kind: i32, flag: bool);
+    fn look_frame_world_pos(&self, frame: FrameReferenceId) -> [f32; 3];
+    fn test_move_coll(&mut self, from: [f32; 3], dir: [f32; 3], in_owner: bool)
+        -> (bool, [f32; 3]);
+}
+
+/// Backend for `C_human::PersonAnim` (GAME `0x573e50`).
+pub trait HumanPersonAnimBackend: HumanCollisionProbe {
+    fn is_player(&self) -> bool;
+    fn rnd(&mut self, max: u32) -> u32;
+    fn repair_weapon_position(&mut self);
+    fn camera_pop_mode_and_clear_car(&mut self);
+    fn activate_colls(&mut self, mode: i32);
+    fn change_dead_anim(&mut self);
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn anim_machine_set_anim(
+        &mut self,
+        name: &str,
+        once: bool,
+        start: f32,
+        scale: Option<[f32; 3]>,
+        anim_id_param: u32,
+    ) -> i32;
+    fn anim_machine_del_extended_anim(&mut self, blend: f32);
+    fn anim_machine_set_land_height(&mut self, height: f32);
+    fn anim_machine_active_anim_time(&self) -> (u32, u32);
+    fn get_placement_from_tck(&self, tck_name: &str) -> Option<([f32; 3], [f32; 3])>;
+    fn frame_world_matrix(&self) -> [[f32; 4]; 4];
+}
+
+/// Backend for `C_human::HitInCar` (GAME `0x578290`).
+pub trait HumanHitInCarBackend {
+    fn actor_is_entity(&self, actor: ActorReferenceId) -> bool;
+    fn actor_cb_hit_info(&mut self, actor: ActorReferenceId, hit_type: i32, damage: f32);
+    fn car_set_driver_killed(&mut self, car: ActorReferenceId, killed: bool);
+    fn car_is_seat_left(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn person_anim(&mut self, start: f32, stance: bool, once: bool);
+    fn anim_machine_active_anim_time(&self) -> (u32, u32);
+    fn is_score_on(&self) -> bool;
+    fn is_hit_by_player(&self, actor: ActorReferenceId) -> bool;
+    fn add_score(&mut self, delta: i32);
+    fn inventory_truncate(&mut self);
+    fn rnd(&mut self, max: u32) -> u32;
+    fn new_scream(&mut self, voice_id: u32);
+    fn player_set_wingman_lives(&mut self, wingman: i32, lives: i32);
+}
+
+/// Backend for `C_human::Hit` (GAME `0x5762a0`).
+pub trait HumanHitBackend: HumanHitInCarBackend {
+    fn is_self(&self, actor: ActorReferenceId) -> bool;
+    fn is_player(&self) -> bool;
+    fn is_entity(&self) -> bool;
+    fn racing_damage_enabled(&self) -> bool;
+    fn game_cheats(&self) -> u32;
+    fn actor_is_player(&self, actor: ActorReferenceId) -> bool;
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn actor_is_railway(&self, actor: ActorReferenceId) -> bool;
+    fn entity_set_event_hit_from_player(&mut self);
+    fn call_death(&mut self);
+    fn clear_indicator_flags(&mut self, mask: u32);
+    fn do_fucking_box_drop(&mut self);
+    fn do_dead_body_drop(&mut self);
+    fn anim_machine_del_extended_anim(&mut self, blend: f32);
+    fn reset_weapon_effects(&mut self);
+    fn change_weapon_model(&mut self);
+    fn set_weapon_model_on(&mut self, key: ModelKey, on: bool);
+    fn stop_3d_sound(&mut self, sound: i32, fade: bool, speed: f32);
+    fn shvestky_car_steal(&mut self, flag1: bool, flag2: bool);
+    fn camera_enable_free_look(&mut self, enable: bool, flag: bool);
+    fn anim_machine_track(&self) -> i32;
+    fn anim_machine_tick(&mut self, dt_ms: u32);
+    fn frame_set_pos_dir_update(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn frame_set_dir_update(&mut self, dir: [f32; 3]);
+    fn call_intern_use_car(&mut self, entering: bool);
+    fn call_intern_use_railway(&mut self, entering: bool);
+    fn particles_option(&self) -> u32;
+    fn game_effects_option(&self) -> u32;
+    fn create_particle(&mut self, id: u32, pos: [f32; 3], dir: [f32; 3], on_frame: bool);
+    fn attacker_weapon_close_range(&self, actor: ActorReferenceId) -> bool;
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn frame_world_dir(&self) -> [f32; 3];
+    fn actor_world_pos(&self, actor: ActorReferenceId) -> [f32; 3];
+    fn add_blood_splash(&mut self, x: i32, y: i32, size: i32);
+    fn rnd_float(&mut self) -> f32;
+    fn add_blood(&mut self, pos: [f32; 3], dir: [f32; 3], size: f32, kind: i32, flag: bool);
+    fn actor_inc_hits(&mut self, actor: ActorReferenceId);
+    fn death_human_talk(&mut self);
+    fn do_weapon_drop(&mut self);
+    fn free_hand(&mut self);
+    fn ff_hit(&mut self, gain: f32, angle: f32);
+    fn tick_count(&self) -> u32;
+    fn render_number(&self) -> u32;
+    fn call_recompile_death_pos(&mut self);
+    fn call_movement(&mut self, time_ms: u32);
+    fn play_hpt_extended_anim(&mut self, anim_id: i32);
+    fn model_set_active_anim_time(&mut self, time_ms: u32);
+}
+
+/// Backend for `C_human::Collision` (GAME `0x5784a0`).
+pub trait HumanCollisionBackend: HumanCollisionProbe {
+    fn anim_machine_track(&self) -> i32;
+    fn frame_world_pos(&self) -> [f32; 3];
+    fn actor_world_pos(&self, actor: ActorReferenceId) -> [f32; 3];
+    fn test_col_hierarchy(
+        &mut self,
+        from: [f32; 3],
+        dir: [f32; 3],
+        actor: ActorReferenceId,
+    ) -> Option<f32>;
+    fn frame_set_pos_update(&mut self, pos: [f32; 3]);
+    fn call_hit(
+        &mut self,
+        hit_type: i32,
+        dir: [f32; 3],
+        pos: [f32; 3],
+        v3: [f32; 3],
+        damage: f32,
+        actor: ActorReferenceId,
+    );
+    fn do_side_jump(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn game_sounds_option(&self) -> u32;
+    fn play_3d_sound(&mut self, sound_id: u32, pos: [f32; 3]);
+    fn shvestky_active(&self) -> bool;
+    fn car_driver(&self, car: ActorReferenceId) -> Option<ActorReferenceId>;
+    fn shvestky_next_na_sracky(&mut self, driver: Option<ActorReferenceId>);
+}
+
+/// Weapon properties staged for `C_human::Shooting` (GAME `0x584620`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShootingWeaponDef {
+    pub accuracy: f32,
+    pub range: f32,
+    pub power: f32,
+    pub flags: u32,
+    pub fire_anim: i32,
+    pub fire_table: FireActionTable,
+}
+
+/// Backend for `C_human::Shooting` (GAME `0x584620`).
+pub trait HumanShootingBackend {
+    fn is_player(&self) -> bool;
+    fn fire_step_is_end(&self, table: FireActionTable, step: i32) -> bool;
+    fn change_weapon_model(&mut self);
+    fn do_reload(&mut self);
+    fn actor_is_car(&self, actor: ActorReferenceId) -> bool;
+    fn actor_is_railway(&self, actor: ActorReferenceId) -> bool;
+    fn car_is_seat_left(&self, car: ActorReferenceId, seat: i32) -> bool;
+    fn repair_weapon_position(&mut self);
+    fn rnd(&mut self, max: u32) -> u32;
+    fn rnd_float(&mut self) -> f32;
+    fn game_cheats(&self) -> u32;
+    fn game_time(&self) -> u32;
+    fn game_effects_option(&self) -> u32;
+    fn weapon_def(&self) -> ShootingWeaponDef;
+    fn shot_frame_world_pos(&self) -> [f32; 3];
+    fn frame_world_dir(&self) -> [f32; 3];
+    fn fire_target_world_pos(&self, target: FrameReferenceId) -> [f32; 3];
+    fn active_camera_world_pos(&self) -> [f32; 3];
+    fn spawn_grenade_shot(&mut self, pos: [f32; 3], dir: [f32; 3]);
+    fn shvestky_active(&self) -> bool;
+    fn shvestky_firing(&mut self);
+    fn player_recoil(&self) -> f32;
+    fn player_shoot_de_aimed(&mut self);
+    fn railway_hit_wagon(
+        &mut self,
+        rail: ActorReferenceId,
+        wagon: i32,
+        shot_dir: [f32; 3],
+        from_pos: [f32; 3],
+        power: f32,
+    ) -> bool;
+    fn new_shoot(&mut self, from_pos: [f32; 3], dir: [f32; 3], power: f32, muzzle: i32, count: i32);
+    fn add_shoot_light(&mut self, pos: [f32; 3], radius: f32, time_ms: u32, flags: u32);
+    fn inventory_vystrel(&mut self, inventory: &mut HumanInventory);
+    fn inventory_muze_nabit_jeden(&self, inventory: &HumanInventory) -> bool;
+    fn start_weapon_effect(&mut self, effect: i32);
+    fn ff_shot(&mut self);
+    fn weapon_sound_fire(&mut self, sound: SoundKey, pos: [f32; 3], in_car: bool);
+    fn play_fire_extended_anim(&mut self, name: &str);
+}
+
+/// Backend for `C_human::RecompileDeathPos` (GAME `0x58b8d0`).
+pub trait HumanRecompileDeathPosBackend: HumanCollisionProbe {
+    fn lookup_anim_name(&self, anim_id: i32) -> Option<String>;
+    fn load_and_pose_last_frame(&mut self, name: &str) -> Option<u32>;
+    fn stop_last_frame_channel(&mut self);
+    fn child_world_pos(&self, name: &str) -> Option<[f32; 3]>;
+    fn frame_pos(&self) -> [f32; 3];
+    fn frame_rot(&self) -> [f32; 4];
+    fn frame_dir(&self) -> [f32; 3];
+    fn frame_world_matrix(&self) -> [[f32; 4]; 4];
+    fn frame_parent_matrix(&self) -> [[f32; 4]; 4];
+    fn frame_set_rot_update(&mut self, rot: [f32; 4]);
+    fn frame_set_pos_update(&mut self, pos: [f32; 3]);
 }
 /// No-seat sentinel for the seat latch (descriptive working name: the
 /// upstream field name `seat` is itself a guess per mafia-re 113b5b6
@@ -5630,112 +6966,1009 @@ impl HumanState {
         ff.delete_effect(handles.hit);
         ff.delete_effect(handles.fall);
     }
-    /// GAME 0x570570 (RVA 0x170570) C_human::Death EXPLICIT UNSUPPORTED STUB
-    /// (mafia-re 113b5b6 game/actors/C_human.cpp:1671-1697): the body zeroes
-    /// the velocities and the ramp, drops the shadow, null-rotates the pose,
-    /// deactivates the collisions, clears the extended animation, removes the
-    /// human from the police, switches the player camera to death, drops the
-    /// base-frame lightness, unlocks the locked car/vehicle and latches dead.
-    /// The velocity words stay with the movement owner and every other effect
-    /// with the shadow/collision/animation/police/camera/lightness/lock
-    /// owners, which do not exist here, so no state is touched and no owner
-    /// is filed; the stub exists only to pin the address while those owners
-    /// stay DEFERRED.
-    pub fn death_unsupported() {}
-    /// GAME 0x570660 (RVA 0x170660) C_human::Extern_AI_Update EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1699-1706):
-    /// the body ticks the animation machine while active, ticks the frame
-    /// for `time` and refreshes the dynamic collisions. The animation-machine,
-    /// frame and collision owners do not exist here, so no state is touched
-    /// and no owner is filed; the stub exists only to pin the address while
-    /// those owners stay DEFERRED.
-    pub fn extern_ai_update_unsupported(_time_ms: u32) {}
-    /// GAME 0x5716d0 (RVA 0x1716d0) C_human::Intern_UseCar(bool) EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2068-2154):
-    /// the flag overload that seats the human from using_car at the
-    /// animation's end (or clears the car latches on the way out), with the
-    /// engine/speed/lock/guard writes, the frame link/pose, the player
-    /// camera/indicator/light setup, the police handoff, the leg hide and the
-    /// vehicle-action clear. Distinct from the claimed 0x57e020 seat-placement
-    /// overload. The car/frame/police/indicator/shadow/inventory owners do not
-    /// exist here, so no state is touched and no owner is filed; the stub
-    /// exists only to pin the address while those owners stay DEFERRED.
-    pub fn intern_use_car_flag_unsupported(_entering: bool) {}
-    /// GAME 0x571b90 (RVA 0x171b90) C_human::Intern_UseRailway EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2159-2232):
-    /// the rail-vehicle enter/exit program (car/using_car latch swap, wagon
-    /// matrix-relative placement, collision get in/out, animation-matrix
-    /// recompile, camera link, rain-dummy and shadow refresh). The
-    /// railway/frame/matrix/collision/camera/police/shadow owners do not
-    /// exist here, so no state is touched and no owner is filed; the stub
-    /// exists only to pin the address while those owners stay DEFERRED.
-    pub fn intern_use_railway_unsupported(_entering: bool) {}
-    /// GAME 0x5721b0 (RVA 0x1721b0) C_human::_intern_UseCarTruck EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2234-2295):
-    /// the truck-back ride enter/exit program (seat -1 latch, truck-relative
-    /// placement, passenger add/remove, collision get in/out, shadow and
-    /// camera refresh, STAND settle). The truck/frame/collision/camera/police/
-    /// navigation owners do not exist here, so no state is touched and no
-    /// owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED.
-    pub fn intern_use_car_truck_unsupported() {}
-    /// GAME 0x572530 (RVA 0x172530) C_human::ThrowFromCarTruck EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2300-2331):
-    /// thrown off the truck's back with the hit's damage on energy: the scene
-    /// re-link, the collision get-out, the shadow and camera refresh, the
-    /// police handoff, the energy subtraction with the death-talk/weapon-drop
-    /// path and the HitFall. The truck/frame/scene/collision/damage owners do
-    /// not exist here, so no state is touched and no owner is filed; the stub
-    /// exists only to pin the address while those owners stay DEFERRED.
-    pub fn throw_from_car_truck_unsupported() {}
-    /// GAME 0x5757c0 (RVA 0x1757c0) C_human::GameDone EXPLICIT UNSUPPORTED
-    /// STUB (mafia-re 113b5b6 game/actors/C_human.cpp:3407-3476 and following
-    /// lines): the teardown program (truck-collision exit, model restore, leg
-    /// show, clip release, using-object removals, base C_actor::GameDone, base
-    /// frame lightness drop, shadow drop, animation stop, frame release, pose
-    /// releases, collision erase, sound stops). The model/frame/shadow/sound/
-    /// using-object owners do not exist here, so no state is touched and no
-    /// owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED.
-    pub fn human_game_done_unsupported() {}
-    /// GAME 0x584620 (RVA 0x184620) C_human::Shooting EXPLICIT UNSUPPORTED
-    /// STUB (mafia-re 113b5b6 game/actors/C_human.cpp:7351-7470 and following
-    /// lines): the shot program (fire-table end gate, weapon change, ammo
-    /// check with the player reload, car-seat shot, displacement repair, timed
-    /// table select, grenade cheat, throw-dir aim gate, police firing note,
-    /// spread direction over range, wagon hit, shoot/light/sound effects,
-    /// weapon fire-table claim). The inventory/frame/police/sound/grenade/
-    /// weapon/light/force-feedback owners do not exist here, so no state is
-    /// touched and no owner is filed; the stub exists only to pin the address
-    /// while those owners stay DEFERRED.
-    pub fn shooting_unsupported() {}
-    /// GAME 0x58b8d0 (RVA 0x18b8d0) C_human::RecompileDeathPos EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:9313-9358
-    /// and following lines): the death animation's last frame drives a dummy
-    /// frame until neck/feet/base settle on the ground, out of walls and off
-    /// edges, and the human frame takes its rotation/position over death_length
-    /// (ProcessDeathPos). The model/frame/animation-cache owners (SettleOn-
-    /// Ground, PushOutOfWalls, SlideOffEdge) do not exist here, so no state
-    /// is touched and no owner is filed; the stub exists only to pin the
-    /// address while those owners stay DEFERRED.
-    pub fn recompile_death_pos_unsupported() {}
-    /// GAME 0x56b8d0 (RVA 0x16b8d0) C_human::PlayStep EXPLICIT UNSUPPORTED
-    /// STUB (mafia-re 113b5b6 game/actors/C_human.cpp:250-366): the cutscene
-    /// step player (blended record position/rotation, next-anim-id arming
-    /// with the PersonAnim/cutscene-anim select, blend stepping, model
-    /// SetAnimation/SetAnimTime ticks, sector placement and end-of-records
-    /// handling). The records/cutscene/model/frame owners do not exist here,
-    /// so no state is touched and no owner is filed; the stub exists only to
-    /// pin the address while those owners stay DEFERRED.
-    pub fn play_step_unsupported(_time_ms: u32) {}
-    /// GAME 0x56c6e0 (RVA 0x16c6e0) C_human::DumpRecords EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:536-559):
-    /// the debug dump of the record list to "<frame name>.dump" (last key
-    /// time, then each record's time, animation id and flags). The frame-name,
-    /// record-list and host-file owners do not exist here, so no state is
-    /// touched and no owner is filed; the stub exists only to pin the address
-    /// while those owners stay DEFERRED.
-    pub fn dump_records_unsupported() {}
+    /// GAME 0x570570 (RVA 0x170570) `C_human::Death` (`C_human.cpp:1694-1719`):
+    /// zeroes velocities and ramp, drops shadow, null-rotates poses, deactivates
+    /// collisions, clears extended anim, removes human from police, switches
+    /// player camera to death, drops base lightness, unlocks locked cars, and
+    /// latches `dead = true`.
+    pub fn death(&mut self, backend: &mut dyn HumanDeathBackend) {
+        self.velocity = [0.0; 3];
+        self.runtime.last_velocity = [0.0; 3];
+        self.runtime.velocity_ramp = 0.0;
+        backend.del_human_shadow();
+        self.runtime.shadow_frame = None;
+        self.pose_null_rotate();
+        self.colls_active = false;
+        self.runtime.colls_active = false;
+        backend.deactivate_colls(true);
+        self.del_extended_anim_calls = self.del_extended_anim_calls.wrapping_add(1);
+        self.del_extended_anim_blend = Some(4.0);
+        backend.del_extended_anim(4.0);
+        backend.shvestky_del_person();
+        if backend.is_player() {
+            backend.camera_set_mode(CAMERA_DEATH, true);
+        }
+        if self.base_frame.is_some() {
+            backend.lightness_del();
+        }
+        if let Some(locked_car) = self.runtime.locked_car.take() {
+            backend.unlock_car(locked_car);
+        }
+        if let Some(locked_vehicle) = self.runtime.locked_vehicle.take() {
+            backend.unlock_vehicle(locked_vehicle);
+        }
+        self.runtime.dead = true;
+    }
+
+    /// GAME 0x570660 (RVA 0x170660) `C_human::Extern_AI_Update`
+    /// (`C_human.cpp:1722-1728`): ticks the animation machine while active,
+    /// ticks the frame for `time_ms`, and updates dynamic collisions.
+    pub fn extern_ai_update(&mut self, time_ms: u32, backend: &mut dyn HumanExternAiUpdateBackend) {
+        if backend.anim_machine_is_active() {
+            backend.anim_machine_tick(time_ms);
+        }
+        backend.frame_tick(time_ms);
+        backend.update_dyn_coll();
+    }
+
+    /// GAME 0x5716d0 (RVA 0x1716d0) `C_human::Intern_UseCar(bool)`
+    /// (`C_human.cpp:2093-2178`): finishes entering a car seat from `using_car`
+    /// or finishes exiting a car back to on-foot state.
+    pub fn intern_use_car_flag(
+        &mut self,
+        entering: bool,
+        backend: &mut dyn HumanInternUseCarFlagBackend,
+    ) {
+        if entering {
+            let Some(car) = self.using_car else {
+                self.vehicle_action = 0;
+                return;
+            };
+            self.next_anim_id = if self.seat == 0 {
+                if backend.car_is_formula(car) {
+                    ANIM_FORMULE_STATIV
+                } else {
+                    ANIM_AUTO_RIDIC_STATIV
+                }
+            } else {
+                ANIM_AUTO_SPOL_STATIV
+            };
+            backend.person_anim(0.0, true, false);
+            self.runtime.car_stance_time = 250;
+            self.runtime.car_stance = HUMAN_CARSTANCE_SEATED;
+            self.runtime.no_fuel_car = 0;
+            self.car = Some(car);
+            if self.seat == 0 {
+                if self.runtime.actor_type != ACTOR_PLAYER {
+                    backend.car_enable_sounds(car, false);
+                    backend.car_set_engine_on(car, true, false);
+                    backend.car_enable_sounds(car, true);
+                }
+                backend.car_set_speed_limit(car, if self.speed_limiter { 16 } else { 1000 });
+            }
+            backend.car_lock_vehicle(car, false);
+            backend.car_set_enter_protect1(car, self.seat, true);
+            self.dir = [0.0, 0.0, 1.0];
+            let seat_pos = backend.car_seat_pos(car, self.seat);
+            self.runtime.pos = seat_pos;
+            backend.frame_set_pos_dir_update_and_link(seat_pos, self.dir, car);
+            self.action_state = HUMAN_ACTION_CAR;
+            if backend.is_player() {
+                backend.player_enter_car_setup(car, self.seat, self.speed_limiter);
+            }
+            backend.police_move_person(None);
+            self.using_car = None;
+            backend.hide_legs(true);
+            self.vehicle_action = 0;
+            if self.runtime.next_car_action != 0 {
+                self.runtime.car_action_time = 250;
+                self.runtime.next_car_action = self
+                    .runtime
+                    .next_car_action
+                    .wrapping_add(HUMAN_CAR_ACTION_DUE);
+            }
+        } else {
+            let old_car = self.using_car;
+            self.using_car = None;
+            self.car = None;
+            if let Some(c) = old_car {
+                backend.car_set_enter_protect1(c, self.seat, true);
+            }
+            if backend.game_initialized() {
+                self.runtime.shadow_frame = backend.add_human_shadow();
+            }
+            if backend.is_player() {
+                backend.player_exit_car_cleanup();
+            }
+            let dropped = backend.inventory_set_in_car_false_dropped(&mut self.inventory);
+            if !dropped.is_empty() {
+                backend.drop_out_items(&dropped);
+            }
+            backend.change_weapon_model();
+            if let Some(wm) = self.runtime.weapon_model {
+                backend.set_weapon_model_on(wm, true);
+            }
+            if let Some(wm2) = self.runtime.weapon_model2 {
+                backend.set_weapon_model_on(wm2, true);
+            }
+            self.runtime.fall = 0.1;
+            self.vehicle_action = 0;
+        }
+    }
+
+    /// GAME 0x571b90 (RVA 0x171b90) `C_human::Intern_UseRailway`
+    /// (`C_human.cpp:2184-2253`): transforms position/direction and animation
+    /// machine matrix into or out of a rail vehicle wagon, updates dynamic
+    /// collisions, camera links, entries, police state, shadow and rain dummy.
+    pub fn intern_use_railway(
+        &mut self,
+        entering: bool,
+        backend: &mut dyn HumanInternUseRailwayBackend,
+    ) {
+        if entering {
+            let Some(rail) = self.using_car else {
+                self.vehicle_action = 0;
+                return;
+            };
+            self.car = Some(rail);
+            self.using_car = None;
+            let wagon_mat = backend.wagon_matrix(rail, self.wagon);
+            let inv = mat4_inverse(&wagon_mat).unwrap_or_else(mat4_identity);
+            self.runtime.pos = mat4_mul_point(self.runtime.pos, &inv);
+            self.dir = mat4_mul_dir(self.dir, &inv);
+            backend.frame_link_to_wagon(rail, self.wagon);
+            backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            if backend.game_initialized() {
+                for slot in (0..self.runtime.coll_objects.len()).rev() {
+                    if self.runtime.coll_objects[slot].is_some() {
+                        backend.dyn_get_in_railway(slot, rail, self.wagon);
+                    }
+                }
+            }
+            backend.anim_machine_recompile_matrix(&inv);
+            if backend.is_player() {
+                backend.camera_link_wagon(rail, self.wagon);
+                backend.rail_swap_entries(rail, true);
+            }
+            backend.rail_unlock(rail);
+            backend.police_move_person(None);
+            backend.rail_set_rain_dummy(rail, self.wagon, true);
+        } else {
+            let Some(rail) = self.car else {
+                self.using_car = None;
+                self.vehicle_action = 0;
+                return;
+            };
+            self.car = None;
+            self.using_car = None;
+            let wagon_mat = backend.wagon_matrix(rail, self.wagon);
+            let (local_pos, local_dir) = backend.frame_local_pos_dir();
+            self.runtime.pos = mat4_mul_point(local_pos, &wagon_mat);
+            self.dir = mat4_mul_dir(local_dir, &wagon_mat);
+            backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            backend.frame_link_to_primary_sector();
+            if self.base_frame.is_some() {
+                if let Some(base_pos) = backend.base_frame_world_pos() {
+                    backend.scene_set_frame_sector_pos(base_pos);
+                }
+            }
+            backend.anim_machine_recompile_matrix(&wagon_mat);
+            if backend.game_initialized() {
+                for slot in (0..self.runtime.coll_objects.len()).rev() {
+                    if self.runtime.coll_objects[slot].is_some() {
+                        backend.dyn_get_out_railway(slot, rail, self.wagon);
+                    }
+                }
+                self.runtime.shadow_frame = backend.add_human_shadow();
+            }
+            if backend.is_player() {
+                backend.camera_unlink();
+                backend.rail_swap_entries(rail, false);
+                if !backend.camera_is_inside_view() {
+                    backend.frame_set_on(true);
+                }
+            }
+            backend.rail_unlock(rail);
+            backend.police_move_person(Some(rail));
+            backend.rail_set_rain_dummy(rail, self.wagon, false);
+        }
+        self.vehicle_action = 0;
+    }
+
+    /// GAME 0x5721b0 (RVA 0x1721b0) `C_human::_intern_UseCarTruck`
+    /// (`C_human.cpp:2259-2319`): mounts onto or dismounts from a truck bed
+    /// (`seat = -1`), moving collisions, shadow, camera, police state and
+    /// settling into `HUMAN_ACTION_STAND`.
+    pub fn intern_use_car_truck(
+        &mut self,
+        truck: Option<ActorReferenceId>,
+        entering: bool,
+        backend: &mut dyn HumanInternUseCarTruckBackend,
+    ) {
+        let Some(truck) = truck else {
+            return;
+        };
+        if !backend.can_use_truck(truck) || self.carrying_box() || self.carrying_dead_body() {
+            return;
+        }
+        if entering {
+            self.using_car = None;
+            self.car = Some(truck);
+            self.seat = HUMAN_SEAT_NONE;
+            let (truck_pos, truck_dir) = backend.truck_pos_dir(truck);
+            self.runtime.pos = truck_pos;
+            self.dir = truck_dir;
+            backend.frame_link_to_truck(truck);
+            backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            backend.truck_dc_add_person(truck);
+            if backend.game_initialized() {
+                for slot in (0..self.runtime.coll_objects.len()).rev() {
+                    if self.runtime.coll_objects[slot].is_some() {
+                        backend.dyn_get_in_truck(slot, truck);
+                    }
+                }
+                backend.del_human_shadow();
+                self.runtime.shadow_frame = None;
+            }
+            backend.anim_machine_reset();
+            if backend.is_player() {
+                backend.camera_link_truck(truck);
+                backend.camera_set_mode(CAMERA_P_BEHIND_TRUCK, true);
+            }
+            backend.police_move_person(None);
+            self.runtime.last_velocity = [0.0; 3];
+            self.runtime.velocity_ramp = 0.0;
+            self.action_state = HUMAN_ACTION_STAND;
+        } else if self.car == Some(truck) {
+            self.car = None;
+            self.using_car = None;
+            let nav_local = backend.truck_nav_exit_pos(truck, 0.5);
+            let truck_mat = backend.truck_matrix(truck);
+            self.runtime.pos = mat4_mul_point(nav_local, &truck_mat);
+            self.dir = backend.truck_world_dir(truck);
+            let _ = ground_delta_nodyn_y(self.runtime.pos, backend);
+            backend.frame_link_to_primary_sector();
+            backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            backend.truck_dc_del_person(truck);
+            if backend.game_initialized() {
+                for slot in (0..self.runtime.coll_objects.len()).rev() {
+                    if self.runtime.coll_objects[slot].is_some() {
+                        backend.dyn_get_out_truck(slot, truck);
+                    }
+                }
+                self.runtime.shadow_frame = backend.add_human_shadow();
+            }
+            if backend.is_player() {
+                backend.camera_unlink();
+            }
+            backend.police_move_person(Some(truck));
+            self.runtime.last_velocity = [0.0; 3];
+            self.runtime.velocity_ramp = 0.0;
+            self.action_state = HUMAN_ACTION_STAND;
+        }
+        self.vehicle_action = 0;
+    }
+
+    /// GAME 0x572530 (RVA 0x172530) `C_human::ThrowFromCarTruck`
+    /// (`C_human.cpp:2325-2355` + inline `HitFall` `C_human.cpp:4332-4386`):
+    /// ejects a human riding in a truck bed (`seat == -1`), applies crash
+    /// damage (killing/dropping weapon if energy drops below 0.01), and enters
+    /// the directional `HitFall` step sequence.
+    pub fn throw_from_car_truck(
+        &mut self,
+        throw_dir: [f32; 3],
+        damage: f32,
+        backend: &mut dyn HumanThrowFromCarTruckBackend,
+    ) {
+        if !damage.is_finite() {
+            return;
+        }
+        let Some(truck) = self.car else {
+            return;
+        };
+        if !backend.actor_is_car(truck) || self.seat != HUMAN_SEAT_NONE {
+            return;
+        }
+        self.car = None;
+        self.using_car = None;
+        backend.frame_link_to_primary_sector_upd();
+        let (pos, dir) = backend.frame_local_pos_dir();
+        self.runtime.pos = pos;
+        self.dir = dir;
+        backend.truck_dc_del_person(truck);
+        if backend.game_initialized() {
+            for slot in (0..self.runtime.coll_objects.len()).rev() {
+                if self.runtime.coll_objects[slot].is_some() {
+                    backend.dyn_get_out_truck(slot, truck);
+                }
+            }
+            self.runtime.shadow_frame = backend.add_human_shadow();
+        }
+        if backend.is_player() {
+            backend.camera_unlink();
+        }
+        backend.police_move_person(Some(truck));
+        let new_energy = self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_ENERGY)
+            - damage;
+        if new_energy < 0.01 {
+            backend.death_human_talk();
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+            self.alive = false;
+            backend.do_weapon_drop();
+            backend.free_hand();
+        } else {
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, new_energy.to_bits());
+        }
+        // Inline HitFall(throw_dir, HIT_PART_BODY)
+        self.anim_id = 0;
+        let d = [throw_dir[0], 0.0, throw_dir[2]];
+        let angle = vec3_angle_to(d, self.dir);
+        let pi = std::f32::consts::PI;
+        if angle.is_finite() && angle < pi * 0.25 {
+            self.dir = d;
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].anim_id = if self.alive {
+                ANIM_SMRT_PAD_DOPREDU_C
+            } else if backend.rnd(2) != 0 {
+                ANIM_SMRT_PAD_DOPREDU_A
+            } else {
+                ANIM_SMRT_PAD_DOPREDU_B
+            };
+            self.anim_steps[0].stance = false;
+            self.anim_steps[0].flags = 0;
+            self.anim_steps[1].step_type = HUMAN_STEP_END;
+        } else {
+            if angle.is_finite() && angle > pi * 0.75 {
+                self.dir = [-d[0], -d[1], -d[2]];
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_DOZADU;
+            } else if angle_to_2d([self.dir[0], self.dir[2]], [d[0], d[2]]) > 0.0 {
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VLEVO;
+                self.dir = [d[2], d[1], -d[0]];
+            } else {
+                self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VPRAVO;
+                self.dir = [-d[2], d[1], d[0]];
+            }
+            self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[0].stance = false;
+            self.anim_steps[0].flags = 0;
+            self.anim_steps[1].step_type = HUMAN_STEP_ANIM;
+            self.anim_steps[1].stance = false;
+            self.anim_steps[1].flags = 0;
+            self.anim_steps[1].anim_id = if self.alive {
+                ANIM_SMRT_PAD_END_VSTAVANI
+            } else if backend.rnd(2) != 0 {
+                ANIM_SMRT_PAD_END_A
+            } else {
+                ANIM_SMRT_PAD_END_B
+            };
+            self.anim_steps[2].step_type = HUMAN_STEP_END;
+        }
+        self.dir = vec3_normalize(self.dir);
+        backend.frame_set_dir_update(self.dir);
+        self.action_state = HUMAN_ACTION_STEPS;
+        self.anim_step = 0;
+        backend.movement_1();
+        if self.alive {
+            let draw = backend.rnd(7);
+            backend.new_scream(draw.wrapping_add(VOICE_HIT));
+        } else {
+            let draw = backend.rnd(2);
+            backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+        }
+    }
+
+    /// GAME 0x5757c0 (RVA 0x1757c0) `C_human::GameDone`
+    /// (`C_human.cpp:3432-3582`): full actor teardown — detaches truck
+    /// collisions, restores original model, releases clip/using-objects/poses/
+    /// sounds/weapons/hand targets, clears custom move animations, and restores
+    /// any converted pedestrian traffic element.
+    pub fn human_game_done(&mut self, backend: &mut dyn HumanGameDoneBackend) {
+        if let Some(car) = self.car {
+            if backend.car_is_truck(car) && self.seat == HUMAN_SEAT_NONE {
+                for slot in (0..self.runtime.coll_objects.len()).rev() {
+                    if self.runtime.coll_objects[slot].is_some() {
+                        backend.dyn_get_out_truck(slot, car);
+                    }
+                }
+            }
+        }
+        if let Some(orig) = self.runtime.orig_model.take() {
+            backend.intern_change_model(&orig, true);
+        }
+        backend.hide_legs(false);
+        if let Some(clip) = self.runtime.hand_clip.take() {
+            backend.unlink_and_release_frame(clip);
+        }
+        backend.del_using_object(0);
+        backend.del_using_object(1);
+        self.runtime.using_objects = [None, None];
+        let old_pos = self.runtime.pos;
+        let old_dir = self.dir;
+        backend.actor_game_done();
+        if self.base_frame.is_some() {
+            backend.lightness_del();
+        }
+        backend.del_human_shadow();
+        self.runtime.shadow_frame = None;
+        backend.anim_machine_stop_anims();
+        let had_frame = backend.has_frame();
+        if had_frame {
+            backend.frame_set_on(true);
+            if !self.runtime.traffic_frame {
+                backend.scene_add_frame();
+            }
+            backend.release_main_frame();
+        }
+        if had_frame {
+            let bone_names = ["back1", "back2", "neck"];
+            for (slot, bone) in bone_names.iter().enumerate() {
+                if let Some(pose) = self.runtime.poses[slot].take() {
+                    backend.detach_and_release_pose(bone, pose);
+                }
+            }
+        }
+        backend.erase_dyn_colls();
+        self.runtime.coll_objects = [None, None];
+        self.runtime.coll_frames = [None, None];
+        self.runtime.colls_active = false;
+        self.colls_active = false;
+        if let Some(s) = self.runtime.step_sound.take() {
+            backend.stop_and_release_sound(s);
+        }
+        if let Some(s) = self.runtime.weapon_sound.take() {
+            backend.stop_and_release_sound(s);
+        }
+        if let Some(s) = self.runtime.reload_sound.take() {
+            backend.stop_and_release_sound(s);
+        }
+        if let Some(s) = self.runtime.pump_sound.take() {
+            backend.stop_and_release_sound(s);
+        }
+        if let Some(s) = self.runtime.voice.take() {
+            backend.stop_and_release_sound(s);
+        }
+        backend.clear_notify_callback();
+        self.runtime.notify_frame = None;
+        if let Some(wm) = self.runtime.weapon_model.take() {
+            backend.unlink_and_release_model(wm);
+        }
+        if let Some(wm2) = self.runtime.weapon_model2.take() {
+            backend.unlink_and_release_model(wm2);
+        }
+        if let Some(t) = self.runtime.left_hand_target.take() {
+            backend.unlink_and_release_frame(t);
+        }
+        if let Some(t) = self.runtime.right_hand_target.take() {
+            backend.unlink_and_release_frame(t);
+        }
+        if let Some(te) = self.target_e {
+            backend.relink_target_to_frame(te);
+        }
+        if let Some(tn) = self.target_n {
+            backend.relink_target_to_frame(tn);
+        }
+        self.runtime.move_anims.clear();
+        if self.runtime.traffic_element.is_some() || self.runtime.traffic_frame {
+            if !backend.is_game_done() {
+                if let Some(elem) = self.runtime.traffic_element {
+                    backend.restore_traffic_element(elem, old_pos, old_dir);
+                }
+            }
+            if self.runtime.traffic_frame {
+                backend.release_main_frame();
+            }
+            self.runtime.traffic_element = None;
+            self.runtime.traffic_frame = false;
+        }
+    }
+
+    /// GAME 0x584620 (RVA 0x184620) `C_human::Shooting` (`C_human.cpp:7402-7562`
+    /// plus inline `ShootingInCar` `C_human.cpp:7326-7388`): fires the right-hand
+    /// weapon once the fire table settles, handling car-seat side shots,
+    /// grenade-gun cheat, spread cone, sniper/railway camera origin, wagon hit,
+    /// pellets, recoil, ammo consumption, pump/Colt effects, sound and fire anim.
+    pub fn shooting(&mut self, backend: &mut dyn HumanShootingBackend) {
+        if !backend.fire_step_is_end(self.fire_action, self.fire_step) {
+            return;
+        }
+        if self.changing_weapon {
+            backend.change_weapon_model();
+        }
+        let (loaded, spare) = self.inventory.get_ammo();
+        if loaded == 0 {
+            if self.runtime.actor_type == ACTOR_PLAYER && spare != 0 {
+                backend.do_reload();
+            }
+            return;
+        }
+        if self.runtime.shot_frame.is_none() {
+            return;
+        }
+        let in_car_seat = match self.car {
+            Some(c) => backend.actor_is_car(c) && self.seat != HUMAN_SEAT_NONE,
+            None => false,
+        };
+        if in_car_seat {
+            let Some(car) = self.car else {
+                return;
+            };
+            if self.runtime.car_stance_time < 0 && self.runtime.car_stance == HUMAN_CARSTANCE_AIMED
+            {
+                if let Some(target) = self.fire_target {
+                    self.runtime.throw_dir = backend.fire_target_world_pos(target);
+                }
+                let shot_pos = backend.shot_frame_world_pos();
+                let d = vec3_sub(self.runtime.throw_dir, shot_pos);
+                let frame_dir = backend.frame_world_dir();
+                if !d.iter().all(|v| v.is_finite()) || !frame_dir.iter().all(|v| v.is_finite()) {
+                    return;
+                }
+                let mut angle = angle_to_2d([frame_dir[0], frame_dir[2]], [d[0], d[2]]);
+                if !angle.is_finite() {
+                    return;
+                }
+                if !backend.car_is_seat_left(car, self.seat) {
+                    angle = -angle;
+                }
+                if angle < 0.0 {
+                    return;
+                }
+                let weapon = backend.weapon_def();
+                if !weapon.range.is_finite() || !weapon.power.is_finite() {
+                    return;
+                }
+                if self.weapon_displaced {
+                    backend.repair_weapon_position();
+                }
+                if backend.shvestky_active() {
+                    backend.shvestky_firing();
+                }
+                self.runtime.last_fire_time = backend.game_time();
+                let n = vec3_normalize(d);
+                let up0 = [n[2], n[1], -n[0]];
+                let side = vec3_cross(n, up0);
+                let up = vec3_cross(side, n);
+                let a = backend.rnd_float() * (std::f32::consts::PI * 2.0);
+                let shooting_skill = self
+                    .current_properties
+                    .float_component(HUMAN_PROPERTY_SHOOTING);
+                let r = if self.runtime.actor_type == ACTOR_PLAYER {
+                    backend.rnd_float() * (1.0 - weapon.accuracy * shooting_skill)
+                } else {
+                    backend.rnd_float() * (1.0 - weapon.accuracy * shooting_skill * 0.95)
+                };
+                let (s, c) = a.sin_cos();
+                let spread_dir =
+                    vec3_add(vec3_add(n, vec3_scale(side, s * r)), vec3_scale(up, c * r));
+                let shot_dir = vec3_scale(vec3_normalize(spread_dir), weapon.range);
+                backend.new_shoot(shot_pos, shot_dir, weapon.power, self.runtime.muzzle, 1);
+                self.runtime.shots += 1.0;
+                self.runtime.velocity_ramp *= 0.3;
+                if backend.is_player() {
+                    backend.player_shoot_de_aimed();
+                }
+                self.fire_action = weapon.fire_table;
+                self.fire_step = 0;
+                self.fire_time = 0;
+                backend.inventory_vystrel(&mut self.inventory);
+                if i32::from(self.inventory.right_hand().item_id()) == GAMEITEM_SHOTGUN
+                    && self.inventory.get_ammo().0 == 0
+                    && backend.inventory_muze_nabit_jeden(&self.inventory)
+                {
+                    self.loading_shells = true;
+                }
+                if backend.is_player() {
+                    backend.ff_shot();
+                }
+                if let Some(ws) = self.runtime.weapon_sound {
+                    backend.weapon_sound_fire(ws, [0.0, 1.0, 0.0], true);
+                }
+            }
+            return;
+        }
+
+        if self.weapon_displaced {
+            backend.repair_weapon_position();
+        }
+        self.runtime.idle_time = backend.rnd(5000).wrapping_add(5000) as i32;
+        self.runtime.breath_time = -1;
+        let anim_base = self.anim_id & ANIM_BASE;
+        if (ANIM_BREATH01B..=ANIM_BREATH01D).contains(&anim_base) {
+            self.fire_action = FireActionTable::Aimed;
+            self.fire_step = 0;
+            return;
+        }
+        let right_id = self.inventory.right_hand().item_id();
+        if right_id == GAMEITEM_SW_MAGNUM && (backend.game_cheats() & GAMEF_GRENADE_GUN) != 0 {
+            let shot_pos = backend.shot_frame_world_pos();
+            let d_norm = vec3_normalize(vec3_sub(self.runtime.throw_dir, shot_pos));
+            let spawn_pos = vec3_add(d_norm, shot_pos);
+            let vel = vec3_scale(d_norm, 50.0);
+            backend.spawn_grenade_shot(spawn_pos, vel);
+            let weapon = backend.weapon_def();
+            self.fire_action = weapon.fire_table;
+            self.fire_step = 0;
+            self.fire_time = 0;
+            return;
+        }
+        if let Some(target) = self.fire_target {
+            self.runtime.throw_dir = backend.fire_target_world_pos(target);
+        }
+        let shot_pos = backend.shot_frame_world_pos();
+        let d = vec3_sub(self.runtime.throw_dir, shot_pos);
+        let frame_dir = backend.frame_world_dir();
+        if !d.iter().all(|v| v.is_finite()) || !frame_dir.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let dir_angle = vec3_angle_to(d, frame_dir);
+        if dir_angle.is_finite() && dir_angle > std::f32::consts::FRAC_PI_2 && !self.note_fire {
+            return;
+        }
+        let weapon = backend.weapon_def();
+        if !weapon.range.is_finite() || !weapon.power.is_finite() {
+            return;
+        }
+        if backend.shvestky_active() {
+            backend.shvestky_firing();
+        }
+        self.runtime.last_fire_time = backend.game_time();
+        let n = vec3_normalize(d);
+        let up0 = [n[2], n[1], -n[0]];
+        let side = vec3_cross(n, up0);
+        let up = vec3_cross(side, n);
+        let a = backend.rnd_float() * (std::f32::consts::PI * 2.0);
+        let mut acc = weapon.accuracy;
+        if backend.is_player() {
+            acc = 1.0 - backend.player_recoil() * (1.0 - acc);
+        }
+        let shooting_skill = self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_SHOOTING);
+        let r = backend.rnd_float() * (1.0 - acc * shooting_skill);
+        let (s, c) = a.sin_cos();
+        let spread_dir = vec3_add(vec3_add(n, vec3_scale(side, s * r)), vec3_scale(up, c * r));
+        let shot_dir = vec3_scale(vec3_normalize(spread_dir), weapon.range);
+        let in_railway = match self.car {
+            Some(c_ref) => backend.actor_is_railway(c_ref),
+            None => false,
+        };
+        let from_pos = if backend.is_player() && (self.sniper_mode || in_railway) {
+            backend.active_camera_world_pos()
+        } else {
+            shot_pos
+        };
+        let count = if (weapon.flags & ITEMF_CLOSE_RANGE) != 0 {
+            10
+        } else {
+            1
+        };
+        let wagon_blocked = match self.car {
+            Some(rail) if in_railway => {
+                backend.railway_hit_wagon(rail, self.wagon, shot_dir, from_pos, weapon.power)
+            }
+            _ => false,
+        };
+        if !wagon_blocked {
+            backend.new_shoot(from_pos, shot_dir, weapon.power, self.runtime.muzzle, count);
+            if self.car.is_none() && backend.game_effects_option() >= OPTION_HIGH as u32 {
+                backend.add_shoot_light(from_pos, 7.0, 50, 0);
+            }
+        }
+        self.runtime.shots += count as f32;
+        self.runtime.velocity_ramp *= 0.3;
+        if backend.is_player() {
+            backend.player_shoot_de_aimed();
+        }
+        self.fire_action = weapon.fire_table;
+        self.fire_step = 0;
+        self.fire_time = 0;
+        backend.inventory_vystrel(&mut self.inventory);
+        self.reload_forced = false;
+        let post_id = self.inventory.right_hand().item_id();
+        if i32::from(post_id) == GAMEITEM_SHOTGUN {
+            if self.inventory.get_ammo().0 != 0 {
+                self.runtime.pump_time = 500;
+            } else if backend.inventory_muze_nabit_jeden(&self.inventory) {
+                self.loading_shells = true;
+            }
+        }
+        if i32::from(post_id) == GAMEITEM_COLT_1911 {
+            if self.inventory.get_ammo().0 != 0 {
+                backend.start_weapon_effect(WEAPON_EFFECT_SHOT);
+            } else {
+                backend.start_weapon_effect(WEAPON_EFFECT_LAST_SHOT);
+            }
+        }
+        if backend.is_player() {
+            backend.ff_shot();
+        }
+        if let Some(ws) = self.runtime.weapon_sound {
+            let sound_pos = if let Some(c_ref) = self.car {
+                if backend.actor_is_car(c_ref) && self.seat == HUMAN_SEAT_NONE {
+                    [0.0, 1.2, 2.0]
+                } else if self.crouching {
+                    [0.0, 0.6, 1.0]
+                } else {
+                    [0.0, 1.3, 1.0]
+                }
+            } else if self.crouching {
+                [0.0, 0.6, 1.0]
+            } else {
+                [0.0, 1.3, 1.0]
+            };
+            backend.weapon_sound_fire(ws, sound_pos, false);
+        }
+        let (post_loaded, post_spare) = self.inventory.get_ammo();
+        if post_id != 0 && post_loaded == 0 && post_spare != 0 {
+            self.reload_effects = true;
+        }
+        if self.crouching && post_id == GAMEITEM_THOMPSON {
+            return;
+        }
+        let gun = weapon.fire_anim;
+        let walk = self.anim_id & ANIM_BASE;
+        let strafe = walk == ANIM_STRAFL1 || walk == ANIM_STRAFR1;
+        let anim_name = if self.crouching {
+            if (gun == GUN_ANIM_RIFLE
+                || gun == GUN_ANIM_THOMPSON as i32
+                || gun == GUN_ANIM_SAWED_OFF)
+                && strafe
+            {
+                format!("gun0{gun} drep Fire Straf.i3d")
+            } else {
+                format!("gun0{gun} drep Fire.i3d")
+            }
+        } else if (gun == GUN_ANIM_RIFLE
+            || gun == GUN_ANIM_THOMPSON as i32
+            || gun == GUN_ANIM_SAWED_OFF
+            || gun == GUN_ANIM_SHOTGUN)
+            && strafe
+        {
+            format!("gun0{gun} stoj Fire Straf.i3d")
+        } else {
+            format!("gun0{gun} stoj Fire.i3d")
+        };
+        backend.play_fire_extended_anim(&anim_name);
+    }
+
+    /// GAME 0x58b8d0 (RVA 0x18b8d0) `C_human::RecompileDeathPos`
+    /// (`C_human.cpp:9369-9476`): evaluates the death animation's final bone
+    /// pose (`neck`, `r_foot`, `l_foot`, `base`), runs `settle_on_ground`,
+    /// `push_out_of_walls`, and `slide_off_edge` on a dummy frame, records
+    /// `death_pos`/`death_move`/`death_length`, and aligns the human frame.
+    pub fn recompile_death_pos(&mut self, backend: &mut dyn HumanRecompileDeathPosBackend) {
+        self.runtime.death_pos_set = true;
+        let anim_name = self
+            .runtime
+            .move_anims
+            .iter()
+            .rev()
+            .find(|slot| slot.id == self.anim_id)
+            .map(|slot| slot.name.clone())
+            .or_else(|| backend.lookup_anim_name(self.anim_id));
+        let mut anim_loaded = false;
+        if let Some(mut name) = anim_name {
+            if let Some(q_idx) = name.find('?') {
+                let side = if self.runtime.anim_left { "L" } else { "R" };
+                name.replace_range(q_idx..q_idx + 1, side);
+            }
+            if let Some(end_time) = backend.load_and_pose_last_frame(&name) {
+                let end = end_time.saturating_sub(1);
+                self.runtime.death_length = (end / 3) as i32;
+                anim_loaded = true;
+            }
+        }
+        let mut pts = [[0.0f32; 3]; 4];
+        let mut ok = true;
+        let bone_names = ["neck", "r_foot", "l_foot", "base"];
+        for (idx, bone) in bone_names.iter().enumerate() {
+            if let Some(wp) = backend.child_world_pos(bone) {
+                pts[idx] = wp;
+            } else {
+                ok = false;
+            }
+        }
+        let inv_world = mat4_inverse(&backend.frame_world_matrix()).unwrap_or_else(mat4_identity);
+        for pt in pts.iter_mut() {
+            *pt = mat4_mul_point(*pt, &inv_world);
+        }
+        if anim_loaded {
+            backend.stop_last_frame_channel();
+        }
+        let frame_pos = backend.frame_pos();
+        self.runtime.death_pos = frame_pos;
+        self.runtime.death_move = [0.0; 3];
+        self.runtime.death_time = 0;
+        if ok {
+            let frame_rot = backend.frame_rot();
+            let mut rot_mat = mat4_set_rot(frame_rot);
+            rot_mat[3][0] = frame_pos[0];
+            rot_mat[3][1] = frame_pos[1];
+            rot_mat[3][2] = frame_pos[2];
+            let mut dummy = DeathFrameState {
+                pos: frame_pos,
+                world_pos: frame_pos,
+                dir: backend.frame_dir(),
+                world_matrix: rot_mat,
+                parent_matrix: backend.frame_parent_matrix(),
+                local_matrix: rot_mat,
+                frm_flags: 0,
+                updated: false,
+            };
+            let sync_dummy = |d: &mut DeathFrameState| {
+                d.world_pos = d.pos;
+                d.world_matrix = d.local_matrix;
+                d.world_matrix[3][0] = d.pos[0];
+                d.world_matrix[3][1] = d.pos[1];
+                d.world_matrix[3][2] = d.pos[2];
+            };
+            for _ in 0..2 {
+                for _ in 0..2 {
+                    settle_on_ground(&mut dummy, &pts, backend);
+                    sync_dummy(&mut dummy);
+                }
+                if !push_out_of_walls(&mut dummy, &pts, backend) {
+                    break;
+                }
+                sync_dummy(&mut dummy);
+                for _ in 0..2 {
+                    settle_on_ground(&mut dummy, &pts, backend);
+                    sync_dummy(&mut dummy);
+                }
+            }
+            let feet = vec3_scale(vec3_add(pts[1], pts[2]), 0.5);
+            if slide_off_edge(&mut dummy, pts[0], pts[3], feet, backend) {
+                sync_dummy(&mut dummy);
+                settle_on_ground(&mut dummy, &pts, backend);
+                sync_dummy(&mut dummy);
+            }
+            self.runtime.death_move = vec3_sub(dummy.pos, self.runtime.death_pos);
+            let new_rot = quat_make_from_mat4(&dummy.local_matrix);
+            backend.frame_set_rot_update(new_rot);
+            if !anim_loaded {
+                self.runtime.death_length = 1;
+                if let Some(step) = process_death_pos(
+                    self.runtime.death_time,
+                    self.runtime.death_length,
+                    1,
+                    self.runtime.death_pos,
+                    self.runtime.death_move,
+                ) {
+                    self.runtime.death_time = step.new_time;
+                    backend.frame_set_pos_update(step.pos);
+                }
+            }
+        } else {
+            self.runtime.death_length = -1;
+        }
+        let move_sq = vec3_square(self.runtime.death_move);
+        if move_sq > 1.0 {
+            let angle = vec3_angle_to(self.runtime.death_move, [0.0, 1.0, 0.0]);
+            if angle.is_finite() && angle < std::f32::consts::PI * 0.2 {
+                self.runtime.death_move[1] = 0.0;
+            }
+        }
+    }
+
+    /// GAME 0x56b8d0 (RVA 0x16b8d0) `C_human::PlayStep` (`C_human.cpp:253-364`):
+    /// advances cutscene playback for one step, interpolating record pose,
+    /// stepping channel blends, applying `.tck` offset/direction, ticking the
+    /// model, placing the frame when not in a car, and refreshing sector pos.
+    pub fn play_step(&mut self, time_ms: i32, backend: &mut dyn HumanPlayStepBackend) {
+        let Some(&rec) = self.runtime.cutscene_records.current() else {
+            return;
+        };
+        let next = self
+            .runtime
+            .cutscene_records
+            .next_or_current()
+            .copied()
+            .unwrap_or(rec);
+        let dt = if self.runtime.cutscene_step > 0 {
+            let step = self.runtime.cutscene_step;
+            self.runtime.cutscene_step = -1;
+            step
+        } else {
+            time_ms
+        };
+        let scaled_time = backend.cutscene_scaled_time();
+        let (mut pos, mut rot) =
+            if scaled_time > rec.time && (rec.anim & HUMAN_REC_ANIM_NO_BLEND) == 0 {
+                if next.time > rec.time && scaled_time < next.time {
+                    let f = ((i64::from(scaled_time) - i64::from(rec.time)) as f32
+                        / (i64::from(next.time) - i64::from(rec.time)) as f32)
+                        .clamp(0.0, 1.0);
+                    let p = vec3_add(vec3_scale(rec.pos, 1.0 - f), vec3_scale(next.pos, f));
+                    let r = quat_slerp(rec.rot, next.rot, f);
+                    (p, r)
+                } else {
+                    (next.pos, next.rot)
+                }
+            } else {
+                (rec.pos, rec.rot)
+            };
+        self.next_anim_id = (rec.anim & HUMAN_REC_ANIM) as i32;
+        let cutscene_anim = if self.next_anim_id < HUMAN_REC_ANIM_CUTSCENE {
+            backend.call_person_anim(0.0, true, false);
+            None
+        } else {
+            backend
+                .cutscene_get_anim_by_index((self.next_anim_id - HUMAN_REC_ANIM_CUTSCENE) as usize)
+        };
+        if self.runtime.cutscene_blending {
+            if self.runtime.cutscene_channel_0 {
+                self.runtime.cutscene_blend += dt as f32 * 0.004;
+            } else {
+                self.runtime.cutscene_blend -= dt as f32 * 0.004;
+            }
+            if self.runtime.cutscene_blend >= 1.0 {
+                backend.model_stop_animation(1);
+                self.runtime.cutscene_blend = 1.0;
+                self.runtime.cutscene_blending = false;
+            }
+            if self.runtime.cutscene_blend <= 0.0 {
+                backend.model_stop_animation(0);
+                self.runtime.cutscene_blend = 0.0;
+                self.runtime.cutscene_blending = false;
+            }
+            backend.model_set_anim_blend(0, self.runtime.cutscene_blend);
+            backend.model_set_anim_blend(1, 1.0 - self.runtime.cutscene_blend);
+        }
+        if self.runtime.tck_on {
+            if let Some(anim) = cutscene_anim {
+                if let Some(tck) = anim.tck {
+                    self.runtime.tck_time = self.runtime.tck_time.wrapping_add(dt as u32);
+                    let (offset, maybe_dir) = tck.sample(self.runtime.tck_time, false);
+                    let m = mat4_set_rot(rot);
+                    pos = vec3_add(pos, mat4_mul_dir(offset, &m));
+                    if let Some(dir) = maybe_dir {
+                        rot = quat_set_dir(mat4_mul_dir(dir, &m), 0.0);
+                    }
+                }
+            }
+        }
+        backend.model_tick(dt);
+        backend.model_update();
+        if self.car.is_none() {
+            backend.frame_set_pos_rot_update(pos, rot);
+        }
+        if self.base_frame.is_some() {
+            if let Some(base_pos) = backend.base_frame_world_pos() {
+                backend.scene_set_frame_sector_pos(base_pos);
+            }
+        } else {
+            let wp = backend.frame_world_pos();
+            backend.scene_set_frame_sector_pos([wp[0], wp[1] + 0.5, wp[2]]);
+        }
+    }
+
+    /// GAME 0x56c6e0 (RVA 0x16c6e0) `C_human::DumpRecords`
+    /// (`C_human.cpp:542-563`): formats the debug dump of stored cutscene
+    /// records up through `last_key_time` for `<frame_name>.dump`.
+    pub fn dump_records(&self, frame_name: &str) -> HumanRecordsDump {
+        use std::fmt::Write as _;
+        let filename = format!("{frame_name}.dump");
+        let last_key_time = self.runtime.cutscene_records.last_key_time;
+        let mut content = String::new();
+        let _ = writeln!(content, "lastKeyTime = {last_key_time}");
+        for (index, rec) in self.runtime.cutscene_records.records.iter().enumerate() {
+            let _ = writeln!(
+                content,
+                "key[{index}]({}):   animid = {}      animflags = {}",
+                rec.time,
+                rec.anim & HUMAN_REC_ANIM,
+                rec.anim & HUMAN_REC_ANIM_FLAGS
+            );
+            if rec.time >= last_key_time {
+                break;
+            }
+        }
+        HumanRecordsDump { filename, content }
+    }
     /// GAME 0x578ee0 (RVA 0x178ee0) `C_human::PoseInterpolate`
     /// (`C_human.cpp:4588-4653`): eases the three pose frames (`back1`,
     /// `back2`, `neck`) toward their target directions at `time / 1000 * PI`
@@ -7546,170 +9779,3008 @@ impl HumanState {
         self.pose_null_rotate();
         self.runtime.pose_moving = true;
     }
-    /// GAME 0x56b1a0 (RVA 0x16b1a0, VA 0x56b1a0) C_human::RecordKey EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:54): the
-    /// body decides from the record cursor, the last key time, the pose flags
-    /// and the cutscene link whether a key is due at `time`, then stages the
-    /// frame position/rotation into the record. The record store, frame and
-    /// cutscene-link owners do not exist here, so no verdict is produced and
-    /// no owner is filed; the stub exists only to pin the address while those
-    /// owners stay DEFERRED. The native `int` answer is preserved in the
-    /// return type.
-    pub fn record_key_unsupported(_time_ms: u32) -> Result<i32, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: RECORD_KEY_ENTRY,
-        })
+    /// GAME 0x56b1a0 (RVA 0x16b1a0) `C_human::RecordKey` (`C_human.cpp:54-161`):
+    /// records a cutscene keyframe when the last record is at least 100 ms old
+    /// (40 ms with `HUMAN_POSEF_NEW`), `HUMAN_POSEF_FORCE_RECORD` is set, no
+    /// record exists yet, or a new cutscene link is staged. Returns the new
+    /// record's type (`1` or `3`), or `-1` when nothing was recorded.
+    pub fn record_key(&mut self, time: i32, backend: &mut dyn HumanRecordKeyBackend) -> i32 {
+        let mut force = false;
+        if self.runtime.cutscene_records.current().is_some() {
+            let dt = time.wrapping_sub(self.runtime.cutscene_records.last_key_time);
+            if dt >= 100 {
+                force = true;
+            }
+            if (self.runtime.pose_flags & HUMAN_POSEF_NEW) != 0 && dt >= 40 {
+                force = true;
+            }
+            if (self.runtime.pose_flags & HUMAN_POSEF_FORCE_RECORD) != 0 {
+                force = true;
+            }
+        } else {
+            force = true;
+        }
+        let link_is_new = self.cutscene_link.as_ref().is_some_and(|l| l.is_new);
+        if !link_is_new && !force {
+            return -1;
+        }
+        let pos = backend.frame_pos();
+        let rot = backend.frame_rot();
+        let mut link_key: u32 = 0;
+        if let Some(link) = self.cutscene_link.as_mut() {
+            if link.is_new {
+                let nul_end = link
+                    .name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(link.name.len());
+                let name_str = std::str::from_utf8(&link.name[..nul_end]).unwrap_or("");
+                let kind_bits =
+                    ((link.kind as u32) & HUMAN_REC_LINK_KIND_MASK) << HUMAN_REC_LINK_KIND_SHIFT;
+                if !name_str.is_empty() {
+                    let id = backend.cutscene_add_anim_name(name_str);
+                    if id != -1 {
+                        link_key = kind_bits
+                            | (((id as u32) & HUMAN_REC_LINK_ID_MASK) << HUMAN_REC_LINK_ID_SHIFT);
+                    }
+                } else {
+                    link_key = kind_bits | (HUMAN_REC_LINK_NONE << HUMAN_REC_LINK_ID_SHIFT);
+                }
+                link.is_new = false;
+            }
+        }
+        let anim_base = (self.anim_id as u32) & HUMAN_REC_ANIM;
+        let pose_flags = self.runtime.pose_flags;
+        let (rec_type, pose_bits, clear_mask) = match pose_flags {
+            0 => (HUMAN_REC_TYPE_PLAIN, 0u32, 0u32),
+            HUMAN_POSEF_NULL_ROTATE => (
+                HUMAN_REC_TYPE_PLAIN,
+                HUMAN_POSEF_NULL_ROTATE << HUMAN_REC_POSE_SHIFT,
+                0u32,
+            ),
+            HUMAN_POSEF_AIMED => (
+                HUMAN_REC_TYPE_PLAIN,
+                HUMAN_POSEF_AIMED << HUMAN_REC_POSE_SHIFT,
+                0u32,
+            ),
+            x if x == (HUMAN_POSEF_FORCE_RECORD | HUMAN_POSEF_AIMED) => (
+                HUMAN_REC_TYPE_POSED,
+                HUMAN_POSEF_AIMED << HUMAN_REC_POSE_SHIFT,
+                HUMAN_POSEF_FORCE_RECORD,
+            ),
+            x if x == (HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) => (
+                HUMAN_REC_TYPE_POSED,
+                (HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) << HUMAN_REC_POSE_SHIFT,
+                HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW,
+            ),
+            HUMAN_POSEF_NEW => (
+                HUMAN_REC_TYPE_POSED,
+                HUMAN_POSEF_NEW << HUMAN_REC_POSE_SHIFT,
+                HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW,
+            ),
+            x if x == (HUMAN_POSEF_FORCE_RECORD | HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) => (
+                HUMAN_REC_TYPE_POSED,
+                (HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) << HUMAN_REC_POSE_SHIFT,
+                HUMAN_POSEF_FORCE_RECORD | HUMAN_POSEF_NULL_ROTATE | HUMAN_POSEF_NEW,
+            ),
+            _ => return -1,
+        };
+        let rec = HumanRecord {
+            time,
+            rec_type,
+            pos,
+            rot,
+            anim: anim_base | link_key | pose_bits,
+            anim_pos: 0,
+            pose_pos: if rec_type == HUMAN_REC_TYPE_POSED {
+                self.runtime.pose_pos
+            } else {
+                [0.0; 3]
+            },
+        };
+        if !self.runtime.cutscene_records.push_checked(rec) {
+            return -1;
+        }
+        self.runtime.pose_flags &= !clear_mask;
+        rec_type
     }
-    /// GAME 0x56b670 (RVA 0x16b670, VA 0x56b670) C_human::PlayRecord EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:165): the
-    /// body applies the current record at `time`, selecting or resetting the
-    /// staged animation through the animation machine or a cutscene anim on
-    /// the frame. The record store, animation-machine, cutscene and frame
-    /// owners do not exist here, so no state is touched and no owner is
-    /// filed; the stub exists only to pin the address while those owners stay
-    /// DEFERRED.
-    pub fn play_record_unsupported(_time_ms: u32) {}
-    /// GAME 0x56bec0 (RVA 0x16bec0, VA 0x56bec0) C_human::PlaceAtTime EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:368): the
-    /// body seeks the record stream to `time` and places the human from the
-    /// selected record. The record store and frame owners do not exist here,
-    /// so no verdict is produced and no owner is filed; the stub exists only
-    /// to pin the address while those owners stay DEFERRED. The native
-    /// `bool` answer is preserved in the return type.
-    pub fn place_at_time_unsupported(_time_ms: u32) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: PLACE_AT_TIME_ENTRY,
-        })
+
+    /// GAME 0x56b670 (RVA 0x16b670) `C_human::PlayRecord` (`C_human.cpp:167-246`):
+    /// applies the current cutscene record's animation, either through
+    /// `PersonAnim` (for human animation ids) or by flipping the cutscene model
+    /// channel, configuring blend/loop/tck/anim-time and clearing `"base"`
+    /// interpolators on the inactive channel.
+    pub fn play_record(&mut self, time: i32, backend: &mut dyn HumanPlayRecordBackend) {
+        let Some(&rec) = self.runtime.cutscene_records.current() else {
+            return;
+        };
+        let timed = rec.rec_type == HUMAN_REC_TYPE_TIMED || rec.rec_type == HUMAN_REC_TYPE_POSED;
+        self.next_anim_id = (rec.anim & HUMAN_REC_ANIM) as i32;
+        let flags = rec.anim & HUMAN_REC_ANIM_FLAGS;
+        if self.next_anim_id < HUMAN_REC_ANIM_CUTSCENE {
+            if (flags & HUMAN_REC_ANIM_RESET) != 0 {
+                backend.anim_machine_reset();
+            }
+            backend.call_person_anim(0.0, true, false);
+            return;
+        }
+        let cutscene_idx = (self.next_anim_id - HUMAN_REC_ANIM_CUTSCENE) as usize;
+        let Some(anim) = backend.cutscene_get_anim_by_index(cutscene_idx) else {
+            return;
+        };
+        if self.anim_id == self.next_anim_id && !timed {
+            return;
+        }
+        self.runtime.cutscene_channel_0 = !self.runtime.cutscene_channel_0;
+        let looping = (flags & HUMAN_REC_ANIM_LOOP) != 0;
+        let reset = (flags & HUMAN_REC_ANIM_RESET) != 0;
+        let (channel, other_channel) = if self.runtime.cutscene_channel_0 {
+            self.runtime.cutscene_blend = if reset { 1.0 } else { 0.0 };
+            (0u32, 1u32)
+        } else {
+            self.runtime.cutscene_blend = if reset { 0.0 } else { 1.0 };
+            (1u32, 0u32)
+        };
+        backend.model_set_animation(anim.anim_set_id, channel, 1.0, looping);
+        if (flags & HUMAN_REC_ANIM_TCK) != 0 && anim.tck.as_ref().is_some_and(|t| t.length > 0) {
+            self.runtime.tck_on = true;
+            self.runtime.tck_time = 0;
+        } else {
+            self.runtime.tck_on = false;
+        }
+        self.runtime.cutscene_step = time.wrapping_sub(rec.time);
+        self.runtime.cutscene_blending = true;
+        if timed {
+            let t =
+                (rec.anim_pos & HUMAN_REC_ANIM_POS_MASK).saturating_mul(HUMAN_REC_ANIM_POS_UNIT);
+            backend.model_set_anim_time(channel, t);
+        }
+        if (flags & HUMAN_REC_ANIM_BASE) != 0 {
+            backend.model_clear_base_interpolators(other_channel);
+        }
+        self.anim_id = self.next_anim_id;
     }
-    /// GAME 0x56c7c0 (RVA 0x16c7c0, VA 0x56c7c0) C_human::GetRecordPos
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:565): the body walks the record blocks up to
-    /// `time` and interpolates the recorded position. The record store owner
-    /// does not exist here, so no position is produced and no owner is filed;
-    /// the stub exists only to pin the address while that owner stays
-    /// DEFERRED. The native `S_vector` answer is preserved as `[f32; 3]` in
-    /// the return type.
-    pub fn get_record_pos_unsupported(_time_ms: u32) -> Result<[f32; 3], HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: GET_RECORD_POS_ENTRY,
-        })
+
+    /// GAME 0x56bec0 (RVA 0x16bec0) `C_human::PlaceAtTime` (`C_human.cpp:371-537`):
+    /// seeks the record stream to `time`, interpolates pose/tck, updates the
+    /// model and sector placement, restores the record's cutscene link, and
+    /// applies the recorded pose state.
+    pub fn place_at_time(&mut self, time: i32, backend: &mut dyn HumanPlaceAtTimeBackend) -> bool {
+        if self.runtime.cutscene_records.records.is_empty() {
+            return true;
+        }
+        let last_key_time = self.runtime.cutscene_records.last_key_time;
+        let first = self.runtime.cutscene_records.records[0];
+        let mut anim = (first.anim & HUMAN_REC_ANIM) as i32;
+        let mut flags = first.anim & HUMAN_REC_ANIM_FLAGS;
+        let mut anim_time = first.time;
+        let mut prev_idx = 0usize;
+        for (idx, rec) in self.runtime.cutscene_records.records.iter().enumerate() {
+            if rec.time > last_key_time {
+                break;
+            }
+            if rec.time <= time {
+                prev_idx = idx;
+                let rec_anim = (rec.anim & HUMAN_REC_ANIM) as i32;
+                if rec_anim != anim {
+                    anim = rec_anim;
+                    anim_time = rec.time;
+                }
+                if rec.rec_type == HUMAN_REC_TYPE_TIMED {
+                    let offset = (rec.anim_pos & HUMAN_REC_ANIM_POS_MASK)
+                        .saturating_mul(HUMAN_REC_ANIM_POS_UNIT)
+                        as i32;
+                    anim_time = rec.time.wrapping_sub(offset);
+                }
+                let rec_flags = rec.anim & HUMAN_REC_ANIM_FLAGS;
+                if rec_flags != flags {
+                    flags = rec_flags;
+                }
+            }
+            if rec.time >= last_key_time {
+                break;
+            }
+        }
+        let prev = self.runtime.cutscene_records.records[prev_idx];
+        let next = if prev.time < last_key_time {
+            self.runtime
+                .cutscene_records
+                .records
+                .get(prev_idx + 1)
+                .copied()
+                .unwrap_or(prev)
+        } else {
+            prev
+        };
+        let posed = if prev.rec_type == HUMAN_REC_TYPE_POSED {
+            Some(prev)
+        } else {
+            None
+        };
+        let (mut pos, mut rot) = if time <= prev.time {
+            (prev.pos, prev.rot)
+        } else if next.time > prev.time && time < next.time {
+            if (prev.anim & HUMAN_REC_ANIM_NO_BLEND) != 0 {
+                (prev.pos, prev.rot)
+            } else {
+                let f = ((i64::from(time) - i64::from(prev.time)) as f32
+                    / (i64::from(next.time) - i64::from(prev.time)) as f32)
+                    .clamp(0.0, 1.0);
+                let p = vec3_add(vec3_scale(prev.pos, 1.0 - f), vec3_scale(next.pos, f));
+                let r = quat_slerp(prev.rot, next.rot, f);
+                (p, r)
+            }
+        } else {
+            (next.pos, next.rot)
+        };
+        if anim >= HUMAN_REC_ANIM_CUTSCENE {
+            let cutscene_idx = (anim - HUMAN_REC_ANIM_CUTSCENE) as usize;
+            if let Some(a) = backend.cutscene_get_anim_by_index(cutscene_idx) {
+                self.runtime.tck_on = (flags & HUMAN_REC_ANIM_TCK) != 0
+                    && a.tck.as_ref().is_some_and(|t| t.length > 0);
+                let raw_t = time.wrapping_sub(anim_time);
+                let t = if (flags & HUMAN_REC_ANIM_LOOP) != 0 && a.end_time > 0 {
+                    i64::from(raw_t).rem_euclid(i64::from(a.end_time)) as i32
+                } else {
+                    raw_t
+                };
+                backend.model_stop_animation(1);
+                backend.model_set_animation(a.anim_set_id, 0, 1.0, 0);
+                backend.model_set_anim_time(0, t);
+                if self.runtime.tck_on {
+                    if let Some(tck) = a.tck {
+                        self.runtime.tck_time = t as u32;
+                        let (offset, maybe_dir) = tck.sample(self.runtime.tck_time, false);
+                        let m = mat4_set_rot(rot);
+                        pos = vec3_add(pos, mat4_mul_dir(offset, &m));
+                        if let Some(dir) = maybe_dir {
+                            rot = quat_set_dir(mat4_mul_dir(dir, &m), 0.0);
+                        }
+                    }
+                }
+            }
+            backend.model_tick(0);
+            backend.model_update();
+        }
+        backend.frame_set_pos_rot_update(pos, rot);
+        if self.base_frame.is_some() {
+            if let Some(base_pos) = backend.base_frame_world_pos() {
+                backend.scene_set_frame_sector_pos(base_pos);
+            }
+        } else {
+            let wp = backend.frame_world_pos();
+            backend.scene_set_frame_sector_pos([wp[0], wp[1] + 0.5, wp[2]]);
+        }
+        let kind = ((prev.anim >> HUMAN_REC_LINK_KIND_SHIFT) & HUMAN_REC_LINK_KIND_MASK) as i32;
+        if kind != 0 {
+            let id = (prev.anim >> HUMAN_REC_LINK_ID_SHIFT) & HUMAN_REC_LINK_ID_MASK;
+            if id == HUMAN_REC_LINK_NONE {
+                backend.set_cutscene_link(None, kind);
+            } else if let Some(act) = backend.resolve_cutscene_link_actor((id + 0x100) as i32) {
+                backend.set_cutscene_link(Some(act), kind);
+            }
+        }
+        match prev.anim >> HUMAN_REC_POSE_SHIFT {
+            HUMAN_POSEF_NULL_ROTATE => {
+                self.pose_null_rotate();
+                return true;
+            }
+            x if x == (HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW)
+                || x == (HUMAN_POSEF_FORCE_RECORD | HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) =>
+            {
+                if let Some(p) = posed {
+                    backend.pose_set_pose_aimed(p.pose_pos);
+                }
+            }
+            HUMAN_POSEF_NEW => {
+                if let Some(p) = posed {
+                    backend.pose_set_pose_normal(p.pose_pos);
+                }
+                return true;
+            }
+            _ => {}
+        }
+        true
     }
-    /// GAME 0x56cc70 (RVA 0x16cc70, VA 0x56cc70) C_human::GetRecordRot
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:668): the body walks the record blocks up to
-    /// `time` and interpolates the recorded rotation. The record store owner
-    /// does not exist here, so no rotation is produced and no owner is filed;
-    /// the stub exists only to pin the address while that owner stays
-    /// DEFERRED. The native `S_quat` answer is preserved as `[f32; 4]` in
-    /// the return type.
-    pub fn get_record_rot_unsupported(_time_ms: u32) -> Result<[f32; 4], HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: GET_RECORD_ROT_ENTRY,
-        })
+
+    /// GAME 0x56c7c0 (RVA 0x16c7c0) `C_human::GetRecordPos` (`C_human.cpp:569-670`):
+    /// evaluates the recorded position at `time`, blending between neighboring
+    /// keys and adding any active cutscene `.tck` offset rotated by the record's
+    /// orientation (returning `[0.0; 3]` when no records exist).
+    pub fn get_record_pos(
+        &mut self,
+        time: i32,
+        anim_lookup: &dyn Fn(usize) -> Option<HumanCutsceneAnim>,
+    ) -> HumanVec3 {
+        if self.runtime.cutscene_records.records.is_empty() {
+            return [0.0; 3];
+        }
+        let last_key_time = self.runtime.cutscene_records.last_key_time;
+        let first = self.runtime.cutscene_records.records[0];
+        let mut anim = (first.anim & HUMAN_REC_ANIM) as i32;
+        let mut flags = first.anim & HUMAN_REC_ANIM_FLAGS;
+        let mut anim_time = first.time;
+        let mut prev_idx = 0usize;
+        for (idx, rec) in self.runtime.cutscene_records.records.iter().enumerate() {
+            if rec.time > last_key_time {
+                break;
+            }
+            if rec.time <= time {
+                prev_idx = idx;
+                let rec_anim = (rec.anim & HUMAN_REC_ANIM) as i32;
+                if rec_anim != anim {
+                    anim = rec_anim;
+                    anim_time = rec.time;
+                }
+                let rec_flags = rec.anim & HUMAN_REC_ANIM_FLAGS;
+                if rec_flags != flags {
+                    flags = rec_flags;
+                }
+            }
+            if rec.time >= last_key_time {
+                break;
+            }
+        }
+        let prev = self.runtime.cutscene_records.records[prev_idx];
+        let next = if prev.time < last_key_time {
+            self.runtime
+                .cutscene_records
+                .records
+                .get(prev_idx + 1)
+                .copied()
+                .unwrap_or(prev)
+        } else {
+            prev
+        };
+        let timed = prev.rec_type == HUMAN_REC_TYPE_TIMED || prev.rec_type == HUMAN_REC_TYPE_POSED;
+        let mut blended = false;
+        let (mut pos, mut rot) = if time <= prev.time {
+            (prev.pos, prev.rot)
+        } else if next.time > prev.time && time < next.time {
+            let f = ((i64::from(time) - i64::from(prev.time)) as f32
+                / (i64::from(next.time) - i64::from(prev.time)) as f32)
+                .clamp(0.0, 1.0);
+            blended = true;
+            let p = vec3_add(vec3_scale(prev.pos, 1.0 - f), vec3_scale(next.pos, f));
+            let r = quat_slerp(prev.rot, next.rot, f);
+            (p, r)
+        } else {
+            (next.pos, next.rot)
+        };
+        if anim >= HUMAN_REC_ANIM_CUTSCENE {
+            if let Some(a) = anim_lookup((anim - HUMAN_REC_ANIM_CUTSCENE) as usize) {
+                let anim_start = if timed {
+                    (a.end_time as f32 * (prev.anim_pos & HUMAN_REC_ANIM_POS_MASK) as f32 * 0.01)
+                        as i32
+                } else {
+                    0
+                };
+                self.runtime.tck_on = (flags & HUMAN_REC_ANIM_TCK) != 0
+                    && a.tck.as_ref().is_some_and(|t| t.length > 0);
+                if self.runtime.tck_on {
+                    if let Some(tck) = a.tck {
+                        self.runtime.tck_time =
+                            anim_start.wrapping_sub(anim_time).wrapping_add(time) as u32;
+                        let (offset, _) = tck.sample(self.runtime.tck_time, true);
+                        if blended {
+                            pos = prev.pos;
+                            rot = prev.rot;
+                        }
+                        let m = mat4_set_rot(rot);
+                        pos = vec3_add(pos, mat4_mul_dir(offset, &m));
+                    }
+                }
+            }
+        }
+        pos
     }
-    /// GAME 0x56e3b0 (RVA 0x16e3b0, VA 0x56e3b0) ai_loc::Update EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1079): the
-    /// body steps the AI location. The AI owner does not exist here, so no
-    /// state is touched and no owner is filed; the stub exists only to pin
-    /// the address while that owner stays DEFERRED.
-    pub fn ai_loc_update_unsupported(&mut self) {}
-    /// GAME 0x56efd0 (RVA 0x16efd0, VA 0x56efd0) C_human::C_human EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1250): the
-    /// constructor body. Construction stays with the actor owner; the stub
-    /// exists only to pin the address while that owner stays DEFERRED.
-    pub fn ctor_unsupported(&mut self) {}
-    /// GAME 0x56f350 (RVA 0x16f350, VA 0x56f350) C_human::Init EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1284): the
-    /// body inits the human on a frame. The frame owner does not exist here,
-    /// so no verdict is produced and no owner is filed; the stub exists only
-    /// to pin the address while that owner stays DEFERRED. The native `bool`
-    /// answer is preserved in the return type.
-    pub fn init_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported { entry: INIT_ENTRY })
+
+    /// GAME 0x56cc70 (RVA 0x16cc70) `C_human::GetRecordRot` (`C_human.cpp:676-785`):
+    /// evaluates the recorded rotation at `time`, slerping between neighboring
+    /// keys and applying any active cutscene `.tck` direction (returning
+    /// `[0.0; 4]` when no records exist).
+    pub fn get_record_rot(
+        &mut self,
+        time: i32,
+        anim_lookup: &dyn Fn(usize) -> Option<HumanCutsceneAnim>,
+    ) -> HumanQuat {
+        if self.runtime.cutscene_records.records.is_empty() {
+            return [0.0; 4];
+        }
+        let last_key_time = self.runtime.cutscene_records.last_key_time;
+        let first = self.runtime.cutscene_records.records[0];
+        let mut anim = (first.anim & HUMAN_REC_ANIM) as i32;
+        let mut flags = first.anim & HUMAN_REC_ANIM_FLAGS;
+        let mut anim_time = first.time;
+        let mut prev_idx = 0usize;
+        for (idx, rec) in self.runtime.cutscene_records.records.iter().enumerate() {
+            if rec.time > last_key_time {
+                break;
+            }
+            if rec.time <= time {
+                prev_idx = idx;
+                let rec_anim = (rec.anim & HUMAN_REC_ANIM) as i32;
+                if rec_anim != anim {
+                    anim = rec_anim;
+                    anim_time = rec.time;
+                }
+                let rec_flags = rec.anim & HUMAN_REC_ANIM_FLAGS;
+                if rec_flags != flags {
+                    flags = rec_flags;
+                }
+            }
+            if rec.time >= last_key_time {
+                break;
+            }
+        }
+        let prev = self.runtime.cutscene_records.records[prev_idx];
+        let next = if prev.time < last_key_time {
+            self.runtime
+                .cutscene_records
+                .records
+                .get(prev_idx + 1)
+                .copied()
+                .unwrap_or(prev)
+        } else {
+            prev
+        };
+        let timed = prev.rec_type == HUMAN_REC_TYPE_TIMED || prev.rec_type == HUMAN_REC_TYPE_POSED;
+        let mut blended = false;
+        let mut rot = if time <= prev.time {
+            prev.rot
+        } else if next.time > prev.time && time < next.time {
+            let f = ((i64::from(time) - i64::from(prev.time)) as f32
+                / (i64::from(next.time) - i64::from(prev.time)) as f32)
+                .clamp(0.0, 1.0);
+            blended = true;
+            quat_slerp(prev.rot, next.rot, f)
+        } else {
+            next.rot
+        };
+        if anim >= HUMAN_REC_ANIM_CUTSCENE {
+            if let Some(a) = anim_lookup((anim - HUMAN_REC_ANIM_CUTSCENE) as usize) {
+                let anim_start = if timed {
+                    (a.end_time as f32 * (prev.anim_pos & HUMAN_REC_ANIM_POS_MASK) as f32 * 0.01)
+                        as i32
+                } else {
+                    0
+                };
+                self.runtime.tck_on = (flags & HUMAN_REC_ANIM_TCK) != 0
+                    && a.tck.as_ref().is_some_and(|t| t.length > 0);
+                if self.runtime.tck_on {
+                    if let Some(tck) = a.tck {
+                        self.runtime.tck_time =
+                            anim_start.wrapping_sub(anim_time).wrapping_add(time) as u32;
+                        let (_offset, maybe_dir) = tck.sample(self.runtime.tck_time, true);
+                        if blended {
+                            rot = prev.rot;
+                        }
+                        let m = mat4_set_rot(rot);
+                        if let Some(dir) = maybe_dir {
+                            rot = quat_set_dir(mat4_mul_dir(dir, &m), 0.0);
+                        }
+                    }
+                }
+            }
+        }
+        rot
     }
-    /// GAME 0x56f4e0 (RVA 0x16f4e0, VA 0x56f4e0) C_human::LoadData EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1377): the
-    /// body loads the human from a chunk. The chunk owner does not exist
-    /// here, so no verdict is produced and no owner is filed; the stub
-    /// exists only to pin the address while that owner stays DEFERRED. The
-    /// native `bool` answer is preserved in the return type.
-    pub fn load_data_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: LOAD_DATA_ENTRY,
-        })
+
+    /// GAME 0x56e3b0 (RVA 0x16e3b0) `ai_loc::Update` (`C_human.cpp:1103-1161`):
+    /// refreshes the human's walking-web node/connection (throttled to 2 m and
+    /// 5 s after the first update), collects matching AI segment specials, and
+    /// prunes specials older than 4 s.
+    pub fn ai_loc_update(&mut self, backend: &mut dyn HumanAiLocUpdateBackend) {
+        if self.car.is_some() {
+            return;
+        }
+        let Some(mut loc) = self.runtime.loc else {
+            return;
+        };
+        if backend.web_path_num_nodes() == 0 {
+            loc.flags = 0;
+            self.runtime.loc = Some(loc);
+            return;
+        }
+        let pos = backend.frame_world_pos();
+        let game_time = backend.game_time();
+        let d = vec3_sub(pos, loc.pos);
+        if (loc.flags & AILOC_UPDATED) != 0 {
+            if vec3_square(d) < 4.0 {
+                return;
+            }
+            if game_time < loc.time.wrapping_add(5000) {
+                return;
+            }
+        }
+        let (node, found) = backend.wayfind_get_position(pos, 3);
+        loc.node = node;
+        loc.flags = 0;
+        loc.pos = pos;
+        loc.time = game_time;
+        if (found & 1) != 0 {
+            let num_conns = backend.node_num_conns(node);
+            let mut matched_conn = false;
+            for conn_idx in 0..num_conns {
+                if backend.is_in_connection(node, conn_idx, pos) {
+                    loc.conn = conn_idx as u32;
+                    loc.other_node = backend.node_conn_other(node, conn_idx);
+                    loc.flags |= AILOC_CONN | AILOC_UPDATED;
+                    matched_conn = true;
+                    break;
+                }
+            }
+            if !matched_conn {
+                loc.flags |= AILOC_NODE | AILOC_UPDATED;
+            }
+        } else {
+            loc.flags |= AILOC_UPDATED;
+        }
+        let num_segs = backend.num_segments();
+        for seg_idx in 0..num_segs {
+            if backend.segment_num_indexes(seg_idx) == 0 {
+                continue;
+            }
+            let in_seg = if (loc.flags & AILOC_CONN) != 0 {
+                backend.segment_exist_index(seg_idx, loc.node)
+                    || backend.segment_exist_index(seg_idx, loc.other_node)
+            } else {
+                backend.segment_exist_index(seg_idx, loc.node)
+            };
+            if !in_seg {
+                continue;
+            }
+            let num_specials = backend.segment_num_specials(seg_idx);
+            for spec_idx in 0..num_specials {
+                let (seg_type, special) = backend.segment_get_special(seg_idx, spec_idx);
+                if backend.segment_is_in_special(seg_idx, pos) {
+                    ai_loc_add_segment(&mut self.runtime.loc_segs, seg_type, special, game_time);
+                }
+            }
+        }
+        ai_loc_seg_list_update(&mut self.runtime.loc_segs, game_time);
+        self.runtime.loc = Some(loc);
     }
-    /// GAME 0x56fa20 (RVA 0x16fa20, VA 0x56fa20) C_human::SaveGameSave
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:1428): the body saves the human into a buffer.
-    /// The buffer owner does not exist here, so no verdict is produced and no
-    /// owner is filed; the stub exists only to pin the address while that
-    /// owner stays DEFERRED. The native `bool` answer is preserved in the
-    /// return type.
-    pub fn save_game_save_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: SAVE_GAME_SAVE_ENTRY,
-        })
+
+    /// GAME 0x56efd0 (RVA 0x16efd0) `C_human::C_human` (`C_human.cpp:1274-1295`):
+    /// initializes actor type/subtype (`ACTOR_HUMAN`/`ACTORSUB_HUMAN`), default
+    /// voice (`HUMAN_VOICE_DEFAULT = 12`), and all 16 default `max_properties`.
+    pub fn ctor(&mut self) {
+        self.runtime.actor_type = ACTOR_HUMAN;
+        self.runtime.actor_subtype = ACTORSUB_HUMAN;
+        self.voice_index = HUMAN_VOICE_DEFAULT;
+        self.properties = HumanProperties::constructor();
     }
-    /// GAME 0x56fd30 (RVA 0x16fd30, VA 0x56fd30) C_human::SaveGameLoad
-    /// EXPLICIT UNSUPPORTED STUB (mafia-re 113b5b6
-    /// game/actors/C_human.cpp:1494): the body loads the human from a buffer.
-    /// The buffer owner does not exist here, so no verdict is produced and no
-    /// owner is filed; the stub exists only to pin the address while that
-    /// owner stays DEFERRED. The native `bool` answer is preserved in the
-    /// return type.
-    pub fn save_game_load_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: SAVE_GAME_LOAD_ENTRY,
-        })
+
+    /// GAME 0x56f350 (RVA 0x16f350) `C_human::Init` (`C_human.cpp:1308-1323`):
+    /// requires a model frame when present, delegates to `C_actor::Init`,
+    /// clears `human_type`, locates and disables `targetE`/`targetN`, and caches
+    /// `base_frame`.
+    pub fn init(
+        &mut self,
+        frame_is_present: bool,
+        frame_is_model: bool,
+        backend: &mut dyn HumanInitBackend,
+    ) -> bool {
+        if frame_is_present && !frame_is_model {
+            return false;
+        }
+        if !backend.actor_init() {
+            return false;
+        }
+        self.human_type_mask = 0;
+        self.target_e = backend.find_child_target("targetE");
+        self.target_n = backend.find_child_target("targetN");
+        if let Some(te) = self.target_e {
+            backend.set_frame_on(te, false);
+        }
+        if let Some(tn) = self.target_n {
+            backend.set_frame_on(tn, false);
+        }
+        self.base_frame = backend.find_child_frame("base");
+        true
     }
-    /// GAME 0x570740 (RVA 0x170740, VA 0x570740) C_human::AI EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:1730): the
-    /// body ticks the human AI. The AI owner does not exist here, so no state
-    /// is touched and no owner is filed; the stub exists only to pin the
-    /// address while that owner stays DEFERRED.
-    pub fn ai_unsupported(&mut self, _time_ms: u32) {}
-    /// GAME 0x572b80 (RVA 0x172b80, VA 0x572b80) C_human::Update EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2338): the
-    /// body ticks the human simulation. The simulation owners do not exist
-    /// here, so no state is touched and no owner is filed; the stub exists
-    /// only to pin the address while those owners stay DEFERRED.
-    pub fn update_unsupported(&mut self, _time_ms: u32) {}
-    /// GAME 0x573e50 (RVA 0x173e50, VA 0x573e50) C_human::PersonAnim EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:2743): the
-    /// body picks a person animation. The animation owner does not exist here,
-    /// so no state is touched and no owner is filed; the stub exists only to
-    /// pin the address while that owner stays DEFERRED.
-    pub fn person_anim_unsupported(&mut self, _f: f32, _b1: bool, _b2: bool) {}
-    /// GAME 0x5762a0 (RVA 0x1762a0, VA 0x5762a0) C_human::Hit EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:3729): the
-    /// body applies a hit to the human. The collision/actor owners do not
-    /// exist here, so no verdict is produced and no owner is filed; the stub
-    /// exists only to pin the address while those owners stay DEFERRED. The
-    /// native `bool` answer is preserved in the return type.
-    pub fn hit_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported { entry: HIT_ENTRY })
+
+    /// GAME 0x56f4e0 (RVA 0x16f4e0) `C_human::LoadData` (`C_human.cpp:1400-1436`):
+    /// bounds-checked reader for mission character data versions 1 through 6
+    /// (`HUMAN_DATA_VERSION`), converting legacy 16-float and 15-float records
+    /// via `read_old_char_struct` / `read_old_char_struct_ver4`.
+    pub fn load_data(&mut self, bytes: &[u8]) -> bool {
+        let mut reader = ActorDataReader::new(bytes);
+        let mut ver_buf = [0u8; 1];
+        if !reader.read_bounded(&mut ver_buf) {
+            return false;
+        }
+        let read_u32 = |r: &mut ActorDataReader<'_>| -> Option<u32> {
+            let mut b = [0u8; 4];
+            if r.read_bounded(&mut b) {
+                Some(u32::from_le_bytes(b))
+            } else {
+                None
+            }
+        };
+        let read_f32_16 = |r: &mut ActorDataReader<'_>| -> Option<[f32; 16]> {
+            let mut b = [0u8; 64];
+            if !r.read_bounded(&mut b) {
+                return None;
+            }
+            Some(std::array::from_fn(|i| {
+                f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+            }))
+        };
+        let read_f32_15 = |r: &mut ActorDataReader<'_>| -> Option<[f32; 15]> {
+            let mut b = [0u8; 60];
+            if !r.read_bounded(&mut b) {
+                return None;
+            }
+            Some(std::array::from_fn(|i| {
+                f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+            }))
+        };
+        let floats_to_props = |vals: [f32; 16]| -> HumanProperties {
+            let mut raw = [0u8; 64];
+            for (i, v) in vals.iter().enumerate() {
+                raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            HumanProperties::from_record(raw)
+        };
+        match ver_buf[0] {
+            1 => {
+                if read_u32(&mut reader).is_none() || read_u32(&mut reader).is_none() {
+                    return false;
+                }
+                let Some(old) = read_f32_16(&mut reader) else {
+                    return false;
+                };
+                self.properties = floats_to_props(read_old_char_struct(&old));
+                true
+            }
+            2 => {
+                let Some(old) = read_f32_16(&mut reader) else {
+                    return false;
+                };
+                self.properties = floats_to_props(read_old_char_struct(&old));
+                true
+            }
+            3 => {
+                let Some(ht) = read_u32(&mut reader) else {
+                    return false;
+                };
+                let Some(old) = read_f32_16(&mut reader) else {
+                    return false;
+                };
+                self.human_type_mask = ht;
+                self.properties = floats_to_props(read_old_char_struct(&old));
+                true
+            }
+            4 => {
+                let Some(ht) = read_u32(&mut reader) else {
+                    return false;
+                };
+                let Some(old) = read_f32_15(&mut reader) else {
+                    return false;
+                };
+                self.human_type_mask = ht;
+                self.properties = floats_to_props(read_old_char_struct_ver4(&old));
+                true
+            }
+            5 => {
+                let Some(ht) = read_u32(&mut reader) else {
+                    return false;
+                };
+                let mut raw = [0u8; 64];
+                if !reader.read_bounded(&mut raw) {
+                    return false;
+                }
+                self.human_type_mask = ht;
+                self.properties = HumanProperties::from_record(raw);
+                true
+            }
+            HUMAN_DATA_VERSION => {
+                let Some(ht) = read_u32(&mut reader) else {
+                    return false;
+                };
+                let Some(vt) = read_u32(&mut reader) else {
+                    return false;
+                };
+                let mut raw = [0u8; 64];
+                if !reader.read_bounded(&mut raw) {
+                    return false;
+                }
+                self.human_type_mask = ht;
+                self.voice_index = vt;
+                self.properties = HumanProperties::from_record(raw);
+                true
+            }
+            _ => true,
+        }
     }
-    /// GAME 0x578290 (RVA 0x178290, VA 0x578290) C_human::HitInCar EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:4358): the
-    /// body applies a hit to the human in a car. The collision/actor owners
-    /// do not exist here, so no verdict is produced and no owner is filed;
-    /// the stub exists only to pin the address while those owners stay
-    /// DEFERRED. The native `bool` answer is preserved in the return type.
-    pub fn hit_in_car_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: HIT_IN_CAR_ENTRY,
-        })
+
+    /// GAME 0x56fa20 (RVA 0x16fa20) `C_human::SaveGameSave`
+    /// (`C_human.cpp:1451-1511`): writes `C_actor` state, the packed `0x17e`-byte
+    /// `S_human_savegame` record (`HUMAN_SAVEGAME_VERSION = 6`), `car` and
+    /// `using_car` references, and inventory data into `out`.
+    pub fn save_game_save(
+        &self,
+        out: &mut Vec<u8>,
+        backend: &mut dyn HumanSaveGameSaveBackend,
+    ) -> bool {
+        if !backend.actor_save_game_save(out) {
+            return false;
+        }
+        if out.try_reserve(HUMAN_SAVEGAME_STRUCT_SIZE).is_err() {
+            return false;
+        }
+        let start_len = out.len();
+        let push_vec3 = |buf: &mut Vec<u8>, v: [f32; 3]| {
+            buf.extend_from_slice(&v[0].to_le_bytes());
+            buf.extend_from_slice(&v[1].to_le_bytes());
+            buf.extend_from_slice(&v[2].to_le_bytes());
+        };
+        out.push(HUMAN_SAVEGAME_VERSION);
+        push_vec3(out, self.runtime.pos);
+        push_vec3(out, self.dir);
+        out.extend_from_slice(&self.anim_id.to_le_bytes());
+        out.extend_from_slice(&self.runtime.anim_set.to_le_bytes());
+        out.extend_from_slice(&self.seat.to_le_bytes());
+        out.push(u8::from(self.crouching));
+        out.push(u8::from(self.aimed));
+        out.push(u8::from(self.runtime.anim_left));
+        out.push(u8::from(self.fire_held));
+        push_vec3(out, self.runtime.throw_dir);
+        out.extend_from_slice(&self.runtime.throw_time.to_le_bytes());
+        out.push(u8::from(self.runtime.throw_swung));
+        out.extend_from_slice(&(self.runtime.strike_time as i32).to_le_bytes());
+        out.extend_from_slice(&self.strike_index.to_le_bytes());
+        out.push(u8::from(self.guarding));
+        out.push(u8::from(self.sniper_mode));
+        out.extend_from_slice(&self.tilt.to_le_bytes());
+        out.push(u8::from(self.runtime.pose_moving));
+        push_vec3(out, self.runtime.pose_back1_dir);
+        push_vec3(out, self.runtime.pose_back2_dir);
+        push_vec3(out, self.runtime.pose_neck_dir);
+        out.extend_from_slice(&(self.action_state as u16).to_le_bytes());
+        out.extend_from_slice(&(self.vehicle_action as u16).to_le_bytes());
+        out.extend_from_slice(&self.runtime.fall.to_le_bytes());
+        push_vec3(out, self.velocity);
+        out.extend_from_slice(&self.turn_speed.to_le_bytes());
+        push_vec3(out, self.runtime.last_velocity);
+        out.extend_from_slice(&self.runtime.velocity_ramp.to_le_bytes());
+        push_vec3(out, self.runtime.ground_normal);
+        out.extend_from_slice(&self.runtime.action_time.to_le_bytes());
+        out.extend_from_slice(&self.runtime.dead_time.to_le_bytes());
+        out.extend_from_slice(&self.agony_anim.to_le_bytes());
+        out.extend_from_slice(&self.agony_count.to_le_bytes());
+        out.extend_from_slice(&(self.runtime.last_fire_time as i32).to_le_bytes());
+        out.extend_from_slice(&(self.runtime.track_test as i32).to_le_bytes());
+        push_vec3(out, self.runtime.track_test_pos);
+        out.extend_from_slice(&self.wagon.to_le_bytes());
+        out.extend_from_slice(&self.runtime.idle_time.to_le_bytes());
+        out.extend_from_slice(&self.runtime.breath_time.to_le_bytes());
+        out.extend_from_slice(&[0u8; 0x14]);
+        out.extend_from_slice(self.current_properties.record());
+        out.extend_from_slice(self.properties.record());
+        out.extend_from_slice(&i32::from(self.runtime.ground_material).to_le_bytes());
+        out.extend_from_slice(&self.wingman.to_le_bytes());
+        out.extend_from_slice(&self.wingman_name.to_le_bytes());
+        out.extend_from_slice(&self.runtime.bleed_count.to_le_bytes());
+        out.extend_from_slice(&self.runtime.bleed_time.to_le_bytes());
+        out.extend_from_slice(&self.track_steps_max.to_le_bytes());
+        out.extend_from_slice(&self.track_steps.to_le_bytes());
+        out.push(self.track_texture);
+        debug_assert_eq!(out.len() - start_len, HUMAN_SAVEGAME_STRUCT_SIZE);
+        backend.save_actor_ref(out, self.car);
+        backend.save_actor_ref(out, self.using_car);
+        backend.save_inventory(out, &self.inventory);
+        true
     }
-    /// GAME 0x5784a0 (RVA 0x1784a0, VA 0x5784a0) C_human::Collision EXPLICIT
-    /// UNSUPPORTED STUB (mafia-re 113b5b6 game/actors/C_human.cpp:4413): the
-    /// body runs human collision. The collision/actor owners do not exist
-    /// here, so no verdict is produced and no owner is filed; the stub exists
-    /// only to pin the address while those owners stay DEFERRED. The native
-    /// `bool` answer is preserved in the return type.
-    pub fn collision_unsupported(&mut self) -> Result<bool, HumanSmallProbeError> {
-        Err(HumanSmallProbeError::Unsupported {
-            entry: COLLISION_ENTRY,
-        })
+
+    /// GAME 0x56fd30 (RVA 0x16fd30) `C_human::SaveGameLoad`
+    /// (`C_human.cpp:1517-1690`): detaches prior vehicle camera/frame state,
+    /// bounds-checks and deserializes the `0x17e`-byte `S_human_savegame`
+    /// payload, restores cars/railway/inventory/wingman HUD/death/collisions
+    /// and notifies stolen cars.
+    pub fn save_game_load(
+        &mut self,
+        data: &[u8],
+        cursor: &mut usize,
+        backend: &mut dyn HumanSaveGameLoadBackend,
+    ) -> bool {
+        if !backend.actor_save_game_load(data, cursor) {
+            return false;
+        }
+        if let Some(prev_car) = self.car {
+            if backend.is_player() {
+                match backend.actor_type(prev_car) {
+                    ACTOR_CAR => {
+                        if self.aimed {
+                            backend.do_aimed(false);
+                            backend.set_car_free_look(false);
+                            backend.camera_enable_free_look(false, false);
+                        }
+                        backend.camera_leze_do_toyoty(false);
+                        backend.camera_set_car_none();
+                    }
+                    ACTOR_RAILWAY => {
+                        backend.camera_link(None);
+                    }
+                    _ => {}
+                }
+            }
+            backend.frame_link_to_primary_sector(0);
+        }
+        let Some(end) = cursor.checked_add(HUMAN_SAVEGAME_STRUCT_SIZE) else {
+            return false;
+        };
+        let Some(rec) = data.get(*cursor..end) else {
+            return false;
+        };
+        if rec[0] != HUMAN_SAVEGAME_VERSION {
+            return false;
+        }
+        *cursor = end;
+        let rd_i16 = |off: usize| i16::from_le_bytes([rec[off], rec[off + 1]]);
+        let rd_u16 = |off: usize| u16::from_le_bytes([rec[off], rec[off + 1]]);
+        let rd_i32 =
+            |off: usize| i32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]]);
+        let rd_u32 =
+            |off: usize| u32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]]);
+        let rd_f32 = |off: usize| f32::from_bits(rd_u32(off));
+        let rd_vec3 = |off: usize| [rd_f32(off), rd_f32(off + 4), rd_f32(off + 8)];
+
+        let loaded_car = backend.load_actor_ref(data, cursor);
+        let loaded_using_car = backend.load_actor_ref(data, cursor);
+        self.car = loaded_car;
+        self.using_car = loaded_using_car;
+
+        let saved_pos = rd_vec3(0x01);
+        let saved_dir = rd_vec3(0x0d);
+        self.runtime.pos = saved_pos;
+        self.dir = saved_dir;
+        self.next_anim_id = rd_i32(0x19);
+        self.anim_id = 0;
+        self.runtime.anim_set = rd_i32(0x1d);
+        self.seat = rd_i32(0x21);
+        self.crouching = rec[0x25] != 0;
+        self.aimed = rec[0x26] != 0;
+        self.runtime.anim_left = rec[0x27] != 0;
+        self.fire_held = rec[0x28] != 0;
+        self.runtime.throw_dir = rd_vec3(0x29);
+        self.runtime.throw_time = rd_i32(0x35);
+        self.runtime.throw_swung = rec[0x39] != 0;
+        self.runtime.strike_time = rd_i32(0x3a) as u32;
+        self.strike_index = rd_i32(0x3e);
+        self.guarding = rec[0x42] != 0;
+        self.sniper_mode = rec[0x43] != 0;
+        self.tilt = rd_f32(0x44);
+        self.runtime.tilt = self.tilt;
+        self.runtime.pose_moving = rec[0x48] != 0;
+        self.runtime.pose_back1_dir = rd_vec3(0x49);
+        self.runtime.pose_back2_dir = rd_vec3(0x55);
+        self.runtime.pose_neck_dir = rd_vec3(0x61);
+        self.action_state = i32::from(rd_u16(0x6d));
+        self.vehicle_action = i32::from(rd_u16(0x6f));
+        self.runtime.fall = rd_f32(0x71);
+        self.velocity = rd_vec3(0x75);
+        self.turn_speed = rd_f32(0x81);
+        self.runtime.last_velocity = rd_vec3(0x85);
+        self.runtime.velocity_ramp = rd_f32(0x91);
+        self.runtime.ground_normal = rd_vec3(0x95);
+        self.runtime.action_time = rd_i32(0xa1);
+        self.runtime.dead_time = rd_i32(0xa5);
+        self.agony_anim = rd_i32(0xa9);
+        self.agony_count = rd_i32(0xad);
+        self.runtime.last_fire_time = rd_i32(0xb1) as u32;
+        self.runtime.track_test = rd_i32(0xb5) as u32;
+        self.runtime.track_test_pos = rd_vec3(0xb9);
+        self.wagon = rd_i32(0xc5);
+        self.runtime.idle_time = rd_i32(0xc9);
+        self.runtime.breath_time = rd_i32(0xcd);
+        let mut cur_props = [0u8; 64];
+        cur_props.copy_from_slice(&rec[0xe5..0x125]);
+        self.current_properties = HumanProperties::from_record(cur_props);
+        let mut max_props = [0u8; 64];
+        max_props.copy_from_slice(&rec[0x125..0x165]);
+        self.properties = HumanProperties::from_record(max_props);
+        self.runtime.ground_material = rd_i32(0x165) as u8;
+        self.wingman = rd_i32(0x169);
+        self.wingman_name = rd_u32(0x16d);
+        self.runtime.bleed_count = rd_i32(0x171);
+        self.runtime.bleed_time = rd_i32(0x175);
+        self.track_steps_max = rd_i16(0x179);
+        self.track_steps = rd_i16(0x17b);
+        self.track_texture = rec[0x17d];
+        self.runtime.move_coll = 0;
+
+        backend.frame_set_pos_dir_update(saved_pos, saved_dir);
+        backend.person_anim(0.0, true, false);
+        if let Some(c) = self.car {
+            match backend.actor_type(c) {
+                ACTOR_CAR => {
+                    backend.intern_use_car(c, self.seat);
+                    backend
+                        .set_indicator_flag(INDF_SPEED_LIMITER, backend.car_speed_limit(c) < 800.0);
+                }
+                ACTOR_RAILWAY => {
+                    self.using_car = Some(c);
+                    backend.intern_use_railway(true);
+                    self.runtime.pos = saved_pos;
+                    self.dir = saved_dir;
+                    backend.frame_set_pos_dir_update(saved_pos, saved_dir);
+                }
+                _ => {
+                    self.car = None;
+                }
+            }
+        }
+        if let Some(c) = self.using_car {
+            if backend.actor_type(c) == ACTOR_CAR {
+                if self.vehicle_action == HUMAN_VEHICLE_CAR_IN {
+                    self.car = Some(c);
+                    self.using_car = None;
+                    backend.car_lock_vehicle(c, false);
+                    backend.car_open_door(c, self.seat, 0.0, true);
+                    backend.intern_use_car(c, self.seat);
+                    backend
+                        .set_indicator_flag(INDF_SPEED_LIMITER, backend.car_speed_limit(c) < 800.0);
+                } else {
+                    self.vehicle_action = 0;
+                    self.using_car = None;
+                    self.car = None;
+                    let rot_mat = backend.car_rot_matrix(c);
+                    let mut side = mat4_mul_dir([1.0, 0.0, 0.0], &rot_mat);
+                    if backend.car_is_seat_left(c, self.seat) {
+                        side = [-side[0], -side[1], -side[2]];
+                    }
+                    self.runtime.pos = vec3_add(self.runtime.pos, side);
+                    backend.frame_set_pos_update(self.runtime.pos);
+                }
+            }
+        }
+        backend.load_inventory(data, cursor, &mut self.inventory);
+        backend.change_weapon_model();
+        if self.wingman > -1 {
+            backend.player_set_wingman_name(self.wingman, self.wingman_name);
+            let wingman_flag = match self.wingman {
+                0 => INDF_WINGMAN1,
+                1 => INDF_WINGMAN2,
+                2 => INDF_WINGMAN3,
+                3 => INDF_WINGMAN4,
+                _ => 0,
+            };
+            if wingman_flag != 0 {
+                backend.set_indicator_flag(wingman_flag, true);
+            }
+            let max_e = self.properties.float_component(HUMAN_PROPERTY_ENERGY);
+            let cur_e = self
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY);
+            let mut lives = if max_e > 0.0 && max_e.is_finite() {
+                (cur_e / max_e * 100.0) as i32
+            } else {
+                0
+            };
+            if self.alive && lives < 1 {
+                lives = 1;
+            }
+            backend.player_set_wingman_lives(self.wingman, lives);
+        }
+        if self.car.is_none()
+            && self
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY)
+                < 0.01
+        {
+            backend.intern_force_death();
+        }
+        if self.runtime.act_state == ACTSTATE_ACTIVE && !self.colls_active {
+            self.colls_active = true;
+            self.runtime.colls_active = true;
+            backend.activate_colls(HUMAN_COLLS_ALL);
+        } else if self.runtime.act_state != ACTSTATE_ACTIVE && self.colls_active {
+            self.colls_active = false;
+            self.runtime.colls_active = false;
+            backend.deactivate_colls(false);
+        }
+        if let Some(c) = self.car {
+            if backend.actor_type(c) == ACTOR_CAR {
+                backend.car_is_stolen(c);
+            }
+        }
+        if let Some(c) = self.using_car {
+            if backend.actor_type(c) == ACTOR_CAR {
+                backend.car_is_stolen(c);
+            }
+        }
+        true
+    }
+    /// GAME 0x570740 (RVA 0x170740) `C_human::AI` (`C_human.cpp:1753-2086`):
+    /// processes deferred car actions, aborted car stealing, 5-second rolling
+    /// hit-ratio stats, fire-action table stepping (reloads, cartridges,
+    /// shell-by-shell continuation), and active melee strike sweeps against
+    /// dynamic actors and level materials.
+    pub fn ai(&mut self, time_ms: u32, backend: &mut dyn HumanAiBackend) {
+        if self.runtime.freeze_time > 0 {
+            return;
+        }
+        if self.runtime.next_car_action > HUMAN_CAR_ACTION_DUE - 1 {
+            self.runtime.car_action_time =
+                self.runtime.car_action_time.wrapping_sub(time_ms as i32);
+            if self.runtime.car_action_time != 0 {
+                match self.runtime.next_car_action {
+                    x if x == HUMAN_CAR_ACTION_DUE + HUMAN_CAR_ACTION_CLIMB_OVER => {
+                        backend.do_climb_in_car_lr();
+                    }
+                    x if x == HUMAN_CAR_ACTION_DUE + HUMAN_CAR_ACTION_GET_OUT => {
+                        if let Some(car) = self.car {
+                            if backend.actor_is_car(car) && self.seat > -1 {
+                                backend.use_actor_out(car);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.runtime.next_car_action = 0;
+            }
+        }
+        if !self.loading_shells
+            && backend.anim_machine_ext_id() == EXT_ID_SHOTGUN_RELOAD
+            && backend
+                .fire_step_info(self.fire_action, self.fire_step)
+                .action
+                == FIRE_ACTION_END
+        {
+            backend.anim_machine_del_extended_anim(4.0);
+        }
+        if self.runtime.stealing_car.is_some() && self.action_state != HUMAN_ACTION_STEAL {
+            backend.clear_indicator_flags(INDF_THIEF);
+            self.runtime.stealing_car = None;
+            self.runtime.action_time = -1;
+            if let Some(wm) = self.runtime.weapon_model {
+                backend.set_weapon_model_on(wm, true);
+            }
+            if let Some(wm2) = self.runtime.weapon_model2 {
+                backend.set_weapon_model_on(wm2, true);
+            }
+            backend.stop_3d_sound(self.runtime.steal_sound, false, 0.001);
+            backend.shvestky_car_steal(false, false);
+            backend.camera_enable_free_look(false, false);
+        }
+        if self.runtime.ratio_time >= 0 {
+            self.runtime.hit_ratio = if self.runtime.shots != 0.0 && self.runtime.shots.is_finite()
+            {
+                self.runtime.hits / self.runtime.shots
+            } else {
+                0.0
+            };
+            self.runtime.ratio_time = self.runtime.ratio_time.wrapping_sub(time_ms as i32);
+            if self.runtime.ratio_time < 0 {
+                self.runtime.ratio_time = 5000;
+                self.runtime.shots = self.runtime.shots - self.runtime.prev_shots + 1.0;
+                self.runtime.prev_shots = self.runtime.shots;
+                self.runtime.hits = self.runtime.hits - self.runtime.prev_hits + 1.0;
+                self.runtime.prev_hits = self.runtime.hits;
+            }
+        }
+
+        // Fire-action step progression (bounded against degenerate zero-duration tables).
+        let mut step_info = backend.fire_step_info(self.fire_action, self.fire_step);
+        if step_info.action != FIRE_ACTION_END {
+            self.fire_time = self.fire_time.wrapping_add(time_ms as i32);
+            for _ in 0..64 {
+                step_info = backend.fire_step_info(self.fire_action, self.fire_step);
+                if self.fire_time < step_info.time_ms {
+                    break;
+                }
+                self.fire_time = self.fire_time.wrapping_sub(step_info.time_ms);
+                self.fire_step = self.fire_step.wrapping_add(1);
+                step_info = backend.fire_step_info(self.fire_action, self.fire_step);
+                let (loaded, spare) = self.inventory.get_ammo();
+                if step_info.action == FIRE_ACTION_RELOAD
+                    && (loaded != 0 || spare == 0)
+                    && !self.reload_forced
+                {
+                    self.fire_step = self.fire_step.wrapping_add(1);
+                    step_info = backend.fire_step_info(self.fire_action, self.fire_step);
+                }
+                if step_info.action == FIRE_ACTION_END {
+                    if self.inventory.right_hand().item_id() != 0 {
+                        self.inventory.right_hand_mut().set_clip_out(0);
+                    }
+                    break;
+                }
+                match step_info.action {
+                    FIRE_ACTION_RELOAD => {
+                        self.reloading = true;
+                        if let Some(rs) = self.runtime.reload_sound {
+                            backend.sound_set_on(rs, true);
+                        }
+                        let seated_in_car = match self.car {
+                            Some(c) => backend.actor_is_car(c) && self.seat != HUMAN_SEAT_NONE,
+                            None => false,
+                        };
+                        if !seated_in_car {
+                            self.aimed = false;
+                            self.runtime.idle_time = backend.rnd(5000).wrapping_add(5000) as i32;
+                            self.runtime.breath_time = -1;
+                            let gun = backend.right_hand_gun_anim();
+                            let anim_name = if self.crouching {
+                                format!("gun0{gun} drep Reload.i3d")
+                            } else {
+                                format!("gun0{gun} stoj Reload.i3d")
+                            };
+                            if gun != GUN_ANIM_SHOTGUN
+                                || backend.anim_machine_ext_id() != EXT_ID_SHOTGUN_RELOAD
+                            {
+                                backend
+                                    .play_reload_extended_anim(&anim_name, gun == GUN_ANIM_SHOTGUN);
+                            }
+                        }
+                    }
+                    FIRE_ACTION_CARTRIDGE => {
+                        if let Some(cf) = self.runtime.cartridge_frame {
+                            if !self.reload_forced {
+                                let close_range = backend.right_hand_is_close_range();
+                                backend.new_cartridge(cf, self.dir, close_range, false);
+                            }
+                        }
+                    }
+                    FIRE_ACTION_RESTART => {
+                        self.fire_time = time_ms as i32;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if self.reloading
+            && backend
+                .fire_step_info(self.fire_action, self.fire_step)
+                .action
+                == FIRE_ACTION_END
+        {
+            self.reloading = false;
+            self.reload_forced = false;
+            self.reload_effects = false;
+            let right_id = self.inventory.right_hand().item_id();
+            let inf_ammo = (backend.game_cheats() & GAMEF_INFINITE_AMMO) != 0;
+            let saved_spare = self.inventory.right_hand().ammo_spare();
+            if i32::from(right_id) == GAMEITEM_SHOTGUN {
+                backend.inventory_nabij_jeden(&mut self.inventory);
+            } else {
+                backend.inventory_nabij(&mut self.inventory);
+            }
+            if inf_ammo && right_id != 0 {
+                let loaded_now = self.inventory.right_hand().ammo_loaded();
+                self.inventory
+                    .right_hand_mut()
+                    .set_ammo(loaded_now, saved_spare);
+            }
+            if backend.is_player() {
+                let (loaded, spare) = self.inventory.get_ammo();
+                backend.player_set_ammo(loaded, spare);
+            }
+        }
+
+        if self.loading_shells {
+            if !self.aimed {
+                self.aimed = true;
+            }
+            if backend
+                .fire_step_info(self.fire_action, self.fire_step)
+                .action
+                == FIRE_ACTION_END
+            {
+                if i32::from(self.inventory.right_hand().item_id()) == GAMEITEM_SHOTGUN
+                    && backend.inventory_muze_nabit_jeden(&self.inventory)
+                {
+                    backend.do_reload();
+                } else {
+                    self.loading_shells = false;
+                    backend.anim_machine_del_extended_anim(4.0);
+                }
+            }
+        }
+
+        if !self.runtime.striking {
+            return;
+        }
+        backend.set_next_coll_owners();
+        let mut sound: i32 = -1;
+        let frame_count = self.runtime.num_strike_frames.min(4);
+        let right_id = self.inventory.right_hand().item_id();
+        let strength = self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_STRENGTH);
+        for i in 0..frame_count {
+            let cur = backend.strike_frame_world_pos(i);
+            let prev = self.runtime.strike_pos[i];
+            let d = vec3_sub(cur, prev);
+            let mut hit = false;
+            if let Some(coll) = backend.test_line_v_inner_dyn(prev, d) {
+                hit = true;
+                if coll.is_dynamic {
+                    if let Some(act) = coll.owner {
+                        match coll.owner_type {
+                            ACTOR_CAR => {
+                                if backend.is_player() {
+                                    backend.player_set_car_damage(act);
+                                }
+                                sound = SOUND_STRIKE_CAR;
+                            }
+                            ACTOR_DROP_OUT | ACTOR_CRASH_OBJ | ACTOR_PUBLIC_PHYSICS
+                            | ACTOR_BOX_NEW => {
+                                if coll.owner_material > -1 {
+                                    sound = backend.material_shot_sound(coll.owner_material);
+                                }
+                            }
+                            ACTOR_PLAYER | ACTOR_DON_OCAS | ACTOR_ENTITY => {
+                                sound = match right_id {
+                                    0 | GAMEITEM_KNUCKLEDUSTER => SOUND_STRIKE_PUNCH,
+                                    GAMEITEM_KNIFE | GAMEITEM_CROWBAR | GAMEITEM_BOTTLE
+                                    | GAMEITEM_SWORD => SOUND_STRIKE_KNIFE,
+                                    _ => SOUND_STRIKE_BAT,
+                                };
+                            }
+                            _ => {}
+                        }
+                        let mut damage = match right_id {
+                            0 => 4.0f32,
+                            GAMEITEM_KNUCKLEDUSTER => 7.0,
+                            GAMEITEM_KNIFE => 6.0,
+                            GAMEITEM_BASEBALL_BAT => 10.0,
+                            GAMEITEM_SWORD => 50.0,
+                            _ => 5.0,
+                        };
+                        if coll.owner_type == ACTOR_PLAYER || coll.owner_type == ACTOR_ENTITY {
+                            if Self::can_hit_filter_human_type(
+                                self.human_type_mask,
+                                coll.owner_human_type,
+                                coll.owner_angry_focus,
+                            ) && backend.test_shot_collision(act, prev, d)
+                            {
+                                damage *= strength;
+                                if self.strike_index == -1 {
+                                    damage *= 2.0;
+                                    if right_id == GAMEITEM_BASEBALL_BAT
+                                        || right_id == GAMEITEM_KNIFE
+                                    {
+                                        let my_dir = backend.world_dir();
+                                        let angle = vec3_angle_to(my_dir, coll.owner_world_dir);
+                                        let to_target =
+                                            vec3_sub(coll.owner_world_pos, backend.world_pos());
+                                        let angle_to = vec3_angle_to(my_dir, to_target);
+                                        let pi = std::f32::consts::PI;
+                                        if angle.is_finite()
+                                            && angle_to.is_finite()
+                                            && angle < pi * 0.4
+                                            && angle_to < pi * 0.3
+                                        {
+                                            damage = coll.owner_energy + 1.0;
+                                            if right_id == GAMEITEM_BASEBALL_BAT {
+                                                sound = SOUND_STRIKE_BACK;
+                                            }
+                                        }
+                                    }
+                                }
+                                if backend.particles_option() >= OPTION_MEDIUM {
+                                    backend.create_particle(
+                                        SHOTPARTICLE_BODY,
+                                        coll.hit_pos,
+                                        coll.normal,
+                                    );
+                                }
+                                let part = backend.rnd(2).wrapping_add(HIT_PART_BODY);
+                                backend.hit_actor(
+                                    act,
+                                    HIT_STROKE,
+                                    d,
+                                    coll.hit_pos,
+                                    coll.normal,
+                                    damage,
+                                    part,
+                                    None,
+                                );
+                                if backend.shvestky_active() {
+                                    backend.shvestky_human_boxing();
+                                }
+                                self.runtime.striking = false;
+                                break;
+                            }
+                            sound = -1;
+                            hit = false;
+                        } else {
+                            if backend.shvestky_active() && coll.owner_type == ACTOR_DON_OCAS {
+                                backend.shvestky_human_boxing();
+                            }
+                            backend.hit_actor(
+                                act,
+                                HIT_STROKE,
+                                d,
+                                coll.hit_pos,
+                                coll.normal,
+                                damage * strength,
+                                0,
+                                coll.frame,
+                            );
+                            self.runtime.striking = false;
+                            break;
+                        }
+                    }
+                } else {
+                    if coll.material == MAT_CRASH {
+                        if self.weapon_kind == WEAPON_KIND_BAT {
+                            let crash_dir = vec3_scale(vec3_normalize(d), 2.0);
+                            let f = match right_id {
+                                0 => 4.0f32,
+                                GAMEITEM_KNUCKLEDUSTER => 7.0,
+                                GAMEITEM_KNIFE => 6.0,
+                                GAMEITEM_BASEBALL_BAT => 10.0,
+                                _ => 5.0,
+                            };
+                            let mut power = f * strength;
+                            if self.strike_index == -1 {
+                                power *= 2.0;
+                            }
+                            backend.create_crash_model(coll.frame, prev, crash_dir, power);
+                        }
+                    } else if coll.material == MAT_GLASS {
+                        if self.weapon_kind != WEAPON_KIND_KNIFE {
+                            let glass_dir = vec3_scale(vec3_normalize(d), 0.3);
+                            backend.break_glass(coll.frame, glass_dir, "lustr1.wav", true);
+                        }
+                    } else {
+                        let slot = match right_id {
+                            0 | GAMEITEM_KNUCKLEDUSTER => 2,
+                            GAMEITEM_KNIFE | GAMEITEM_CROWBAR | GAMEITEM_BOTTLE
+                            | GAMEITEM_SWORD => 1,
+                            _ => 0,
+                        };
+                        sound = backend.material_strike_sound(coll.material, slot);
+                    }
+                    if coll.material == MAT_MASLOVKA {
+                        hit = false;
+                    }
+                    self.runtime.striking = false;
+                }
+            }
+            if hit {
+                backend.generate_debris(prev, 5, 0.02, 0.5, 2.0);
+            }
+            self.runtime.strike_pos[i] = cur;
+        }
+        backend.clear_next_coll_owner();
+        if sound > -1 {
+            backend.play_shoot_sound(sound, self.runtime.pos);
+        }
+    }
+
+    /// GAME 0x572b80 (RVA 0x172b80) `C_human::Update` (`C_human.cpp:2363-2709`):
+    /// advances one human simulation tick — freeze/strike timers, cutscene fast
+    /// path, carried dead body tick, blob/loc logs, velocity ramp and turning,
+    /// movement, weapon/pump effects, animation completion and vehicle-action
+    /// transitions, car-seat stances, bleeding, look/pose interpolation, track
+    /// collision testing, firearm/melee-guard updates, frame/sector placement,
+    /// idle breaths, dynamic collisions, and death settling.
+    pub fn update(&mut self, time_ms: u32, backend: &mut dyn HumanUpdateBackend) {
+        if self.runtime.freeze_time > 0 {
+            self.runtime.freeze_time = self.runtime.freeze_time.wrapping_sub(time_ms as i32);
+            return;
+        }
+        if self.strike_anim_time >= 0 {
+            self.strike_anim_time = self.strike_anim_time.wrapping_sub(time_ms as i32);
+        }
+        if (self.runtime.act_flags & (ACTF_CUTSCENE_PLAYED | ACTF_CUTSCENE_PLAY)) != 0 {
+            backend.call_ai(time_ms);
+            if self.base_frame.is_some() {
+                if let Some(bp) = backend.base_frame_world_pos() {
+                    backend.scene_set_frame_sector_pos(bp);
+                }
+            }
+            if self.weapon_kind > WEAPON_KIND_FISTS
+                && self.weapon_kind <= WEAPON_KIND_SMG
+                && self.fire_held
+            {
+                backend.call_shooting();
+            }
+            return;
+        }
+        if self.runtime.dead_body_human != 0 {
+            backend.dead_body_extern_ai_update(self.runtime.dead_body_human, time_ms);
+            if !self.carrying_dead_body() {
+                self.runtime.dead_body_time =
+                    self.runtime.dead_body_time.wrapping_sub(time_ms as i32);
+                if self.runtime.dead_body_time <= 0 {
+                    self.runtime.dead_body_human = 0;
+                }
+            }
+        }
+        let owner_id = self.runtime.loc.map_or(1, |l| l.actor.max(1));
+        blob_log_push(
+            &mut self.runtime.blob_log,
+            owner_id,
+            backend.frame_world_pos(),
+            backend.frame_world_dir(),
+            backend.game_time(),
+            self.crouching,
+            self.fire_held,
+            self.anim_id,
+        );
+        backend.ai_loc_update();
+
+        // Walk velocity ramp up/down.
+        if self.action_state != HUMAN_ACTION_JUMP {
+            if self.car.is_none() && self.using_car.is_none() {
+                if vec3_square(self.velocity) < 1e-16 {
+                    if self.runtime.velocity_ramp > 0.0 {
+                        self.runtime.velocity_ramp -= time_ms as f32 * 0.004;
+                        if self.runtime.velocity_ramp < 0.0 {
+                            self.runtime.velocity_ramp = 0.0;
+                        }
+                        self.action_state = HUMAN_ACTION_WALK;
+                    }
+                } else {
+                    self.runtime.last_velocity = self.velocity;
+                    if self.runtime.velocity_ramp < 1.0 {
+                        self.runtime.velocity_ramp += time_ms as f32 * 0.004;
+                        if self.runtime.velocity_ramp > 1.0 {
+                            self.runtime.velocity_ramp = 1.0;
+                        }
+                        self.velocity = vec3_scale(self.velocity, self.runtime.velocity_ramp);
+                    }
+                }
+            } else {
+                let car_is_car = self.car.is_some_and(|c| backend.actor_is_car(c))
+                    || self.using_car.is_some_and(|c| backend.actor_is_car(c));
+                if car_is_car && self.seat != HUMAN_SEAT_NONE {
+                    self.runtime.velocity_ramp = 0.0;
+                    self.velocity = [0.0; 3];
+                }
+            }
+        }
+
+        // Turning around Y.
+        if self.turn_speed.abs() > MATH_MRG_ZERO {
+            let angle = time_ms as f32 * self.turn_speed * 0.001;
+            self.dir = rotate_dir_y(self.dir, angle);
+        }
+        backend.call_movement(time_ms);
+        if self.runtime.effect_step != 0 {
+            backend.call_tick_weapon_effect(time_ms);
+        }
+        if self.runtime.pump_time > 0 {
+            self.runtime.pump_time = self.runtime.pump_time.wrapping_sub(time_ms as i32);
+            if self.runtime.pump_time <= 0 {
+                let _ = backend.play_extended_anim("gun08 stoj Pump.i3d", 1.0, 4.0, true);
+            }
+        }
+        if (self.runtime.act_flags & ACTF_CUTSCENE_PLAYED) == 0 {
+            backend.call_person_anim(0.0, true, false);
+        }
+
+        // Animation completion.
+        if backend.anim_machine_is_active() {
+            if (backend.anim_machine_tick(time_ms) & ANIMTICK_END) != 0 {
+                let step_idx = (self.anim_step.clamp(0, 4)) as usize;
+                if self.anim_steps[step_idx].step_type == HUMAN_STEP_END {
+                    if self.runtime.dead {
+                        self.action_state = HUMAN_ACTION_DEAD;
+                        self.next_anim_id = 0;
+                        self.anim_id = 0;
+                    } else {
+                        if self.anim_id != ANIM_NA_BEDNU_06M
+                            && self.next_anim_id != ANIM_NA_BEDNU_1M
+                        {
+                            self.test_ground = true;
+                        }
+                        if self.vehicle_action == 0 {
+                            if backend.shvestky_active()
+                                && self.anim_id >= ANIM_VYHOZ_MAN_FRONT_L
+                                && self.anim_id <= ANIM_VYHOZ_MRT_BACK_R
+                            {
+                                backend.shvestky_car_steal(false, false);
+                            }
+                            if self.alive {
+                                self.action_state = HUMAN_ACTION_STAND;
+                                self.anim_id = 0;
+                                self.next_anim_id = ANIM_BREATH01A;
+                                backend.call_person_anim(0.0, true, false);
+                            }
+                        } else {
+                            match self.vehicle_action {
+                                HUMAN_VEHICLE_CAR_IN => backend.call_intern_use_car(true),
+                                HUMAN_VEHICLE_CAR_OUT | HUMAN_VEHICLE_CAR_THROWN_OUT => {
+                                    backend.call_intern_use_car(false);
+                                }
+                                HUMAN_VEHICLE_RAILWAY_IN => {
+                                    backend.call_intern_use_railway(true);
+                                }
+                                HUMAN_VEHICLE_RAILWAY_OUT => {
+                                    backend.call_intern_use_railway(false);
+                                }
+                                HUMAN_VEHICLE_SEAT_CHANGE => {
+                                    if let Some(c) = self.car {
+                                        self.next_anim_id = if self.seat == 0 {
+                                            if backend.car_is_formula(c) {
+                                                ANIM_FORMULE_STATIV
+                                            } else {
+                                                ANIM_AUTO_RIDIC_STATIV
+                                            }
+                                        } else {
+                                            ANIM_AUTO_SPOL_STATIV
+                                        };
+                                        backend.call_person_anim(0.0, true, false);
+                                        self.runtime.car_stance_time = 250;
+                                        self.runtime.car_stance = HUMAN_CARSTANCE_SEATED;
+                                        self.runtime.no_fuel_car = 0;
+                                        self.dir = [0.0, 0.0, 1.0];
+                                        self.runtime.pos = backend.car_seat_pos(c, self.seat);
+                                        backend
+                                            .frame_set_pos_dir_update(self.runtime.pos, self.dir);
+                                        self.action_state = HUMAN_ACTION_CAR;
+                                        backend.car_seat_change_apply(
+                                            c,
+                                            self.seat,
+                                            self.speed_limiter,
+                                        );
+                                        if self.runtime.next_car_action > 0 {
+                                            self.runtime.car_action_time = 250;
+                                            self.runtime.next_car_action = self
+                                                .runtime
+                                                .next_car_action
+                                                .wrapping_add(HUMAN_CAR_ACTION_DUE);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.vehicle_action = 0;
+                            self.using_car = None;
+                        }
+                    }
+                } else {
+                    self.action_state = HUMAN_ACTION_STEPS;
+                }
+            }
+        } else if self.action_state == HUMAN_ACTION_TRACK {
+            self.action_state = HUMAN_ACTION_STAND;
+        }
+
+        let seated_in_car = match self.car {
+            Some(c) => backend.actor_is_car(c) && self.seat != HUMAN_SEAT_NONE,
+            None => false,
+        };
+        if (self.runtime.act_flags & ACTF_CUTSCENE) == 0 {
+            if !seated_in_car
+                || backend.anim_machine_is_active()
+                || self.runtime.car_stance_time >= 0
+            {
+                backend.frame_tick(time_ms);
+            }
+            if seated_in_car && self.is_ready(backend.anim_machine_is_blocking()) {
+                if let Some(c) = self.car {
+                    self.runtime.car_stance_time =
+                        self.runtime.car_stance_time.wrapping_sub(time_ms as i32);
+                    if self.runtime.car_stance_time < 0
+                        && (self.runtime.car_stance == HUMAN_CARSTANCE_AIMED
+                            || self.runtime.car_stance == HUMAN_CARSTANCE_SEATED)
+                    {
+                        if self.runtime.car_stance == HUMAN_CARSTANCE_AIMED {
+                            let mut id = ANIM_AUTO_FIRE01_L;
+                            if !backend.car_is_seat_left(c, self.seat) {
+                                id += 3;
+                            }
+                            if self.weapon_kind != WEAPON_KIND_PISTOL {
+                                id += 6;
+                            }
+                            if self.seat == 0 {
+                                id = ANIM_AUTO_FIRE03_L;
+                            }
+                            self.next_anim_id = id;
+                        } else {
+                            self.next_anim_id = if self.seat == 0 {
+                                if backend.car_is_formula(c) {
+                                    ANIM_FORMULE_STATIV
+                                } else {
+                                    ANIM_AUTO_RIDIC_STATIV
+                                }
+                            } else {
+                                ANIM_AUTO_SPOL_STATIV
+                            };
+                            if let Some(wm) = self.runtime.weapon_model {
+                                backend.set_weapon_model_on(wm, false);
+                            }
+                        }
+                        backend.call_person_anim(0.0, true, false);
+                        self.runtime.car_aim = 0.5;
+                        let (_, length) = backend.anim_machine_active_anim_time();
+                        self.runtime.car_anim_index = backend.anim_machine_anim_index();
+                        self.runtime.car_anim_length = length as i32;
+                        backend.frame_tick(0);
+                    }
+                }
+            }
+        }
+
+        if seated_in_car {
+            if self.action_state == HUMAN_ACTION_TRACK {
+                self.dir[1] = 0.0;
+                self.dir = vec3_normalize(self.dir);
+                backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            }
+            return;
+        }
+
+        if self.runtime.bleed_count != 0 {
+            self.runtime.bleed_time = self.runtime.bleed_time.wrapping_sub(time_ms as i32);
+            if self.runtime.bleed_time <= 0 {
+                self.runtime.bleed_count = self.runtime.bleed_count.wrapping_sub(1);
+                self.runtime.bleed_time = backend.rnd(2000).wrapping_add(500) as i32;
+                let wp = backend.frame_world_pos();
+                if backend.game_effects_option() >= OPTION_HIGH as u32 {
+                    backend.add_blood(
+                        [wp[0], wp[1] + 0.5, wp[2]],
+                        [0.0, -1.0, 0.01],
+                        0.5,
+                        0,
+                        false,
+                    );
+                }
+            }
+        }
+        if let Some(lf) = self.look_frame {
+            let lp = backend.look_frame_world_pos(lf);
+            backend.call_pose_set_pose_normal([lp[0], lp[1] + 1.7, lp[2]]);
+        }
+        if self.runtime.pose_moving {
+            backend.call_pose_interpolate(time_ms);
+        }
+
+        if self.runtime.track_test != 0 {
+            if self.runtime.track_test == 1 {
+                let d = vec3_sub(self.runtime.pos, self.runtime.track_test_pos);
+                let (hit, to) =
+                    backend.test_move_coll(self.runtime.track_test_pos, d, self.car.is_some());
+                if hit {
+                    let expected = vec3_add(self.runtime.track_test_pos, d);
+                    let off = [to[0] - expected[0], 0.0, to[2] - expected[2]];
+                    backend.anim_machine_add_track_offset(off);
+                }
+                self.runtime.pos = to;
+                self.runtime.track_test_pos = to;
+            }
+            let (track, prev_track, _) = backend.anim_machine_tracks();
+            if track == -1 && prev_track == -1 {
+                self.runtime.track_test = 0;
+                self.runtime.fall = 0.01;
+            }
+        }
+
+        match self.weapon_kind {
+            WEAPON_KIND_PISTOL | WEAPON_KIND_RIFLE | WEAPON_KIND_SMG => {
+                if self.fire_held {
+                    backend.call_shooting();
+                }
+            }
+            WEAPON_KIND_FISTS | WEAPON_KIND_KNUCKLEDUSTER | WEAPON_KIND_KNIFE | WEAPON_KIND_BAT
+                if !seated_in_car
+                    && self.aimed
+                    && !backend.anim_machine_is_ext_on()
+                    && self.action_state != HUMAN_ACTION_WAIT
+                    && !self.fire_held =>
+            {
+                let guard_anim = match self.weapon_kind {
+                    WEAPON_KIND_FISTS | WEAPON_KIND_KNUCKLEDUSTER => "boj HPT box kryt.i3d",
+                    WEAPON_KIND_KNIFE => "boj HPT nuz kryt.i3d",
+                    WEAPON_KIND_BAT => "boj HPT basb kryt.i3d",
+                    _ => "",
+                };
+                if !guard_anim.is_empty() && backend.play_extended_anim(guard_anim, 0.8, 4.0, false)
+                {
+                    self.guarding = true;
+                }
+            }
+            _ => {}
+        }
+
+        let in_agony_anim = self.anim_id >= ANIM_SMRT_STOJ_BRICHO_T_PAD
+            && self.anim_id <= ANIM_SMRT_DREP_ZADA_T_END;
+        if !self.runtime.death_pos_set {
+            self.dir[1] = 0.0;
+            self.dir = vec3_normalize(self.dir);
+            backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+        } else if in_agony_anim {
+            let (track, _, track_has_dir) = backend.anim_machine_tracks();
+            if track > -1 && track_has_dir {
+                backend.frame_set_pos_dir_update(self.runtime.pos, self.dir);
+            } else {
+                backend.frame_set_pos_update(self.runtime.pos);
+            }
+        }
+        if self.base_frame.is_some() {
+            if let Some(bp) = backend.base_frame_world_pos() {
+                backend.scene_set_frame_sector_pos(bp);
+            }
+        }
+
+        if self.alive {
+            if self.runtime.idle_time > 0 && self.look_frame.is_none() {
+                self.runtime.idle_time = self.runtime.idle_time.wrapping_sub(time_ms as i32);
+                if self.runtime.idle_time < 0 && self.idle_anims {
+                    self.next_anim_id = ANIM_BREATH01B + backend.rnd(3) as i32;
+                    backend.call_person_anim(0.0, true, false);
+                }
+            }
+            if self.runtime.breath_time >= 0 {
+                self.runtime.breath_time = self.runtime.breath_time.wrapping_sub(time_ms as i32);
+            }
+        }
+        backend.call_update_dyn_coll();
+
+        if self.runtime.dead {
+            if self.action_state != HUMAN_ACTION_TRACK && !in_agony_anim {
+                if self.runtime.death_pos_set {
+                    backend.call_process_death_pos(time_ms);
+                } else {
+                    backend.call_recompile_death_pos();
+                }
+            } else if in_agony_anim {
+                backend.call_process_death_pos(time_ms);
+            }
+        }
+    }
+
+    /// GAME 0x573e50 (RVA 0x173e50) `C_human::PersonAnim` (`C_human.cpp:2770-3055`):
+    /// resolves `next_anim_id` through weapon/crouch stance bits, `anim_set`
+    /// remaps (`CALM`/`2`/`PANIC`), replaced custom animations, and side `'?'`
+    /// substitution, starts the animation on the machine, and arms track
+    /// collision testing and jump/fall landing height.
+    pub fn person_anim(
+        &mut self,
+        mut start: f32,
+        stance: bool,
+        once: bool,
+        backend: &mut dyn HumanPersonAnimBackend,
+    ) {
+        let mut add: i32 = 0;
+        self.next_anim_id &= ANIM_BASE;
+        let walk = (ANIM_RUN1..=ANIM_BACKR1).contains(&self.next_anim_id);
+        if self.next_anim_id <= ANIM_SET_LAST && stance {
+            if self.crouching {
+                if self.weapon_kind == WEAPON_KIND_RIFLE || self.weapon_kind == WEAPON_KIND_SMG {
+                    add = ANIM_SET_CROUCH_RIFLE;
+                } else if self.weapon_kind == WEAPON_KIND_PISTOL && self.aimed {
+                    add = ANIM_SET_CROUCH_PISTOL;
+                } else {
+                    add = ANIM_SET_CROUCH;
+                }
+            } else if self.weapon_kind == WEAPON_KIND_RIFLE {
+                add = if self.aimed {
+                    ANIM_SET_RIFLE
+                } else {
+                    ANIM_SET_TWO_HANDED
+                };
+            } else if self.weapon_kind == WEAPON_KIND_SMG {
+                add = if self.aimed {
+                    ANIM_SET_SMG
+                } else {
+                    ANIM_SET_TWO_HANDED
+                };
+            } else if self.weapon_kind == WEAPON_KIND_PISTOL && self.aimed {
+                add = ANIM_SET_PISTOL;
+            }
+        }
+        let idle = self.next_anim_id == ANIM_BREATH01A;
+        let breath = (ANIM_BREATH01B..=ANIM_BREATH01D).contains(&self.next_anim_id);
+        if !self.carrying_dead_body() && !self.carrying_box() {
+            self.next_anim_id |= add;
+        }
+        if self.runtime.breath_time > -1
+            && self.anim_id > self.next_anim_id
+            && self.anim_id - self.next_anim_id < 4
+        {
+            self.next_anim_id = self.anim_id;
+        }
+        if self.runtime.anim_set != 0 {
+            let id = self.next_anim_id & ANIM_BASE;
+            match self.runtime.anim_set {
+                HUMAN_ANIMSET_CALM => {
+                    if add < ANIM_SET_CROUCH {
+                        let mut calm_add = add;
+                        if calm_add == ANIM_SET_PISTOL {
+                            calm_add = 0;
+                        } else if calm_add == ANIM_SET_TWO_HANDED {
+                            calm_add = ANIM_SET_SMG;
+                        }
+                        let mapped = match id {
+                            ANIM_BREATH01A => Some(ANIM_ENM_KLID_STAT_A),
+                            ANIM_BREATH01B => Some(ANIM_ENM_KLID_STAT_B),
+                            ANIM_BREATH01C | ANIM_BREATH01D => Some(ANIM_ENM_KLID_STAT_C),
+                            ANIM_WALK1 => Some(ANIM_ENM_KLID_WALK),
+                            ANIM_BACK1 => Some(ANIM_ENM_KLID_BACK),
+                            ANIM_LEFT1 => Some(ANIM_ENM_KLID_LEFT),
+                            ANIM_RIGHT1 => Some(ANIM_ENM_KLID_RIGHT),
+                            ANIM_STRAFL1 => Some(ANIM_ENM_KLID_STRAFL),
+                            ANIM_STRAFR1 => Some(ANIM_ENM_KLID_STRAFR),
+                            ANIM_WALKL1 => Some(ANIM_ENM_KLID_WALKL),
+                            ANIM_WALKR1 => Some(ANIM_ENM_KLID_WALKR),
+                            ANIM_BACKL1 => Some(ANIM_ENM_KLID_BACKL),
+                            ANIM_BACKR1 => Some(ANIM_ENM_KLID_BACKR),
+                            _ => None,
+                        };
+                        if let Some(m) = mapped {
+                            self.next_anim_id = calm_add | m;
+                        }
+                    }
+                }
+                HUMAN_ANIMSET_2 => {
+                    if add > 0 && add < ANIM_SET_TWO_HANDED {
+                        let mapped = match id {
+                            ANIM_BREATH01A => Some(ANIM_ENM_STREH_STAT_A),
+                            ANIM_BREATH01B => Some(ANIM_ENM_STREH_STAT_B),
+                            ANIM_BREATH01C | ANIM_BREATH01D => Some(ANIM_ENM_STREH_STAT_C),
+                            ANIM_WALK1 => Some(ANIM_ENM_STREH_WALK),
+                            ANIM_BACK1 => Some(ANIM_ENM_STREH_BACK),
+                            ANIM_LEFT1 => Some(ANIM_ENM_STREH_LEFT),
+                            ANIM_RIGHT1 => Some(ANIM_ENM_STREH_RIGHT),
+                            ANIM_STRAFL1 => Some(ANIM_ENM_STREH_STRAFL),
+                            ANIM_STRAFR1 => Some(ANIM_ENM_STREH_STRAFR),
+                            ANIM_WALKL1 => Some(ANIM_ENM_STREH_WALKL),
+                            ANIM_WALKR1 => Some(ANIM_ENM_STREH_WALKR),
+                            ANIM_BACKL1 => Some(ANIM_ENM_STREH_BACKL),
+                            ANIM_BACKR1 => Some(ANIM_ENM_STREH_BACKR),
+                            _ => None,
+                        };
+                        if let Some(m) = mapped {
+                            self.next_anim_id = add | m;
+                        }
+                    }
+                }
+                HUMAN_ANIMSET_PANIC => {
+                    let cur = self.anim_id & ANIM_BASE;
+                    match id {
+                        ANIM_BREATH01A | ANIM_BREATH01B | ANIM_BREATH01C | ANIM_BREATH01D => {
+                            if cur == ANIM_X_PANIKA_DREP_STATIV
+                                || cur == ANIM_X_PANIKA_NA4_STATIV
+                                || cur == ANIM_X_PANIKA_LEH_STATIV
+                            {
+                                self.next_anim_id = cur;
+                            } else if cur == ANIM_X_PANIKA_DREP_DOLU {
+                                self.next_anim_id = ANIM_X_PANIKA_DREP_STATIV;
+                            } else if cur == ANIM_X_PANIKA_NA4_DOLU {
+                                self.next_anim_id = ANIM_X_PANIKA_NA4_STATIV;
+                            } else if cur == ANIM_X_PANIKA_LEH_DOLU {
+                                self.next_anim_id = ANIM_X_PANIKA_LEH_STATIV;
+                            }
+                        }
+                        ANIM_BACK1 => {
+                            self.next_anim_id = ANIM_PANIKA_RUN02A;
+                        }
+                        ANIM_RUN1 => {
+                            self.next_anim_id = match cur {
+                                ANIM_PANIKA_RUN01A => cur,
+                                ANIM_PANIKA_RUN03A => cur,
+                                _ => (backend.rnd(2) as i32) * 2 + ANIM_PANIKA_RUN01A,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.next_anim_id == self.anim_id {
+            return;
+        }
+        if self.weapon_displaced {
+            backend.repair_weapon_position();
+        }
+        if backend.is_player() && self.anim_id == ANIM_AUTO_LEZENI_Z_VRAKU {
+            backend.camera_pop_mode_and_clear_car();
+        }
+        if self.runtime.lower_coll_off {
+            self.runtime.lower_coll_off = false;
+            backend.activate_colls(HUMAN_COLLS_LOWER);
+        }
+        if idle {
+            self.runtime.idle_time = backend.rnd(5000).wrapping_add(5000) as i32;
+        } else {
+            self.runtime.idle_time = -1;
+        }
+        if !breath {
+            self.runtime.breath_time = -1;
+        }
+        if walk {
+            if (self.runtime.human_flags & HUMANF_WALK_HALF) != 0 {
+                self.runtime.human_flags &= !HUMANF_WALK_HALF;
+                start = 0.5;
+            } else {
+                self.runtime.human_flags |= HUMANF_WALK_HALF;
+            }
+        }
+        self.anim_id = self.next_anim_id;
+        if self.runtime.dead_body_human != 0 {
+            backend.change_dead_anim();
+        }
+
+        let Some(mut name) = self
+            .runtime
+            .move_anims
+            .iter()
+            .rev()
+            .find(|slot| slot.id == self.anim_id)
+            .map(|slot| slot.name.clone())
+            .or_else(|| backend.lookup_anim_name(self.anim_id))
+        else {
+            return;
+        };
+        if let Some(q_idx) = name.find('?') {
+            let side = if self.runtime.anim_left { "L" } else { "R" };
+            name.replace_range(q_idx..q_idx + 1, side);
+        }
+        let (scale, anim_id_param) =
+            if self.next_anim_id == ANIM_NA_BEDNU_06M || self.next_anim_id == ANIM_NA_BEDNU_1M {
+                (
+                    Some([self.runtime.climb_reach, self.runtime.climb_scale, 1.0]),
+                    u32::MAX,
+                )
+            } else if self.next_anim_id == ANIM_AUTO_PRELEZ_L_TO_R
+                || self.next_anim_id == ANIM_AUTO_PRELEZ_R_TO_L
+            {
+                (Some([self.runtime.climb_scale, 1.0, 1.0]), u32::MAX)
+            } else {
+                (None, self.anim_id as u32)
+            };
+        let track = backend.anim_machine_set_anim(&name, once, start, scale, anim_id_param);
+        if track != -1 {
+            self.runtime.velocity_ramp = 0.0;
+            self.velocity = [0.0; 3];
+            self.action_state = HUMAN_ACTION_TRACK;
+            backend.anim_machine_del_extended_anim(4.0);
+            self.runtime.track_test = 0;
+            let base_id = self.anim_id & ANIM_BASE;
+            if !(ANIM_AUTO_RIDIC_STATIV..=ANIM_FORMULE_VYSTUP_R).contains(&base_id)
+                && base_id != ANIM_SALINA_NASTUP
+                && base_id != ANIM_SALINA_VYSTUP
+                && base_id != ANIM_NA_BEDNU_06M
+                && base_id != ANIM_NA_BEDNU_1M
+                && base_id != ANIM_AUTO_PRELEZ_L_TO_R
+                && base_id != ANIM_AUTO_PRELEZ_R_TO_L
+            {
+                self.runtime.track_test = 1;
+                self.runtime.track_test_pos = self.runtime.pos;
+            }
+            if (ANIM_UNKNOWN_5E..=ANIM_JUMPRX1).contains(&base_id)
+                || (ANIM_SMRT_PAD_DOZADU..=ANIM_SMRT_PAD_DOPREDU_C).contains(&base_id)
+                || (ANIM_JUMPL1..=ANIM_JUMPR3).contains(&base_id)
+            {
+                let tck_name = anim_name_to_tck(&name);
+                if let Some((end_raw, _)) = backend.get_placement_from_tck(&tck_name) {
+                    let negated = [-end_raw[0], -end_raw[1], -end_raw[2]];
+                    let frame_mat = backend.frame_world_matrix();
+                    let mut end = mat4_mul_point(negated, &frame_mat);
+                    let mut lift = 0.0f32;
+                    let d = vec3_sub(end, self.runtime.pos);
+                    let from = [
+                        self.runtime.pos[0],
+                        self.runtime.pos[1] + 0.2,
+                        self.runtime.pos[2],
+                    ];
+                    if let Some(hit) = backend.test_line_h(from, d, DYNCOLLF_UPPER, 0) {
+                        let hit_rel = vec3_sub(hit.pos, self.runtime.pos);
+                        let len = vec3_magnitude(d);
+                        let len_hit = vec3_magnitude(hit_rel);
+                        let angle = vec3_angle_to(hit.normal, [0.0, 1.0, 0.0]);
+                        if angle.is_finite() && angle < std::f32::consts::FRAC_PI_4 {
+                            let h = (angle.tan() * (len - len_hit)).min(4.0);
+                            if h.is_finite() {
+                                end[1] += h + 0.2;
+                                lift = h + 0.2;
+                            }
+                        }
+                    }
+                    let delta_y = ground_delta_y(end, backend);
+                    backend.anim_machine_set_land_height(delta_y + lift);
+                }
+            }
+        } else if self.action_state == HUMAN_ACTION_TRACK {
+            self.action_state = HUMAN_ACTION_STAND;
+        }
+        if breath {
+            let (_, length) = backend.anim_machine_active_anim_time();
+            self.runtime.breath_time = if length > 280 {
+                (length - 280) as i32
+            } else {
+                length as i32
+            };
+        }
+    }
+
+    /// GAME 0x5762a0 (RVA 0x1762a0) `C_human::Hit` (`C_human.cpp:3754-4087`
+    /// plus inline `HitLanding`, `HitAgony`, `HitStroke`, `HitGun`, `HitGunHPT`,
+    /// `HitFall` `C_human.cpp:4090-4386`): applies damage/effects for all 10
+    /// `HIT_*` kinds, handles invulnerability, agony termination, car-seat
+    /// delegation, pending vehicle actions, blood/FF/wingman updates, hit
+    /// throttling, and hit/death animation step selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(
+        &mut self,
+        hit_type: i32,
+        mut dir: [f32; 3],
+        pos: [f32; 3],
+        v3: [f32; 3],
+        mut damage: f32,
+        act: Option<ActorReferenceId>,
+        mut part: u32,
+        backend: &mut dyn HumanHitBackend,
+    ) -> bool {
+        if !damage.is_finite() {
+            return false;
+        }
+        if hit_type == HIT_SHOT {
+            if let Some(a) = act {
+                if backend.is_self(a) {
+                    return false;
+                }
+            }
+        }
+        if !backend.racing_damage_enabled() {
+            return false;
+        }
+        if (backend.game_cheats() & GAMEF_INVULNERABLE) != 0
+            && (backend.is_player() || self.human_type_mask == HUMAN_TYPE_FRIEND)
+        {
+            return false;
+        }
+        if (self.runtime.human_flags & HUMANF_EVENT_HIT_FROM_PLAYER) != 0 && backend.is_entity() {
+            if let Some(a) = act {
+                if backend.actor_is_player(a) {
+                    backend.entity_set_event_hit_from_player();
+                }
+            }
+        }
+        let cur_energy = self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_ENERGY);
+        if !self.alive || cur_energy < 0.01 {
+            if self.agony_anim > -1
+                && self.anim_id.wrapping_sub(self.agony_anim) != ANIM_SMRT_STOJ_BRICHO_T_PAD
+            {
+                backend.call_death();
+                self.anim_steps[0].anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_END;
+                self.anim_steps[1].step_type = HUMAN_STEP_END;
+                self.anim_steps[0].wait_ms = 0;
+                self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+                self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                self.anim_steps[0].stance = false;
+                self.action_state = HUMAN_ACTION_STEPS;
+                self.anim_step = 0;
+                backend.person_anim(0.0, true, false);
+                return true;
+            }
+            return false;
+        }
+        if backend.is_player() {
+            backend.clear_indicator_flags(INDF_THIEF | INDF_MAP);
+        }
+        self.runtime.killer = act;
+        if self.carrying_box() {
+            backend.do_fucking_box_drop();
+        }
+        if self.carrying_dead_body() {
+            backend.do_dead_body_drop();
+        }
+        self.runtime.throw_swung = false;
+        backend.anim_machine_del_extended_anim(4.0);
+        self.loading_shells = false;
+        self.fire_held = false;
+        self.aimed = false;
+        self.pose_null_rotate();
+        backend.reset_weapon_effects();
+        self.reload_effects = false;
+        if self.changing_weapon {
+            backend.change_weapon_model();
+        }
+        if self.action_state == HUMAN_ACTION_STEAL && backend.is_player() {
+            backend.clear_indicator_flags(INDF_THIEF);
+            self.runtime.stealing_car = None;
+            self.runtime.action_time = -1;
+            if let Some(wm) = self.runtime.weapon_model {
+                backend.set_weapon_model_on(wm, true);
+            }
+            if let Some(wm2) = self.runtime.weapon_model2 {
+                backend.set_weapon_model_on(wm2, true);
+            }
+            backend.stop_3d_sound(self.runtime.steal_sound, false, 0.001);
+            backend.shvestky_car_steal(false, false);
+            backend.camera_enable_free_look(false, false);
+        }
+        if let Some(c) = self.car {
+            if backend.actor_is_car(c) && self.seat != HUMAN_SEAT_NONE {
+                return self.hit_in_car(hit_type, dir, pos, v3, damage, act, part, backend);
+            }
+        }
+        match self.vehicle_action {
+            HUMAN_VEHICLE_CAR_IN => backend.call_intern_use_car(true),
+            HUMAN_VEHICLE_CAR_OUT | HUMAN_VEHICLE_CAR_THROWN_OUT => {
+                if backend.anim_machine_track() != -1 {
+                    let (anim_time, length) = backend.anim_machine_active_anim_time();
+                    if anim_time.saturating_add(240) < length {
+                        backend.anim_machine_tick(length - anim_time - 240);
+                        backend.frame_set_pos_dir_update(self.runtime.pos, dir);
+                    }
+                }
+                backend.call_intern_use_car(false);
+            }
+            HUMAN_VEHICLE_RAILWAY_IN => backend.call_intern_use_railway(true),
+            HUMAN_VEHICLE_RAILWAY_OUT => backend.call_intern_use_railway(false),
+            _ => {}
+        }
+        self.vehicle_action = 0;
+        self.using_car = None;
+
+        let sub_prop = |props: &mut HumanProperties, idx: usize, delta: f32| {
+            let v = props.float_component(idx) - delta;
+            props.set_component_bits(idx, v.to_bits());
+        };
+        let mut fall = false;
+        let mut heavy = false;
+        let mut stroke = false;
+        let mut agony = false;
+        let mut landing = false;
+        match hit_type {
+            HIT_AIRPLANE => {
+                self.current_properties
+                    .set_component_bits(HUMAN_PROPERTY_ENERGY, (-1.0f32).to_bits());
+                fall = true;
+                if backend.particles_option() >= OPTION_MEDIUM {
+                    backend.create_particle(HITPARTICLE_AIRPLANE, [0.0, 1.4, 0.0], dir, true);
+                }
+            }
+            HIT_SHOT => {
+                let full_damage = damage;
+                match part {
+                    HIT_PART_HAND_R => {
+                        damage *= 0.3;
+                        sub_prop(
+                            &mut self.current_properties,
+                            HUMAN_PROPERTY_ENERGY_HAND_R,
+                            damage,
+                        );
+                    }
+                    HIT_PART_HAND_L => {
+                        damage *= 0.3;
+                        sub_prop(
+                            &mut self.current_properties,
+                            HUMAN_PROPERTY_ENERGY_HAND_L,
+                            damage,
+                        );
+                    }
+                    HIT_PART_LEG_R => {
+                        damage *= 0.5;
+                        sub_prop(
+                            &mut self.current_properties,
+                            HUMAN_PROPERTY_ENERGY_LEG_R,
+                            damage,
+                        );
+                    }
+                    HIT_PART_LEG_L => {
+                        damage *= 0.5;
+                        sub_prop(
+                            &mut self.current_properties,
+                            HUMAN_PROPERTY_ENERGY_LEG_L,
+                            damage,
+                        );
+                    }
+                    HIT_PART_BODY => {}
+                    HIT_PART_HEAD => {
+                        damage *= 1.5;
+                    }
+                    _ => {}
+                }
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+                let close_range = act.is_some_and(|a| backend.attacker_weapon_close_range(a));
+                if close_range {
+                    if let Some(a) = act {
+                        let d = vec3_sub(backend.frame_world_pos(), backend.actor_world_pos(a));
+                        let dist2 = (d[0] * d[0] + d[1] * d[1]) + d[2] * d[2];
+                        if dist2 < 25.0 {
+                            part = HIT_PART_BODY;
+                            fall = true;
+                            if dist2 < 9.0 {
+                                self.current_properties
+                                    .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+                            }
+                        }
+                    }
+                } else if full_damage > 80.0 && part < HIT_PART_BODY {
+                    heavy = true;
+                }
+                if backend.is_player() {
+                    let sx = (backend.rnd_float() * 800.0) as i32;
+                    let sy = (backend.rnd_float() * 600.0) as i32;
+                    let sz = (backend.rnd_float() * 400.0) as i32 + 50;
+                    backend.add_blood_splash(sx, sy, sz);
+                }
+                if heavy {
+                    if self.crouching && part != HIT_PART_HEAD {
+                        fall = true;
+                    }
+                    if !self.crouching && part == HIT_PART_BODY {
+                        fall = true;
+                    }
+                }
+                let energy_now = self
+                    .current_properties
+                    .float_component(HUMAN_PROPERTY_ENERGY);
+                if !fall
+                    && energy_now < 0.01
+                    && part == HIT_PART_BODY
+                    && backend.rnd(5) == 0
+                    && !backend.is_player()
+                {
+                    agony = true;
+                }
+                let jitter = [
+                    backend.rnd_float() * 0.3,
+                    backend.rnd_float() * 0.3,
+                    backend.rnd_float() * 0.3,
+                ];
+                let blood_dir_n = vec3_normalize(vec3_add(dir, jitter));
+                let blood_pos = vec3_add(pos, vec3_scale(blood_dir_n, 0.3));
+                let blood_vel = vec3_scale(blood_dir_n, 3.0);
+                if backend.game_effects_option() >= OPTION_MEDIUM {
+                    backend.add_blood(blood_pos, blood_vel, 1.0, 0, false);
+                }
+                let max_e = self.properties.float_component(HUMAN_PROPERTY_ENERGY);
+                if self.runtime.bleed_count == 0
+                    && act.is_none()
+                    && backend.rnd(3) == 0
+                    && energy_now > 1.0
+                    && max_e > 0.0
+                    && (energy_now / max_e) < 0.3
+                {
+                    self.runtime.bleed_count = 10;
+                    self.runtime.bleed_time = 500;
+                }
+            }
+            HIT_STROKE => {
+                stroke = true;
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+            }
+            HIT_EXPLOSION => {
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+                if damage > 100.0 {
+                    fall = true;
+                } else if damage > 50.0 {
+                    heavy = true;
+                    part = backend.rnd(4).wrapping_add(HIT_PART_HAND_R);
+                } else {
+                    part = HIT_PART_BODY;
+                }
+            }
+            HIT_CAR => {
+                let len2 = vec3_square(dir);
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+                if len2 > 9.0 {
+                    let mut side = [dir[2], 0.0, -dir[0]];
+                    fall = true;
+                    if backend.rnd(2) == 0 {
+                        side[0] = -side[0];
+                        side[2] = -side[2];
+                    }
+                    dir = vec3_add(dir, side);
+                } else {
+                    part = HIT_PART_BODY;
+                }
+            }
+            HIT_FIRE => {
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+                sub_prop(
+                    &mut self.current_properties,
+                    HUMAN_PROPERTY_ENERGY_HAND_L,
+                    damage * 0.3,
+                );
+                sub_prop(
+                    &mut self.current_properties,
+                    HUMAN_PROPERTY_ENERGY_HAND_R,
+                    damage * 0.3,
+                );
+                sub_prop(
+                    &mut self.current_properties,
+                    HUMAN_PROPERTY_ENERGY_LEG_L,
+                    damage * 0.5,
+                );
+                sub_prop(
+                    &mut self.current_properties,
+                    HUMAN_PROPERTY_ENERGY_LEG_R,
+                    damage * 0.5,
+                );
+            }
+            HIT_DOG_BITE => {
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+                part = backend.rnd(2).wrapping_add(HIT_PART_LEG_R);
+                let jitter = [
+                    backend.rnd_float() * 0.3,
+                    backend.rnd_float() * 0.3,
+                    backend.rnd_float() * 0.3,
+                ];
+                let blood_dir_n = vec3_normalize(vec3_add(dir, jitter));
+                let wp = backend.frame_world_pos();
+                let blood_pos = [wp[0], wp[1] + 0.6, wp[2]];
+                let blood_vel = vec3_scale(blood_dir_n, 2.0);
+                if backend.game_effects_option() >= OPTION_MEDIUM {
+                    backend.add_blood(blood_pos, blood_vel, 1.0, 0, false);
+                }
+                if backend.particles_option() >= OPTION_MEDIUM {
+                    backend.create_particle(SHOTPARTICLE_BODY, blood_pos, blood_vel, false);
+                }
+            }
+            HIT_IN_CAR => {}
+            HIT_LANDING => {
+                landing = true;
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+            }
+            HIT_UNKNOWN_9 => {
+                sub_prop(&mut self.current_properties, HUMAN_PROPERTY_ENERGY, damage);
+            }
+            _ => {}
+        }
+
+        if let Some(a) = act {
+            if backend.actor_is_entity(a) {
+                backend.actor_cb_hit_info(a, hit_type, damage);
+            }
+            if backend.actor_is_entity(a) || backend.actor_is_player(a) {
+                backend.actor_inc_hits(a);
+            }
+        }
+
+        if self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_ENERGY)
+            < 0.01
+        {
+            backend.death_human_talk();
+            if backend.is_score_on() {
+                if let Some(a) = act {
+                    if backend.is_hit_by_player(a) {
+                        if self.human_type_mask == HUMAN_TYPE_POLICE {
+                            backend.add_score(0);
+                        } else if self.score_bonus {
+                            backend.add_score(500);
+                        }
+                    }
+                }
+            }
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+            self.alive = false;
+            if hit_type == HIT_SHOT {
+                self.killed_by_shot = true;
+            }
+            backend.inventory_truncate();
+            backend.do_weapon_drop();
+            backend.free_hand();
+        }
+        for limb in [
+            HUMAN_PROPERTY_ENERGY_HAND_L,
+            HUMAN_PROPERTY_ENERGY_HAND_R,
+            HUMAN_PROPERTY_ENERGY_LEG_L,
+            HUMAN_PROPERTY_ENERGY_LEG_R,
+        ] {
+            if self.current_properties.float_component(limb) < 0.0 {
+                self.current_properties
+                    .set_component_bits(limb, 0.0f32.to_bits());
+            }
+        }
+        if heavy && part > HIT_PART_LEG_L {
+            fall = true;
+        }
+        self.fire_held = false;
+
+        if backend.is_player() {
+            let raw_gain = damage * 0.033_333;
+            let gain = if raw_gain.is_finite() {
+                raw_gain.clamp(0.2, 1.0)
+            } else {
+                1.0
+            };
+            let look = backend.frame_world_dir();
+            let mut angle = angle_to_2d([dir[0], dir[2]], [-look[0], -look[2]]);
+            if !angle.is_finite() {
+                angle = 0.0;
+            } else if angle < 0.0 {
+                angle += std::f32::consts::PI * 2.0;
+            }
+            backend.ff_hit(gain, angle);
+        }
+        if self.wingman > -1 {
+            let max_e = self.properties.float_component(HUMAN_PROPERTY_ENERGY);
+            let cur_e = self
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY);
+            let mut lives = if max_e > 0.0 && max_e.is_finite() {
+                (cur_e / max_e * 100.0) as i32
+            } else {
+                0
+            };
+            if self.alive && lives < 1 {
+                lives = 1;
+            }
+            backend.player_set_wingman_lives(self.wingman, lives);
+        }
+        if self.no_anim_hit && self.alive {
+            return true;
+        }
+        let now_ms = backend.tick_count();
+        let render_num = backend.render_number();
+        if now_ms.wrapping_sub(self.runtime.last_hit_time) < 200
+            || render_num == self.runtime.last_hit_render
+        {
+            if self.alive {
+                return true;
+            }
+            if fall {
+                fall = false;
+                heavy = true;
+            }
+        }
+        self.runtime.last_hit_time = now_ms;
+        self.runtime.last_hit_render = render_num;
+
+        let pi = std::f32::consts::PI;
+        let run_hit_gun = |human: &mut HumanState,
+                           dir: [f32; 3],
+                           part: u32,
+                           heavy: bool,
+                           backend: &mut dyn HumanHitBackend| {
+            if human.alive {
+                if (ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&human.anim_id) {
+                    return;
+                }
+                if backend.is_player()
+                    && !heavy
+                    && part != HIT_PART_LEG_R
+                    && part != HIT_PART_LEG_L
+                    && part != HIT_PART_HEAD
+                {
+                    let angle = vec3_angle_to(dir, human.dir);
+                    let mut id = match human.weapon_kind {
+                        WEAPON_KIND_FISTS => ANIM_ZASAH_HPT_NOGUNF,
+                        WEAPON_KIND_PISTOL => {
+                            if human.aimed {
+                                ANIM_ZASAH_HPT_PISTOL1F
+                            } else {
+                                ANIM_ZASAH_HPT_NOGUNF
+                            }
+                        }
+                        WEAPON_KIND_RIFLE => {
+                            if human.aimed {
+                                ANIM_ZASAH_HPT_PUSKA1F
+                            } else {
+                                ANIM_ZASAH_HPT_PUSKA2F
+                            }
+                        }
+                        WEAPON_KIND_SMG => {
+                            if human.aimed {
+                                ANIM_ZASAH_HPT_SAPIKF
+                            } else {
+                                ANIM_ZASAH_HPT_PUSKA2F
+                            }
+                        }
+                        _ => -1,
+                    };
+                    if id != -1 && angle.is_finite() && angle > pi * 0.5 {
+                        id += 1;
+                    }
+                    if id != -1 {
+                        backend.play_hpt_extended_anim(id);
+                    }
+                    return;
+                }
+            }
+            human.anim_id = 0;
+            if human.alive {
+                let angle = vec3_angle_to(dir, human.dir);
+                let from_back = angle.is_finite() && angle < pi * 0.5;
+                if heavy {
+                    if human.crouching {
+                        if part == HIT_PART_HEAD {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_LG_DREP_HLAVA_B
+                            } else {
+                                ANIM_ZASAH_LG_DREP_HLAVA_F
+                            };
+                        }
+                    } else {
+                        match part {
+                            HIT_PART_HAND_R => {
+                                human.anim_steps[0].anim_id = if from_back {
+                                    ANIM_ZASAH_LG_RAMENO_BR
+                                } else {
+                                    ANIM_ZASAH_LG_RAMENO_FR
+                                };
+                            }
+                            HIT_PART_HAND_L => {
+                                human.anim_steps[0].anim_id = if from_back {
+                                    ANIM_ZASAH_LG_RAMENO_BL
+                                } else {
+                                    ANIM_ZASAH_LG_RAMENO_FL
+                                };
+                            }
+                            HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_R,
+                            HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_LG_NOHA_L,
+                            HIT_PART_HEAD => {
+                                human.anim_steps[0].anim_id = if from_back {
+                                    ANIM_ZASAH_LG_HLAVA_B
+                                } else {
+                                    ANIM_ZASAH_LG_HLAVA_F
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if human.crouching {
+                    match part {
+                        HIT_PART_HAND_R => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_DREP_RAMENO_BR
+                            } else {
+                                ANIM_ZASAH_DREP_RAMENO_FR
+                            };
+                        }
+                        HIT_PART_HAND_L => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_DREP_RAMENO_BL
+                            } else {
+                                ANIM_ZASAH_DREP_RAMENO_FL
+                            };
+                        }
+                        HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_R,
+                        HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_DREP_NOHA_L,
+                        HIT_PART_BODY => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_DREP_ZADA
+                            } else {
+                                ANIM_ZASAH_DREP_BRICHO
+                            };
+                        }
+                        HIT_PART_HEAD => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_SM_DREP_HLAVA_B
+                            } else {
+                                ANIM_ZASAH_SM_DREP_HLAVA_F
+                            };
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match part {
+                        HIT_PART_HAND_R => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_SM_RAMENO_BR
+                            } else {
+                                ANIM_ZASAH_SM_RAMENO_FR
+                            };
+                        }
+                        HIT_PART_HAND_L => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_SM_RAMENO_BL
+                            } else {
+                                ANIM_ZASAH_SM_RAMENO_FL
+                            };
+                        }
+                        HIT_PART_LEG_R => human.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_R,
+                        HIT_PART_LEG_L => human.anim_steps[0].anim_id = ANIM_ZASAH_SM_NOHA_L,
+                        HIT_PART_BODY => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_SM_ZADA
+                            } else {
+                                ANIM_ZASAH_SM_BRICHO
+                            };
+                        }
+                        HIT_PART_HEAD => {
+                            human.anim_steps[0].anim_id = if from_back {
+                                ANIM_ZASAH_SM_HLAVA_B
+                            } else {
+                                ANIM_ZASAH_SM_HLAVA_F
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                human.anim_steps[0].wait_ms = -250;
+                if heavy && (part == HIT_PART_LEG_R || part == HIT_PART_LEG_L) {
+                    backend.new_scream(VOICE_HIT_LEG);
+                } else {
+                    let draw = backend.rnd(7);
+                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
+                }
+            } else {
+                let angle = vec3_angle_to(dir, human.dir);
+                let close = angle.is_finite() && angle < pi * 0.5;
+                let d2 = backend.rnd(2);
+                let d3 = backend.rnd(3);
+                human.anim_steps[0].anim_id =
+                    Self::get_anim_id_for_death(part, human.crouching, close, d2, d3);
+                human.anim_steps[0].wait_ms = 0;
+                let draw = backend.rnd(2);
+                backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+            }
+            human.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+            human.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+            human.anim_steps[0].stance = false;
+            human.anim_steps[1].step_type = HUMAN_STEP_END;
+            human.action_state = HUMAN_ACTION_STEPS;
+            human.anim_step = 0;
+            backend.call_movement(1);
+        };
+
+        if self.car.is_none() {
+            if landing {
+                self.anim_id = 0;
+                if self.alive {
+                    self.next_anim_id = ANIM_DOSKOK;
+                    backend.person_anim(0.0, true, false);
+                    let (_, length) = backend.anim_machine_active_anim_time();
+                    if length > 250 {
+                        self.runtime.action_time = (length - 250) as i32;
+                        self.runtime.last_velocity = [0.0; 3];
+                        self.runtime.velocity_ramp = 0.0;
+                        self.action_state = HUMAN_ACTION_WAIT;
+                    }
+                    let draw = backend.rnd(7);
+                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
+                } else {
+                    let d2 = backend.rnd(2);
+                    let d3 = backend.rnd(3);
+                    self.anim_steps[0].anim_id =
+                        Self::get_anim_id_for_death(HIT_PART_BODY, self.crouching, true, d2, d3);
+                    self.anim_steps[0].wait_ms = 0;
+                    self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                    self.anim_steps[0].stance = false;
+                    self.anim_steps[1].step_type = HUMAN_STEP_END;
+                    self.action_state = HUMAN_ACTION_STEPS;
+                    self.anim_step = 0;
+                    backend.call_movement(1);
+                    let draw = backend.rnd(2);
+                    backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+                }
+            } else if agony {
+                self.runtime.dead = true;
+                self.agony_count = backend.rnd(8).wrapping_add(5) as i32;
+                let angle = vec3_angle_to(dir, self.dir);
+                let from_back = angle.is_finite() && angle < pi * 0.5;
+                self.agony_anim = if self.crouching {
+                    if from_back {
+                        AGONY_CROUCH_BACK
+                    } else {
+                        AGONY_CROUCH_BELLY
+                    }
+                } else if from_back {
+                    AGONY_STAND_BACK
+                } else {
+                    AGONY_STAND_BELLY
+                };
+                self.anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
+                backend.call_recompile_death_pos();
+                self.anim_id = 0;
+                self.anim_steps[0].anim_id = self.agony_anim + ANIM_SMRT_STOJ_BRICHO_T_PAD;
+                self.anim_steps[0].wait_ms = 0;
+                self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+                self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                self.anim_steps[0].stance = false;
+                self.anim_steps[1].step_type = HUMAN_STEP_AGONY;
+                self.action_state = HUMAN_ACTION_STEPS;
+                self.anim_step = 0;
+                backend.call_movement(1);
+                let draw = backend.rnd(3);
+                backend.new_scream(draw.wrapping_add(VOICE_AGONY));
+            } else if fall {
+                self.anim_id = 0;
+                let d = [dir[0], 0.0, dir[2]];
+                let angle = vec3_angle_to(d, self.dir);
+                if angle.is_finite() && angle < pi * 0.25 {
+                    self.dir = d;
+                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                    self.anim_steps[0].anim_id = if self.alive {
+                        ANIM_SMRT_PAD_DOPREDU_C
+                    } else if backend.rnd(2) != 0 {
+                        ANIM_SMRT_PAD_DOPREDU_A
+                    } else {
+                        ANIM_SMRT_PAD_DOPREDU_B
+                    };
+                    self.anim_steps[0].stance = false;
+                    self.anim_steps[0].flags = 0;
+                    self.anim_steps[1].step_type = HUMAN_STEP_END;
+                } else {
+                    if angle.is_finite() && angle > pi * 0.75 {
+                        self.dir = [-d[0], -d[1], -d[2]];
+                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_DOZADU;
+                    } else if angle_to_2d([self.dir[0], self.dir[2]], [d[0], d[2]]) > 0.0 {
+                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VLEVO;
+                        self.dir = [d[2], d[1], -d[0]];
+                    } else {
+                        self.anim_steps[0].anim_id = ANIM_SMRT_PAD_VPRAVO;
+                        self.dir = [-d[2], d[1], d[0]];
+                    }
+                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                    self.anim_steps[0].stance = false;
+                    self.anim_steps[0].flags = 0;
+                    self.anim_steps[1].step_type = HUMAN_STEP_ANIM;
+                    self.anim_steps[1].stance = false;
+                    self.anim_steps[1].flags = 0;
+                    self.anim_steps[1].anim_id = if self.alive {
+                        ANIM_SMRT_PAD_END_VSTAVANI
+                    } else if backend.rnd(2) != 0 {
+                        ANIM_SMRT_PAD_END_A
+                    } else {
+                        ANIM_SMRT_PAD_END_B
+                    };
+                    self.anim_steps[2].step_type = HUMAN_STEP_END;
+                }
+                self.dir = vec3_normalize(self.dir);
+                backend.frame_set_dir_update(self.dir);
+                self.action_state = HUMAN_ACTION_STEPS;
+                self.anim_step = 0;
+                backend.call_movement(1);
+                if self.alive {
+                    let draw = backend.rnd(7);
+                    backend.new_scream(draw.wrapping_add(VOICE_HIT));
+                } else {
+                    let draw = backend.rnd(2);
+                    backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+                }
+            } else if stroke {
+                if !self.alive
+                    || !(ANIM_X_PANIKA_DREP_DOLU..=ANIM_X_PANIKA_LEH_NAHORU).contains(&self.anim_id)
+                {
+                    self.anim_id = 0;
+                    if self.alive {
+                        if part == HIT_PART_HEAD {
+                            let angle = vec3_angle_to(dir, self.dir);
+                            if angle.is_finite() && angle < pi * 0.25 {
+                                self.anim_steps[0].anim_id = ANIM_ZASAH_SM_HLAVA_B;
+                            } else if angle.is_finite() && angle > pi * 0.75 {
+                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_D;
+                            } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]])
+                                > 0.0
+                            {
+                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_L;
+                            } else {
+                                self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_HL_R;
+                            }
+                        } else if angle_to_2d([self.dir[0], self.dir[2]], [dir[0], dir[2]]) > 0.0 {
+                            self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_R;
+                        } else {
+                            self.anim_steps[0].anim_id = ANIM_BOJ_ZASAH_BR_L;
+                        }
+                        self.anim_steps[0].wait_ms = -250;
+                        let draw = backend.rnd(7);
+                        backend.new_scream(draw.wrapping_add(VOICE_HIT));
+                    } else {
+                        let angle = vec3_angle_to(dir, self.dir);
+                        let close = angle.is_finite() && angle < pi * 0.5;
+                        let d2 = backend.rnd(2);
+                        let d3 = backend.rnd(3);
+                        self.anim_steps[0].anim_id =
+                            Self::get_anim_id_for_death(part, self.crouching, close, d2, d3);
+                        self.anim_steps[0].wait_ms = 0;
+                        let draw = backend.rnd(2);
+                        backend.new_scream(draw.wrapping_add(VOICE_DEATH));
+                    }
+                    self.anim_steps[0].flags = HUMAN_STEPF_ONCE | HUMAN_STEPF_WAIT;
+                    self.anim_steps[0].step_type = HUMAN_STEP_ANIM;
+                    self.anim_steps[0].stance = false;
+                    self.anim_steps[1].step_type = HUMAN_STEP_END;
+                    self.action_state = HUMAN_ACTION_STEPS;
+                    self.anim_step = 0;
+                    backend.call_movement(1);
+                }
+            } else {
+                run_hit_gun(self, dir, part, heavy, backend);
+            }
+        } else if let Some(c) = self.car {
+            if (backend.actor_is_car(c) && self.seat == HUMAN_SEAT_NONE)
+                || backend.actor_is_railway(c)
+            {
+                run_hit_gun(self, dir, part, false, backend);
+            }
+        }
+        if hit_type == HIT_CAR && !self.alive && backend.anim_machine_track() == -1 {
+            let (_, length) = backend.anim_machine_active_anim_time();
+            backend.model_set_active_anim_time((length as f32 * 0.8) as u32);
+        }
+        backend.person_anim(0.0, true, false);
+        true
+    }
+
+    /// GAME 0x578290 (RVA 0x178290) `C_human::HitInCar` (`C_human.cpp:4390-4440`):
+    /// applies shot/in-car damage to a seated passenger/driver, notifies entity
+    /// attacker, plays seated death animation & sets driver-killed/score on
+    /// energy depletion, screams, and updates wingman HUD lives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_in_car(
+        &mut self,
+        hit_type: i32,
+        _dir: [f32; 3],
+        _pos: [f32; 3],
+        _v3: [f32; 3],
+        damage: f32,
+        act: Option<ActorReferenceId>,
+        _part: u32,
+        backend: &mut dyn HumanHitInCarBackend,
+    ) -> bool {
+        if !damage.is_finite() {
+            return false;
+        }
+        if hit_type == HIT_SHOT || hit_type == HIT_IN_CAR {
+            let next_e = self
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY)
+                - damage;
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, next_e.to_bits());
+        }
+        if let Some(a) = act {
+            if backend.actor_is_entity(a) {
+                backend.actor_cb_hit_info(a, hit_type, damage);
+            }
+        }
+        if self
+            .current_properties
+            .float_component(HUMAN_PROPERTY_ENERGY)
+            < 0.01
+        {
+            self.current_properties
+                .set_component_bits(HUMAN_PROPERTY_ENERGY, 0.0f32.to_bits());
+            self.alive = false;
+            if let Some(c) = self.car {
+                if !self.runtime.net_direct && self.seat == 0 {
+                    backend.car_set_driver_killed(c, true);
+                }
+                self.next_anim_id = if self.runtime.car_stance == HUMAN_CARSTANCE_AIMED {
+                    if backend.car_is_seat_left(c, self.seat) {
+                        ANIM_SMRT_AUTO_SPOL_OUTL
+                    } else {
+                        ANIM_SMRT_AUTO_SPOL_OUTR
+                    }
+                } else if self.seat == 0 {
+                    ANIM_SMRT_AUTO_RIDIC01
+                } else if self.weapon_kind == WEAPON_KIND_RIFLE
+                    || self.weapon_kind == WEAPON_KIND_SMG
+                {
+                    ANIM_SMRT_AUTO_SPOL_IN02
+                } else {
+                    ANIM_SMRT_AUTO_SPOL_IN01
+                };
+            }
+            backend.person_anim(0.0, true, true);
+            let (_, length) = backend.anim_machine_active_anim_time();
+            self.runtime.car_stance_time = length as i32;
+            self.runtime.dead_time = length as i32;
+            self.action_state = HUMAN_ACTION_DEAD;
+            if backend.is_score_on() {
+                if let Some(a) = act {
+                    if backend.is_hit_by_player(a) {
+                        if self.human_type_mask == HUMAN_TYPE_POLICE {
+                            backend.add_score(0);
+                        } else if self.score_bonus {
+                            backend.add_score(500);
+                        }
+                    }
+                }
+            }
+            backend.inventory_truncate();
+        }
+        let draw = backend.rnd(7);
+        backend.new_scream(draw.wrapping_add(VOICE_HIT));
+        if self.wingman > -1 {
+            let max_e = self.properties.float_component(HUMAN_PROPERTY_ENERGY);
+            let cur_e = self
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY);
+            let mut lives = if max_e > 0.0 && max_e.is_finite() {
+                (cur_e / max_e * 100.0) as i32
+            } else {
+                0
+            };
+            if self.alive && lives < 1 {
+                lives = 1;
+            }
+            backend.player_set_wingman_lives(self.wingman, lives);
+        }
+        true
+    }
+
+    /// GAME 0x5784a0 (RVA 0x1784a0) `C_human::Collision` (`C_human.cpp:4445-4518`):
+    /// resolves vehicle/train/airplane/wagon impacts against a human — fast
+    /// impacts (`speed > 3.0`) deal scaled damage (`(speed - 2.5) * 4.2`, or
+    /// instant-lethal for wagons), slower cars push aside + side-jump, high-speed
+    /// impacts (`> 5.0` after subtract) play `SOUND_RUN_OVER`, and car kills
+    /// notify police.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collision(
+        &mut self,
+        actor: Option<ActorReferenceId>,
+        actor_type: u32,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        v3: [f32; 3],
+        _f: f32,
+        backend: &mut dyn HumanCollisionBackend,
+    ) -> bool {
+        let Some(act) = actor else {
+            return false;
+        };
+        match actor_type {
+            ACTOR_CAR => {
+                if self.car.is_some() {
+                    return false;
+                }
+                if !pos.iter().all(|v| v.is_finite()) || !dir.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let mut speed = vec3_magnitude(dir);
+                if speed > 3.0 {
+                    speed -= 2.5;
+                    backend.call_hit(HIT_CAR, dir, pos, v3, speed * 4.2, act);
+                } else {
+                    if backend.anim_machine_track() == -1 {
+                        let my_wp = backend.frame_world_pos();
+                        let act_wp = backend.actor_world_pos(act);
+                        let d_orig = vec3_sub(act_wp, my_wp);
+                        let mut from = vec3_sub(my_wp, d_orig);
+                        from[1] += 0.5;
+                        let ray = vec3_scale(d_orig, 2.0);
+                        if let Some(dist) = backend.test_col_hierarchy(from, ray, act) {
+                            if dist.is_finite() && dist > 0.8 {
+                                let step = vec3_scale(vec3_normalize(ray), dist - 0.8);
+                                from = vec3_add(from, step);
+                                let e = vec3_sub(act_wp, my_wp);
+                                if vec3_square(vec3_sub(act_wp, from)) > vec3_square(e) {
+                                    self.runtime.pos = from;
+                                    self.runtime.pos[1] +=
+                                        ground_delta_nodyn_y(self.runtime.pos, backend);
+                                    backend.frame_set_pos_update(self.runtime.pos);
+                                }
+                            }
+                        }
+                    }
+                    backend.do_side_jump(pos, dir);
+                }
+                if backend.game_sounds_option() >= OPTION_HIGH as u32 && speed > 5.0 {
+                    let wp = backend.frame_world_pos();
+                    backend.play_3d_sound(SOUND_RUN_OVER, [wp[0], wp[1] + 1.0, wp[2]]);
+                }
+                if !self.alive && backend.shvestky_active() {
+                    let driver = backend.car_driver(act);
+                    backend.shvestky_next_na_sracky(driver);
+                }
+                false
+            }
+            ACTOR_RAILWAY | ACTOR_AIRPLANE | ACTOR_WAGON => {
+                let mut speed = vec3_magnitude(dir);
+                if speed > 3.0 {
+                    speed -= 2.5;
+                    if actor_type == ACTOR_WAGON {
+                        speed = self
+                            .current_properties
+                            .float_component(HUMAN_PROPERTY_ENERGY)
+                            + 1.0;
+                    }
+                    backend.call_hit(HIT_EXPLOSION, dir, pos, v3, speed * 4.2, act);
+                }
+                if backend.game_sounds_option() >= OPTION_HIGH as u32 && speed > 5.0 {
+                    let wp = backend.frame_world_pos();
+                    backend.play_3d_sound(SOUND_RUN_OVER, [wp[0], wp[1] + 1.0, wp[2]]);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -10208,162 +15279,895 @@ mod human_state_flags_tests {
         assert_eq!(rec.detached, vec!["back1", "back2", "neck"]);
     }
     #[test]
-    // GAME 0x570570 (RVA 0x170570) C_human::Death (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1671): explicit unsupported stub, shadow/
-    // collision/animation/police/camera/lightness/lock owners; invoking it
-    // touches no staged words.
-    fn death_rva_170570_stub_runs_without_state() {
+    // GAME 0x570570 (RVA 0x170570) C_human::Death
+    fn death_rva_170570_clears_motion_unlocks_cars_and_latches_dead() {
+        #[derive(Default)]
+        struct DeathMock {
+            is_player: bool,
+            shadow_del: usize,
+            deact_keep_upper: Vec<bool>,
+            ext_blends: Vec<f32>,
+            police_del: usize,
+            cam_modes: Vec<(i32, bool)>,
+            lightness_del: usize,
+            unlocked_cars: Vec<ActorReferenceId>,
+            unlocked_vehicles: Vec<ActorReferenceId>,
+        }
+        impl HumanDeathBackend for DeathMock {
+            fn del_human_shadow(&mut self) {
+                self.shadow_del += 1;
+            }
+            fn deactivate_colls(&mut self, keep_upper: bool) {
+                self.deact_keep_upper.push(keep_upper);
+            }
+            fn del_extended_anim(&mut self, blend: f32) {
+                self.ext_blends.push(blend);
+            }
+            fn shvestky_del_person(&mut self) {
+                self.police_del += 1;
+            }
+            fn is_player(&self) -> bool {
+                self.is_player
+            }
+            fn camera_set_mode(&mut self, mode: i32, immediate: bool) {
+                self.cam_modes.push((mode, immediate));
+            }
+            fn lightness_del(&mut self) {
+                self.lightness_del += 1;
+            }
+            fn unlock_car(&mut self, car: ActorReferenceId) {
+                self.unlocked_cars.push(car);
+            }
+            fn unlock_vehicle(&mut self, car: ActorReferenceId) {
+                self.unlocked_vehicles.push(car);
+            }
+        }
         let mut human = HumanState::construct(seed());
-        human.set_alive(true);
-        let before = (human.alive(), human.action_state(), human.anim_id());
-        HumanState::death_unsupported();
+        human.velocity = [1.0, 2.0, 3.0];
+        human.runtime.last_velocity = [4.0, 5.0, 6.0];
+        human.runtime.velocity_ramp = 0.8;
+        human.base_frame = Some(FrameReferenceId::from_existing(9));
+        human.runtime.locked_car = Some(ActorReferenceId::from_existing(11));
+        human.runtime.locked_vehicle = Some(ActorReferenceId::from_existing(12));
+        let mut mock = DeathMock {
+            is_player: true,
+            ..Default::default()
+        };
+        human.death(&mut mock);
+        assert_eq!(human.velocity, [0.0; 3]);
+        assert_eq!(human.runtime.last_velocity, [0.0; 3]);
+        assert_eq!(human.runtime.velocity_ramp, 0.0);
+        assert!(human.runtime.dead);
+        assert!(!human.colls_active);
+        assert!(human.runtime.locked_car.is_none());
+        assert!(human.runtime.locked_vehicle.is_none());
+        assert_eq!(mock.shadow_del, 1);
+        assert_eq!(mock.deact_keep_upper, vec![true]);
+        assert_eq!(mock.ext_blends, vec![4.0]);
+        assert_eq!(mock.police_del, 1);
+        assert_eq!(mock.cam_modes, vec![(CAMERA_DEATH, true)]);
+        assert_eq!(mock.lightness_del, 1);
         assert_eq!(
-            (human.alive(), human.action_state(), human.anim_id()),
-            before
+            mock.unlocked_cars,
+            vec![ActorReferenceId::from_existing(11)]
+        );
+        assert_eq!(
+            mock.unlocked_vehicles,
+            vec![ActorReferenceId::from_existing(12)]
         );
     }
+
     #[test]
-    // GAME 0x570660 (RVA 0x170660) C_human::Extern_AI_Update (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1699): explicit unsupported stub, animation-
-    // machine/frame/collision owners; invoking it touches no staged words.
-    fn extern_ai_update_rva_170660_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (
-            human.action_state(),
-            human.next_anim_id(),
-            human.turn_speed(),
-        );
-        HumanState::extern_ai_update_unsupported(16);
-        assert_eq!(
-            (
-                human.action_state(),
-                human.next_anim_id(),
-                human.turn_speed()
-            ),
-            before
-        );
+    // GAME 0x570660 (RVA 0x170660) C_human::Extern_AI_Update
+    fn extern_ai_update_rva_170660_ticks_machine_when_active_then_frame_and_colls() {
+        struct ExtMock {
+            active: bool,
+            events: Vec<(&'static str, u32)>,
+        }
+        impl HumanExternAiUpdateBackend for ExtMock {
+            fn anim_machine_is_active(&self) -> bool {
+                self.active
+            }
+            fn anim_machine_tick(&mut self, time_ms: u32) {
+                self.events.push(("anim", time_ms));
+            }
+            fn frame_tick(&mut self, time_ms: u32) {
+                self.events.push(("frame", time_ms));
+            }
+            fn update_dyn_coll(&mut self) {
+                self.events.push(("coll", 0));
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        let mut m1 = ExtMock {
+            active: true,
+            events: Vec::new(),
+        };
+        human.extern_ai_update(33, &mut m1);
+        assert_eq!(m1.events, vec![("anim", 33), ("frame", 33), ("coll", 0)]);
+
+        let mut m2 = ExtMock {
+            active: false,
+            events: Vec::new(),
+        };
+        human.extern_ai_update(16, &mut m2);
+        assert_eq!(m2.events, vec![("frame", 16), ("coll", 0)]);
     }
+
     #[test]
-    // GAME 0x5716d0 (RVA 0x1716d0) C_human::Intern_UseCar(bool) (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:2068): explicit unsupported stub, car/
-    // frame/police/indicator/shadow/inventory owners; distinct from the
-    // claimed 0x57e020 seat-placement overload. Invoking it touches no staged
-    // words.
-    fn intern_use_car_flag_rva_1716d0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.car(), human.using_car(), human.action_state());
-        HumanState::intern_use_car_flag_unsupported(true);
-        HumanState::intern_use_car_flag_unsupported(false);
+    // GAME 0x5716d0 (RVA 0x1716d0) C_human::Intern_UseCar(bool)
+    fn intern_use_car_flag_rva_1716d0_seats_and_exits_faithfully() {
+        #[derive(Default)]
+        struct CarFlagMock {
+            is_player: bool,
+            formula: bool,
+            speed_limits: Vec<i32>,
+            engine_starts: usize,
+            legs_hidden: Vec<bool>,
+            dropped_count: usize,
+            player_enter: usize,
+            player_exit: usize,
+            weapon_on: Vec<bool>,
+        }
+        impl HumanInternUseCarFlagBackend for CarFlagMock {
+            fn is_player(&self) -> bool {
+                self.is_player
+            }
+            fn game_initialized(&self) -> bool {
+                true
+            }
+            fn car_is_formula(&self, _: ActorReferenceId) -> bool {
+                self.formula
+            }
+            fn car_seat_pos(&self, _: ActorReferenceId, _: i32) -> [f32; 3] {
+                [1.0, 2.0, 3.0]
+            }
+            fn person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn car_enable_sounds(&mut self, _: ActorReferenceId, _: bool) {}
+            fn car_set_engine_on(&mut self, _: ActorReferenceId, on: bool, _: bool) {
+                if on {
+                    self.engine_starts += 1;
+                }
+            }
+            fn car_set_speed_limit(&mut self, _: ActorReferenceId, limit: i32) {
+                self.speed_limits.push(limit);
+            }
+            fn car_lock_vehicle(&mut self, _: ActorReferenceId, _: bool) {}
+            fn car_set_enter_protect1(&mut self, _: ActorReferenceId, _: i32, _: bool) {}
+            fn frame_set_pos_dir_update_and_link(
+                &mut self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: ActorReferenceId,
+            ) {
+            }
+            fn player_enter_car_setup(&mut self, _: ActorReferenceId, _: i32, _: bool) {
+                self.player_enter += 1;
+            }
+            fn police_move_person(&mut self, _: Option<ActorReferenceId>) {}
+            fn hide_legs(&mut self, hide: bool) {
+                self.legs_hidden.push(hide);
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(77))
+            }
+            fn player_exit_car_cleanup(&mut self) {
+                self.player_exit += 1;
+            }
+            fn inventory_set_in_car_false_dropped(
+                &mut self,
+                _: &mut HumanInventory,
+            ) -> Vec<HumanInventoryItem> {
+                vec![HumanInventoryItem::from_weapon_parts(
+                    GAMEITEM_THOMPSON,
+                    10,
+                    20,
+                )]
+            }
+            fn drop_out_items(&mut self, items: &[HumanInventoryItem]) {
+                self.dropped_count += items.len();
+            }
+            fn change_weapon_model(&mut self) {}
+            fn set_weapon_model_on(&mut self, _: ModelKey, on: bool) {
+                self.weapon_on.push(on);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.using_car = Some(ActorReferenceId::from_existing(5));
+        human.seat = 0;
+        human.speed_limiter = true;
+        human.runtime.next_car_action = HUMAN_CAR_ACTION_CLIMB_OVER;
+        human.runtime.weapon_model = Some(ModelKey(FrameKey(3)));
+        let mut mock = CarFlagMock {
+            is_player: true,
+            formula: true,
+            ..Default::default()
+        };
+        human.intern_use_car_flag(true, &mut mock);
+        assert_eq!(human.car, Some(ActorReferenceId::from_existing(5)));
+        assert_eq!(human.using_car, None);
+        assert_eq!(human.action_state, HUMAN_ACTION_CAR);
+        assert_eq!(human.next_anim_id, ANIM_FORMULE_STATIV);
         assert_eq!(
-            (human.car(), human.using_car(), human.action_state()),
-            before
+            human.runtime.next_car_action,
+            HUMAN_CAR_ACTION_CLIMB_OVER + HUMAN_CAR_ACTION_DUE
         );
+        assert_eq!(mock.speed_limits, vec![16]);
+        assert_eq!(mock.legs_hidden, vec![true]);
+        assert_eq!(mock.player_enter, 1);
+
+        human.using_car = Some(ActorReferenceId::from_existing(5));
+        human.intern_use_car_flag(false, &mut mock);
+        assert_eq!(human.car, None);
+        assert_eq!(human.runtime.fall, 0.1);
+        assert_eq!(human.runtime.shadow_frame, Some(FrameKey(77)));
+        assert_eq!(mock.dropped_count, 1);
+        assert_eq!(mock.player_exit, 1);
+        assert_eq!(mock.weapon_on, vec![true]);
     }
+
     #[test]
-    // GAME 0x571b90 (RVA 0x171b90) C_human::Intern_UseRailway (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:2159): explicit unsupported stub,
-    // railway/frame/matrix/collision/camera/police/shadow owners; invoking
-    // it touches no staged words.
-    fn intern_use_railway_rva_171b90_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.car(), human.using_car(), human.action_state());
-        HumanState::intern_use_railway_unsupported(true);
-        HumanState::intern_use_railway_unsupported(false);
+    // GAME 0x571b90 (RVA 0x171b90) C_human::Intern_UseRailway
+    fn intern_use_railway_rva_171b90_transforms_into_and_out_of_wagon() {
+        #[derive(Default)]
+        struct RailMock {
+            in_slots: Vec<usize>,
+            out_slots: Vec<usize>,
+            rain_states: Vec<bool>,
+            recompiled: usize,
+            unlocked: usize,
+            swaps: Vec<bool>,
+        }
+        impl HumanInternUseRailwayBackend for RailMock {
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn game_initialized(&self) -> bool {
+                true
+            }
+            fn wagon_matrix(&self, _: ActorReferenceId, _: i32) -> [[f32; 4]; 4] {
+                let mut m = mat4_identity();
+                m[3][0] = 10.0;
+                m
+            }
+            fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]) {
+                ([2.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            }
+            fn frame_link_to_wagon(&mut self, _: ActorReferenceId, _: i32) {}
+            fn frame_link_to_primary_sector(&mut self) {}
+            fn frame_set_pos_dir_update(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn base_frame_world_pos(&self) -> Option<[f32; 3]> {
+                Some([12.0, 0.0, 0.0])
+            }
+            fn scene_set_frame_sector_pos(&mut self, _: [f32; 3]) {}
+            fn dyn_get_in_railway(&mut self, slot: usize, _: ActorReferenceId, _: i32) {
+                self.in_slots.push(slot);
+            }
+            fn dyn_get_out_railway(&mut self, slot: usize, _: ActorReferenceId, _: i32) {
+                self.out_slots.push(slot);
+            }
+            fn anim_machine_recompile_matrix(&mut self, _: &[[f32; 4]; 4]) {
+                self.recompiled += 1;
+            }
+            fn camera_link_wagon(&mut self, _: ActorReferenceId, _: i32) {}
+            fn camera_unlink(&mut self) {}
+            fn camera_is_inside_view(&self) -> bool {
+                false
+            }
+            fn frame_set_on(&mut self, _: bool) {}
+            fn rail_swap_entries(&mut self, _: ActorReferenceId, entering: bool) {
+                self.swaps.push(entering);
+            }
+            fn rail_unlock(&mut self, _: ActorReferenceId) {
+                self.unlocked += 1;
+            }
+            fn police_move_person(&mut self, _: Option<ActorReferenceId>) {}
+            fn rail_set_rain_dummy(&mut self, _: ActorReferenceId, _: i32, on: bool) {
+                self.rain_states.push(on);
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(88))
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.using_car = Some(ActorReferenceId::from_existing(20));
+        human.wagon = 1;
+        human.runtime.pos = [12.0, 0.0, 0.0];
+        human.dir = [0.0, 0.0, 1.0];
+        let mut mock = RailMock::default();
+        human.intern_use_railway(true, &mut mock);
+        assert_eq!(human.car, Some(ActorReferenceId::from_existing(20)));
+        assert!((human.runtime.pos[0] - 2.0).abs() < 1e-4);
+        assert_eq!(mock.rain_states, vec![true]);
+        assert_eq!(mock.swaps, vec![true]);
+
+        human.intern_use_railway(false, &mut mock);
+        assert_eq!(human.car, None);
+        assert!((human.runtime.pos[0] - 12.0).abs() < 1e-4);
+        assert_eq!(human.runtime.shadow_frame, Some(FrameKey(88)));
+        assert_eq!(mock.rain_states, vec![true, false]);
+        assert_eq!(mock.recompiled, 2);
+        assert_eq!(mock.unlocked, 2);
+    }
+
+    #[test]
+    // GAME 0x5721b0 (RVA 0x1721b0) C_human::_intern_UseCarTruck
+    fn intern_use_car_truck_rva_1721b0_mounts_and_dismounts_truck_bed() {
+        #[derive(Default)]
+        struct TruckMock {
+            can_use: bool,
+            added: usize,
+            removed: usize,
+            cam_modes: Vec<i32>,
+            shadow_del: usize,
+        }
+        impl HumanCollisionProbe for TruckMock {
+            fn test_line_v(
+                &mut self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: u32,
+                _: u32,
+            ) -> Option<CollisionLineHit> {
+                Some(CollisionLineHit {
+                    pos: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    material: 0,
+                })
+            }
+        }
+        impl HumanInternUseCarTruckBackend for TruckMock {
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn game_initialized(&self) -> bool {
+                true
+            }
+            fn can_use_truck(&self, _: ActorReferenceId) -> bool {
+                self.can_use
+            }
+            fn truck_pos_dir(&self, _: ActorReferenceId) -> ([f32; 3], [f32; 3]) {
+                ([0.0, 1.2, -2.0], [0.0, 0.0, 1.0])
+            }
+            fn truck_matrix(&self, _: ActorReferenceId) -> [[f32; 4]; 4] {
+                let mut m = mat4_identity();
+                m[3][2] = 5.0;
+                m
+            }
+            fn truck_world_dir(&self, _: ActorReferenceId) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn truck_nav_exit_pos(&self, _: ActorReferenceId, _: f32) -> [f32; 3] {
+                [2.0, 0.0, 0.0]
+            }
+            fn frame_link_to_truck(&mut self, _: ActorReferenceId) {}
+            fn frame_link_to_primary_sector(&mut self) {}
+            fn frame_set_pos_dir_update(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn truck_dc_add_person(&mut self, _: ActorReferenceId) {
+                self.added += 1;
+            }
+            fn truck_dc_del_person(&mut self, _: ActorReferenceId) {
+                self.removed += 1;
+            }
+            fn dyn_get_in_truck(&mut self, _: usize, _: ActorReferenceId) {}
+            fn dyn_get_out_truck(&mut self, _: usize, _: ActorReferenceId) {}
+            fn del_human_shadow(&mut self) {
+                self.shadow_del += 1;
+            }
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(9))
+            }
+            fn anim_machine_reset(&mut self) {}
+            fn camera_link_truck(&mut self, _: ActorReferenceId) {}
+            fn camera_set_mode(&mut self, mode: i32, _: bool) {
+                self.cam_modes.push(mode);
+            }
+            fn camera_unlink(&mut self) {}
+            fn police_move_person(&mut self, _: Option<ActorReferenceId>) {}
+        }
+        let mut human = HumanState::construct(seed());
+        let mut mock = TruckMock {
+            can_use: true,
+            ..Default::default()
+        };
+        human.intern_use_car_truck(Some(ActorReferenceId::from_existing(33)), true, &mut mock);
+        assert_eq!(human.car, Some(ActorReferenceId::from_existing(33)));
+        assert_eq!(human.seat, HUMAN_SEAT_NONE);
+        assert_eq!(human.action_state, HUMAN_ACTION_STAND);
+        assert_eq!(mock.added, 1);
+        assert_eq!(mock.cam_modes, vec![CAMERA_P_BEHIND_TRUCK]);
+
+        human.intern_use_car_truck(Some(ActorReferenceId::from_existing(33)), false, &mut mock);
+        assert_eq!(human.car, None);
+        assert_eq!(human.runtime.pos, [2.0, 0.0, 5.0]);
+        assert_eq!(mock.removed, 1);
+    }
+
+    #[test]
+    // GAME 0x572530 (RVA 0x172530) C_human::ThrowFromCarTruck
+    fn throw_from_car_truck_rva_172530_applies_damage_death_and_hit_fall() {
+        #[derive(Default)]
+        struct ThrowMock {
+            death_talks: usize,
+            drops: usize,
+            free_hands: usize,
+            screams: Vec<u32>,
+            movements: usize,
+        }
+        impl HumanThrowFromCarTruckBackend for ThrowMock {
+            fn is_player(&self) -> bool {
+                false
+            }
+            fn game_initialized(&self) -> bool {
+                true
+            }
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                true
+            }
+            fn frame_link_to_primary_sector_upd(&mut self) {}
+            fn frame_local_pos_dir(&self) -> ([f32; 3], [f32; 3]) {
+                ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            }
+            fn frame_set_dir_update(&mut self, _: [f32; 3]) {}
+            fn truck_dc_del_person(&mut self, _: ActorReferenceId) {}
+            fn dyn_get_out_truck(&mut self, _: usize, _: ActorReferenceId) {}
+            fn add_human_shadow(&mut self) -> Option<FrameKey> {
+                Some(FrameKey(4))
+            }
+            fn camera_unlink(&mut self) {}
+            fn police_move_person(&mut self, _: Option<ActorReferenceId>) {}
+            fn death_human_talk(&mut self) {
+                self.death_talks += 1;
+            }
+            fn do_weapon_drop(&mut self) {
+                self.drops += 1;
+            }
+            fn free_hand(&mut self) {
+                self.free_hands += 1;
+            }
+            fn rnd(&mut self, _: u32) -> u32 {
+                1
+            }
+            fn movement_1(&mut self) {
+                self.movements += 1;
+            }
+            fn new_scream(&mut self, voice_id: u32) {
+                self.screams.push(voice_id);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.alive = true;
+        human.car = Some(ActorReferenceId::from_existing(40));
+        human.seat = HUMAN_SEAT_NONE;
+        human
+            .current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 15.0f32.to_bits());
+        let mut mock = ThrowMock::default();
+        human.throw_from_car_truck([0.0, 0.0, 1.0], 20.0, &mut mock);
+        assert_eq!(human.car, None);
+        assert!(!human.alive);
         assert_eq!(
-            (human.car(), human.using_car(), human.action_state()),
-            before
+            human
+                .current_properties
+                .float_component(HUMAN_PROPERTY_ENERGY),
+            0.0
         );
+        assert_eq!(human.action_state, HUMAN_ACTION_STEPS);
+        assert_eq!(human.anim_steps[0].anim_id, ANIM_SMRT_PAD_DOPREDU_A);
+        assert_eq!(mock.death_talks, 1);
+        assert_eq!(mock.drops, 1);
+        assert_eq!(mock.free_hands, 1);
+        assert_eq!(mock.movements, 1);
+        assert_eq!(mock.screams, vec![VOICE_DEATH + 1]);
     }
+
     #[test]
-    // GAME 0x5721b0 (RVA 0x1721b0) C_human::_intern_UseCarTruck (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:2234): explicit unsupported stub,
-    // truck/frame/collision/camera/police/navigation owners; invoking it
-    // touches no staged words.
-    fn intern_use_car_truck_rva_1721b0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.car(), human.using_car(), human.seat());
-        HumanState::intern_use_car_truck_unsupported();
-        assert_eq!((human.car(), human.using_car(), human.seat()), before);
+    // GAME 0x5757c0 (RVA 0x1757c0) C_human::GameDone
+    fn human_game_done_rva_1757c0_releases_resources_and_restores_traffic() {
+        #[derive(Default)]
+        struct DoneMock {
+            orig_restored: Vec<String>,
+            poses_detached: Vec<String>,
+            sounds_stopped: usize,
+            models_released: usize,
+            traffic_restored: Vec<u32>,
+            scene_added: usize,
+        }
+        impl HumanGameDoneBackend for DoneMock {
+            fn car_is_truck(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn dyn_get_out_truck(&mut self, _: usize, _: ActorReferenceId) {}
+            fn intern_change_model(&mut self, orig_model: &str, _: bool) {
+                self.orig_restored.push(orig_model.to_string());
+            }
+            fn hide_legs(&mut self, _: bool) {}
+            fn unlink_and_release_frame(&mut self, _: FrameKey) {}
+            fn del_using_object(&mut self, _: usize) {}
+            fn actor_game_done(&mut self) {}
+            fn lightness_del(&mut self) {}
+            fn del_human_shadow(&mut self) {}
+            fn anim_machine_stop_anims(&mut self) {}
+            fn has_frame(&self) -> bool {
+                true
+            }
+            fn frame_set_on(&mut self, _: bool) {}
+            fn scene_add_frame(&mut self) {
+                self.scene_added += 1;
+            }
+            fn release_main_frame(&mut self) {}
+            fn detach_and_release_pose(&mut self, bone: &str, _: PoseId) {
+                self.poses_detached.push(bone.to_string());
+            }
+            fn erase_dyn_colls(&mut self) {}
+            fn stop_and_release_sound(&mut self, _: SoundKey) {
+                self.sounds_stopped += 1;
+            }
+            fn clear_notify_callback(&mut self) {}
+            fn unlink_and_release_model(&mut self, _: ModelKey) {
+                self.models_released += 1;
+            }
+            fn relink_target_to_frame(&mut self, _: FrameReferenceId) {}
+            fn is_game_done(&self) -> bool {
+                false
+            }
+            fn restore_traffic_element(&mut self, element: u32, _: [f32; 3], _: [f32; 3]) {
+                self.traffic_restored.push(element);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.orig_model = Some("tommy.4ds".to_string());
+        human.runtime.poses = [Some(PoseId(1)), None, Some(PoseId(3))];
+        human.runtime.step_sound = Some(SoundKey::for_test(
+            FrameKey(1),
+            FrameReferenceId::from_existing(1),
+        ));
+        human.runtime.voice = Some(SoundKey::for_test(
+            FrameKey(2),
+            FrameReferenceId::from_existing(2),
+        ));
+        human.runtime.weapon_model = Some(ModelKey(FrameKey(4)));
+        human.runtime.traffic_element = Some(99);
+        human.runtime.move_anims.push(MoveAnimSlot {
+            id: 6,
+            name: "w.i3d".into(),
+        });
+        let mut mock = DoneMock::default();
+        human.human_game_done(&mut mock);
+        assert_eq!(mock.orig_restored, vec!["tommy.4ds"]);
+        assert_eq!(mock.poses_detached, vec!["back1", "neck"]);
+        assert_eq!(mock.sounds_stopped, 2);
+        assert_eq!(mock.models_released, 1);
+        assert_eq!(mock.traffic_restored, vec![99]);
+        assert_eq!(mock.scene_added, 1);
+        assert!(human.runtime.move_anims.is_empty());
+        assert!(human.runtime.orig_model.is_none());
     }
+
     #[test]
-    // GAME 0x572530 (RVA 0x172530) C_human::ThrowFromCarTruck (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:2300): explicit unsupported stub,
-    // truck/frame/scene/collision/damage owners; invoking it touches no
-    // staged words.
-    fn throw_from_car_truck_rva_172530_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.car(), human.action_state(), human.velocity());
-        HumanState::throw_from_car_truck_unsupported();
+    // GAME 0x584620 (RVA 0x184620) C_human::Shooting
+    fn shooting_rva_184620_fires_spread_consumes_ammo_and_triggers_colt_effect() {
+        #[derive(Default)]
+        struct ShootMock {
+            shoots: Vec<(i32, f32)>,
+            lights: usize,
+            effects: Vec<i32>,
+            fire_anims: Vec<String>,
+            reloads: usize,
+        }
+        impl HumanShootingBackend for ShootMock {
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn fire_step_is_end(&self, _: FireActionTable, _: i32) -> bool {
+                true
+            }
+            fn change_weapon_model(&mut self) {}
+            fn do_reload(&mut self) {
+                self.reloads += 1;
+            }
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn actor_is_railway(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn car_is_seat_left(&self, _: ActorReferenceId, _: i32) -> bool {
+                true
+            }
+            fn repair_weapon_position(&mut self) {}
+            fn rnd(&mut self, _: u32) -> u32 {
+                100
+            }
+            fn rnd_float(&mut self) -> f32 {
+                0.0
+            }
+            fn game_cheats(&self) -> u32 {
+                0
+            }
+            fn game_time(&self) -> u32 {
+                5555
+            }
+            fn game_effects_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn weapon_def(&self) -> ShootingWeaponDef {
+                ShootingWeaponDef {
+                    accuracy: 1.0,
+                    range: 80.0,
+                    power: 25.0,
+                    flags: 0,
+                    fire_anim: 1,
+                    fire_table: FireActionTable::Custom,
+                }
+            }
+            fn shot_frame_world_pos(&self) -> [f32; 3] {
+                [0.0, 1.5, 0.0]
+            }
+            fn frame_world_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn fire_target_world_pos(&self, _: FrameReferenceId) -> [f32; 3] {
+                [0.0, 1.5, 10.0]
+            }
+            fn active_camera_world_pos(&self) -> [f32; 3] {
+                [0.0, 1.7, 0.0]
+            }
+            fn spawn_grenade_shot(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn shvestky_active(&self) -> bool {
+                false
+            }
+            fn shvestky_firing(&mut self) {}
+            fn player_recoil(&self) -> f32 {
+                0.0
+            }
+            fn player_shoot_de_aimed(&mut self) {}
+            fn railway_hit_wagon(
+                &mut self,
+                _: ActorReferenceId,
+                _: i32,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: f32,
+            ) -> bool {
+                false
+            }
+            fn new_shoot(&mut self, _: [f32; 3], _: [f32; 3], power: f32, _: i32, count: i32) {
+                self.shoots.push((count, power));
+            }
+            fn add_shoot_light(&mut self, _: [f32; 3], _: f32, _: u32, _: u32) {
+                self.lights += 1;
+            }
+            fn inventory_vystrel(&mut self, inv: &mut HumanInventory) {
+                let l = inv.right_hand().ammo_loaded().saturating_sub(1);
+                let s = inv.right_hand().ammo_spare();
+                inv.right_hand_mut().set_ammo(l, s);
+            }
+            fn inventory_muze_nabit_jeden(&self, _: &HumanInventory) -> bool {
+                false
+            }
+            fn start_weapon_effect(&mut self, effect: i32) {
+                self.effects.push(effect);
+            }
+            fn ff_shot(&mut self) {}
+            fn weapon_sound_fire(&mut self, _: SoundKey, _: [f32; 3], _: bool) {}
+            fn play_fire_extended_anim(&mut self, name: &str) {
+                self.fire_anims.push(name.to_string());
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.actor_type = ACTOR_PLAYER;
+        human.runtime.shot_frame = Some(FrameKey(1));
+        human.runtime.throw_dir = [0.0, 1.5, 20.0];
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(
+                GAMEITEM_COLT_1911 as u16,
+                1,
+                7,
+            ));
+        let mut mock = ShootMock::default();
+        human.shooting(&mut mock);
+        assert_eq!(mock.shoots, vec![(1, 25.0)]);
+        assert_eq!(mock.lights, 1);
+        assert_eq!(mock.effects, vec![WEAPON_EFFECT_LAST_SHOT]);
+        assert!(human.reload_effects);
+        assert_eq!(mock.fire_anims, vec!["gun01 stoj Fire.i3d"]);
+        // Empty clip with spare triggers player auto-reload.
+        human.shooting(&mut mock);
+        assert_eq!(mock.reloads, 1);
+    }
+
+    #[test]
+    // GAME 0x58b8d0 (RVA 0x18b8d0) C_human::RecompileDeathPos
+    fn recompile_death_pos_rva_18b8d0_settles_body_and_sets_death_length() {
+        struct RecompileMock {
+            stopped: bool,
+            rot_updates: usize,
+            pos_updates: usize,
+        }
+        impl HumanCollisionProbe for RecompileMock {
+            fn test_line_v(
+                &mut self,
+                from: [f32; 3],
+                _: [f32; 3],
+                _: u32,
+                _: u32,
+            ) -> Option<CollisionLineHit> {
+                Some(CollisionLineHit {
+                    pos: [from[0], 0.0, from[2]],
+                    normal: [0.0, 1.0, 0.0],
+                    material: 0,
+                })
+            }
+        }
+        impl HumanRecompileDeathPosBackend for RecompileMock {
+            fn lookup_anim_name(&self, _: i32) -> Option<String> {
+                Some("death?.i3d".into())
+            }
+            fn load_and_pose_last_frame(&mut self, name: &str) -> Option<u32> {
+                assert_eq!(name, "deathL.i3d");
+                Some(901)
+            }
+            fn stop_last_frame_channel(&mut self) {
+                self.stopped = true;
+            }
+            fn child_world_pos(&self, name: &str) -> Option<[f32; 3]> {
+                Some(match name {
+                    "neck" => [0.0, 0.2, 0.8],
+                    "r_foot" => [0.2, 0.1, -0.8],
+                    "l_foot" => [-0.2, 0.1, -0.8],
+                    "base" => [0.0, 0.15, 0.0],
+                    _ => return None,
+                })
+            }
+            fn frame_pos(&self) -> [f32; 3] {
+                [0.0, 0.5, 0.0]
+            }
+            fn frame_rot(&self) -> [f32; 4] {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+            fn frame_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn frame_world_matrix(&self) -> [[f32; 4]; 4] {
+                let mut m = mat4_identity();
+                m[3][1] = 0.5;
+                m
+            }
+            fn frame_parent_matrix(&self) -> [[f32; 4]; 4] {
+                mat4_identity()
+            }
+            fn frame_set_rot_update(&mut self, _: [f32; 4]) {
+                self.rot_updates += 1;
+            }
+            fn frame_set_pos_update(&mut self, _: [f32; 3]) {
+                self.pos_updates += 1;
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.anim_left = true;
+        let mut mock = RecompileMock {
+            stopped: false,
+            rot_updates: 0,
+            pos_updates: 0,
+        };
+        human.recompile_death_pos(&mut mock);
+        assert!(human.runtime.death_pos_set);
+        assert_eq!(human.runtime.death_length, 300);
+        assert!(mock.stopped);
+        assert_eq!(mock.rot_updates, 1);
+    }
+
+    #[test]
+    // GAME 0x56b8d0 (RVA 0x16b8d0) C_human::PlayStep
+    fn play_step_rva_16b8d0_blends_position_channels_and_ticks_model() {
+        #[derive(Default)]
+        struct StepMock {
+            scaled_time: i32,
+            stopped: Vec<u32>,
+            blends: Vec<(u32, f32)>,
+            ticks: Vec<i32>,
+            placed_pos: Option<[f32; 3]>,
+            sector_pos: Option<[f32; 3]>,
+        }
+        impl HumanPlayStepBackend for StepMock {
+            fn cutscene_scaled_time(&self) -> i32 {
+                self.scaled_time
+            }
+            fn call_person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn cutscene_get_anim_by_index(&self, _: usize) -> Option<HumanCutsceneAnim> {
+                None
+            }
+            fn model_stop_animation(&mut self, channel: u32) {
+                self.stopped.push(channel);
+            }
+            fn model_set_anim_blend(&mut self, channel: u32, blend: f32) {
+                self.blends.push((channel, blend));
+            }
+            fn model_tick(&mut self, dt_ms: i32) {
+                self.ticks.push(dt_ms);
+            }
+            fn model_update(&mut self) {}
+            fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], _: [f32; 4]) {
+                self.placed_pos = Some(pos);
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                self.placed_pos.unwrap_or([0.0; 3])
+            }
+            fn base_frame_world_pos(&self) -> Option<[f32; 3]> {
+                None
+            }
+            fn scene_set_frame_sector_pos(&mut self, pos: [f32; 3]) {
+                self.sector_pos = Some(pos);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 0,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 6,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 100,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [10.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 6,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        human.runtime.cutscene_records.cur = Some(0);
+        human.runtime.cutscene_step = 300;
+        human.runtime.cutscene_blending = true;
+        human.runtime.cutscene_channel_0 = true;
+        human.runtime.cutscene_blend = 0.0;
+        let mut mock = StepMock {
+            scaled_time: 50,
+            ..Default::default()
+        };
+        human.play_step(16, &mut mock);
+        assert_eq!(human.runtime.cutscene_step, -1);
+        assert!(!human.runtime.cutscene_blending);
+        assert_eq!(mock.stopped, vec![1]);
+        assert_eq!(mock.ticks, vec![300]);
+        assert_eq!(mock.placed_pos, Some([5.0, 0.0, 0.0]));
+        assert_eq!(mock.sector_pos, Some([5.0, 0.5, 0.0]));
+    }
+
+    #[test]
+    // GAME 0x56c6e0 (RVA 0x16c6e0) C_human::DumpRecords
+    fn dump_records_rva_16c6e0_formats_exact_native_dump() {
+        let mut human = HumanState::construct(seed());
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 100,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0; 3],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 0x0006 | HUMAN_REC_ANIM_LOOP,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 250,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [1.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 0x0401 | HUMAN_REC_ANIM_TCK,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        let dump = human.dump_records("tommy");
+        assert_eq!(dump.filename, "tommy.dump");
         assert_eq!(
-            (human.car(), human.action_state(), human.velocity()),
-            before
-        );
-    }
-    #[test]
-    // GAME 0x5757c0 (RVA 0x1757c0) C_human::GameDone (mafia-re 113b5b6
-    // game/actors/C_human.cpp:3407): explicit unsupported stub, model/frame/
-    // shadow/sound/using-object owners; invoking it touches no staged words.
-    fn human_game_done_rva_1757c0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.action_state(), human.anim_id(), human.next_anim_id());
-        HumanState::human_game_done_unsupported();
-        assert_eq!(
-            (human.action_state(), human.anim_id(), human.next_anim_id()),
-            before
-        );
-    }
-    #[test]
-    // GAME 0x584620 (RVA 0x184620) C_human::Shooting (mafia-re 113b5b6
-    // game/actors/C_human.cpp:7351): explicit unsupported stub, inventory/
-    // frame/police/sound/grenade/weapon/light/force-feedback owners;
-    // invoking it touches no staged words.
-    fn shooting_rva_184620_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.reloading(), human.fire_held(), human.note_fire());
-        HumanState::shooting_unsupported();
-        assert_eq!(
-            (human.reloading(), human.fire_held(), human.note_fire()),
-            before
-        );
-    }
-    #[test]
-    // GAME 0x58b8d0 (RVA 0x18b8d0) C_human::RecompileDeathPos (mafia-re
-    // 113b5b6 game/actors/C_human.cpp:9313): explicit unsupported stub,
-    // model/frame/animation-cache owners; invoking it touches no staged
-    // words.
-    fn recompile_death_pos_rva_18b8d0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.action_state(), human.anim_id(), human.next_anim_id());
-        HumanState::recompile_death_pos_unsupported();
-        assert_eq!(
-            (human.action_state(), human.anim_id(), human.next_anim_id()),
-            before
-        );
-    }
-    #[test]
-    // GAME 0x56b8d0 (RVA 0x16b8d0) C_human::PlayStep (mafia-re 113b5b6
-    // game/actors/C_human.cpp:250): explicit unsupported stub, records/
-    // cutscene/model/frame owners; invoking it touches no staged words.
-    fn play_step_rva_16b8d0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.action_state(), human.anim_id(), human.next_anim_id());
-        HumanState::play_step_unsupported(100);
-        assert_eq!(
-            (human.action_state(), human.anim_id(), human.next_anim_id()),
-            before
-        );
-    }
-    #[test]
-    // GAME 0x56c6e0 (RVA 0x16c6e0) C_human::DumpRecords (mafia-re 113b5b6
-    // game/actors/C_human.cpp:536): explicit unsupported stub, frame-name/
-    // record-list/host-file owners; invoking it touches no staged words.
-    fn dump_records_rva_16c6e0_stub_runs_without_state() {
-        let human = HumanState::construct(seed());
-        let before = (human.action_state(), human.anim_id(), human.next_anim_id());
-        HumanState::dump_records_unsupported();
-        assert_eq!(
-            (human.action_state(), human.anim_id(), human.next_anim_id()),
-            before
+            dump.content,
+            "lastKeyTime = 250\n\
+             key[0](100):   animid = 6      animflags = 8192\n\
+             key[1](250):   animid = 1025      animflags = 4096\n"
         );
     }
     #[test]
@@ -10854,180 +16658,1371 @@ mod human_state_flags_tests {
         assert_eq!(rec.owner_cleared, vec![0]);
     }
     #[test]
-    // GAME 0x56b1a0 (RVA 0x16b1a0) C_human::RecordKey (mafia-re 113b5b6
-    // game/actors/C_human.cpp:54): explicit unsupported stub, record-store/
-    // frame/cutscene-link owners; the native int verdict is preserved as Err.
-    fn rva_16b1a0_record_key_reports_unsupported() {
-        assert_eq!(RECORD_KEY_ENTRY, 0x56b1a0);
+    // GAME 0x56b1a0 (RVA 0x16b1a0) C_human::RecordKey
+    fn rva_16b1a0_record_key_records_plain_posed_links_and_throttles() {
+        struct RecMock {
+            pos: [f32; 3],
+            rot: [f32; 4],
+            names: Vec<String>,
+        }
+        impl HumanRecordKeyBackend for RecMock {
+            fn frame_pos(&self) -> [f32; 3] {
+                self.pos
+            }
+            fn frame_rot(&self) -> [f32; 4] {
+                self.rot
+            }
+            fn cutscene_add_anim_name(&mut self, name: &str) -> i32 {
+                self.names.push(name.to_string());
+                7
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.anim_id = 6;
+        let mut mock = RecMock {
+            pos: [1.0, 2.0, 3.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            names: Vec::new(),
+        };
+        assert_eq!(human.record_key(100, &mut mock), HUMAN_REC_TYPE_PLAIN);
+        // Too soon (<100ms) without pose/link => -1
+        assert_eq!(human.record_key(150, &mut mock), -1);
+        // Pose NEW allows recording after 40ms as POSED and clears NEW bit
+        human.runtime.pose_flags = HUMAN_POSEF_NEW;
+        human.runtime.pose_pos = [4.0, 5.0, 6.0];
+        assert_eq!(human.record_key(145, &mut mock), HUMAN_REC_TYPE_POSED);
+        assert_eq!(human.runtime.pose_flags, 0);
         assert_eq!(
-            HumanState::record_key_unsupported(100),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56b1a0 })
+            human.runtime.cutscene_records.records[1].pose_pos,
+            [4.0, 5.0, 6.0]
+        );
+        // New cutscene link forces immediate record and packs id=7, kind=2
+        let mut name_buf = [0u8; CUTSCENE_LINK_NAME_LEN];
+        name_buf[..4].copy_from_slice(b"car1");
+        human.cutscene_link = Some(HumanCutsceneLink {
+            is_new: true,
+            kind: 2,
+            name: name_buf,
+            pos: [0.0; 3],
+            rot: [1.0, 0.0, 0.0, 0.0],
+        });
+        assert_eq!(human.record_key(150, &mut mock), HUMAN_REC_TYPE_PLAIN);
+        assert_eq!(mock.names, vec!["car1"]);
+        let packed = human.runtime.cutscene_records.records[2].anim;
+        assert_eq!(
+            (packed >> HUMAN_REC_LINK_KIND_SHIFT) & HUMAN_REC_LINK_KIND_MASK,
+            2
+        );
+        assert_eq!(
+            (packed >> HUMAN_REC_LINK_ID_SHIFT) & HUMAN_REC_LINK_ID_MASK,
+            7
         );
     }
+
     #[test]
-    // GAME 0x56b670 (RVA 0x16b670) C_human::PlayRecord (mafia-re 113b5b6
-    // game/actors/C_human.cpp:165): explicit unsupported stub, record-store/
-    // animation-machine/cutscene/frame owners; invoking it touches no staged
-    // words.
-    fn rva_16b670_play_record_stub_runs_without_state() {
-        HumanState::play_record_unsupported(100);
+    // GAME 0x56b670 (RVA 0x16b670) C_human::PlayRecord
+    fn rva_16b670_play_record_switches_channels_and_sets_anim_time() {
+        #[derive(Default)]
+        struct PlayRecMock {
+            resets: usize,
+            person_anims: usize,
+            set_anims: Vec<(u32, u32, bool)>,
+            set_times: Vec<(u32, u32)>,
+            cleared_base: Vec<u32>,
+        }
+        impl HumanPlayRecordBackend for PlayRecMock {
+            fn anim_machine_reset(&mut self) {
+                self.resets += 1;
+            }
+            fn call_person_anim(&mut self, _: f32, _: bool, _: bool) {
+                self.person_anims += 1;
+            }
+            fn cutscene_get_anim_by_index(&self, _: usize) -> Option<HumanCutsceneAnim> {
+                Some(HumanCutsceneAnim {
+                    anim_set_id: 42,
+                    end_time: 1000,
+                    tck: Some(HumanCutsceneTck {
+                        length: 500,
+                        key_time: 100,
+                        positions: vec![[0.0; 3], [1.0, 0.0, 0.0]],
+                        directions: Vec::new(),
+                        has_directions: false,
+                    }),
+                })
+            }
+            fn model_set_animation(&mut self, id: u32, ch: u32, _: f32, looping: bool) {
+                self.set_anims.push((id, ch, looping));
+            }
+            fn model_set_anim_time(&mut self, ch: u32, t: u32) {
+                self.set_times.push((ch, t));
+            }
+            fn model_clear_base_interpolators(&mut self, other_ch: u32) {
+                self.cleared_base.push(other_ch);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.cutscene_channel_0 = true;
+        // Human animation with RESET flag
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 0,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0; 3],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 6 | HUMAN_REC_ANIM_RESET,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        let mut mock = PlayRecMock::default();
+        human.play_record(50, &mut mock);
+        assert_eq!(mock.resets, 1);
+        assert_eq!(mock.person_anims, 1);
+
+        // Cutscene timed animation with TCK + LOOP + BASE
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 100,
+            rec_type: HUMAN_REC_TYPE_TIMED,
+            pos: [0.0; 3],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: (HUMAN_REC_ANIM_CUTSCENE as u32 + 1)
+                | HUMAN_REC_ANIM_TCK
+                | HUMAN_REC_ANIM_LOOP
+                | HUMAN_REC_ANIM_BASE,
+            anim_pos: 5,
+            pose_pos: [0.0; 3],
+        });
+        human.play_record(140, &mut mock);
+        assert!(!human.runtime.cutscene_channel_0);
+        assert!(human.runtime.tck_on);
+        assert!(human.runtime.cutscene_blending);
+        assert_eq!(human.runtime.cutscene_step, 40);
+        assert_eq!(mock.set_anims, vec![(42, 1, true)]);
+        assert_eq!(mock.set_times, vec![(1, 200)]);
+        assert_eq!(mock.cleared_base, vec![0]);
     }
+
     #[test]
-    // GAME 0x56bec0 (RVA 0x16bec0) C_human::PlaceAtTime (mafia-re 113b5b6
-    // game/actors/C_human.cpp:368): explicit unsupported stub, record-store/
-    // frame owners; the native bool verdict is preserved as Err.
-    fn rva_16bec0_place_at_time_reports_unsupported() {
-        assert_eq!(PLACE_AT_TIME_ENTRY, 0x56bec0);
+    // GAME 0x56bec0 (RVA 0x16bec0) C_human::PlaceAtTime
+    fn rva_16bec0_place_at_time_seeks_interpolates_links_and_poses() {
+        #[derive(Default)]
+        struct PlaceMock {
+            placed_pos: Option<[f32; 3]>,
+            links: Vec<(Option<ActorReferenceId>, i32)>,
+            aimed_poses: Vec<[f32; 3]>,
+        }
+        impl HumanPlaceAtTimeBackend for PlaceMock {
+            fn cutscene_get_anim_by_index(&self, _: usize) -> Option<HumanCutsceneAnim> {
+                None
+            }
+            fn model_stop_animation(&mut self, _: u32) {}
+            fn model_set_animation(&mut self, _: u32, _: u32, _: f32, _: u32) {}
+            fn model_set_anim_time(&mut self, _: u32, _: i32) {}
+            fn model_tick(&mut self, _: i32) {}
+            fn model_update(&mut self) {}
+            fn frame_set_pos_rot_update(&mut self, pos: [f32; 3], _: [f32; 4]) {
+                self.placed_pos = Some(pos);
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                self.placed_pos.unwrap_or([0.0; 3])
+            }
+            fn base_frame_world_pos(&self) -> Option<[f32; 3]> {
+                None
+            }
+            fn scene_set_frame_sector_pos(&mut self, _: [f32; 3]) {}
+            fn resolve_cutscene_link_actor(&mut self, anim_id: i32) -> Option<ActorReferenceId> {
+                assert_eq!(anim_id, 0x105);
+                Some(ActorReferenceId::from_existing(55))
+            }
+            fn set_cutscene_link(&mut self, actor: Option<ActorReferenceId>, kind: i32) {
+                self.links.push((actor, kind));
+            }
+            fn pose_set_pose_normal(&mut self, _: [f32; 3]) {}
+            fn pose_set_pose_aimed(&mut self, pos: [f32; 3]) {
+                self.aimed_poses.push(pos);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        let anim_word = 6
+            | (1u32 << HUMAN_REC_LINK_KIND_SHIFT)
+            | (5u32 << HUMAN_REC_LINK_ID_SHIFT)
+            | ((HUMAN_POSEF_AIMED | HUMAN_POSEF_NEW) << HUMAN_REC_POSE_SHIFT);
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 0,
+            rec_type: HUMAN_REC_TYPE_POSED,
+            pos: [0.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: anim_word,
+            anim_pos: 0,
+            pose_pos: [7.0, 8.0, 9.0],
+        });
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 100,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [20.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: 6,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        let mut mock = PlaceMock::default();
+        assert!(human.place_at_time(25, &mut mock));
+        assert_eq!(mock.placed_pos, Some([5.0, 0.0, 0.0]));
         assert_eq!(
-            HumanState::place_at_time_unsupported(100),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56bec0 })
+            mock.links,
+            vec![(Some(ActorReferenceId::from_existing(55)), 1)]
+        );
+        assert_eq!(mock.aimed_poses, vec![[7.0, 8.0, 9.0]]);
+    }
+
+    #[test]
+    // GAME 0x56c7c0 (RVA 0x16c7c0) C_human::GetRecordPos
+    fn rva_16c7c0_get_record_pos_interpolates_and_applies_tck_offset() {
+        let mut human = HumanState::construct(seed());
+        assert_eq!(human.get_record_pos(100, &|_| None), [0.0; 3]);
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 0,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: (HUMAN_REC_ANIM_CUTSCENE as u32) | HUMAN_REC_ANIM_TCK,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 200,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [10.0, 0.0, 0.0],
+            rot: [1.0, 0.0, 0.0, 0.0],
+            anim: (HUMAN_REC_ANIM_CUTSCENE as u32) | HUMAN_REC_ANIM_TCK,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        let pos = human.get_record_pos(100, &|_| {
+            Some(HumanCutsceneAnim {
+                anim_set_id: 1,
+                end_time: 200,
+                tck: Some(HumanCutsceneTck {
+                    length: 200,
+                    key_time: 100,
+                    positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 4.0], [0.0, 0.0, 8.0]],
+                    directions: Vec::new(),
+                    has_directions: false,
+                }),
+            })
+        });
+        // Blended resets to prev.pos ([0,0,0]) then adds tck offset ([0,0,4]).
+        assert!((pos[2] - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    // GAME 0x56cc70 (RVA 0x16cc70) C_human::GetRecordRot
+    fn rva_16cc70_get_record_rot_slerps_and_applies_tck_direction() {
+        let mut human = HumanState::construct(seed());
+        assert_eq!(human.get_record_rot(100, &|_| None), [0.0; 4]);
+        let q0 = [1.0, 0.0, 0.0, 0.0];
+        let q1 = quat_make_axis_angle([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_2);
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 0,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0; 3],
+            rot: q0,
+            anim: 6,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        human.runtime.cutscene_records.push_checked(HumanRecord {
+            time: 100,
+            rec_type: HUMAN_REC_TYPE_PLAIN,
+            pos: [0.0; 3],
+            rot: q1,
+            anim: 6,
+            anim_pos: 0,
+            pose_pos: [0.0; 3],
+        });
+        let mid = human.get_record_rot(50, &|_| None);
+        let expected = quat_make_axis_angle([0.0, 1.0, 0.0], std::f32::consts::FRAC_PI_4);
+        for i in 0..4 {
+            assert!((mid[i] - expected[i]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    // GAME 0x56e3b0 (RVA 0x16e3b0) ai_loc::Update
+    fn rva_16e3b0_ai_loc_update_finds_connection_records_specials_and_prunes_stale() {
+        struct LocMock {
+            pos: [f32; 3],
+            time: u32,
+            in_conn: bool,
+        }
+        impl HumanAiLocUpdateBackend for LocMock {
+            fn web_path_num_nodes(&self) -> usize {
+                4
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                self.pos
+            }
+            fn game_time(&self) -> u32 {
+                self.time
+            }
+            fn wayfind_get_position(&mut self, _: [f32; 3], _: u32) -> (u32, u32) {
+                (2, 1)
+            }
+            fn node_num_conns(&self, _: u32) -> usize {
+                1
+            }
+            fn node_conn_other(&self, _: u32, _: usize) -> u32 {
+                3
+            }
+            fn is_in_connection(&self, _: u32, _: usize, _: [f32; 3]) -> bool {
+                self.in_conn
+            }
+            fn num_segments(&self) -> usize {
+                1
+            }
+            fn segment_num_indexes(&self, _: usize) -> usize {
+                2
+            }
+            fn segment_exist_index(&self, _: usize, node: u32) -> bool {
+                node == 3
+            }
+            fn segment_num_specials(&self, _: usize) -> usize {
+                1
+            }
+            fn segment_get_special(&self, _: usize, _: usize) -> (u32, u32) {
+                (9, 777)
+            }
+            fn segment_is_in_special(&self, _: usize, _: [f32; 3]) -> bool {
+                true
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.loc = Some(ai_loc_init(1, [0.0, 0.0, 0.0]));
+        human.runtime.loc_segs.push(AiSegStat {
+            seg_type: 1,
+            time: 100,
+            count: 1,
+            special: 55,
+        });
+        let mut mock = LocMock {
+            pos: [5.0, 0.0, 0.0],
+            time: 6000,
+            in_conn: true,
+        };
+        human.ai_loc_update(&mut mock);
+        let loc = human.runtime.loc.unwrap();
+        assert_eq!(loc.node, 2);
+        assert_eq!(loc.other_node, 3);
+        assert_eq!(loc.flags, AILOC_CONN | AILOC_UPDATED);
+        // Old special (55 @ 100ms) pruned (>4000ms old); new special (777 @ 6000ms) kept.
+        assert_eq!(human.runtime.loc_segs.len(), 1);
+        assert_eq!(human.runtime.loc_segs[0].special, 777);
+    }
+
+    #[test]
+    // GAME 0x56efd0 (RVA 0x16efd0) C_human::C_human
+    fn rva_16efd0_ctor_sets_human_type_voice_and_16_default_properties() {
+        let mut human = HumanState::construct(seed());
+        human.voice_index = 0;
+        human.ctor();
+        assert_eq!(human.runtime.actor_type, ACTOR_HUMAN);
+        assert_eq!(human.runtime.actor_subtype, ACTORSUB_HUMAN);
+        assert_eq!(human.voice_index, HUMAN_VOICE_DEFAULT);
+        assert_eq!(
+            human.properties.float_component(HUMAN_PROPERTY_ENERGY),
+            100.0
+        );
+        assert_eq!(human.properties.float_component(HUMAN_PROPERTY_SPEED), 1.0);
+        assert_eq!(human.properties.float_component(HUMAN_PROPERTY_MASS), 80.0);
+        assert_eq!(human.properties.float_component(15), 0.5);
+    }
+
+    #[test]
+    // GAME 0x56f350 (RVA 0x16f350) C_human::Init
+    fn rva_16f350_init_rejects_non_model_and_disables_targets() {
+        #[derive(Default)]
+        struct InitMock {
+            actor_ok: bool,
+            disabled: Vec<FrameReferenceId>,
+        }
+        impl HumanInitBackend for InitMock {
+            fn actor_init(&mut self) -> bool {
+                self.actor_ok
+            }
+            fn find_child_target(&self, name: &str) -> Option<FrameReferenceId> {
+                match name {
+                    "targetE" => Some(FrameReferenceId::from_existing(10)),
+                    "targetN" => Some(FrameReferenceId::from_existing(11)),
+                    _ => None,
+                }
+            }
+            fn find_child_frame(&self, name: &str) -> Option<FrameReferenceId> {
+                (name == "base").then_some(FrameReferenceId::from_existing(12))
+            }
+            fn set_frame_on(&mut self, frame: FrameReferenceId, on: bool) {
+                if !on {
+                    self.disabled.push(frame);
+                }
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.human_type_mask = 99;
+        let mut mock = InitMock {
+            actor_ok: true,
+            ..Default::default()
+        };
+        assert!(!human.init(true, false, &mut mock));
+        assert!(human.init(true, true, &mut mock));
+        assert_eq!(human.human_type_mask, 0);
+        assert_eq!(human.target_e, Some(FrameReferenceId::from_existing(10)));
+        assert_eq!(human.target_n, Some(FrameReferenceId::from_existing(11)));
+        assert_eq!(human.base_frame, Some(FrameReferenceId::from_existing(12)));
+        assert_eq!(
+            mock.disabled,
+            vec![
+                FrameReferenceId::from_existing(10),
+                FrameReferenceId::from_existing(11)
+            ]
         );
     }
+
     #[test]
-    // GAME 0x56c7c0 (RVA 0x16c7c0) C_human::GetRecordPos (mafia-re 113b5b6
-    // game/actors/C_human.cpp:565): explicit unsupported stub, record-store
-    // owner; the native S_vector verdict is preserved as Err.
-    fn rva_16c7c0_get_record_pos_reports_unsupported() {
-        assert_eq!(GET_RECORD_POS_ENTRY, 0x56c7c0);
+    // GAME 0x56f4e0 (RVA 0x16f4e0) C_human::LoadData
+    fn rva_16f4e0_load_data_parses_v1_through_v6_and_rejects_truncated() {
+        let mut human = HumanState::construct(seed());
+        assert!(!human.load_data(&[]));
+        // Truncated v6 rejected atomically
+        assert!(!human.load_data(&[HUMAN_DATA_VERSION, 1, 0, 0, 0]));
+        // Full v6 payload
+        let mut v6 = Vec::new();
+        v6.push(HUMAN_DATA_VERSION);
+        v6.extend_from_slice(&HUMAN_TYPE_POLICE.to_le_bytes());
+        v6.extend_from_slice(&10u32.to_le_bytes());
+        for i in 0..16 {
+            v6.extend_from_slice(&(i as f32 + 1.0).to_le_bytes());
+        }
+        assert!(human.load_data(&v6));
+        assert_eq!(human.human_type_mask, HUMAN_TYPE_POLICE);
+        assert_eq!(human.voice_index, 10);
+        assert_eq!(human.properties.float_component(1), 2.0);
+        // Version 4 (15 floats -> 16th fixed to 0.5)
+        let mut v4 = Vec::new();
+        v4.push(4);
+        v4.extend_from_slice(&HUMAN_TYPE_FRIEND.to_le_bytes());
+        for i in 0..15 {
+            v4.extend_from_slice(&(i as f32 * 2.0).to_le_bytes());
+        }
+        assert!(human.load_data(&v4));
+        assert_eq!(human.human_type_mask, HUMAN_TYPE_FRIEND);
+        assert_eq!(human.properties.float_component(15), 0.5);
+        // Unknown version returns true leaving data untouched
+        assert!(human.load_data(&[99]));
+        assert_eq!(human.human_type_mask, HUMAN_TYPE_FRIEND);
+    }
+
+    #[test]
+    // GAME 0x56fa20 (RVA 0x16fa20) C_human::SaveGameSave & 0x56fd30 (RVA 0x16fd30) C_human::SaveGameLoad
+    fn rva_16fa20_and_16fd30_savegame_round_trips_and_rejects_bad_version_or_truncation() {
+        #[derive(Default)]
+        struct SaveMock;
+        impl HumanSaveGameSaveBackend for SaveMock {
+            fn actor_save_game_save(&mut self, out: &mut Vec<u8>) -> bool {
+                out.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+                true
+            }
+            fn save_actor_ref(&mut self, out: &mut Vec<u8>, actor: Option<ActorReferenceId>) {
+                out.extend_from_slice(
+                    &actor.map_or(0u32, ActorReferenceId::identity).to_le_bytes(),
+                );
+            }
+            fn save_inventory(&mut self, out: &mut Vec<u8>, _: &HumanInventory) {
+                out.push(0xaa);
+            }
+        }
+        #[derive(Default)]
+        struct LoadMock {
+            wingman_lives: Vec<(i32, i32)>,
+            stolen: Vec<ActorReferenceId>,
+            forced_deaths: usize,
+            use_cars: Vec<(ActorReferenceId, i32)>,
+        }
+        impl HumanSaveGameLoadBackend for LoadMock {
+            fn actor_save_game_load(&mut self, data: &[u8], cursor: &mut usize) -> bool {
+                if *cursor + 4 > data.len() {
+                    return false;
+                }
+                *cursor += 4;
+                true
+            }
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn actor_type(&self, _: ActorReferenceId) -> u32 {
+                ACTOR_CAR
+            }
+            fn do_aimed(&mut self, _: bool) {}
+            fn set_car_free_look(&mut self, _: bool) {}
+            fn camera_enable_free_look(&mut self, _: bool, _: bool) {}
+            fn camera_leze_do_toyoty(&mut self, _: bool) {}
+            fn camera_set_car_none(&mut self) {}
+            fn camera_link(&mut self, _: Option<FrameKey>) {}
+            fn frame_link_to_primary_sector(&mut self, _: u32) {}
+            fn load_actor_ref(
+                &mut self,
+                data: &[u8],
+                cursor: &mut usize,
+            ) -> Option<ActorReferenceId> {
+                let end = cursor.checked_add(4)?;
+                let b = data.get(*cursor..end)?;
+                *cursor = end;
+                let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (id != 0).then_some(ActorReferenceId::from_existing(id))
+            }
+            fn frame_set_pos_dir_update(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn frame_set_pos_update(&mut self, _: [f32; 3]) {}
+            fn person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn intern_use_car(&mut self, car: ActorReferenceId, seat: i32) {
+                self.use_cars.push((car, seat));
+            }
+            fn car_speed_limit(&self, _: ActorReferenceId) -> f32 {
+                16.0
+            }
+            fn set_indicator_flag(&mut self, _: u32, _: bool) {}
+            fn intern_use_railway(&mut self, _: bool) {}
+            fn car_lock_vehicle(&mut self, _: ActorReferenceId, _: bool) {}
+            fn car_open_door(&mut self, _: ActorReferenceId, _: i32, _: f32, _: bool) {}
+            fn car_rot_matrix(&self, _: ActorReferenceId) -> [[f32; 4]; 4] {
+                mat4_identity()
+            }
+            fn car_is_seat_left(&self, _: ActorReferenceId, _: i32) -> bool {
+                true
+            }
+            fn load_inventory(&mut self, data: &[u8], cursor: &mut usize, _: &mut HumanInventory) {
+                if *cursor < data.len() {
+                    *cursor += 1;
+                }
+            }
+            fn change_weapon_model(&mut self) {}
+            fn player_set_wingman_name(&mut self, _: i32, _: u32) {}
+            fn player_set_wingman_lives(&mut self, w: i32, l: i32) {
+                self.wingman_lives.push((w, l));
+            }
+            fn intern_force_death(&mut self) {
+                self.forced_deaths += 1;
+            }
+            fn activate_colls(&mut self, _: i32) {}
+            fn deactivate_colls(&mut self, _: bool) {}
+            fn car_is_stolen(&mut self, car: ActorReferenceId) {
+                self.stolen.push(car);
+            }
+        }
+
+        let mut src = HumanState::construct(seed());
+        src.runtime.pos = [1.5, 2.5, 3.5];
+        src.dir = [0.0, 0.0, 1.0];
+        src.anim_id = 0x12;
+        src.seat = 2;
+        src.crouching = true;
+        src.wingman = 1;
+        src.wingman_name = 4;
+        src.track_texture = 6;
+        src.car = Some(ActorReferenceId::from_existing(77));
+        src.current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 50.0f32.to_bits());
+        let mut buf = Vec::new();
+        assert!(src.save_game_save(&mut buf, &mut SaveMock));
+        assert_eq!(buf.len(), 4 + HUMAN_SAVEGAME_STRUCT_SIZE + 8 + 1);
+
+        let mut dst = HumanState::construct(seed());
+        dst.alive = true;
+        let mut cursor = 0usize;
+        let mut load_mock = LoadMock::default();
+        assert!(dst.save_game_load(&buf, &mut cursor, &mut load_mock));
+        assert_eq!(cursor, buf.len());
+        assert_eq!(dst.runtime.pos, [1.5, 2.5, 3.5]);
+        assert_eq!(dst.next_anim_id, 0x12);
+        assert_eq!(dst.anim_id, 0);
+        assert_eq!(dst.seat, 2);
+        assert!(dst.crouching);
+        assert_eq!(dst.track_texture, 6);
         assert_eq!(
-            HumanState::get_record_pos_unsupported(100),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56c7c0 })
+            load_mock.use_cars,
+            vec![(ActorReferenceId::from_existing(77), 2)]
         );
+        assert_eq!(load_mock.stolen, vec![ActorReferenceId::from_existing(77)]);
+        assert_eq!(load_mock.wingman_lives, vec![(1, 50)]);
+
+        // Truncated buffer rejected
+        let mut bad_cur = 0;
+        assert!(!dst.save_game_load(&buf[..20], &mut bad_cur, &mut load_mock));
+        // Wrong version rejected
+        let mut bad_ver = buf.clone();
+        bad_ver[4] = 99;
+        let mut bad_cur2 = 0;
+        assert!(!dst.save_game_load(&bad_ver, &mut bad_cur2, &mut load_mock));
     }
+
     #[test]
-    // GAME 0x56cc70 (RVA 0x16cc70) C_human::GetRecordRot (mafia-re 113b5b6
-    // game/actors/C_human.cpp:668): explicit unsupported stub, record-store
-    // owner; the native S_quat verdict is preserved as Err.
-    fn rva_16cc70_get_record_rot_reports_unsupported() {
-        assert_eq!(GET_RECORD_ROT_ENTRY, 0x56cc70);
-        assert_eq!(
-            HumanState::get_record_rot_unsupported(100),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56cc70 })
-        );
-    }
-    #[test]
-    // GAME 0x56e3b0 (RVA 0x16e3b0) ai_loc::Update (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1079): explicit unsupported stub, AI owner;
-    // invoking it touches no staged words.
-    fn rva_16e3b0_ai_loc_update_stub_runs_without_state() {
+    // GAME 0x570740 (RVA 0x170740) C_human::AI
+    fn rva_170740_ai_advances_fire_steps_reloads_and_resolves_backstab_strike() {
+        #[derive(Default)]
+        struct AiMock {
+            reloaded: usize,
+            hits_dealt: Vec<f32>,
+            sounds: Vec<i32>,
+            debris: usize,
+        }
+        impl HumanAiBackend for AiMock {
+            fn is_player(&self) -> bool {
+                true
+            }
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn do_climb_in_car_lr(&mut self) {}
+            fn use_actor_out(&mut self, _: ActorReferenceId) {}
+            fn anim_machine_ext_id(&self) -> i32 {
+                0
+            }
+            fn anim_machine_del_extended_anim(&mut self, _: f32) {}
+            fn fire_step_info(&self, _: FireActionTable, step: i32) -> FireActionStep {
+                match step {
+                    0 => FireActionStep {
+                        action: FIRE_ACTION_NONE,
+                        time_ms: 10,
+                    },
+                    1 => FireActionStep {
+                        action: FIRE_ACTION_RELOAD,
+                        time_ms: 10,
+                    },
+                    _ => FireActionStep {
+                        action: FIRE_ACTION_END,
+                        time_ms: 0,
+                    },
+                }
+            }
+            fn clear_indicator_flags(&mut self, _: u32) {}
+            fn set_weapon_model_on(&mut self, _: ModelKey, _: bool) {}
+            fn stop_3d_sound(&mut self, _: i32, _: bool, _: f32) {}
+            fn shvestky_car_steal(&mut self, _: bool, _: bool) {}
+            fn camera_enable_free_look(&mut self, _: bool, _: bool) {}
+            fn rnd(&mut self, _: u32) -> u32 {
+                0
+            }
+            fn sound_set_on(&mut self, _: SoundKey, _: bool) {}
+            fn right_hand_gun_anim(&self) -> i32 {
+                1
+            }
+            fn right_hand_is_close_range(&self) -> bool {
+                false
+            }
+            fn play_reload_extended_anim(&mut self, _: &str, _: bool) {}
+            fn new_cartridge(&mut self, _: FrameKey, _: [f32; 3], _: bool, _: bool) {}
+            fn game_cheats(&self) -> u32 {
+                0
+            }
+            fn inventory_nabij_jeden(&mut self, _: &mut HumanInventory) {}
+            fn inventory_nabij(&mut self, inv: &mut HumanInventory) {
+                self.reloaded += 1;
+                inv.right_hand_mut().set_ammo(7, 7);
+            }
+            fn inventory_muze_nabit_jeden(&self, _: &HumanInventory) -> bool {
+                false
+            }
+            fn player_set_ammo(&mut self, _: u32, _: i32) {}
+            fn do_reload(&mut self) {}
+            fn strike_frame_world_pos(&self, _: usize) -> [f32; 3] {
+                [0.0, 1.0, 1.0]
+            }
+            fn world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 0.0]
+            }
+            fn world_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn set_next_coll_owners(&mut self) {}
+            fn clear_next_coll_owner(&mut self) {}
+            fn test_line_v_inner_dyn(&mut self, _: [f32; 3], _: [f32; 3]) -> Option<StrikeRayHit> {
+                Some(StrikeRayHit {
+                    is_dynamic: true,
+                    hit_pos: [0.0, 1.0, 1.0],
+                    normal: [0.0, 0.0, -1.0],
+                    material: 0,
+                    owner: Some(ActorReferenceId::from_existing(88)),
+                    owner_type: ACTOR_ENTITY,
+                    owner_material: -1,
+                    owner_human_type: HUMAN_TYPE_POLICE,
+                    owner_angry_focus: false,
+                    owner_world_pos: [0.0, 0.0, 1.5],
+                    owner_world_dir: [0.0, 0.0, 1.0],
+                    owner_energy: 100.0,
+                    frame: None,
+                })
+            }
+            fn test_shot_collision(
+                &mut self,
+                _: ActorReferenceId,
+                _: [f32; 3],
+                _: [f32; 3],
+            ) -> bool {
+                true
+            }
+            fn player_set_car_damage(&mut self, _: ActorReferenceId) {}
+            fn material_shot_sound(&self, _: i32) -> i32 {
+                -1
+            }
+            fn material_strike_sound(&self, _: u8, _: usize) -> i32 {
+                -1
+            }
+            fn particles_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn create_particle(&mut self, _: u32, _: [f32; 3], _: [f32; 3]) {}
+            fn hit_actor(
+                &mut self,
+                _: ActorReferenceId,
+                _: i32,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: [f32; 3],
+                damage: f32,
+                _: u32,
+                _: Option<FrameKey>,
+            ) {
+                self.hits_dealt.push(damage);
+            }
+            fn shvestky_active(&self) -> bool {
+                false
+            }
+            fn shvestky_human_boxing(&mut self) {}
+            fn create_crash_model(
+                &mut self,
+                _: Option<FrameKey>,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: f32,
+            ) {
+            }
+            fn break_glass(&mut self, _: Option<FrameKey>, _: [f32; 3], _: &str, _: bool) {}
+            fn generate_debris(&mut self, _: [f32; 3], _: i32, _: f32, _: f32, _: f32) {
+                self.debris += 1;
+            }
+            fn play_shoot_sound(&mut self, sound_id: i32, _: [f32; 3]) {
+                self.sounds.push(sound_id);
+            }
+        }
         let mut human = HumanState::construct(seed());
-        human.ai_loc_update_unsupported();
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(
+                GAMEITEM_BASEBALL_BAT,
+                0,
+                14,
+            ));
+        human.fire_action = FireActionTable::Custom;
+        human.fire_step = 0;
+        human.fire_time = 0;
+        human.runtime.striking = true;
+        human.runtime.num_strike_frames = 1;
+        human.strike_index = -1;
+        human.runtime.ratio_time = 100;
+        human.runtime.shots = 4.0;
+        human.runtime.hits = 2.0;
+        let mut mock = AiMock::default();
+        human.ai(25, &mut mock);
+        assert_eq!(mock.reloaded, 1);
+        assert!(!human.reloading);
+        assert!(!human.runtime.striking);
+        assert_eq!(human.runtime.hit_ratio, 0.5);
+        // Backstab with baseball bat deals target_energy + 1.0 and plays SOUND_STRIKE_BACK
+        assert_eq!(mock.hits_dealt, vec![101.0]);
+        assert_eq!(mock.sounds, vec![SOUND_STRIKE_BACK]);
     }
+
     #[test]
-    // GAME 0x56efd0 (RVA 0x16efd0) C_human::C_human (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1250): explicit unsupported stub; construction
-    // stays with the actor owner.
-    fn rva_16efd0_ctor_stub_runs_without_state() {
+    // GAME 0x572b80 (RVA 0x172b80) C_human::Update
+    fn rva_172b80_update_ramps_velocity_turns_dir_and_triggers_death_settle() {
+        #[derive(Default)]
+        struct UpdMock {
+            movements: usize,
+            recompiles: usize,
+            dyn_colls: usize,
+            guard_anims: Vec<String>,
+        }
+        impl HumanUpdateBackend for UpdMock {
+            fn is_player(&self) -> bool {
+                false
+            }
+            fn call_ai(&mut self, _: u32) {}
+            fn call_shooting(&mut self) {}
+            fn call_movement(&mut self, _: u32) {
+                self.movements += 1;
+            }
+            fn call_tick_weapon_effect(&mut self, _: u32) {}
+            fn call_person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn call_intern_use_car(&mut self, _: bool) {}
+            fn call_intern_use_railway(&mut self, _: bool) {}
+            fn call_pose_set_pose_normal(&mut self, _: [f32; 3]) {}
+            fn call_pose_interpolate(&mut self, _: u32) {}
+            fn call_update_dyn_coll(&mut self) {
+                self.dyn_colls += 1;
+            }
+            fn call_process_death_pos(&mut self, _: u32) {}
+            fn call_recompile_death_pos(&mut self) {
+                self.recompiles += 1;
+            }
+            fn dead_body_extern_ai_update(&mut self, _: u32, _: u32) {}
+            fn game_time(&self) -> u32 {
+                1000
+            }
+            fn ai_loc_update(&mut self) {}
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn car_is_formula(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn car_is_seat_left(&self, _: ActorReferenceId, _: i32) -> bool {
+                true
+            }
+            fn car_seat_pos(&self, _: ActorReferenceId, _: i32) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn car_seat_change_apply(&mut self, _: ActorReferenceId, _: i32, _: bool) {}
+            fn play_extended_anim(&mut self, name: &str, _: f32, _: f32, _: bool) -> bool {
+                self.guard_anims.push(name.to_string());
+                true
+            }
+            fn anim_machine_is_active(&self) -> bool {
+                false
+            }
+            fn anim_machine_is_blocking(&self) -> bool {
+                false
+            }
+            fn anim_machine_is_ext_on(&self) -> bool {
+                false
+            }
+            fn anim_machine_tick(&mut self, _: u32) -> u32 {
+                0
+            }
+            fn anim_machine_active_anim_time(&self) -> (u32, u32) {
+                (0, 0)
+            }
+            fn anim_machine_anim_index(&self) -> i32 {
+                0
+            }
+            fn anim_machine_tracks(&self) -> (i32, i32, bool) {
+                (-1, -1, false)
+            }
+            fn anim_machine_add_track_offset(&mut self, _: [f32; 3]) {}
+            fn shvestky_active(&self) -> bool {
+                false
+            }
+            fn shvestky_car_steal(&mut self, _: bool, _: bool) {}
+            fn frame_tick(&mut self, _: u32) {}
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn frame_world_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn base_frame_world_pos(&self) -> Option<[f32; 3]> {
+                None
+            }
+            fn scene_set_frame_sector_pos(&mut self, _: [f32; 3]) {}
+            fn frame_set_pos_dir_update(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn frame_set_pos_update(&mut self, _: [f32; 3]) {}
+            fn set_weapon_model_on(&mut self, _: ModelKey, _: bool) {}
+            fn rnd(&mut self, _: u32) -> u32 {
+                0
+            }
+            fn game_effects_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn add_blood(&mut self, _: [f32; 3], _: [f32; 3], _: f32, _: i32, _: bool) {}
+            fn look_frame_world_pos(&self, _: FrameReferenceId) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn test_move_coll(&mut self, from: [f32; 3], _: [f32; 3], _: bool) -> (bool, [f32; 3]) {
+                (false, from)
+            }
+        }
         let mut human = HumanState::construct(seed());
-        human.ctor_unsupported();
+        human.velocity = [0.0, 0.0, 2.0];
+        human.dir = [0.0, 0.0, 1.0];
+        human.turn_speed = std::f32::consts::FRAC_PI_2;
+        human.weapon_kind = WEAPON_KIND_KNIFE;
+        human.aimed = true;
+        human.runtime.dead = true;
+        let mut mock = UpdMock::default();
+        human.update(100, &mut mock);
+        assert!((human.runtime.velocity_ramp - 0.4).abs() < 1e-4);
+        assert!(human.guarding);
+        assert_eq!(mock.guard_anims, vec!["boj HPT nuz kryt.i3d"]);
+        assert_eq!(mock.movements, 1);
+        assert_eq!(mock.dyn_colls, 1);
+        assert_eq!(mock.recompiles, 1);
     }
+
     #[test]
-    // GAME 0x56f350 (RVA 0x16f350) C_human::Init (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1284): explicit unsupported stub, frame owner;
-    // the native bool verdict is preserved as Err.
-    fn rva_16f350_init_reports_unsupported() {
-        assert_eq!(INIT_ENTRY, 0x56f350);
+    // GAME 0x573e50 (RVA 0x173e50) C_human::PersonAnim
+    fn rva_173e50_person_anim_applies_stance_anim_set_walk_half_and_track() {
+        #[derive(Default)]
+        struct AnimMock {
+            played: Vec<(String, f32, Option<[f32; 3]>)>,
+            land_heights: Vec<f32>,
+        }
+        impl HumanCollisionProbe for AnimMock {
+            fn test_line_v(
+                &mut self,
+                from: [f32; 3],
+                _: [f32; 3],
+                _: u32,
+                _: u32,
+            ) -> Option<CollisionLineHit> {
+                Some(CollisionLineHit {
+                    pos: [from[0], -0.5, from[2]],
+                    normal: [0.0, 1.0, 0.0],
+                    material: 0,
+                })
+            }
+        }
+        impl HumanPersonAnimBackend for AnimMock {
+            fn is_player(&self) -> bool {
+                false
+            }
+            fn rnd(&mut self, _: u32) -> u32 {
+                10
+            }
+            fn repair_weapon_position(&mut self) {}
+            fn camera_pop_mode_and_clear_car(&mut self) {}
+            fn activate_colls(&mut self, _: i32) {}
+            fn change_dead_anim(&mut self) {}
+            fn lookup_anim_name(&self, anim_id: i32) -> Option<String> {
+                match anim_id {
+                    id if id == (ANIM_SET_SMG | ANIM_ENM_KLID_WALK) => {
+                        Some("enm klid sap walk?.i3d".into())
+                    }
+                    ANIM_JUMP1 => Some("jump1.i3d".into()),
+                    _ => None,
+                }
+            }
+            fn anim_machine_set_anim(
+                &mut self,
+                name: &str,
+                _: bool,
+                start: f32,
+                scale: Option<[f32; 3]>,
+                _: u32,
+            ) -> i32 {
+                self.played.push((name.to_string(), start, scale));
+                if name == "jump1.i3d" {
+                    1
+                } else {
+                    -1
+                }
+            }
+            fn anim_machine_del_extended_anim(&mut self, _: f32) {}
+            fn anim_machine_set_land_height(&mut self, h: f32) {
+                self.land_heights.push(h);
+            }
+            fn anim_machine_active_anim_time(&self) -> (u32, u32) {
+                (0, 600)
+            }
+            fn get_placement_from_tck(&self, _: &str) -> Option<([f32; 3], [f32; 3])> {
+                Some(([0.0, 0.0, -2.0], [0.0, 0.0, 1.0]))
+            }
+            fn frame_world_matrix(&self) -> [[f32; 4]; 4] {
+                mat4_identity()
+            }
+        }
         let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.init_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56f350 })
-        );
+        human.weapon_kind = WEAPON_KIND_SMG;
+        human.aimed = false;
+        human.runtime.anim_set = HUMAN_ANIMSET_CALM;
+        human.runtime.anim_left = true;
+        human.runtime.human_flags = HUMANF_WALK_HALF;
+        human.next_anim_id = ANIM_WALK1;
+        let mut mock = AnimMock::default();
+        human.person_anim(0.0, true, false, &mut mock);
+        assert_eq!(human.anim_id, ANIM_SET_SMG | ANIM_ENM_KLID_WALK);
+        assert_eq!(mock.played[0].0, "enm klid sap walkL.i3d");
+        assert_eq!(mock.played[0].1, 0.5);
+
+        // Tracked jump arms track_test and computes land_height from .tck
+        human.runtime.anim_set = 0;
+        human.next_anim_id = ANIM_JUMP1;
+        human.person_anim(0.0, false, true, &mut mock);
+        assert_eq!(human.action_state, HUMAN_ACTION_TRACK);
+        assert_eq!(human.runtime.track_test, 1);
+        assert_eq!(mock.land_heights, vec![-0.5]);
     }
+
     #[test]
-    // GAME 0x56f4e0 (RVA 0x16f4e0) C_human::LoadData (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1377): explicit unsupported stub, chunk owner;
-    // the native bool verdict is preserved as Err.
-    fn rva_16f4e0_load_data_reports_unsupported() {
-        assert_eq!(LOAD_DATA_ENTRY, 0x56f4e0);
+    // GAME 0x5762a0 (RVA 0x1762a0) C_human::Hit
+    fn rva_1762a0_hit_applies_headshot_multiplier_kills_and_respects_invulnerability() {
+        #[derive(Default)]
+        struct HitMock {
+            cheats: u32,
+            is_player: bool,
+            score_deltas: Vec<i32>,
+            drops: usize,
+            screams: Vec<u32>,
+            hpt_anims: Vec<i32>,
+            tick: u32,
+            render: u32,
+        }
+        impl HumanHitInCarBackend for HitMock {
+            fn actor_is_entity(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn actor_cb_hit_info(&mut self, _: ActorReferenceId, _: i32, _: f32) {}
+            fn car_set_driver_killed(&mut self, _: ActorReferenceId, _: bool) {}
+            fn car_is_seat_left(&self, _: ActorReferenceId, _: i32) -> bool {
+                true
+            }
+            fn person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn anim_machine_active_anim_time(&self) -> (u32, u32) {
+                (0, 500)
+            }
+            fn is_score_on(&self) -> bool {
+                true
+            }
+            fn is_hit_by_player(&self, _: ActorReferenceId) -> bool {
+                true
+            }
+            fn add_score(&mut self, delta: i32) {
+                self.score_deltas.push(delta);
+            }
+            fn inventory_truncate(&mut self) {}
+            fn rnd(&mut self, _: u32) -> u32 {
+                1
+            }
+            fn new_scream(&mut self, voice_id: u32) {
+                self.screams.push(voice_id);
+            }
+            fn player_set_wingman_lives(&mut self, _: i32, _: i32) {}
+        }
+        impl HumanHitBackend for HitMock {
+            fn is_self(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn is_player(&self) -> bool {
+                self.is_player
+            }
+            fn is_entity(&self) -> bool {
+                !self.is_player
+            }
+            fn racing_damage_enabled(&self) -> bool {
+                true
+            }
+            fn game_cheats(&self) -> u32 {
+                self.cheats
+            }
+            fn actor_is_player(&self, _: ActorReferenceId) -> bool {
+                true
+            }
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn actor_is_railway(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn entity_set_event_hit_from_player(&mut self) {}
+            fn call_death(&mut self) {}
+            fn clear_indicator_flags(&mut self, _: u32) {}
+            fn do_fucking_box_drop(&mut self) {}
+            fn do_dead_body_drop(&mut self) {}
+            fn anim_machine_del_extended_anim(&mut self, _: f32) {}
+            fn reset_weapon_effects(&mut self) {}
+            fn change_weapon_model(&mut self) {}
+            fn set_weapon_model_on(&mut self, _: ModelKey, _: bool) {}
+            fn stop_3d_sound(&mut self, _: i32, _: bool, _: f32) {}
+            fn shvestky_car_steal(&mut self, _: bool, _: bool) {}
+            fn camera_enable_free_look(&mut self, _: bool, _: bool) {}
+            fn anim_machine_track(&self) -> i32 {
+                -1
+            }
+            fn anim_machine_tick(&mut self, _: u32) {}
+            fn frame_set_pos_dir_update(&mut self, _: [f32; 3], _: [f32; 3]) {}
+            fn frame_set_dir_update(&mut self, _: [f32; 3]) {}
+            fn call_intern_use_car(&mut self, _: bool) {}
+            fn call_intern_use_railway(&mut self, _: bool) {}
+            fn particles_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn game_effects_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn create_particle(&mut self, _: u32, _: [f32; 3], _: [f32; 3], _: bool) {}
+            fn attacker_weapon_close_range(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn frame_world_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn actor_world_pos(&self, _: ActorReferenceId) -> [f32; 3] {
+                [0.0, 0.0, 10.0]
+            }
+            fn add_blood_splash(&mut self, _: i32, _: i32, _: i32) {}
+            fn rnd_float(&mut self) -> f32 {
+                0.5
+            }
+            fn add_blood(&mut self, _: [f32; 3], _: [f32; 3], _: f32, _: i32, _: bool) {}
+            fn actor_inc_hits(&mut self, _: ActorReferenceId) {}
+            fn death_human_talk(&mut self) {}
+            fn do_weapon_drop(&mut self) {
+                self.drops += 1;
+            }
+            fn free_hand(&mut self) {}
+            fn ff_hit(&mut self, _: f32, _: f32) {}
+            fn tick_count(&self) -> u32 {
+                self.tick
+            }
+            fn render_number(&self) -> u32 {
+                self.render
+            }
+            fn call_recompile_death_pos(&mut self) {}
+            fn call_movement(&mut self, _: u32) {}
+            fn play_hpt_extended_anim(&mut self, anim_id: i32) {
+                self.hpt_anims.push(anim_id);
+            }
+            fn model_set_active_anim_time(&mut self, _: u32) {}
+        }
         let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.load_data_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56f4e0 })
-        );
+        human.alive = true;
+        human.dir = [0.0, 0.0, 1.0];
+        human.score_bonus = true;
+        human
+            .current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 100.0f32.to_bits());
+        let mut invuln = HitMock {
+            cheats: GAMEF_INVULNERABLE,
+            is_player: true,
+            tick: 500,
+            render: 1,
+            ..Default::default()
+        };
+        assert!(!human.hit(
+            HIT_SHOT,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+            [0.0; 3],
+            80.0,
+            Some(ActorReferenceId::from_existing(1)),
+            HIT_PART_HEAD,
+            &mut invuln
+        ));
+
+        let mut mock = HitMock {
+            tick: 500,
+            render: 1,
+            ..Default::default()
+        };
+        assert!(human.hit(
+            HIT_SHOT,
+            [0.0, 0.0, -1.0],
+            [0.0; 3],
+            [0.0; 3],
+            70.0,
+            Some(ActorReferenceId::from_existing(1)),
+            HIT_PART_HEAD,
+            &mut mock
+        ));
+        // 70 * 1.5 = 105 > 100 => killed by shot + 500 bonus
+        assert!(!human.alive);
+        assert!(human.killed_by_shot);
+        assert_eq!(mock.score_deltas, vec![500]);
+        assert_eq!(mock.drops, 1);
+        assert_eq!(mock.screams, vec![VOICE_DEATH + 1]);
     }
+
     #[test]
-    // GAME 0x56fa20 (RVA 0x16fa20) C_human::SaveGameSave (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1428): explicit unsupported stub, buffer owner;
-    // the native bool verdict is preserved as Err.
-    fn rva_16fa20_save_game_save_reports_unsupported() {
-        assert_eq!(SAVE_GAME_SAVE_ENTRY, 0x56fa20);
+    // GAME 0x578290 (RVA 0x178290) C_human::HitInCar
+    fn rva_178290_hit_in_car_kills_driver_selects_anim_and_updates_wingman() {
+        #[derive(Default)]
+        struct InCarMock {
+            driver_killed: bool,
+            truncated: usize,
+            wingman: Vec<(i32, i32)>,
+        }
+        impl HumanHitInCarBackend for InCarMock {
+            fn actor_is_entity(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn actor_cb_hit_info(&mut self, _: ActorReferenceId, _: i32, _: f32) {}
+            fn car_set_driver_killed(&mut self, _: ActorReferenceId, killed: bool) {
+                self.driver_killed = killed;
+            }
+            fn car_is_seat_left(&self, _: ActorReferenceId, _: i32) -> bool {
+                true
+            }
+            fn person_anim(&mut self, _: f32, _: bool, _: bool) {}
+            fn anim_machine_active_anim_time(&self) -> (u32, u32) {
+                (0, 900)
+            }
+            fn is_score_on(&self) -> bool {
+                false
+            }
+            fn is_hit_by_player(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn add_score(&mut self, _: i32) {}
+            fn inventory_truncate(&mut self) {
+                self.truncated += 1;
+            }
+            fn rnd(&mut self, _: u32) -> u32 {
+                0
+            }
+            fn new_scream(&mut self, _: u32) {}
+            fn player_set_wingman_lives(&mut self, w: i32, l: i32) {
+                self.wingman.push((w, l));
+            }
+        }
         let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.save_game_save_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56fa20 })
-        );
+        human.alive = true;
+        human.car = Some(ActorReferenceId::from_existing(3));
+        human.seat = 0;
+        human.wingman = 0;
+        human
+            .current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 10.0f32.to_bits());
+        let mut mock = InCarMock::default();
+        assert!(human.hit_in_car(
+            HIT_SHOT,
+            [0.0; 3],
+            [0.0; 3],
+            [0.0; 3],
+            15.0,
+            None,
+            HIT_PART_BODY,
+            &mut mock
+        ));
+        assert!(!human.alive);
+        assert!(mock.driver_killed);
+        assert_eq!(human.next_anim_id, ANIM_SMRT_AUTO_RIDIC01);
+        assert_eq!(human.action_state, HUMAN_ACTION_DEAD);
+        assert_eq!(human.runtime.dead_time, 900);
+        assert_eq!(mock.truncated, 1);
+        assert_eq!(mock.wingman, vec![(0, 0)]);
     }
+
     #[test]
-    // GAME 0x56fd30 (RVA 0x16fd30) C_human::SaveGameLoad (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1494): explicit unsupported stub, buffer owner;
-    // the native bool verdict is preserved as Err.
-    fn rva_16fd30_save_game_load_reports_unsupported() {
-        assert_eq!(SAVE_GAME_LOAD_ENTRY, 0x56fd30);
+    // GAME 0x5784a0 (RVA 0x1784a0) C_human::Collision
+    fn rva_1784a0_collision_dispatches_fast_car_hit_side_jump_and_wagon_lethal() {
+        #[derive(Default)]
+        struct CollMock {
+            hits: Vec<(i32, f32)>,
+            side_jumps: usize,
+            run_over_sounds: usize,
+            police_kills: usize,
+        }
+        impl HumanCollisionProbe for CollMock {
+            fn test_line_v(
+                &mut self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: u32,
+                _: u32,
+            ) -> Option<CollisionLineHit> {
+                None
+            }
+        }
+        impl HumanCollisionBackend for CollMock {
+            fn anim_machine_track(&self) -> i32 {
+                -1
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [0.0; 3]
+            }
+            fn actor_world_pos(&self, _: ActorReferenceId) -> [f32; 3] {
+                [2.0, 0.0, 0.0]
+            }
+            fn test_col_hierarchy(
+                &mut self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: ActorReferenceId,
+            ) -> Option<f32> {
+                None
+            }
+            fn frame_set_pos_update(&mut self, _: [f32; 3]) {}
+            fn call_hit(
+                &mut self,
+                hit_type: i32,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: [f32; 3],
+                damage: f32,
+                _: ActorReferenceId,
+            ) {
+                self.hits.push((hit_type, damage));
+            }
+            fn do_side_jump(&mut self, _: [f32; 3], _: [f32; 3]) {
+                self.side_jumps += 1;
+            }
+            fn game_sounds_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn play_3d_sound(&mut self, sound_id: u32, _: [f32; 3]) {
+                if sound_id == SOUND_RUN_OVER {
+                    self.run_over_sounds += 1;
+                }
+            }
+            fn shvestky_active(&self) -> bool {
+                true
+            }
+            fn car_driver(&self, _: ActorReferenceId) -> Option<ActorReferenceId> {
+                Some(ActorReferenceId::from_existing(1))
+            }
+            fn shvestky_next_na_sracky(&mut self, _: Option<ActorReferenceId>) {
+                self.police_kills += 1;
+            }
+        }
         let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.save_game_load_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x56fd30 })
-        );
-    }
-    #[test]
-    // GAME 0x570740 (RVA 0x170740) C_human::AI (mafia-re 113b5b6
-    // game/actors/C_human.cpp:1730): explicit unsupported stub, AI owner;
-    // invoking it touches no staged words.
-    fn rva_170740_ai_stub_runs_without_state() {
-        let mut human = HumanState::construct(seed());
-        human.ai_unsupported(16);
-    }
-    #[test]
-    // GAME 0x572b80 (RVA 0x172b80) C_human::Update (mafia-re 113b5b6
-    // game/actors/C_human.cpp:2338): explicit unsupported stub, simulation
-    // owners; invoking it touches no staged words.
-    fn rva_172b80_update_stub_runs_without_state() {
-        let mut human = HumanState::construct(seed());
-        human.update_unsupported(16);
-    }
-    #[test]
-    // GAME 0x573e50 (RVA 0x173e50) C_human::PersonAnim (mafia-re 113b5b6
-    // game/actors/C_human.cpp:2743): explicit unsupported stub, animation
-    // owner; invoking it touches no staged words.
-    fn rva_173e50_person_anim_stub_runs_without_state() {
-        let mut human = HumanState::construct(seed());
-        human.person_anim_unsupported(0.5, true, false);
-    }
-    #[test]
-    // GAME 0x5762a0 (RVA 0x1762a0) C_human::Hit (mafia-re 113b5b6
-    // game/actors/C_human.cpp:3729): explicit unsupported stub, collision/
-    // actor owners; the native bool verdict is preserved as Err.
-    fn rva_1762a0_hit_reports_unsupported() {
-        assert_eq!(HIT_ENTRY, 0x5762a0);
-        let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.hit_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x5762a0 })
-        );
-    }
-    #[test]
-    // GAME 0x578290 (RVA 0x178290) C_human::HitInCar (mafia-re 113b5b6
-    // game/actors/C_human.cpp:4358): explicit unsupported stub, collision/
-    // actor owners; the native bool verdict is preserved as Err.
-    fn rva_178290_hit_in_car_reports_unsupported() {
-        assert_eq!(HIT_IN_CAR_ENTRY, 0x578290);
-        let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.hit_in_car_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x578290 })
-        );
-    }
-    #[test]
-    // GAME 0x5784a0 (RVA 0x1784a0) C_human::Collision (mafia-re 113b5b6
-    // game/actors/C_human.cpp:4413): explicit unsupported stub, collision/
-    // actor owners; the native bool verdict is preserved as Err.
-    fn rva_1784a0_collision_reports_unsupported() {
-        assert_eq!(COLLISION_ENTRY, 0x5784a0);
-        let mut human = HumanState::construct(seed());
-        assert_eq!(
-            human.collision_unsupported(),
-            Err(HumanSmallProbeError::Unsupported { entry: 0x5784a0 })
-        );
+        human.alive = false;
+        human
+            .current_properties
+            .set_component_bits(HUMAN_PROPERTY_ENERGY, 80.0f32.to_bits());
+        let mut mock = CollMock::default();
+        // Slow car => side jump
+        assert!(!human.collision(
+            Some(ActorReferenceId::from_existing(5)),
+            ACTOR_CAR,
+            [0.0; 3],
+            [2.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+            &mut mock
+        ));
+        assert_eq!(mock.side_jumps, 1);
+        assert_eq!(mock.police_kills, 1);
+        // Fast car (speed 8.0 -> 5.5 -> >5.0 plays SOUND_RUN_OVER, damage 5.5*4.2=23.1)
+        assert!(!human.collision(
+            Some(ActorReferenceId::from_existing(5)),
+            ACTOR_CAR,
+            [0.0; 3],
+            [8.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+            &mut mock
+        ));
+        assert_eq!(mock.hits[0].0, HIT_CAR);
+        assert!((mock.hits[0].1 - 23.1).abs() < 1e-3);
+        assert_eq!(mock.run_over_sounds, 1);
+        // Fast wagon => instant lethal (energy + 1.0) * 4.2
+        assert!(!human.collision(
+            Some(ActorReferenceId::from_existing(6)),
+            ACTOR_WAGON,
+            [0.0; 3],
+            [4.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+            &mut mock
+        ));
+        assert_eq!(mock.hits[1].0, HIT_EXPLOSION);
+        assert!((mock.hits[1].1 - 81.0 * 4.2).abs() < 1e-2);
     }
     #[test]
     // GAME 0x5878d0 (RVA 0x1878d0) C_human::_intern_ForceDeath
@@ -12074,14 +19069,183 @@ mod human_state_flags_tests {
         assert_eq!(over_frame.pos, [0.0, 0.0, 2.0]);
     }
     #[test]
-    // GAME 0x56d130 (RVA 0x16d130) human_notify_callback (mafia-re 113b5b6
-    // game/actors/C_human.cpp:784): explicit unsupported stub, frame/sound/
-    // scene/material owners; the native uint answer is preserved as Err.
-    fn rva_16d130_human_notify_callback_reports_unsupported() {
-        assert_eq!(HUMAN_NOTIFY_CALLBACK_ENTRY, 0x56d130);
+    // GAME 0x56d130 (RVA 0x16d130) human_notify_callback
+    fn rva_16d130_human_notify_callback_dispatches_steps_doors_weapons_and_screams() {
+        #[derive(Default)]
+        struct NotifyMock {
+            game_time: u32,
+            offences: i32,
+            emitted: usize,
+            tracks: usize,
+            doors: Vec<f32>,
+            effects: Vec<i32>,
+            screams: Vec<u32>,
+            grenades: Vec<i32>,
+        }
+        impl HumanNotifyBackend for NotifyMock {
+            fn has_frame(&self) -> bool {
+                true
+            }
+            fn actor_type(&self) -> u32 {
+                ACTOR_PLAYER
+            }
+            fn game_time(&self) -> u32 {
+                self.game_time
+            }
+            fn game_sounds_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn particles_option(&self) -> u32 {
+                OPTION_HIGH as u32
+            }
+            fn camera_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 0.0]
+            }
+            fn frame_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 5.0]
+            }
+            fn frame_world_dir(&self) -> [f32; 3] {
+                [0.0, 0.0, 1.0]
+            }
+            fn notify_frame_world_pos(&self) -> [f32; 3] {
+                [0.0, 0.0, 5.0]
+            }
+            fn material_step_sound(&self, _: u8) -> u32 {
+                12
+            }
+            fn sound_is_playing(&self, _: SoundKey) -> bool {
+                false
+            }
+            fn sound_set_on(&mut self, _: SoundKey, _: bool, _: bool) {}
+            fn sound_construct(&mut self, _: SoundKey, _: u32) -> bool {
+                true
+            }
+            fn sound_set_volume(&mut self, _: SoundKey, _: f32) {}
+            fn sound_set_pos_and_update(&mut self, _: SoundKey, _: [f32; 3]) {}
+            fn sound_arena_emit(&mut self, _: [f32; 3], _: f32, _: f32, _: i32) {
+                self.emitted += 1;
+            }
+            fn child_world_pos(&self, _: &str) -> Option<[f32; 3]> {
+                Some([0.0, 0.0, 5.0])
+            }
+            fn create_track_effect(
+                &mut self,
+                _: [f32; 3],
+                _: [f32; 3],
+                _: [f32; 3],
+                _: [f32; 3],
+                _: u8,
+                _: f32,
+            ) {
+                self.tracks += 1;
+            }
+            fn play_3d_sound(&mut self, _: u32, _: [f32; 3], _: f32) {}
+            fn do_snd_car_door(&self) -> bool {
+                true
+            }
+            fn actor_is_car(&self, _: ActorReferenceId) -> bool {
+                true
+            }
+            fn car_is_formula(&self, _: ActorReferenceId) -> bool {
+                false
+            }
+            fn open_car_door(&mut self, _: ActorReferenceId, _: i32, ratio: f32, _: bool) {
+                self.doors.push(ratio);
+            }
+            fn target_add_weapon(&mut self, _: FrameKey, _: Option<ModelKey>) {}
+            fn target_delete_weapon(&mut self, _: FrameKey, _: Option<ModelKey>) {}
+            fn link_weapon_to_left_hand(&mut self, _: ModelKey, _: Option<FrameKey>, _: u32) {}
+            fn reset_and_link_weapon_to_right_hand(&mut self, _: ModelKey, _: Option<FrameKey>) {}
+            fn change_weapon_model(&mut self) {}
+            fn strike_frame_world_pos(&self, _: usize) -> [f32; 3] {
+                [1.0, 2.0, 3.0]
+            }
+            fn right_hand_weapon_sound_id(&self) -> u32 {
+                7
+            }
+            fn weapon_model_world_pos(&self, _: ModelKey) -> [f32; 3] {
+                [0.0, 1.0, 0.0]
+            }
+            fn spawn_thrown_grenade(&mut self, kind: i32, _: [f32; 3], _: [f32; 3]) {
+                self.grenades.push(kind);
+            }
+            fn remove_right_hand_item(&mut self) {}
+            fn anim_machine_stage_blending(&self) -> (bool, f32) {
+                (true, 1.0)
+            }
+            fn anim_machine_set_blend(&mut self, _: f32) {}
+            fn start_weapon_effect(&mut self, effect: i32) {
+                self.effects.push(effect);
+            }
+            fn create_particle(&mut self, _: u32, _: [f32; 3], _: [f32; 3]) {}
+            fn police_offence_count(&self) -> i32 {
+                self.offences
+            }
+            fn new_scream(&mut self, voice_id: u32) {
+                self.screams.push(voice_id);
+            }
+        }
+        let mut human = HumanState::construct(seed());
+        human.runtime.step_sound = Some(SoundKey::for_test(
+            FrameKey(1),
+            FrameReferenceId::from_existing(1),
+        ));
+        human.track_steps = 2;
+        human.track_steps_max = 10;
+        human.using_car = Some(ActorReferenceId::from_existing(5));
+        human.runtime.weapon_model = Some(ModelKey(FrameKey(2)));
+        human.runtime.throw_dir = [0.0, 0.0, 10.0];
+        human
+            .inventory
+            .set_right_hand(HumanInventoryItem::from_weapon_parts(
+                GAMEITEM_GRENADE as u16,
+                1,
+                0,
+            ));
+        let mut mock = NotifyMock {
+            game_time: 1000,
+            offences: 3,
+            ..Default::default()
+        };
         assert_eq!(
-            human_notify_callback_unsupported(0, 1, 0),
-            Err(HumanNotifyError::Unsupported { entry: 0x56d130 })
+            human_notify_callback(Some(&mut human), 0, NOTE_STEP_R, 0, &mut mock),
+            0
+        );
+        // Cooldown <= 300 ms suppresses second step
+        mock.game_time = 1200;
+        assert_eq!(
+            human_notify_callback(Some(&mut human), 0, NOTE_STEP_L, 0, &mut mock),
+            0
+        );
+        assert_eq!(mock.emitted, 1);
+        assert_eq!(mock.tracks, 1);
+        assert_eq!(human.track_steps, 1);
+
+        human_notify_callback(Some(&mut human), 0, NOTE_DOOR_OPEN, 0, &mut mock);
+        human_notify_callback(Some(&mut human), 0, NOTE_DOOR_CLOSE, 0, &mut mock);
+        assert_eq!(mock.doors, vec![1.0, 0.0]);
+
+        human_notify_callback(Some(&mut human), 0, NOTE_FIRE_HOLD, 0, &mut mock);
+        assert!(human.fire_held && human.note_fire);
+        human_notify_callback(Some(&mut human), 0, NOTE_FIRE_RELEASE, 0, &mut mock);
+        assert!(!human.fire_held && !human.note_fire);
+
+        human_notify_callback(Some(&mut human), 0, WEAPON_EFFECT_PUMP as u32, 0, &mut mock);
+        assert_eq!(mock.effects, vec![WEAPON_EFFECT_PUMP]);
+
+        human_notify_callback(Some(&mut human), 0, NOTE_THROW, 0, &mut mock);
+        assert_eq!(mock.grenades, vec![NEWGRENADE_GRENADE]);
+
+        human_notify_callback(Some(&mut human), 0, NOTE_POLICE_SCREAM_1, 0, &mut mock);
+        human_notify_callback(Some(&mut human), 0, NOTE_POLICE_SCREAM_2, 0, &mut mock);
+        human_notify_callback(Some(&mut human), 0, NOTE_SCREAM_88, 0, &mut mock);
+        assert_eq!(
+            mock.screams,
+            vec![
+                VOICE_POLICE_SCREAM1_OFFENCES3,
+                VOICE_POLICE_SCREAM2_OFFENCES2,
+                VOICE_UNKNOWN_88
+            ]
         );
     }
     #[test]
@@ -14872,6 +22036,9 @@ mod working_name_small_leaves_tests {
 pub struct AiLoc {
     pub actor: u32,
     pub pos: [f32; 3],
+    pub node: u32,
+    pub other_node: u32,
+    pub conn: u32,
     pub flags: u32,
     pub time: u32,
 }
@@ -14881,6 +22048,9 @@ pub fn ai_loc_init(actor: u32, world_pos: [f32; 3]) -> AiLoc {
     AiLoc {
         actor,
         pos: world_pos,
+        node: 0,
+        other_node: 0,
+        conn: 0,
         flags: 0,
         time: 0,
     }
@@ -15385,25 +22555,308 @@ pub enum HumanNotifyError {
     Unsupported { entry: u32 },
 }
 
-/// GAME 0x56d130 (RVA 0x16d130, VA 0x56d130) human_notify_callback (mafia-re
-/// 113b5b6 game/actors/C_human.cpp:784) EXPLICIT UNSUPPORTED STUB: the
-/// model's animation-note dispatch (step sounds/tracks, car doors, weapon
-/// hand swaps, grenade throw, weapon effects, screams) needs the frame,
-/// sound, scene and material owners, so no note is handled; the stub exists
-/// only to pin the address while those owners stay DEFERRED. The native
-/// `uint` answer is preserved in the return type.
+/// Entry VA of `human_notify_callback` (`Game.exe` RVA `0x16d130`, VA `0x56d130`),
+/// ported in [`human_notify_callback`].
 pub const HUMAN_NOTIFY_CALLBACK_ENTRY: u32 = 0x56d130;
 
-/// GAME 0x56d130 (RVA 0x16d130, VA 0x56d130) note-callback stub. The frame
-/// owner is deferred, so only the staged note words cross the boundary.
-pub fn human_notify_callback_unsupported(
+/// GAME 0x56d130 (RVA 0x16d130, VA 0x56d130) `human_notify_callback`
+/// (`C_human.cpp:801-1086`): dispatches all model animation-note events on a
+/// human's `"notify"` frame — footstep audio/arena/tracks, fall sounds and
+/// landing particles, car doors, note-fire holds, weapon hand/target swaps,
+/// weapon change/sound, grenade throws, stage-blend finish, reload/pump weapon
+/// effects, car-sit audio, and police/generic screams. Always returns `0`.
+pub fn human_notify_callback(
+    human: Option<&mut HumanState>,
     _message: u32,
-    _param1: u32,
+    param1: u32,
     _param2: u32,
-) -> Result<u32, HumanNotifyError> {
-    Err(HumanNotifyError::Unsupported {
-        entry: HUMAN_NOTIFY_CALLBACK_ENTRY,
-    })
+    backend: &mut dyn HumanNotifyBackend,
+) -> u32 {
+    if !backend.has_frame() {
+        return 0;
+    }
+    let Some(human) = human else {
+        return 0;
+    };
+    let actor_type = backend.actor_type();
+    if actor_type != ACTOR_ENTITY && actor_type != ACTOR_PLAYER {
+        return 0;
+    }
+    match param1 {
+        NOTE_STEP_R | NOTE_STEP_L => {
+            let game_time = backend.game_time();
+            if game_time.wrapping_sub(human.runtime.step_time) <= 300 {
+                return 0;
+            }
+            human.runtime.step_time = game_time;
+            let speed_prop = human.current_properties.speed_factor();
+            let raw_vol = if speed_prop > 0.0 && speed_prop.is_finite() {
+                vec3_magnitude(human.velocity) / speed_prop / 2.4
+            } else {
+                0.5
+            };
+            let volume = if raw_vol.is_finite() {
+                raw_vol.clamp(0.5, 1.0)
+            } else {
+                0.5
+            };
+            let sound_min = if actor_type == ACTOR_PLAYER {
+                OPTION_MEDIUM
+            } else {
+                OPTION_HIGH as u32
+            };
+            let mat_sound = backend.material_step_sound(human.runtime.ground_material);
+            let cam_d = vec3_sub(backend.camera_world_pos(), backend.frame_world_pos());
+            if backend.game_sounds_option() >= sound_min
+                && mat_sound != 0
+                && vec3_square(cam_d) < 625.0
+            {
+                if let Some(step_snd) = human.runtime.step_sound {
+                    if !backend.sound_is_playing(step_snd) {
+                        backend.sound_set_on(step_snd, false, false);
+                    }
+                    if backend.sound_construct(step_snd, mat_sound) {
+                        backend.sound_set_on(step_snd, true, false);
+                        backend.sound_set_volume(step_snd, volume);
+                    }
+                }
+            }
+            let notify_pos = backend.notify_frame_world_pos();
+            backend.sound_arena_emit(notify_pos, volume * 10.0, 0.5, 1);
+            if human.track_steps <= 0 {
+                return 0;
+            }
+            human.track_steps = human.track_steps.wrapping_sub(1);
+            let foot_name = if param1 == NOTE_STEP_R {
+                "r_foot"
+            } else {
+                "l_foot"
+            };
+            if let Some(foot_pos) = backend.child_world_pos(foot_name) {
+                let track_pos = [foot_pos[0], foot_pos[1] + 0.3, foot_pos[2]];
+                let alpha = if human.track_steps_max > 0 {
+                    (f32::from(human.track_steps) + 2.0) / f32::from(human.track_steps_max)
+                } else {
+                    1.0
+                }
+                .clamp(0.0, 1.0);
+                backend.create_track_effect(
+                    track_pos,
+                    [0.0, -1.0, 0.0],
+                    backend.frame_world_dir(),
+                    [0.08, 0.16, 0.5],
+                    human.track_texture,
+                    alpha,
+                );
+            }
+        }
+        NOTE_FALL_LOWER => {
+            if backend.game_sounds_option() >= OPTION_HIGH as u32 {
+                let vol = if (ANIM_JUMPL1..=ANIM_JUMPR3).contains(&human.anim_id) {
+                    0.5
+                } else {
+                    1.0
+                };
+                let wp = backend.frame_world_pos();
+                backend.play_3d_sound(SOUND_FALL_LOWER, [wp[0], wp[1] + 1.0, wp[2]], vol);
+            }
+        }
+        NOTE_DOOR_OPEN | NOTE_DOOR_CLOSE => {
+            if backend.do_snd_car_door() {
+                let ratio = if param1 == NOTE_DOOR_OPEN { 1.0 } else { 0.0 };
+                if let Some(c) = human.using_car {
+                    if backend.actor_is_car(c) {
+                        backend.open_car_door(c, human.seat, ratio, false);
+                        return 0;
+                    }
+                }
+                if let Some(c) = human.car {
+                    if backend.actor_is_car(c) {
+                        backend.open_car_door(c, human.seat, ratio, false);
+                        return 0;
+                    }
+                }
+                if let Some(c) = human.runtime.last_car {
+                    if backend.actor_is_car(c) {
+                        backend.open_car_door(c, human.seat, ratio, false);
+                    }
+                }
+            }
+        }
+        NOTE_FIRE_HOLD => {
+            human.fire_held = true;
+            human.note_fire = true;
+        }
+        NOTE_FIRE_RELEASE => {
+            human.fire_held = false;
+            human.note_fire = false;
+        }
+        NOTE_WEAPON_TO_TARGET => {
+            if (human.weapon_kind == WEAPON_KIND_RIFLE || human.weapon_kind == WEAPON_KIND_SMG)
+                && !human.loading_shells
+            {
+                if let Some(lht) = human.runtime.left_hand_target {
+                    backend.target_add_weapon(lht, human.runtime.weapon_model);
+                }
+            }
+        }
+        NOTE_WEAPON_FROM_TARGET => {
+            if human.weapon_kind == WEAPON_KIND_RIFLE || human.weapon_kind == WEAPON_KIND_SMG {
+                if let Some(lht) = human.runtime.left_hand_target {
+                    backend.target_delete_weapon(lht, human.runtime.weapon_model);
+                    human.weapon_displaced = true;
+                }
+            }
+        }
+        NOTE_WEAPON_TO_LEFT_HAND => {
+            if human.weapon_kind == WEAPON_KIND_RIFLE || human.weapon_kind == WEAPON_KIND_SMG {
+                if let Some(lht) = human.runtime.left_hand_target {
+                    if let Some(wm) = human.runtime.weapon_model {
+                        backend.target_delete_weapon(lht, Some(wm));
+                        backend.link_weapon_to_left_hand(
+                            wm,
+                            human.runtime.left_hand,
+                            I3DLINK_UPDMATRIX,
+                        );
+                        human.weapon_displaced = true;
+                    }
+                }
+            }
+        }
+        NOTE_WEAPON_TO_RIGHT_HAND => {
+            if !human.loading_shells && human.weapon_kind != 0 {
+                if let Some(lht) = human.runtime.left_hand_target {
+                    if let Some(wm) = human.runtime.weapon_model {
+                        backend.reset_and_link_weapon_to_right_hand(wm, human.runtime.right_hand);
+                        if human.weapon_kind == WEAPON_KIND_RIFLE
+                            || human.weapon_kind == WEAPON_KIND_SMG
+                        {
+                            backend.target_add_weapon(lht, Some(wm));
+                        }
+                    }
+                }
+            }
+        }
+        NOTE_CHANGE_WEAPON => {
+            if human.changing_weapon {
+                backend.change_weapon_model();
+            }
+        }
+        NOTE_WEAPON_SOUND => {
+            let count = human.runtime.num_strike_frames.min(4);
+            if count > 0 {
+                human.runtime.striking = true;
+                for i in 0..count {
+                    human.runtime.strike_pos[i] = backend.strike_frame_world_pos(i);
+                }
+            }
+            if let Some(ws) = human.runtime.weapon_sound {
+                if backend.sound_is_playing(ws) {
+                    backend.sound_set_on(ws, false, false);
+                }
+                let pos = if human.crouching {
+                    [0.0, 0.6, 1.0]
+                } else {
+                    [0.0, 1.3, 1.0]
+                };
+                backend.sound_set_pos_and_update(ws, pos);
+                let sid = backend.right_hand_weapon_sound_id();
+                let _ = backend.sound_construct(ws, sid);
+                backend.sound_set_on(ws, true, true);
+            }
+        }
+        NOTE_THROW => {
+            if let Some(wm) = human.runtime.weapon_model {
+                let dir_norm = vec3_normalize(human.runtime.throw_dir);
+                let pos = vec3_add(backend.weapon_model_world_pos(wm), dir_norm);
+                let kind = if i32::from(human.inventory.right_hand().item_id()) == GAMEITEM_GRENADE
+                {
+                    NEWGRENADE_GRENADE
+                } else {
+                    NEWGRENADE_MOLOTOV
+                };
+                backend.spawn_thrown_grenade(kind, pos, human.runtime.throw_dir);
+                backend.remove_right_hand_item();
+                backend.change_weapon_model();
+            }
+        }
+        NOTE_STAGE_BLEND_END => {
+            let (stage_blending, blend_speed) = backend.anim_machine_stage_blending();
+            if stage_blending {
+                backend.anim_machine_set_blend(if blend_speed > 0.0 { 1.0 } else { 0.0 });
+            }
+        }
+        x if x == WEAPON_EFFECT_OPEN as u32
+            || x == WEAPON_EFFECT_CLOSE as u32
+            || x == WEAPON_EFFECT_PUMP as u32
+            || x == WEAPON_EFFECT_SHELLS as u32
+            || x == WEAPON_EFFECT_NEW_CLIP as u32 =>
+        {
+            if human.reload_effects || x == WEAPON_EFFECT_PUMP as u32 {
+                backend.start_weapon_effect(x as i32);
+            }
+        }
+        NOTE_CAR_SIT => {
+            let sound_min = if actor_type == ACTOR_PLAYER {
+                OPTION_MEDIUM
+            } else {
+                OPTION_HIGH as u32
+            };
+            if backend.game_sounds_option() >= sound_min {
+                let mut sid = SOUND_CAR_SIT;
+                if let Some(c) = human.car {
+                    if backend.actor_is_car(c) && backend.car_is_formula(c) {
+                        sid = SOUND_SPORTCAR_SIT;
+                    }
+                }
+                if let Some(c) = human.using_car {
+                    if backend.actor_is_car(c) && backend.car_is_formula(c) {
+                        sid = SOUND_SPORTCAR_SIT;
+                    }
+                }
+                let wp = backend.frame_world_pos();
+                backend.play_3d_sound(sid, [wp[0], wp[1] + 1.0, wp[2]], 1.0);
+            }
+        }
+        NOTE_FALL_UPPER => {
+            if backend.game_sounds_option() >= OPTION_HIGH as u32 {
+                let vol = if (ANIM_JUMPL1..=ANIM_JUMPR3).contains(&human.anim_id) {
+                    0.3
+                } else {
+                    1.0
+                };
+                let wp = backend.frame_world_pos();
+                backend.play_3d_sound(SOUND_FALL_UPPER, [wp[0], wp[1] + 1.0, wp[2]], vol);
+                if human.runtime.rendered && backend.particles_option() >= OPTION_HIGH as u32 {
+                    if let Some(back_pos) = backend.child_world_pos("back2") {
+                        backend.create_particle(PARTICLE_LANDING, back_pos, [0.0, 1.0, 0.0]);
+                    }
+                }
+            }
+        }
+        NOTE_POLICE_SCREAM_1 => match backend.police_offence_count() {
+            1 => backend.new_scream(VOICE_POLICE_SCREAM1_OFFENCES1),
+            2 => backend.new_scream(VOICE_POLICE_SCREAM1_OFFENCES2),
+            3 => backend.new_scream(VOICE_POLICE_SCREAM1_OFFENCES3),
+            _ => {}
+        },
+        NOTE_POLICE_SCREAM_2 => match backend.police_offence_count() {
+            1 => backend.new_scream(VOICE_POLICE_SCREAM2_OFFENCES1),
+            2 | 3 => backend.new_scream(VOICE_POLICE_SCREAM2_OFFENCES2),
+            _ => {}
+        },
+        NOTE_POLICE_SCREAM_3 => match backend.police_offence_count() {
+            1 => backend.new_scream(VOICE_POLICE_SCREAM3_OFFENCES1),
+            2 => backend.new_scream(VOICE_POLICE_SCREAM3_OFFENCES2),
+            3 => backend.new_scream(VOICE_POLICE_SCREAM3_OFFENCES3),
+            _ => {}
+        },
+        NOTE_SCREAM_88 => {
+            backend.new_scream(VOICE_UNKNOWN_88);
+        }
+        _ => {}
+    }
+    0
 }
 
 #[cfg(test)]

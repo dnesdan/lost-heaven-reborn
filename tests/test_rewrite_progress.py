@@ -610,10 +610,14 @@ class RewriteProgressTests(unittest.TestCase):
         # 12 C_ai_driver, 7 C_airplane, 4 C_car_ex, 3 C_rail_generator, 3 C_turnout,
         # 2 C_door, 11 Menu, 5 C_player, 4 IShow, 2 C_Vehicle engine, 2 Police) in M13,
         # plus -51 stubs graduated to real ports (29 C_human Batch 1, 8 actor_world,
-        # 5 C_traffic_generator/C_game, 5 C_program, 4 single-stub modules) in M14.
-        self.assertEqual(game["stubs"], 29)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 - 29,
-                         "stubs excluded from Implemented")
+        # 5 C_traffic_generator/C_game, 5 C_program, 4 single-stub modules) in M14,
+        # plus -29 final stubs graduated (C_human Batch 2 -> 0 Game.exe stubs!)
+        # and +189 new contract ports (31 G_CarDatabase, 33 G_Inventory,
+        # 31 ai_police_nastenka, 15 C_web_path, 26 C_dyn_object, 25 C_dog,
+        # 28 C_ff_manager) in M15.
+        self.assertEqual(game["stubs"], 0)
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189,
+                         "0 stubs remaining across all binaries")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")
         self.assertLessEqual(game["verified"], game["ported"])

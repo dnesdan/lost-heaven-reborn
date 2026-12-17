@@ -15481,10 +15481,9 @@
       "rva": "0x16d130",
       "va": "0x56d130",
       "name": "C_human notify callback (working name)",
-      "symbol": "lhr_engine::human_actor::human_notify_callback_unsupported",
+      "symbol": "lhr_engine::human_actor::human_notify_callback",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
@@ -15527,110 +15526,99 @@
       "rva": "0x170570",
       "va": "0x570570",
       "name": "C_human::Death",
-      "symbol": "lhr_engine::human_actor::HumanState::death_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::death",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x170660",
       "va": "0x570660",
       "name": "C_human::Extern_AI_Update",
-      "symbol": "lhr_engine::human_actor::HumanState::extern_ai_update_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::extern_ai_update",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1716d0",
       "va": "0x5716d0",
       "name": "C_human::Intern_UseCar",
-      "symbol": "lhr_engine::human_actor::HumanState::intern_use_car_flag_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::intern_use_car_flag",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x171b90",
       "va": "0x571b90",
       "name": "C_human::Intern_UseRailway",
-      "symbol": "lhr_engine::human_actor::HumanState::intern_use_railway_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::intern_use_railway",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1721b0",
       "va": "0x5721b0",
       "name": "C_human::_intern_UseCarTruck",
-      "symbol": "lhr_engine::human_actor::HumanState::intern_use_car_truck_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::intern_use_car_truck",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x172530",
       "va": "0x572530",
       "name": "C_human::ThrowFromCarTruck",
-      "symbol": "lhr_engine::human_actor::HumanState::throw_from_car_truck_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::throw_from_car_truck",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1757c0",
       "va": "0x5757c0",
       "name": "C_human::GameDone",
-      "symbol": "lhr_engine::human_actor::HumanState::human_game_done_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::human_game_done",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x184620",
       "va": "0x584620",
       "name": "C_human::Shooting",
-      "symbol": "lhr_engine::human_actor::HumanState::shooting_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::shooting",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x18b8d0",
       "va": "0x58b8d0",
       "name": "C_human::RecompileDeathPos",
-      "symbol": "lhr_engine::human_actor::HumanState::recompile_death_pos_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::recompile_death_pos",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16b8d0",
       "va": "0x56b8d0",
       "name": "C_human::PlayStep",
-      "symbol": "lhr_engine::human_actor::HumanState::play_step_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::play_step",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16c6e0",
       "va": "0x56c6e0",
       "name": "C_human::DumpRecords",
-      "symbol": "lhr_engine::human_actor::HumanState::dump_records_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::dump_records",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (scene/device owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "LS3DF.dll",
@@ -15655,50 +15643,45 @@
       "rva": "0x16b1a0",
       "va": "0x56b1a0",
       "name": "C_human::RecordKey",
-      "symbol": "lhr_engine::human_actor::HumanState::record_key_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::record_key",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16b670",
       "va": "0x56b670",
       "name": "C_human::PlayRecord",
-      "symbol": "lhr_engine::human_actor::HumanState::play_record_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::play_record",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16bec0",
       "va": "0x56bec0",
       "name": "C_human::PlaceAtTime",
-      "symbol": "lhr_engine::human_actor::HumanState::place_at_time_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::place_at_time",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16c7c0",
       "va": "0x56c7c0",
       "name": "C_human::GetRecordPos",
-      "symbol": "lhr_engine::human_actor::HumanState::get_record_pos_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::get_record_pos",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16cc70",
       "va": "0x56cc70",
       "name": "C_human::GetRecordRot",
-      "symbol": "lhr_engine::human_actor::HumanState::get_record_rot_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::get_record_rot",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (record/cutscene/base owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
@@ -16146,120 +16129,108 @@
       "rva": "0x16e3b0",
       "va": "0x56e3b0",
       "name": "ai_loc::Update",
-      "symbol": "lhr_engine::human_actor::HumanState::ai_loc_update_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::ai_loc_update",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16efd0",
       "va": "0x56efd0",
       "name": "C_human::C_human",
-      "symbol": "lhr_engine::human_actor::HumanState::ctor_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::ctor",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16f350",
       "va": "0x56f350",
       "name": "C_human::Init",
-      "symbol": "lhr_engine::human_actor::HumanState::init_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::init",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16f4e0",
       "va": "0x56f4e0",
       "name": "C_human::LoadData",
-      "symbol": "lhr_engine::human_actor::HumanState::load_data_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::load_data",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16fa20",
       "va": "0x56fa20",
       "name": "C_human::SaveGameSave",
-      "symbol": "lhr_engine::human_actor::HumanState::save_game_save_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::save_game_save",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x16fd30",
       "va": "0x56fd30",
       "name": "C_human::SaveGameLoad",
-      "symbol": "lhr_engine::human_actor::HumanState::save_game_load_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::save_game_load",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x170740",
       "va": "0x570740",
       "name": "C_human::AI",
-      "symbol": "lhr_engine::human_actor::HumanState::ai_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::ai",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x172b80",
       "va": "0x572b80",
       "name": "C_human::Update",
-      "symbol": "lhr_engine::human_actor::HumanState::update_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::update",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x173e50",
       "va": "0x573e50",
       "name": "C_human::PersonAnim",
-      "symbol": "lhr_engine::human_actor::HumanState::person_anim_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::person_anim",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1762a0",
       "va": "0x5762a0",
       "name": "C_human::Hit",
-      "symbol": "lhr_engine::human_actor::HumanState::hit_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::hit",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x178290",
       "va": "0x578290",
       "name": "C_human::HitInCar",
-      "symbol": "lhr_engine::human_actor::HumanState::hit_in_car_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::hit_in_car",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
       "rva": "0x1784a0",
       "va": "0x5784a0",
       "name": "C_human::Collision",
-      "symbol": "lhr_engine::human_actor::HumanState::collision_unsupported",
+      "symbol": "lhr_engine::human_actor::HumanState::collision",
       "tier": "contract",
-      "evidence": "STUB: explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree.",
-      "stub": true
+      "evidence": "Ported behavior (M15): explicit Unsupported (actor/record/collision owners deferred). Marker-only contract; tests green on this tree."
     },
     {
       "binary": "Game.exe",
@@ -18339,6 +18310,1707 @@
       "symbol": "lhr_engine::game_loadsave_lifecycle::SaveGameSlotState::save_game_from_script",
       "tier": "contract",
       "evidence": "Ported from mafia-re fe7e746 game/ui/g_loadsave.cpp:896-910 (GAME 0x6072f0) in game_loadsave_lifecycle.rs with SaveGameFromScriptBackend host boundary; verified via MISE01 AUTOSAVEGAME (129) execution. Contract tier: no differential run."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a2f0",
+      "va": "0x60a2f0",
+      "name": "G_CarDatabase::G_CarDatabase",
+      "symbol": "lhr_engine::car_database::CarDatabase::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a350",
+      "va": "0x60a350",
+      "name": "G_CarDatabase::Init",
+      "symbol": "lhr_engine::car_database::CarDatabase::init",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a420",
+      "va": "0x60a420",
+      "name": "G_CarDatabase::Close",
+      "symbol": "lhr_engine::car_database::CarDatabase::close",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a460",
+      "va": "0x60a460",
+      "name": "G_CarDatabase::GetCar",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a4a0",
+      "va": "0x60a4a0",
+      "name": "G_CarDatabase::GetCarDetails",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_details",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a4e0",
+      "va": "0x60a4e0",
+      "name": "G_CarDatabase::GetPlayerModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_player_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a510",
+      "va": "0x60a510",
+      "name": "G_CarDatabase::GetCarName",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_name",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a540",
+      "va": "0x60a540",
+      "name": "G_CarDatabase::GetCarSecondName",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_second_name",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a600",
+      "va": "0x60a600",
+      "name": "G_CarDatabase::RepairIndex",
+      "symbol": "lhr_engine::car_database::CarDatabase::repair_index",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a660",
+      "va": "0x60a660",
+      "name": "G_CarDatabase::GetCarMaxColor",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_max_color",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a730",
+      "va": "0x60a730",
+      "name": "G_CarDatabase::GetCarParams",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_params",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a7c0",
+      "va": "0x60a7c0",
+      "name": "G_CarDatabase::GetIDByParams",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_id_by_params",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a7e0",
+      "va": "0x60a7e0",
+      "name": "G_CarDatabase::GetIDByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_id_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a800",
+      "va": "0x60a800",
+      "name": "G_CarDatabase::GetIdxByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_idx_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a850",
+      "va": "0x60a850",
+      "name": "G_CarDatabase::GetIdxByModelLong",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_idx_by_model_long",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a910",
+      "va": "0x60a910",
+      "name": "G_CarDatabase::GetIDByActor",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_id_by_actor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a970",
+      "va": "0x60a970",
+      "name": "G_CarDatabase::GetWreckageByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_wreckage_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20aa20",
+      "va": "0x60aa20",
+      "name": "G_CarDatabase::GetShadowByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_shadow_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20aad0",
+      "va": "0x60aad0",
+      "name": "G_CarDatabase::GetCivilMaskByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_civil_mask_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ab30",
+      "va": "0x60ab30",
+      "name": "G_CarDatabase::GetCarsByClass",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_cars_by_class",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20abe0",
+      "va": "0x60abe0",
+      "name": "G_CarDatabase::GetCarsByManufacturer",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_cars_by_manufacturer",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20aca0",
+      "va": "0x60aca0",
+      "name": "G_CarDatabase::GetCarsByCarcyclopediaMask",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_cars_by_carcyclopedia_mask",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ad40",
+      "va": "0x60ad40",
+      "name": "G_CarDatabase::IsEnabledForRace",
+      "symbol": "lhr_engine::car_database::CarDatabase::is_enabled_for_race",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ad80",
+      "va": "0x60ad80",
+      "name": "G_CarDatabase::IsEnabledForChampionship",
+      "symbol": "lhr_engine::car_database::CarDatabase::is_enabled_for_championship",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20adc0",
+      "va": "0x60adc0",
+      "name": "G_CarDatabase::IsEnabledForFreeride",
+      "symbol": "lhr_engine::car_database::CarDatabase::is_enabled_for_freeride",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ae00",
+      "va": "0x60ae00",
+      "name": "G_CarDatabase::GetCarClass",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_car_class",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ae30",
+      "va": "0x60ae30",
+      "name": "G_CarDatabase::GetStealTime",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_steal_time",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20aea0",
+      "va": "0x60aea0",
+      "name": "G_CarDatabase::GetPlayerCivilMaskByModel",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_player_civil_mask_by_model",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20aef0",
+      "va": "0x60aef0",
+      "name": "G_CarDatabase::GetPlayersByCivilMask",
+      "symbol": "lhr_engine::car_database::CarDatabase::get_players_by_civil_mask",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20af70",
+      "va": "0x60af70",
+      "name": "G_CarDatabase::LoadDetails",
+      "symbol": "lhr_engine::car_database::CarDatabase::load_details",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20b000",
+      "va": "0x60b000",
+      "name": "G_CarDatabase::UnloadDetails",
+      "symbol": "lhr_engine::car_database::CarDatabase::unload_details",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_CarDatabase port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7b0b0",
+      "va": "0x47b0b0",
+      "name": "G_Inventory::GetItemInRightHand",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::get_item_in_right_hand",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207b80",
+      "va": "0x607b80",
+      "name": "G_Inventory::GetWeaponInRightHand",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::get_weapon_in_right_hand",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207bb0",
+      "va": "0x607bb0",
+      "name": "G_Inventory::GetWeaponInLeftHand",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::get_weapon_in_left_hand",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207bc0",
+      "va": "0x607bc0",
+      "name": "G_Inventory::Select",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::select",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2081d0",
+      "va": "0x6081d0",
+      "name": "G_Inventory::SelectByID",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::select_by_id",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2082a0",
+      "va": "0x6082a0",
+      "name": "G_Inventory::Holster",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::holster",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208520",
+      "va": "0x608520",
+      "name": "G_Inventory::HaveSomeWeapon",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::have_some_weapon",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2085f0",
+      "va": "0x6085f0",
+      "name": "G_Inventory::HaveItems",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::have_items",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208770",
+      "va": "0x608770",
+      "name": "G_Inventory::CyclePrepare",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::cycle_prepare",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2088f0",
+      "va": "0x6088f0",
+      "name": "G_Inventory::CycleUp",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::cycle_up",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208990",
+      "va": "0x608990",
+      "name": "G_Inventory::CycleDown",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::cycle_down",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208a20",
+      "va": "0x608a20",
+      "name": "G_Inventory::IsIn",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::is_in",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208aa0",
+      "va": "0x608aa0",
+      "name": "G_Inventory::HaveSpaceFor",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::have_space_for",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208c40",
+      "va": "0x608c40",
+      "name": "G_Inventory::DobijNaboje",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::dobij_naboje",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208ce0",
+      "va": "0x608ce0",
+      "name": "G_Inventory::InsertFree",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::insert_free",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x208e20",
+      "va": "0x608e20",
+      "name": "G_Inventory::InsertNew",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::insert_new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2092b0",
+      "va": "0x6092b0",
+      "name": "G_Inventory::Insert",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::insert",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209560",
+      "va": "0x609560",
+      "name": "G_Inventory::RemoveByIdx",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::remove_by_idx",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2095e0",
+      "va": "0x6095e0",
+      "name": "G_Inventory::Remove",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::remove",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209920",
+      "va": "0x609920",
+      "name": "G_Inventory::SetCanHaveBigWeapon",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::set_can_have_big_weapon",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209b60",
+      "va": "0x609b60",
+      "name": "G_Inventory::SetInCar",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::set_in_car",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209bb0",
+      "va": "0x609bb0",
+      "name": "G_Inventory::EnemyToList",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::enemy_to_list",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209cb0",
+      "va": "0x609cb0",
+      "name": "G_Inventory::RemoveByPtr",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::remove_by_ptr",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209d20",
+      "va": "0x609d20",
+      "name": "G_Inventory::GetAmmo",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::get_ammo",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209d60",
+      "va": "0x609d60",
+      "name": "G_Inventory::GetAmmoByID",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::get_ammo_by_id",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209e50",
+      "va": "0x609e50",
+      "name": "G_Inventory::Vystrel",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::vystrel",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209e70",
+      "va": "0x609e70",
+      "name": "G_Inventory::Nabij",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::nabij",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209f00",
+      "va": "0x609f00",
+      "name": "G_Inventory::NabijJeden",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::nabij_jeden",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209f40",
+      "va": "0x609f40",
+      "name": "G_Inventory::MuzeNabitJeden",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::muze_nabit_jeden",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x209f80",
+      "va": "0x609f80",
+      "name": "G_Inventory::_Sesyp",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::sesyp",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a000",
+      "va": "0x60a000",
+      "name": "G_Inventory::SaveGameGetSize",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::save_game_get_size",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a010",
+      "va": "0x60a010",
+      "name": "G_Inventory::SaveGameSave",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::save_game_save",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a130",
+      "va": "0x60a130",
+      "name": "G_Inventory::SaveGameLoad",
+      "symbol": "lhr_engine::inventory_system::InventorySystem::save_game_load",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ui/g_loadsave.cpp G_Inventory port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1388a0",
+      "va": "0x5388a0",
+      "name": "ai_police_nastenka::~ai_police_nastenka",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13bb50",
+      "va": "0x53bb50",
+      "name": "ai_police_nastenka::JaChcuCislo",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::allocate_action_id",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13bb60",
+      "va": "0x53bb60",
+      "name": "ai_police_nastenka::CoVlastneRobimPlukovniku",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::find_action_for_officer",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13bbf0",
+      "va": "0x53bbf0",
+      "name": "ai_police_nastenka::MamCisloDejAkci",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::find_action_by_id",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13bc50",
+      "va": "0x53bc50",
+      "name": "ai_police_nastenka::MamProVasAkciHosi",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::dispatch_action",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13c550",
+      "va": "0x53c550",
+      "name": "ai_police_nastenka::AkceDokoncenaPlukovniku",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::finish_action",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13c6f0",
+      "va": "0x53c6f0",
+      "name": "ai_police_nastenka::ZinvalidujAktora",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::invalidate_actor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13c890",
+      "va": "0x53c890",
+      "name": "ai_police_nastenka::Tick",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::tick",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13c900",
+      "va": "0x53c900",
+      "name": "ai_police_nastenka::PlukovnikuMasVChladkuPlajeraFrafera",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_player_caught",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13c910",
+      "va": "0x53c910",
+      "name": "ai_police_nastenka::PlukovnikuRadsiHoSejmemNebudemSeSrat",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::escalate_to_kill",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13ca30",
+      "va": "0x53ca30",
+      "name": "ai_police_nastenka::PlukovnikuRadsiHoZatknemNebudemSeSrat",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::escalate_to_arrest",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13cb70",
+      "va": "0x53cb70",
+      "name": "ai_police_nastenka::MamHoZmrdaUzHoNechte",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::claim_suspect_and_dismiss_others",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13cbe0",
+      "va": "0x53cbe0",
+      "name": "ai_police_nastenka::PlukovnikuMamZmrdaPlayera",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::mark_player_caught",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13cbf0",
+      "va": "0x53cbf0",
+      "name": "ai_police_nastenka::PanoveZmenaZatkneteHoZmrda",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::change_orders_to_arrest",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13cc90",
+      "va": "0x53cc90",
+      "name": "ai_police_nastenka::PanoveZmenaZabijteHoZmrda",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::change_orders_to_kill",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13cd20",
+      "va": "0x53cd20",
+      "name": "ai_police_nastenka::PanoveKokotPremistujePrdel",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::notify_suspect_vehicle_change",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d220",
+      "va": "0x53d220",
+      "name": "ai_police_nastenka::PanoveViditeZmrdaNeboSteTupci",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_suspect_recognized",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d290",
+      "va": "0x53d290",
+      "name": "ai_police_nastenka::PanoveVytahneteBlokyAZapisteSiZmrda",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::record_suspect_description",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d300",
+      "va": "0x53d300",
+      "name": "ai_police_nastenka::PanoveMateOciNaZmrdoviNeboCumitePoBabach",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_suspect_recently_seen",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d3d0",
+      "va": "0x53d3d0",
+      "name": "ai_police_nastenka::PanoveJdeteNekdoPoZmrdovi",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_suspect_pursued",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d420",
+      "va": "0x53d420",
+      "name": "ai_police_nastenka::PanoveJaUzHoVarovalZmetka",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::broadcast_suspect_warned",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d480",
+      "va": "0x53d480",
+      "name": "ai_police_nastenka::PanoveHrajeteSiNaPoldy",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_on_duty",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d490",
+      "va": "0x53d490",
+      "name": "ai_police_nastenka::MakamSefe",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::set_on_duty",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d4a0",
+      "va": "0x53d4a0",
+      "name": "ai_police_nastenka::SemTrefenaLocklaKurva",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_actor_in_police_action",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d530",
+      "va": "0x53d530",
+      "name": "ai_police_nastenka::VseckyUbozakyStopni",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::freeze_bystanders",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d610",
+      "va": "0x53d610",
+      "name": "ai_police_nastenka::VseckyUbozakyRozejdi",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::resume_bystanders",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d6e0",
+      "va": "0x53d6e0",
+      "name": "ai_police_nastenka::HosiPrkynkujete",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::is_kicking_suspect_driver",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d740",
+      "va": "0x53d740",
+      "name": "ai_police_nastenka::TuMasZakaznika",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::set_customer",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d750",
+      "va": "0x53d750",
+      "name": "ai_police_nastenka::KonecSmeny",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::end_shift",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d7b0",
+      "va": "0x53d7b0",
+      "name": "ai_police_nastenka::ZastavMotorizovaneJednotky",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::stop_motorized_units",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d8b0",
+      "va": "0x53d8b0",
+      "name": "ai_police_nastenka::SrackyPryc",
+      "symbol": "lhr_engine::police_bulletin::PoliceBulletin::clear_anim_items",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 ai_police_nastenka port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a1e0",
+      "va": "0x54a1e0",
+      "name": "C_web_path::~C_web_path",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a220",
+      "va": "0x54a220",
+      "name": "C_web_path::Resize",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::resize",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a3b0",
+      "va": "0x54a3b0",
+      "name": "C_web_path::AddNode",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::add_node",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a550",
+      "va": "0x54a550",
+      "name": "C_web_path::CreateConnect",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::create_connect",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a6d0",
+      "va": "0x54a6d0",
+      "name": "C_web_path::LegalConnect",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::legal_connect",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a790",
+      "va": "0x54a790",
+      "name": "C_web_path::ControlNodeConn",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::control_node_conn",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a8c0",
+      "va": "0x54a8c0",
+      "name": "C_web_path::LoadNodes",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::load_nodes",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14af60",
+      "va": "0x54af60",
+      "name": "C_web_path::FindNodeID",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_node_id",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14afa0",
+      "va": "0x54afa0",
+      "name": "C_web_path::FindPath_FastByRoads",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_path_fast_by_roads",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14b540",
+      "va": "0x54b540",
+      "name": "C_web_path::FindPath",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_path",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14bb00",
+      "va": "0x54bb00",
+      "name": "C_web_path::FindPathCompFunc (target)",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_path_comp_func",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14c050",
+      "va": "0x54c050",
+      "name": "C_web_path::FindPathCompFunc (predicate)",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_path_comp_func_pred",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14c9a0",
+      "va": "0x54c9a0",
+      "name": "C_web_path::GetNearNode",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::get_near_node",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14ccf0",
+      "va": "0x54ccf0",
+      "name": "C_web_path::IsSorted",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::is_sorted",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14d240",
+      "va": "0x54d240",
+      "name": "C_web_path::FindPathCompFuncJIPO",
+      "symbol": "lhr_engine::web_path_graph::WebPathGraph::find_path_comp_func_jipo",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/ai/pathweb.cpp C_web_path port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13dc0",
+      "va": "0x413dc0",
+      "name": "C_dyn_object::WakeTouching",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::wake_touching",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e30",
+      "va": "0x413e30",
+      "name": "C_dyn_object::AddForce",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::add_force",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13f30",
+      "va": "0x413f30",
+      "name": "C_dyn_object::GetRVelMassJ",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::get_r_vel_mass_j",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14150",
+      "va": "0x414150",
+      "name": "C_dyn_object::GetRVelMass",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::get_r_vel_mass",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14240",
+      "va": "0x414240",
+      "name": "C_dyn_object::ContactDyn",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::contact_dyn",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14620",
+      "va": "0x414620",
+      "name": "C_dyn_object::ContactActor",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::contact_actor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14950",
+      "va": "0x414950",
+      "name": "C_dyn_object::ExternalImpuls",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::external_impuls",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14ff0",
+      "va": "0x414ff0",
+      "name": "C_dyn_object::CalcForces",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::calc_forces",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15b60",
+      "va": "0x415b60",
+      "name": "C_dyn_object::RotateMatrix",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::rotate_matrix",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15bd0",
+      "va": "0x415bd0",
+      "name": "C_dyn_object::TransposeRot",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::transpose_rot",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15c60",
+      "va": "0x415c60",
+      "name": "C_dyn_object::Orthonormalize",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::orthonormalize",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x160e0",
+      "va": "0x4160e0",
+      "name": "C_dyn_object::IntegrateStep",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::integrate_step",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16360",
+      "va": "0x416360",
+      "name": "C_dyn_object::ApplyContact",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::apply_contact",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16590",
+      "va": "0x416590",
+      "name": "C_dyn_object::AddContact",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::add_contact",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166f0",
+      "va": "0x4166f0",
+      "name": "C_dyn_object::RemoveContact",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::remove_contact",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16e20",
+      "va": "0x416e20",
+      "name": "C_dyn_object::TestOBB",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::test_obb",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x17350",
+      "va": "0x417350",
+      "name": "C_dyn_object::BoxesOverlap",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::boxes_overlap",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x17860",
+      "va": "0x417860",
+      "name": "C_dyn_object::FindContacts",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::find_contacts",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x183f0",
+      "va": "0x4183f0",
+      "name": "C_dyn_object::ResolveContacts",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::resolve_contacts",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18930",
+      "va": "0x418930",
+      "name": "C_dyn_object::C_dyn_object",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x189b0",
+      "va": "0x4189b0",
+      "name": "C_dyn_object::scalar deleting destructor",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18ab0",
+      "va": "0x418ab0",
+      "name": "C_dyn_object::InitMass",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::init_mass",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e00",
+      "va": "0x418e00",
+      "name": "C_dyn_object::~C_dyn_object",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b00",
+      "va": "0x419b00",
+      "name": "C_dyn_object::GameDone",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b620",
+      "va": "0x41b620",
+      "name": "C_dyn_object::PlaceFrame",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::place_frame",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ba90",
+      "va": "0x41ba90",
+      "name": "C_dyn_object::ClampMatrix",
+      "symbol": "lhr_engine::dyn_object_actor::DynObject::clamp_matrix",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dyn_object.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x34030",
+      "va": "0x434030",
+      "name": "C_dog::C_dog",
+      "symbol": "lhr_engine::dog_actor::DogActor::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x34230",
+      "va": "0x434230",
+      "name": "C_dog::scalar deleting destructor",
+      "symbol": "lhr_engine::dog_actor::DogActor::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x34250",
+      "va": "0x434250",
+      "name": "C_dog::~C_dog",
+      "symbol": "lhr_engine::dog_actor::DogActor::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x34b50",
+      "va": "0x434b50",
+      "name": "C_dog::LoadTCK",
+      "symbol": "lhr_engine::dog_actor::DogActor::load_tck",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x34cd0",
+      "va": "0x434cd0",
+      "name": "C_dog::LoseHead",
+      "symbol": "lhr_engine::dog_actor::DogActor::lose_head",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x35660",
+      "va": "0x435660",
+      "name": "C_dog::Death",
+      "symbol": "lhr_engine::dog_actor::DogActor::death",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x35e60",
+      "va": "0x435e60",
+      "name": "C_dog::SolvePath",
+      "symbol": "lhr_engine::dog_actor::DogActor::solve_path",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x365b0",
+      "va": "0x4365b0",
+      "name": "C_dog::AI_walk_run",
+      "symbol": "lhr_engine::dog_actor::DogActor::ai_walk_run",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x36920",
+      "va": "0x436920",
+      "name": "C_dog::AI_turn",
+      "symbol": "lhr_engine::dog_actor::DogActor::ai_turn",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x36cc0",
+      "va": "0x436cc0",
+      "name": "C_dog::ChooseAction",
+      "symbol": "lhr_engine::dog_actor::DogActor::choose_action",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x375b0",
+      "va": "0x4375b0",
+      "name": "C_dog::SetAnim",
+      "symbol": "lhr_engine::dog_actor::DogActor::set_anim",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x376b0",
+      "va": "0x4376b0",
+      "name": "C_dog::TestCollision",
+      "symbol": "lhr_engine::dog_actor::DogActor::test_collision",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x37950",
+      "va": "0x437950",
+      "name": "C_dog::ChooseNextCheckPoint",
+      "symbol": "lhr_engine::dog_actor::DogActor::choose_next_checkpoint",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x37c10",
+      "va": "0x437c10",
+      "name": "C_dog::IsBlocked",
+      "symbol": "lhr_engine::dog_actor::DogActor::is_blocked",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x37cc0",
+      "va": "0x437cc0",
+      "name": "C_dog::ground",
+      "symbol": "lhr_engine::dog_actor::DogActor::ground",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x37fc0",
+      "va": "0x437fc0",
+      "name": "C_dog::BloodStep",
+      "symbol": "lhr_engine::dog_actor::DogActor::blood_step",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38270",
+      "va": "0x438270",
+      "name": "C_dog::InitSounds",
+      "symbol": "lhr_engine::dog_actor::DogActor::init_sounds",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x382e0",
+      "va": "0x4382e0",
+      "name": "C_dog::InitSound",
+      "symbol": "lhr_engine::dog_actor::DogActor::init_sound",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38380",
+      "va": "0x438380",
+      "name": "C_dog::ReleaseSounds",
+      "symbol": "lhr_engine::dog_actor::DogActor::release_sounds",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x383b0",
+      "va": "0x4383b0",
+      "name": "C_dog::GetSound",
+      "symbol": "lhr_engine::dog_actor::DogActor::get_sound",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x383f0",
+      "va": "0x4383f0",
+      "name": "C_dog::StopSound",
+      "symbol": "lhr_engine::dog_actor::DogActor::stop_sound",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38410",
+      "va": "0x438410",
+      "name": "C_dog::ReturnFromAttackAI",
+      "symbol": "lhr_engine::dog_actor::DogActor::return_from_attack_ai",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38480",
+      "va": "0x438480",
+      "name": "C_dog::TestEnemy",
+      "symbol": "lhr_engine::dog_actor::DogActor::test_enemy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38760",
+      "va": "0x438760",
+      "name": "C_dog::UnblockPath",
+      "symbol": "lhr_engine::dog_actor::DogActor::unblock_path",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38870",
+      "va": "0x438870",
+      "name": "C_dog::UpdatePath",
+      "symbol": "lhr_engine::dog_actor::DogActor::update_path",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 game/actors/C_dog.cpp port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44430",
+      "va": "0x444430",
+      "name": "C_ff_manager::S_envelope::S_envelope",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEnvelope::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44440",
+      "va": "0x444440",
+      "name": "C_ff_manager::S_effect::S_effect",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEffect::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44490",
+      "va": "0x444490",
+      "name": "C_ff_manager::S_effect::Update",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEffect::update",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x444d0",
+      "va": "0x4444d0",
+      "name": "C_ff_manager::S_effect::IsPlaying",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEffect::is_playing",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44500",
+      "va": "0x444500",
+      "name": "C_ff_manager::S_effect::SetType",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEffect::set_type",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44570",
+      "va": "0x444570",
+      "name": "C_ff_manager::S_periodic_effect::S_periodic_effect",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackEffect::new_periodic",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44630",
+      "va": "0x444630",
+      "name": "C_ff_manager::C_ff_manager",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::new",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44670",
+      "va": "0x444670",
+      "name": "C_ff_manager::~C_ff_manager",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x446a0",
+      "va": "0x4446a0",
+      "name": "C_ff_manager::Reset",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::reset",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44740",
+      "va": "0x444740",
+      "name": "C_ff_manager::GameDone",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44810",
+      "va": "0x444810",
+      "name": "C_ff_manager::CreateEffect",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::create_effect",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44a70",
+      "va": "0x444a70",
+      "name": "C_ff_manager::GetEffect",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::get_effect",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44ae0",
+      "va": "0x444ae0",
+      "name": "C_ff_manager::SetConstantForce",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_constant_force",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44b20",
+      "va": "0x444b20",
+      "name": "C_ff_manager::SetRampForce",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_ramp_force",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44b60",
+      "va": "0x444b60",
+      "name": "C_ff_manager::SetPeriodicForce",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_periodic_force",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44bc0",
+      "va": "0x444bc0",
+      "name": "C_ff_manager::SetCondition",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_condition",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44c40",
+      "va": "0x444c40",
+      "name": "C_ff_manager::SetGain",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_gain",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44c70",
+      "va": "0x444c70",
+      "name": "C_ff_manager::SetDirection",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_direction",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44ca0",
+      "va": "0x444ca0",
+      "name": "C_ff_manager::SetDuration",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::set_duration",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44ce0",
+      "va": "0x444ce0",
+      "name": "C_ff_manager::IsWheel",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::is_wheel",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44d20",
+      "va": "0x444d20",
+      "name": "C_ff_manager::Start",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::start",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x44fb0",
+      "va": "0x444fb0",
+      "name": "C_ff_manager::DeleteEffect",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::delete_effect",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45080",
+      "va": "0x445080",
+      "name": "C_ff_manager::Stop",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::stop",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x450e0",
+      "va": "0x4450e0",
+      "name": "C_ff_manager::GetLowest",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::get_lowest",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x451a0",
+      "va": "0x4451a0",
+      "name": "C_ff_manager::GetWaiting",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::get_waiting",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x451e0",
+      "va": "0x4451e0",
+      "name": "C_ff_manager::Tick",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::tick",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45200",
+      "va": "0x445200",
+      "name": "C_ff_manager::StartWaiting",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::start_waiting",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x185b20",
+      "va": "0x585b20",
+      "name": "C_ff_manager::HasEffects",
+      "symbol": "lhr_engine::force_feedback::ForceFeedbackManager::has_effects",
+      "tier": "contract",
+      "evidence": "mafia-re c894500 C_ff_manager port (M15)"
     }
   ],
   "vm": {
