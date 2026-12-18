@@ -614,9 +614,12 @@ class RewriteProgressTests(unittest.TestCase):
         # plus -29 final stubs graduated (C_human Batch 2 -> 0 Game.exe stubs!)
         # and +189 new contract ports (31 G_CarDatabase, 33 G_Inventory,
         # 31 ai_police_nastenka, 15 C_web_path, 26 C_dyn_object, 25 C_dog,
-        # 28 C_ff_manager) in M15.
+        # 28 C_ff_manager) in M15,
+        # plus +287 new contract ports (65 C_racing, 56 ai_action_manager,
+        # 31 C_recorder, 30 C_opponent, 26 ai_path, 13 C_airplane,
+        # 39 C_railway, 27 G_IndicatorsClass) in M16.
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287,
                          "0 stubs remaining across all binaries")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")
