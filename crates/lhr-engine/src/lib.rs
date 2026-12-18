@@ -317,6 +317,20 @@ pub mod web_path_graph;
 pub mod visual_replacement;
 pub mod visual_resources;
 
+// Wave 11 / Milestone 17 modules (390 Game.exe ports)
+pub mod ai_driver_ops;
+pub mod ai_entity_combat;
+pub mod ai_entity_core;
+pub mod ai_sensors_wayfind;
+pub mod camera_controller;
+pub mod car_actor_methods;
+pub mod collision_queries;
+pub mod game_mission_core;
+pub mod game_mission_world;
+pub mod load_save_ui;
+pub mod vehicle_effects_sounds;
+pub mod vehicle_runtime_ops;
+
 /// Original engine-library namespace, without moving existing modules or
 /// claiming an additional DLL/Cargo package or a complete LS3DF reconstruction.
 pub mod ls3df {

@@ -617,9 +617,12 @@ class RewriteProgressTests(unittest.TestCase):
         # 28 C_ff_manager) in M15,
         # plus +287 new contract ports (65 C_racing, 56 ai_action_manager,
         # 31 C_recorder, 30 C_opponent, 26 ai_path, 13 C_airplane,
-        # 39 C_railway, 27 G_IndicatorsClass) in M16.
+        # 39 C_railway, 27 G_IndicatorsClass) in M16,
+        # plus +390 new contract ports (69 C_Vehicle, 78 C_entity, 55 C_game,
+        # 42 G_LoadSaveClass, 27 g_collision, 23 ai_sensors, 21 ai_wayfind,
+        # 22 C_driver, 20 G_Camera, 19 C_car, 14 C_actor) in M17.
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390,
                          "0 stubs remaining across all binaries")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

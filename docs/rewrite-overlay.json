@@ -22594,6 +22594,3126 @@
       "symbol": "lhr_engine::indicators::IndicatorsState::out_text_scaled",
       "tier": "contract",
       "evidence": "mafia-re c894500 G_IndicatorsClass port (M16)"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbfa50",
+      "name": "C_Vehicle::InitRest",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::init_rest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004bfa50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc0f70",
+      "name": "C_Vehicle::InitAxis",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::init_axis",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c0f70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc2440",
+      "name": "C_Vehicle::CreateLightProjector",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::create_light_projector",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c2440) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc29f0",
+      "name": "C_Vehicle::CreateSpecialLightProjector",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::create_special_light_projector",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c29f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc3420",
+      "name": "C_Vehicle::Reset1",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::reset1",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c3420) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc3860",
+      "name": "C_Vehicle::Reset",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::reset",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c3860) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc5820",
+      "name": "C_Vehicle::SetTyres",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_tyres",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c5820) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xc5b80",
+      "name": "C_Vehicle::CloseTyres",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::close_tyres",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004c5b80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcb040",
+      "name": "C_Vehicle::GetInit",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::get_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cb040) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcbbd0",
+      "name": "C_Vehicle::ExternalForce",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::external_force",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cbbd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcbd70",
+      "name": "C_Vehicle::DoCollision",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::do_collision",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cbd70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcc140",
+      "name": "C_Vehicle::DoCollisionStatic",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::do_collision_static",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cc140) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcc4b0",
+      "name": "C_Vehicle::GetRVelMassJ",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::get_rvel_mass_j",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cc4b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcc630",
+      "name": "C_Vehicle::_GetMaxMomentByRot",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::get_max_moment_by_rot",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cc630) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcca40",
+      "name": "C_Vehicle::CodePos",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::code_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cca40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xccaf0",
+      "name": "C_Vehicle::DecodePos",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::decode_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ccaf0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xccbc0",
+      "name": "C_Vehicle::CodeIndexDan",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::code_index_dan",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ccbc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcccc0",
+      "name": "C_Vehicle::DecodeIndexDan",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::decode_index_dan",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cccc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xccd20",
+      "name": "C_Vehicle::CodeZonePos",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::code_zone_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ccd20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xccf20",
+      "name": "C_Vehicle::FindZoneByPos",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::find_zone_by_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ccf20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcdac0",
+      "name": "C_Vehicle::SetMaxDoorAngle",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_max_door_angle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cdac0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcdae0",
+      "name": "C_Vehicle::SetSpeedDoorOpen",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_speed_door_open",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cdae0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcde90",
+      "name": "C_Vehicle::UpdateImportantVariables",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::update_important_variables",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cde90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xce190",
+      "name": "C_Vehicle::ClearBodyCollAddTrack",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::clear_body_coll_add_track",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ce190) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xce290",
+      "name": "C_Vehicle::AddProjectorLightsToSectors",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::add_projector_lights_to_sectors",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ce290) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xce3f0",
+      "name": "C_Vehicle::DeleteProjectorLightsFromSectors",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::delete_projector_lights_from_sectors",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ce3f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xceb30",
+      "name": "C_Vehicle::GetVehicleStateSize",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::get_vehicle_state_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004ceb30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcee00",
+      "name": "C_Vehicle::SaveVehicleState",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::save_vehicle_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cee00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xcfab0",
+      "name": "C_Vehicle::LoadVehicleState",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::load_vehicle_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004cfab0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1ed0",
+      "name": "C_Vehicle::SetCallbackACI",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_aci",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1ed0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1ee0",
+      "name": "C_Vehicle::SetCallbackCC",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_cc",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1ee0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1ef0",
+      "name": "C_Vehicle::SetCallbackCC1",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_cc1",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1ef0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f00",
+      "name": "C_Vehicle::SetCallbackAF",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_af",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f10",
+      "name": "C_Vehicle::SetCallbackWC",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_wc",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f20",
+      "name": "C_Vehicle::SetCallbackPD",
+      "symbol": "lhr_engine::vehicle_runtime_ops::VehicleRuntime::set_callback_pd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f30",
+      "name": "C_Vehicle::SetCallbackPDW",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_pdw",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f40",
+      "name": "C_Vehicle::SetCallbackBG",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_bg",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f50",
+      "name": "C_Vehicle::SetCallbackWU",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_wu",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f60",
+      "name": "C_Vehicle::SetCallbackCFB",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_cfb",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f70",
+      "name": "C_Vehicle::SetCallbackCFW",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_cfw",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f80",
+      "name": "C_Vehicle::SetCallbackDVP",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_dvp",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd1f90",
+      "name": "C_Vehicle::SetCallbackVR",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::set_callback_vr",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle.cpp (0x004d1f90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd34b0",
+      "name": "C_Vehicle::Slaif",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::slaif",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d34b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd4c90",
+      "name": "C_Vehicle::SlaifEnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::slaif_end",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d4c90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd4d30",
+      "name": "C_Vehicle::PrepareDeformZone",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::prepare_deform_zone",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d4d30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd54e0",
+      "name": "C_Vehicle::InitDamage",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::init_damage",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d54e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd5610",
+      "name": "C_Vehicle::Deform",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::deform",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d5610) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd6720",
+      "name": "C_Vehicle::DamageVehicle",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::damage_vehicle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d6720) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd7ad0",
+      "name": "C_Vehicle::DoWindows",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::do_windows",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d7ad0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd7cd0",
+      "name": "C_Vehicle::DoLights",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::do_lights",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004d7cd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xdd7a0",
+      "name": "C_Vehicle::UpdateMotorParticles",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::update_motor_particles",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004dd7a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xde500",
+      "name": "C_Vehicle::UpdateWheelParticles",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::update_wheel_particles",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004de500) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xdee90",
+      "name": "C_Vehicle::UpdateExhaustParticles",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::update_exhaust_particles",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004dee90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xdf510",
+      "name": "C_Vehicle::UpdateBodyParticles",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::update_body_particles",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x004df510) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xebab0",
+      "name": "C_Vehicle::EngineSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::engine_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ebab0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xebe40",
+      "name": "C_Vehicle::EngineFreq",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::engine_freq",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ebe40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xecde0",
+      "name": "C_Vehicle::EnvironmentalSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::environmental_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ecde0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xed160",
+      "name": "C_Vehicle::CrashTyreSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::crash_tyre_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ed160) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xed4f0",
+      "name": "C_Vehicle::SkidSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::skid_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ed4f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xed910",
+      "name": "C_Vehicle::HandBrake",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::hand_brake",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ed910) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xed9b0",
+      "name": "C_Vehicle::EngineSndNFS",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::engine_snd_nfs",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ed9b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xeda40",
+      "name": "C_Vehicle::HornSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::horn_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004eda40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xedb10",
+      "name": "C_Vehicle::SirenSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::siren_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004edb10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xedbe0",
+      "name": "C_Vehicle::TyreBreakSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::tyre_break_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004edbe0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xedca0",
+      "name": "C_Vehicle::CrashSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::crash_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004edca0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xee950",
+      "name": "C_Vehicle::WheelSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::wheel_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ee950) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xee9b0",
+      "name": "C_Vehicle::DoorSnd",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::door_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ee9b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xeeb50",
+      "name": "C_Vehicle::MotorSoundOff",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::motor_sound_off",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004eeb50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xef110",
+      "name": "C_Vehicle::SoundInit",
+      "symbol": "lhr_engine::vehicle_effects_sounds::VehicleEffectsSounds::sound_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_sounds.cpp (0x004ef110) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1071a0",
+      "name": "C_entity::C_entity",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005071a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1072f0",
+      "name": "C_entity::`scalar deleting destructor'",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.h (0x005072f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107310",
+      "name": "C_entity::~C_entity",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00507310) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107490",
+      "name": "C_entity::DuplicateFrom",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::duplicate_from",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00507490) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107c80",
+      "name": "C_entity::ResetState",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::reset_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00507c80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107d10",
+      "name": "C_entity::ResetAfterBlock",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::reset_after_block",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00507d10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x107dd0",
+      "name": "C_entity::SaveData",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::save_data",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00507dd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1080e0",
+      "name": "C_entity::cbHitInfo",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::cb_hit_info",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005080e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x10a2c0",
+      "name": "C_entity::actionTick",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::action_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0050a2c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11b030",
+      "name": "C_entity::GetFaction",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_faction",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.h (0x0051b030) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11b040",
+      "name": "C_entity::GetFightModes",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_fight_modes",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.h (0x0051b040) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11b050",
+      "name": "C_entity::actionsTick",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::actions_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0051b050) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11f3e0",
+      "name": "C_entity::DecompileCommand",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::decompile_command",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0051f3e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123540",
+      "name": "C_entity::scriptTick",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::script_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523540) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123c10",
+      "name": "C_entity::GetVisibleRange",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_visible_range",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523c10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123c30",
+      "name": "C_entity::GetHearQuality",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_hear_quality",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523c30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123c40",
+      "name": "C_entity::GetHeadDir",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_head_dir",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523c40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123c70",
+      "name": "C_entity::GetHeadPos",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::get_head_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523c70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123ca0",
+      "name": "C_entity::ScriptSwitch",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::script_switch",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523ca0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123d30",
+      "name": "C_entity::ForceAI",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::force_ai",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523d30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123ed0",
+      "name": "C_entity::isFakeScript",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::is_fake_script",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523ed0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123f80",
+      "name": "C_entity::ForceScript",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::force_script",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00523f80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1240a0",
+      "name": "C_entity::Event",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::event",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005240a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c70",
+      "name": "C_entity::WeaponChoose(void)",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_choose",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00527c70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128370",
+      "name": "C_entity::WeaponChoose(unsigned int)",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_choose_by_id",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528370) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1285c0",
+      "name": "C_entity::WeaponGetMaxRange",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_get_max_range",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005285c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1285d0",
+      "name": "C_entity::WeaponGetBestRange",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_get_best_range",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005285d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1285e0",
+      "name": "C_entity::WeaponGetRozptyl",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_get_rozptyl",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005285e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1285f0",
+      "name": "C_entity::WeaponGetReady",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_get_ready",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005285f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128600",
+      "name": "C_entity::WeaponIsArmed",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_is_armed",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528600) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128610",
+      "name": "C_entity::WeaponGetInfo",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_get_info",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528610) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128680",
+      "name": "C_entity::Do_Shoot_Timed",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::do_shoot_timed",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528680) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128750",
+      "name": "C_entity::WeaponTimingSetup",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::weapon_timing_setup",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528750) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x128890",
+      "name": "C_entity::InvalidateActor",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::invalidate_actor",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00528890) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1289b0",
+      "name": "C_entity::InvalidateSelf",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::invalidate_self",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005289b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1289f0",
+      "name": "C_entity::CanSafeShoot",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::can_safe_shoot",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005289f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129030",
+      "name": "C_entity::TraceHuman",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::trace_human",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529030) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129100",
+      "name": "C_entity::AddUsingObject",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::add_using_object",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529100) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1291d0",
+      "name": "C_entity::StateSwitcher",
+      "symbol": "lhr_engine::ai_entity_core::AiEntity::state_switcher",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005291d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1297e0",
+      "name": "C_entity::SpawnPolice",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::spawn_police",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005297e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1299d0",
+      "name": "C_entity::LockSubstate",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::lock_substate",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005299d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129c70",
+      "name": "C_entity::UnlockSubstate",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::unlock_substate",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529c70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129d00",
+      "name": "C_entity::hasLockedState",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::has_locked_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529d00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129d10",
+      "name": "C_entity::hasLockedSubstate",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::has_locked_substate",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529d10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129da0",
+      "name": "C_entity::GetGroupPosition",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_group_position",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529da0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129e00",
+      "name": "C_entity::GetVisLogsSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_vis_logs_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529e00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129e10",
+      "name": "C_entity::SaveVisLogs",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_vis_logs",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529e10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129ee0",
+      "name": "C_entity::LoadVisLogs",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_vis_logs",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529ee0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129f80",
+      "name": "C_entity::GetSensorsSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_sensors_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529f80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x129f90",
+      "name": "C_entity::SaveSensors",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_sensors",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00529f90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12a2b0",
+      "name": "C_entity::LoadSensors",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_sensors",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052a2b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12a540",
+      "name": "C_entity::GetLogsSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_logs_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052a540) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12a5a0",
+      "name": "C_entity::SaveLogs",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_logs",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052a5a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12a880",
+      "name": "C_entity::LoadLogs",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_logs",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052a880) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12aab0",
+      "name": "C_entity::GetCharacterSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_character_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052aab0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12aac0",
+      "name": "C_entity::SaveCharacter",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_character",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052aac0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12ab80",
+      "name": "C_entity::LoadCharacter",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_character",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052ab80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12ac40",
+      "name": "C_entity::GetStateSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_state_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052ac40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12aca0",
+      "name": "C_entity::SaveState",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052aca0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12af90",
+      "name": "C_entity::LoadState",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052af90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12b4a0",
+      "name": "C_entity::GetActionSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_action_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052b4a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12b600",
+      "name": "C_entity::GetActionManSize",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_action_man_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052b600) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12b6c0",
+      "name": "C_entity::SaveActionMan",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_action_man",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052b6c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12c400",
+      "name": "C_entity::LoadActionMan",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::load_action_man",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052c400) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12db20",
+      "name": "C_entity::SaveGameGetSize(void)",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_game_get_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052db20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12db80",
+      "name": "C_entity::SaveGameSave(void **)",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_game_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052db80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12dc40",
+      "name": "C_entity::SaveGameLoad(void **)",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::save_game_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052dc40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12dd00",
+      "name": "C_entity::isInEntityFireArea",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::is_in_entity_fire_area",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052dd00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e060",
+      "name": "C_entity::isInPlayerFireArea",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::is_in_player_fire_area",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e060) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e590",
+      "name": "C_entity::GetFireMetrics",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_fire_metrics",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e590) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e5f0",
+      "name": "C_entity::GetPlayerFireMetrics",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_player_fire_metrics",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e5f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e690",
+      "name": "C_entity::GetTarget",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::get_target",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e690) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e740",
+      "name": "C_entity::BewareCrossFire",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::beware_cross_fire",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e740) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12e9d0",
+      "name": "C_entity::isHearedShooting",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::is_heared_shooting",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052e9d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f850",
+      "name": "C_entity::IsInDanger",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::is_in_danger",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052f850) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12ff50",
+      "name": "C_entity::SedniNaPrdelASledujKino",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::sedni_na_prdel_a_sleduj_kino",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052ff50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12ffe0",
+      "name": "C_entity::VzbudSeUzSouTitulky",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::vzbud_se_uz_sou_titulky",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x0052ffe0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x130080",
+      "name": "C_entity::AddBlockedCon",
+      "symbol": "lhr_engine::ai_entity_combat::AiEntityCombat::add_blocked_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00530080) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11ad90",
+      "name": "C_game::GetActiveActors",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::get_active_actors",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.h (0x0051ad90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11ada0",
+      "name": "C_game::GetTelephones",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::get_telephones",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.h (0x0051ada0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a3c60",
+      "name": "C_game::Done",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a3c60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a51c0",
+      "name": "C_game::Tick",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a51c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a6d60",
+      "name": "C_game::DoubleKiss",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::double_kiss",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a6d60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a7d40",
+      "name": "C_game::InternTempActDel",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::intern_temp_act_del",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a7d40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a8030",
+      "name": "C_game::CheatKey",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::cheat_key",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a8030) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a8e70",
+      "name": "C_game::TickShoot",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::tick_shoot",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005a8e70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ab8f0",
+      "name": "C_game::NewSmokeTrail",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::new_smoke_trail",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005ab8f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1abb90",
+      "name": "C_game::NewSmallFires",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::new_small_fires",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005abb90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1abe10",
+      "name": "C_game::NewFire",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::new_fire",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005abe10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1abfb0",
+      "name": "C_game::NewCartidge",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::new_cartidge",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005abfb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ac580",
+      "name": "C_game::NewGrenade",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::new_grenade",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005ac580) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1accb0",
+      "name": "C_game::Play3DSound(class I3D_sound *)",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::play_3d_sound",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005accb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1af860",
+      "name": "C_game::ClearDiffData",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::clear_diff_data",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005af860) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1afe40",
+      "name": "C_game::InvalidateActor",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::invalidate_actor",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005afe40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b07e0",
+      "name": "C_game::AddDriverMan",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::add_driver_man",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b07e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b0b60",
+      "name": "C_game::CreateTrackEffect(struct S_vector &, struct S_vector &, float, struct S_vector &, float, int, bool, float, bool, bool, class I3D_frame *)",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::create_track_effect_angle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b0b60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b1370",
+      "name": "C_game::CreateTrackEffect(struct S_vector &, struct S_vector &, struct S_vector &, struct S_vector &, float, int, bool, float, bool, bool, class I3D_frame *)",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::create_track_effect_dir",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b1370) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b1ca0",
+      "name": "C_game::CreateTrackEffect_Grenade",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::create_track_effect_grenade",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b1ca0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b2a00",
+      "name": "C_game::BoxPlacementAdd",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_add",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b2a00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b2ee0",
+      "name": "C_game::BoxPlacementDel",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_del",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b2ee0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b2fc0",
+      "name": "C_game::BoxPlacementRecompile",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_recompile",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b2fc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3220",
+      "name": "C_game::BoxPlacementDestAdd",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_dest_add",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3220) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b33f0",
+      "name": "C_game::BoxPlacementDestSetOU",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_dest_set_ou",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b33f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3590",
+      "name": "C_game::BoxPlacementReposeDestPlayer",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_repose_dest_player",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3590) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b36b0",
+      "name": "C_game::BoxPlacement_SaveInfo",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_save_info",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b36b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3a90",
+      "name": "C_game::BoxPlacement_DelInfo",
+      "symbol": "lhr_engine::game_mission_core::GameMissionCore::box_placement_del_info",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3a90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3b10",
+      "name": "C_game::BoxPlacement_RestoreInfo",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_restore_info",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3b10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3c00",
+      "name": "C_game::BoxPlacement_GetStartPoint",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_get_start_point",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3c00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b3c80",
+      "name": "C_game::BoxPlacementGetNextDest",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_get_next_dest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b3c80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4010",
+      "name": "C_game::BoxPlacementGetEnemyDest",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_get_enemy_dest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b4010) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4190",
+      "name": "C_game::BoxPlacement_GetBox",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_get_box",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b4190) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b41d0",
+      "name": "C_game::BoxPlacement_GetBoxDest",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_get_box_dest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b41d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4210",
+      "name": "C_game::BoxPlacement_MoveBoxToDest",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_move_box_to_dest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b4210) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b42e0",
+      "name": "C_game::BoxRecompileBoxForCar",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_recompile_box_for_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b42e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b44e0",
+      "name": "C_game::BoxPlacementPoPiciNaZkurvenemAute",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::box_placement_count_on_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b44e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b47d0",
+      "name": "C_game::SaveGameGetSize",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::save_game_get_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b47d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4920",
+      "name": "C_game::SaveGameSave",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::save_game_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b4920) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4d10",
+      "name": "C_game::SaveGameLoad",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::save_game_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b4d10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b5410",
+      "name": "C_game::SaveGameLoadBefore",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::save_game_load_before",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b5410) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b5ad0",
+      "name": "C_game::S_hlp::cbLightness",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::cb_lightness",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b5ad0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b5b40",
+      "name": "C_game::AddShootLight",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::add_shoot_light",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b5b40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8430",
+      "name": "C_game::PauseAllSounds",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::pause_all_sounds",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8430) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8540",
+      "name": "C_game::S_hlp::cbPauseSounds",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::cb_pause_sounds",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8540) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b85f0",
+      "name": "C_game::PlayAllSounds",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::play_all_sounds",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b85f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8780",
+      "name": "C_game::ScratchAdd",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::scratch_add",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8780) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8bb0",
+      "name": "C_game::ScratchRecompile",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::scratch_recompile",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8bb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8c20",
+      "name": "C_game::ScratchDeleteFromCar",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::scratch_delete_from_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8c20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b8c60",
+      "name": "C_game::ScratchGetFreeIdx",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::scratch_get_free_idx",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b8c60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b9850",
+      "name": "C_game::DelDeadHumanForTick",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::del_dead_human_for_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b9850) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b9b90",
+      "name": "C_game::AddHydrant",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::add_hydrant",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005b9b90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bab80",
+      "name": "C_game::InterCity_GameInit",
+      "symbol": "lhr_engine::game_mission_world::GameMissionWorld::inter_city_game_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005bab80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bca20",
+      "name": "C_game::S_RoadBlock::operator=",
+      "symbol": "lhr_engine::game_mission_world::RoadBlock::assign_from",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.h (0x005bca20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bcbc0",
+      "name": "C_game::S_RoadBlock::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_mission_world::RoadBlock::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/game.cpp (0x005bcbc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7b0d0",
+      "name": "G_LoadSaveClass::SetMissionNameID",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::set_mission_name_id",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.h (0x0047b0d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205030",
+      "name": "G_LoadSaveClass::Close",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::close",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605030) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205070",
+      "name": "G_LoadSaveClass::ProfileChange",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_change",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605070) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205140",
+      "name": "G_LoadSaveClass::G_LoadSaveClass",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605140) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2051e0",
+      "name": "G_LoadSaveClass::AllDefault",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::all_default",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x006051e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205260",
+      "name": "G_LoadSaveClass::ProfileEnumFiles",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_enum_files",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605260) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205530",
+      "name": "G_LoadSaveClass::ProfileEnumRelease",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_enum_release",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605530) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205570",
+      "name": "G_LoadSaveClass::ProfileSelect",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_select",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605570) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2055c0",
+      "name": "G_LoadSaveClass::ProfileCreate",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_create",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x006055c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205740",
+      "name": "G_LoadSaveClass::ProfileDelete",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_delete",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605740) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2057f0",
+      "name": "G_LoadSaveClass::ProfileLoad",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x006057f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2059f0",
+      "name": "G_LoadSaveClass::ProfileSave",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::profile_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x006059f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205b20",
+      "name": "G_LoadSaveClass::SaveGameEnumFiles",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_game_enum_files",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00605b20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205e80",
+      "name": "G_LoadSaveClass::SaveGameGetSelectedNumber",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_game_get_selected_number",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.h (0x00605e80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x206020",
+      "name": "G_LoadSaveClass::SaveGameLoadHeader",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_game_load_header",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00606020) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x206150",
+      "name": "G_LoadSaveClass::SaveGameLoad",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_game_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00606150) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x206d80",
+      "name": "G_LoadSaveClass::_SaveProc",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_proc",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00606d80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x206ea0",
+      "name": "G_LoadSaveClass::SaveGameSave",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::save_game_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00606ea0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207360",
+      "name": "G_LoadSaveClass::LanguageSelect",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::language_select",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607360) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207400",
+      "name": "G_LoadSaveClass::SetOppositeBinding",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::set_opposite_binding",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607400) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207460",
+      "name": "G_LoadSaveClass::FindBinding",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::find_binding",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607460) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207520",
+      "name": "G_LoadSaveClass::RemoveBinding",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::remove_binding",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607520) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207a60",
+      "name": "G_LoadSaveClass::ApplyControls",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::apply_controls",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607a60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x207ab0",
+      "name": "G_LoadSaveClass::DefaultSettings",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::default_settings",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x00607ab0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20b400",
+      "name": "G_LoadSaveClass::ReplayTick",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::replay_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060b400) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20b4d0",
+      "name": "G_LoadSaveClass::ReplayLoad",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::replay_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060b4d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20baf0",
+      "name": "G_LoadSaveClass::GarageGameInit",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::garage_game_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060baf0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20c640",
+      "name": "G_LoadSaveClass::GarageGameDone",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::garage_game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060c640) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20d490",
+      "name": "G_LoadSaveClass::CarManager",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::car_manager",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060d490) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20da80",
+      "name": "G_LoadSaveClass::DestroyCar",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::destroy_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060da80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20dec0",
+      "name": "G_LoadSaveClass::CarIsStolen",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::car_is_stolen",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060dec0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ded0",
+      "name": "G_LoadSaveClass::CarCantGetOut",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::car_cant_get_out",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060ded0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20df20",
+      "name": "G_LoadSaveClass::CanSteal",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::can_steal",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060df20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20df90",
+      "name": "G_LoadSaveClass::FreerideEnableCar",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_enable_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060df90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20dfd0",
+      "name": "G_LoadSaveClass::FreerideGetEnabledCars",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_get_enabled_cars",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060dfd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20dfe0",
+      "name": "G_LoadSaveClass::Refresh",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::refresh",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060dfe0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20e140",
+      "name": "G_LoadSaveClass::GetControlTextID",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::get_control_text_id",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060e140) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20e710",
+      "name": "G_LoadSaveClass::ExecuteCredits",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::execute_credits",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060e710) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20e910",
+      "name": "G_LoadSaveClass::FreerideEnable",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_enable",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060e910) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20e970",
+      "name": "G_LoadSaveClass::FreerideGetState",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_get_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060e970) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20e9d0",
+      "name": "G_LoadSaveClass::FreerideSetup",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::freeride_setup",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060e9d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20ef50",
+      "name": "G_LoadSaveClass::~G_LoadSaveClass",
+      "symbol": "lhr_engine::load_save_ui::LoadSaveClass::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_loadsave.cpp (0x0060ef50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x29c60",
+      "name": "g_collision::TestSphereSphere",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_sphere",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.h (0x00429c60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x97710",
+      "name": "g_collision::TestSphereCurve",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_curve",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_railway.cpp (0x00497710) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2880",
+      "name": "g_collision::~g_collision",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.h (0x005c2880) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c3610",
+      "name": "g_collision::DynOptimizeTick",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::dyn_optimize_tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_glob.cpp (0x005c3610) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c3da0",
+      "name": "g_collision::DynWipeOut",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::dyn_wipe_out",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_glob.cpp (0x005c3da0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c4fa0",
+      "name": "g_collision::g_collision",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.h (0x005c4fa0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c5580",
+      "name": "g_collision::LineInDynamicsInnerDyn",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::line_in_dynamics_inner_dyn",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c5580) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c5ec0",
+      "name": "g_collision::LineInAABoxInverted",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::line_in_aa_box_inverted",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c5ec0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c6ff0",
+      "name": "g_collision::_TestLineVInnerDyn",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_v_inner_dyn_core",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c6ff0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c74d0",
+      "name": "g_collision::TestLineHStatic",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_h_static",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c74d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c8440",
+      "name": "g_collision::TestLineHDynamic",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_h_dynamic",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c8440) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c8770",
+      "name": "g_collision::_TestLineH",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_h_core",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_line.cpp (0x005c8770) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c9e70",
+      "name": "g_collision::LocalityInNonface",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::locality_in_nonface",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_linebs.cpp (0x005c9e70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca3a0",
+      "name": "g_collision::LocalityInTreeLevel",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::locality_in_tree_level",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_linebs.cpp (0x005ca3a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca410",
+      "name": "g_collision::FindStaticCollsInLocality",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::find_static_colls_in_locality",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_linebs.cpp (0x005ca410) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca790",
+      "name": "g_collision::FindDynamicCollsInLine",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::find_dynamic_colls_in_line",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_linebs.cpp (0x005ca790) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1cafb0",
+      "name": "g_collision::SphereInDynamics",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::sphere_in_dynamics",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_sph.cpp (0x005cafb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d4570",
+      "name": "g_collision::_TestSphereSlide",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_slide_core",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_sph.cpp (0x005d4570) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d4a00",
+      "name": "g_collision::TestCurveCurve",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_curve_curve",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_sph.cpp (0x005d4a00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d4c30",
+      "name": "g_collision::SphereInVehicle",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::sphere_in_vehicle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_sph.cpp (0x005d4c30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5490",
+      "name": "g_collision::TestSphereInVehicle",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_in_vehicle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_c_sph.cpp (0x005d5490) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5900",
+      "name": "g_collision::GameDone",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d5900) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5920",
+      "name": "g_collision::TestLineVInnerDyn",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_v_inner_dyn",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d5920) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5930",
+      "name": "g_collision::TestLineH",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_line_h",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d5930) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5940",
+      "name": "g_collision::TestSphereB",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_b",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d5940) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d5960",
+      "name": "g_collision::TestSphereSlide",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_sphere_slide",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d5960) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d59b0",
+      "name": "g_collision::TestDBox",
+      "symbol": "lhr_engine::collision_queries::CollisionQueries::test_dbox",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/collision/g_colls.cpp (0x005d59b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105430",
+      "name": "ai_sensors::hasVisualCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::has_visual_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505430) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105460",
+      "name": "ai_sensors::hasSoundCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::has_sound_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505460) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1054c0",
+      "name": "ai_sensors::hasSmellCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::has_smell_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005054c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1054f0",
+      "name": "ai_sensors::NewVisualCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::new_visual_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005054f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105580",
+      "name": "ai_sensors::UpdateVisualCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_visual_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505580) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1055d0",
+      "name": "ai_sensors::CancelVisualCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::cancel_visual_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005055d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105690",
+      "name": "ai_sensors::UpdateVIS",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_vis",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505690) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1057c0",
+      "name": "ai_sensors::NewSoundCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::new_sound_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005057c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105850",
+      "name": "ai_sensors::UpdateSoundCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_sound_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505850) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1058c0",
+      "name": "ai_sensors::CancelSoundCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::cancel_sound_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x005058c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105900",
+      "name": "ai_sensors::UpdateSND",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_snd",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505900) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105a40",
+      "name": "ai_sensors::NewSmellCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::new_smell_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505a40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105b00",
+      "name": "ai_sensors::UpdateSmellCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_smell_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505b00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105b80",
+      "name": "ai_sensors::CancelSmellCon",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::cancel_smell_con",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505b80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105be0",
+      "name": "ai_sensors::UpdateSMELL",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::update_smell",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505be0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105d20",
+      "name": "ai_sensors::Init",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505d20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105dc0",
+      "name": "ai_sensors::Destroy",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505dc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105e80",
+      "name": "ai_sensors::isVisible",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::is_visible",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505e80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105ed0",
+      "name": "ai_sensors::isHearable",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::is_hearable",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505ed0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105f60",
+      "name": "ai_sensors::isSmellable",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::is_smellable",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505f60) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x105fd0",
+      "name": "ai_sensors::Sniff",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::sniff",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00505fd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x106270",
+      "name": "ai_sensors::Hear",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::hear",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00506270) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x106300",
+      "name": "ai_sensors::AnalyzeBlob",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiSensors::analyze_blob",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x00506300) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9300",
+      "name": "ai_wayfind::GetPathNode(class C_web_node *, class C_web_node *, class C_web_node *, struct ai_path_node *)",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::get_path_node_nodes",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004f9300) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9950",
+      "name": "ai_wayfind::GetPathNode(class C_web_node *, struct S_vector const &, struct S_vector const &, struct ai_path_node *)",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::get_path_node_dir",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004f9950) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9be0",
+      "name": "ai_wayfind::GetOptimalPath",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::get_optimal_path",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004f9be0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfb220",
+      "name": "ai_wayfind::FindStartCheckpoint",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_start_checkpoint",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fb220) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfb6e0",
+      "name": "ai_wayfind::FindEndCheckpoint",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_end_checkpoint",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fb6e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfbae0",
+      "name": "ai_wayfind::GetPosition",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::get_position",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fbae0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfbb20",
+      "name": "ai_wayfind::FindWaySHORTEST",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_shortest",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fbb20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfbd50",
+      "name": "ai_wayfind::FindWayCORNERNEAR",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_corner_near",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fbd50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfc260",
+      "name": "ai_wayfind::FindWayRUNAWAY_V1",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_runaway_v1",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fc260) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfc640",
+      "name": "ai_wayfind::FindWayFORWARD_V2",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_forward_v2",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fc640) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfcaf0",
+      "name": "ai_wayfind::FindWayFORWARD_V3",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_forward_v3",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fcaf0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfcfd0",
+      "name": "ai_wayfind::FindWaySEARCH",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_way_search",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fcfd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfd330",
+      "name": "ai_wayfind::hasCornerVisHide",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::has_corner_vis_hide",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x004fd330) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x103230",
+      "name": "ai_wayfind::FindCORNERNEAR",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::find_corner_near",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x00503230) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x103450",
+      "name": "ai_wayfind::WeightCheckpoints",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::weight_checkpoints",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x00503450) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x103960",
+      "name": "ai_wayfind::Compute2DIntersection",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::compute_2d_intersection",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x00503960) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1039e0",
+      "name": "ai_wayfind::GetLR",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::get_lr",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x005039e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1045a0",
+      "name": "ai_wayfind::ComputeNearestPoint",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::compute_nearest_point",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x005045a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11af00",
+      "name": "ai_wayfind::SetBlockedCons",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::set_blocked_cons",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_main.h (0x0051af00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11af10",
+      "name": "ai_wayfind::ClearBlockedCons",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::clear_blocked_cons",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_main.h (0x0051af10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138880",
+      "name": "ai_wayfind::~ai_wayfind",
+      "symbol": "lhr_engine::ai_sensors_wayfind::AiWayfind::destructor",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_main.h (0x00538880) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3bd90",
+      "name": "C_driver::C_driver",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043bd90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3bee0",
+      "name": "C_driver::~C_driver",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043bee0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3bf70",
+      "name": "C_driver::ComputeRadius",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::compute_radius",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043bf70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3c180",
+      "name": "C_driver::Reset",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::reset",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043c180) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3c350",
+      "name": "C_driver::SetCar",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::set_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043c350) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3f050",
+      "name": "C_driver::FillStartValues",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::fill_start_values",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043f050) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3f330",
+      "name": "C_driver::OptimizeNextCheckpoints",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::optimize_next_checkpoints",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043f330) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3f5b0",
+      "name": "C_driver::NevimJakToNazvat",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::nevim_jak_to_nazvat",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043f5b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3f920",
+      "name": "C_driver::TakNaCemToUbrzdim",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::tak_na_cem_to_ubrzdim",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043f920) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3f9f0",
+      "name": "C_driver::LastRouteInBrakePathPlusToleranciaLaskaASvoboda",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::last_route_in_brake_path_plus_tolerancia_laska_a_svoboda",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043f9f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3fba0",
+      "name": "C_driver::MinSOld",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::min_s_old",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043fba0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3fc20",
+      "name": "C_driver::LastRouteInBrakePath",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::last_route_in_brake_path",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043fc20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3fd40",
+      "name": "C_driver::MinV",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::min_v",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043fd40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3ff30",
+      "name": "C_driver::PathCorrection",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::path_correction",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x0043ff30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x408b0",
+      "name": "C_driver::PrejezdZPruhuDoPruhuAParkovani",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::prejezd_z_pruhu_do_pruhu_a_parkovani",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x004408b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x40f50",
+      "name": "C_driver::PredvidaciKoulePripPrejezduMeziPruhy",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::predvidaci_koule_prip_prejezdu_mezi_pruhy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x00440f50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x41420",
+      "name": "C_driver::PredvidaciKolize",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::predvidaci_kolize",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x00441420) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x42300",
+      "name": "C_driver::SnizRychlostVzatacce",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::sniz_rychlost_vzatacce",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x00442300) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x426c0",
+      "name": "C_driver::UtekloPraseZase",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::uteklo_prase_zase",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x004426c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x428c0",
+      "name": "C_driver::Zatoc",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::zatoc",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x004428c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x42e30",
+      "name": "C_driver::DoLights",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::do_lights",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x00442e30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x430e0",
+      "name": "C_driver::DoSounds",
+      "symbol": "lhr_engine::ai_driver_ops::Driver::do_sounds",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/C_driver.cpp (0x004430e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7b4d0",
+      "name": "G_Camera::GetCar",
+      "symbol": "lhr_engine::camera_controller::GCamera::get_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.h (0x0047b4d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b4550",
+      "name": "G_Camera::SetModeChanged",
+      "symbol": "lhr_engine::camera_controller::GCamera::set_mode_changed",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.h (0x005b4550) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d92d0",
+      "name": "G_Camera::GetMode",
+      "symbol": "lhr_engine::camera_controller::GCamera::get_mode",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/tools.h (0x005d92d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ecf90",
+      "name": "G_Camera::G_Camera",
+      "symbol": "lhr_engine::camera_controller::GCamera::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005ecf90) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ed000",
+      "name": "G_Camera::~G_Camera",
+      "symbol": "lhr_engine::camera_controller::GCamera::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005ed000) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ed120",
+      "name": "G_Camera::GameDone",
+      "symbol": "lhr_engine::camera_controller::GCamera::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005ed120) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f2100",
+      "name": "G_Camera::WantPosCar",
+      "symbol": "lhr_engine::camera_controller::GCamera::want_pos_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f2100) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f2580",
+      "name": "G_Camera::WantPos",
+      "symbol": "lhr_engine::camera_controller::GCamera::want_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f2580) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f3520",
+      "name": "G_Camera::FreeLook",
+      "symbol": "lhr_engine::camera_controller::GCamera::free_look",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f3520) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f3810",
+      "name": "G_Camera::FreeLookBase",
+      "symbol": "lhr_engine::camera_controller::GCamera::free_look_base",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f3810) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f39f0",
+      "name": "G_Camera::LockAt",
+      "symbol": "lhr_engine::camera_controller::GCamera::lock_at",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f39f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f3a70",
+      "name": "G_Camera::CumNaNe",
+      "symbol": "lhr_engine::camera_controller::GCamera::cum_na_ne",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f3a70) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f3ff0",
+      "name": "G_Camera::PushMode",
+      "symbol": "lhr_engine::camera_controller::GCamera::push_mode",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f3ff0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f4220",
+      "name": "G_Camera::PopMode",
+      "symbol": "lhr_engine::camera_controller::GCamera::pop_mode",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f4220) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f42e0",
+      "name": "G_Camera::DialogLook",
+      "symbol": "lhr_engine::camera_controller::GCamera::dialog_look",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f42e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f4370",
+      "name": "G_Camera::DialogStart",
+      "symbol": "lhr_engine::camera_controller::GCamera::dialog_start",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f4370) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f4650",
+      "name": "G_Camera::DialogStop",
+      "symbol": "lhr_engine::camera_controller::GCamera::dialog_stop",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f4650) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f46a0",
+      "name": "G_Camera::AddRaceCamera",
+      "symbol": "lhr_engine::camera_controller::GCamera::add_race_camera",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f46a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f4870",
+      "name": "G_Camera::RemoveRaceCamera",
+      "symbol": "lhr_engine::camera_controller::GCamera::remove_race_camera",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f4870) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1f48d0",
+      "name": "G_Camera::InitRaceCameras",
+      "symbol": "lhr_engine::camera_controller::GCamera::init_race_cameras",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/camera/g_camera.cpp (0x005f48d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df20",
+      "name": "C_car::SetDriver",
+      "symbol": "lhr_engine::car_actor_methods::Car::set_driver",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041df20) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df30",
+      "name": "C_car::DuplicateFrom",
+      "symbol": "lhr_engine::car_actor_methods::Car::duplicate_from",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041df30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df80",
+      "name": "C_car::SaveData",
+      "symbol": "lhr_engine::car_actor_methods::Car::save_data",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041df80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e070",
+      "name": "C_car::LoadData",
+      "symbol": "lhr_engine::car_actor_methods::Car::load_data",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041e070) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e9b0",
+      "name": "C_car::SetTrafficCar",
+      "symbol": "lhr_engine::car_actor_methods::Car::set_traffic_car",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041e9b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1fac0",
+      "name": "C_car::Update",
+      "symbol": "lhr_engine::car_actor_methods::Car::update",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0041fac0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x21b00",
+      "name": "C_car::UpdateFromRecord",
+      "symbol": "lhr_engine::car_actor_methods::Car::update_from_record",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00421b00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x230e0",
+      "name": "C_car::ChcesMeSejmout",
+      "symbol": "lhr_engine::car_actor_methods::Car::chces_me_sejmout",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x004230e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x23340",
+      "name": "C_car::SetShadowsToMe",
+      "symbol": "lhr_engine::car_actor_methods::Car::set_shadows_to_me",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00423340) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x233e0",
+      "name": "C_car::SetTransparency",
+      "symbol": "lhr_engine::car_actor_methods::Car::set_transparency",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x004233e0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x24730",
+      "name": "C_car::DetectWheel",
+      "symbol": "lhr_engine::car_actor_methods::Car::detect_wheel",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00424730) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x26dd0",
+      "name": "C_car::Prepare_DropOut_Wheel",
+      "symbol": "lhr_engine::car_actor_methods::Car::prepare_drop_out_wheel",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00426dd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x26ec0",
+      "name": "C_car::Prepare_DropOut",
+      "symbol": "lhr_engine::car_actor_methods::Car::prepare_drop_out",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00426ec0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x27010",
+      "name": "C_car::Drop_Out",
+      "symbol": "lhr_engine::car_actor_methods::Car::drop_out",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00427010) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x272f0",
+      "name": "C_car::WriteSaveStruct",
+      "symbol": "lhr_engine::car_actor_methods::Car::write_save_struct",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x004272f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x29bb0",
+      "name": "C_car::ShadowCarOn",
+      "symbol": "lhr_engine::car_actor_methods::Car::shadow_car_on",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00429bb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x29e30",
+      "name": "C_car::SetTimeParking",
+      "symbol": "lhr_engine::car_actor_methods::Car::set_time_parking",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x00429e30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2bb30",
+      "name": "C_car::RefreshActivePlayer",
+      "symbol": "lhr_engine::car_actor_methods::Car::refresh_active_player",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.cpp (0x0042bb30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11ad30",
+      "name": "C_car::GetTankPos",
+      "symbol": "lhr_engine::car_actor_methods::Car::get_tank_pos",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_car.h (0x0051ad30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5010",
+      "name": "C_actor::PlayStep",
+      "symbol": "lhr_engine::car_actor_methods::Actor::play_step",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x00405010) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x65f0",
+      "name": "C_actor::Actor_SaveGameSave",
+      "symbol": "lhr_engine::car_actor_methods::Actor::actor_save_game_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x004065f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x66a0",
+      "name": "C_actor::Actor_SaveGameLoad",
+      "symbol": "lhr_engine::car_actor_methods::Actor::actor_save_game_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x004066a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x6770",
+      "name": "C_actor::SaveGameGetSize",
+      "symbol": "lhr_engine::car_actor_methods::Actor::save_game_get_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x00406770) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x6870",
+      "name": "C_actor::SaveGameSave",
+      "symbol": "lhr_engine::car_actor_methods::Actor::save_game_save",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x00406870) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x6b00",
+      "name": "C_actor::SaveGameLoad",
+      "symbol": "lhr_engine::car_actor_methods::Actor::save_game_load",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x00406b00) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x6df0",
+      "name": "C_actor::IsPossibleCollAll",
+      "symbol": "lhr_engine::car_actor_methods::Actor::is_possible_coll_all",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.cpp (0x00406df0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa9990",
+      "name": "C_actor::GetRendered",
+      "symbol": "lhr_engine::car_actor_methods::Actor::get_rendered",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.h (0x004a9990) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaabe0",
+      "name": "C_actor::Death",
+      "symbol": "lhr_engine::car_actor_methods::Actor::death",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_trf_c.cpp (0x004aabe0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xab130",
+      "name": "C_actor::DuplicateFrom",
+      "symbol": "lhr_engine::car_actor_methods::Actor::duplicate_from",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_wagon.cpp (0x004ab130) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x147220",
+      "name": "C_actor::SetFromMission",
+      "symbol": "lhr_engine::car_actor_methods::Actor::set_from_mission",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.h (0x00547220) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2700",
+      "name": "C_actor::NewRecordBlock",
+      "symbol": "lhr_engine::car_actor_methods::Actor::new_record_block",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/C_cutscene_records.cpp (0x005c2700) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2730",
+      "name": "C_actor::AddRecord",
+      "symbol": "lhr_engine::car_actor_methods::Actor::add_record",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/C_cutscene_records.cpp (0x005c2730) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x204d80",
+      "name": "C_actor::GetActFlags",
+      "symbol": "lhr_engine::car_actor_methods::Actor::get_act_flags",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_actor.h (0x00604d80) with unit tests."
     }
   ],
   "vm": {
