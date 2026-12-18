@@ -29770,6 +29770,4478 @@
       "symbol": "lhr_engine::cache_chunk_i3d_helpers::I3dFrame::num_children",
       "tier": "contract",
       "evidence": "mafia-re ls3df/I3D/frames/I3d_frame.h (100% match) + Rust unit tests in cache_chunk_i3d_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43a30",
+      "name": "C_DropOut::C_DropOut",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443a30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43af0",
+      "name": "C_DropOut::~C_DropOut",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443af0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43d10",
+      "name": "C_DropOut::GameInit",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::game_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443d10) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43d30",
+      "name": "C_DropOut::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443d30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43dc0",
+      "name": "C_DropOut::ChangeState",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::change_state",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443dc0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43f30",
+      "name": "C_DropOut::InitWheel",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::init_wheel",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443f30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43f40",
+      "name": "C_DropOut::InitBox",
+      "symbol": "lhr_engine::game_actors_combat_a::DropOut::init_box",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_DropOut.cpp (0x00443f40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11e30",
+      "name": "C_blood::Tick",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodDrop::tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00411e30) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11fb0",
+      "name": "C_blood::Init",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodDrop::init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00411fb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12000",
+      "name": "C_blood_manager::~C_blood_manager",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00412000) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12020",
+      "name": "C_blood_manager::GameInit",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::game_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00412020) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12050",
+      "name": "C_blood_manager::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00412050) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x120a0",
+      "name": "C_blood_manager::Tick",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::tick",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x004120a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12140",
+      "name": "C_blood_manager::AddBlood",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::add_blood",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x00412140) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1604f0",
+      "name": "C_blood_manager::C_blood_manager",
+      "symbol": "lhr_engine::game_actors_combat_a::BloodManager::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_blood.cpp (0x005604f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12350",
+      "name": "C_bottle::C_bottle",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00412350) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123b0",
+      "name": "C_bottle::~C_bottle",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x004123b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123c0",
+      "name": "C_bottle::Init",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x004123c0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x123f0",
+      "name": "C_bottle::AI",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::ai",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x004123f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13040",
+      "name": "C_bottle::Update",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::update",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00413040) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13120",
+      "name": "C_bottle::GameInit",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::game_init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00413120) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13440",
+      "name": "C_bottle::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00413440) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13470",
+      "name": "C_bottle::SaveGameGetSize",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::save_game_get_size",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00413470) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x136a0",
+      "name": "C_bottle::AbsoluteImpulse",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::absolute_impulse",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x004136a0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13ac0",
+      "name": "C_bottle::Hit",
+      "symbol": "lhr_engine::game_actors_combat_a::Bottle::hit",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_bottle.cpp (0x00413ac0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167530",
+      "name": "C_box_new::~C_box_new",
+      "symbol": "lhr_engine::game_actors_combat_a::BoxNew::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_box_new.cpp (0x00567530) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x307d0",
+      "name": "C_cartridge::C_cartridge",
+      "symbol": "lhr_engine::game_actors_combat_a::Cartridge::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_cartridge.cpp (0x004307d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30820",
+      "name": "C_cartridge::~C_cartridge",
+      "symbol": "lhr_engine::game_actors_combat_a::Cartridge::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_cartridge.cpp (0x00430820) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30ad0",
+      "name": "C_cartridge::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::Cartridge::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_cartridge.cpp (0x00430ad0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30b50",
+      "name": "C_cartridge::SetShotgunShell",
+      "symbol": "lhr_engine::game_actors_combat_a::Cartridge::set_shotgun_shell",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_cartridge.cpp (0x00430b50) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30800",
+      "name": "C_cartridge::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_a::Cartridge::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_cartridge.h (0x00430800) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x30bb0",
+      "name": "`ModelColiisionsOFF'::`2'::S_hlp::CollsOff",
+      "symbol": "lhr_engine::game_actors_combat_a::model_collisions_off_colls_off",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x00430bb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x311d0",
+      "name": "`CreateCrashActors'::`2'::S_hlp::CreateActor",
+      "symbol": "lhr_engine::game_actors_combat_a::create_crash_actors_create_actor",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x004311d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x31b40",
+      "name": "C_crash_obj::C_crash_obj",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::new",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x00431b40) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x31bd0",
+      "name": "C_crash_obj::~C_crash_obj",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x00431bd0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x320f0",
+      "name": "C_crash_obj::Init",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::init",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x004320f0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32470",
+      "name": "C_crash_obj::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x00432470) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x326d0",
+      "name": "C_crash_obj::SetModelFileName",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::set_model_file_name",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x004326d0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32740",
+      "name": "C_crash_obj::DestroyOuterMostCrashObject",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::destroy_outer_most_crash_object",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.cpp (0x00432740) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x31bb0",
+      "name": "C_crash_obj::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_a::CrashObj::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_crash_obj.h (0x00431bb0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32a80",
+      "name": "C_detector::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_a::Detector::game_done",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_detector.cpp (0x00432a80) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33020",
+      "name": "C_detector::Hit",
+      "symbol": "lhr_engine::game_actors_combat_a::Detector::hit",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_detector.cpp (0x00433020) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x330b0",
+      "name": "C_detector::CreateColls",
+      "symbol": "lhr_engine::game_actors_combat_a::Detector::create_colls",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_detector.cpp (0x004330b0) with unit tests."
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33620",
+      "name": "C_detector::S_hlp::cbDummyCount",
+      "symbol": "lhr_engine::game_actors_combat_b::Detector::cb_dummy_count",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_detector.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33ae0",
+      "name": "C_detector::EraseColls",
+      "symbol": "lhr_engine::game_actors_combat_b::Detector::erase_colls",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_detector.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33b80",
+      "name": "C_detector::CreateUO",
+      "symbol": "lhr_engine::game_actors_combat_b::Detector::create_uo",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_detector.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x39290",
+      "name": "C_door::C_door",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3ad60",
+      "name": "C_door::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3add0",
+      "name": "C_door::EnableUsingObject",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::enable_using_object",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3b810",
+      "name": "C_door::SetOpenAngle",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::set_open_angle",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.cpp (84.93% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x39370",
+      "name": "C_door::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7b790",
+      "name": "C_door::GetState",
+      "symbol": "lhr_engine::game_actors_combat_b::Door::get_state",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_door.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x435b0",
+      "name": "C_drop_in_weapon::C_drop_in_weapon",
+      "symbol": "lhr_engine::game_actors_combat_b::DropInWeapon::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_drop_in_weapon.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43640",
+      "name": "C_drop_in_weapon::~C_drop_in_weapon",
+      "symbol": "lhr_engine::game_actors_combat_b::DropInWeapon::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_drop_in_weapon.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43870",
+      "name": "C_drop_in_weapon::GameInit",
+      "symbol": "lhr_engine::game_actors_combat_b::DropInWeapon::game_init",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_drop_in_weapon.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43950",
+      "name": "C_drop_in_weapon::GameDone",
+      "symbol": "lhr_engine::game_actors_combat_b::DropInWeapon::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_drop_in_weapon.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x43620",
+      "name": "C_drop_in_weapon::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::DropInWeapon::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_drop_in_weapon.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45260",
+      "name": "C_grenade::C_grenade",
+      "symbol": "lhr_engine::game_actors_combat_b::Grenade::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_grenade.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x452b0",
+      "name": "C_grenade::~C_grenade",
+      "symbol": "lhr_engine::game_actors_combat_b::Grenade::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_grenade.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45620",
+      "name": "C_grenade::GameInit",
+      "symbol": "lhr_engine::game_actors_combat_b::Grenade::game_init",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_grenade.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45290",
+      "name": "C_grenade::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::Grenade::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_grenade.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b9b60",
+      "name": "C_grenade::SetFire",
+      "symbol": "lhr_engine::game_actors_combat_b::Grenade::set_fire",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_grenade.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45850",
+      "name": "C_irenka::C_irenka",
+      "symbol": "lhr_engine::game_actors_combat_b::Irenka::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_irenka.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x458a0",
+      "name": "C_irenka::~C_irenka",
+      "symbol": "lhr_engine::game_actors_combat_b::Irenka::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_irenka.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45bb0",
+      "name": "C_irenka::Deactivate",
+      "symbol": "lhr_engine::game_actors_combat_b::Irenka::deactivate",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_irenka.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45be0",
+      "name": "C_irenka::Activate",
+      "symbol": "lhr_engine::game_actors_combat_b::Irenka::activate",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_irenka.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x45da0",
+      "name": "C_irenka::ZapichameSi",
+      "symbol": "lhr_engine::game_actors_combat_b::Irenka::zapichame_si",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_irenka.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa2b0",
+      "name": "C_smoke_trail::C_smoke_trail",
+      "symbol": "lhr_engine::game_actors_combat_b::SmokeTrail::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_smoke_trail.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa300",
+      "name": "C_smoke_trail::~C_smoke_trail",
+      "symbol": "lhr_engine::game_actors_combat_b::SmokeTrail::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_smoke_trail.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaa2e0",
+      "name": "C_smoke_trail::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::SmokeTrail::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_smoke_trail.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16ae10",
+      "name": "C_clock::~C_clock",
+      "symbol": "lhr_engine::game_actors_combat_b::Clock::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/c_clock.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166f80",
+      "name": "C_actor_shot::~C_actor_shot",
+      "symbol": "lhr_engine::game_actors_combat_b::ActorShot::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_actor_shot.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xe010",
+      "name": "C_animations_machine_de_luxe::C_animations_machine_de_luxe",
+      "symbol": "lhr_engine::game_actors_combat_b::AnimationsMachineDeLuxe::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_animations.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xe470",
+      "name": "C_animations_machine_de_luxe::S_track::~S_track",
+      "symbol": "lhr_engine::game_actors_combat_b::AnimTrack::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_animations.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x116d0",
+      "name": "C_animations_machine_de_luxe::S_track::operator=",
+      "symbol": "lhr_engine::game_actors_combat_b::AnimTrack::assign_from",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_animations.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2520",
+      "name": "C_animations_machine_de_luxe::S_track::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::AnimTrack::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_animations.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167d10",
+      "name": "C_bridge::C_bridge",
+      "symbol": "lhr_engine::game_actors_combat_b::Bridge::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_bridge.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167e20",
+      "name": "C_bridge::~C_bridge",
+      "symbol": "lhr_engine::game_actors_combat_b::Bridge::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_bridge.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16a840",
+      "name": "C_bridge::SetTitanic",
+      "symbol": "lhr_engine::game_actors_combat_b::Bridge::set_titanic",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_bridge.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167e00",
+      "name": "C_bridge::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_combat_b::Bridge::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_bridge.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x38ee0",
+      "name": "C_web_node::GetPos",
+      "symbol": "lhr_engine::game_actors_combat_b::WebNode::get_pos",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.h via C_dog.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15ab0",
+      "name": "S_vector::operator*(struct S_vector const &)",
+      "symbol": "lhr_engine::game_actors_combat_b::Vec3::mul_componentwise",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h via C_dyn_object.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x17820",
+      "name": "S_vector::operator==",
+      "symbol": "lhr_engine::game_actors_combat_b::Vec3::eq_components",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h via C_dyn_object.cpp (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11af40",
+      "name": "C_human::SetThrowDir",
+      "symbol": "lhr_engine::game_actors_combat_b::HumanState::set_throw_dir",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_human.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11af60",
+      "name": "C_human::ClearAnimSet",
+      "symbol": "lhr_engine::game_actors_combat_b::HumanState::clear_anim_set",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_human.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11af70",
+      "name": "C_human::SetAnimSetPanic",
+      "symbol": "lhr_engine::game_actors_combat_b::HumanState::set_anim_set_panic",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_human.h (100% match) + Rust unit tests in game_actors_combat_b"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x16f1f0",
+      "name": "C_human::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_misc::HumanActor::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_human.h + C_human.cpp (~C_human + scalar deleting flag); unit test human_scalar_deleting_destructor_stops_model_anim_and_frees"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c3a0",
+      "name": "C_public_physics::C_public_physics",
+      "symbol": "lhr_engine::game_actors_misc::PublicPhysics::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_public_physics.cpp (ACTOR_PUBLIC_PHYSICS init); unit test public_physics_ctor_gamedone_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c3e0",
+      "name": "C_public_physics::~C_public_physics",
+      "symbol": "lhr_engine::game_actors_misc::PublicPhysics::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_public_physics.cpp (~C_public_physics -> ~C_PhThing -> ~C_actor); unit test public_physics_ctor_gamedone_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7c4d0",
+      "name": "C_public_physics::GameDone",
+      "symbol": "lhr_engine::game_actors_misc::PublicPhysics::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_public_physics.cpp (C_PhThing::GameDone + frame->Release); unit test public_physics_ctor_gamedone_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e350",
+      "name": "C_scatter::C_scatter",
+      "symbol": "lhr_engine::game_actors_misc::ScatterActor::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_scatter.cpp (ACTOR_SCATTER, radius=1.0, zeroed counts[7]); unit test scatter_ctor_line_hit_clamps_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e3c0",
+      "name": "C_scatter::~C_scatter",
+      "symbol": "lhr_engine::game_actors_misc::ScatterActor::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_scatter.cpp (objects teardown + ~C_actor); unit test scatter_ctor_line_hit_clamps_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18ea30",
+      "name": "C_scatter::LineHit",
+      "symbol": "lhr_engine::game_actors_misc::ScatterActor::line_hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_scatter.cpp (x/z push *100 + proportional <=5.0 clamp); unit test scatter_ctor_line_hit_clamps_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x18e3a0",
+      "name": "C_scatter::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_actors_misc::ScatterActor::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_scatter.h (~C_scatter + scalar deleting flag); unit test scatter_ctor_line_hit_clamps_and_dtor"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13ea20",
+      "name": "check_seg::~check_seg",
+      "symbol": "lhr_engine::game_actors_misc::CheckSeg::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/g_inventory.h + game/ai/jp_ai_segments.h (folded check_seg/G_Inventory vector<uint> dtor); unit test don_ocas_check_seg_and_params_copy_destructors"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d6fe0",
+      "name": "C_ShotSkeleton::TestCollision",
+      "symbol": "lhr_engine::game_actors_misc::ShotSkeleton::test_collision",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/g_shot.cpp (10-bone ray-facing quad test + i*0.01 bias); unit test shot_skeleton_hits_head_and_body_and_misses_far"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4c680",
+      "name": "C_don_ocas::~C_don_ocas",
+      "symbol": "lhr_engine::game_actors_misc::DonOcas::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_person_traffic.cpp (~C_don_ocas -> ~C_actor); unit test don_ocas_check_seg_and_params_copy_destructors"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa0350",
+      "name": "C_sledovacka::EnableChangeTables",
+      "symbol": "lhr_engine::game_actors_misc::Sledovacka::enable_change_tables",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_sledovacka.cpp (change_tables flag toggle); unit test sledovacka_escape_vole_mode_timer_and_tick"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa0af0",
+      "name": "C_sledovacka::AddCarEscape",
+      "symbol": "lhr_engine::game_actors_misc::Sledovacka::add_car_escape",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_sledovacka.cpp (SLEDF_ESCAPE setup, road pathfinding, neighbor prepend & endpoint trim); unit test sledovacka_escape_vole_mode_timer_and_tick"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa3e70",
+      "name": "C_sledovacka::Tick",
+      "symbol": "lhr_engine::game_actors_misc::Sledovacka::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_sledovacka.cpp (83ms cap, ROADS/STRAIGHT/BESIDE/ESCAPE/MOVE_ROADS/MOVE_BACKWARDS, horn/brakes, dead driver & stop pass); unit tests sledovacka_escape_vole_mode_timer_and_tick + sledovacka_roads_to_straight_to_beside_and_move_roads"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa8730",
+      "name": "C_sledovacka::GetVoleMode",
+      "symbol": "lhr_engine::game_actors_misc::Sledovacka::get_vole_mode",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_sledovacka.cpp (reverse element lookup returning vole_mode or 0); unit test sledovacka_escape_vole_mode_timer_and_tick"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa88c0",
+      "name": "C_sledovacka::DevaaateeeZasNeznaCas",
+      "symbol": "lhr_engine::game_actors_misc::Sledovacka::devaaateee_zas_nezna_cas",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/C_sledovacka.cpp (VOLE_TARGET timer lookup when not SLEDF_BESIDE and chased set); unit test sledovacka_escape_vole_mode_timer_and_tick"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf6a60",
+      "name": "ai_character_log::NewContact",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::new_contact",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (reset log fields and set tick_time); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf7500",
+      "name": "ai_character_log::EventHit",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::event_hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (damage_taken, 30s encounter window, hostility relation escalation); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf75b0",
+      "name": "ai_character_log::EventEnemyHit",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::event_enemy_hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (damage_dealt & 30s encounter window); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf7620",
+      "name": "ai_character_log::EventFriendHit",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::event_friend_hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (provocation accumulation & suspect/neutral -> enemy escalation); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf76b0",
+      "name": "ai_character_log::EventVisualCon",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::event_visual_con",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (20s encounter start on see, 10s cap on sight loss); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf7730",
+      "name": "ai_character_log::EventSoundCon",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacterLog::event_sound_con",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_actor_history.cpp (10s encounter start or contact_end extension); unit test ai_character_log_events_and_relation_escalation"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf8030",
+      "name": "ai_manager::TestSpace8RExt",
+      "symbol": "lhr_engine::game_actors_misc::AiManager::test_space_8r_ext",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_checkbuild.cpp (8x3 raycasts +-0.25rad, *0.3334 mean, avg-0.25 bitmask); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf8330",
+      "name": "ai_manager::RotateVect",
+      "symbol": "lhr_engine::game_actors_misc::AiManager::rotate_vect",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_checkbuild.cpp (Y-axis row-vector rotation matrix); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf8390",
+      "name": "ai_manager::GetOrientation",
+      "symbol": "lhr_engine::game_actors_misc::AiManager::get_orientation",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_checkbuild.cpp (2D angle against +z quantized into 8 sectors); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9250",
+      "name": "ai_check_desc::UNPACKDATA",
+      "symbol": "lhr_engine::game_actors_misc::AiCheckDesc::unpack_data",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_checkpoints.cpp (packed 8/4/4/8/8-bit field unpack); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9290",
+      "name": "ai_check_desc::UNPACKRANGES",
+      "symbol": "lhr_engine::game_actors_misc::AiCheckDesc::unpack_ranges",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_checkpoints.cpp (width *0.01, unknown_18 *0.25, range_scale *0.25); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x106340",
+      "name": "ai_vis_logs::Init",
+      "symbol": "lhr_engine::game_actors_misc::AiVisLogs::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (reset 8 vis entries to VISLOG_NONE, bone=5, timers=0); unit test ai_vis_logs_detects_player_and_corpse"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x106390",
+      "name": "ai_vis_logs::AddEntity",
+      "symbol": "lhr_engine::game_actors_misc::AiVisLogs::add_entity",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (slot update/replacement with locked_entry support); unit test ai_vis_logs_detects_player_and_corpse"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x106440",
+      "name": "ai_vis_logs::DelEntity",
+      "symbol": "lhr_engine::game_actors_misc::AiVisLogs::del_entity",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (clear entry slot and optional locked_entry unlock); unit test ai_vis_logs_detects_player_and_corpse"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1064a0",
+      "name": "ai_vis_logs::Tick",
+      "symbol": "lhr_engine::game_actors_misc::AiVisLogs::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (1s actor scan, 6-bone visibility weighting & visual contact threshold, 2s corpse scan & killer provocation); unit test ai_vis_logs_detects_player_and_corpse"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11cd90",
+      "name": "S_params_copy::~S_params_copy",
+      "symbol": "lhr_engine::game_actors_misc::ParamsCopyGuard::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (free unknown + text buffers on scope exit); unit test don_ocas_check_seg_and_params_copy_destructors"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127bf0",
+      "name": "ai_character::Init",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (zero 9 stat/bonus fields and bind owner); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c20",
+      "name": "ai_character::GetMoralka",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::get_moralka",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (HUMAN_PROPERTY_MORALE + morale_bonus); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c30",
+      "name": "ai_character::GetInteligence",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::get_inteligence",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (HUMAN_PROPERTY_INTELLIGENCE + intelligence_bonus); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c40",
+      "name": "ai_character::GetAgresivita",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::get_agresivita",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (HUMAN_PROPERTY_AGGRESIVITY + aggresivity_bonus); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c50",
+      "name": "ai_character::GetZrak",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::get_zrak",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (HUMAN_PROPERTY_SIGHT + sight_bonus); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x127c60",
+      "name": "ai_character::GetSluch",
+      "symbol": "lhr_engine::game_actors_misc::AiCharacter::get_sluch",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (HUMAN_PROPERTY_HEARING + hearing_bonus); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f3d0",
+      "name": "ai_talkman::Tick",
+      "symbol": "lhr_engine::game_actors_misc::AiTalkman::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (4-slot AUTO_ONCE, TALK_SOUNDS roll, probability & repeat scheduling); unit tests ai_character_stats_and_talkman_scheduler + talkman_priority_eviction_and_auto_once"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f4c0",
+      "name": "ai_talkman::Say",
+      "symbol": "lhr_engine::game_actors_misc::AiTalkman::say",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (existing type refresh, SAYF_FORCE/FREE, priority eviction & SAYF_RANDOM_DELAY); unit tests ai_character_stats_and_talkman_scheduler + talkman_priority_eviction_and_auto_once"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f600",
+      "name": "ai_talkman::Init",
+      "symbol": "lhr_engine::game_actors_misc::AiTalkman::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (enabled=true, owner bind, 4 slots reset with probability=100); unit test ai_character_stats_and_talkman_scheduler"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f640",
+      "name": "ai_talkman::NewFrame",
+      "symbol": "lhr_engine::game_actors_misc::AiTalkman::new_frame",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (clear TALKF_SAID on all 4 slots); unit test talkman_priority_eviction_and_auto_once"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f660",
+      "name": "ai_space_coverage::Compute",
+      "symbol": "lhr_engine::game_actors_misc::AiSpaceCoverage::compute",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (TestSpace8RExt range 10.0, dir=666, zero coverage/preffer[8]); unit test ai_manager_rotate_orientation_space_and_check_desc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f6d0",
+      "name": "ai_space_coverage::Tick",
+      "symbol": "lhr_engine::game_ai_fight_police::AiSpaceCoverage::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f7c0",
+      "name": "ai_space_coverage::GetLook",
+      "symbol": "lhr_engine::game_ai_fight_police::AiSpaceCoverage::get_look",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12f820",
+      "name": "ai_space_coverage::Preffer",
+      "symbol": "lhr_engine::game_ai_fight_police::AiSpaceCoverage::preffer",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12fb30",
+      "name": "ai_ghost::Add",
+      "symbol": "lhr_engine::game_ai_fight_police::AiGhost::add",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12fde0",
+      "name": "ai_ghost::AddHuman",
+      "symbol": "lhr_engine::game_ai_fight_police::AiGhost::add_human",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12fe30",
+      "name": "ai_ghost::Init",
+      "symbol": "lhr_engine::game_ai_fight_police::AiGhost::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12fe70",
+      "name": "ai_ghost::Reset",
+      "symbol": "lhr_engine::game_ai_fight_police::AiGhost::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x12feb0",
+      "name": "ai_ghost::Invalidate",
+      "symbol": "lhr_engine::game_ai_fight_police::AiGhost::invalidate",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11afc0",
+      "name": "ai_modifier::Tick",
+      "symbol": "lhr_engine::game_ai_fight_police::AiModifier::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_entity.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1339f0",
+      "name": "ai_fight_manager::JoinParty",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::join_party",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x133c50",
+      "name": "ai_fight_manager::LeaveParty",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::leave_party",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x133fc0",
+      "name": "ai_fight_followship::SetCommander",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::set_commander",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1340d0",
+      "name": "ai_fight_followship::CountFreeSeats",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::count_free_seats",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (95.74% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134270",
+      "name": "ai_fight_followship::TakeCar",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::take_car",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (94.58% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1344a0",
+      "name": "ai_fight_manager::NewCarParty",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::new_car_party",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134520",
+      "name": "ai_fight_followship::AddCarMember",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::add_car_member",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134810",
+      "name": "ai_fight_followship::ComputePosition",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::compute_position",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134980",
+      "name": "ai_fight_followship::mustCarHunt",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::must_car_hunt",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (63.32% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134b20",
+      "name": "ai_fight_manager::DisbandCarParty",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::disband_car_party",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134d50",
+      "name": "ai_fight_manager::AdjustFormTime",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::adjust_form_time",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134db0",
+      "name": "ai_fight_manager::GetParty",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::get_party",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x134f70",
+      "name": "ai_fight_manager::Destroy",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1350b0",
+      "name": "ai_fight_manager::Tick",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (92.73% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x136200",
+      "name": "ai_fight_manager::Invalidate",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::invalidate",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x137c70",
+      "name": "ai_follow_group::operator=",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFollowGroup::assign_from",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x137e10",
+      "name": "ai_fight_followship::operator=",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::assign_from",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138c30",
+      "name": "ai_fight_followship::~ai_fight_followship",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::destroy_followship",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_groups.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1385c0",
+      "name": "ai_manager::~ai_manager",
+      "symbol": "lhr_engine::game_ai_fight_police::AiManagerState::destroy_manager",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_main.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138760",
+      "name": "ai_manager::ai_manager",
+      "symbol": "lhr_engine::game_ai_fight_police::AiManagerState::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_main.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138af0",
+      "name": "ai_fight_manager::~ai_fight_manager",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightManager::drop_manager",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_main.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138bf0",
+      "name": "ai_follow_group::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFollowGroup::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_main.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138c10",
+      "name": "ai_fight_followship::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_ai_fight_police::AiFightFollowship::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_main.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138c80",
+      "name": "ai_police_action::HosiKoncime",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::hosi_koncime",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138da0",
+      "name": "ai_police_action::EventVsem",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::event_vsem",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x138df0",
+      "name": "ai_police_action::Tick",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (73.1% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13b240",
+      "name": "ai_police_action::KolikatejSemSefe",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::kolikatej_sem_sefe",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13b270",
+      "name": "ai_police_action::PanoveCekamVasNaWCSesynchronizujemSiCas",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::panove_cekam_vas_na_wc_sesynchronizujem_si_cas",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13b750",
+      "name": "ai_police_action::TakZnovuDoToho",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::tak_znovu_do_toho",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13b9a0",
+      "name": "ai_police_action::ZbavSeAutaSmrdi",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::zbav_se_auta_smrdi",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13d8c0",
+      "name": "ai_animitem_manager::Clear",
+      "symbol": "lhr_engine::game_ai_fight_police::AiAnimItemManager::clear",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e270",
+      "name": "ai_police_action::operator=",
+      "symbol": "lhr_engine::game_ai_fight_police::AiPoliceAction::assign_from",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_prislusnici.h (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e4b0",
+      "name": "check_seg::existIndex",
+      "symbol": "lhr_engine::game_ai_fight_police::CheckSeg::exist_index",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e510",
+      "name": "check_seg::NumSpecials",
+      "symbol": "lhr_engine::game_ai_fight_police::CheckSeg::num_specials",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_fight_police"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e520",
+      "name": "check_seg::GetType",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSeg::get_type",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e540",
+      "name": "check_seg::GetSpecial",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSeg::get_special",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e570",
+      "name": "check_seg::isInSpecial",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSeg::is_in_special",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e660",
+      "name": "check_seg_clusters::GetSegment",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::get_segment",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e6a0",
+      "name": "check_seg_clusters::NumSegments",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::num_segments",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13e6e0",
+      "name": "check_seg_clusters::AddSegment",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::add_segment",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13ea40",
+      "name": "check_seg_clusters::Init",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13eb00",
+      "name": "check_seg_clusters::Clear",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::clear",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x13ec30",
+      "name": "check_seg_clusters::Load",
+      "symbol": "lhr_engine::game_ai_roads_web::CheckSegClusters::load",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/jp_ai_segments.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x149fc0",
+      "name": "C_web_node::Resize",
+      "symbol": "lhr_engine::game_ai_roads_web::WebNode::resize",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.cpp (60.99% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a0a0",
+      "name": "C_web_node::AddConn",
+      "symbol": "lhr_engine::game_ai_roads_web::WebNode::add_conn",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a160",
+      "name": "C_web_node::DeleteConn",
+      "symbol": "lhr_engine::game_ai_roads_web::WebNode::delete_conn",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14a1a0",
+      "name": "C_web_node::FindConnIdx",
+      "symbol": "lhr_engine::game_ai_roads_web::WebNode::find_conn_idx",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x104d30",
+      "name": "C_web_node::GetConn",
+      "symbol": "lhr_engine::game_ai_roads_web::WebNode::get_conn",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/pathweb.h (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x159cd0",
+      "name": "C_roads::C_roads",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x159d00",
+      "name": "C_roads::~C_roads",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15a620",
+      "name": "C_roads::RecompileDistances",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::recompile_distances",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (56.16% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15b570",
+      "name": "C_roads::FindCrossing",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::find_crossing",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15b710",
+      "name": "C_roads::NPC_FindPathFromNodeToCross",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::npc_find_path_from_node_to_cross",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15bad0",
+      "name": "C_roads::NPC_FindPathToNextCross1",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::npc_find_path_to_next_cross1",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15caa0",
+      "name": "C_roads::IsSorted",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::is_sorted",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15cb00",
+      "name": "C_roads::DestroyAllOffPaths",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::destroy_all_off_paths",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xa02a0",
+      "name": "C_roads::GetPos",
+      "symbol": "lhr_engine::game_ai_roads_web::Roads::get_pos",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.h (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaf150",
+      "name": "S_vector2::Intersection",
+      "symbol": "lhr_engine::game_ai_roads_web::Vec2::intersection",
+      "tier": "contract",
+      "evidence": "mafia-re game/ai/road_web.h (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2e300",
+      "name": "C_car_ex::~C_car_ex",
+      "symbol": "lhr_engine::game_ai_roads_web::CarEx::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_car_ex.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2f160",
+      "name": "C_car_ex::DCAddPerson",
+      "symbol": "lhr_engine::game_ai_roads_web::CarEx::dc_add_person",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_car_ex.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2f320",
+      "name": "C_car_ex::DCDelPerson",
+      "symbol": "lhr_engine::game_ai_roads_web::CarEx::dc_del_person",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_car_ex.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2e2e0",
+      "name": "C_car_ex::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_ai_roads_web::CarEx::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_car_ex.h (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x196680",
+      "name": "C_rail_generator::~C_rail_generator",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x197ff0",
+      "name": "C_rail_generator::GetNearFreeTrackIDandNodeInRange",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::get_near_free_track_id_and_node_in_range",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x198150",
+      "name": "C_rail_generator::GetNextTrackNode",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::get_next_track_node",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1981c0",
+      "name": "C_rail_generator::GetPrevTrackNode",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::get_prev_track_node",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x198230",
+      "name": "C_rail_generator::GetNodeOutOfRange",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::get_node_out_of_range",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x198320",
+      "name": "C_rail_generator::GetFreeTram",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::get_free_tram",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x196660",
+      "name": "C_rail_generator::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_ai_roads_web::RailGenerator::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_rail_generator.h (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x832e0",
+      "name": "S_rail_human::S_rail_human",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x83310",
+      "name": "S_rail_human::RotateTo",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::rotate_to",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x83580",
+      "name": "S_rail_human::MoveTo",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::move_to",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (99.01% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x841a0",
+      "name": "S_rail_human::SetAnim",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::set_anim",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x84230",
+      "name": "S_rail_human::Kill",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::kill",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x842d0",
+      "name": "S_rail_human::CreateColl",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::create_coll",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x84430",
+      "name": "S_rail_human::UpdateColl",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::update_coll",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x84500",
+      "name": "S_rail_human::Done",
+      "symbol": "lhr_engine::game_ai_roads_web::RailHuman::done",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_ai_roads_web"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x84550",
+      "name": "S_rail_human::DoPanic",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailHuman::do_panic",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x862b0",
+      "name": "S_rail_human::IsWoman",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailHuman::is_woman",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x94cd0",
+      "name": "rail_entries::AddEntry",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailEntries::add_entry",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x94d40",
+      "name": "rail_entries::Destroy",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailEntries::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96800",
+      "name": "rail_doors::Open",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::open",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96810",
+      "name": "rail_doors::Close",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::close",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96820",
+      "name": "rail_doors::Place",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::place",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96900",
+      "name": "rail_doors::Tick",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96970",
+      "name": "rail_doors::AddFrame",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::add_frame",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96a40",
+      "name": "rail_doors::Init",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96a90",
+      "name": "rail_doors::Destroy",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailDoors::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96ac0",
+      "name": "rail_glass::GameInit",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailGlass::game_init",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96b40",
+      "name": "rail_glass::GameDone",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailGlass::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96ba0",
+      "name": "rail_glass::AddWindow",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailGlass::add_window",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96c40",
+      "name": "rail_window::Restore",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailWindow::restore",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x96cb0",
+      "name": "rail_window::Hit",
+      "symbol": "lhr_engine::game_rail_glass_veh::RailWindow::hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_railway.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc360",
+      "name": "C_turnout::C_turnout",
+      "symbol": "lhr_engine::game_rail_glass_veh::Turnout::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_turnout.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbc600",
+      "name": "C_turnout::LoadData",
+      "symbol": "lhr_engine::game_rail_glass_veh::Turnout::load_data",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_turnout.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbd270",
+      "name": "C_turnout::SetCollPos",
+      "symbol": "lhr_engine::game_rail_glass_veh::Turnout::set_coll_pos",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_turnout.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xbd390",
+      "name": "C_turnout::NodesOK",
+      "symbol": "lhr_engine::game_rail_glass_veh::Turnout::nodes_ok",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_turnout.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf5b30",
+      "name": "`C_wagon::GameInit'::`26'::S_hlp::cbEnumFrame",
+      "symbol": "lhr_engine::game_rail_glass_veh::wagon_cb_enum_frame",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/C_wagon.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x160db0",
+      "name": "C_Break_plain_glass::Init",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x160f40",
+      "name": "C_Break_plain_glass::Done",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::done",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1611b0",
+      "name": "C_Break_plain_glass::Tick",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.cpp (98.4% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x162170",
+      "name": "C_Break_plain_glass::BreakGlass",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::break_glass",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.cpp (77.68% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x163610",
+      "name": "C_Break_plain_glass::PrepareObject",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::prepare_object",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.cpp (97.01% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1483d0",
+      "name": "C_Break_plain_glass::~C_Break_plain_glass",
+      "symbol": "lhr_engine::game_rail_glass_veh::BreakPlainGlass::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.h (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x162000",
+      "name": "S_DICE::operator=",
+      "symbol": "lhr_engine::game_rail_glass_veh::GlassDice::assign_from",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_BreakageGlass.h (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x165720",
+      "name": "C_Debris::GenerateFlash",
+      "symbol": "lhr_engine::game_rail_glass_veh::DebrisSystem::generate_flash",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_Debris.cpp (60.85% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x165d30",
+      "name": "C_Debris::PrepareObject",
+      "symbol": "lhr_engine::game_rail_glass_veh::DebrisSystem::prepare_object",
+      "tier": "contract",
+      "evidence": "mafia-re game/vehicles/VE_Debris.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x81930",
+      "name": "C_racing_osegment::C_racing_osegment",
+      "symbol": "lhr_engine::game_rail_glass_veh::RacingOSegment::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/C_racing_optimal_path.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf5e20",
+      "name": "C_console::C_console",
+      "symbol": "lhr_engine::game_rail_glass_veh::Console::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/console.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf5e80",
+      "name": "C_console::~C_console",
+      "symbol": "lhr_engine::game_rail_glass_veh::Console::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/console.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf5ed0",
+      "name": "C_console::Clear",
+      "symbol": "lhr_engine::game_rail_glass_veh::Console::clear",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/console.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf5f50",
+      "name": "C_console::Tick",
+      "symbol": "lhr_engine::game_rail_glass_veh::Console::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/console.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf6040",
+      "name": "C_console::Render",
+      "symbol": "lhr_engine::game_rail_glass_veh::Console::render",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/console.cpp (68.84% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20a250",
+      "name": "G_EnabledCars::HaveCar",
+      "symbol": "lhr_engine::game_rail_glass_veh::EnabledCars::have_car",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_loadsave.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d7ae0",
+      "name": "GM_Carcyclopedia::OnClose",
+      "symbol": "lhr_engine::game_rail_glass_veh::CarcyclopediaMenu::on_close",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_carc.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d80c0",
+      "name": "GM_Carcyclopedia::OnKey",
+      "symbol": "lhr_engine::game_rail_glass_veh::CarcyclopediaMenu::on_key",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_carc.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d8400",
+      "name": "GM_Carcyclopedia::OnClick",
+      "symbol": "lhr_engine::game_rail_glass_veh::CarcyclopediaMenu::on_click",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_carc.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d8450",
+      "name": "GM_Carcyclopedia::OnMouse",
+      "symbol": "lhr_engine::game_rail_glass_veh::CarcyclopediaMenu::on_mouse",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_carc.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d8590",
+      "name": "GM_Carcyclopedia::RefreshCar",
+      "symbol": "lhr_engine::game_rail_glass_veh::CarcyclopediaMenu::refresh_car",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_carc.cpp (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d90f0",
+      "name": "G_Factory<GM_Component>::Make",
+      "symbol": "lhr_engine::game_rail_glass_veh::ComponentFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_rail_glass_veh"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9160",
+      "name": "G_Factory<GM_Component>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmComponentFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d91c0",
+      "name": "G_Factory<GM_Nahrada>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmNahradaFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9370",
+      "name": "G_Factory<GM_Nahrada>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmNahradaFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d93d0",
+      "name": "G_Factory<GM_UpUp>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmUpUpFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9470",
+      "name": "G_Factory<GM_UpUp>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmUpUpFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d94d0",
+      "name": "G_Factory<GM_Window>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9840",
+      "name": "G_Factory<GM_Window>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d98a0",
+      "name": "G_Factory<GM_WindowClean>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowCleanFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9920",
+      "name": "G_Factory<GM_WindowClean>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowCleanFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9980",
+      "name": "G_Factory<GM_WindowScroll>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowScrollFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9d30",
+      "name": "GM_WindowScroll::Tick",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowScroll::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9f60",
+      "name": "GM_EditNum::~GM_EditNum",
+      "symbol": "lhr_engine::game_ui_championship::GmEditNum::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1d9f90",
+      "name": "G_Factory<GM_WindowScroll>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmWindowScrollFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da020",
+      "name": "G_Factory<GM_StaticText>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da120",
+      "name": "G_Factory<GM_StaticText>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da180",
+      "name": "G_Factory<GM_StaticTextMem>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextMemFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da2c0",
+      "name": "G_Factory<GM_StaticTextMem>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextMemFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da320",
+      "name": "G_Factory<GM_StaticTextNum>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextNumFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da470",
+      "name": "G_Factory<GM_StaticTextNum>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextNumFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da4e0",
+      "name": "G_Factory<GM_StaticTextTime>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextTimeFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da570",
+      "name": "GM_StaticTextTime::SetDword",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextTime::set_dword",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da5f0",
+      "name": "G_Factory<GM_StaticTextTime>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmStaticTextTimeFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da660",
+      "name": "G_Factory<GM_Line>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmLineFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da720",
+      "name": "G_Factory<GM_Line>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmLineFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da780",
+      "name": "G_Factory<GM_Rectangle>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da870",
+      "name": "G_Factory<GM_Rectangle>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da8d0",
+      "name": "G_Factory<GM_Orezavac>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmOrezavacFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da940",
+      "name": "GM_Orezavac::Draw",
+      "symbol": "lhr_engine::game_ui_championship::GmOrezavac::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da980",
+      "name": "G_Factory<GM_Orezavac>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmOrezavacFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1da9e0",
+      "name": "G_Factory<GM_RectangleTexture>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleTextureFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daad0",
+      "name": "GM_RectangleTexture::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleTexture::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daaf0",
+      "name": "GM_RectangleTexture::~GM_RectangleTexture",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleTexture::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dab60",
+      "name": "G_Factory<GM_RectangleTexture>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmRectangleTextureFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dabe0",
+      "name": "G_Factory<GM_ProgressBar>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmProgressBarFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dac70",
+      "name": "GM_ProgressBar::Draw",
+      "symbol": "lhr_engine::game_ui_championship::GmProgressBar::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dacc0",
+      "name": "G_Factory<GM_ProgressBar>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmProgressBarFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dad40",
+      "name": "G_Factory<GM_MenuItem>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dae80",
+      "name": "G_Factory<GM_MenuItem>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daee0",
+      "name": "G_Factory<GM_MenuItemMem>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemMemFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daf90",
+      "name": "G_Factory<GM_MenuItemMem>::MakeDup",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemMemFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1daff0",
+      "name": "G_Factory<GM_MenuItemNum>::Make",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemNumFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db130",
+      "name": "GM_MenuItemNum::Draw",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemNum::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db2d0",
+      "name": "GM_MenuItemNum::Mouse",
+      "symbol": "lhr_engine::game_ui_championship::GmMenuItemNum::mouse",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_championship"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db3e0",
+      "name": "G_Factory<GM_MenuItemNum>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmMenuItemNumFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db480",
+      "name": "G_Factory<GM_RaceRoundItem>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmRaceRoundItemFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db560",
+      "name": "GM_RaceRoundItem::Draw",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmRaceRoundItem::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db6b0",
+      "name": "G_Factory<GM_RaceRoundItem>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmRaceRoundItemFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db730",
+      "name": "G_Factory<GM_Button>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db890",
+      "name": "G_Factory<GM_Button>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db8f0",
+      "name": "G_Factory<GM_ButtonClean>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonCleanFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db970",
+      "name": "G_Factory<GM_ButtonClean>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonCleanFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1db9d0",
+      "name": "G_Factory<GM_Slider>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmSliderFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbe20",
+      "name": "G_Factory<GM_Slider>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmSliderFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dbe80",
+      "name": "G_Factory<GM_SliderInteger>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmSliderIntegerFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc300",
+      "name": "G_Factory<GM_SliderInteger>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmSliderIntegerFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc370",
+      "name": "G_Factory<GM_NetPlayer>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmNetPlayerFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc740",
+      "name": "G_Factory<GM_NetPlayer>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmNetPlayerFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc7a0",
+      "name": "G_Factory<GM_TextEdit>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmTextEditFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc860",
+      "name": "GM_TextEdit::SetText",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmTextEdit::set_text",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dc9d0",
+      "name": "G_Factory<GM_TextEdit>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmTextEditFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dca60",
+      "name": "G_Factory<GM_CheckBox>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmCheckBoxFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcd50",
+      "name": "G_Factory<GM_CheckBox>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmCheckBoxFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcdb0",
+      "name": "G_Factory<GM_ButtonSelect>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonSelectFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcee0",
+      "name": "G_Factory<GM_ButtonSelect>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonSelectFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dcf40",
+      "name": "G_Factory<GM_ButtonSelectBool>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonSelectBoolFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd180",
+      "name": "G_Factory<GM_ButtonSelectBool>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmButtonSelectBoolFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd1e0",
+      "name": "G_Factory<GM_EditNum>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmEditNumFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd420",
+      "name": "GM_EditNum::Mouse",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmEditNum::mouse",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd590",
+      "name": "G_Factory<GM_EditNum>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmEditNumFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df8f0",
+      "name": "GM_Nahrada::Draw",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmNahrada::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dd8e0",
+      "name": "G_Factory<GM_Vidc>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmVidcFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddbd0",
+      "name": "GM_Vidc::Draw",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmVidc::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddd60",
+      "name": "GM_WaitForVid::OnCreate",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmWaitForVid::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ddda0",
+      "name": "GM_WaitForVid::OnTick",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmWaitForVid::on_tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de0a0",
+      "name": "GM_SetControlToVid::OnCreate",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmSetControlToVid::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de3a0",
+      "name": "G_Factory<GM_Vidc>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmVidcFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1de580",
+      "name": "G_Factory<GM_ComboBox>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmComboBoxFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1debd0",
+      "name": "G_Factory<GM_ComboBox>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmComboBoxFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dec50",
+      "name": "G_Factory<GM_ComboWindow>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmComboWindowFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1decc0",
+      "name": "GM_ComboWindow::Draw",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmComboWindow::draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ded20",
+      "name": "G_Factory<GM_ComboWindow>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmComboWindowFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ded80",
+      "name": "G_Factory<GM_ListBox>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmListBoxFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df0a0",
+      "name": "GM_ListBox::Mouse",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmListBox::mouse",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df220",
+      "name": "G_Factory<GM_ListBox>::MakeDup",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmListBoxFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df2a0",
+      "name": "G_Factory<GM_ListCars>::Make",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmListCarsFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df570",
+      "name": "GM_ListCars::Mouse",
+      "symbol": "lhr_engine::game_ui_menu_misc::GmListCars::mouse",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_ui_menu_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df650",
+      "name": "G_Factory<GM_ListCars>::MakeDup",
+      "symbol": "lhr_engine::game_mission_particles::GmListCarsFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df6e0",
+      "name": "G_Factory<GM_ViewScroll>::Make",
+      "symbol": "lhr_engine::game_mission_particles::GmViewScrollFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df800",
+      "name": "G_Factory<GM_ViewScroll>::MakeDup",
+      "symbol": "lhr_engine::game_mission_particles::GmViewScrollFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df880",
+      "name": "G_Factory<GM_TextInput>::Make",
+      "symbol": "lhr_engine::game_mission_particles::GmTextInputFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df940",
+      "name": "G_Factory<GM_TextInput>::MakeDup",
+      "symbol": "lhr_engine::game_mission_particles::GmTextInputFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1df9a0",
+      "name": "G_Factory<GM_StaticTextBig>::Make",
+      "symbol": "lhr_engine::game_mission_particles::GmStaticTextBigFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfc10",
+      "name": "GM_StaticTextBig::GetFloat",
+      "symbol": "lhr_engine::game_mission_particles::GmStaticTextBig::get_float",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfc70",
+      "name": "G_Factory<GM_StaticTextBig>::MakeDup",
+      "symbol": "lhr_engine::game_mission_particles::GmStaticTextBigFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_comps2.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1dfe00",
+      "name": "GM_Grid::Create",
+      "symbol": "lhr_engine::game_mission_particles::GmGrid::create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_compsm.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0340",
+      "name": "GM_Grid::UpdateScrollMax",
+      "symbol": "lhr_engine::game_mission_particles::GmGrid::update_scroll_max",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_compsm.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0360",
+      "name": "G_Factory<GM_Grid>::Make",
+      "symbol": "lhr_engine::game_mission_particles::GmGridFactory::make",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_compsm.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e05a0",
+      "name": "G_Factory<GM_Grid>::MakeDup",
+      "symbol": "lhr_engine::game_mission_particles::GmGridFactory::make_dup",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_compsm.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e0bc0",
+      "name": "GM_OptionsAudioVideo::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmOptionsAudioVideo::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1920",
+      "name": "GM_FreeRide::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmFreeRide::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1b40",
+      "name": "GM_FreeRide::OnClick",
+      "symbol": "lhr_engine::game_mission_particles::GmFreeRide::on_click",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1f30",
+      "name": "GM_FreeRideStart::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmFreeRideStart::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e1fe0",
+      "name": "GM_SimpleMessage::GM_SimpleMessage(char *, char *)",
+      "symbol": "lhr_engine::game_mission_particles::GmSimpleMessage::from_texts",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2020",
+      "name": "GM_SimpleMessage::GM_SimpleMessage(unsigned int, unsigned int)",
+      "symbol": "lhr_engine::game_mission_particles::GmSimpleMessage::from_text_ids",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2180",
+      "name": "GM_MessageBox::GM_MessageBox",
+      "symbol": "lhr_engine::game_mission_particles::GmMessageBox::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2310",
+      "name": "GM_QuestionBox::GM_QuestionBox",
+      "symbol": "lhr_engine::game_mission_particles::GmQuestionBox::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2350",
+      "name": "GM_QuestionBox::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmQuestionBox::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2990",
+      "name": "GM_Inventory::SetItem",
+      "symbol": "lhr_engine::game_mission_particles::GmInventory::set_item",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e2a90",
+      "name": "GM_Inventory::GM_Inventory",
+      "symbol": "lhr_engine::game_mission_particles::GmInventory::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3560",
+      "name": "GM_ItemPickUp::PickUp",
+      "symbol": "lhr_engine::game_mission_particles::GmItemPickUp::pick_up",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3610",
+      "name": "GM_GunShop::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmGunShop::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e38e0",
+      "name": "GM_GunShop::SetItem",
+      "symbol": "lhr_engine::game_mission_particles::GmGunShop::set_item",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e39c0",
+      "name": "GM_GunShop::RefreshInventory",
+      "symbol": "lhr_engine::game_mission_particles::GmGunShop::refresh_inventory",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3aa0",
+      "name": "GM_LoadProgress::GM_LoadProgress",
+      "symbol": "lhr_engine::game_mission_particles::GmLoadProgress::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e3d40",
+      "name": "GM_LoadProgress::Present",
+      "symbol": "lhr_engine::game_mission_particles::GmLoadProgress::present",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a3e0",
+      "name": "GM_GameFailed::GM_GameFailed",
+      "symbol": "lhr_engine::game_mission_particles::GmGameFailed::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a480",
+      "name": "GM_GunShop::GM_GunShop",
+      "symbol": "lhr_engine::game_mission_particles::GmGunShop::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a3c30",
+      "name": "GM_LoadProgress::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_mission_particles::GmLoadProgress::scalar_deleting_destructor",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a3c50",
+      "name": "GM_LoadProgress::~GM_LoadProgress",
+      "symbol": "lhr_engine::game_mission_particles::GmLoadProgress::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_func.h (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4a70",
+      "name": "GM_Racing::OpenMenuForSingleRace",
+      "symbol": "lhr_engine::game_mission_particles::GmRacing::open_menu_for_single_race",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e4ba0",
+      "name": "GM_Racing::OpenMenuForChampionship",
+      "symbol": "lhr_engine::game_mission_particles::GmRacing::open_menu_for_championship",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5300",
+      "name": "GM_SelectCarManufacturer::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmSelectCarManufacturer::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5630",
+      "name": "GM_SelectCarModel::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmSelectCarModel::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e5be0",
+      "name": "GM_SelectCarModification::OnClick",
+      "symbol": "lhr_engine::game_mission_particles::GmSelectCarModification::on_click",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e7f20",
+      "name": "GM_ChampionshipResults::OnTick",
+      "symbol": "lhr_engine::game_mission_particles::GmChampionshipResults::on_tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e80b0",
+      "name": "GM_SelectChampCarManufacturer::OnCreate",
+      "symbol": "lhr_engine::game_mission_particles::GmSelectChampCarManufacturer::on_create",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8260",
+      "name": "GM_SelectChampCarManufacturer::OnClick",
+      "symbol": "lhr_engine::game_mission_particles::GmSelectChampCarManufacturer::on_click",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_race.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e8760",
+      "name": "GM_ProfileSelect::OnTick",
+      "symbol": "lhr_engine::game_mission_particles::GmProfileSelect::on_tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_m_start.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e9d60",
+      "name": "GM_Component::BaseDraw",
+      "symbol": "lhr_engine::game_mission_particles::GmComponent::base_draw",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_menu.cpp (100% match) + Rust unit tests in game_mission_particles"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e9da0",
+      "name": "GM_Component::BaseAfterMove",
+      "symbol": "lhr_engine::game_mission_misc::GmComponent::base_after_move",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_menu.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1e9de0",
+      "name": "GM_Component::FindComponentAt",
+      "symbol": "lhr_engine::game_mission_misc::GmComponent::find_component_at",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/g_menu.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14d320",
+      "name": "C_best_time::C_best_time",
+      "symbol": "lhr_engine::game_mission_misc::BestTime::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14df10",
+      "name": "C_champ_circuit::C_champ_circuit",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14df50",
+      "name": "C_champ_circuit::~C_champ_circuit",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14dfc0",
+      "name": "C_champ_circuit::LoadProfile",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::load_profile",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e030",
+      "name": "C_champ_circuit::SaveProfile",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::save_profile",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e090",
+      "name": "C_champ_circuit::SetLockState",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::set_lock_state",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e0b0",
+      "name": "C_champ_circuit::SetFinalPos",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::set_final_pos",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e0d0",
+      "name": "C_champ_circuit::FinalPositionsSet",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::final_positions_set",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e1d0",
+      "name": "C_championship::C_championship",
+      "symbol": "lhr_engine::game_mission_misc::Championship::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e230",
+      "name": "C_championship::~C_championship",
+      "symbol": "lhr_engine::game_mission_misc::Championship::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e360",
+      "name": "C_championship::AddCircuit",
+      "symbol": "lhr_engine::game_mission_misc::Championship::add_circuit",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e510",
+      "name": "C_championship::LoadProfile",
+      "symbol": "lhr_engine::game_mission_misc::Championship::load_profile",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e580",
+      "name": "C_championship::SaveProfile",
+      "symbol": "lhr_engine::game_mission_misc::Championship::save_profile",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x14e5f0",
+      "name": "C_championship::SetOpponents",
+      "symbol": "lhr_engine::game_mission_misc::Championship::set_opponents",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x157190",
+      "name": "C_championship::GetResults",
+      "symbol": "lhr_engine::game_mission_misc::Championship::get_results",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1571b0",
+      "name": "C_championship::GetChampionshipPos",
+      "symbol": "lhr_engine::game_mission_misc::Championship::get_championship_pos",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1595f0",
+      "name": "C_championship::SaveBestTimes",
+      "symbol": "lhr_engine::game_mission_misc::Championship::save_best_times",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x159640",
+      "name": "C_championship::LoadBestTimes",
+      "symbol": "lhr_engine::game_mission_misc::Championship::load_best_times",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x159690",
+      "name": "C_champ_circuit::SaveBestTimes",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::save_best_times",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x159720",
+      "name": "C_champ_circuit::LoadBestTimes",
+      "symbol": "lhr_engine::game_mission_misc::ChampCircuit::load_best_times",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/racing.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20f8c0",
+      "name": "S_unknown_15dc::S_unknown_15dc",
+      "symbol": "lhr_engine::game_mission_misc::Unknown15dc::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/unnamed_115.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x20f8f0",
+      "name": "S_unknown_15dc::Init",
+      "symbol": "lhr_engine::game_mission_misc::Unknown15dc::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/ui/unnamed_115.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x47150",
+      "name": "C_Particle::~C_Particle",
+      "symbol": "lhr_engine::game_mission_misc::Particle::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_Particle.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x47160",
+      "name": "C_Particle::Reset",
+      "symbol": "lhr_engine::game_mission_misc::Particle::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_Particle.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x47190",
+      "name": "C_Particle::Init",
+      "symbol": "lhr_engine::game_mission_misc::Particle::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_Particle.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x476c0",
+      "name": "C_Particle::SetPhase",
+      "symbol": "lhr_engine::game_mission_misc::Particle::set_phase",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_Particle.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x47c20",
+      "name": "C_Particle::Tick",
+      "symbol": "lhr_engine::game_mission_misc::Particle::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_Particle.cpp (94.67% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x48570",
+      "name": "C_ParticleEmitter::~C_ParticleEmitter",
+      "symbol": "lhr_engine::game_mission_misc::ParticleEmitter::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleEmitter.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x48610",
+      "name": "C_ParticleEmitter::Reset",
+      "symbol": "lhr_engine::game_mission_misc::ParticleEmitter::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleEmitter.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x48680",
+      "name": "C_ParticleEmitter::Init",
+      "symbol": "lhr_engine::game_mission_misc::ParticleEmitter::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleEmitter.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x48710",
+      "name": "C_ParticleEmitter::CreateParticle",
+      "symbol": "lhr_engine::game_mission_misc::ParticleEmitter::create_particle",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleEmitter.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x48960",
+      "name": "C_ParticleEmitter::Tick",
+      "symbol": "lhr_engine::game_mission_misc::ParticleEmitter::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleEmitter.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4c0d0",
+      "name": "C_ParticleType::~C_ParticleType",
+      "symbol": "lhr_engine::game_mission_misc::ParticleType::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleType.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4c200",
+      "name": "C_ParticleType::Reset",
+      "symbol": "lhr_engine::game_mission_misc::ParticleType::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleType.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4c3e0",
+      "name": "C_ParticleType::Init",
+      "symbol": "lhr_engine::game_mission_misc::ParticleType::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_ParticleType.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c25e0",
+      "name": "C_cutscene_records::Reset",
+      "symbol": "lhr_engine::game_mission_misc::CutsceneRecords::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_cutscene_records.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c25f0",
+      "name": "C_cutscene_records::GetRecordsSize",
+      "symbol": "lhr_engine::game_mission_misc::CutsceneRecords::get_records_size",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_cutscene_records.cpp (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4b820",
+      "name": "C_effect_part::C_effect_part",
+      "symbol": "lhr_engine::game_mission_misc::EffectPart::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4b8e0",
+      "name": "C_effect_part::Load",
+      "symbol": "lhr_engine::game_mission_misc::EffectPart::load",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4be70",
+      "name": "C_effect_item::C_effect_item",
+      "symbol": "lhr_engine::game_mission_misc::EffectItem::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4be90",
+      "name": "C_effect_subpart::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_mission_misc::EffectSubpart::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_mission_misc"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4beb0",
+      "name": "C_effect_subpart::~C_effect_subpart",
+      "symbol": "lhr_engine::game_str_math_core::EffectSubpart::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4bed0",
+      "name": "C_effect_part::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_str_math_core::EffectPart::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4bef0",
+      "name": "C_effect_part::~C_effect_part",
+      "symbol": "lhr_engine::game_str_math_core::EffectPart::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4bff0",
+      "name": "C_effect::~C_effect",
+      "symbol": "lhr_engine::game_str_math_core::Effect::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_effects.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7bb40",
+      "name": "S_help::SwitchLightMap",
+      "symbol": "lhr_engine::game_str_math_core::switch_light_map",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_program.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b610",
+      "name": "C_cutscene_anim_names::NewId",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::new_id",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b620",
+      "name": "C_cutscene_anim_names::AddItem",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::add_item",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b740",
+      "name": "C_cutscene_anim_names::FindId",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::find_id",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b7c0",
+      "name": "C_cutscene_anim_names::GetName",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::get_name",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b800",
+      "name": "C_cutscene_anim_names::GetValue",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::get_value",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b840",
+      "name": "C_cutscene_anim_names::SetValue",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::set_value",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b880",
+      "name": "C_cutscene_anim_names::GetNumItems",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::get_num_items",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19b890",
+      "name": "C_cutscene_anim_names::Reset",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::reset",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19bab0",
+      "name": "C_cutscene_anim_names::LoadDta",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnimNames::load_dta",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e7e0",
+      "name": "C_seagull::C_seagull",
+      "symbol": "lhr_engine::game_str_math_core::SeagullFlock::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e850",
+      "name": "C_seagull::~C_seagull",
+      "symbol": "lhr_engine::game_str_math_core::SeagullFlock::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19f770",
+      "name": "C_seagull::Hit",
+      "symbol": "lhr_engine::game_str_math_core::SeagullFlock::hit",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x205560",
+      "name": "C_blood::C_blood",
+      "symbol": "lhr_engine::game_str_math_core::BloodDrop::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/actors/C_blood.cpp & game/mission/C_recorder.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19c2c0",
+      "name": "S_cutscene_tck::~S_cutscene_tck",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneTck::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19c550",
+      "name": "S_cutscene_anim::~S_cutscene_anim",
+      "symbol": "lhr_engine::game_str_math_core::CutsceneAnim::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x19e830",
+      "name": "C_seagull::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_str_math_core::SeagullFlock::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_recorder.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1a06b0",
+      "name": "S_vector::GetNormal",
+      "symbol": "lhr_engine::game_str_math_core::Vec3::get_normal",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h & game/mission/C_recorder.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x990d0",
+      "name": "RMRF_S_SETREF::LoadRAWSet",
+      "symbol": "lhr_engine::game_str_math_core::RmorfSetRef::load_raw_set",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_rmorf.cpp (88.5% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x99290",
+      "name": "C_rmorf::~C_rmorf",
+      "symbol": "lhr_engine::game_str_math_core::Rmorf::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_rmorf.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x99450",
+      "name": "fstring::fstring",
+      "symbol": "lhr_engine::game_str_math_core::FString::format",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_rmorf.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x992e0",
+      "name": "RMRF_S_SETREF::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_str_math_core::RmorfSetRef::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/C_rmorf.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x141030",
+      "name": "C_mission::OpenBin",
+      "symbol": "lhr_engine::game_str_math_core::Mission::open_bin",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/Mission.cpp (72.18% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1454c0",
+      "name": "C_str::C_rep::operator new",
+      "symbol": "lhr_engine::game_str_math_core::CStrRep::alloc_for_len",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h & game/mission/Mission.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ae50",
+      "name": "C_mission::GetGame",
+      "symbol": "lhr_engine::game_str_math_core::Mission::get_game",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/Mission.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7aec0",
+      "name": "C_mission::GetOptions",
+      "symbol": "lhr_engine::game_str_math_core::Mission::get_options",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/Mission.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1b1330",
+      "name": "S_vector::DistanceToPlane",
+      "symbol": "lhr_engine::game_str_math_core::Vec3::distance_to_plane",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/game.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2090",
+      "name": "S_cache_model_set::~S_cache_model_set",
+      "symbol": "lhr_engine::game_str_math_core::CacheModelSet::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/game.h & m_cache.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2550",
+      "name": "S_vector2::Magnitude",
+      "symbol": "lhr_engine::game_str_math_core::Vec2::magnitude",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h & game/mission/m_cache.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x2570",
+      "name": "S_vector2::DistanceToLine",
+      "symbol": "lhr_engine::game_str_math_core::Vec2::distance_to_line",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h & game/mission/m_cache.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c70",
+      "name": "S_cache_base_block::~S_cache_base_block",
+      "symbol": "lhr_engine::game_str_math_core::CacheBaseBlock::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/m_cache.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x160510",
+      "name": "C_tshift::Tick",
+      "symbol": "lhr_engine::game_str_math_core::TextureShiftManager::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/mission/tshift.cpp (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3310",
+      "name": "C_str::C_rep::Release",
+      "symbol": "lhr_engine::game_str_math_core::CStrRep::release",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33a0",
+      "name": "C_str::~C_str",
+      "symbol": "lhr_engine::game_str_math_core::CStr::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33c0",
+      "name": "C_str::operator char const *",
+      "symbol": "lhr_engine::game_str_math_core::CStr::as_cstr",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x33d0",
+      "name": "C_str::operator=(char const *)",
+      "symbol": "lhr_engine::game_str_math_core::CStr::assign_cstr",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3450",
+      "name": "C_str::operator+",
+      "symbol": "lhr_engine::game_str_math_core::CStr::concat_cstr",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x35d0",
+      "name": "C_str::Match",
+      "symbol": "lhr_engine::game_str_math_core::CStr::match_mask",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8c50",
+      "name": "C_str::C_rep::C_rep(char const *, int)",
+      "symbol": "lhr_engine::game_str_math_core::CStrRep::new",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_str_math_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8c90",
+      "name": "C_str::C_rep::operator delete",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStrRep::delete_rep",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8ca0",
+      "name": "C_str::ToUpper",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::to_upper",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4b170",
+      "name": "C_str::operator[]",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::index_mut",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1454d0",
+      "name": "C_str::operator+=",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::append_str",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166780",
+      "name": "C_str::C_rep::C_rep(char const *, char const *, int, int)",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStrRep::from_concat",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c08b0",
+      "name": "C_str::operator=(class C_str const &)",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::assign_copy",
+      "tier": "contract",
+      "evidence": "mafia-re common/C_str.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x10c20",
+      "name": "C_chunk_allocator<int>::deallocate",
+      "symbol": "lhr_engine::game_i3d_caches_core::ChunkIntAllocator::deallocate",
+      "tier": "contract",
+      "evidence": "mafia-re game/C_chunk.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4b240",
+      "name": "C_chunk_allocator<int>::C_chunk_allocator<int>",
+      "symbol": "lhr_engine::game_i3d_caches_core::ChunkIntAllocator::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/C_chunk.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x3320",
+      "name": "C_str::C_str",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::from_cstr",
+      "tier": "contract",
+      "evidence": "mafia-re game/C_fstr.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8cc0",
+      "name": "C_fstr::C_fstr",
+      "symbol": "lhr_engine::game_i3d_caches_core::CFstr::format",
+      "tier": "contract",
+      "evidence": "mafia-re game/C_fstr.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x8d90",
+      "name": "C_I3D_cache<I3D_sound>::Open",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::open",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xef480",
+      "name": "ISND_source::GetFileName",
+      "symbol": "lhr_engine::game_i3d_caches_core::SoundSource::get_file_name",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h and ls3df/ISound/ISound.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1667e0",
+      "name": "C_I3D_cache<I3D_sound>::AddDir",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::add_dir",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x166990",
+      "name": "C_I3D_cache<I3D_animation_set>::AddDir",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::add_dir",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bcf60",
+      "name": "C_I3D_model_cache::~C_I3D_model_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dModelCache::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd080",
+      "name": "C_I3D_model_cache::C_I3D_model_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dModelCache::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd0c0",
+      "name": "C_I3D_model_cache::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dModelCache::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd120",
+      "name": "C_I3D_sound_cache::~C_I3D_sound_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCache::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (78.82% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd230",
+      "name": "C_I3D_sound_cache::C_I3D_sound_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCache::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd270",
+      "name": "C_I3D_sound_cache::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCache::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd2d0",
+      "name": "C_I3D_anim_cache::~C_I3D_anim_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCache::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (78.82% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd3e0",
+      "name": "C_I3D_anim_cache::C_I3D_anim_cache",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCache::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1bd420",
+      "name": "C_I3D_anim_cache::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCache::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c0c30",
+      "name": "C_I3D_cache_base<I3D_model>::~C_I3D_cache_base<I3D_model>",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dModelCacheBase::destroy_base",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c0c40",
+      "name": "C_I3D_cache<I3D_sound>::Create",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::create",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c10e0",
+      "name": "C_I3D_cache<I3D_sound>::DelDir",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::del_dir",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1360",
+      "name": "C_I3D_cache<I3D_sound>::MakeRelative",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::make_relative",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (98.51% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1650",
+      "name": "C_I3D_cache_base<I3D_sound>::~C_I3D_cache_base<I3D_sound>",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheBase::destroy_base",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1670",
+      "name": "C_I3D_cache<I3D_animation_set>::Open",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::open",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (81.86% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1aa0",
+      "name": "C_I3D_cache<I3D_animation_set>::DelDir",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::del_dir",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1cb0",
+      "name": "C_I3D_cache<I3D_animation_set>::MakeRelative",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::make_relative",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (98.51% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c1fa0",
+      "name": "C_I3D_cache_base<I3D_animation_set>::~C_I3D_cache_base<I3D_animation_set>",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheBase::destroy_base",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2100",
+      "name": "C_I3D_cache<I3D_sound>::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2120",
+      "name": "C_I3D_cache<I3D_sound>::~C_I3D_cache<I3D_sound>",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCacheCore::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2250",
+      "name": "C_I3D_cache<I3D_animation_set>::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::scalar_deleting_destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c2270",
+      "name": "C_I3D_cache<I3D_animation_set>::~C_I3D_cache<I3D_animation_set>",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dAnimCacheCore::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c23f0",
+      "name": "C_I3D_sound_cache::Duplicate",
+      "symbol": "lhr_engine::game_i3d_caches_core::I3dSoundCache::duplicate",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1c24f0",
+      "name": "C_str::`scalar deleting destructor'",
+      "symbol": "lhr_engine::game_i3d_caches_core::CStr::scalar_deleting_drop",
+      "tier": "contract",
+      "evidence": "mafia-re game/I3D_cache.h (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x196380",
+      "name": "C_racecam::GameInit",
+      "symbol": "lhr_engine::game_i3d_caches_core::RaceCamActor::game_init",
+      "tier": "contract",
+      "evidence": "mafia-re game/camera/c_racecam.cpp (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1963d0",
+      "name": "C_racecam::GameDone",
+      "symbol": "lhr_engine::game_i3d_caches_core::RaceCamActor::game_done",
+      "tier": "contract",
+      "evidence": "mafia-re game/camera/c_racecam.cpp (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf0620",
+      "name": "C_controls::Update",
+      "symbol": "lhr_engine::game_i3d_caches_core::Controls::update",
+      "tier": "contract",
+      "evidence": "mafia-re game/input/controls.cpp (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf11f0",
+      "name": "C_controls::GetLastInput",
+      "symbol": "lhr_engine::game_i3d_caches_core::Controls::get_last_input",
+      "tier": "contract",
+      "evidence": "mafia-re game/input/controls.cpp (92.09% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf1830",
+      "name": "C_controls::GetControlName",
+      "symbol": "lhr_engine::game_i3d_caches_core::Controls::get_control_name",
+      "tier": "contract",
+      "evidence": "mafia-re game/input/controls.cpp (100% match) + Rust unit tests in game_i3d_caches_core"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15d770",
+      "name": "C_compass::Activate",
+      "symbol": "lhr_engine::game_tail_helpers::CCompass::activate",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15d810",
+      "name": "C_silver_screen::Tick",
+      "symbol": "lhr_engine::game_tail_helpers::CSilverScreen::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15d880",
+      "name": "C_fire::C_fire",
+      "symbol": "lhr_engine::game_tail_helpers::CFire::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15d8a0",
+      "name": "C_fire::~C_fire",
+      "symbol": "lhr_engine::game_tail_helpers::CFire::destroy",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15d8d0",
+      "name": "C_fire::Init",
+      "symbol": "lhr_engine::game_tail_helpers::CFire::init",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15da80",
+      "name": "C_fire::Tick",
+      "symbol": "lhr_engine::game_tail_helpers::CFire::tick",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15edd0",
+      "name": "C_sound_table::C_sound_table",
+      "symbol": "lhr_engine::game_tail_helpers::CSoundTable::new",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15ee60",
+      "name": "C_sound_table::FreeTables",
+      "symbol": "lhr_engine::game_tail_helpers::CSoundTable::free_tables",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15f270",
+      "name": "C_sound_table::SetFileName",
+      "symbol": "lhr_engine::game_tail_helpers::CSoundTable::set_file_name",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15fa50",
+      "name": "soundArena::SoundEmit",
+      "symbol": "lhr_engine::game_tail_helpers::SoundArena::sound_emit",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15fba0",
+      "name": "soundArena::GetSounds",
+      "symbol": "lhr_engine::game_tail_helpers::SoundArena::get_sounds",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x15fd10",
+      "name": "soundArena::InvalidateActor",
+      "symbol": "lhr_engine::game_tail_helpers::SoundArena::invalidate_actor",
+      "tier": "contract",
+      "evidence": "mafia-re game/tools.cpp (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x32f0",
+      "name": "S_vector2::Dot",
+      "symbol": "lhr_engine::game_tail_helpers::SVector2::dot",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xb9e0",
+      "name": "S_vector::operator*=(float const &)",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::mul_assign_scalar",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x564a0",
+      "name": "S_vector::operator-=",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::sub_assign_vec",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5d1f0",
+      "name": "S_vector::operator-(void)",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::negate",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5ed00",
+      "name": "S_vector::operator*=(struct S_vector const &)",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::mul_assign_vec",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a3b0",
+      "name": "S_matrix::operator()",
+      "symbol": "lhr_engine::game_tail_helpers::SMatrix::elem_mut",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a3d0",
+      "name": "S_matrix::Zero",
+      "symbol": "lhr_engine::game_tail_helpers::SMatrix::zero",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a440",
+      "name": "S_matrix::Invert",
+      "symbol": "lhr_engine::game_tail_helpers::SMatrix::invert",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a4b0",
+      "name": "S_quat::operator+",
+      "symbol": "lhr_engine::game_tail_helpers::SQuat::add",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a500",
+      "name": "S_quat::operator-",
+      "symbol": "lhr_engine::game_tail_helpers::SQuat::sub",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a550",
+      "name": "S_quat::operator*=",
+      "symbol": "lhr_engine::game_tail_helpers::SQuat::mul_assign",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a640",
+      "name": "S_quat::operator*(float)",
+      "symbol": "lhr_engine::game_tail_helpers::SQuat::mul_scalar",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7a690",
+      "name": "S_quat::Dot",
+      "symbol": "lhr_engine::game_tail_helpers::SQuat::dot",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xf9bb0",
+      "name": "S_vector::operator/=",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::div_assign_scalar",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11ac60",
+      "name": "S_vector2::Square",
+      "symbol": "lhr_engine::game_tail_helpers::SVector2::square",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x11ad20",
+      "name": "S_vector::Zero",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::zero",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x1ca370",
+      "name": "S_vector::operator/",
+      "symbol": "lhr_engine::game_tail_helpers::SVector::div_scalar",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_math.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7add0",
+      "name": "I3D_scene::GetActiveCamera",
+      "symbol": "lhr_engine::game_tail_helpers::I3dScene::get_active_camera",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_scene.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ade0",
+      "name": "I3D_scene::GetPrimarySector",
+      "symbol": "lhr_engine::game_tail_helpers::I3dScene::get_primary_sector",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_scene.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7adf0",
+      "name": "I3D_scene::SetFrameSector",
+      "symbol": "lhr_engine::game_tail_helpers::I3dScene::set_frame_sector",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/I3d_scene.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad30",
+      "name": "I3D_animation_set::SetOptions",
+      "symbol": "lhr_engine::game_tail_helpers::I3dAnimationSet::set_options",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/anim/I3d_animation.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad90",
+      "name": "I3D_camera::GetFOV",
+      "symbol": "lhr_engine::game_tail_helpers::I3dCamera::get_fov",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/frames/I3d_camera.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x146d10",
+      "name": "I3D_dummy::SetBBox",
+      "symbol": "lhr_engine::game_tail_helpers::I3dDummy::set_bbox",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/frames/I3d_dummy.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7adc0",
+      "name": "I3D_model::GetFileName",
+      "symbol": "lhr_engine::game_tail_helpers::I3dModel::get_file_name",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/frames/I3d_model.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ae20",
+      "name": "I3D_sound::GetVolume",
+      "symbol": "lhr_engine::game_tail_helpers::I3dSound::get_volume",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/frames/I3d_sound.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad40",
+      "name": "I3D_face_group::GetMaterial",
+      "symbol": "lhr_engine::game_tail_helpers::I3dFaceGroup::get_material",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/mesh/I3d_mesh.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad50",
+      "name": "I3D_mesh_level::NumFGroups",
+      "symbol": "lhr_engine::game_tail_helpers::I3dMeshLevel::num_fgroups",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/mesh/I3d_mesh.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad60",
+      "name": "I3D_mesh_object::NumLODs",
+      "symbol": "lhr_engine::game_tail_helpers::I3dMeshObject::num_lods",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/mesh/I3d_mesh.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ada0",
+      "name": "I3D_lit_object::GetLevel",
+      "symbol": "lhr_engine::game_tail_helpers::I3dLitObject::get_level",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/visuals/I3d_lit_object.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad80",
+      "name": "I3D_object::GetMesh",
+      "symbol": "lhr_engine::game_tail_helpers::I3dObject::get_mesh",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/visuals/I3d_object.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x7ad70",
+      "name": "I3D_visual::GetVisualType",
+      "symbol": "lhr_engine::game_tail_helpers::I3dVisual::get_visual_type",
+      "tier": "contract",
+      "evidence": "mafia-re ls3df/I3D/visuals/I3d_visual.h (100% match) + Rust unit tests in game_tail_helpers"
     }
   ],
   "vm": {

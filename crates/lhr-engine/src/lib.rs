@@ -346,6 +346,21 @@ pub mod player_pumper_using;
 pub mod program_cutscene_effects;
 pub mod traffic_ped_ops;
 
+// Wave 13 / Milestone 19 modules (ALL 559 remaining non-STL/non-CRT Game.exe ports!)
+pub mod game_actors_combat_a;
+pub mod game_actors_combat_b;
+pub mod game_actors_misc;
+pub mod game_ai_fight_police;
+pub mod game_ai_roads_web;
+pub mod game_i3d_caches_core;
+pub mod game_mission_misc;
+pub mod game_mission_particles;
+pub mod game_rail_glass_veh;
+pub mod game_str_math_core;
+pub mod game_tail_helpers;
+pub mod game_ui_championship;
+pub mod game_ui_menu_misc;
+
 /// Original engine-library namespace, without moving existing modules or
 /// claiming an additional DLL/Cargo package or a complete LS3DF reconstruction.
 pub mod ls3df {
