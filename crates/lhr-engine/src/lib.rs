@@ -331,6 +331,21 @@ pub mod load_save_ui;
 pub mod vehicle_effects_sounds;
 pub mod vehicle_runtime_ops;
 
+// Wave 12 / Milestone 18 modules (95 LS3DF.dll + 412 Game.exe = 507 ports)
+pub mod ai_groups_follow;
+pub mod ai_logs_fight_police;
+pub mod cache_chunk_i3d_helpers;
+pub mod game_free_helpers_a;
+pub mod game_free_helpers_b;
+pub mod ls3df_ishow_igraph;
+pub mod ls3df_mesh_list_ops;
+pub mod ls3df_scene_visual_ops;
+pub mod menu_stream_circuit;
+pub mod ph_things_wagon_seats;
+pub mod player_pumper_using;
+pub mod program_cutscene_effects;
+pub mod traffic_ped_ops;
+
 /// Original engine-library namespace, without moving existing modules or
 /// claiming an additional DLL/Cargo package or a complete LS3DF reconstruction.
 pub mod ls3df {

@@ -620,9 +620,13 @@ class RewriteProgressTests(unittest.TestCase):
         # 39 C_railway, 27 G_IndicatorsClass) in M16,
         # plus +390 new contract ports (69 C_Vehicle, 78 C_entity, 55 C_game,
         # 42 G_LoadSaveClass, 27 g_collision, 23 ai_sensors, 21 ai_wayfind,
-        # 22 C_driver, 20 G_Camera, 19 C_car, 14 C_actor) in M17.
+        # 22 C_driver, 20 G_Camera, 19 C_car, 14 C_actor) in M17,
+        # plus +412 new contract ports (86 free helpers, 44 traffic/peds,
+        # 38 ai_groups/follow, 41 ai_logs/fight/police, 38 player/pumper/using,
+        # 39 PhThing/wagon/RailSeats, 39 program/cutscene/effects,
+        # 36 GM_Menu/G_Stream/C_circuit, 51 cache/chunk/I3D helpers) in M18.
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412,
                          "0 stubs remaining across all binaries")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")
@@ -810,8 +814,11 @@ class RewriteProgressTests(unittest.TestCase):
         # 5 particle emitor/elements, 2 shadow_pass, 4 projector_pass,
         # 2 scene_visibility, 2 collision_scene, frame_sound, scene_ownership,
         # frame_area, update_sound, landpatch_render, set_device_texture) -> 0 stubs.
+        # M18 ported all 95 remaining non-STL/non-CRT LS3DF.dll functions
+        # (33 IShow/IGraph/CTextureRenderer/free, 31 scene/visual/XSBTree,
+        # 31 mesh/list/ISound/dtors) -> 100% non-STL mafia-re LS3DF parity.
         self.assertEqual(ls3df["stubs"], 0)
-        self.assertEqual(ls3df["ported"], 145 + 887)
+        self.assertEqual(ls3df["ported"], 145 + 887 + 95)
         self.assertEqual(ls3df["verified"], 145 + 458)
 
     def test_overlay_rejects_duplicates_and_unknown_symbols(self):

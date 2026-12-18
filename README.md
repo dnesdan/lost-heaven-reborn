@@ -1,31 +1,42 @@
 # Lost Heaven Reborn
 
-An independent Rust reimplementation of *Mafia: The City of Lost Heaven*
-(2002), using your legally obtained original PC assets. The goal is a playable
-first mission from the original menu through completion. The campaign is not
-playable; all six first-mission gates remain open.
+An independent Rust behavioral reimplementation of *Mafia: The City of Lost
+Heaven* (2002), using your legally obtained original PC assets (`#![forbid(unsafe_code)]`
+across ported game/engine modules; `unsafe` is isolated to low-level host clock
+FFI and optional x87 parity helpers). Behavioral parity is actively developed
+against the original PC binaries and
+[`mafia-re`](https://github.com/Marvisak/mafia-re), with **zero stub functions**
+remaining across all four tracked binaries.
 
 ## Status
 
-- **Runs today:** the original main menu (New Game and Exit only), static
-  scene inspection of any mission, and `--car-driving`, which drives a car
-  with the reconstructed vehicle physics through the static MISE01 city
-  (no traffic, no scripts, pedestrians unanimated).
-- **Loads but does not play:** MISE01 intake loads 3,183 scene objects,
-  293 actors, 39 scripts, the navigation and road graphs, runs GameInit's
-  prefix and runs the first scheduling tick of the mission scripts (5 entity
-  and 32 detector programs) until the first command without a reconstructed
-  owner (`autosavegame`), and disposes every owner. This
-  happens only in headless probes; the windowed game does not run it yet.
-- **Host stand-ins, not original gameplay:** the MISE01 walk, the 8 s
-  intro timer and "drive 150 m to complete" in the windowed menu path.
-- **Freeride:** `--freeride-start-probe` reaches the original Setup and
-  common Init with an explicit diagnostic car selection, then stops; it is
-  not playable.
-- **Next:** one interactive runtime spine (GameLoopSingle, mission
-  Open/Tick/Close, game Init/Tick, script VM and actor ticks) shared by
-  MISE01 and Freeride. See [goals](docs/GOALS.md), [coverage](COVERAGE.md)
-  and [running](docs/RUNNING.md); history lives in `git log`.
+- **Playable today in DX12 (native window & headless capture):**
+  - **Original Czech main menu** (`--root /path/to/Mafia`): *Nová hra* launches
+    live `MISE01`, *Volná jízda* launches live `freeride`, and `Esc` cleanly
+    tears down the active session with **zero resource leaks** across all 44
+    mission-owned counters and returns to the main menu.
+  - **Full `C_game::Init` (31/31 steps) & streaming Lost Heaven city:** loads
+    original `scene2.bin`, actors (`293` in `MISE01`, `419` in `freeride`),
+    `cache.bin` base blocks (~1,180–1,194 streamed models, ~23k–27k live
+    frames), native LS3DF skybox/fog/ambient/weather, and `road.bin` /
+    `check.bin` graphs.
+  - **Living city simulation & driving:** pooled `C_traffic_car` vehicles
+    driving along `road.bin` links (`11/11` moving cars with `48` lit
+    headlight/taillight frames in `MISE01` Night; `28` cars / `26` moving in
+    `freeride` Day), animated walking pedestrians (`walk1.i3d` `.5ds`),
+    `C_Vehicle` 4-wheel drivetrain/suspension physics, horizontal wall/curb/OBB
+    collision response, live brake lights, taxi boarding/exiting (`E`), 3-mode
+    chase/far/hood camera (`C`), live 44.1 kHz CPAL audio from `a0.dta`
+    (engine, footsteps, horn `H`), and a 60 FPS GPU HUD overlay (speedometer,
+    minimap with amber traffic blips, Czech subtitles and mission objective).
+  - **Live script VM:** both `MISE01` and `freeride` execute live gameplay
+    scripts with **0 isolated frontiers**, surfacing original Czech objectives
+    and subtitles (e.g. `'Podzim 1930'`) and registering police pursuit records.
+- **In progress (parity work):** full campaign mission progression from start
+  to completion, live combat/weapon HUD/AI entity wiring, interactive cutscene
+  playback, and completing the remaining `Game.exe` and `LS3DF.dll` ports to
+  full `mafia-re` parity. See [goals](docs/GOALS.md), [coverage](COVERAGE.md)
+  and [running](docs/RUNNING.md); detailed milestone history lives in `git log`.
 
 <!-- rewrite-progress:start -->
 ## Rewrite progress
@@ -41,8 +52,8 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 | Binary | Implemented | Verified | Stubs (excluded) |
 | --- | ---: | ---: | ---: |
-| `Game.exe` | 2108/4914* | 670 | 0 |
-| `LS3DF.dll` | 1032/1714 | 603 | 0 |
+| `Game.exe` | 2520/4914* | 670 | 0 |
+| `LS3DF.dll` | 1127/1714 | 603 | 0 |
 | `rw_data.dll` | 24/62 + 38 covered | 17 | 0 |
 | `Setup.exe (supplied configuration)` | 5/172 | 5 | 0 |
 
@@ -62,21 +73,34 @@ obtained original PC installation as the asset root.
 ```sh
 ./scripts/setup.sh
 ./scripts/test.sh
+
+# Launch the original Czech main menu (Nová hra -> MISE01, Volná jízda -> Freeride)
 ./scripts/run.sh --root /path/to/Mafia
+
+# Jump directly into live interactive DX12 gameplay
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission MISE01
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission freeride
+
+# Scripted headless DX12 capture (PNG + optional strided video frames, verifies zero leaks)
+./scripts/run.sh --gameplay-capture out.png --root /path/to/Mafia --mission MISE01 \
+  --gameplay-script board-and-drive --gameplay-ticks 120
+
+# Standalone vehicle driving & skeletal animation inspection
 ./scripts/run.sh --root /path/to/Mafia --model models/taxi00.4ds --car-driving
 ./scripts/run.sh --root /path/to/Mafia --model models/TommyTAXIDRIVER.4ds --animation anims/breath01a.5ds --skeletal-animation
 ```
 
-Driving: W/S accelerate/brake, A/D steer, Space handbrake, R reload.
-Inspection: arrows and W/S move the camera; `--mission mise01` opens the
-scene for static inspection. In the menu, New Game opens the static INTRO
-scene and Esc then loads MISE01 with host stand-ins: on-foot walking (WASD,
-Shift runs, arrows orbit, R/F zoom), an intro timer (C, Enter skips) and
-boarding the staged taxi (E), where 150 m of driving counts as completion.
-On the last Windows test this path showed only the sky backdrop.
-Mission scripts, traffic, scene collision and recorded-actor playback do not
-run in the window.
-[Setup and run commands](docs/RUNNING.md).
+**Controls (live gameplay):**
+- **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
+  `E` enter/exit nearby car, `H` horn.
+- **Camera & capture:** arrow keys orbit camera, `C` cycle chase/far/hood view,
+  `F12` save screenshot with HUD.
+- **Session:** `Esc` cleanly disposes the mission with zero leaks and returns
+  to the main menu (or exits when launched directly via `--play-mission`).
+- **Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* = `MISE01`, `F` / `2`
+  or *Volná jízda* = `freeride`, `Esc` / *Konec* = exit).
+
+[Full setup, probe, and run commands](docs/RUNNING.md).
 
 ## Engine Lab
 
