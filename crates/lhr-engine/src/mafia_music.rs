@@ -19,6 +19,13 @@ const MIN_MUSIC_SECONDS: f32 = 0.1;
 /// Canonical decoded stereo sample rate in Hz (matches live CPAL output).
 pub const MUSIC_SAMPLE_RATE: u32 = 44_100;
 
+/// Authentic Czech `MISE01` voice-over dialogue WAV paths from `a0.dta`.
+pub const MISE01_VOICE_TRACKS: [&str; 3] = [
+    "sounds/00010010.wav",
+    "sounds/00010020.wav",
+    "sounds/00010030.wav",
+];
+
 /// Resolve the Mafia 1 `SOUNDS\MUSIC\*.ogg` soundtrack path for a mission and
 /// optional `MISE01` phase.
 pub fn music_track_for_mission(mission: &str, mise01_phase: Option<Mise01Phase>) -> &'static str {
@@ -48,26 +55,43 @@ fn clamp_music_seconds(max_seconds: f32) -> f32 {
     }
 }
 
-/// Decode Mafia 1 OGG Vorbis bytes to interleaved stereo `f32` PCM at 44,100 Hz
-/// via `ffmpeg`, bounded to `0.1..=MAX_MUSIC_SECONDS`.
+/// Decode Mafia 1 audio bytes (`"ogg"` or `"wav"`) to interleaved stereo `f32`
+/// PCM at 44,100 Hz via `ffmpeg`, bounded to `0.1..=MAX_MUSIC_SECONDS`.
 ///
 /// Uses a dedicated writer thread for `stdin` while `wait_with_output` drains
-/// `stdout`/`stderr` concurrently so large OGG inputs never deadlock OS pipes.
-pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Vec<f32>, String> {
-    if ogg_bytes.is_empty() {
-        return Err("cannot decode empty OGG music buffer".into());
+/// `stdout`/`stderr` concurrently so large inputs never deadlock OS pipes.
+pub fn decode_audio_bytes_to_stereo_f32(
+    audio_bytes: &[u8],
+    input_format: &str,
+    max_seconds: f32,
+) -> Result<Vec<f32>, String> {
+    let format = match input_format {
+        "ogg" => "ogg",
+        "wav" => "wav",
+        other => {
+            return Err(format!(
+                "unsupported audio input format {other:?} (expected \"ogg\" or \"wav\")"
+            ));
+        }
+    };
+    if audio_bytes.is_empty() {
+        return Err(format!(
+            "cannot decode empty {} audio buffer",
+            format.to_ascii_uppercase()
+        ));
     }
 
     let clamped_seconds = clamp_music_seconds(max_seconds);
     let duration_arg = format!("{clamped_seconds:.3}");
     let sample_rate_arg = MUSIC_SAMPLE_RATE.to_string();
+    let format_label = format.to_ascii_uppercase();
 
     let mut child = Command::new("ffmpeg")
         .args([
             "-v",
             "error",
             "-f",
-            "ogg",
+            format,
             "-i",
             "pipe:0",
             "-f",
@@ -84,19 +108,22 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("failed to spawn ffmpeg for OGG decode: {error}"))?;
+        .map_err(|error| format!("failed to spawn ffmpeg for {format_label} decode: {error}"))?;
 
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| "ffmpeg child stdin pipe unavailable".to_string())?;
-    let input_owned = ogg_bytes.to_vec();
+    let input_owned = audio_bytes.to_vec();
+    let writer_label = format_label.clone();
     let writer = std::thread::spawn(move || -> Result<(), String> {
         // Ignore BrokenPipe: `-t <duration>` may cause ffmpeg to close stdin
-        // early once enough Vorbis packets have been decoded.
+        // early once enough audio packets have been decoded.
         if let Err(error) = stdin.write_all(&input_owned) {
             if error.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(format!("writing OGG bytes to ffmpeg stdin: {error}"));
+                return Err(format!(
+                    "writing {writer_label} bytes to ffmpeg stdin: {error}"
+                ));
             }
         }
         let _ = stdin.flush();
@@ -105,7 +132,7 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
 
     let output = child
         .wait_with_output()
-        .map_err(|error| format!("waiting for ffmpeg OGG decode: {error}"))?;
+        .map_err(|error| format!("waiting for ffmpeg {format_label} decode: {error}"))?;
     let writer_result = writer
         .join()
         .map_err(|_| "ffmpeg stdin writer thread panicked".to_string())?;
@@ -113,9 +140,12 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("ffmpeg OGG decode failed with status {}", output.status)
+            format!(
+                "ffmpeg {format_label} decode failed with status {}",
+                output.status
+            )
         } else {
-            format!("ffmpeg OGG decode failed: {stderr}")
+            format!("ffmpeg {format_label} decode failed: {stderr}")
         });
     }
     writer_result?;
@@ -125,7 +155,9 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
     let raw_sample_count = (output.stdout.len() / 4) & !1;
     let sample_count = raw_sample_count.min(max_samples);
     if sample_count == 0 {
-        return Err("ffmpeg produced 0 stereo PCM samples from OGG input".into());
+        return Err(format!(
+            "ffmpeg produced 0 stereo PCM samples from {format_label} input"
+        ));
     }
 
     let mut pcm = Vec::with_capacity(sample_count);
@@ -138,6 +170,76 @@ pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Ve
         });
     }
     Ok(pcm)
+}
+
+/// Decode Mafia 1 OGG Vorbis bytes to interleaved stereo `f32` PCM at 44,100 Hz
+/// via `ffmpeg`, bounded to `0.1..=MAX_MUSIC_SECONDS`.
+pub fn decode_ogg_to_stereo_f32(ogg_bytes: &[u8], max_seconds: f32) -> Result<Vec<f32>, String> {
+    decode_audio_bytes_to_stereo_f32(ogg_bytes, "ogg", max_seconds)
+}
+
+/// Read a WAV asset at `path` from `installation` and decode it to interleaved
+/// stereo `f32` PCM at 44,100 Hz (bounded by `max_seconds`).
+pub fn load_wav_as_stereo_f32(
+    installation: &lhr_assets::Installation,
+    path: &str,
+    max_seconds: f32,
+) -> Result<Vec<f32>, String> {
+    let normalized = path.replace('\\', "/");
+    let bytes = installation
+        .read_optional(&normalized)
+        .map_err(|error| format!("reading WAV audio {path}: {error:?}"))?
+        .ok_or_else(|| format!("WAV audio not found in installation: {path}"))?;
+    decode_audio_bytes_to_stereo_f32(&bytes, "wav", max_seconds)
+}
+
+/// Overlay interleaved stereo `src` voice PCM onto `dst` starting at
+/// `start_frame` (1 frame = 2 stereo samples), ducking `dst` by
+/// `music_duck.clamp(0.0, 1.0)` over the active voice span and adding
+/// `src * voice_gain.clamp(0.0, 2.0)`, clamping each output sample to `[-1.0, 1.0]`.
+pub fn overlay_stereo_pcm(
+    dst: &mut [f32],
+    src: &[f32],
+    start_frame: usize,
+    voice_gain: f32,
+    music_duck: f32,
+) {
+    let dst_frames = dst.len() / 2;
+    let src_frames = src.len() / 2;
+    if start_frame >= dst_frames || src_frames == 0 {
+        return;
+    }
+
+    let gain = if voice_gain.is_finite() {
+        voice_gain.clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let duck = if music_duck.is_finite() {
+        music_duck.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let frames_to_mix = src_frames.min(dst_frames - start_frame);
+
+    for frame in 0..frames_to_mix {
+        let di = (start_frame + frame) * 2;
+        let si = frame * 2;
+        let dl = if dst[di].is_finite() { dst[di] } else { 0.0 };
+        let dr = if dst[di + 1].is_finite() {
+            dst[di + 1]
+        } else {
+            0.0
+        };
+        let sl = if src[si].is_finite() { src[si] } else { 0.0 };
+        let sr = if src[si + 1].is_finite() {
+            src[si + 1]
+        } else {
+            0.0
+        };
+        dst[di] = (dl * duck + sl * gain).clamp(-1.0, 1.0);
+        dst[di + 1] = (dr * duck + sr * gain).clamp(-1.0, 1.0);
+    }
 }
 
 /// Read `track_path` from `installation` and decode it to interleaved stereo
@@ -336,5 +438,58 @@ mod tests {
         assert!(decode_ogg_to_stereo_f32(&[], 5.0).is_err());
         assert!(encode_stereo_wav_i16(&[0.1, 0.2, 0.3], MUSIC_SAMPLE_RATE).is_err());
         assert!(encode_stereo_wav_i16(&[0.1, 0.2], 0).is_err());
+    }
+
+    #[test]
+    fn decode_audio_bytes_validates_format_and_empty_buffers() {
+        assert_eq!(
+            MISE01_VOICE_TRACKS,
+            [
+                "sounds/00010010.wav",
+                "sounds/00010020.wav",
+                "sounds/00010030.wav",
+            ]
+        );
+        let err_mp3 = decode_audio_bytes_to_stereo_f32(&[1, 2, 3, 4], "mp3", 5.0).unwrap_err();
+        assert!(err_mp3.contains("unsupported audio input format"));
+        let err_empty_fmt = decode_audio_bytes_to_stereo_f32(&[1, 2, 3, 4], "", 5.0).unwrap_err();
+        assert!(err_empty_fmt.contains("unsupported audio input format"));
+        let err_empty_wav = decode_audio_bytes_to_stereo_f32(&[], "wav", 5.0).unwrap_err();
+        assert!(err_empty_wav.contains("empty WAV"));
+        let err_empty_ogg = decode_audio_bytes_to_stereo_f32(&[], "ogg", 5.0).unwrap_err();
+        assert!(err_empty_ogg.contains("empty OGG"));
+    }
+
+    #[test]
+    fn overlay_stereo_pcm_ducks_music_adds_voice_and_clamps_cleanly() {
+        // 4 stereo frames of steady background music: (0.8, -0.8)
+        let mut dst = vec![0.8, -0.8, 0.8, -0.8, 0.8, -0.8, 0.8, -0.8];
+        // 2 stereo frames of voice overlaid at start_frame = 1
+        let src = vec![0.2, -0.1, 0.9, -0.9];
+
+        overlay_stereo_pcm(&mut dst, &src, 1, 1.0, 0.5);
+
+        // Frame 0: untouched before start_frame
+        assert!((dst[0] - 0.8).abs() < 1e-6);
+        assert!((dst[1] - (-0.8)).abs() < 1e-6);
+        // Frame 1: 0.8 * 0.5 + 0.2 * 1.0 = 0.6, -0.8 * 0.5 + (-0.1) * 1.0 = -0.5
+        assert!((dst[2] - 0.6).abs() < 1e-6);
+        assert!((dst[3] - (-0.5)).abs() < 1e-6);
+        // Frame 2: 0.8 * 0.5 + 0.9 * 1.0 = 1.3 -> clamped to 1.0; -0.8 * 0.5 - 0.9 = -1.3 -> -1.0
+        assert!((dst[4] - 1.0).abs() < 1e-6);
+        assert!((dst[5] - (-1.0)).abs() < 1e-6);
+        // Frame 3: untouched after active voice span
+        assert!((dst[6] - 0.8).abs() < 1e-6);
+        assert!((dst[7] - (-0.8)).abs() < 1e-6);
+
+        // Gain > 2.0 and duck < 0.0 clamp safely; start_frame past end is a no-op.
+        let mut dst2 = vec![0.5, -0.5];
+        overlay_stereo_pcm(&mut dst2, &[0.4, -0.4], 0, 5.0, -0.5);
+        // duck clamps to 0.0, gain clamps to 2.0 -> 0.4 * 2.0 = 0.8
+        assert!((dst2[0] - 0.8).abs() < 1e-6);
+        assert!((dst2[1] - (-0.8)).abs() < 1e-6);
+
+        overlay_stereo_pcm(&mut dst2, &[1.0, 1.0], 5, 1.0, 0.0);
+        assert!((dst2[0] - 0.8).abs() < 1e-6);
     }
 }

@@ -1574,6 +1574,9 @@ pub struct GameplayAudioBridge {
     music_cursor: usize,
     music_gain: f32,
     music_track: Option<String>,
+    voice_pcm: Vec<f32>,
+    voice_cursor: usize,
+    voice_gain: f32,
     owned_sounds: Vec<SoundId>,
 }
 
@@ -1608,6 +1611,9 @@ impl Default for GameplayAudioBridge {
             music_cursor: 0,
             music_gain: 0.0,
             music_track: None,
+            voice_pcm: Vec::new(),
+            voice_cursor: 0,
+            voice_gain: 0.0,
             owned_sounds: Vec::new(),
         }
     }
@@ -1730,30 +1736,122 @@ impl GameplayAudioBridge {
         Ok(true)
     }
 
-    /// Additively mix looping background music underneath already-mixed stereo
-    /// `f32` SFX/engine PCM, wrapping smoothly at the end of the track.
+    /// Start a one-shot stereo voice-over PCM clip (interleaved stereo `f32` at
+    /// 44,100 Hz) at `gain` (clamped to `0.0..=2.0`), replacing any active voice.
+    pub fn play_voice_pcm(&mut self, mut stereo_f32: Vec<f32>, gain: f32) {
+        if !stereo_f32.len().is_multiple_of(2) {
+            stereo_f32.pop();
+        }
+        let clamped_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        if stereo_f32.len() < 2 || clamped_gain <= 0.0 {
+            self.clear_voice();
+            return;
+        }
+        self.voice_pcm = stereo_f32;
+        self.voice_cursor = 0;
+        self.voice_gain = clamped_gain;
+    }
+
+    /// Decode a WAV voice-over clip at `path` from `installation` and start
+    /// one-shot stereo playback at `gain`.
+    ///
+    /// Returns `Ok(false)` if `path` is absent from `installation`, or
+    /// `Ok(true)` once queued for playback.
+    pub fn play_voice_from_installation(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        path: &str,
+        gain: f32,
+    ) -> Result<bool, String> {
+        let normalized = path.replace('\\', "/");
+        let Some(wav_bytes) = installation
+            .read_optional(&normalized)
+            .map_err(|error| format!("reading voice track {path}: {error:?}"))?
+        else {
+            return Ok(false);
+        };
+        let pcm = mafia_music::decode_audio_bytes_to_stereo_f32(
+            &wav_bytes,
+            "wav",
+            mafia_music::MAX_MUSIC_SECONDS,
+        )?;
+        self.play_voice_pcm(pcm, gain);
+        Ok(true)
+    }
+
+    /// Stop and clear any active one-shot voice-over PCM buffer.
+    pub fn clear_voice(&mut self) {
+        self.voice_pcm.clear();
+        self.voice_cursor = 0;
+        self.voice_gain = 0.0;
+    }
+
+    /// Whether a one-shot voice-over clip is currently playing.
+    pub fn has_voice(&self) -> bool {
+        self.voice_cursor + 1 < self.voice_pcm.len() && self.voice_gain > 0.0
+    }
+
+    /// Additively mix looping background music and any active one-shot voice-over
+    /// underneath already-mixed stereo `f32` SFX/engine PCM, wrapping music
+    /// smoothly at the end of the track, ducking music to `0.45` while voice
+    /// plays, and auto-clearing the voice buffer when it finishes.
     ///
     /// Returns the number of stereo frames mixed.
     pub fn mix_music_into(&mut self, stereo_out: &mut [f32]) -> usize {
-        if self.music_pcm.len() < 2 || self.music_gain <= 0.0 || stereo_out.len() < 2 {
+        if stereo_out.len() < 2 {
             return 0;
         }
-        let pcm_len = self.music_pcm.len() & !1;
-        let gain = self.music_gain;
+        let music_active = self.music_pcm.len() >= 2 && self.music_gain > 0.0;
+        let voice_len = self.voice_pcm.len() & !1;
+        let mut voice_active = self.voice_cursor + 1 < voice_len && self.voice_gain > 0.0;
+        if !music_active && !voice_active {
+            return 0;
+        }
+
+        const VOICE_MUSIC_DUCK: f32 = 0.45;
+        let music_len = self.music_pcm.len() & !1;
+        let music_gain = self.music_gain;
+        let voice_gain = self.voice_gain;
         let mut mixed_frames = 0usize;
+
         for frame in stereo_out.as_chunks_mut::<2>().0 {
-            if self.music_cursor + 1 >= pcm_len {
-                self.music_cursor = 0;
+            let mut mix_l = 0.0_f32;
+            let mut mix_r = 0.0_f32;
+            let duck = if voice_active { VOICE_MUSIC_DUCK } else { 1.0 };
+
+            if music_active {
+                if self.music_cursor + 1 >= music_len {
+                    self.music_cursor = 0;
+                }
+                mix_l += self.music_pcm[self.music_cursor] * music_gain * duck;
+                mix_r += self.music_pcm[self.music_cursor + 1] * music_gain * duck;
+                self.music_cursor += 2;
+                if self.music_cursor >= music_len {
+                    self.music_cursor = 0;
+                }
             }
-            let ml = self.music_pcm[self.music_cursor] * gain;
-            let mr = self.music_pcm[self.music_cursor + 1] * gain;
-            frame[0] = (frame[0] + ml).clamp(-1.0, 1.0);
-            frame[1] = (frame[1] + mr).clamp(-1.0, 1.0);
-            self.music_cursor += 2;
-            if self.music_cursor >= pcm_len {
-                self.music_cursor = 0;
+
+            if voice_active {
+                mix_l += self.voice_pcm[self.voice_cursor] * voice_gain;
+                mix_r += self.voice_pcm[self.voice_cursor + 1] * voice_gain;
+                self.voice_cursor += 2;
+                if self.voice_cursor + 1 >= voice_len {
+                    self.clear_voice();
+                    voice_active = false;
+                }
             }
+
+            frame[0] = (frame[0] + mix_l).clamp(-1.0, 1.0);
+            frame[1] = (frame[1] + mix_r).clamp(-1.0, 1.0);
             mixed_frames += 1;
+
+            if !music_active && !voice_active {
+                break;
+            }
         }
         mixed_frames
     }
@@ -2555,7 +2653,9 @@ pub fn release_gameplay_audio_bridge(
     }
     bridge.owned_sounds = remaining_owned;
 
-    // 3. Clear listener pose if the bridge set it.
+    // 3. Clear listener pose if the bridge set it, and drop buffered voice/music PCM.
+    bridge.clear_voice();
+    bridge.clear_music();
     if bridge.listener_set {
         audio
             .clear_listener()
@@ -3337,6 +3437,54 @@ mod tests {
         let mut silent = vec![0.0_f32; 4];
         assert_eq!(bridge.mix_music_into(&mut silent), 0);
         assert_eq!(silent, vec![0.0_f32; 4]);
+    }
+
+    #[test]
+    fn voice_oneshot_ducks_music_auto_finishes_and_clears() {
+        let mut bridge = GameplayAudioBridge::default();
+        assert!(!bridge.has_voice());
+
+        // Steady looping music (0.4, -0.4) at gain 1.0.
+        bridge.set_music_pcm(vec![0.4, -0.4], 1.0);
+        // Two-frame one-shot voice clip (plus trailing odd sample dropped cleanly).
+        bridge.play_voice_pcm(vec![0.3, -0.2, 0.5, -0.1, 0.99], 1.0);
+        assert!(bridge.has_voice());
+
+        // Mix 3 stereo frames: frames 0..2 duck music to 0.45 + add voice; frame 2 resumes full music.
+        let mut out = vec![0.0_f32; 6];
+        let mixed = bridge.mix_music_into(&mut out);
+        assert_eq!(mixed, 3);
+        assert!(!bridge.has_voice(), "voice must auto-finish at end of PCM");
+
+        // Frame 0: 0.4 * 0.45 + 0.3 = 0.48, -0.4 * 0.45 - 0.2 = -0.38
+        assert!((out[0] - 0.48).abs() < 1e-5);
+        assert!((out[1] - (-0.38)).abs() < 1e-5);
+        // Frame 1: 0.4 * 0.45 + 0.5 = 0.68, -0.4 * 0.45 - 0.1 = -0.28
+        assert!((out[2] - 0.68).abs() < 1e-5);
+        assert!((out[3] - (-0.28)).abs() < 1e-5);
+        // Frame 2: voice finished -> unducked music (0.4, -0.4)
+        assert!((out[4] - 0.4).abs() < 1e-5);
+        assert!((out[5] - (-0.4)).abs() < 1e-5);
+
+        // Voice-only playback without music mixes exactly the voice length and stops.
+        bridge.clear_music();
+        bridge.play_voice_pcm(vec![0.25, -0.25], 1.5);
+        assert!(bridge.has_voice());
+        let mut voice_only = vec![0.1, -0.1, 0.2, -0.2];
+        assert_eq!(bridge.mix_music_into(&mut voice_only), 1);
+        assert!(!bridge.has_voice());
+        assert!((voice_only[0] - 0.475).abs() < 1e-5); // 0.1 + 0.25 * 1.5
+        assert!((voice_only[1] - (-0.475)).abs() < 1e-5);
+        assert!((voice_only[2] - 0.2).abs() < 1e-5); // untouched
+        assert!((voice_only[3] - (-0.2)).abs() < 1e-5);
+
+        // Explicit clear_voice stops playback immediately.
+        bridge.play_voice_pcm(vec![0.5, 0.5, 0.5, 0.5], 1.0);
+        assert!(bridge.has_voice());
+        bridge.clear_voice();
+        assert!(!bridge.has_voice());
+        let mut silent = vec![0.0_f32; 4];
+        assert_eq!(bridge.mix_music_into(&mut silent), 0);
     }
 
     #[test]

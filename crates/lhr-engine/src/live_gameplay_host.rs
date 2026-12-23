@@ -1883,7 +1883,39 @@ fn execute_scripted_capture(
         let track = mafia_music::music_track_for_mission(&config.mission, mise01_phase);
         if let Some(ref installation) = installation_opt {
             match mafia_music::load_mission_music_pcm(installation, track, duration_s) {
-                Ok(pcm) => {
+                Ok(mut pcm) => {
+                    let mut mixed_voices = 0usize;
+                    if config.mission.eq_ignore_ascii_case("mise01") {
+                        let voice_schedule = [
+                            (mafia_music::MISE01_VOICE_TRACKS[0], 0.4_f32),
+                            (mafia_music::MISE01_VOICE_TRACKS[1], 4.5_f32),
+                            (
+                                mafia_music::MISE01_VOICE_TRACKS[2],
+                                (duration_s - 4.2).max(9.0),
+                            ),
+                        ];
+                        for (voice_path, start_s) in voice_schedule {
+                            if start_s < duration_s {
+                                if let Ok(voice) = mafia_music::load_wav_as_stereo_f32(
+                                    installation,
+                                    voice_path,
+                                    8.0,
+                                ) {
+                                    let start_frame =
+                                        (start_s * mafia_music::MUSIC_SAMPLE_RATE as f32).round()
+                                            as usize;
+                                    mafia_music::overlay_stereo_pcm(
+                                        &mut pcm,
+                                        &voice,
+                                        start_frame,
+                                        1.0,
+                                        0.38,
+                                    );
+                                    mixed_voices += 1;
+                                }
+                            }
+                        }
+                    }
                     if let Err(err) = ensure_parent_dir(audio_out_path).and_then(|()| {
                         mafia_music::write_stereo_wav_i16(
                             audio_out_path,
@@ -1897,11 +1929,12 @@ fn execute_scripted_capture(
                         );
                     } else {
                         println!(
-                            "Saved scripted gameplay soundtrack WAV: {} (track='{}', duration={:.2}s, samples={})",
+                            "Saved scripted gameplay soundtrack WAV: {} (track='{}', duration={:.2}s, samples={}, czech_voiceovers={})",
                             audio_out_path.display(),
                             track,
                             duration_s,
-                            pcm.len()
+                            pcm.len(),
+                            mixed_voices,
                         );
                     }
                 }
@@ -1960,6 +1993,30 @@ pub enum PauseMenuAction {
 }
 
 const PAUSE_MENU_ITEM_COUNT: usize = 4;
+
+fn handle_full_map_key(
+    full_map_open: &mut bool,
+    pause_menu_open: bool,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> bool {
+    if pause_menu_open || state != ElementState::Pressed || repeat || is_synthetic {
+        return false;
+    }
+    match code {
+        KeyCode::Tab | KeyCode::KeyM => {
+            *full_map_open = !*full_map_open;
+            true
+        }
+        KeyCode::Escape if *full_map_open => {
+            *full_map_open = false;
+            true
+        }
+        _ => false,
+    }
+}
 
 fn handle_pause_menu_key(
     pause_menu_open: &mut bool,
@@ -2116,6 +2173,7 @@ pub struct LiveGameplaySessionController {
     pause_menu_open: bool,
     pause_selected: usize,
     pending_pause_action: Option<PauseMenuAction>,
+    full_map_open: bool,
     use_scene_camera: bool,
     boot_scene_camera: Option<SceneCameraPose>,
 }
@@ -2174,6 +2232,15 @@ impl LiveGameplaySessionController {
                     config.mission
                 );
             }
+            if initial_mise01_phase == Some(Mise01Phase::BoardTaxi) {
+                if let Err(error) = host_audio_bridge.play_voice_from_installation(
+                    &installation,
+                    mafia_music::MISE01_VOICE_TRACKS[0],
+                    0.95,
+                ) {
+                    eprintln!("Note: MISE01 intro voice-over skipped: {error}");
+                }
+            }
         }
 
         if let Err(error) = apply_session_visual_environment(
@@ -2230,7 +2297,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, Tab/M map, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -2262,6 +2329,7 @@ impl LiveGameplaySessionController {
             pause_menu_open: false,
             pause_selected: 0,
             pending_pause_action: None,
+            full_map_open: false,
             use_scene_camera,
             boot_scene_camera,
         }
@@ -2364,7 +2432,7 @@ impl LiveGameplaySessionController {
         self.pending_pause_action.take()
     }
 
-    /// Forward one keyboard event to the live gameplay pause menu or input tracker.
+    /// Forward one keyboard event to the live gameplay map/pause menu or input tracker.
     pub fn handle_key(
         &mut self,
         code: KeyCode,
@@ -2372,6 +2440,16 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
+        if handle_full_map_key(
+            &mut self.full_map_open,
+            self.pause_menu_open,
+            code,
+            state,
+            repeat,
+            is_synthetic,
+        ) {
+            return GameplayKeyOutcome::Continue;
+        }
         let was_paused = self.pause_menu_open;
         if handle_pause_menu_key(
             &mut self.pause_menu_open,
@@ -2505,6 +2583,28 @@ impl LiveGameplaySessionController {
                             ) {
                                 eprintln!("Note: mission music phase switch skipped: {error}");
                             }
+                            let voice_track = match current_mise01_phase {
+                                Some(Mise01Phase::BoardTaxi) => {
+                                    Some(mafia_music::MISE01_VOICE_TRACKS[0])
+                                }
+                                Some(Mise01Phase::EscapeMorello) => {
+                                    Some(mafia_music::MISE01_VOICE_TRACKS[1])
+                                }
+                                Some(Mise01Phase::MissionComplete) => {
+                                    Some(mafia_music::MISE01_VOICE_TRACKS[2])
+                                }
+                                _ => None,
+                            };
+                            if let Some(voice_path) = voice_track {
+                                if let Err(error) = self
+                                    .host_audio_bridge
+                                    .play_voice_from_installation(&installation, voice_path, 0.95)
+                                {
+                                    eprintln!(
+                                        "Note: MISE01 voice-over '{voice_path}' skipped: {error}"
+                                    );
+                                }
+                            }
                         }
                     }
                     let cue_input = AudioCueInput {
@@ -2599,6 +2699,7 @@ impl LiveGameplaySessionController {
                 &self.mission_label,
                 CAMERA_MODE_LABELS[0],
             );
+            telemetry.full_map_open = self.full_map_open && !self.pause_menu_open;
             if self.pause_menu_open {
                 telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
             }
@@ -4039,5 +4140,126 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.audio_out_path = Some(PathBuf::new());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn full_map_toggle_with_tab_m_and_esc_closes_map_before_pause_menu() {
+        let mut full_map_open = false;
+        let mut pause_menu_open = false;
+        let mut pause_selected = 0usize;
+        let mut pending_pause_action: Option<PauseMenuAction> = None;
+        let mut input = InteractiveInputTracker::default();
+
+        // Tab opens full-screen city map.
+        assert!(handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(full_map_open);
+        assert!(!pause_menu_open);
+
+        // Key repeat, synthetic press, and key release do not toggle map.
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            true,
+            false,
+        ));
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            true,
+        ));
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Tab,
+            ElementState::Released,
+            false,
+            false,
+        ));
+        assert!(full_map_open);
+
+        // M toggles map closed, then opens it again.
+        assert!(handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
+        assert!(handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(full_map_open);
+
+        // First Esc closes the full-screen map instead of opening the Pause Menu.
+        assert!(handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
+        assert!(!pause_menu_open);
+
+        // Second Esc is not consumed by map handler and opens the Pause Menu.
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(handle_pause_menu_key(
+            &mut pause_menu_open,
+            &mut pause_selected,
+            &mut pending_pause_action,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(pause_menu_open);
+        assert!(!full_map_open);
+
+        // While Pause Menu is open, Tab and M must not open the city map.
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::Tab,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!handle_full_map_key(
+            &mut full_map_open,
+            pause_menu_open,
+            KeyCode::KeyM,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!full_map_open);
     }
 }

@@ -25,15 +25,17 @@ remaining across all four tracked binaries.
     teardown.
   - **Authentic Mafia 1 (2002) HUD, Czech font & audio:** renders the real
     Lost Heaven city street map (`maps/0mapar.bmp`) rotating inside the
-    circular radar, real day/night speedometer dials (`maps/2int.tga` /
-    `maps/2intnoc.tga`), real Czech bitmap fonts (`tables/font0..2.gmf` +
-    `tables/lang_cz.def`) with full Czech diacritics and movie-style drop-shadow
-    subtitles, parchment `papir3.tga` Pause Menu / Scene Selector, authentic
-    **`F5` 60 km/h city speed limiter**, and **real Mafia 1 `.ogg` soundtrack
-    music** (`01 - Main Theme.ogg`, `11 - Night Psycho.ogg`,
-    `19 - Carchase 1.ogg`, `14 - Success.ogg`, `city_music_01..15.ogg`) plus
-    real `.wav` SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`) live via CPAL
-    and exportable to WAV (`--gameplay-audio-out`) for gameplay videos.
+    circular radar (plus full-screen city map on `Tab`/`M`), real day/night
+    speedometer dials (`maps/2int.tga` / `maps/2intnoc.tga`), real Czech bitmap
+    fonts (`tables/font0..2.gmf` + `tables/lang_cz.def`) with full Czech
+    diacritics and movie-style drop-shadow subtitles, parchment `papir3.tga`
+    Pause Menu / Scene Selector, authentic **`F5` 60 km/h city speed limiter**,
+    **real Mafia 1 `.ogg` soundtrack music** (`01 - Main Theme.ogg` in the
+    Czech Main Menu, `11 - Night Psycho.ogg`, `19 - Carchase 1.ogg`,
+    `14 - Success.ogg`, `city_music_01..15.ogg`), **real Czech `MISE01`
+    voice-over dialogues** (`sounds/00010010.wav`..`00010030.wav`), and real
+    `.wav` SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`) live via CPAL and
+    exportable to WAV (`--gameplay-audio-out`) for gameplay videos.
   - **Playable First Mission (`MISE01` — *Nabídka, která se neodmítá*):**
     end-to-end progression (`BoardTaxi` -> `EscapeMorello` with visible 3D
     Morello gangster chase car + Paulie & Sam boarding Tommy's taxi + hostile
@@ -132,8 +134,9 @@ obtained original PC installation as the asset root.
   60 km/h city speed limiter.
 - **Weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q` holster/draw,
   `F` fire (on foot).
-- **Camera & capture:** arrow keys orbit camera, `C` cycle chase/far/hood view,
-  `F12` save screenshot with HUD.
+- **Camera, map & capture:** `Tab` / `M` toggle Full-Screen Lost Heaven City
+  Map (`Esc` closes map first), arrow keys orbit camera, `C` cycle
+  chase/far/hood view, `F12` save screenshot with HUD.
 - **Session / Pause Menu:** `Esc` toggles the 1930s in-game Pause Menu
   (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*), cleanly disposing
   the active session with zero leaks on restart, menu return, or exit.

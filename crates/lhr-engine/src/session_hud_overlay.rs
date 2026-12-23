@@ -273,6 +273,8 @@ pub struct LiveHudTelemetry {
     pub pause_menu: Option<PauseMenuOverlay>,
     /// Optional 1930s Mafia scene selector modal overlay.
     pub scene_selector: Option<SceneSelectorOverlay>,
+    /// `true` when Mafia 1's full-screen Lost Heaven city map overlay (`M` / `Tab`) is open.
+    pub full_map_open: bool,
 }
 
 impl Default for LiveHudTelemetry {
@@ -306,6 +308,7 @@ impl Default for LiveHudTelemetry {
             objective_distance_m: None,
             pause_menu: None,
             scene_selector: None,
+            full_map_open: false,
         }
     }
 }
@@ -559,6 +562,7 @@ pub fn telemetry_from_session_with_text(
         objective_distance_m: None,
         pause_menu: None,
         scene_selector: None,
+        full_map_open: false,
     }
 }
 
@@ -1452,6 +1456,8 @@ pub fn composite_hud_rgba8_with_assets(
         draw_scene_selector_overlay(&mut canvas, selector, assets);
     } else if let Some(ref pause) = telemetry.pause_menu {
         draw_pause_menu_overlay(&mut canvas, pause, assets);
+    } else if telemetry.full_map_open {
+        draw_full_city_map_overlay(&mut canvas, telemetry, assets);
     }
 }
 
@@ -2670,6 +2676,135 @@ fn draw_health_card(
     assets: Option<&MafiaHudAssets>,
 ) {
     let sc = layout.scale;
+
+    // Real Mafia 1 bottom-left health plate (`maps/1int.tga`, `src_rect = [0, 73, 204, 23]`)
+    // + authentic `maps/1numbers.tga` health digits (`digit * 11, 0, 11, 16`, ITC_ALPHA).
+    if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
+        let w = canvas.width as f32;
+        let h = canvas.height as f32;
+        let margin = (16.0 * sc).max(2.0);
+        let plate_w = (204.0 * sc).min((w * 0.46).max(12.0));
+        let plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
+        let py = (h - margin - plate_h).max(0.0);
+
+        // Subtle drop shadow + dark translucent backing for clean contrast over bright scenes.
+        canvas.fill_rect(
+            px + 2.0 * sc,
+            py + 2.0 * sc,
+            plate_w,
+            plate_h,
+            [0, 0, 0, 125],
+        );
+        canvas.fill_rect(px, py, plate_w, plate_h, [14, 11, 9, 172]);
+
+        let health_src = if int_hud.width >= 256 && int_hud.height >= 256 {
+            [0, 73, 204, 23]
+        } else {
+            [0, 0, int_hud.width, int_hud.height]
+        };
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            int_hud,
+            health_src,
+            [
+                px.round() as i32,
+                py.round() as i32,
+                plate_w.round().max(1.0) as i32,
+                plate_h.round().max(1.0) as i32,
+            ],
+            true,
+            0.96,
+        );
+
+        // Red health fill bar inside Tommy's health plate.
+        let frac = health_fraction(telemetry.health, telemetry.max_health);
+        let bar_x = px + plate_w * 0.06;
+        let bar_y = py + plate_h * 0.66;
+        let bar_w = (plate_w * 0.56).max(4.0);
+        let bar_h = (plate_h * 0.22).max(2.5);
+        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, [18, 8, 8, 215]);
+        canvas.stroke_rect(
+            bar_x - 1.0,
+            bar_y - 1.0,
+            bar_w + 2.0,
+            bar_h + 2.0,
+            1.0,
+            COL_BRASS_SHADOW,
+        );
+        if frac > 0.0 {
+            let fill_w = (bar_w * frac).max(1.0);
+            canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, COL_CRIMSON_BRIGHT);
+            let hi_h = (2.0 * sc).max(1.0).min(bar_h * 0.35);
+            canvas.fill_rect(bar_x, bar_y, fill_w, hi_h, [255, 190, 170, 90]);
+        }
+
+        // Authentic `maps/1numbers.tga` health digits right-aligned on the plate
+        // (`G_IndicatorsClass::_PridejWingLives`: 11x16 texels per digit, ITC_ALPHA).
+        let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0)) as u32;
+        if let Some(numbers_tex) = assets.and_then(|a| a.numbers.as_ref()) {
+            let digit_w = (14.0 * sc).max(3.0).min(plate_w * 0.14);
+            let digit_h = (22.0 * sc).max(4.0).min(plate_h * 0.62);
+            let mut cursor_x = px + plate_w - (6.0 * sc).max(2.0) - digit_w;
+            let digit_y = py + (plate_h - digit_h) * 0.5;
+            let mut rem = health_val;
+            for _ in 0..3 {
+                let d = rem % 10;
+                let src_rect = if numbers_tex.width >= 110 && numbers_tex.height >= 16 {
+                    [d * 11, 0, 11, 16]
+                } else {
+                    let cell_w = (numbers_tex.width / 10).max(1);
+                    [
+                        (d * cell_w).min(numbers_tex.width.saturating_sub(1)),
+                        0,
+                        cell_w,
+                        numbers_tex.height.max(1),
+                    ]
+                };
+                blit_texture_region(
+                    canvas.rgba,
+                    canvas.width as u32,
+                    canvas.height as u32,
+                    numbers_tex,
+                    src_rect,
+                    [
+                        cursor_x.round() as i32,
+                        digit_y.round() as i32,
+                        digit_w.round().max(1.0) as i32,
+                        digit_h.round().max(1.0) as i32,
+                    ],
+                    false,
+                    0.98,
+                );
+                rem /= 10;
+                if rem == 0 {
+                    break;
+                }
+                cursor_x -= if d == 1 {
+                    digit_w * 0.55
+                } else {
+                    digit_w * 0.90
+                };
+            }
+        } else if sc >= 0.55 {
+            let font = hud_font(assets);
+            let line_h = (15.0 * sc).clamp(10.0, 18.0);
+            let health_str = format!("{health_val}");
+            let hw = measure_hud_text(&health_str, font, line_h, 1);
+            let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
+            let ry = py + (plate_h - line_h) * 0.5;
+            let num_color = if frac < 0.28 {
+                COL_CRIMSON_BRIGHT
+            } else {
+                COL_BRASS_HIGHLIGHT
+            };
+            canvas.draw_hud_text(rx, ry, &health_str, font, line_h, 1, num_color, true);
+        }
+        return;
+    }
+
     let x = layout.card_x;
     let y = layout.card_y;
     let w = layout.card_w;
@@ -2905,22 +3040,45 @@ fn draw_speedometer_dial(
 
         if sc >= 0.55 {
             let font = hud_font(assets);
-            let line_h = (12.0 * sc).clamp(9.0, 14.0);
+            // Draw only the compact gear letter (`1`, `2`, `3`, `R`, `N`) cleanly inside
+            // the small center window of the dial — never overlap the `225 240` markings.
+            let gear_h = (11.0 * sc).clamp(8.5, 13.0);
             let gear_str = format_gear_badge(telemetry.car_gear);
-            let gw = measure_hud_text(gear_str, font, line_h, 1);
+            let gw = measure_hud_text(gear_str, font, gear_h, 1);
             let gx = cx - gw * 0.5;
-            let gy = cy + 13.0 * sc;
+            let gy = cy + 9.0 * sc;
             let gear_col = if telemetry.car_gear < 0 {
                 COL_CRIMSON_BRIGHT
             } else {
                 COL_BRASS_HIGHLIGHT
             };
-            canvas.draw_hud_text(gx, gy, gear_str, font, line_h, 1, gear_col, true);
+            canvas.draw_hud_text(gx, gy, gear_str, font, gear_h, 1, gear_col, true);
 
-            let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
+            // Sleek Czech `KM/H` readout pill cleanly to the left of the dial (no overlap).
+            let vw = canvas.width as f32;
+            let vh = canvas.height as f32;
+            let pill_w = (84.0 * sc).min((vw * 0.26).max(12.0)).max(8.0);
+            let pill_h = (20.0 * sc).min((vh * 0.14).max(6.0)).max(4.0);
+            let gap = (8.0 * sc).max(2.0);
+            let px = (cx - r_out - gap - pill_w).clamp(0.0, (vw - pill_w).max(0.0));
+            let py = (cy + 16.0 * sc).clamp(0.0, (vh - pill_h).max(0.0));
+
+            canvas.fill_rect(px + 1.5 * sc, py + 1.5 * sc, pill_w, pill_h, [0, 0, 0, 120]);
+            canvas.fill_rect(px, py, pill_w, pill_h, COL_PANEL_BG);
+            canvas.stroke_rect(px, py, pill_w, pill_h, (1.3 * sc).max(1.0), COL_BRASS_OUTER);
+
+            let kmh_val = sanitize_non_negative(telemetry.speed_kmh)
+                .round()
+                .clamp(0.0, 999.0) as u32;
+            let speed_str = format!("{kmh_val} KM/H");
+            let line_h = (11.5 * sc).clamp(8.5, 13.5);
             let sw = measure_hud_text(&speed_str, font, line_h, 1);
-            let sx = cx - sw * 0.5;
-            let sy = gy + (13.0 * sc).max(9.0);
+            let sx = px + (pill_w - sw) * 0.5;
+            let sy = if font.is_some() {
+                py + (pill_h - line_h) * 0.5
+            } else {
+                py + (pill_h - 7.0) * 0.5
+            };
             canvas.draw_hud_text(sx, sy, &speed_str, font, line_h, 1, COL_IVORY_BRIGHT, true);
         }
         return;
@@ -3903,6 +4061,101 @@ fn draw_weapon_card(
     };
     let sc = layout.scale;
 
+    // Authentic Mafia 1 ammo/weapon plate (`maps/1int.tga`, `src_rect = [0, 1, 252, 23]`)
+    // right above Tommy's health plate when `1int.tga` is loaded.
+    if let Some(int_hud) = assets.and_then(|a| a.int_hud.as_ref()) {
+        let w = canvas.width as f32;
+        let h = canvas.height as f32;
+        let margin = (16.0 * sc).max(2.0);
+        let gap = (6.0 * sc).max(2.0);
+        let health_plate_h = (42.0 * sc).min((h * 0.20).max(10.0));
+        let health_plate_y = (h - margin - health_plate_h).max(0.0);
+        let radar_bottom = layout.radar_cy + layout.radar_outer_r;
+
+        let plate_w = (224.0 * sc).min((w * 0.48).max(14.0));
+        let plate_h = (36.0 * sc).min((h * 0.18).max(10.0));
+        let px = layout.card_x.clamp(0.0, (w - plate_w).max(0.0));
+        let py = (health_plate_y - gap - plate_h)
+            .max(radar_bottom + gap)
+            .min((health_plate_y - plate_h).max(0.0))
+            .clamp(0.0, (h - plate_h).max(0.0));
+
+        // Drop shadow + dark backing strip so MafiaBitmapFont text stays crisp.
+        canvas.fill_rect(
+            px + 2.0 * sc,
+            py + 2.0 * sc,
+            plate_w,
+            plate_h,
+            [0, 0, 0, 125],
+        );
+        canvas.fill_rect(px, py, plate_w, plate_h, [18, 13, 10, 188]);
+
+        let ammo_src = if int_hud.width >= 256 && int_hud.height >= 256 {
+            [0, 1, 252, 23]
+        } else {
+            [0, 0, int_hud.width, int_hud.height]
+        };
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            int_hud,
+            ammo_src,
+            [
+                px.round() as i32,
+                py.round() as i32,
+                plate_w.round().max(1.0) as i32,
+                plate_h.round().max(1.0) as i32,
+            ],
+            true,
+            0.96,
+        );
+
+        if sc >= 0.55 {
+            let font = hud_font(assets);
+            let line_h = (12.0 * sc).clamp(9.0, 14.0);
+            let pad_x = (10.0 * sc).max(3.0);
+            let text_y = if font.is_some() {
+                py + (plate_h - line_h) * 0.5
+            } else {
+                py + (plate_h - 7.0) * 0.5
+            };
+            canvas.draw_hud_text(
+                px + pad_x,
+                text_y,
+                &geom.weapon_name,
+                font,
+                line_h,
+                1,
+                COL_IVORY_BRIGHT,
+                true,
+            );
+
+            let status_col = if geom.holstered {
+                COL_WEAPON_HOLSTER_MUTED
+            } else if geom.empty_mag {
+                COL_CRIMSON_BRIGHT
+            } else {
+                COL_BRASS_HIGHLIGHT
+            };
+            let status_str = if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none()
+            {
+                "PŘIPRAVENO"
+            } else {
+                &geom.status_text
+            };
+            let sw = measure_hud_text(status_str, font, line_h, 1);
+            let right_x = (px + plate_w - pad_x - sw).max(px + pad_x);
+            let left_end = px + pad_x + measure_hud_text(&geom.weapon_name, font, line_h, 1) + 4.0;
+            if right_x >= left_end {
+                canvas.draw_hud_text(
+                    right_x, text_y, status_str, font, line_h, 1, status_col, true,
+                );
+            }
+        }
+        return;
+    }
+
     // Soft drop shadow + warm dark-amber 1930s card backing.
     canvas.fill_rect(
         geom.x + 2.0 * sc,
@@ -4121,7 +4374,7 @@ fn draw_speed_limiter_pill(
     let gap = (8.0 * sc).max(2.0);
     let x =
         (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
-    let y = (layout.speedo_cy + layout.speedo_outer_r * 0.12).clamp(0.0, (h - pill_h).max(0.0));
+    let y = (layout.speedo_cy - 10.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
 
     let border_col = [238, 174, 52, 245];
     let bg_col = [36, 24, 10, 230];
@@ -4830,6 +5083,318 @@ fn draw_scene_selector_overlay(
         &selector.footer_hint,
         assets,
     );
+}
+
+/// Mafia 1's iconic full-screen Lost Heaven city map overlay (`M` / `Tab`),
+/// centering `maps/0mapar.bmp` inside an ~82% viewport Art Deco frame with
+/// Tommy's heading chevron and mission Objective / Pursuer markers.
+fn draw_full_city_map_overlay(
+    canvas: &mut Canvas<'_>,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let msc = (w / 640.0).min(h / 360.0).clamp(0.18, 1.5);
+
+    // 1. Fullscreen dark charcoal backdrop scrim.
+    canvas.fill_rect(0.0, 0.0, w, h, COL_MODAL_SCRIM);
+
+    // 2. Centered framed panel covering ~82% of the viewport.
+    let panel_w = (w * 0.82).clamp(1.0, w);
+    let panel_h = (h * 0.82).clamp(1.0, h);
+    let panel_x = ((w - panel_w) * 0.5).max(0.0);
+    let panel_y = ((h - panel_h) * 0.5).max(0.0);
+
+    canvas.fill_rect(
+        panel_x + 5.0 * msc,
+        panel_y + 6.0 * msc,
+        panel_w,
+        panel_h,
+        [0, 0, 0, 175],
+    );
+    canvas.fill_rect(panel_x, panel_y, panel_w, panel_h, COL_MODAL_BG);
+
+    let header_h = (36.0 * msc).clamp(4.0, (panel_h * 0.16).max(4.0));
+    let footer_h = (26.0 * msc).clamp(4.0, (panel_h * 0.12).max(4.0));
+    canvas.fill_rect(panel_x, panel_y, panel_w, header_h, COL_MODAL_HEADER_BG);
+
+    // Antique gold double border.
+    let outer_t = (2.2 * msc.clamp(0.7, 1.2)).max(1.0);
+    canvas.stroke_rect(
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        outer_t,
+        COL_BRASS_HIGHLIGHT,
+    );
+    if panel_w > 18.0 && panel_h > 18.0 {
+        let inset = outer_t + (3.0 * msc.clamp(0.7, 1.2)).max(1.5);
+        canvas.stroke_rect(
+            panel_x + inset,
+            panel_y + inset,
+            (panel_w - 2.0 * inset).max(1.0),
+            (panel_h - 2.0 * inset).max(1.0),
+            (1.1 * msc.clamp(0.7, 1.2)).max(0.8),
+            COL_BRASS_OUTER,
+        );
+        let cs = (4.5 * msc.clamp(0.7, 1.2)).max(2.0);
+        canvas.fill_rect(
+            panel_x + inset,
+            panel_y + inset,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            panel_x + panel_w - inset - cs,
+            panel_y + inset,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            panel_x + inset,
+            panel_y + panel_h - inset - cs,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            panel_x + panel_w - inset - cs,
+            panel_y + panel_h - inset - cs,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    // Header & footer separator hairlines.
+    let header_rule_y = panel_y + header_h;
+    let footer_y = (panel_y + panel_h - footer_h).max(header_rule_y);
+    canvas.fill_rect(
+        panel_x + outer_t,
+        header_rule_y,
+        (panel_w - 2.0 * outer_t).max(1.0),
+        (1.4 * msc.clamp(0.7, 1.2)).max(1.0),
+        COL_BRASS_OUTER,
+    );
+    canvas.fill_rect(
+        panel_x + outer_t,
+        footer_y,
+        (panel_w - 2.0 * outer_t).max(1.0),
+        (1.0 * msc.clamp(0.7, 1.2)).max(0.8),
+        COL_BRASS_SHADOW,
+    );
+
+    // 3. Header title `"MAPA LOST HEAVEN"` in `font_title`.
+    if panel_w >= 48.0 && panel_h >= 36.0 {
+        let t_font = title_font(assets);
+        let title_h = (20.0 * msc).clamp(10.0, 28.0);
+        let title_scale = if canvas.width >= 960 && canvas.height >= 540 {
+            2
+        } else {
+            1
+        };
+        let title = "MAPA LOST HEAVEN";
+        let tw = measure_hud_text(title, t_font, title_h, title_scale);
+        let tx = panel_x + (panel_w - tw) * 0.5;
+        let glyph_h = if t_font.is_some() {
+            title_h
+        } else {
+            (7 * title_scale) as f32
+        };
+        let ty = panel_y + (header_h - glyph_h) * 0.5;
+        canvas.draw_hud_text(
+            tx,
+            ty,
+            title,
+            t_font,
+            title_h,
+            title_scale,
+            COL_IVORY_BRIGHT,
+            true,
+        );
+    }
+
+    // 4. Centered Lost Heaven city map (`maps/0mapar.bmp`) inside the map frame.
+    let map_pad = (10.0 * msc).max(2.0);
+    let avail_x = panel_x + map_pad;
+    let avail_y = header_rule_y + map_pad;
+    let avail_w = (panel_w - 2.0 * map_pad).max(1.0);
+    let avail_h = (footer_y - header_rule_y - 2.0 * map_pad).max(1.0);
+
+    let (draw_x, draw_y, draw_w, draw_h) =
+        if let Some(city_map) = assets.and_then(|a| a.city_map.as_ref()) {
+            let tex_aspect = (city_map.width.max(1) as f32) / (city_map.height.max(1) as f32);
+            let box_aspect = avail_w / avail_h.max(1.0);
+            let (dw, dh) = if box_aspect > tex_aspect {
+                ((avail_h * tex_aspect).min(avail_w), avail_h)
+            } else {
+                (avail_w, (avail_w / tex_aspect).min(avail_h))
+            };
+            let dx = avail_x + (avail_w - dw) * 0.5;
+            let dy = avail_y + (avail_h - dh) * 0.5;
+            blit_texture_region(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                city_map,
+                [0, 0, city_map.width, city_map.height],
+                [
+                    dx.round() as i32,
+                    dy.round() as i32,
+                    dw.round().max(1.0) as i32,
+                    dh.round().max(1.0) as i32,
+                ],
+                false,
+                0.98,
+            );
+            (dx, dy, dw, dh)
+        } else {
+            let side = avail_w.min(avail_h).max(1.0);
+            let dx = avail_x + (avail_w - side) * 0.5;
+            let dy = avail_y + (avail_h - side) * 0.5;
+            canvas.fill_rect(dx, dy, side, side, [20, 26, 22, 240]);
+            if side >= 32.0 {
+                for step in 1..4 {
+                    let frac = step as f32 * 0.25;
+                    canvas.fill_rect(dx + side * frac, dy, 1.0, side, COL_RADAR_CROSSHAIR);
+                    canvas.fill_rect(dx, dy + side * frac, side, 1.0, COL_RADAR_CROSSHAIR);
+                }
+            }
+            (dx, dy, side, side)
+        };
+
+    if draw_w >= 4.0 && draw_h >= 4.0 {
+        canvas.stroke_rect(draw_x, draw_y, draw_w, draw_h, 1.0, COL_BRASS_OUTER);
+    }
+
+    // 5. Map markers mapped via `(0.5 + x / 4400.0, 0.5 - z / 4400.0)`.
+    let map_point = |wx: f32, wz: f32| -> (f32, f32) {
+        let u = (0.5 + sanitize_finite(wx) / 4400.0).clamp(0.02, 0.98);
+        let v = (0.5 - sanitize_finite(wz) / 4400.0).clamp(0.02, 0.98);
+        (draw_x + u * draw_w, draw_y + v * draw_h)
+    };
+    let clip_cx = draw_x + draw_w * 0.5;
+    let clip_cy = draw_y + draw_h * 0.5;
+    let clip_r = (draw_w.hypot(draw_h) * 0.5).max(1.0);
+
+    let obj_half = (6.0 * msc).max(1.5);
+    let pursuer_r = (5.0 * msc).max(1.3);
+    for blip in &telemetry.traffic_blips {
+        match blip.kind {
+            RadarBlipKind::Objective => {
+                let (bx, by) = map_point(blip.world_xz[0], blip.world_xz[1]);
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    obj_half + (1.5 * msc).max(0.7),
+                    COL_RADAR_OBJECTIVE_BORDER,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    obj_half,
+                    COL_RADAR_OBJECTIVE_GOLD,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    (obj_half * 0.35).max(0.6),
+                    COL_IVORY_BRIGHT,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+            }
+            RadarBlipKind::Pursuer => {
+                let (bx, by) = map_point(blip.world_xz[0], blip.world_xz[1]);
+                canvas.fill_circle_aa(
+                    bx,
+                    by,
+                    pursuer_r + (2.0 * msc).max(0.8),
+                    COL_RADAR_PURSUER_RING,
+                );
+                canvas.fill_circle_aa(bx, by, pursuer_r, COL_RADAR_PURSUER_CRIMSON);
+            }
+            _ => {}
+        }
+    }
+
+    // Tommy's position chevron rotated by player yaw (`0` = North / up).
+    let (px, py) = map_point(telemetry.player_pos[0], telemetry.player_pos[2]);
+    let yaw = sanitize_finite(telemetry.player_yaw_rad);
+    let (sy, cy) = yaw.sin_cos();
+    let fwd = [sy, -cy];
+    let right = [cy, sy];
+    let tip = [px + fwd[0] * 8.0 * msc, py + fwd[1] * 8.0 * msc];
+    let left_wing = [
+        px - fwd[0] * 5.5 * msc - right[0] * 5.8 * msc,
+        py - fwd[1] * 5.5 * msc - right[1] * 5.8 * msc,
+    ];
+    let right_wing = [
+        px - fwd[0] * 5.5 * msc + right[0] * 5.8 * msc,
+        py - fwd[1] * 5.5 * msc + right[1] * 5.8 * msc,
+    ];
+    let notch = [px - fwd[0] * 2.0 * msc, py - fwd[1] * 2.0 * msc];
+    let shadow_w = (2.4 * msc).max(0.9);
+    let chev_w = (1.5 * msc).max(0.6);
+    canvas.draw_tapered_segment_aa(tip, left_wing, shadow_w, shadow_w, COL_SHADOW, None);
+    canvas.draw_tapered_segment_aa(tip, right_wing, shadow_w, shadow_w, COL_SHADOW, None);
+    canvas.draw_tapered_segment_aa(tip, left_wing, chev_w, chev_w, COL_IVORY_BRIGHT, None);
+    canvas.draw_tapered_segment_aa(tip, right_wing, chev_w, chev_w, COL_IVORY_BRIGHT, None);
+    canvas.draw_tapered_segment_aa(
+        left_wing,
+        notch,
+        chev_w * 0.85,
+        chev_w * 0.85,
+        COL_IVORY,
+        None,
+    );
+    canvas.draw_tapered_segment_aa(
+        right_wing,
+        notch,
+        chev_w * 0.85,
+        chev_w * 0.85,
+        COL_IVORY,
+        None,
+    );
+
+    // 6. Centered footer hint `"TAB / M: ZAVŘÍT MAPU"`.
+    if panel_w >= 48.0 && panel_h >= 36.0 {
+        let h_font = hud_font(assets);
+        let footer_h_px = (12.5 * msc).clamp(8.5, 15.0);
+        let footer = if h_font.is_some() {
+            "TAB / M: ZAVŘÍT MAPU"
+        } else {
+            "TAB / M: ZAVRIT MAPU"
+        };
+        let fw = measure_hud_text(footer, h_font, footer_h_px, 1);
+        let fx = panel_x + (panel_w - fw) * 0.5;
+        let glyph_h = if h_font.is_some() { footer_h_px } else { 7.0 };
+        let fy = footer_y + (footer_h - glyph_h) * 0.5;
+        canvas.draw_hud_text(
+            fx,
+            fy,
+            footer,
+            h_font,
+            footer_h_px,
+            1,
+            COL_CREAM_MUTED,
+            true,
+        );
+    }
 }
 
 // ============================================================================
@@ -5724,6 +6289,7 @@ mod tests {
             objective_distance_m: None,
             pause_menu: None,
             scene_selector: None,
+            full_map_open: false,
         }
     }
 
@@ -7052,6 +7618,179 @@ mod tests {
         for (w, h) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360), (1280, 720)] {
             let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
             composite_hud_rgba8_with_assets(&mut rgba, w, h, &hud, Some(&assets));
+        }
+    }
+
+    #[test]
+    fn composite_hud_with_assets_renders_1int_health_weapon_plates_and_1numbers_digits() {
+        let (w, h) = (1280u32, 720u32);
+        let mut assets = synthetic_hud_assets();
+        // Realistic 256x256 `1int.tga`: distinct warm bronze in ammo plate [0,1,252,23]
+        // and distinct olive-gold in Tommy's health plate [0,73,204,23].
+        let mut int_rgba = vec![0u8; 256 * 256 * 4];
+        for y in 1..24 {
+            for x in 0..252 {
+                let idx = (y * 256 + x) * 4;
+                int_rgba[idx..idx + 4].copy_from_slice(&[192, 138, 62, 255]);
+            }
+        }
+        for y in 73..96 {
+            for x in 0..204 {
+                let idx = (y * 256 + x) * 4;
+                int_rgba[idx..idx + 4].copy_from_slice(&[132, 168, 86, 255]);
+            }
+        }
+        assets.int_hud = Some(lhr_assets::Texture {
+            width: 256,
+            height: 256,
+            rgba: int_rgba,
+        });
+        // Realistic 128x16 `1numbers.tga` (ITC_ALPHA bright ivory digits).
+        let mut num_rgba = vec![0u8; 128 * 16 * 4];
+        for y in 2..14 {
+            for d in 0..10 {
+                for dx in 2..9 {
+                    let x = d * 11 + dx;
+                    let idx = (y * 128 + x) * 4;
+                    num_rgba[idx..idx + 4].copy_from_slice(&[250, 242, 210, 255]);
+                }
+            }
+        }
+        assets.numbers = Some(lhr_assets::Texture {
+            width: 128,
+            height: 16,
+            rgba: num_rgba,
+        });
+
+        let mut hud = sample_telemetry(false);
+        hud.health = 100;
+        hud.weapon_label = Some("COLT 1911".to_string());
+        hud.weapon_ammo = Some((7, 21));
+        hud.weapon_holstered = false;
+
+        let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_assets = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_fallback, w, h, &hud);
+        composite_hud_rgba8_with_assets(&mut rgba_assets, w, h, &hud, Some(&assets));
+
+        assert_ne!(rgba_fallback, rgba_assets);
+
+        // Bottom-left region must contain pixels from `1int.tga` health plate, red health fill,
+        // `1numbers.tga` ivory digits, and `1int.tga` ammo/weapon plate above it.
+        let mut red_bar_pixels = 0usize;
+        let mut ivory_digit_pixels = 0usize;
+        let mut ammo_plate_pixels = 0usize;
+        for py in (h - 120)..(h - 12) {
+            for px in 16..240 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let [r, g, b, a] = [
+                    rgba_assets[idx],
+                    rgba_assets[idx + 1],
+                    rgba_assets[idx + 2],
+                    rgba_assets[idx + 3],
+                ];
+                if a > 200 && r >= 200 && g <= 70 && b <= 70 {
+                    red_bar_pixels += 1;
+                }
+                if a > 200 && r >= 235 && g >= 225 && b >= 190 {
+                    ivory_digit_pixels += 1;
+                }
+                if py < h - 60 && a > 200 && r >= 165 && g >= 115 && b <= 90 {
+                    ammo_plate_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            red_bar_pixels >= 120,
+            "expected red health fill bar inside 1int.tga plate, got {red_bar_pixels}"
+        );
+        assert!(
+            ivory_digit_pixels >= 80,
+            "expected bright 1numbers.tga digit pixels, got {ivory_digit_pixels}"
+        );
+        assert!(
+            ammo_plate_pixels >= 300,
+            "expected 1int.tga ammo/weapon plate pixels above health plate, got {ammo_plate_pixels}"
+        );
+    }
+
+    #[test]
+    fn full_screen_city_map_overlay_renders_at_hd_and_handles_tiny_viewports_without_panic() {
+        let assets = synthetic_hud_assets();
+        let mut hud = sample_telemetry(true);
+        hud.full_map_open = true;
+        hud.player_pos = [0.0, 0.0, 0.0];
+        hud.player_yaw_rad = 0.0;
+        hud.traffic_blips = vec![
+            RadarBlip {
+                world_xz: [880.0, 880.0],
+                kind: RadarBlipKind::Objective,
+            },
+            RadarBlip {
+                world_xz: [-880.0, -880.0],
+                kind: RadarBlipKind::Pursuer,
+            },
+        ];
+
+        // 1. Standard 1280x720 rendering with `0mapar.bmp` + Objective + Pursuer markers.
+        let (w, h) = (1280u32, 720u32);
+        let mut rgba_closed = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_open = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut closed = hud.clone();
+        closed.full_map_open = false;
+
+        composite_hud_rgba8_with_assets(&mut rgba_closed, w, h, &closed, Some(&assets));
+        composite_hud_rgba8_with_assets(&mut rgba_open, w, h, &hud, Some(&assets));
+        assert_ne!(rgba_closed, rgba_open);
+
+        // Center of viewport should show warm `0mapar.bmp` map pixels + markers.
+        let center_alpha = count_nonzero_alpha(
+            &rgba_open,
+            w,
+            w / 2 - 120,
+            h / 2 - 120,
+            w / 2 + 120,
+            h / 2 + 120,
+        );
+        assert!(
+            center_alpha >= 50_000,
+            "full-screen city map should cover viewport center, got {center_alpha}"
+        );
+
+        let mut gold_obj_pixels = 0usize;
+        let mut crimson_pursuer_pixels = 0usize;
+        for py in (h / 6)..(h * 5 / 6) {
+            for px in (w / 6)..(w * 5 / 6) {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let [r, g, b, a] = [
+                    rgba_open[idx],
+                    rgba_open[idx + 1],
+                    rgba_open[idx + 2],
+                    rgba_open[idx + 3],
+                ];
+                if a > 200 && r >= 235 && g >= 195 && b <= 95 {
+                    gold_obj_pixels += 1;
+                }
+                if a > 200 && r >= 215 && g <= 60 && b <= 60 {
+                    crimson_pursuer_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            gold_obj_pixels >= 20,
+            "expected gold Objective diamond on full city map, got {gold_obj_pixels}"
+        );
+        assert!(
+            crimson_pursuer_pixels >= 20,
+            "expected crimson Pursuer dot on full city map, got {crimson_pursuer_pixels}"
+        );
+
+        // 2. Tiny & standard viewports must never panic (with and without assets).
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360), (1280, 720)] {
+            let mut rgba_a = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            let mut rgba_b = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut rgba_a, vw, vh, &hud, Some(&assets));
+            composite_hud_rgba8_with_assets(&mut rgba_b, vw, vh, &hud, None);
         }
     }
 }

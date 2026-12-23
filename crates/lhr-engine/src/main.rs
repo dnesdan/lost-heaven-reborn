@@ -3018,6 +3018,86 @@ fn cycle_freeride_preset(index: &mut usize) -> (&'static str, &'static str) {
     FREERIDE_PRESETS[*index]
 }
 
+const MENU_MUSIC_SAMPLE_RATE: u32 =
+    lhr_engine::session_vehicle_audio_bridge::mafia_music::MUSIC_SAMPLE_RATE;
+const MENU_MUSIC_TARGET_QUEUED_FRAMES: usize = (MENU_MUSIC_SAMPLE_RATE as usize) / 4;
+const MENU_MUSIC_CHUNK_FRAMES: usize = 2048;
+
+/// Lightweight CPAL music player for the Czech Main Menu (`01 - Main Theme.ogg`).
+/// Opens audio output only while the interactive Czech Main Menu is active and
+/// cleanly drops it before launching any live mission so gameplay owns the
+/// audio device exclusively.
+struct MenuMusicPlayer {
+    bridge: lhr_engine::session_vehicle_audio_bridge::GameplayAudioBridge,
+    output: Option<lhr_engine::runtime_audio::DeviceAudioOutput>,
+    pcm_buf: Vec<f32>,
+}
+
+impl MenuMusicPlayer {
+    fn load_for_root(root: &std::path::Path) -> Option<Self> {
+        let installation = lhr_assets::Installation::open(root).ok()?;
+        let mut bridge = lhr_engine::session_vehicle_audio_bridge::GameplayAudioBridge::default();
+        match bridge.load_and_play_mission_music(&installation, "00menu", None, 0.35, 90.0) {
+            Ok(true) => Some(Self {
+                bridge,
+                output: None,
+                pcm_buf: vec![0.0; MENU_MUSIC_CHUNK_FRAMES * 2],
+            }),
+            Ok(false) => None,
+            Err(error) => {
+                eprintln!("Note: Czech Main Menu music skipped: {error}");
+                None
+            }
+        }
+    }
+
+    fn start_output(&mut self) {
+        if self.output.is_some() {
+            return;
+        }
+        match lhr_engine::runtime_audio::DeviceAudioOutput::open_default(MENU_MUSIC_SAMPLE_RATE) {
+            Ok(output) => {
+                self.output = Some(output);
+                self.pump();
+            }
+            Err(error) => {
+                eprintln!("Note: Czech Main Menu audio output unavailable: {error}");
+            }
+        }
+    }
+
+    fn stop_output(&mut self) {
+        if let Some(mut output) = self.output.take() {
+            let _ = output.clear_queue();
+            drop(output);
+        }
+    }
+
+    fn pump(&mut self) {
+        let Some(output) = self.output.as_mut() else {
+            return;
+        };
+        let mut queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+        for _ in 0..4 {
+            if queued >= MENU_MUSIC_TARGET_QUEUED_FRAMES {
+                break;
+            }
+            self.pcm_buf.fill(0.0);
+            let mixed = self.bridge.mix_music_into(&mut self.pcm_buf);
+            if mixed == 0 {
+                break;
+            }
+            if let Err(error) = output.push(&self.pcm_buf) {
+                eprintln!("Note: Czech Main Menu audio output stopped: {error}");
+                let _ = output.clear_queue();
+                self.output = None;
+                break;
+            }
+            queued = queued.saturating_add(mixed);
+        }
+    }
+}
+
 /// Single-`EventLoop` host shell that seamlessly switches the active window
 /// between the Czech Main Menu (`App`) and full live playable gameplay
 /// (`LiveGameplaySessionController`) without process restarts or nested loops.
@@ -3026,6 +3106,7 @@ struct MainShellApp {
     state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
     menu_freeride_rect: Option<[f32; 4]>,
     hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
+    menu_music: Option<MenuMusicPlayer>,
     menu_pointer_physical: Option<[f32; 2]>,
     menu_freeride_hovered: bool,
     scene_selector_open: bool,
@@ -3040,11 +3121,25 @@ impl MainShellApp {
         menu_freeride_rect: Option<[f32; 4]>,
         hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     ) -> Self {
+        let menu_music = if app.mode == AppMode::Menu
+            && !app.options.headless
+            && app.options.frames == 0
+            && app.lab.is_none()
+            && app.ui.is_some()
+        {
+            app.options
+                .root
+                .as_deref()
+                .and_then(MenuMusicPlayer::load_for_root)
+        } else {
+            None
+        };
         Self {
             app,
             state: MenuGameplayStateMachine::default(),
             menu_freeride_rect,
             hud_assets,
+            menu_music,
             menu_pointer_physical: None,
             menu_freeride_hovered: false,
             scene_selector_open: false,
@@ -3198,6 +3293,9 @@ impl MainShellApp {
         };
 
         let launch_mission_label = launch.mission_name().to_string();
+        if let Some(music) = self.menu_music.as_mut() {
+            music.stop_output();
+        }
         println!("Czech Main Menu -> launching live playable '{launch_mission_label}'...");
         let launch_result = self.state.launch(launch.clone(), |_| {
             live_gameplay_host::LiveGameplaySessionController::start_on_swapchain(
@@ -3232,9 +3330,14 @@ impl MainShellApp {
                         event_loop,
                         &format!("{error}; menu swapchain recovery failed: {reconfig_err}"),
                     );
-                } else if let Some(window) = self.app.window.as_ref() {
-                    window.set_title(MENU_WINDOW_TITLE);
-                    window.request_redraw();
+                } else {
+                    if let Some(music) = self.menu_music.as_mut() {
+                        music.start_output();
+                    }
+                    if let Some(window) = self.app.window.as_ref() {
+                        window.set_title(MENU_WINDOW_TITLE);
+                        window.request_redraw();
+                    }
                 }
             }
         }
@@ -3306,6 +3409,9 @@ impl MainShellApp {
             return;
         }
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        if let Some(music) = self.menu_music.as_mut() {
+            music.start_output();
+        }
         if let Some(window) = self.app.window.as_ref() {
             window.set_title(MENU_WINDOW_TITLE);
             window.request_redraw();
@@ -3313,6 +3419,9 @@ impl MainShellApp {
     }
 
     fn teardown_live_gameplay_for_exit(&mut self) {
+        if let Some(music) = self.menu_music.as_mut() {
+            music.stop_output();
+        }
         if let Err(error) = self
             .state
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
@@ -3327,6 +3436,11 @@ impl MainShellApp {
 impl ApplicationHandler for MainShellApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.app.resumed(event_loop);
+        if self.interactive_menu_active() {
+            if let Some(music) = self.menu_music.as_mut() {
+                music.start_output();
+            }
+        }
     }
 
     fn window_event(
@@ -3645,6 +3759,11 @@ impl ApplicationHandler for MainShellApp {
                     .set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next_frame_at));
             }
             return;
+        }
+        if self.interactive_menu_active() {
+            if let Some(music) = self.menu_music.as_mut() {
+                music.pump();
+            }
         }
         self.app.about_to_wait(event_loop);
     }
@@ -4546,7 +4665,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (18 scén), 4/N = Režim Volné jízdy, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (18 scén), 4/N = Režim Volné jízdy, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
