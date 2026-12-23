@@ -81,6 +81,10 @@ const CAMERA_PITCH_MAX: f32 = 0.85;
 
 /// Lost Heaven city speed limit (km/h) above which `PoliceAlertKind::Speeding` triggers.
 const POLICE_SPEED_LIMIT_KMH: f32 = 50.0;
+/// Authentic Mafia 1 city speed limiter cap (`60 km/h` / `~40 mph` = `16.6667 m/s`).
+const SPEED_LIMITER_MAX_MPS: f32 = 60.0 / 3.6;
+/// Smooth deceleration rate (m/s^2) when speed limiter engages above the cap.
+const SPEED_LIMITER_DECEL_MPS2: f32 = 12.0;
 /// Police alert progress decay rate per second when below speed limit and not firing.
 const POLICE_DECAY_PER_SEC: f32 = 0.25;
 /// Police speeding alert build-up rate per second while exceeding [`POLICE_SPEED_LIMIT_KMH`].
@@ -188,6 +192,8 @@ pub struct GameplayInputState {
     pub enter_exit_car_pressed: bool,
     pub camera_cycle_pressed: bool,
     pub toggle_headlights: bool,
+    /// Toggle authentic Mafia 1 `60 km/h` (`F5`) city speed limiter.
+    pub toggle_speed_limiter: bool,
     /// `Some(1)` for Colt 1911, `Some(2)` for Thompson 1928.
     pub select_weapon_slot: Option<u8>,
     pub toggle_holster: bool,
@@ -211,6 +217,7 @@ pub struct GameplaySessionState {
     pub car_steer_rad: f32,
     pub car_gear: i32,
     pub car_rpm: f32,
+    pub speed_limiter_enabled: bool,
     pub player_idle_anim_set: Option<AnimationSetKey>,
     pub player_walk_anim_set: Option<AnimationSetKey>,
     /// `0` = none, `1` = idle, `2` = walk.
@@ -263,6 +270,7 @@ pub struct GameTickReport {
     pub in_car: bool,
     pub car_speed_kmh: f32,
     pub car_gear: i32,
+    pub speed_limiter_enabled: bool,
     pub camera_pos: [f32; 3],
     pub camera_target: [f32; 3],
     pub streamed_blocks_activated: usize,
@@ -637,6 +645,7 @@ impl MissionLoadSession {
             in_car,
             car_speed_kmh,
             car_gear: self.gameplay_tick.car_gear,
+            speed_limiter_enabled: self.gameplay_tick.speed_limiter_enabled,
             camera_pos: core.camera_pos,
             camera_target: core.camera_target,
             streamed_blocks_activated: stream_report.blocks_activated,
@@ -708,6 +717,11 @@ impl MissionLoadSession {
         if input.enter_exit_car_pressed {
             car_transitioned =
                 self.handle_enter_exit_car(player_actor, player_frame, primary_sector)?;
+        }
+
+        // Handle authentic Mafia 1 speed limiter toggle (`F5`).
+        if input.toggle_speed_limiter {
+            self.gameplay_tick.speed_limiter_enabled = !self.gameplay_tick.speed_limiter_enabled;
         }
 
         // Handle camera mode cycling and free-look orbit deltas before movement
@@ -1554,7 +1568,17 @@ impl MissionLoadSession {
             steer_input,
             dt_sec,
         );
-        let speed = flush_pc24(drive.speed_mps);
+        let mut speed = flush_pc24(drive.speed_mps);
+        if self.gameplay_tick.speed_limiter_enabled && speed > SPEED_LIMITER_MAX_MPS {
+            let prev_speed = self.gameplay_tick.car_speed_mps;
+            speed = if prev_speed <= SPEED_LIMITER_MAX_MPS + 1e-3 {
+                SPEED_LIMITER_MAX_MPS
+            } else {
+                (prev_speed - SPEED_LIMITER_DECEL_MPS2 * dt_sec).max(SPEED_LIMITER_MAX_MPS)
+            };
+            speed = flush_pc24(speed);
+            self.gameplay_tick.vehicle_drive.speed_mps = speed;
+        }
         let steer = flush_pc24(drive.front_steer_rad);
         self.gameplay_tick.car_steer_rad = steer;
 
@@ -2896,6 +2920,126 @@ mod tests {
         // Teardown leaves zero leaks.
         session.release_gameplay_tick_host().unwrap();
         assert!(!session.arena.graph.frame_is_on(headlight).unwrap());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn speed_limiter_toggle_caps_forward_speed_at_60_kmh() {
+        let fixture = TestFixture::new("speed-limiter");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, _car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Board car and enable the F5 speed limiter.
+        let r_board = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    toggle_speed_limiter: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_board.in_car);
+        assert!(r_board.speed_limiter_enabled);
+        assert!(session.gameplay_tick_state().speed_limiter_enabled);
+
+        // Hold full throttle long enough to easily exceed 60 km/h without the limiter.
+        let mut max_limited_kmh = 0.0_f32;
+        for _ in 0..200 {
+            let report = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(report.speed_limiter_enabled);
+            max_limited_kmh = max_limited_kmh.max(report.car_speed_kmh);
+        }
+        assert!(
+            (59.5..=60.05).contains(&max_limited_kmh),
+            "expected speed limiter to cap forward speed at ~60 km/h, got {max_limited_kmh}"
+        );
+
+        // Toggle speed limiter OFF and verify the car accelerates past 60 km/h.
+        let r_off = session
+            .tick_gameplay(
+                50,
+                &GameplayInputState {
+                    forward: 1.0,
+                    toggle_speed_limiter: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!r_off.speed_limiter_enabled);
+        assert!(!session.gameplay_tick_state().speed_limiter_enabled);
+
+        let mut unlimited_kmh = r_off.car_speed_kmh;
+        for _ in 0..80 {
+            let report = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            unlimited_kmh = unlimited_kmh.max(report.car_speed_kmh);
+        }
+        assert!(
+            unlimited_kmh > 65.0,
+            "expected car to exceed 65 km/h with speed limiter off, got {unlimited_kmh}"
+        );
+
+        // Re-enable speed limiter while exceeding 60 km/h -> smoothly decelerates back to 60 km/h.
+        let r_reengage = session
+            .tick_gameplay(
+                50,
+                &GameplayInputState {
+                    forward: 1.0,
+                    toggle_speed_limiter: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_reengage.speed_limiter_enabled);
+        assert!(
+            r_reengage.car_speed_kmh < unlimited_kmh,
+            "expected smooth deceleration on re-engage: before={unlimited_kmh} after={}",
+            r_reengage.car_speed_kmh
+        );
+        let mut final_kmh = r_reengage.car_speed_kmh;
+        for _ in 0..40 {
+            let report = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            final_kmh = report.car_speed_kmh;
+        }
+        assert!(
+            (final_kmh - 60.0).abs() <= 0.1,
+            "expected smooth settle at 60 km/h, got {final_kmh}"
+        );
+
+        session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

@@ -23,11 +23,24 @@ remaining across all four tracked binaries.
     **Pause Menu** (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*)
     with **zero resource leaks** across all 44 mission-owned counters on
     teardown.
+  - **Authentic Mafia 1 (2002) HUD, Czech font & audio:** renders the real
+    Lost Heaven city street map (`maps/0mapar.bmp`) rotating inside the
+    circular radar, real day/night speedometer dials (`maps/2int.tga` /
+    `maps/2intnoc.tga`), real Czech bitmap fonts (`tables/font0..2.gmf` +
+    `tables/lang_cz.def`) with full Czech diacritics and movie-style drop-shadow
+    subtitles, parchment `papir3.tga` Pause Menu / Scene Selector, authentic
+    **`F5` 60 km/h city speed limiter**, and **real Mafia 1 `.ogg` soundtrack
+    music** (`01 - Main Theme.ogg`, `11 - Night Psycho.ogg`,
+    `19 - Carchase 1.ogg`, `14 - Success.ogg`, `city_music_01..15.ogg`) plus
+    real `.wav` SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`) live via CPAL
+    and exportable to WAV (`--gameplay-audio-out`) for gameplay videos.
   - **Playable First Mission (`MISE01` — *Nabídka, která se neodmítá*):**
-    end-to-end progression (`BoardTaxi` -> `EscapeMorello` pursuit with hostile
+    end-to-end progression (`BoardTaxi` -> `EscapeMorello` with visible 3D
+    Morello gangster chase car + Paulie & Sam boarding Tommy's taxi + hostile
     crimson radar blip -> `ReachSalieriBar` gold radar beacon & distance meter
     -> `MissionComplete` *MISE SPLNĚNA* banner and Don Salieri Czech subtitles),
-    reproducible headlessly via `--gameplay-script mise01-playthrough`.
+    zero T-pose characters (`anims/breath01a.5ds` idle animation on all mission
+    humans), reproducible headlessly via `--gameplay-script mise01-playthrough`.
   - **Video playback (`PlayLogo` / `IShow`):** decodes `.avi` (pure-Rust
     uncompressed RIFF/AVI) and `.bik`/`.mp4` (via `ffmpeg`) with authentic
     `PlayLogo` (`0x55d460`) letterbox/multi-monitor framing and `Esc`/`Space`
@@ -115,7 +128,8 @@ obtained original PC installation as the asset root.
 
 **Controls (live gameplay):**
 - **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
-  `E` enter/exit nearby car, `H` horn, `L` toggle headlights.
+  `E` enter/exit nearby car, `H` horn, `L` toggle headlights, `F5` toggle
+  60 km/h city speed limiter.
 - **Weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q` holster/draw,
   `F` fire (on foot).
 - **Camera & capture:** arrow keys orbit camera, `C` cycle chase/far/hood view,

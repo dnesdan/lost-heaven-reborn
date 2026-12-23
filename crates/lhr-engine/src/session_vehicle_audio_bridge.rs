@@ -25,12 +25,23 @@ use std::f32::consts::{PI, TAU};
 use crate::car_actor::CarActorState;
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
 use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
+use crate::mise01_mission::Mise01Phase;
 use crate::mission_load_session::MissionLoadSession;
 use crate::model_loading::ModelArena;
 use crate::native_transform::SQuat;
 use crate::runtime_audio::{PlaybackQuery, RuntimeAudio, SoundId, SoundKind};
 use crate::script_scheduler::ActorReferenceId;
 use crate::vehicle_owner::VehicleOwnerState;
+
+#[path = "mafia_music.rs"]
+pub mod mafia_music;
+
+/// Default Mafia 1 gunshot WAV asset path (`Sounds/colt_l.wav`).
+pub const SFX_GUNSHOT_PATH: &str = "sounds/colt_l.wav";
+/// Default Mafia 1 car door WAV asset path (`Sounds/t-door.wav`).
+pub const SFX_CAR_DOOR_PATH: &str = "sounds/t-door.wav";
+/// Default Mafia 1 police siren WAV asset path (`Sounds/sirene1.wav`).
+pub const SFX_SIREN_PATH: &str = "sounds/sirene1.wav";
 
 /// Maximum forward gear count supported by `C_Vehicle::gear_ratios[11]` (`1..=10`).
 pub const MAX_FORWARD_GEARS: usize = 10;
@@ -1414,6 +1425,9 @@ pub enum GameplayAudioSlot {
     Horn,
     GearShift,
     Footstep,
+    Gunshot,
+    CarDoor,
+    Siren,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1494,6 +1508,12 @@ pub struct AudioCueSnapshot {
     pub footstep_phase: f32,
     pub footstep_pitch: f32,
     pub footstep_gain: f32,
+    pub gunshot_triggered: bool,
+    pub gunshot_gain: f32,
+    pub car_door_triggered: bool,
+    pub car_door_gain: f32,
+    pub siren_active: bool,
+    pub siren_gain: f32,
 }
 
 /// Observable result of [`sync_gameplay_audio`].
@@ -1509,6 +1529,9 @@ pub struct AudioSyncReport {
     pub horn_synced: bool,
     pub gear_shift_synced: bool,
     pub footstep_synced: bool,
+    pub gunshot_synced: bool,
+    pub car_door_synced: bool,
+    pub siren_synced: bool,
 }
 
 /// Persistent gameplay audio state and leak-tracked `RuntimeAudio` slot
@@ -1541,6 +1564,16 @@ pub struct GameplayAudioBridge {
     horn_slot: Option<BoundSoundSlot>,
     gear_shift_slot: Option<BoundSoundSlot>,
     footstep_slot: Option<BoundSoundSlot>,
+    gunshot_slot: Option<BoundSoundSlot>,
+    car_door_slot: Option<BoundSoundSlot>,
+    siren_slot: Option<BoundSoundSlot>,
+    pending_gunshot: bool,
+    pending_car_door: bool,
+    siren_active: bool,
+    music_pcm: Vec<f32>,
+    music_cursor: usize,
+    music_gain: f32,
+    music_track: Option<String>,
     owned_sounds: Vec<SoundId>,
 }
 
@@ -1565,6 +1598,16 @@ impl Default for GameplayAudioBridge {
             horn_slot: None,
             gear_shift_slot: None,
             footstep_slot: None,
+            gunshot_slot: None,
+            car_door_slot: None,
+            siren_slot: None,
+            pending_gunshot: false,
+            pending_car_door: false,
+            siren_active: false,
+            music_pcm: Vec::new(),
+            music_cursor: 0,
+            music_gain: 0.0,
+            music_track: None,
             owned_sounds: Vec::new(),
         }
     }
@@ -1594,6 +1637,9 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Horn => self.horn_slot.as_ref(),
             GameplayAudioSlot::GearShift => self.gear_shift_slot.as_ref(),
             GameplayAudioSlot::Footstep => self.footstep_slot.as_ref(),
+            GameplayAudioSlot::Gunshot => self.gunshot_slot.as_ref(),
+            GameplayAudioSlot::CarDoor => self.car_door_slot.as_ref(),
+            GameplayAudioSlot::Siren => self.siren_slot.as_ref(),
         }
     }
 
@@ -1604,7 +1650,161 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Horn => &mut self.horn_slot,
             GameplayAudioSlot::GearShift => &mut self.gear_shift_slot,
             GameplayAudioSlot::Footstep => &mut self.footstep_slot,
+            GameplayAudioSlot::Gunshot => &mut self.gunshot_slot,
+            GameplayAudioSlot::CarDoor => &mut self.car_door_slot,
+            GameplayAudioSlot::Siren => &mut self.siren_slot,
         }
+    }
+
+    /// Replace the looping background music buffer (interleaved stereo `f32` at
+    /// 44,100 Hz) and set its mix gain (`0.0..=1.0`).
+    pub fn set_music_pcm(&mut self, mut stereo_f32: Vec<f32>, gain: f32) {
+        if !stereo_f32.len().is_multiple_of(2) {
+            stereo_f32.pop();
+        }
+        self.music_pcm = stereo_f32;
+        self.music_cursor = 0;
+        self.music_gain = clamp01(gain);
+        self.music_track = None;
+    }
+
+    /// Stop and clear any loaded looping background music PCM.
+    pub fn clear_music(&mut self) {
+        self.music_pcm.clear();
+        self.music_cursor = 0;
+        self.music_gain = 0.0;
+        self.music_track = None;
+    }
+
+    /// Whether a non-empty background music track is currently active.
+    pub fn has_music(&self) -> bool {
+        self.music_pcm.len() >= 2 && self.music_gain > 0.0
+    }
+
+    /// Currently loaded mission music track path, if loaded via
+    /// [`Self::load_and_play_mission_music`].
+    pub fn music_track(&self) -> Option<&str> {
+        self.music_track.as_deref()
+    }
+
+    /// Current background music mix gain (`0.0..=1.0`).
+    pub fn music_gain(&self) -> f32 {
+        self.music_gain
+    }
+
+    /// Update the background music mix gain (`0.0..=1.0`) without resetting
+    /// the playback cursor.
+    pub fn set_music_gain(&mut self, gain: f32) {
+        self.music_gain = clamp01(gain);
+    }
+
+    /// Resolve the Mafia 1 OGG soundtrack for `mission` / `mise01_phase`,
+    /// decode it from `installation` (bounded by `max_seconds`), and start
+    /// looping playback at `gain`.
+    ///
+    /// Returns `Ok(false)` if the OGG file is absent from `installation`, or
+    /// `Ok(true)` if the track is loaded (or already active).
+    pub fn load_and_play_mission_music(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        mission: &str,
+        mise01_phase: Option<Mise01Phase>,
+        gain: f32,
+        max_seconds: f32,
+    ) -> Result<bool, String> {
+        let track = mafia_music::music_track_for_mission(mission, mise01_phase);
+        if self.music_track.as_deref() == Some(track) && self.music_pcm.len() >= 2 {
+            self.music_gain = clamp01(gain);
+            return Ok(true);
+        }
+        let normalized = track.replace('\\', "/");
+        let Some(ogg_bytes) = installation
+            .read_optional(&normalized)
+            .map_err(|error| format!("reading music track {track}: {error:?}"))?
+        else {
+            return Ok(false);
+        };
+        let pcm = mafia_music::decode_ogg_to_stereo_f32(&ogg_bytes, max_seconds)?;
+        self.set_music_pcm(pcm, gain);
+        self.music_track = Some(track.to_string());
+        Ok(true)
+    }
+
+    /// Additively mix looping background music underneath already-mixed stereo
+    /// `f32` SFX/engine PCM, wrapping smoothly at the end of the track.
+    ///
+    /// Returns the number of stereo frames mixed.
+    pub fn mix_music_into(&mut self, stereo_out: &mut [f32]) -> usize {
+        if self.music_pcm.len() < 2 || self.music_gain <= 0.0 || stereo_out.len() < 2 {
+            return 0;
+        }
+        let pcm_len = self.music_pcm.len() & !1;
+        let gain = self.music_gain;
+        let mut mixed_frames = 0usize;
+        for frame in stereo_out.as_chunks_mut::<2>().0 {
+            if self.music_cursor + 1 >= pcm_len {
+                self.music_cursor = 0;
+            }
+            let ml = self.music_pcm[self.music_cursor] * gain;
+            let mr = self.music_pcm[self.music_cursor + 1] * gain;
+            frame[0] = (frame[0] + ml).clamp(-1.0, 1.0);
+            frame[1] = (frame[1] + mr).clamp(-1.0, 1.0);
+            self.music_cursor += 2;
+            if self.music_cursor >= pcm_len {
+                self.music_cursor = 0;
+            }
+            mixed_frames += 1;
+        }
+        mixed_frames
+    }
+
+    /// Queue a one-shot gunshot SFX (`sounds/colt_l.wav`) for the next audio sync.
+    pub fn trigger_gunshot(&mut self) {
+        self.pending_gunshot = true;
+    }
+
+    /// Queue a one-shot car door SFX (`sounds/t-door.wav`) for the next audio sync.
+    pub fn trigger_car_door(&mut self) {
+        self.pending_car_door = true;
+    }
+
+    /// Enable or disable the looping police siren SFX (`sounds/sirene1.wav`).
+    pub fn set_siren(&mut self, active: bool) {
+        self.siren_active = active;
+    }
+
+    /// Whether the looping police siren SFX is currently enabled.
+    pub fn siren_active(&self) -> bool {
+        self.siren_active
+    }
+
+    /// Optionally attach the canonical Mafia 1 WAV SFX clips (`colt_l.wav`,
+    /// `t-door.wav`, `sirene1.wav`) from `installation` when present.
+    ///
+    /// Never fails if any optional clip is missing or uses an unsupported codec;
+    /// returns the number of newly attached slots.
+    pub fn attach_default_sfx_from_installation(
+        &mut self,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+    ) -> usize {
+        let mut attached = 0usize;
+        for (slot, path) in [
+            (GameplayAudioSlot::Gunshot, SFX_GUNSHOT_PATH),
+            (GameplayAudioSlot::CarDoor, SFX_CAR_DOOR_PATH),
+            (GameplayAudioSlot::Siren, SFX_SIREN_PATH),
+        ] {
+            if self.has_slot(slot) {
+                continue;
+            }
+            if matches!(
+                self.attach_owned_sound_from_installation(slot, audio, installation, path),
+                Ok(true)
+            ) {
+                attached += 1;
+            }
+        }
+        attached
     }
 
     /// Bind an existing externally-owned `RuntimeAudio` sound handle to `slot`.
@@ -1705,7 +1905,10 @@ impl GameplayAudioBridge {
 
         let looping = matches!(
             slot,
-            GameplayAudioSlot::Engine | GameplayAudioSlot::Skid | GameplayAudioSlot::Horn
+            GameplayAudioSlot::Engine
+                | GameplayAudioSlot::Skid
+                | GameplayAudioSlot::Horn
+                | GameplayAudioSlot::Siren
         );
         let config_res = audio
             .set_sound_kind(&id, SoundKind::Point)
@@ -1909,6 +2112,26 @@ impl GameplayAudioBridge {
             0.0
         };
 
+        // 6. Optional one-shot gunshot / car-door SFX and looping police siren.
+        let gunshot_triggered = std::mem::take(&mut self.pending_gunshot);
+        let gunshot_gain = if gunshot_triggered {
+            (0.95 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let car_door_triggered = std::mem::take(&mut self.pending_car_door);
+        let car_door_gain = if car_door_triggered {
+            (0.80 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let siren_active = self.siren_active;
+        let siren_gain = if siren_active {
+            (0.75 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         AudioCueSnapshot {
             engine_active,
             engine_pitch: flush_normal(self.engine_pitch),
@@ -1927,6 +2150,12 @@ impl GameplayAudioBridge {
             footstep_phase: flush_normal(footstep_phase),
             footstep_pitch: flush_normal(footstep_pitch),
             footstep_gain: flush_normal(footstep_gain),
+            gunshot_triggered,
+            gunshot_gain: flush_normal(gunshot_gain),
+            car_door_triggered,
+            car_door_gain: flush_normal(car_door_gain),
+            siren_active,
+            siren_gain: flush_normal(siren_gain),
         }
     }
 }
@@ -1935,6 +2164,12 @@ fn classify_source_name(name: &str) -> Option<GameplayAudioSlot> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("klakson") || lower.contains("horn") {
         Some(GameplayAudioSlot::Horn)
+    } else if lower.contains("siren") {
+        Some(GameplayAudioSlot::Siren)
+    } else if lower.contains("colt") || lower.contains("gunshot") {
+        Some(GameplayAudioSlot::Gunshot)
+    } else if lower.contains("t-door") || lower.contains("cardoor") {
+        Some(GameplayAudioSlot::CarDoor)
     } else if lower.contains("skid") || lower.contains("smyk") || lower.contains("brzd") {
         Some(GameplayAudioSlot::Skid)
     } else if lower.contains("gear") || lower.contains("razen") || lower.contains("shift") {
@@ -1964,7 +2199,10 @@ fn discover_existing_session_sounds(audio: &RuntimeAudio, bridge: &mut GameplayA
         && bridge.skid_slot.is_some()
         && bridge.horn_slot.is_some()
         && bridge.gear_shift_slot.is_some()
-        && bridge.footstep_slot.is_some();
+        && bridge.footstep_slot.is_some()
+        && bridge.gunshot_slot.is_some()
+        && bridge.car_door_slot.is_some()
+        && bridge.siren_slot.is_some();
     if all_bound {
         return;
     }
@@ -2224,6 +2462,31 @@ pub fn sync_gameplay_audio(
         Some(cues.footstep_pitch),
         report.player_pos,
     );
+    let gunshot_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.gunshot_slot,
+        cues.gunshot_triggered,
+        cues.gunshot_gain,
+        None,
+        report.player_pos,
+    );
+    let car_door_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.car_door_slot,
+        cues.car_door_triggered,
+        cues.car_door_gain,
+        None,
+        report.player_pos,
+    );
+    let siren_synced = sync_continuous_slot(
+        audio,
+        &mut bridge.siren_slot,
+        cues.siren_active,
+        cues.siren_gain,
+        None,
+        report.player_pos,
+        report.player_velocity,
+    );
 
     Ok(AudioSyncReport {
         cues,
@@ -2236,6 +2499,9 @@ pub fn sync_gameplay_audio(
         horn_synced,
         gear_shift_synced,
         footstep_synced,
+        gunshot_synced,
+        car_door_synced,
+        siren_synced,
     })
 }
 
@@ -2258,6 +2524,9 @@ pub fn release_gameplay_audio_bridge(
         &mut bridge.horn_slot,
         &mut bridge.gear_shift_slot,
         &mut bridge.footstep_slot,
+        &mut bridge.gunshot_slot,
+        &mut bridge.car_door_slot,
+        &mut bridge.siren_slot,
     ] {
         if let Some(bound) = slot_opt.take() {
             if !bound.owned && audio.owns(bound.handle) {
@@ -3039,5 +3308,109 @@ mod tests {
         let (dir, roll) = chassis_direction_and_roll(0.0, 0.1, 0.08, -0.10);
         assert!(dir[1] > 0.12 && dir[2] > 0.9);
         assert!((roll - (-0.10)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn music_mixing_applies_gain_wraps_around_and_clears() {
+        let mut bridge = GameplayAudioBridge::default();
+        assert!(!bridge.has_music());
+
+        // 2 stereo frames: (0.4, -0.4), (0.8, -0.2), plus an extra trailing odd sample
+        // that `set_music_pcm` must drop cleanly.
+        bridge.set_music_pcm(vec![0.4, -0.4, 0.8, -0.2, 0.99], 0.5);
+        assert!(bridge.has_music());
+        assert!((bridge.music_gain() - 0.5).abs() < 1e-6);
+
+        // Mix 3 stereo frames (wraps around after frame 2) on top of existing engine audio.
+        let mut out = vec![0.1, 0.1, -0.1, 0.0, 0.9, -0.9];
+        let mixed = bridge.mix_music_into(&mut out);
+        assert_eq!(mixed, 3);
+        assert!((out[0] - 0.3).abs() < 1e-5); // 0.1 + 0.4 * 0.5
+        assert!((out[1] - (-0.1)).abs() < 1e-5); // 0.1 + (-0.4) * 0.5
+        assert!((out[2] - 0.3).abs() < 1e-5); // -0.1 + 0.8 * 0.5
+        assert!((out[3] - (-0.1)).abs() < 1e-5); // 0.0 + (-0.2) * 0.5
+        assert!((out[4] - 1.0).abs() < 1e-5); // 0.9 + 0.4 * 0.5 -> clamped to 1.0
+        assert!((out[5] - (-1.0)).abs() < 1e-5); // -0.9 + (-0.4) * 0.5 -> clamped to -1.0
+
+        bridge.clear_music();
+        assert!(!bridge.has_music());
+        let mut silent = vec![0.0_f32; 4];
+        assert_eq!(bridge.mix_music_into(&mut silent), 0);
+        assert_eq!(silent, vec![0.0_f32; 4]);
+    }
+
+    #[test]
+    fn sfx_gunshot_car_door_and_siren_sync_and_release_cleanly() {
+        let fixture = TempAudioFixture::new("sfx-clips");
+        fixture.write("Sounds/colt_l.wav", &make_sine_wav(22_050, 320.0, 150));
+        fixture.write("Sounds/t-door.wav", &make_sine_wav(22_050, 180.0, 150));
+        fixture.write("Sounds/sirene1.wav", &make_sine_wav(22_050, 660.0, 200));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+
+        assert_eq!(
+            bridge.attach_default_sfx_from_installation(session.audio(), &installation),
+            3
+        );
+        assert!(bridge.has_slot(GameplayAudioSlot::Gunshot));
+        assert!(bridge.has_slot(GameplayAudioSlot::CarDoor));
+        assert!(bridge.has_slot(GameplayAudioSlot::Siren));
+        assert_eq!(bridge.owned_sound_count(), 3);
+
+        // Trigger gunshot + car door one-shots and enable looping siren.
+        bridge.trigger_gunshot();
+        bridge.trigger_car_door();
+        bridge.set_siren(true);
+        assert!(bridge.siren_active());
+
+        let report = sync_gameplay_audio(
+            &mut session,
+            &mut bridge,
+            &AudioCueInput {
+                dt_s: 0.05,
+                player_pos: [0.0, 0.0, 0.0],
+                camera_pos: [0.0, 1.8, -4.0],
+                camera_target: [0.0, 1.0, 0.0],
+                ..AudioCueInput::default()
+            },
+        )
+        .unwrap();
+        assert!(report.cues.gunshot_triggered);
+        assert!(report.cues.car_door_triggered);
+        assert!(report.cues.siren_active);
+        assert!(report.gunshot_synced);
+        assert!(report.car_door_synced);
+        assert!(report.siren_synced);
+
+        // Next sync consumes one-shots while siren stays active until disabled.
+        let next =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!next.cues.gunshot_triggered);
+        assert!(!next.cues.car_door_triggered);
+        assert!(next.cues.siren_active);
+
+        let mut pcm = vec![0.0_f32; 512];
+        session.audio().mix_stereo(22_050, &mut pcm).unwrap();
+        let energy: f32 = pcm.iter().map(|s| s * s).sum();
+        assert!(energy > 1e-4, "expected audible SFX PCM, got {energy}");
+
+        bridge.set_siren(false);
+        let stopped =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!stopped.cues.siren_active);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        session.discard_terminal().unwrap();
     }
 }

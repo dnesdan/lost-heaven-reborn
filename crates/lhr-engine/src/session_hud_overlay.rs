@@ -17,6 +17,9 @@ use crate::actor_world::{ActorSource, ActorVtable};
 use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey};
 use crate::game_housekeeping::StagedSubtitle;
+use crate::mafia_hud_assets::{
+    blit_rotated_map_disc, blit_texture_region, MafiaBitmapFont, MafiaHudAssets,
+};
 use crate::mission_load_session::MissionLoadSession;
 use std::f32::consts::TAU;
 use std::path::Path;
@@ -182,10 +185,10 @@ impl PauseMenuOverlay {
     /// Standard Czech 1930s Mafia pause menu with `selected_index` highlighted.
     pub fn czech_default(selected_index: usize) -> Self {
         let items = vec![
-            "POKRACOVAT".to_string(),
-            "RESTARTOVAT MISI".to_string(),
-            "HLAVNI MENU".to_string(),
-            "KONEC".to_string(),
+            "Pokračovat".to_string(),
+            "Restartovat misi".to_string(),
+            "Hlavní menu".to_string(),
+            "Konec".to_string(),
         ];
         Self {
             title: "HRA POZASTAVENA".to_string(),
@@ -258,6 +261,10 @@ pub struct LiveHudTelemetry {
     pub weapon_holstered: bool,
     /// `true` when vehicle headlights are switched on (shows `"SVETLA"` pill beside dial).
     pub headlights_on: bool,
+    /// `true` during night missions (selects illuminated `2intnoc.tga` speedometer and bright red needle).
+    pub is_night_mission: bool,
+    /// `true` when the 60 km/h city speed limiter is engaged (shows amber `"OMEZOVAČ 60"` indicator).
+    pub speed_limiter_on: bool,
     /// Optional top-center 1930s crimson/gold mission banner (e.g. `"MISE SPLNENA"`).
     pub mission_banner: Option<String>,
     /// Optional distance in meters appended neatly to the objective box (e.g. `"(142 m)"`).
@@ -293,6 +300,8 @@ impl Default for LiveHudTelemetry {
             weapon_ammo: None,
             weapon_holstered: true,
             headlights_on: false,
+            is_night_mission: false,
+            speed_limiter_on: false,
             mission_banner: None,
             objective_distance_m: None,
             pause_menu: None,
@@ -544,6 +553,8 @@ pub fn telemetry_from_session_with_text(
         weapon_ammo: Some((active_weapon.loaded, active_weapon.reserve)),
         weapon_holstered: tick_state.weapons.holstered,
         headlights_on,
+        is_night_mission: false,
+        speed_limiter_on: false,
         mission_banner: None,
         objective_distance_m: None,
         pause_menu: None,
@@ -1318,10 +1329,22 @@ pub fn build_hud_overlay_texture(
     height: u32,
     telemetry: &LiveHudTelemetry,
 ) -> lhr_render::Texture {
+    build_hud_overlay_texture_with_assets(width, height, telemetry, None)
+}
+
+/// Render the full Mafia 1 HUD into a transparent RGBA8 [`lhr_render::Texture`],
+/// using real PC Mafia 1 HUD textures and Czech bitmap fonts when `assets` is
+/// `Some`, or falling back cleanly to procedural 1930s graphics when `None`.
+pub fn build_hud_overlay_texture_with_assets(
+    width: u32,
+    height: u32,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
+) -> lhr_render::Texture {
     let w = width.max(1);
     let h = height.max(1);
     let mut rgba = vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)];
-    composite_hud_rgba8(&mut rgba, w, h, telemetry);
+    composite_hud_rgba8_with_assets(&mut rgba, w, h, telemetry, assets);
     lhr_render::Texture {
         width: w,
         height: h,
@@ -1376,6 +1399,23 @@ pub fn build_hud_overlay_mesh(
 /// Safely handles arbitrary viewport sizes (including tiny `64x64` targets and
 /// degenerate zero-sized or short buffers) without out-of-bounds panics.
 pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: &LiveHudTelemetry) {
+    composite_hud_rgba8_with_assets(rgba, width, height, telemetry, None);
+}
+
+/// Alpha-composite the Mafia 1 HUD directly onto an RGBA8 framebuffer, using
+/// original PC Mafia 1 HUD textures (`2int.tga`, `2intnoc.tga`, `0mapar.bmp`,
+/// `0textura.tga`, `papir3.tga`) and Czech `MafiaBitmapFont` (`font0..2.gmf` +
+/// `lang_cz.def`) when `assets` is `Some`.
+///
+/// Safely handles arbitrary viewport sizes (including tiny `64x64` targets and
+/// degenerate zero-sized or short buffers) without out-of-bounds panics.
+pub fn composite_hud_rgba8_with_assets(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
+) {
     if width == 0 || height == 0 {
         return;
     }
@@ -1396,31 +1436,43 @@ pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: 
         height: height as i32,
     };
 
-    draw_radar_widget(&mut canvas, &layout, telemetry);
-    draw_health_card(&mut canvas, &layout, telemetry);
-    draw_weapon_card(&mut canvas, &layout, telemetry);
+    draw_radar_widget(&mut canvas, &layout, telemetry, assets);
+    draw_health_card(&mut canvas, &layout, telemetry, assets);
+    draw_weapon_card(&mut canvas, &layout, telemetry, assets);
     if telemetry.in_car {
-        draw_speedometer_dial(&mut canvas, &layout, telemetry);
-        draw_headlights_pill(&mut canvas, &layout, telemetry);
+        draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
+        draw_headlights_pill(&mut canvas, &layout, telemetry, assets);
+        draw_speed_limiter_pill(&mut canvas, &layout, telemetry, assets);
     }
-    draw_police_alert_badge(&mut canvas, &layout, telemetry);
-    draw_mission_banner(&mut canvas, &layout, telemetry);
-    draw_subtitle_bar(&mut canvas, &layout, telemetry);
-    draw_objective_card(&mut canvas, &layout, telemetry);
+    draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
+    draw_mission_banner(&mut canvas, &layout, telemetry, assets);
+    draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
+    draw_objective_card(&mut canvas, &layout, telemetry, assets);
     if let Some(ref selector) = telemetry.scene_selector {
-        draw_scene_selector_overlay(&mut canvas, selector);
+        draw_scene_selector_overlay(&mut canvas, selector, assets);
     } else if let Some(ref pause) = telemetry.pause_menu {
-        draw_pause_menu_overlay(&mut canvas, pause);
+        draw_pause_menu_overlay(&mut canvas, pause, assets);
     }
 }
 
 /// Load a PNG from `png_path`, alpha-composite the 1930s Mafia HUD onto its
 /// RGBA8 pixels, and write the updated PNG back to `png_path`.
 pub fn composite_hud_on_png(png_path: &Path, telemetry: &LiveHudTelemetry) -> Result<(), String> {
+    composite_hud_on_png_with_assets(png_path, telemetry, None)
+}
+
+/// Load a PNG from `png_path`, alpha-composite the Mafia 1 HUD (optionally
+/// backed by real PC Mafia 1 HUD textures and Czech bitmap fonts) onto its
+/// RGBA8 pixels, and write the updated PNG back to `png_path`.
+pub fn composite_hud_on_png_with_assets(
+    png_path: &Path,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&crate::mafia_hud_assets::MafiaHudAssets>,
+) -> Result<(), String> {
     let bytes = std::fs::read(png_path)
         .map_err(|e| format!("Cannot read PNG '{}': {e}", png_path.display()))?;
     let (width, height, mut rgba) = decode_png_to_rgba8(&bytes)?;
-    composite_hud_rgba8(&mut rgba, width, height, telemetry);
+    composite_hud_rgba8_with_assets(&mut rgba, width, height, telemetry, assets);
     let encoded = encode_rgba8_to_png_bytes(width, height, &rgba)?;
     std::fs::write(png_path, encoded)
         .map_err(|e| format!("Cannot write PNG '{}': {e}", png_path.display()))?;
@@ -2183,6 +2235,73 @@ impl Canvas<'_> {
             cursor_x += advance;
         }
     }
+    /// Render text using a real PC Mafia 1 Czech [`MafiaBitmapFont`] when
+    /// available, falling back cleanly to the built-in 5x7 ASCII bitmap font.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        font: Option<&MafiaBitmapFont>,
+        line_height_px: f32,
+        fallback_scale: i32,
+        color: [u8; 4],
+        shadow: bool,
+    ) {
+        if let Some(f) = font {
+            f.draw_text_rgba8(
+                self.rgba,
+                self.width as u32,
+                self.height as u32,
+                x,
+                y,
+                line_height_px,
+                color,
+                shadow,
+                text,
+            );
+        } else {
+            self.draw_text(
+                x.round() as i32,
+                y.round() as i32,
+                text,
+                fallback_scale,
+                color,
+                shadow,
+            );
+        }
+    }
+}
+
+fn hud_font(assets: Option<&MafiaHudAssets>) -> Option<&MafiaBitmapFont> {
+    assets.and_then(|a| a.font_hud.as_ref().or(a.font_menu.as_ref()))
+}
+
+fn menu_font(assets: Option<&MafiaHudAssets>) -> Option<&MafiaBitmapFont> {
+    assets.and_then(|a| a.font_menu.as_ref().or(a.font_hud.as_ref()))
+}
+
+fn title_font(assets: Option<&MafiaHudAssets>) -> Option<&MafiaBitmapFont> {
+    assets.and_then(|a| {
+        a.font_title
+            .as_ref()
+            .or(a.font_menu.as_ref())
+            .or(a.font_hud.as_ref())
+    })
+}
+
+fn measure_hud_text(
+    text: &str,
+    font: Option<&MafiaBitmapFont>,
+    line_height_px: f32,
+    fallback_scale: i32,
+) -> f32 {
+    if let Some(f) = font {
+        f.measure_width_px(text, line_height_px)
+    } else {
+        text_width_px(text, fallback_scale) as f32
+    }
 }
 
 fn text_width_px(text: &str, pixel_scale: i32) -> i32 {
@@ -2198,12 +2317,18 @@ fn text_width_px(text: &str, pixel_scale: i32) -> i32 {
 // HUD Widgets (Software Compositor)
 // ============================================================================
 
-fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_radar_widget(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let cx = layout.radar_cx;
     let cy = layout.radar_cy;
     let r_out = layout.radar_outer_r;
     let r_in = layout.radar_inner_r;
     let sc = layout.scale;
+    let yaw = sanitize_finite(telemetry.player_yaw_rad);
 
     // Soft drop shadow halo.
     canvas.fill_circle_aa(
@@ -2212,8 +2337,29 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
         r_out + 1.5 * sc,
         [0, 0, 0, 110],
     );
-    // Dark translucent radar disc.
-    canvas.fill_circle_aa(cx, cy, r_in + 0.5, COL_RADAR_DISC);
+    // Real Lost Heaven street map disc (`maps/0mapar.bmp`) rotated by player yaw,
+    // or dark translucent procedural radar disc when assets are absent.
+    if let Some(city_map) = assets.and_then(|a| a.city_map.as_ref()) {
+        canvas.fill_circle_aa(cx, cy, r_in + 0.5, [14, 18, 16, 224]);
+        let map_u = 0.5 + sanitize_finite(telemetry.player_pos[0]) / 4400.0;
+        let map_v = 0.5 - sanitize_finite(telemetry.player_pos[2]) / 4400.0;
+        blit_rotated_map_disc(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            city_map,
+            cx.round() as i32,
+            cy.round() as i32,
+            r_in.round().max(1.0) as i32,
+            map_u,
+            map_v,
+            0.085,
+            yaw,
+            0.92,
+        );
+    } else {
+        canvas.fill_circle_aa(cx, cy, r_in + 0.5, COL_RADAR_DISC);
+    }
 
     // Subtle concentric range ring and crosshairs inside the disc.
     canvas.stroke_ring_aa(
@@ -2248,7 +2394,6 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
     canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
 
     // Ambient living-city traffic & railway tram blips (drawn under mission cars, strictly clipped inside r_in).
-    let yaw = sanitize_finite(telemetry.player_yaw_rad);
     let traffic_r = (2.0 * sc).max(0.9);
     let tram_half = (2.75 * sc).max(1.25);
     let blip_r = (3.0 * sc).max(1.2);
@@ -2518,7 +2663,12 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
     );
 }
 
-fn draw_health_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_health_card(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let sc = layout.scale;
     let x = layout.card_x;
     let y = layout.card_y;
@@ -2591,25 +2741,55 @@ fn draw_health_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Liv
         }
     }
 
-    // Crisp 5x7 typography when panel is large enough to host readable text.
+    // Crisp typography when panel is large enough to host readable text.
     if sc >= 0.55 {
-        let label_x = layout.bar_x.round() as i32;
-        let top_y = (y + 9.0 * sc).round() as i32;
-        canvas.draw_text(label_x, top_y, "HEALTH", 1, COL_IVORY, true);
+        let font = hud_font(assets);
+        let line_h = (13.0 * sc).clamp(9.0, 15.0);
+        let label_x = layout.bar_x;
+        let top_y = if font.is_some() {
+            y + 5.0 * sc
+        } else {
+            y + 9.0 * sc
+        };
+        let health_label = if font.is_some() { "ZDRAVÍ" } else { "HEALTH" };
+        canvas.draw_hud_text(
+            label_x,
+            top_y,
+            health_label,
+            font,
+            line_h,
+            1,
+            COL_IVORY,
+            true,
+        );
 
         let health_val = telemetry.health.clamp(0, telemetry.max_health.max(0));
         let health_str = format!("{health_val}");
-        let hw = text_width_px(&health_str, 1);
-        let right_x = ((layout.bar_x + layout.bar_w).round() as i32 - hw).max(label_x);
+        let hw = measure_hud_text(&health_str, font, line_h, 1);
+        let right_x = (layout.bar_x + layout.bar_w - hw).max(label_x);
         let num_color = if frac < 0.28 {
             COL_CRIMSON_BRIGHT
         } else {
             COL_BRASS_HIGHLIGHT
         };
-        canvas.draw_text(right_x, top_y, &health_str, 1, num_color, true);
+        canvas.draw_hud_text(
+            right_x,
+            top_y,
+            &health_str,
+            font,
+            line_h,
+            1,
+            num_color,
+            true,
+        );
 
         // Bottom row: mission label + ON FOOT / DRIVING + camera mode.
-        let bot_y = (layout.bar_y + layout.bar_h + 7.0 * sc).round() as i32;
+        let bot_h = (11.5 * sc).clamp(8.5, 13.0);
+        let bot_y = if font.is_some() {
+            layout.bar_y + layout.bar_h + 4.0 * sc
+        } else {
+            layout.bar_y + layout.bar_h + 7.0 * sc
+        };
         let mission_clean: String = telemetry.mission_label.chars().take(10).collect();
         let mode_tag = if telemetry.in_car {
             "DRIVING"
@@ -2622,14 +2802,32 @@ fn draw_health_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Liv
         } else {
             format!("{mission_clean} {mode_tag}")
         };
-        canvas.draw_text(label_x, bot_y, &status_left, 1, COL_CREAM_MUTED, true);
+        canvas.draw_hud_text(
+            label_x,
+            bot_y,
+            &status_left,
+            font,
+            bot_h,
+            1,
+            COL_CREAM_MUTED,
+            true,
+        );
 
         if !cam_clean.is_empty() {
-            let cw = text_width_px(&cam_clean, 1);
-            let cam_x = (layout.bar_x + layout.bar_w).round() as i32 - cw;
-            let left_end = label_x + text_width_px(&status_left, 1) + 4;
+            let cw = measure_hud_text(&cam_clean, font, bot_h, 1);
+            let cam_x = layout.bar_x + layout.bar_w - cw;
+            let left_end = label_x + measure_hud_text(&status_left, font, bot_h, 1) + 4.0;
             if cam_x > left_end {
-                canvas.draw_text(cam_x, bot_y, &cam_clean, 1, COL_BRASS_OUTER, true);
+                canvas.draw_hud_text(
+                    cam_x,
+                    bot_y,
+                    &cam_clean,
+                    font,
+                    bot_h,
+                    1,
+                    COL_BRASS_OUTER,
+                    true,
+                );
             }
         }
     }
@@ -2639,12 +2837,94 @@ fn draw_speedometer_dial(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
 ) {
     let cx = layout.speedo_cx;
     let cy = layout.speedo_cy;
     let r_out = layout.speedo_outer_r;
     let r_in = layout.speedo_inner_r;
     let sc = layout.scale;
+
+    // Real Mafia 1 speedometer (`maps/2int.tga` day / `maps/2intnoc.tga` night).
+    let dial_tex = assets.and_then(|a| {
+        if telemetry.is_night_mission {
+            a.tachometer_night.as_ref().or(a.tachometer_day.as_ref())
+        } else {
+            a.tachometer_day.as_ref().or(a.tachometer_night.as_ref())
+        }
+    });
+    if let Some(dial) = dial_tex {
+        let dx0 = (cx - r_out).round() as i32;
+        let dy0 = (cy - r_out).round() as i32;
+        let dw = (r_out * 2.0).round().max(1.0) as i32;
+        let dh = dw;
+        let dial_src = if dial.width >= 256 && dial.height >= 256 {
+            // In Mafia 1's 256x256 `2int.tga`/`2intnoc.tga`, the top-left holds
+            // the pocket stopwatch and the main round speedometer dial occupies
+            // the right-hand 180x180 region starting at x=76.
+            [76, 0, 180, 180]
+        } else {
+            [0, 0, dial.width, dial.height]
+        };
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            dial,
+            dial_src,
+            [dx0, dy0, dw, dh],
+            true,
+            0.96,
+        );
+
+        // Authentic Mafia 1 needle (`g_indicators.cpp:54`): sweeps 207°..306° over 0..240 km/h.
+        let speed_t = (sanitize_non_negative(telemetry.speed_kmh) / 240.0).clamp(0.0, 1.0);
+        let angle = (207.0_f32 + speed_t * (306.0_f32 - 207.0_f32)).to_radians();
+        let (dx, dy) = dial_dir(angle);
+        let tail = [cx - dx * 9.0 * sc, cy - dy * 9.0 * sc];
+        let tip = [cx + dx * (r_in - 9.0 * sc), cy + dy * (r_in - 9.0 * sc)];
+        let tail_r = (2.2 * sc).max(0.8);
+        let tip_r = (0.8 * sc).max(0.4);
+        let needle_col = if telemetry.is_night_mission {
+            [220, 42, 32, 255]
+        } else {
+            [116, 19, 13, 255]
+        };
+        canvas.draw_tapered_segment_aa(
+            [tail[0] + 1.2 * sc, tail[1] + 1.5 * sc],
+            [tip[0] + 1.2 * sc, tip[1] + 1.5 * sc],
+            tail_r + 0.3,
+            tip_r + 0.2,
+            [0, 0, 0, 145],
+            Some((cx, cy, r_out)),
+        );
+        canvas.draw_tapered_segment_aa(tail, tip, tail_r, tip_r, needle_col, Some((cx, cy, r_out)));
+        let cap_r = (4.5 * sc).max(1.5);
+        canvas.fill_circle_aa(cx, cy, cap_r, COL_BRASS_SHADOW);
+        canvas.fill_circle_aa(cx, cy, cap_r * 0.68, COL_BRASS_HIGHLIGHT);
+
+        if sc >= 0.55 {
+            let font = hud_font(assets);
+            let line_h = (12.0 * sc).clamp(9.0, 14.0);
+            let gear_str = format_gear_badge(telemetry.car_gear);
+            let gw = measure_hud_text(gear_str, font, line_h, 1);
+            let gx = cx - gw * 0.5;
+            let gy = cy + 13.0 * sc;
+            let gear_col = if telemetry.car_gear < 0 {
+                COL_CRIMSON_BRIGHT
+            } else {
+                COL_BRASS_HIGHLIGHT
+            };
+            canvas.draw_hud_text(gx, gy, gear_str, font, line_h, 1, gear_col, true);
+
+            let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
+            let sw = measure_hud_text(&speed_str, font, line_h, 1);
+            let sx = cx - sw * 0.5;
+            let sy = gy + (13.0 * sc).max(9.0);
+            canvas.draw_hud_text(sx, sy, &speed_str, font, line_h, 1, COL_IVORY_BRIGHT, true);
+        }
+        return;
+    }
 
     // Drop shadow + dark vintage dial face.
     canvas.fill_circle_aa(
@@ -3127,13 +3407,53 @@ fn objective_card_geometry(
     })
 }
 
-fn draw_subtitle_bar(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_subtitle_bar(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let Some(geom) =
         subtitle_bar_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
         return;
     };
     let sc = layout.scale;
+
+    // Authentic Mafia 1 movie-style subtitles when Czech MafiaBitmapFont is loaded:
+    // warm cream-white text with crisp drop shadow, NO bulky dark box.
+    if let Some(font) = hud_font(assets) {
+        if sc < 0.45 {
+            return;
+        }
+        let w = canvas.width as f32;
+        let h = canvas.height as f32;
+        let line_h = (20.0 * sc).clamp(11.0, 26.0);
+        let line_gap = (4.0 * sc).max(2.0);
+        let total_h = line_h * (geom.lines.len() as f32)
+            + line_gap * (geom.lines.len().saturating_sub(1) as f32);
+        let margin_bottom = (20.0 * sc).max(4.0);
+        let start_y = (h - margin_bottom - total_h).max(0.0);
+        let sub_col = [245, 240, 224, 255];
+
+        for (idx, line) in geom.lines.iter().enumerate() {
+            let lw = font.measure_width_px(line, line_h);
+            let tx = ((w - lw) * 0.5).max(4.0);
+            let ty = start_y + (idx as f32) * (line_h + line_gap);
+            font.draw_text_rgba8(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                tx,
+                ty,
+                line_h,
+                sub_col,
+                true,
+                line,
+            );
+        }
+        return;
+    }
 
     // Soft drop shadow + translucent dark parchment/charcoal backing.
     canvas.fill_rect(
@@ -3171,7 +3491,12 @@ fn draw_subtitle_bar(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
     }
 }
 
-fn draw_objective_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_objective_card(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let Some(geom) =
         objective_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -3217,14 +3542,36 @@ fn draw_objective_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &
     }
 
     if sc >= 0.55 {
-        let tx = (geom.x + geom.pad_x).round() as i32;
-        let header_y = (geom.y + geom.pad_y).round() as i32;
-        canvas.draw_text(tx, header_y, "OBJECTIVE", 1, COL_BRASS_HIGHLIGHT, true);
+        let font = hud_font(assets);
+        let header_h_px = (12.0 * sc).clamp(9.0, 14.0);
+        let body_h_px = (12.0 * sc).clamp(9.0, 14.0);
+        let tx = geom.x + geom.pad_x;
+        let header_y = if font.is_some() {
+            geom.y + (geom.pad_y - 2.0 * sc).max(1.0)
+        } else {
+            geom.y + geom.pad_y
+        };
+        let header_label = if font.is_some() { "ÚKOL" } else { "OBJECTIVE" };
+        canvas.draw_hud_text(
+            tx,
+            header_y,
+            header_label,
+            font,
+            header_h_px,
+            1,
+            COL_BRASS_HIGHLIGHT,
+            true,
+        );
 
-        let body_y = (rule_y + (5.0 * sc).max(2.0)).round() as i32;
+        let body_y = rule_y + (4.0 * sc).max(2.0);
+        let step = if font.is_some() {
+            body_h_px.max(geom.line_step as f32)
+        } else {
+            geom.line_step as f32
+        };
         for (idx, line) in geom.lines.iter().enumerate() {
-            let ty = body_y + (idx as i32) * geom.line_step;
-            canvas.draw_text(tx, ty, line, 1, COL_IVORY, true);
+            let ty = body_y + (idx as f32) * step;
+            canvas.draw_hud_text(tx, ty, line, font, body_h_px, 1, COL_IVORY, true);
         }
     }
 }
@@ -3323,6 +3670,7 @@ fn draw_police_alert_badge(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
 ) {
     let Some(geom) =
         police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
@@ -3373,6 +3721,25 @@ fn draw_police_alert_badge(
         );
     }
 
+    // Authentic PC Mafia 1 police badge icon (`maps/0textura.tga`, ITC_ALPHA)
+    // when loaded, flanked alongside the header text.
+    if let Some(police_tex) = assets.and_then(|a| a.police_icons.as_ref()) {
+        let max_s = (26.0 * sc).max(1.0);
+        let icon_s = (geom.h - 6.0 * sc).clamp(max_s.min(8.0), max_s).round() as i32;
+        let icon_x = (geom.x - icon_s as f32 - 4.0 * sc).max(2.0).round() as i32;
+        let icon_y = (geom.y + (geom.h - icon_s as f32) * 0.5).round() as i32;
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            police_tex,
+            [0, 0, police_tex.width, police_tex.height],
+            [icon_x, icon_y, icon_s, icon_s],
+            false,
+            0.96,
+        );
+    }
+
     // Flanking police siren indicator pips in the header row.
     let pip_r = (2.6 * sc).max(1.1);
     if geom.w >= 48.0 * sc && geom.h >= 14.0 * sc {
@@ -3394,17 +3761,31 @@ fn draw_police_alert_badge(
         canvas.fill_circle_aa(right_pip_x, pip_y, pip_r, right_col);
     }
 
-    // Crisp 5x7 Czech Mafia police banner text.
+    // Crisp Czech Mafia police banner text.
     if sc >= 0.55 {
-        let tw = text_width_px(geom.label, 1) as f32;
-        let tx = (geom.x + (geom.w - tw) * 0.5).round() as i32;
-        let ty = (geom.y + geom.pad_y).round() as i32;
+        let font = hud_font(assets);
+        let line_h = (12.5 * sc).clamp(9.0, 14.5);
+        let label = if font.is_some() {
+            match geom.kind {
+                PoliceAlertKind::Wanted => "POLICIE - HLEDANÝ",
+                PoliceAlertKind::Speeding | PoliceAlertKind::None => "POLICIE - RYCHLOST",
+            }
+        } else {
+            geom.label
+        };
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let ty = if font.is_some() {
+            geom.y + (geom.pad_y - 2.0 * sc).max(1.0)
+        } else {
+            geom.y + geom.pad_y
+        };
         let text_col = if is_wanted {
             COL_IVORY_BRIGHT
         } else {
             COL_BRASS_HIGHLIGHT
         };
-        canvas.draw_text(tx, ty, geom.label, 1, text_col, true);
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, text_col, true);
     }
 
     // Thin animated red/blue police progress bar underneath.
@@ -3509,7 +3890,12 @@ fn weapon_card_geometry(
     })
 }
 
-fn draw_weapon_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_weapon_card(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let Some(geom) =
         weapon_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -3562,13 +3948,30 @@ fn draw_weapon_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Liv
     canvas.fill_rect(stripe_x, stripe_y, stripe_w, stripe_h, stripe_col);
 
     if sc >= 0.55 {
-        let text_x = (stripe_x + stripe_w + (6.0 * sc).max(2.0)).round() as i32;
-        let top_y = (geom.y + geom.pad_y).round() as i32;
-        canvas.draw_text(text_x, top_y, &geom.weapon_name, 1, COL_IVORY_BRIGHT, true);
+        let font = hud_font(assets);
+        let line_h = (12.0 * sc).clamp(9.0, 14.0);
+        let text_x = stripe_x + stripe_w + (6.0 * sc).max(2.0);
+        let top_y = if font.is_some() {
+            geom.y + (geom.pad_y - 2.0 * sc).max(1.0)
+        } else {
+            geom.y + geom.pad_y
+        };
+        canvas.draw_hud_text(
+            text_x,
+            top_y,
+            &geom.weapon_name,
+            font,
+            line_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
 
-        let bot_y = (geom.y + geom.h - geom.pad_y - 7.0)
-            .max(geom.y + geom.pad_y + 9.0)
-            .round() as i32;
+        let bot_y = if font.is_some() {
+            (geom.y + geom.h - geom.pad_y - line_h).max(top_y + line_h * 0.85)
+        } else {
+            (geom.y + geom.h - geom.pad_y - 7.0).max(geom.y + geom.pad_y + 9.0)
+        };
         let status_col = if geom.holstered {
             COL_WEAPON_HOLSTER_MUTED
         } else if geom.empty_mag {
@@ -3576,16 +3979,21 @@ fn draw_weapon_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Liv
         } else {
             COL_BRASS_HIGHLIGHT
         };
-        canvas.draw_text(text_x, bot_y, &geom.status_text, 1, status_col, true);
+        let status_str = if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
+            "PŘIPRAVENO"
+        } else {
+            &geom.status_text
+        };
+        canvas.draw_hud_text(text_x, bot_y, status_str, font, line_h, 1, status_col, true);
 
         if !geom.holstered && telemetry.weapon_ammo.is_some() {
-            let tag = "NABOJE";
-            let tag_w = text_width_px(tag, 1);
-            let right_edge = (geom.x + geom.w - geom.pad_x).round() as i32;
+            let tag = if font.is_some() { "NÁBOJE" } else { "NABOJE" };
+            let tag_w = measure_hud_text(tag, font, line_h, 1);
+            let right_edge = geom.x + geom.w - geom.pad_x;
             let tag_x = right_edge - tag_w;
-            let left_end = text_x + text_width_px(&geom.status_text, 1) + 6;
+            let left_end = text_x + measure_hud_text(status_str, font, line_h, 1) + 6.0;
             if tag_x > left_end {
-                canvas.draw_text(tag_x, bot_y, tag, 1, COL_CREAM_MUTED, true);
+                canvas.draw_hud_text(tag_x, bot_y, tag, font, line_h, 1, COL_CREAM_MUTED, true);
             }
         }
     }
@@ -3619,7 +4027,12 @@ fn headlights_pill_geometry(
     })
 }
 
-fn draw_headlights_pill(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_headlights_pill(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let Some(geom) =
         headlights_pill_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -3669,10 +4082,74 @@ fn draw_headlights_pill(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: 
             );
         }
 
-        let label = "SVETLA";
-        let tx = (bulb_cx + bulb_r + (5.0 * sc).max(2.0)).round() as i32;
-        let ty = (geom.y + (geom.h - 7.0) * 0.5).round() as i32;
-        canvas.draw_text(tx, ty, label, 1, COL_HEADLIGHT_IVORY_GLOW, true);
+        let font = hud_font(assets);
+        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let label = if font.is_some() { "SVĚTLA" } else { "SVETLA" };
+        let tx = bulb_cx + bulb_r + (5.0 * sc).max(2.0);
+        let ty = if font.is_some() {
+            geom.y + (geom.h - line_h) * 0.5
+        } else {
+            geom.y + (geom.h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(
+            tx,
+            ty,
+            label,
+            font,
+            line_h,
+            1,
+            COL_HEADLIGHT_IVORY_GLOW,
+            true,
+        );
+    }
+}
+
+fn draw_speed_limiter_pill(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if !telemetry.in_car || !telemetry.speed_limiter_on || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let pill_w = (96.0 * sc).min((w * 0.28).max(12.0)).max(8.0);
+    let pill_h = (20.0 * sc).min((h * 0.14).max(6.0)).max(4.0);
+    let gap = (8.0 * sc).max(2.0);
+    let x =
+        (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
+    let y = (layout.speedo_cy + layout.speedo_outer_r * 0.12).clamp(0.0, (h - pill_h).max(0.0));
+
+    let border_col = [238, 174, 52, 245];
+    let bg_col = [36, 24, 10, 230];
+    let text_col = [252, 206, 92, 255];
+
+    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, pill_w, pill_h, [0, 0, 0, 120]);
+    canvas.fill_rect(x, y, pill_w, pill_h, bg_col);
+    let border_t = (1.3 * sc).max(1.0);
+    canvas.stroke_rect(x, y, pill_w, pill_h, border_t, border_col);
+
+    // Amber indicator lamp dot on left side of the speed limiter badge.
+    let dot_r = (2.8 * sc).max(1.1).min((pill_h * 0.26).max(1.0));
+    let dot_cx = x + border_t + (6.0 * sc).max(2.0);
+    let dot_cy = y + pill_h * 0.5;
+    canvas.fill_circle_aa(dot_cx, dot_cy, dot_r + 1.0 * sc, [246, 178, 48, 80]);
+    canvas.fill_circle_aa(dot_cx, dot_cy, dot_r, border_col);
+
+    if sc >= 0.55 {
+        let font = hud_font(assets);
+        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let label = "OMEZOVAČ 60";
+        let tx = dot_cx + dot_r + (5.0 * sc).max(2.0);
+        let ty = if font.is_some() {
+            y + (pill_h - line_h) * 0.5
+        } else {
+            y + (pill_h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, text_col, true);
     }
 }
 
@@ -3764,7 +4241,12 @@ fn mission_banner_geometry(
     })
 }
 
-fn draw_mission_banner(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+fn draw_mission_banner(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
     let Some(geom) =
         mission_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
@@ -3833,12 +4315,32 @@ fn draw_mission_banner(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &
     }
 
     if sc >= 0.55 {
-        let start_y = (geom.y + geom.pad_y).round() as i32;
+        let font = title_font(assets);
+        let line_h = if geom.text_scale >= 2 {
+            (18.0 * sc).clamp(12.0, 22.0)
+        } else {
+            (13.0 * sc).clamp(9.5, 16.0)
+        };
+        let step = if font.is_some() {
+            line_h.max(geom.line_step as f32)
+        } else {
+            geom.line_step as f32
+        };
+        let start_y = geom.y + geom.pad_y;
         for (idx, line) in geom.lines.iter().enumerate() {
-            let lw = text_width_px(line, geom.text_scale) as f32;
-            let tx = (geom.x + (geom.w - lw) * 0.5).round() as i32;
-            let ty = start_y + (idx as i32) * geom.line_step;
-            canvas.draw_text(tx, ty, line, geom.text_scale, COL_IVORY_BRIGHT, true);
+            let lw = measure_hud_text(line, font, line_h, geom.text_scale);
+            let tx = geom.x + (geom.w - lw) * 0.5;
+            let ty = start_y + (idx as f32) * step;
+            canvas.draw_hud_text(
+                tx,
+                ty,
+                line,
+                font,
+                line_h,
+                geom.text_scale,
+                COL_IVORY_BRIGHT,
+                true,
+            );
         }
     }
 }
@@ -3978,6 +4480,7 @@ fn draw_modal_menu_overlay(
     items: &[String],
     selected_index: usize,
     footer_hint: &str,
+    assets: Option<&MafiaHudAssets>,
 ) {
     if canvas.width <= 0 || canvas.height <= 0 {
         return;
@@ -3986,11 +4489,14 @@ fn draw_modal_menu_overlay(
     let h = canvas.height as u32;
     let geom = modal_menu_geometry(w, h, title, items, selected_index, footer_hint);
     let msc = geom.scale;
+    let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
+    let has_paper = paper_tex.is_some();
 
     // 1. Fullscreen semi-transparent dark charcoal backdrop scrim.
     canvas.fill_rect(0.0, 0.0, w as f32, h as f32, COL_MODAL_SCRIM);
 
-    // 2. Centered panel drop shadow + dark charcoal fill.
+    // 2. Centered panel drop shadow + authentic Mafia 1 `papir3.tga` parchment
+    //    artwork (when loaded) or dark charcoal Art Deco backing.
     canvas.fill_rect(
         geom.x + 5.0 * msc,
         geom.y + 6.0 * msc,
@@ -3998,14 +4504,44 @@ fn draw_modal_menu_overlay(
         geom.h,
         [0, 0, 0, 170],
     );
-    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_MODAL_BG);
+    if let Some(paper) = paper_tex {
+        canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, [218, 198, 162, 244]);
+        blit_texture_region(
+            canvas.rgba,
+            w,
+            h,
+            paper,
+            [0, 0, paper.width, paper.height],
+            [
+                geom.x.round() as i32,
+                geom.y.round() as i32,
+                geom.w.round().max(1.0) as i32,
+                geom.h.round().max(1.0) as i32,
+            ],
+            false,
+            0.96,
+        );
+        // Subtle warm parchment header wash so the crimson title stands out.
+        canvas.fill_rect(geom.x, geom.y, geom.w, geom.header_h, [72, 22, 16, 48]);
+    } else {
+        canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_MODAL_BG);
+        // 3. Crisp crimson-tinted header bar.
+        canvas.fill_rect(geom.x, geom.y, geom.w, geom.header_h, COL_MODAL_HEADER_BG);
+    }
 
-    // 3. Crisp crimson-tinted header bar.
-    canvas.fill_rect(geom.x, geom.y, geom.w, geom.header_h, COL_MODAL_HEADER_BG);
-
-    // 4. Double antique-gold 1930s Art Deco border + corner accents.
+    // 4. Double antique-gold / dark-sepia 1930s Art Deco border + corner accents.
     let outer_t = (2.2 * msc.clamp(0.7, 1.2)).max(1.0);
-    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_HIGHLIGHT);
+    let outer_border_col = if has_paper {
+        [96, 66, 36, 245]
+    } else {
+        COL_BRASS_HIGHLIGHT
+    };
+    let inner_border_col = if has_paper {
+        [136, 98, 54, 225]
+    } else {
+        COL_BRASS_OUTER
+    };
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, outer_border_col);
     if geom.w > 18.0 && geom.h > 18.0 {
         let inset = outer_t + (3.0 * msc.clamp(0.7, 1.2)).max(1.5);
         canvas.stroke_rect(
@@ -4014,45 +4550,45 @@ fn draw_modal_menu_overlay(
             (geom.w - 2.0 * inset).max(1.0),
             (geom.h - 2.0 * inset).max(1.0),
             (1.1 * msc.clamp(0.7, 1.2)).max(0.8),
-            COL_BRASS_OUTER,
+            inner_border_col,
         );
-        // Subtle gold Art Deco corner squares.
+        // Subtle corner squares.
         let cs = (4.5 * msc.clamp(0.7, 1.2)).max(2.0);
-        canvas.fill_rect(geom.x + inset, geom.y + inset, cs, cs, COL_BRASS_HIGHLIGHT);
+        canvas.fill_rect(geom.x + inset, geom.y + inset, cs, cs, outer_border_col);
         canvas.fill_rect(
             geom.x + geom.w - inset - cs,
             geom.y + inset,
             cs,
             cs,
-            COL_BRASS_HIGHLIGHT,
+            outer_border_col,
         );
         canvas.fill_rect(
             geom.x + inset,
             geom.y + geom.h - inset - cs,
             cs,
             cs,
-            COL_BRASS_HIGHLIGHT,
+            outer_border_col,
         );
         canvas.fill_rect(
             geom.x + geom.w - inset - cs,
             geom.y + geom.h - inset - cs,
             cs,
             cs,
-            COL_BRASS_HIGHLIGHT,
+            outer_border_col,
         );
     }
 
-    // Horizontal gold rule below header.
+    // Horizontal rule below header.
     let header_rule_y = geom.y + geom.header_h;
     canvas.fill_rect(
         geom.x + outer_t,
         header_rule_y,
         (geom.w - 2.0 * outer_t).max(1.0),
         (1.4 * msc.clamp(0.7, 1.2)).max(1.0),
-        COL_BRASS_OUTER,
+        inner_border_col,
     );
 
-    // Horizontal brass rule above footer.
+    // Horizontal rule above footer.
     let footer_y = geom.y + geom.h - geom.footer_h;
     canvas.fill_rect(
         geom.x + geom.pad_x,
@@ -4069,31 +4605,72 @@ fn draw_modal_menu_overlay(
         0.0
     };
 
+    let t_font = title_font(assets);
+    let m_font = menu_font(assets);
+    let title_h_px = if geom.title_scale >= 2 {
+        (22.0 * msc.clamp(0.75, 1.2)).clamp(14.0, 28.0)
+    } else {
+        (15.0 * msc.clamp(0.75, 1.2)).clamp(10.0, 20.0)
+    };
+    let item_h_px = if geom.item_scale >= 2 {
+        (18.0 * msc.clamp(0.75, 1.2)).clamp(12.0, 22.0)
+    } else {
+        (13.5 * msc.clamp(0.75, 1.2)).clamp(9.5, 16.0)
+    };
+    let footer_h_px = (11.5 * msc.clamp(0.75, 1.15)).clamp(8.5, 14.0);
+
     // 5. Header title text (+ scroll counter when scrollable).
     if msc >= 0.45 {
         let title_clean = clean_hud_localized_text(title);
         let max_title_chars =
             (((geom.w - 2.0 * geom.pad_x) / (6 * geom.title_scale) as f32).floor() as usize).max(4);
         let title_fit = truncate_hud_text(&title_clean, max_title_chars);
-        let tw = text_width_px(&title_fit, geom.title_scale) as f32;
-        let tx = (geom.x + (geom.w - tw) * 0.5).round() as i32;
-        let ty = (geom.y + (geom.header_h - (7 * geom.title_scale) as f32) * 0.5).round() as i32;
-        canvas.draw_text(
+        let tw = measure_hud_text(&title_fit, t_font, title_h_px, geom.title_scale);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let glyph_h = if t_font.is_some() {
+            title_h_px
+        } else {
+            (7 * geom.title_scale) as f32
+        };
+        let ty = geom.y + (geom.header_h - glyph_h) * 0.5;
+        let title_col = if has_paper {
+            [128, 18, 14, 255]
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        canvas.draw_hud_text(
             tx,
             ty,
             &title_fit,
+            t_font,
+            title_h_px,
             geom.title_scale,
-            COL_BRASS_HIGHLIGHT,
-            true,
+            title_col,
+            !has_paper,
         );
 
         if scrollable {
             let counter = format!("{}/{}", geom.selected + 1, geom.total_items);
-            let cw = text_width_px(&counter, 1) as f32;
-            let cx = (geom.x + geom.w - geom.pad_x - cw).round() as i32;
-            let cy = (geom.y + (geom.header_h - 7.0) * 0.5).round() as i32;
-            if cx > tx + tw.ceil() as i32 + 6 {
-                canvas.draw_text(cx, cy, &counter, 1, COL_CREAM_MUTED, true);
+            let cw = measure_hud_text(&counter, m_font, footer_h_px, 1);
+            let cx = geom.x + geom.w - geom.pad_x - cw;
+            let ch_h = if m_font.is_some() { footer_h_px } else { 7.0 };
+            let cy = geom.y + (geom.header_h - ch_h) * 0.5;
+            if cx > tx + tw + 6.0 {
+                let cnt_col = if has_paper {
+                    [72, 48, 28, 255]
+                } else {
+                    COL_CREAM_MUTED
+                };
+                canvas.draw_hud_text(
+                    cx,
+                    cy,
+                    &counter,
+                    m_font,
+                    footer_h_px,
+                    1,
+                    cnt_col,
+                    !has_paper,
+                );
             }
         }
     }
@@ -4138,13 +4715,12 @@ fn draw_modal_menu_overlay(
                 COL_BRASS_HIGHLIGHT,
             );
         } else if vis_idx % 2 == 0 {
-            canvas.fill_rect(
-                row_x,
-                ry + 1.0,
-                row_w,
-                (geom.row_h - 2.0).max(2.0),
-                COL_MODAL_ROW_ALT,
-            );
+            let alt_col = if has_paper {
+                [84, 58, 32, 34]
+            } else {
+                COL_MODAL_ROW_ALT
+            };
+            canvas.fill_rect(row_x, ry + 1.0, row_w, (geom.row_h - 2.0).max(2.0), alt_col);
         }
 
         if msc >= 0.45 {
@@ -4155,14 +4731,30 @@ fn draw_modal_menu_overlay(
                 format!("  {item_clean}")
             };
             let fitted = truncate_hud_text(&label, max_row_chars);
-            let tx = (row_x + text_inset_x).round() as i32;
-            let ty = (ry + (geom.row_h - (7 * geom.item_scale) as f32) * 0.5).round() as i32;
+            let tx = row_x + text_inset_x;
+            let glyph_h = if m_font.is_some() {
+                item_h_px
+            } else {
+                (7 * geom.item_scale) as f32
+            };
+            let ty = ry + (geom.row_h - glyph_h) * 0.5;
             let color = if is_selected {
                 COL_IVORY_BRIGHT
+            } else if has_paper {
+                [36, 22, 14, 255]
             } else {
                 COL_CREAM_MUTED
             };
-            canvas.draw_text(tx, ty, &fitted, geom.item_scale, color, true);
+            canvas.draw_hud_text(
+                tx,
+                ty,
+                &fitted,
+                m_font,
+                item_h_px,
+                geom.item_scale,
+                color,
+                is_selected || !has_paper,
+            );
         }
     }
 
@@ -4188,30 +4780,55 @@ fn draw_modal_menu_overlay(
         let footer_clean = clean_hud_localized_text(footer_hint);
         let max_footer_chars = (((geom.w - 2.0 * geom.pad_x) / 6.0).floor() as usize).max(6);
         let footer_fit = truncate_hud_text(&footer_clean, max_footer_chars);
-        let fw = text_width_px(&footer_fit, 1) as f32;
-        let fx = (geom.x + (geom.w - fw) * 0.5).round() as i32;
-        let fy = (footer_y + (geom.footer_h - 7.0) * 0.5).round() as i32;
-        canvas.draw_text(fx, fy, &footer_fit, 1, COL_CREAM_MUTED, true);
+        let fw = measure_hud_text(&footer_fit, m_font, footer_h_px, 1);
+        let fx = geom.x + (geom.w - fw) * 0.5;
+        let glyph_h = if m_font.is_some() { footer_h_px } else { 7.0 };
+        let fy = footer_y + (geom.footer_h - glyph_h) * 0.5;
+        let footer_col = if has_paper {
+            [68, 44, 24, 255]
+        } else {
+            COL_CREAM_MUTED
+        };
+        canvas.draw_hud_text(
+            fx,
+            fy,
+            &footer_fit,
+            m_font,
+            footer_h_px,
+            1,
+            footer_col,
+            !has_paper,
+        );
     }
 }
 
-fn draw_pause_menu_overlay(canvas: &mut Canvas<'_>, pause: &PauseMenuOverlay) {
+fn draw_pause_menu_overlay(
+    canvas: &mut Canvas<'_>,
+    pause: &PauseMenuOverlay,
+    assets: Option<&MafiaHudAssets>,
+) {
     draw_modal_menu_overlay(
         canvas,
         &pause.title,
         &pause.items,
         pause.selected_index,
         &pause.footer_hint,
+        assets,
     );
 }
 
-fn draw_scene_selector_overlay(canvas: &mut Canvas<'_>, selector: &SceneSelectorOverlay) {
+fn draw_scene_selector_overlay(
+    canvas: &mut Canvas<'_>,
+    selector: &SceneSelectorOverlay,
+    assets: Option<&MafiaHudAssets>,
+) {
     draw_modal_menu_overlay(
         canvas,
         &selector.title,
         &selector.items,
         selector.selected_index,
         &selector.footer_hint,
+        assets,
     );
 }
 
@@ -5101,6 +5718,8 @@ mod tests {
             weapon_ammo: None,
             weapon_holstered: true,
             headlights_on: false,
+            is_night_mission: false,
+            speed_limiter_on: false,
             mission_banner: None,
             objective_distance_m: None,
             pause_menu: None,
@@ -6123,7 +6742,7 @@ mod tests {
         assert_eq!(pause.title, "HRA POZASTAVENA");
         assert_eq!(
             pause.items,
-            vec!["POKRACOVAT", "RESTARTOVAT MISI", "HLAVNI MENU", "KONEC"]
+            vec!["Pokračovat", "Restartovat misi", "Hlavní menu", "Konec"]
         );
         assert_eq!(pause.selected_index, 1);
         assert_eq!(
@@ -6207,6 +6826,232 @@ mod tests {
                 "scene selector modal should cover screen center at {w}x{h}"
             );
             assert_ne!(rgba_pause, rgba_selector);
+        }
+    }
+
+    fn make_solid_texture(w: u32, h: u32, rgba_px: [u8; 4]) -> lhr_assets::Texture {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = rgba_px;
+        }
+        lhr_assets::Texture {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    fn synthetic_czech_bitmap_font() -> MafiaBitmapFont {
+        // 16x16 white atlas: left half = base glyph (1), right half top = combining accent (2).
+        let w = 16u32;
+        let h = 16u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..8 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        for y in 0..4 {
+            for x in 8..16 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let mut glyphs = vec![
+            lhr_assets::FontGlyph {
+                u_left: 0.0,
+                v_top: 0.0,
+                u_right: 0.0,
+                width: 0.0,
+            };
+            256
+        ];
+        glyphs[1] = lhr_assets::FontGlyph {
+            u_left: 0.0,
+            v_top: 0.0,
+            u_right: 0.5,
+            width: 0.5,
+        };
+        glyphs[2] = lhr_assets::FontGlyph {
+            u_left: 0.5,
+            v_top: 0.0,
+            u_right: 1.0,
+            width: 0.5,
+        };
+        let mut language_map = [0u16; 256];
+        for (byte, slot) in language_map.iter_mut().enumerate() {
+            if (0x21..0x80).contains(&byte) {
+                *slot = 1;
+            } else if byte >= 0x80 {
+                // All Windows-1250 Czech accented characters map to base glyph 1 + accent glyph 2.
+                *slot = 1 | (2 << 8);
+            }
+        }
+        MafiaBitmapFont {
+            metrics: lhr_assets::FontMetrics {
+                raw_header: [0; 28],
+                height_scale: 1.0,
+                width_scale: 1.0,
+                uv_height: 1.0,
+                tracking: 0.0,
+                baseline: 0.0,
+                glyphs,
+            },
+            atlas: lhr_assets::Texture {
+                width: w,
+                height: h,
+                rgba,
+            },
+            language_map,
+        }
+    }
+
+    fn synthetic_hud_assets() -> MafiaHudAssets {
+        let font = synthetic_czech_bitmap_font();
+        MafiaHudAssets {
+            int_hud: Some(make_solid_texture(16, 16, [180, 150, 90, 255])),
+            tachometer_day: Some(make_solid_texture(32, 32, [214, 198, 164, 255])),
+            tachometer_night: Some(make_solid_texture(32, 32, [34, 78, 56, 255])),
+            icons_day: None,
+            icons_night: None,
+            numbers: None,
+            police_icons: Some(make_solid_texture(16, 16, [44, 118, 224, 255])),
+            radar_clip: None,
+            city_map: Some(make_solid_texture(32, 32, [186, 168, 132, 255])),
+            menu_paper: Some(make_solid_texture(32, 32, [232, 214, 176, 255])),
+            menu_header: None,
+            font_hud: Some(font.clone()),
+            font_menu: Some(font.clone()),
+            font_title: Some(font),
+        }
+    }
+
+    #[test]
+    fn composite_hud_with_assets_renders_speedo_day_night_radar_map_police_and_czech_subtitles() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+        let assets = synthetic_hud_assets();
+
+        let mut day = sample_telemetry(true);
+        day.speed_kmh = 84.0;
+        day.speed_limiter_on = true;
+        day.is_night_mission = false;
+        day.police_alert = PoliceAlertKind::Wanted;
+        day.police_progress = 0.65;
+        day.subtitle_text = Some("Příliš žluťoučký kůň úpěl ďábelské ódy!".to_string());
+        day.objective_text = Some("Dojeď do Salieriho baru přes Čínskou čtvrť".to_string());
+        day.mission_banner = Some("ÚTĚK PŘED POLICIÍ".to_string());
+        day.weapon_label = Some("Colt 1911".to_string());
+        day.weapon_ammo = Some((7, 21));
+        day.weapon_holstered = false;
+
+        let mut night = day.clone();
+        night.is_night_mission = true;
+
+        let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_day = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_night = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8(&mut rgba_fallback, w, h, &day);
+        composite_hud_rgba8_with_assets(&mut rgba_day, w, h, &day, Some(&assets));
+        composite_hud_rgba8_with_assets(&mut rgba_night, w, h, &night, Some(&assets));
+
+        // Real assets must visibly differ from procedural fallback, and day vs night dials must differ.
+        assert_ne!(rgba_day, rgba_fallback);
+        assert_ne!(rgba_day, rgba_night);
+
+        // Radar disc center area should contain warm Lost Heaven map pixels from `city_map`.
+        let rx = (layout.radar_cx + 12.0).round() as usize;
+        let ry = (layout.radar_cy + 12.0).round() as usize;
+        let r_idx = (ry * (w as usize) + rx) * 4;
+        assert!(
+            rgba_day[r_idx] > 120 && rgba_day[r_idx + 1] > 100 && rgba_day[r_idx + 3] > 200,
+            "expected warm 0mapar.bmp street map pixel in radar disc, got {:?}",
+            &rgba_day[r_idx..r_idx + 4]
+        );
+
+        // Speedometer day (ivory dial) vs night (green illuminated dial) should differ inside dial.
+        let sx = (layout.speedo_cx + 16.0).round() as usize;
+        let sy = (layout.speedo_cy - 16.0).round() as usize;
+        let s_idx = (sy * (w as usize) + sx) * 4;
+        assert!(
+            rgba_day[s_idx] > rgba_night[s_idx] + 80,
+            "expected brighter day dial pixel vs night dial pixel: day={:?}, night={:?}",
+            &rgba_day[s_idx..s_idx + 4],
+            &rgba_night[s_idx..s_idx + 4]
+        );
+
+        // Movie-style Czech subtitles with MafiaBitmapFont must NOT draw a bulky dark box:
+        // verify top-left corner of the fallback subtitle box stays transparent while text pixels exist.
+        let sub_geom =
+            subtitle_bar_geometry(w, h, &layout, &day).expect("subtitle geometry expected");
+        let box_corner_idx =
+            ((sub_geom.y.round() as usize) * (w as usize) + (sub_geom.x.round() as usize)) * 4;
+        assert!(
+            rgba_fallback[box_corner_idx + 3] > 180,
+            "fallback subtitle should have opaque gold border"
+        );
+        assert_eq!(
+            rgba_day[box_corner_idx + 3],
+            0,
+            "asset-backed movie-style subtitle should not draw a bulky dark box border"
+        );
+        let sub_band_alpha = count_nonzero_alpha(&rgba_day, w, w / 4, h - 72, (w * 3) / 4, h - 8);
+        assert!(
+            sub_band_alpha > 400,
+            "expected rendered Czech subtitle glyph pixels near bottom center, got {sub_band_alpha}"
+        );
+
+        // Build overlay texture helper with assets must match direct composite.
+        let tex = build_hud_overlay_texture_with_assets(w, h, &day, Some(&assets));
+        assert_eq!(tex.width, w);
+        assert_eq!(tex.height, h);
+        assert_eq!(tex.rgba, rgba_day);
+    }
+
+    #[test]
+    fn composite_hud_with_assets_renders_parchment_pause_menu() {
+        let (w, h) = (960u32, 540u32);
+        let assets = synthetic_hud_assets();
+
+        let mut hud = sample_telemetry(false);
+        hud.pause_menu = Some(PauseMenuOverlay::czech_default(0));
+
+        let mut rgba_fallback = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_parchment = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_fallback, w, h, &hud);
+        composite_hud_rgba8_with_assets(&mut rgba_parchment, w, h, &hud, Some(&assets));
+
+        assert_ne!(rgba_fallback, rgba_parchment);
+
+        // Inside the pause modal body (near center-right below selected row 0), parchment is bright warm tan.
+        let px = (w / 2 + 60) as usize;
+        let py = (h / 2 + 40) as usize;
+        let idx = (py * (w as usize) + px) * 4;
+        assert!(
+            rgba_parchment[idx] > 170
+                && rgba_parchment[idx + 1] > 150
+                && rgba_parchment[idx] > rgba_fallback[idx] + 100,
+            "expected bright papir3.tga parchment pixel in pause menu, got parchment={:?}, fallback={:?}",
+            &rgba_parchment[idx..idx + 4],
+            &rgba_fallback[idx..idx + 4]
+        );
+    }
+
+    #[test]
+    fn composite_hud_with_assets_handles_tiny_and_standard_viewports_without_panic() {
+        let assets = synthetic_hud_assets();
+        let mut hud = sample_telemetry(true);
+        hud.police_alert = PoliceAlertKind::Wanted;
+        hud.speed_limiter_on = true;
+        hud.mission_banner = Some("MISE SPLNĚNA".to_string());
+        hud.objective_distance_m = Some(42.0);
+        hud.pause_menu = Some(PauseMenuOverlay::czech_default(1));
+
+        for (w, h) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360), (1280, 720)] {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut rgba, w, h, &hud, Some(&assets));
         }
     }
 }

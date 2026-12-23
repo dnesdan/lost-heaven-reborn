@@ -18,6 +18,7 @@ pub(crate) mod session_visual_environment;
 
 use self::session_visual_environment::apply_session_visual_environment;
 use lhr_engine::{
+    frame_transform::FrameKind,
     game_camera_projection::GameCameraProjection,
     game_init_order::{InitStep, PresentedFrame},
     game_loadsave_controls::profile_bindings_after_load_save_init,
@@ -27,7 +28,8 @@ use lhr_engine::{
     indicators::IndicatorsState,
     load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame},
     loading_surface::LoadingSwapchain,
-    mise01_mission::Mise01MissionState,
+    mafia_hud_assets::MafiaHudAssets,
+    mise01_mission::{Mise01MissionState, Mise01Phase},
     mission_load_session::{
         FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
         FreerideStep, GameTickReport, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
@@ -41,13 +43,15 @@ use lhr_engine::{
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
     session_hud_overlay::{
-        build_hud_overlay_mesh, build_hud_overlay_texture, composite_hud_on_png,
-        load_localized_text_db, telemetry_from_session_with_text, HudTextLookup, LiveHudTelemetry,
-        PauseMenuOverlay, RadarBlip, RadarBlipKind,
+        build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
+        composite_hud_on_png_with_assets, load_localized_text_db, telemetry_from_session_with_text,
+        HudTextLookup, LiveHudTelemetry, PauseMenuOverlay, PoliceAlertKind, RadarBlip,
+        RadarBlipKind,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
-        release_gameplay_audio_bridge, GameplayAudioBridge, GameplayAudioSlot,
+        mafia_music, release_gameplay_audio_bridge, sync_gameplay_audio, AudioCueInput,
+        GameplayAudioBridge, GameplayAudioSlot,
     },
 };
 use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Scene, Vertex};
@@ -104,6 +108,369 @@ const CAMERA_MODE_LABELS: [&str; 3] = ["FOLLOW", "FAR", "HOOD"];
 
 fn camera_mode_label_for(mode: u8) -> &'static str {
     CAMERA_MODE_LABELS[(mode as usize) % CAMERA_MODE_LABELS.len()]
+}
+
+/// Returns `true` for menu and cutscene scenes (`00menu`, `intro`,
+/// `intermezzo*`, `fmv*`, case-insensitive) that should use their authored
+/// scene camera and suppress the in-game combat HUD.
+pub fn is_menu_or_cutscene_mission(mission: &str) -> bool {
+    let lower = mission.trim().to_ascii_lowercase();
+    lower == "00menu"
+        || lower == "intro"
+        || lower.starts_with("intermezzo")
+        || lower.starts_with("fmv")
+}
+
+/// Returns `true` for night missions (`mise01`, `freeridenoc`, `freekrajinanoc`,
+/// or any mission name containing `"noc"`, case-insensitive) that should render
+/// the illuminated night speedometer (`2intnoc.tga`).
+pub fn is_night_mission(mission: &str) -> bool {
+    let lower = mission.trim().to_ascii_lowercase();
+    lower == "mise01"
+        || lower == "freeridenoc"
+        || lower == "freekrajinanoc"
+        || lower.contains("noc")
+}
+
+/// Resolved authored or interior-framed scene camera pose in PC source space
+/// (`+Y` up, `+Z` forward; reflected to `[x, y, -z]` for GPU presentation).
+#[derive(Clone, Debug, PartialEq)]
+struct SceneCameraPose {
+    frame_name: String,
+    eye_pc: [f32; 3],
+    forward_pc: [f32; 3],
+    up_pc: [f32; 3],
+    vertical_fov_radians: f32,
+    near: f32,
+    far: f32,
+}
+
+fn is_named_scene_camera(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "camera" | "kamera" | "cam01" | "menu_cam" | "intro_pos"
+    )
+}
+
+fn vec3_is_finite(v: [f32; 3]) -> bool {
+    v.iter().all(|c| c.is_finite())
+}
+
+fn vec3_is_nonzero(v: [f32; 3]) -> bool {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 1e-8
+}
+
+fn extract_pose_from_matrix(
+    elements: [f32; 16],
+    frame_name: String,
+    vertical_fov_radians: f32,
+    near: f32,
+    far: f32,
+) -> Option<SceneCameraPose> {
+    let eye_pc = [elements[12], elements[13], elements[14]];
+    let raw_fwd = [elements[8], elements[9], elements[10]];
+    let raw_up = [elements[4], elements[5], elements[6]];
+    if !vec3_is_finite(eye_pc) || !vec3_is_finite(raw_fwd) || !vec3_is_finite(raw_up) {
+        return None;
+    }
+    let fwd_vec = glam::Vec3::from_array(raw_fwd);
+    if fwd_vec.length_squared() < 1e-8 {
+        return None;
+    }
+    let fwd_norm = fwd_vec.normalize();
+    let up_vec = glam::Vec3::from_array(raw_up);
+    let up_norm = if up_vec.length_squared() >= 1e-8
+        && fwd_norm.cross(up_vec.normalize()).length_squared() >= 1e-6
+    {
+        up_vec.normalize()
+    } else if fwd_norm.y.abs() < 0.99 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::Z
+    };
+    Some(SceneCameraPose {
+        frame_name,
+        eye_pc,
+        forward_pc: fwd_norm.to_array(),
+        up_pc: up_norm.to_array(),
+        vertical_fov_radians,
+        near,
+        far,
+    })
+}
+
+/// Inspect `session.arena()` for a live `FrameKind::Camera` (or frame named
+/// `"Camera"` / `"kamera"` / `"cam01"` / `"menu_cam"` / `"intro_pos"`) and
+/// extract its world position, forward look direction, and up vector.
+fn extract_scene_camera_pose(session: &MissionLoadSession) -> Option<SceneCameraPose> {
+    let scene_key = session.scene().ok().flatten()?;
+    let arena = session.arena();
+    let active_camera_frame = arena
+        .scene_active_camera(scene_key)
+        .ok()
+        .flatten()
+        .map(|cam| cam.frame());
+
+    let mut stack = vec![scene_key.root()];
+    if let Ok(scene) = arena.scene(scene_key) {
+        for &sector in &scene.sectors {
+            stack.push(sector.frame());
+        }
+    }
+    if let Some(cam_frame) = active_camera_frame {
+        stack.push(cam_frame);
+    }
+
+    let mut visited = Vec::new();
+    let mut best: Option<(u8, SceneCameraPose)> = None;
+
+    while let Some(key) = stack.pop() {
+        if visited.contains(&key) {
+            continue;
+        }
+        visited.push(key);
+        if let Ok(links) = arena.links(key) {
+            if let Some(child) = links.child {
+                stack.push(child);
+            }
+            if let Some(next) = links.next {
+                stack.push(next);
+            }
+        }
+        let Ok(state) = arena.state(key) else {
+            continue;
+        };
+        let raw_name = arena.frame_name_or_empty(key).unwrap_or(&[]);
+        let frame_name = String::from_utf8_lossy(raw_name).trim().to_string();
+        let is_camera_kind = state.kind == FrameKind::Camera;
+        let is_named_cam = is_named_scene_camera(&frame_name);
+        if !is_camera_kind && !is_named_cam {
+            continue;
+        }
+
+        // Prefer world matrix; fall back to local matrix if world has not yet
+        // been propagated from a non-zero local transform.
+        let world_pos = [
+            state.world.elements[12],
+            state.world.elements[13],
+            state.world.elements[14],
+        ];
+        let local_pos = [
+            state.local.elements[12],
+            state.local.elements[13],
+            state.local.elements[14],
+        ];
+        let elements = if vec3_is_finite(world_pos)
+            && (vec3_is_nonzero(world_pos) || !vec3_is_nonzero(local_pos))
+        {
+            state.world.elements
+        } else {
+            state.local.elements
+        };
+
+        let mut vfov = 50.0_f32.to_radians();
+        let mut near = 0.1_f32;
+        let mut far = 500.0_f32;
+        if is_camera_kind {
+            if let Ok(cam_key) = arena.camera_key(key) {
+                if let Ok(Some(hfov)) = arena.camera_fov(cam_key) {
+                    if hfov.is_finite() && (0.2..2.8).contains(&hfov) {
+                        // Convert horizontal FOV at 4:3 nominal aspect to vertical FOV.
+                        vfov = (2.0 * ((hfov * 0.5).tan() * 0.75).atan()).clamp(0.35, 1.8);
+                    }
+                }
+                if let Ok(Some([cam_near, cam_far])) = arena.camera_clip_range(cam_key) {
+                    if cam_near.is_finite() && cam_near > 0.01 {
+                        near = cam_near.clamp(0.05, 2.0);
+                    }
+                    if cam_far.is_finite() && cam_far > near + 10.0 {
+                        far = cam_far.clamp(50.0, 10_000.0);
+                    }
+                }
+            }
+        }
+
+        let display_name = if frame_name.is_empty() {
+            format!("Camera#{:?}", key)
+        } else {
+            frame_name.clone()
+        };
+        let Some(pose) = extract_pose_from_matrix(elements, display_name, vfov, near, far) else {
+            continue;
+        };
+
+        let has_nonzero_pos = vec3_is_nonzero(pose.eye_pc);
+        let is_active = active_camera_frame == Some(key);
+        let priority: u8 = match (is_camera_kind, is_named_cam, has_nonzero_pos, is_active) {
+            (true, true, true, _) => 0,
+            (false, true, true, _) => 1,
+            (true, false, true, false) => 2,
+            (true, false, true, true) => 3,
+            (true, true, false, _) => 4,
+            (false, true, false, _) => 5,
+            (true, false, false, false) => 6,
+            _ => 7,
+        };
+
+        if best
+            .as_ref()
+            .is_none_or(|(best_prio, _)| priority < *best_prio)
+        {
+            best = Some((priority, pose));
+        }
+    }
+
+    best.map(|(_, pose)| pose)
+}
+
+fn accumulate_mesh_bounds(mesh: &Mesh, min: &mut glam::Vec3, max: &mut glam::Vec3) {
+    for vertex in &mesh.vertices {
+        let p = glam::Vec3::from_array(vertex.position);
+        if p.is_finite() {
+            *min = min.min(p);
+            *max = max.max(p);
+        }
+    }
+}
+
+fn static_mesh_bounds_gpu(
+    meshes: &[Mesh],
+    main_draws: &[usize],
+) -> Option<(glam::Vec3, glam::Vec3)> {
+    let mut min = glam::Vec3::splat(f32::INFINITY);
+    let mut max = glam::Vec3::splat(f32::NEG_INFINITY);
+
+    if !main_draws.is_empty() {
+        for &idx in main_draws {
+            if let Some(mesh) = meshes.get(idx) {
+                accumulate_mesh_bounds(mesh, &mut min, &mut max);
+            }
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        for mesh in meshes {
+            accumulate_mesh_bounds(mesh, &mut min, &mut max);
+        }
+    }
+    if min.is_finite() && max.is_finite() && min.cmple(max).all() {
+        Some((min, max))
+    } else {
+        None
+    }
+}
+
+fn pose_eye_is_near_room_bounds(
+    pose: &SceneCameraPose,
+    meshes: &[Mesh],
+    main_draws: &[usize],
+) -> bool {
+    let Some((min_gpu, max_gpu)) = static_mesh_bounds_gpu(meshes, main_draws) else {
+        return true;
+    };
+    let extent = (max_gpu - min_gpu).max(glam::Vec3::splat(2.0));
+    let margin = extent * 0.5;
+    let eye_gpu = glam::Vec3::new(pose.eye_pc[0], pose.eye_pc[1], -pose.eye_pc[2]);
+    eye_gpu.cmpge(min_gpu - margin).all() && eye_gpu.cmple(max_gpu + margin).all()
+}
+
+/// Compute a clean interior camera pose strictly inside the room's static-mesh
+/// bounding box, looking toward the desk/room center (never floating outside at
+/// `[10.0, 5.0, 10.0]`).
+fn compute_interior_room_camera(meshes: &[Mesh], main_draws: &[usize]) -> Option<SceneCameraPose> {
+    let (min_gpu, max_gpu) = static_mesh_bounds_gpu(meshes, main_draws)?;
+    let extent = max_gpu - min_gpu;
+    if extent.length_squared() < 1e-4 {
+        return None;
+    }
+    let center_gpu = (min_gpu + max_gpu) * 0.5;
+    let margin = extent * 0.12;
+    let raw_eye = center_gpu + glam::Vec3::new(-extent.x * 0.25, extent.y * 0.06, extent.z * 0.25);
+    let eye_gpu = raw_eye.clamp(min_gpu + margin, max_gpu - margin);
+    let target_gpu = center_gpu - glam::Vec3::new(0.0, extent.y * 0.08, 0.0);
+    let fwd_gpu = (target_gpu - eye_gpu)
+        .try_normalize()
+        .unwrap_or(glam::Vec3::NEG_Z);
+    let radius = extent.length().max(1.0) * 0.5;
+
+    Some(SceneCameraPose {
+        frame_name: "interior_room_bounds".into(),
+        eye_pc: [eye_gpu.x, eye_gpu.y, -eye_gpu.z],
+        forward_pc: [fwd_gpu.x, fwd_gpu.y, -fwd_gpu.z],
+        up_pc: [0.0, 1.0, 0.0],
+        vertical_fov_radians: 50.0_f32.to_radians(),
+        near: (radius / 500.0).clamp(0.05, 0.5),
+        far: (radius * 20.0).clamp(100.0, 5000.0),
+    })
+}
+
+fn apply_scene_camera_to_frame(
+    pose: &SceneCameraPose,
+    viewport: [u32; 2],
+    frame: &mut lhr_render::SceneRenderFrame,
+) {
+    let aspect = (viewport[0].max(1) as f32) / (viewport[1].max(1) as f32);
+    let eye_gpu = glam::Vec3::new(pose.eye_pc[0], pose.eye_pc[1], -pose.eye_pc[2]);
+    let fwd_gpu = glam::Vec3::new(pose.forward_pc[0], pose.forward_pc[1], -pose.forward_pc[2])
+        .normalize_or_zero();
+    if fwd_gpu.length_squared() < 1e-6 {
+        return;
+    }
+    let mut up_gpu =
+        glam::Vec3::new(pose.up_pc[0], pose.up_pc[1], -pose.up_pc[2]).normalize_or_zero();
+    if up_gpu.length_squared() < 1e-6 || fwd_gpu.cross(up_gpu).length_squared() < 1e-6 {
+        up_gpu = if fwd_gpu.y.abs() < 0.99 {
+            glam::Vec3::Y
+        } else {
+            glam::Vec3::Z
+        };
+    }
+    let target_gpu = eye_gpu + fwd_gpu * 10.0;
+    let proj = glam::Mat4::perspective_rh(
+        pose.vertical_fov_radians
+            .clamp(0.1, std::f32::consts::PI - 0.1),
+        aspect,
+        pose.near.max(0.05),
+        pose.far.max(pose.near + 10.0),
+    );
+    let view = glam::Mat4::look_at_rh(eye_gpu, target_gpu, up_gpu);
+    let vp = proj * view;
+    if vp.is_finite() {
+        frame.main.view_projection = vp;
+        frame.near.view_projection = vp;
+    }
+    let backdrop_view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, fwd_gpu, up_gpu);
+    let backdrop_vp = proj * backdrop_view;
+    if backdrop_vp.is_finite() {
+        frame.backdrop.view_projection = backdrop_vp;
+    }
+}
+
+fn resolve_scene_camera_for_snapshot(
+    boot_camera: Option<&SceneCameraPose>,
+    snapshot: &mut lhr_engine::scene_render::CanonicalSceneSnapshot,
+    viewport: [u32; 2],
+    summary: &mut TickSummary,
+) {
+    let chosen = boot_camera
+        .filter(|pose| {
+            pose_eye_is_near_room_bounds(pose, &snapshot.scene.meshes, &snapshot.frame.main.draws)
+        })
+        .cloned()
+        .or_else(|| {
+            compute_interior_room_camera(&snapshot.scene.meshes, &snapshot.frame.main.draws)
+        })
+        .or_else(|| boot_camera.cloned());
+
+    if let Some(pose) = chosen {
+        apply_scene_camera_to_frame(&pose, viewport, &mut snapshot.frame);
+        summary.camera_pos = pose.eye_pc;
+        summary.camera_target = [
+            pose.eye_pc[0] + pose.forward_pc[0] * 10.0,
+            pose.eye_pc[1] + pose.forward_pc[1] * 10.0,
+            pose.eye_pc[2] + pose.forward_pc[2] * 10.0,
+        ];
+    }
 }
 
 /// Default Freeride selection (`CAR=1, FLAGS=0, LOCATION=1, TRAFFIC=1.0, PEDESTRIANS=1.0, POLICE=1.0`).
@@ -277,6 +644,9 @@ pub struct ScriptedCaptureConfig {
     pub script: ScriptedAction,
     pub ticks: u32,
     pub output_path: PathBuf,
+    /// Optional 44.1 kHz stereo WAV export of the real Mafia 1 OGG soundtrack
+    /// for the mission (`--gameplay-audio-out`).
+    pub audio_out_path: Option<PathBuf>,
     /// Optional intermediate captures `(tick_1_based, path)` recorded during the run.
     /// The final frame is always written to [`Self::output_path`] after all ticks complete.
     pub extra_captures: Vec<(u32, PathBuf)>,
@@ -301,6 +671,7 @@ impl ScriptedCaptureConfig {
             script,
             ticks,
             output_path,
+            audio_out_path: None,
             extra_captures: Vec::new(),
             viewport: DEFAULT_CAPTURE_VIEWPORT,
             linear_filtering: false,
@@ -320,6 +691,11 @@ impl ScriptedCaptureConfig {
         }
         if self.output_path.as_os_str().is_empty() {
             return Err("Scripted gameplay capture requires a non-empty output path".into());
+        }
+        if let Some(ref audio_path) = self.audio_out_path {
+            if audio_path.as_os_str().is_empty() {
+                return Err("Scripted gameplay audio output path must not be empty".into());
+            }
         }
         for (tick, path) in &self.extra_captures {
             if *tick == 0 || *tick > self.ticks {
@@ -359,6 +735,7 @@ pub struct ScriptedCaptureReport {
     pub final_traffic_cars_moved: usize,
     pub final_pedestrians_moved: usize,
     pub final_pedestrians_animated: usize,
+    pub final_mission_humans_animated: usize,
     pub final_headlights_lit: usize,
     pub final_railways_moved: usize,
     pub final_bridges_updated: usize,
@@ -407,14 +784,15 @@ impl InteractiveGameplayConfig {
 }
 
 /// Tracks held movement/orbit keys and single-tick edge-triggered actions
-/// (`E` enter/exit car, `C` cycle camera, `L` headlights, `1`/`2`/`Q`/`F`
-/// weapons, `F12` screenshot) for the interactive DX12 window loop.
+/// (`E` enter/exit car, `C` cycle camera, `L` headlights, `F5` speed limiter,
+/// `1`/`2`/`Q`/`F` weapons, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
     pending_enter_exit_car: bool,
     pending_camera_cycle: bool,
     pending_toggle_headlights: bool,
+    pending_toggle_speed_limiter: bool,
     pending_select_weapon: Option<u8>,
     pending_toggle_holster: bool,
     pending_fire_weapon: bool,
@@ -444,6 +822,7 @@ impl InteractiveInputTracker {
                 KeyCode::KeyE => self.pending_enter_exit_car = true,
                 KeyCode::KeyC => self.pending_camera_cycle = true,
                 KeyCode::KeyL => self.pending_toggle_headlights = true,
+                KeyCode::F5 => self.pending_toggle_speed_limiter = true,
                 KeyCode::Digit1 => self.pending_select_weapon = Some(1),
                 KeyCode::Digit2 => self.pending_select_weapon = Some(2),
                 KeyCode::KeyQ => self.pending_toggle_holster = true,
@@ -463,6 +842,7 @@ impl InteractiveInputTracker {
         self.pending_enter_exit_car = false;
         self.pending_camera_cycle = false;
         self.pending_toggle_headlights = false;
+        self.pending_toggle_speed_limiter = false;
         self.pending_select_weapon = None;
         self.pending_toggle_holster = false;
         self.pending_fire_weapon = false;
@@ -471,7 +851,7 @@ impl InteractiveInputTracker {
 
     /// Consume input for one fixed 16 ms gameplay tick. Held movement and
     /// camera orbit keys persist until released; edge-triggered keys (`E`,
-    /// `C`, `L`, `1`/`2`, `Q`, `F`) fire for a single tick only.
+    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`) fire for a single tick only.
     pub fn take_tick_input(&mut self) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
@@ -487,6 +867,7 @@ impl InteractiveInputTracker {
         let enter_exit_car_pressed = std::mem::take(&mut self.pending_enter_exit_car);
         let camera_cycle_pressed = std::mem::take(&mut self.pending_camera_cycle);
         let toggle_headlights = std::mem::take(&mut self.pending_toggle_headlights);
+        let toggle_speed_limiter = std::mem::take(&mut self.pending_toggle_speed_limiter);
         let select_weapon_slot = self.pending_select_weapon.take();
         let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
@@ -501,6 +882,7 @@ impl InteractiveInputTracker {
             enter_exit_car_pressed,
             camera_cycle_pressed,
             toggle_headlights,
+            toggle_speed_limiter,
             select_weapon_slot,
             toggle_holster,
             fire_weapon,
@@ -593,6 +975,7 @@ struct TickSummary {
     traffic_cars_moved: usize,
     pedestrians_moved: usize,
     pedestrians_animated: usize,
+    mission_humans_animated: usize,
     headlights_lit: usize,
     railways_moved: usize,
     bridges_updated: usize,
@@ -613,6 +996,7 @@ impl TickSummary {
             traffic_cars_moved: report.city_tick.traffic_cars_moved,
             pedestrians_moved: report.city_tick.pedestrians_moved,
             pedestrians_animated: report.city_tick.pedestrians_animated,
+            mission_humans_animated: report.city_tick.mission_humans_animated,
             headlights_lit: report.city_tick.headlights_lit,
             railways_moved: report.city_tick.railways_moved,
             bridges_updated: report.city_tick.bridges_updated,
@@ -744,6 +1128,8 @@ struct BootInfo {
     initial_streamed_blocks: usize,
     initial_streamed_models: usize,
     initial_player_pos: [f32; 3],
+    has_player_actor: bool,
+    scene_camera: Option<SceneCameraPose>,
 }
 
 /// Cleanly retire retained program runtimes and run terminal disposal on
@@ -953,6 +1339,22 @@ fn boot_mission_session_inner(
         .player_select()
         .map(|select| select.player_pos)
         .unwrap_or([0.0; 3]);
+    let has_player_actor = session
+        .player_select()
+        .and_then(|select| select.player)
+        .is_some();
+    let scene_camera = if is_menu_or_cutscene_mission(mission) || !has_player_actor {
+        let pose = extract_scene_camera_pose(session);
+        if let Some(ref cam) = pose {
+            println!(
+                "Scene camera resolved for '{mission}': frame='{}' eye={:?} forward={:?}",
+                cam.frame_name, cam.eye_pc, cam.forward_pc
+            );
+        }
+        pose
+    } else {
+        None
+    };
     let initial_player_yaw = session.gameplay_tick_state().player_yaw;
     session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
 
@@ -960,6 +1362,8 @@ fn boot_mission_session_inner(
         initial_streamed_blocks: initial_stream.blocks_activated,
         initial_streamed_models: initial_stream.models_spawned,
         initial_player_pos,
+        has_player_actor,
+        scene_camera,
     })
 }
 
@@ -1063,16 +1467,12 @@ impl SceneGpuSync {
         Ok(())
     }
 
-    /// Synchronize the live fullscreen 1930s Mafia HUD overlay at the trailing
-    /// draw slot (`self.meshes.len()`), updating its GPU texture in-place at
-    /// steady viewport size and cleanly replacing it on window resize.
-    fn sync_hud_overlay(
+    fn sync_hud_overlay_texture(
         &mut self,
         renderer: &mut Renderer,
         viewport: [u32; 2],
-        telemetry: &LiveHudTelemetry,
+        texture: lhr_render::Texture,
     ) -> Result<(), String> {
-        let texture = build_hud_overlay_texture(viewport[0], viewport[1], telemetry);
         let design = [viewport[0] as f32, viewport[1] as f32];
         match hud_overlay_slot_action(self.meshes.len(), self.hud_overlay_viewport, viewport) {
             HudOverlaySlotAction::UpdateInPlace(hud_index) => {
@@ -1090,6 +1490,40 @@ impl SceneGpuSync {
             }
         }
         Ok(())
+    }
+
+    /// Synchronize the live fullscreen 1930s Mafia HUD overlay at the trailing
+    /// draw slot (`self.meshes.len()`), updating its GPU texture in-place at
+    /// steady viewport size and cleanly replacing it on window resize.
+    fn sync_hud_overlay(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: [u32; 2],
+        telemetry: &LiveHudTelemetry,
+        hud_assets: Option<&MafiaHudAssets>,
+    ) -> Result<(), String> {
+        let texture =
+            build_hud_overlay_texture_with_assets(viewport[0], viewport[1], telemetry, hud_assets);
+        self.sync_hud_overlay_texture(renderer, viewport, texture)
+    }
+
+    /// Synchronize a fully transparent HUD overlay (suppressing the in-game
+    /// combat HUD on menu and cutscene scenes while preserving the trailing
+    /// overlay draw slot so opening the `Esc` pause menu remains seamless).
+    fn sync_empty_hud_overlay(
+        &mut self,
+        renderer: &mut Renderer,
+        viewport: [u32; 2],
+    ) -> Result<(), String> {
+        let w = viewport[0].max(1);
+        let h = viewport[1].max(1);
+        let texture = lhr_render::Texture {
+            width: w,
+            height: h,
+            rgba: vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)],
+            repeat: [false, false],
+        };
+        self.sync_hud_overlay_texture(renderer, viewport, texture)
     }
 }
 
@@ -1211,6 +1645,8 @@ fn build_live_hud_telemetry(
         live_camera_label,
         summary.tick_count,
     );
+    hud.is_night_mission = is_night_mission(mission_label);
+    hud.speed_limiter_on = tick_state.speed_limiter_enabled;
     apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
     hud
 }
@@ -1219,19 +1655,25 @@ fn build_live_hud_telemetry(
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
     text_db: Option<&lhr_assets::TextDb>,
+    hud_assets: Option<&MafiaHudAssets>,
     renderer: &mut Renderer,
     gpu_sync: &mut SceneGpuSync,
     viewport: [u32; 2],
     sequence: &mut SceneSnapshotSequence,
-    summary: &TickSummary,
+    summary: &mut TickSummary,
     mission_label: &str,
     camera_mode_label: &'static str,
+    use_scene_camera: bool,
+    boot_scene_camera: Option<&SceneCameraPose>,
     path: &Path,
 ) -> Result<(), String> {
     ensure_parent_dir(path)?;
-    let snapshot = session
+    let mut snapshot = session
         .snapshot_loaded_scene(viewport, sequence)
         .map_err(|error| format!("Snapshot loaded scene failed: {error}"))?;
+    if use_scene_camera {
+        resolve_scene_camera_for_snapshot(boot_scene_camera, &mut snapshot, viewport, summary);
+    }
     let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
     apply_session_visual_environment(
         renderer,
@@ -1251,10 +1693,13 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    let telemetry =
-        build_live_hud_telemetry(session, text_db, summary, mission_label, camera_mode_label);
-    composite_hud_on_png(path, &telemetry)
-        .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))
+    if !is_menu_or_cutscene_mission(mission_label) {
+        let telemetry =
+            build_live_hud_telemetry(session, text_db, summary, mission_label, camera_mode_label);
+        composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
+            .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Boot a mission, execute scripted 16 ms gameplay ticks, capture DX12 GPU
@@ -1285,13 +1730,14 @@ pub fn run_scripted_gameplay_capture(
                 ));
             }
             println!(
-                "Gameplay city summary: mission={} ticks={} traffic_cars={} (moved={}) pedestrians={} (animated={}) headlights_lit={} railways={} bridges={}",
+                "Gameplay city summary: mission={} ticks={} traffic_cars={} (moved={}) pedestrians={} (animated={}) mission_humans_animated={} headlights_lit={} railways={} bridges={}",
                 report.mission,
                 report.ticks_executed,
                 report.final_traffic_cars_active,
                 report.final_traffic_cars_moved,
                 report.final_pedestrians_moved,
                 report.final_pedestrians_animated,
+                report.final_mission_humans_animated,
                 report.final_headlights_lit,
                 report.final_railways_moved,
                 report.final_bridges_updated,
@@ -1341,12 +1787,14 @@ fn execute_scripted_capture(
     ))
     .map_err(|error| format!("Offscreen DX12 renderer initialization failed: {error}"))?;
     let mut gpu_sync = SceneGpuSync::default();
-    let text_db = lhr_assets::Installation::open(&config.root)
-        .ok()
-        .and_then(|installation| load_localized_text_db(&installation));
+    let installation_opt = lhr_assets::Installation::open(&config.root).ok();
+    let text_db = installation_opt.as_ref().and_then(load_localized_text_db);
+    let hud_assets = installation_opt.as_ref().map(MafiaHudAssets::load);
 
     let mission_label = config.mission.to_ascii_uppercase();
     let camera_mode_label = CAMERA_MODE_LABELS[0];
+    let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
+        || (!boot_info.has_player_actor && boot_info.scene_camera.is_some());
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
     let mut player_anim_ticked_frames: u64 = 0;
@@ -1358,38 +1806,47 @@ fn execute_scripted_capture(
     };
 
     for tick_idx in 0..config.ticks {
-        let mut input = config.script.input_for_tick(tick_idx, summary.in_car);
-        if config.script == ScriptedAction::CityShowcase
-            && input.toggle_headlights
-            && session.headlights_active()
-        {
-            // Keep headlights ON during city-showcase even in night missions.
-            input.toggle_headlights = false;
-        }
-        let report = session
-            .tick_gameplay(FIXED_TICK_MS, &input)
-            .map_err(|error| format!("tick_gameplay failed at tick {}: {error}", tick_idx + 1))?;
-        let _dt_ms = report.dt_ms;
-        total_streamed_blocks += report.streamed_blocks_activated;
-        total_streamed_models += report.streamed_models_spawned;
-        if report.player_anim_ticked {
-            player_anim_ticked_frames += 1;
-        }
-        summary = TickSummary::from_report(&report);
-
         let completed_tick = tick_idx + 1;
+        if use_scene_camera {
+            summary.tick_count = u64::from(completed_tick);
+        } else {
+            let mut input = config.script.input_for_tick(tick_idx, summary.in_car);
+            if config.script == ScriptedAction::CityShowcase
+                && input.toggle_headlights
+                && session.headlights_active()
+            {
+                // Keep headlights ON during city-showcase even in night missions.
+                input.toggle_headlights = false;
+            }
+            let report = session
+                .tick_gameplay(FIXED_TICK_MS, &input)
+                .map_err(|error| {
+                    format!("tick_gameplay failed at tick {completed_tick}: {error}")
+                })?;
+            let _dt_ms = report.dt_ms;
+            total_streamed_blocks += report.streamed_blocks_activated;
+            total_streamed_models += report.streamed_models_spawned;
+            if report.player_anim_ticked {
+                player_anim_ticked_frames += 1;
+            }
+            summary = TickSummary::from_report(&report);
+        }
+
         for (target_tick, extra_path) in &config.extra_captures {
             if *target_tick == completed_tick {
                 capture_frame_with_hud(
                     session,
                     text_db.as_ref(),
+                    hud_assets.as_ref(),
                     &mut renderer,
                     &mut gpu_sync,
                     config.viewport,
                     sequence,
-                    &summary,
+                    &mut summary,
                     &mission_label,
                     camera_mode_label,
+                    use_scene_camera,
+                    boot_info.scene_camera.as_ref(),
                     extra_path,
                 )?;
                 captured_paths.push(extra_path.clone());
@@ -1400,16 +1857,67 @@ fn execute_scripted_capture(
     capture_frame_with_hud(
         session,
         text_db.as_ref(),
+        hud_assets.as_ref(),
         &mut renderer,
         &mut gpu_sync,
         config.viewport,
         sequence,
-        &summary,
+        &mut summary,
         &mission_label,
         camera_mode_label,
+        use_scene_camera,
+        boot_info.scene_camera.as_ref(),
         &config.output_path,
     )?;
     captured_paths.push(config.output_path.clone());
+
+    if let Some(ref audio_out_path) = config.audio_out_path {
+        let duration_s =
+            ((f64::from(config.ticks) * f64::from(FIXED_TICK_MS) / 1000.0) as f32).max(2.0);
+        let mise01_state = &session.gameplay_tick_state().mise01;
+        let mise01_phase = if config.script == ScriptedAction::Mise01Playthrough {
+            Some(lhr_engine::mise01_mission::Mise01Phase::EscapeMorello)
+        } else {
+            mise01_state.active.then_some(mise01_state.phase)
+        };
+        let track = mafia_music::music_track_for_mission(&config.mission, mise01_phase);
+        if let Some(ref installation) = installation_opt {
+            match mafia_music::load_mission_music_pcm(installation, track, duration_s) {
+                Ok(pcm) => {
+                    if let Err(err) = ensure_parent_dir(audio_out_path).and_then(|()| {
+                        mafia_music::write_stereo_wav_i16(
+                            audio_out_path,
+                            &pcm,
+                            mafia_music::MUSIC_SAMPLE_RATE,
+                        )
+                    }) {
+                        eprintln!(
+                            "Note: failed to write scripted gameplay audio WAV {}: {err}",
+                            audio_out_path.display()
+                        );
+                    } else {
+                        println!(
+                            "Saved scripted gameplay soundtrack WAV: {} (track='{}', duration={:.2}s, samples={})",
+                            audio_out_path.display(),
+                            track,
+                            duration_s,
+                            pcm.len()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Note: scripted gameplay audio export skipped for track '{track}': {err}"
+                    );
+                }
+            }
+        } else {
+            eprintln!(
+                "Note: scripted gameplay audio export skipped: could not open installation at {}",
+                config.root.display()
+            );
+        }
+    }
 
     Ok(ScriptedCaptureReport {
         mission: config.mission.clone(),
@@ -1431,6 +1939,7 @@ fn execute_scripted_capture(
         final_traffic_cars_moved: summary.traffic_cars_moved,
         final_pedestrians_moved: summary.pedestrians_moved,
         final_pedestrians_animated: summary.pedestrians_animated,
+        final_mission_humans_animated: summary.mission_humans_animated,
         final_headlights_lit: summary.headlights_lit,
         final_railways_moved: summary.railways_moved,
         final_bridges_updated: summary.bridges_updated,
@@ -1572,8 +2081,10 @@ struct LiveSessionBootBundle {
     boot_info: BootInfo,
     sequence: SceneSnapshotSequence,
     text_db: Option<lhr_assets::TextDb>,
+    hud_assets: Option<MafiaHudAssets>,
     host_audio_bridge: GameplayAudioBridge,
     attached_sounds: usize,
+    initial_mise01_phase: Option<Mise01Phase>,
 }
 
 /// Reusable live DX12 gameplay session controller over [`MissionLoadSession`].
@@ -1589,7 +2100,9 @@ pub struct LiveGameplaySessionController {
     gpu_sync: SceneGpuSync,
     session: MissionLoadSession,
     text_db: Option<lhr_assets::TextDb>,
+    hud_assets: Option<MafiaHudAssets>,
     host_audio_bridge: GameplayAudioBridge,
+    last_mise01_phase: Option<Mise01Phase>,
     audio_output: Option<DeviceAudioOutput>,
     audio_pcm_buf: Vec<f32>,
     audio_frame_remainder: u64,
@@ -1603,6 +2116,8 @@ pub struct LiveGameplaySessionController {
     pause_menu_open: bool,
     pause_selected: usize,
     pending_pause_action: Option<PauseMenuAction>,
+    use_scene_camera: bool,
+    boot_scene_camera: Option<SceneCameraPose>,
 }
 
 impl LiveGameplaySessionController {
@@ -1630,15 +2145,35 @@ impl LiveGameplaySessionController {
         )?;
 
         let mut text_db = None;
+        let mut hud_assets = None;
         let mut host_audio_bridge = GameplayAudioBridge::default();
         let mut attached_sounds = 0usize;
+        let initial_mise01_phase = {
+            let mise01 = &session.gameplay_tick_state().mise01;
+            mise01.active.then_some(mise01.phase)
+        };
         if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
             text_db = load_localized_text_db(&installation);
+            hud_assets = Some(MafiaHudAssets::load(&installation));
             attached_sounds = attach_installation_gameplay_sounds(
                 &session,
                 &installation,
                 &mut host_audio_bridge,
             );
+            attached_sounds += host_audio_bridge
+                .attach_default_sfx_from_installation(session.audio(), &installation);
+            if let Err(error) = host_audio_bridge.load_and_play_mission_music(
+                &installation,
+                &config.mission,
+                initial_mise01_phase,
+                0.35,
+                45.0,
+            ) {
+                eprintln!(
+                    "Note: mission music load skipped for '{}': {error}",
+                    config.mission
+                );
+            }
         }
 
         if let Err(error) = apply_session_visual_environment(
@@ -1659,8 +2194,10 @@ impl LiveGameplaySessionController {
             boot_info,
             sequence,
             text_db,
+            hud_assets,
             host_audio_bridge,
             attached_sounds,
+            initial_mise01_phase,
         })
     }
 
@@ -1684,13 +2221,16 @@ impl LiveGameplaySessionController {
             };
 
         let mission_label = config.mission.to_ascii_uppercase();
+        let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
+            || (!bundle.boot_info.has_player_actor && bundle.boot_info.scene_camera.is_some());
+        let boot_scene_camera = bundle.boot_info.scene_camera;
         let summary = TickSummary {
             player_pos: bundle.boot_info.initial_player_pos,
             in_car: config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -1706,7 +2246,9 @@ impl LiveGameplaySessionController {
             gpu_sync: SceneGpuSync::default(),
             session: bundle.session,
             text_db: bundle.text_db,
+            hud_assets: bundle.hud_assets,
             host_audio_bridge: bundle.host_audio_bridge,
+            last_mise01_phase: bundle.initial_mise01_phase,
             audio_output,
             audio_pcm_buf: Vec::new(),
             audio_frame_remainder: 0,
@@ -1720,6 +2262,8 @@ impl LiveGameplaySessionController {
             pause_menu_open: false,
             pause_selected: 0,
             pending_pause_action: None,
+            use_scene_camera,
+            boot_scene_camera,
         }
     }
 
@@ -1919,17 +2463,76 @@ impl LiveGameplaySessionController {
             }
 
             for _ in 0..ticks_to_run {
-                let input = self.input.take_tick_input();
-                let report = self
-                    .session
-                    .tick_gameplay(FIXED_TICK_MS, &input)
-                    .map_err(|error| format!("tick_gameplay failed: {error}"))?;
-                self.summary = TickSummary::from_report(&report);
-                self.has_ticked = true;
+                let tick_dt_ms = if self.use_scene_camera {
+                    self.summary.tick_count = self.summary.tick_count.saturating_add(1);
+                    self.has_ticked = true;
+                    FIXED_TICK_MS
+                } else {
+                    let prev_in_car = self.summary.in_car;
+                    let input = self.input.take_tick_input();
+                    let report = self
+                        .session
+                        .tick_gameplay(FIXED_TICK_MS, &input)
+                        .map_err(|error| format!("tick_gameplay failed: {error}"))?;
+                    self.summary = TickSummary::from_report(&report);
+                    self.has_ticked = true;
+
+                    if report.in_car != prev_in_car {
+                        self.host_audio_bridge.trigger_car_door();
+                    }
+                    if input.fire_weapon {
+                        self.host_audio_bridge.trigger_gunshot();
+                    }
+                    let (siren_needed, car_rpm_norm, current_mise01_phase) = {
+                        let tick_state = self.session.gameplay_tick_state();
+                        (
+                            !matches!(tick_state.police_alert, PoliceAlertKind::None),
+                            tick_state.car_rpm.clamp(0.0, 1.0),
+                            tick_state.mise01.active.then_some(tick_state.mise01.phase),
+                        )
+                    };
+                    self.host_audio_bridge.set_siren(siren_needed);
+                    if current_mise01_phase != self.last_mise01_phase {
+                        self.last_mise01_phase = current_mise01_phase;
+                        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root)
+                        {
+                            if let Err(error) = self.host_audio_bridge.load_and_play_mission_music(
+                                &installation,
+                                &self.config.mission,
+                                current_mise01_phase,
+                                0.35,
+                                45.0,
+                            ) {
+                                eprintln!("Note: mission music phase switch skipped: {error}");
+                            }
+                        }
+                    }
+                    let cue_input = AudioCueInput {
+                        dt_s: report.dt_ms as f32 * 0.001,
+                        in_car: report.in_car,
+                        engine_running: report.in_car,
+                        car_speed_mps: report.car_speed_kmh / 3.6,
+                        car_gear: report.car_gear,
+                        car_rpm_norm,
+                        horn_pressed: input.horn_pressed,
+                        handbrake: input.sprint_or_handbrake,
+                        brake_input: input.backward,
+                        player_pos: report.player_pos,
+                        camera_pos: report.camera_pos,
+                        camera_target: report.camera_target,
+                        ..AudioCueInput::default()
+                    };
+                    let _ = sync_gameplay_audio(
+                        &mut self.session,
+                        &mut self.host_audio_bridge,
+                        &cue_input,
+                    );
+                    report.dt_ms
+                };
 
                 let frames = stereo_frames_for_ms(
                     INTERACTIVE_AUDIO_SAMPLE_RATE,
-                    report.dt_ms,
+                    tick_dt_ms,
                     &mut self.audio_frame_remainder,
                 );
                 if frames > 0 {
@@ -1940,6 +2543,8 @@ impl LiveGameplaySessionController {
                         .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
                         .is_ok()
                     {
+                        self.host_audio_bridge
+                            .mix_music_into(&mut self.audio_pcm_buf);
                         if let Some(output) = self.audio_output.as_mut() {
                             let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
                             if queued <= MAX_QUEUED_AUDIO_FRAMES {
@@ -1957,10 +2562,18 @@ impl LiveGameplaySessionController {
             }
         }
 
-        let snapshot = self
+        let mut snapshot = self
             .session
             .snapshot_loaded_scene(viewport, &mut self.sequence)
             .map_err(|error| format!("Scene snapshot failed: {error}"))?;
+        if self.use_scene_camera {
+            resolve_scene_camera_for_snapshot(
+                self.boot_scene_camera.as_ref(),
+                &mut snapshot,
+                viewport,
+                &mut self.summary,
+            );
+        }
         let preview_seconds = self.session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
         apply_session_visual_environment(
             &mut self.renderer,
@@ -1975,18 +2588,27 @@ impl LiveGameplaySessionController {
             snapshot.scene.meshes,
             &snapshot.lighting,
         )?;
-        let mut telemetry = build_live_hud_telemetry(
-            &self.session,
-            self.text_db.as_ref(),
-            &self.summary,
-            &self.mission_label,
-            CAMERA_MODE_LABELS[0],
-        );
-        if self.pause_menu_open {
-            telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+        if is_menu_or_cutscene_mission(&self.config.mission) && !self.pause_menu_open {
+            self.gpu_sync
+                .sync_empty_hud_overlay(&mut self.renderer, viewport)?;
+        } else {
+            let mut telemetry = build_live_hud_telemetry(
+                &self.session,
+                self.text_db.as_ref(),
+                &self.summary,
+                &self.mission_label,
+                CAMERA_MODE_LABELS[0],
+            );
+            if self.pause_menu_open {
+                telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+            }
+            self.gpu_sync.sync_hud_overlay(
+                &mut self.renderer,
+                viewport,
+                &telemetry,
+                self.hud_assets.as_ref(),
+            )?;
         }
-        self.gpu_sync
-            .sync_hud_overlay(&mut self.renderer, viewport, &telemetry)?;
         let hud_design = [viewport[0] as f32, viewport[1] as f32];
 
         if self.input.take_screenshot_request() {
@@ -2466,7 +3088,7 @@ mod tests {
             .objective_text
             .as_deref()
             .unwrap()
-            .contains("Nastup do taxiku"));
+            .contains("Nastup do taxíku"));
         assert!(hud_board
             .subtitle_text
             .as_deref()
@@ -2489,7 +3111,7 @@ mod tests {
         apply_mise01_hud_overlay(&mut hud_chase, &mise01);
         assert_eq!(
             hud_chase.mission_banner.as_deref(),
-            Some("PRONASLEDOVANI MORELLOVYCH GANGSTERU")
+            Some("PRONÁSLEDOVÁNÍ MORELLOVÝCH GANGSTERŮ")
         );
         assert!(hud_chase
             .traffic_blips
@@ -2506,7 +3128,7 @@ mod tests {
         assert!(mise01.is_complete());
         let mut hud_done = LiveHudTelemetry::default();
         apply_mise01_hud_overlay(&mut hud_done, &mise01);
-        assert_eq!(hud_done.mission_banner.as_deref(), Some("MISE SPLNENA"));
+        assert_eq!(hud_done.mission_banner.as_deref(), Some("MISE SPLNĚNA"));
         assert_eq!(hud_done.objective_distance_m, None);
     }
 
@@ -3115,6 +3737,103 @@ mod tests {
     }
 
     #[test]
+    fn is_menu_or_cutscene_mission_matches_menu_intro_intermezzo_and_fmv() {
+        for matched in [
+            "00menu",
+            "00MENU",
+            " 00Menu ",
+            "intro",
+            "INTRO",
+            "intermezzo",
+            "intermezzo01",
+            "Intermezzo_05",
+            "fmv",
+            "fmv konec",
+            "FMV_intermezzo02",
+        ] {
+            assert!(
+                is_menu_or_cutscene_mission(matched),
+                "expected menu/cutscene match for {matched:?}"
+            );
+        }
+        for gameplay in [
+            "",
+            "MISE01",
+            "mise02-saliery",
+            "freeride",
+            "extreme",
+            "tutorial",
+            "00menu_extra",
+            "intro_city",
+        ] {
+            assert!(
+                !is_menu_or_cutscene_mission(gameplay),
+                "expected gameplay mission (not menu/cutscene) for {gameplay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_camera_pose_extraction_and_interior_room_fallback_stay_inside_room() {
+        // Row-major SMatrix: row 1 = up, row 2 = forward, row 3 = eye.
+        let mat: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, // row 0 (right)
+            0.0, 1.0, 0.0, 0.0, // row 1 (up)
+            0.0, 0.0, 1.0, 0.0, // row 2 (forward)
+            2.5, 1.6, -3.0, 1.0, // row 3 (eye)
+        ];
+        let pose = extract_pose_from_matrix(mat, "intro_pos".into(), 0.87, 0.1, 300.0)
+            .expect("valid matrix should produce scene camera pose");
+        assert_eq!(pose.frame_name, "intro_pos");
+        assert_eq!(pose.eye_pc, [2.5, 1.6, -3.0]);
+        assert_eq!(pose.forward_pc, [0.0, 0.0, 1.0]);
+        assert_eq!(pose.up_pc, [0.0, 1.0, 0.0]);
+
+        // Room static mesh spanning [-4..4, 0..3.2, -5..5] in GPU space.
+        let room_mesh = Mesh {
+            vertices: vec![
+                Vertex {
+                    position: [-4.0, 0.0, -5.0],
+                    uv: [0.0, 0.0],
+                },
+                Vertex {
+                    position: [4.0, 3.2, 5.0],
+                    uv: [1.0, 1.0],
+                },
+                Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    uv: [0.5, 0.5],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            texture: None,
+            material: RenderMaterial::Legacy,
+        };
+        let meshes = [room_mesh];
+        assert!(pose_eye_is_near_room_bounds(&pose, &meshes, &[0]));
+
+        // A camera floating outside at [10, 5, 10] must be rejected by room bounds.
+        let outside_pose = SceneCameraPose {
+            frame_name: "outside".into(),
+            eye_pc: [10.0, 5.0, 10.0],
+            forward_pc: [0.0, 0.0, -1.0],
+            up_pc: [0.0, 1.0, 0.0],
+            vertical_fov_radians: 0.87,
+            near: 0.1,
+            far: 300.0,
+        };
+        assert!(!pose_eye_is_near_room_bounds(&outside_pose, &meshes, &[0]));
+
+        // Interior room fallback must place the eye strictly inside the room AABB.
+        let fallback =
+            compute_interior_room_camera(&meshes, &[0]).expect("room bounds fallback pose");
+        let eye_gpu = [fallback.eye_pc[0], fallback.eye_pc[1], -fallback.eye_pc[2]];
+        assert!(eye_gpu[0] > -4.0 && eye_gpu[0] < 4.0);
+        assert!(eye_gpu[1] > 0.0 && eye_gpu[1] < 3.2);
+        assert!(eye_gpu[2] > -5.0 && eye_gpu[2] < 5.0);
+    }
+
+    #[test]
     #[ignore = "requires a DX12/Vulkan GPU adapter; run with --ignored"]
     fn gpu_hud_overlay_and_visual_environment_survive_scene_growth_shrink_and_resize() {
         use lhr_render::{SceneRenderFrame, SceneRenderPass};
@@ -3204,7 +3923,7 @@ mod tests {
             &[None, None],
         )
         .unwrap();
-        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry)
+        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
             .unwrap();
         assert_eq!(sync.hud_overlay_viewport, Some([128, 128]));
 
@@ -3219,13 +3938,13 @@ mod tests {
             &[None, None, None],
         )
         .unwrap();
-        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry)
+        sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
             .unwrap();
 
         // Frame 3: scene shrinks to 1 mesh + viewport resizes to 160x120.
         sync.sync(&mut renderer, vec![make_tri(-0.8, [200, 40, 40])], &[None])
             .unwrap();
-        sync.sync_hud_overlay(&mut renderer, [160, 120], &telemetry)
+        sync.sync_hud_overlay(&mut renderer, [160, 120], &telemetry, None)
             .unwrap();
         assert_eq!(sync.hud_overlay_viewport, Some([160, 120]));
 
@@ -3273,5 +3992,52 @@ mod tests {
             hud_region_differs,
             "expected GPU HUD overlay pixels in bottom-left"
         );
+    }
+
+    #[test]
+    fn f5_speed_limiter_key_and_night_mission_classification() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // Pressing F5 triggers a single-tick speed limiter toggle.
+        assert!(!tracker.on_key(KeyCode::F5, ElementState::Pressed, false, false));
+        let tick1 = tracker.take_tick_input();
+        assert!(tick1.toggle_speed_limiter);
+
+        // Next tick does not re-trigger without a new press.
+        let tick2 = tracker.take_tick_input();
+        assert!(!tick2.toggle_speed_limiter);
+
+        // Key repeat and synthetic presses must not trigger the speed limiter.
+        assert!(!tracker.on_key(KeyCode::F5, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::F5, ElementState::Pressed, false, true));
+        assert!(!tracker.take_tick_input().toggle_speed_limiter);
+
+        // Focus loss clears an unconsumed F5 trigger.
+        assert!(!tracker.on_key(KeyCode::F5, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        assert!(!tracker.take_tick_input().toggle_speed_limiter);
+
+        // Night mission helper covers MISE01, freeridenoc, freekrajinanoc, and any *noc* name.
+        assert!(is_night_mission("MISE01"));
+        assert!(is_night_mission("mise01"));
+        assert!(is_night_mission("freeridenoc"));
+        assert!(is_night_mission("freekrajinanoc"));
+        assert!(is_night_mission("custom_noc_scene"));
+        assert!(!is_night_mission("freeride"));
+        assert!(!is_night_mission("freekrajina"));
+        assert!(!is_night_mission("mise02-ulicka"));
+
+        // ScriptedCaptureConfig validates audio_out_path.
+        let mut cfg = ScriptedCaptureConfig::new(
+            PathBuf::from("game"),
+            "MISE01",
+            ScriptedAction::Idle,
+            10,
+            PathBuf::from("out.png"),
+        );
+        cfg.audio_out_path = Some(PathBuf::from("out.wav"));
+        assert!(cfg.validate().is_ok());
+        cfg.audio_out_path = Some(PathBuf::new());
+        assert!(cfg.validate().is_err());
     }
 }

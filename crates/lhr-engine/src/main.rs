@@ -86,6 +86,7 @@ struct Options {
     play_video: Option<String>,
     play_video_capture: Option<PathBuf>,
     gameplay_capture: Option<PathBuf>,
+    gameplay_audio_out: Option<PathBuf>,
     gameplay_script: live_gameplay_host::ScriptedAction,
     gameplay_ticks: u32,
     gameplay_sequence_dir: Option<PathBuf>,
@@ -153,6 +154,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         play_video: None,
         play_video_capture: None,
         gameplay_capture: None,
+        gameplay_audio_out: None,
         gameplay_script: live_gameplay_host::ScriptedAction::Idle,
         gameplay_ticks: 60,
         gameplay_sequence_dir: None,
@@ -222,6 +224,16 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 result.play_video_capture = Some(path);
             }
             "--gameplay-capture" => result.gameplay_capture = Some(args.next().ok_or("Missing gameplay capture output")?.into()),
+            "--gameplay-audio-out" => {
+                let path: PathBuf = args
+                    .next()
+                    .ok_or("Missing gameplay audio output")?
+                    .into();
+                if path.as_os_str().is_empty() {
+                    return Err("Gameplay audio output path must not be empty".into());
+                }
+                result.gameplay_audio_out = Some(path);
+            }
             "--gameplay-script" => {
                 let raw = args.next().ok_or("Missing gameplay script name")?;
                 result.gameplay_script = live_gameplay_host::ScriptedAction::parse(&raw)?;
@@ -297,7 +309,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
                 "--play-mission --root DIRECTORY [--mission NAME] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--linear] opens the live interactive DX12 gameplay window (WASD move/drive, Shift sprint, Space handbrake, E enter/exit car, arrows orbit camera, C cycle camera, F12 screenshot with HUD, Esc exit). ",
                 "--play-video NAME_OR_PATH [--root DIRECTORY] [--play-video-capture PNG] [--linear] resolves a video via PlayLogo rules (.avi -> .bik -> .mp4), decodes it, and either writes a letterboxed 1280x720 PNG capture or plays it interactively in a DX12 window (Esc/Space/Enter/click skips). ",
-                "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--gameplay-sequence-dir DIR [--gameplay-sequence-stride N]] [--linear] runs scripted 16 ms ticks, captures a DX12 frame (plus optional strided sequence frames) with HUD, and verifies zero leaks on disposal. ",
+                "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--gameplay-sequence-dir DIR [--gameplay-sequence-stride N]] [--gameplay-audio-out WAV] [--linear] runs scripted 16 ms ticks, captures a DX12 frame (plus optional strided sequence frames and 44.1 kHz soundtrack WAV) with HUD, and verifies zero leaks on disposal. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
                 "--car-inspection requires --root and --model; constructs and initializes the CPU car, then renders that same live arena's camera-selected owned LOD and source distance fade, with unlit materials. A/D previews the original wheel-steering update; arrows/W/S control the camera. R explicitly reloads the car and resets live input. Lighting, other material effects, body simulation, driving and mission execution are unavailable. ",
@@ -347,6 +359,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             if !matches!(
                 option.as_str(),
                 "--gameplay-capture"
+                    | "--gameplay-audio-out"
                     | "--root"
                     | "--mission"
                     | "--freeride-selection"
@@ -388,10 +401,11 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 | "--gameplay-ticks"
                 | "--gameplay-sequence-dir"
                 | "--gameplay-sequence-stride"
+                | "--gameplay-audio-out"
         )
     }) {
         return Err(
-            "--gameplay-script, --gameplay-ticks, and --gameplay-sequence-* require --gameplay-capture"
+            "--gameplay-script, --gameplay-ticks, --gameplay-sequence-*, and --gameplay-audio-out require --gameplay-capture"
                 .into(),
         );
     }
@@ -2678,33 +2692,33 @@ const MENU_WINDOW_TITLE: &str = "Lost Heaven Reborn — original menu / static s
 
 /// Verified real Mafia (2002) scenes selectable from the Czech Main Menu (`3` / `S`).
 pub const VERIFIED_SCENES: &[(&str, &str)] = &[
-    ("MISE01", "Mise 01 - Nabidka, ktera se neodmita"),
-    ("00menu", "00menu - 3D Hlavni menu"),
-    ("intro", "Intro - Lost Heaven"),
+    ("MISE01", "Mise 01 — Nabídka, která se neodmítá"),
+    ("00menu", "00menu — 3D Hlavní menu"),
+    ("intro", "Intro — Lost Heaven"),
     ("intermezzo02", "Intermezzo 02"),
     ("intermezzo03", "Intermezzo 03"),
     ("intermezzo4", "Intermezzo 04"),
     ("fmv intermezzo05", "Intermezzo 05"),
     ("fmv konec", "Konec hry (FMV)"),
-    ("mise02-ulicka", "Mise 02 - Ulicka"),
-    ("mise02a-taxi", "Mise 02a - Taxikar"),
-    ("mise03-morello", "Mise 03 - Molotov Party"),
-    ("mise05-mesto", "Mise 05 - Fairplay (Mesto)"),
-    ("mise12-garage", "Mise 12 - Garaz"),
-    ("freeride", "Volna jizda - Mesto (Den)"),
-    ("freeridenoc", "Volna jizda - Mesto (Noc)"),
-    ("freeitaly", "Volna jizda - Mala Italie"),
-    ("freekrajina", "Volna jizda - Venkov (Den)"),
-    ("freekrajinanoc", "Volna jizda - Venkov (Noc)"),
+    ("mise02-ulicka", "Mise 02 — Ulička"),
+    ("mise02a-taxi", "Mise 02a — Taxikář"),
+    ("mise03-morello", "Mise 03 — Molotov Party"),
+    ("mise05-mesto", "Mise 05 — Fairplay (Město)"),
+    ("mise12-garage", "Mise 12 — Garáž"),
+    ("freeride", "Volná jízda — Město (Den)"),
+    ("freeridenoc", "Volná jízda — Město (Noc)"),
+    ("freeitaly", "Volná jízda — Malá Itálie"),
+    ("freekrajina", "Volná jízda — Venkov (Den)"),
+    ("freekrajinanoc", "Volná jízda — Venkov (Noc)"),
 ];
 
 /// Freeride location/time-of-day presets cycled via `4` / `N` in the Czech Main Menu.
 pub const FREERIDE_PRESETS: &[(&str, &str)] = &[
-    ("freeride", "Mesto - Den"),
-    ("freeridenoc", "Mesto - Noc"),
-    ("freeitaly", "Mala Italie"),
-    ("freekrajina", "Venkov - Den"),
-    ("freekrajinanoc", "Venkov - Noc"),
+    ("freeride", "Město — Den"),
+    ("freeridenoc", "Město — Noc"),
+    ("freeitaly", "Malá Itálie"),
+    ("freekrajina", "Venkov — Den"),
+    ("freekrajinanoc", "Venkov — Noc"),
 ];
 
 /// Live gameplay mission target launched directly from the Czech Main Menu.
@@ -2946,10 +2960,10 @@ fn build_scene_selector_overlay(
         .map(|(_, label)| (*label).to_string())
         .collect();
     lhr_engine::session_hud_overlay::SceneSelectorOverlay {
-        title: "VYBER SCENY / MISE".to_string(),
+        title: "Výběr scény / mise".to_string(),
         items,
         selected_index: selected_index.min(VERIFIED_SCENES.len().saturating_sub(1)),
-        footer_hint: "SIPKY: VYBER  |  ENTER: SPUSTIT  |  ESC: ZAVRIT".to_string(),
+        footer_hint: "Šipky: Výběr  |  Enter: Spustit  |  Esc: Zavřít".to_string(),
     }
 }
 
@@ -3011,6 +3025,7 @@ struct MainShellApp {
     app: App,
     state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
     menu_freeride_rect: Option<[f32; 4]>,
+    hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     menu_pointer_physical: Option<[f32; 2]>,
     menu_freeride_hovered: bool,
     scene_selector_open: bool,
@@ -3020,11 +3035,16 @@ struct MainShellApp {
 }
 
 impl MainShellApp {
-    fn new(app: App, menu_freeride_rect: Option<[f32; 4]>) -> Self {
+    fn new(
+        app: App,
+        menu_freeride_rect: Option<[f32; 4]>,
+        hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
+    ) -> Self {
         Self {
             app,
             state: MenuGameplayStateMachine::default(),
             menu_freeride_rect,
+            hud_assets,
             menu_pointer_physical: None,
             menu_freeride_hovered: false,
             scene_selector_open: false,
@@ -3044,11 +3064,12 @@ impl MainShellApp {
                 scene_selector: Some(build_scene_selector_overlay(self.scene_selector_index)),
                 ..lhr_engine::session_hud_overlay::LiveHudTelemetry::default()
             };
-            lhr_engine::session_hud_overlay::composite_hud_rgba8(
+            lhr_engine::session_hud_overlay::composite_hud_rgba8_with_assets(
                 &mut pixels.rgba,
                 pixels.width,
                 pixels.height,
                 &telemetry,
+                self.hud_assets.as_ref(),
             );
             if let Some(last_mesh) = self.app.scene.meshes.len().checked_sub(1) {
                 renderer.update_texture(last_mesh, &pixels)?;
@@ -4364,6 +4385,7 @@ fn run() -> Result<(), String> {
         );
         cfg.freeride_selection = options.freeride_selection;
         cfg.linear_filtering = options.linear;
+        cfg.audio_out_path = options.gameplay_audio_out.clone();
         if let Some(seq_dir) = options.gameplay_sequence_dir.as_ref() {
             std::fs::create_dir_all(seq_dir).map_err(|error| {
                 format!(
@@ -4498,7 +4520,7 @@ fn run() -> Result<(), String> {
             scene_frame = Some(snapshot.frame);
         }
     }
-    let (ui, menu_freeride_rect) = match &options.root {
+    let (ui, menu_freeride_rect, menu_hud_assets) = match &options.root {
         Some(root)
             if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
         {
@@ -4508,9 +4530,10 @@ fn run() -> Result<(), String> {
                 &installation,
                 lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
             );
-            (Some(ui), freeride_rect)
+            let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
+            (Some(ui), freeride_rect, Some(hud_assets))
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let mode = if ui.is_some() {
         AppMode::Menu
@@ -4901,7 +4924,7 @@ fn run() -> Result<(), String> {
         count: 0,
         error: None,
     };
-    let mut shell = MainShellApp::new(app, menu_freeride_rect);
+    let mut shell = MainShellApp::new(app, menu_freeride_rect, menu_hud_assets);
     let event_result = event_loop
         .run_app(&mut shell)
         .map_err(|_| "Window event loop failed");
@@ -5559,9 +5582,41 @@ mod mission_probe_option_tests {
         ])
         .unwrap();
         assert_eq!(cap.gameplay_capture, Some(PathBuf::from("out.png")));
+        assert_eq!(cap.gameplay_audio_out, None);
         assert_eq!(cap.gameplay_ticks, 45);
         assert_eq!(cap.gameplay_sequence_dir, None);
         assert_eq!(cap.gameplay_sequence_stride, 3);
+        let audio = parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-audio-out",
+            "soundtrack.wav",
+        ])
+        .unwrap();
+        assert_eq!(
+            audio.gameplay_audio_out,
+            Some(PathBuf::from("soundtrack.wav"))
+        );
+        assert!(parse(&["--gameplay-audio-out", "soundtrack.wav", "--root", "game"]).is_err());
+        assert!(parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-audio-out",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--gameplay-capture",
+            "out.png",
+            "--root",
+            "game",
+            "--gameplay-audio-out",
+            "",
+        ])
+        .is_err());
         let seq = parse(&[
             "--gameplay-capture",
             "out.png",
@@ -5998,7 +6053,7 @@ mod menu_live_gameplay_state_machine_tests {
         assert_eq!(idx, 1);
 
         let overlay = build_scene_selector_overlay(idx);
-        assert_eq!(overlay.title, "VYBER SCENY / MISE");
+        assert_eq!(overlay.title, "Výběr scény / mise");
         assert_eq!(overlay.items.len(), 18);
         assert_eq!(overlay.selected_index, 1);
 

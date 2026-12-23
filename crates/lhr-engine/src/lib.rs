@@ -153,6 +153,7 @@ pub mod landscape_roam;
 pub mod load_scene_callback;
 pub mod loaded_visual_resources;
 pub mod loading_surface;
+pub mod mafia_hud_assets;
 pub mod main_menu;
 pub mod managed_visual_resources;
 pub mod maps_dirs;
