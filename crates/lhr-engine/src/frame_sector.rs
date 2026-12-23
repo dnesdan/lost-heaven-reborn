@@ -786,9 +786,6 @@ impl ModelArena {
         if let Some(scene) = new {
             self.scene_index(scene)?;
         }
-        if new.is_some() && self.sectors[i].hull_occluder.is_some() {
-            return Err(SectorError::GeneratedOccluderUnavailable.into());
-        }
         if let Some(scene) = old {
             if let Some(previous) = self.sectors[i].geometry.previous {
                 let next = self.sectors[i]
@@ -833,6 +830,22 @@ impl ModelArena {
             }
             self.scenes[si].sector_count = self.scenes[si].sector_count.wrapping_add(1);
             self.scenes[si].portal_version = 0;
+            if let Some(occluder) = self.sectors[i].hull_occluder {
+                match self.graph.links(occluder.frame()) {
+                    Ok(links) if links.parent == Some(key.frame()) => {
+                        let primary = self.scene_primary_sector(scene)?;
+                        self.link_occluder_frame_derived(
+                            occluder.frame(),
+                            Some(primary.frame()),
+                            crate::frame_transform::I3DLINK_UPDMATRIX,
+                        )?;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.occluder_set_scene_ring(occluder, Some(scene))?;
+                    }
+                }
+            }
         }
         self.sector_version = self.sector_version.wrapping_add(1);
         for portal in self.sectors[i].geometry.portals.clone() {
@@ -968,6 +981,64 @@ impl ModelArena {
         self.sector_storage.free(temporary)?;
         Ok(())
     }
+    fn sector_build_hull_occluder(&mut self, key: SectorKey) -> Result<(), ModelError> {
+        let i = self.sector_index(key)?;
+        let nv = self.sectors[i].geometry.vertex_count;
+        let nf = self.sectors[i].geometry.face_count;
+        let vert_bytes = self
+            .sector_storage
+            .bytes(
+                self.sectors[i]
+                    .geometry
+                    .vertices
+                    .ok_or(SectorError::Buffer)?,
+            )?
+            .to_vec();
+        let face_bytes = match self.sectors[i].geometry.faces {
+            Some(buf) => self.sector_storage.bytes(buf)?.to_vec(),
+            None if nf == 0 => Vec::new(),
+            None => return Err(SectorError::Buffer.into()),
+        };
+        let scene = self.sectors[i].scene;
+        let owner = self.frame(key.frame())?.owner;
+        let occl = self.create_occluder()?;
+        let result = (|| -> Result<(), ModelError> {
+            let build_status =
+                self.occluder_build_strided(occl, &vert_bytes, nv, &face_bytes, nf, 12)?;
+            match owner {
+                Some(crate::scene_ownership::FrameOwner::Scene(owner_scene)) => {
+                    self.scene_add_frame(owner_scene, occl.frame())?;
+                    self.release(occl.frame())?;
+                }
+                Some(crate::scene_ownership::FrameOwner::Model(owner_model)) => {
+                    self.add_frame(owner_model, occl.frame())?;
+                    self.release(occl.frame())?;
+                }
+                None => {}
+            }
+            if let Some(scene) = scene {
+                let world_matrix = self.graph.world_matrix(key.frame())?;
+                self.graph
+                    .set_frame_local_matrix(occl.frame(), world_matrix)?;
+                let primary = self.scene_primary_sector(scene)?;
+                self.link_occluder_frame_derived(occl.frame(), Some(primary.frame()), 0)?;
+            } else {
+                self.link_occluder_frame_derived(occl.frame(), Some(key.frame()), 0)?;
+            }
+            if build_status == 0 {
+                self.occluder_update_v(occl)?;
+            }
+            let si = self.sector_index(key)?;
+            self.sectors[si].hull_occluder = Some(occl);
+            let oi = self.occluder_index(occl)?;
+            self.occluders[oi].sector = Some(key);
+            Ok(())
+        })();
+        if result.is_err() && self.frame(occl.frame()).is_ok_and(|f| f.owner.is_none()) {
+            let _ = self.release(occl.frame());
+        }
+        result
+    }
     pub fn sector_make_ready(&mut self, key: SectorKey) -> Result<(), ModelError> {
         let i = self.sector_index(key)?;
         // The native prepared bit is written before work begins. It does not
@@ -982,9 +1053,12 @@ impl ModelArena {
         if self.sectors[i].geometry.vertex_count == 0 {
             return Ok(());
         }
-        if self.sectors[i].sector_flags & 0x40 != 0 {
-            self.sectors[i].geometry.update_interrupted = true;
-            return Err(SectorError::GeneratedOccluderUnavailable.into());
+        if self.sectors[i].sector_flags & SCTF_OCCLUDER != 0 {
+            if let Err(err) = self.sector_build_hull_occluder(key) {
+                let i = self.sector_index(key)?;
+                self.sectors[i].geometry.update_interrupted = true;
+                return Err(err);
+            }
         }
         let mut graph = std::mem::take(&mut self.graph);
         let result = self.sector_update_with_graph(&mut graph, key);
@@ -1096,6 +1170,9 @@ impl ModelArena {
         if let Some(occluder) = self.sectors[i].hull_occluder {
             self.clear_occluder_sector_backpointer(occluder)?;
             self.sectors[i].hull_occluder = None;
+            if self.frame(occluder.frame())?.owner.is_none() {
+                self.release(occluder.frame())?;
+            }
         }
         for light in self.sectors[i].lights.clone() {
             let list = &mut self.graph.light_state_mut(light)?.sectors;
@@ -1856,19 +1933,15 @@ mod tests {
     #[test]
     fn make_ready_host_failures_keep_prepared_prefix_but_never_replay_as_success() {
         crate::native_precision::Pc24PrecisionState::default().run(|| {
-            for mode in 0..3 {
+            for mode in 0..2 {
                 let mut arena = ModelArena::default();
                 let key = arena.create_sector_frame().unwrap();
                 let mut record = image();
                 let expected = match mode {
                     0 => SectorError::Allocation,
-                    1 => {
+                    _ => {
                         record.vertices[0][0] = f32::NAN;
                         SectorError::NumericUnavailable
-                    }
-                    _ => {
-                        record.flags |= 0x40;
-                        SectorError::GeneratedOccluderUnavailable
                     }
                 };
                 assert_eq!(arena.load_sector_record(key, &record).unwrap(), None);
@@ -2409,5 +2482,63 @@ mod tests {
         assert!(!sector_hint_accepts(true, true));
         assert!(!sector_hint_accepts(false, false));
         assert!(!sector_hint_accepts(true, false));
+    }
+    #[test]
+    fn make_ready_hull_occluder_links_and_releases_without_leaks() {
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            // Standalone sector with SCTF_OCCLUDER: hull occluder links to
+            // sector, relinks to primary sector on scene ring add, and
+            // releases cleanly when the sector is destroyed.
+            let mut arena = ModelArena::default();
+            let scene = arena.construct_scene_owner_prefix().unwrap();
+            let primary = arena.scene_primary_sector(scene).unwrap();
+            let key = arena.create_sector_frame().unwrap();
+            let mut record = image();
+            record.flags |= SCTF_OCCLUDER;
+            assert_eq!(arena.load_sector_record(key, &record).unwrap(), None);
+            arena.sector_make_ready(key).unwrap();
+            let occl = arena.sector_hull_occluder_of(key).unwrap().unwrap();
+            assert_eq!(arena.occluder_sector_of(occl).unwrap(), Some(key));
+            assert_eq!(arena.links(occl.frame()).unwrap().parent, Some(key.frame()));
+            assert_eq!(arena.occluder_scene_of(occl).unwrap(), None);
+
+            arena.sector_add_to_scene_ring(key, Some(scene)).unwrap();
+            assert_eq!(
+                arena.links(occl.frame()).unwrap().parent,
+                Some(primary.frame())
+            );
+            assert_eq!(arena.occluder_scene_of(occl).unwrap(), Some(scene));
+
+            arena.release(key.frame()).unwrap();
+            assert_eq!(arena.occluder_storage().live_allocations(), 0);
+            assert_eq!(arena.sector_storage().live_allocations(), 0);
+            assert_eq!(arena.scene_occluder_ring(scene).unwrap().1, 0);
+
+            // Scene-owned sector with SCTF_OCCLUDER already in scene ring:
+            // hull occluder is owned by the scene, linked to primary sector,
+            // and cleaned up when the scene closes.
+            let owned = arena.create_sector_frame().unwrap();
+            arena.scene_add_frame(scene, owned.frame()).unwrap();
+            arena.release(owned.frame()).unwrap();
+            assert_eq!(arena.load_sector_record(owned, &record).unwrap(), None);
+            arena.sector_add_to_scene_ring(owned, Some(scene)).unwrap();
+            arena.sector_make_ready(owned).unwrap();
+            let owned_occl = arena.sector_hull_occluder_of(owned).unwrap().unwrap();
+            assert_eq!(arena.occluder_sector_of(owned_occl).unwrap(), Some(owned));
+            assert_eq!(
+                arena.links(owned_occl.frame()).unwrap().parent,
+                Some(primary.frame())
+            );
+            assert_eq!(arena.occluder_scene_of(owned_occl).unwrap(), Some(scene));
+            assert_eq!(
+                arena.frame(owned_occl.frame()).unwrap().owner,
+                Some(crate::scene_ownership::FrameOwner::Scene(scene))
+            );
+            arena.scene_delete_frame(scene, owned.frame()).unwrap();
+            arena.scene_delete_frame(scene, owned_occl.frame()).unwrap();
+            assert_eq!(arena.occluder_storage().live_allocations(), 0);
+            assert_eq!(arena.sector_storage().live_allocations(), 0);
+            assert_eq!(arena.scene_occluder_ring(scene).unwrap().1, 0);
+        });
     }
 }

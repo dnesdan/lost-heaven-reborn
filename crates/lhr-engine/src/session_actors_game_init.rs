@@ -148,38 +148,36 @@ impl TrafficModelPrediction {
 /// Which class `GameInit` an actor's virtual call reaches, by its vtable,
 /// with mafia-re's class names (the original names for these classes).
 fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
-    let name = match vtable {
+    match vtable {
         // Only factory kind 1 (ACTOR_ACTOR, 0x70 bytes) has the base vtable;
         // its GameInit is C_actor::GameInit itself.
-        ActorVtable::Base => return ("C_actor".into(), Some(ClassGameInit::Actor)),
-        ActorVtable::Detector => return ("C_detector".into(), Some(ClassGameInit::Detector)),
-        ActorVtable::Railway => return ("C_railway".into(), Some(ClassGameInit::Railway)),
-        ActorVtable::Bridge => return ("C_bridge".into(), Some(ClassGameInit::Bridge)),
-        ActorVtable::Door => return ("C_door".into(), Some(ClassGameInit::Door)),
-        ActorVtable::TrafficCar => {
-            return ("C_traffic_car".into(), Some(ClassGameInit::TrafficCar))
-        }
-        ActorVtable::Pumper => return ("C_pumper".into(), Some(ClassGameInit::Pumper)),
-        ActorVtable::BoxNew => return ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
-        ActorVtable::Human => return ("C_human".into(), Some(ClassGameInit::Human)),
-        ActorVtable::Player => return ("C_player".into(), Some(ClassGameInit::Player)),
-        ActorVtable::Entity => return ("C_entity".into(), Some(ClassGameInit::Entity)),
-        ActorVtable::Car => return ("C_car".into(), Some(ClassGameInit::Car)),
-        ActorVtable::CarEx => return ("C_car_ex".into(), Some(ClassGameInit::Car)),
-        ActorVtable::Clock => return ("C_clock".into(), Some(ClassGameInit::Clock)),
-        ActorVtable::ActorShot => "C_actor_shot",
-        ActorVtable::RailGenerator => "C_rail_generator",
-        ActorVtable::Racecam => "C_racecam",
-        ActorVtable::TrafficGenerator => {
-            return (
-                "C_traffic_generator".into(),
-                Some(ClassGameInit::TrafficGenerator),
-            )
-        }
-        ActorVtable::DonOcas => "C_don_ocas",
-        ActorVtable::Opaque(tag) => return (format!("vtable {tag:#x}"), None),
-    };
-    (name.into(), None)
+        ActorVtable::Base => ("C_actor".into(), Some(ClassGameInit::Actor)),
+        ActorVtable::Detector => ("C_detector".into(), Some(ClassGameInit::Detector)),
+        ActorVtable::Railway => ("C_railway".into(), Some(ClassGameInit::Railway)),
+        ActorVtable::Bridge => ("C_bridge".into(), Some(ClassGameInit::Bridge)),
+        ActorVtable::Door => ("C_door".into(), Some(ClassGameInit::Door)),
+        ActorVtable::TrafficCar => ("C_traffic_car".into(), Some(ClassGameInit::TrafficCar)),
+        ActorVtable::Pumper => ("C_pumper".into(), Some(ClassGameInit::Pumper)),
+        ActorVtable::BoxNew => ("C_box_new".into(), Some(ClassGameInit::BoxNew)),
+        ActorVtable::Human => ("C_human".into(), Some(ClassGameInit::Human)),
+        ActorVtable::Player => ("C_player".into(), Some(ClassGameInit::Player)),
+        ActorVtable::Entity => ("C_entity".into(), Some(ClassGameInit::Entity)),
+        ActorVtable::Car => ("C_car".into(), Some(ClassGameInit::Car)),
+        ActorVtable::CarEx => ("C_car_ex".into(), Some(ClassGameInit::Car)),
+        ActorVtable::Clock => ("C_clock".into(), Some(ClassGameInit::Clock)),
+        ActorVtable::ActorShot => ("C_actor_shot".into(), Some(ClassGameInit::ActorShot)),
+        ActorVtable::RailGenerator => (
+            "C_rail_generator".into(),
+            Some(ClassGameInit::RailGenerator),
+        ),
+        ActorVtable::Racecam => ("C_racecam".into(), Some(ClassGameInit::Racecam)),
+        ActorVtable::TrafficGenerator => (
+            "C_traffic_generator".into(),
+            Some(ClassGameInit::TrafficGenerator),
+        ),
+        ActorVtable::DonOcas => ("C_don_ocas".into(), Some(ClassGameInit::DonOcas)),
+        ActorVtable::Opaque(tag) => (format!("vtable {tag:#x}"), None),
+    }
 }
 
 /// The first dependency with no session owner of an unowned class
@@ -226,6 +224,14 @@ enum ClassGameInit {
     Railway,
     /// GAME 0x56ae90 `C_clock::GameInit`.
     Clock,
+    /// `C_actor_shot::GameInit` (base `C_actor::GameInit`).
+    ActorShot,
+    /// `C_rail_generator::GameInit` (base `C_actor::GameInit`).
+    RailGenerator,
+    /// `C_racecam::GameInit` (base `C_actor::GameInit`).
+    Racecam,
+    /// `C_don_ocas::GameInit` (base `C_actor::GameInit`).
+    DonOcas,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -517,7 +523,11 @@ impl MissionLoadSession {
                 ));
             }
             match owner {
-                ClassGameInit::Actor => world
+                ClassGameInit::Actor
+                | ClassGameInit::ActorShot
+                | ClassGameInit::RailGenerator
+                | ClassGameInit::Racecam
+                | ClassGameInit::DonOcas => world
                     .base_game_init_admission(&self.arena, actor)
                     .map_err(|error| format!("mission actor {index}: {error}"))?,
                 ClassGameInit::Detector => {
@@ -861,7 +871,13 @@ impl MissionLoadSession {
             } else {
                 let (class, owner) = game_init_class(vtable);
                 match owner {
-                    Some(ClassGameInit::Actor) => self
+                    Some(
+                        ClassGameInit::Actor
+                        | ClassGameInit::ActorShot
+                        | ClassGameInit::RailGenerator
+                        | ClassGameInit::Racecam
+                        | ClassGameInit::DonOcas,
+                    ) => self
                         .loader
                         .as_mut()
                         .ok_or("mission actors vanished during ActorsGameInit")?
@@ -3032,5 +3048,60 @@ impl crate::game_collision::DynamicCollisionResolver for SessionDynamicCollision
     ) -> Result<[f32; 16], String> {
         self.world
             .resolve_dynamic_collision_matrix(self.arena, matrix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_named_actor_vtables_are_owned_in_game_init_class() {
+        let cases = [
+            (ActorVtable::Base, "C_actor", ClassGameInit::Actor),
+            (ActorVtable::Detector, "C_detector", ClassGameInit::Detector),
+            (ActorVtable::Railway, "C_railway", ClassGameInit::Railway),
+            (ActorVtable::Bridge, "C_bridge", ClassGameInit::Bridge),
+            (ActorVtable::Door, "C_door", ClassGameInit::Door),
+            (
+                ActorVtable::TrafficCar,
+                "C_traffic_car",
+                ClassGameInit::TrafficCar,
+            ),
+            (ActorVtable::Pumper, "C_pumper", ClassGameInit::Pumper),
+            (ActorVtable::BoxNew, "C_box_new", ClassGameInit::BoxNew),
+            (ActorVtable::Human, "C_human", ClassGameInit::Human),
+            (ActorVtable::Player, "C_player", ClassGameInit::Player),
+            (ActorVtable::Entity, "C_entity", ClassGameInit::Entity),
+            (ActorVtable::Car, "C_car", ClassGameInit::Car),
+            (ActorVtable::CarEx, "C_car_ex", ClassGameInit::Car),
+            (ActorVtable::Clock, "C_clock", ClassGameInit::Clock),
+            (
+                ActorVtable::ActorShot,
+                "C_actor_shot",
+                ClassGameInit::ActorShot,
+            ),
+            (
+                ActorVtable::RailGenerator,
+                "C_rail_generator",
+                ClassGameInit::RailGenerator,
+            ),
+            (ActorVtable::Racecam, "C_racecam", ClassGameInit::Racecam),
+            (
+                ActorVtable::TrafficGenerator,
+                "C_traffic_generator",
+                ClassGameInit::TrafficGenerator,
+            ),
+            (ActorVtable::DonOcas, "C_don_ocas", ClassGameInit::DonOcas),
+        ];
+        for (vtable, expected_name, expected_class) in cases {
+            let (name, owner) = game_init_class(vtable);
+            assert_eq!(name, expected_name);
+            assert_eq!(owner, Some(expected_class));
+        }
+        assert_eq!(
+            game_init_class(ActorVtable::Opaque(0xdead)),
+            ("vtable 0xdead".to_string(), None)
+        );
     }
 }

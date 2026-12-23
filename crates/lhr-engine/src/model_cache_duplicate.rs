@@ -56,22 +56,34 @@ impl ModelArena {
                     .is_some_and(|s| Arc::ptr_eq(s, backing))
                 || !matches!(
                     (original.kind, original.visual),
-                    (1, Some(0 | 2 | 3 | 4 | 5 | 6)) | (6, None) | (10, None) | (7, None)
+                    (1, Some(0 | 1 | 2 | 3 | 4 | 5 | 6 | 8))
+                        | (2, None)
+                        | (5, None)
+                        | (6, None)
+                        | (7, None)
+                        | (10, None)
+                        | (12, None)
                 )
                 || (original.visual == Some(4)) != frame.billboard.is_some()
+                || (original.visual == Some(8)) != frame.mirror.is_some()
                 || frame.original_name_bytes.as_deref() != Some(original.name_bytes.as_slice())
                 || frame.properties != original.properties
                 || frame.dummy_bounds != original.dummy_bounds
                 || !matches!(
-                    (original.kind, state.kind),
-                    (1, FrameKind::Mesh)
-                        | (1, FrameKind::Singlemesh)
-                        | (1, FrameKind::Lensflare)
-                        | (6, FrameKind::Dummy)
-                        | (10, FrameKind::Joint)
-                        | (7, FrameKind::Target)
+                    (original.kind, original.visual, state.kind),
+                    (1, Some(0 | 1 | 4 | 5), FrameKind::Mesh)
+                        | (1, Some(2 | 3), FrameKind::Singlemesh)
+                        | (1, Some(6), FrameKind::Lensflare)
+                        | (1, Some(8), FrameKind::Model)
+                        | (2, None, FrameKind::Light)
+                        | (5, None, FrameKind::Sector)
+                        | (6, None, FrameKind::Dummy)
+                        | (7, None, FrameKind::Target)
+                        | (10, None, FrameKind::Joint)
+                        | (12, None, FrameKind::Occluder)
                 )
-                || (original.kind == 1 && original.visual != Some(6)
+                || (original.kind == 1
+                    && !matches!(original.visual, Some(6 | 8))
                     && (frame.object_resources.is_none()
                         || (state.visual_flags
                             & if matches!(original.visual, Some(2 | 3)) {
@@ -79,6 +91,19 @@ impl ModelArena {
                             } else {
                                 u32::MAX
                             })
+                            != u32::from(u16::from_le_bytes([
+                                original.render_flags,
+                                original.logic_flags,
+                            ]))))
+                || (original.visual == Some(8)
+                    && (frame.object_resources.is_some()
+                        || frame
+                            .mirror
+                            .as_ref()
+                            .is_none_or(|m| m.scene.is_some() || !m.copies.is_empty())
+                        || (state.visual_flags
+                            & !(crate::frame_mirror::VISF_BOUND_VALID
+                                | crate::frame_mirror::VISF_WBOUND_VALID))
                             != u32::from(u16::from_le_bytes([
                                 original.render_flags,
                                 original.logic_flags,
@@ -184,7 +209,8 @@ impl ModelArena {
                 copied.local = state.local;
                 copied.scale = state.scale;
                 copied.rotation = state.rotation;
-                copied.flags = (state.flags & 0x0fa7_3e9f) | 0x4000_0000;
+                copied.flags =
+                    (state.flags & 0x0fa7_3e9f) | (copied.flags & 0x0018_0000) | 0x4000_0000;
                 copied.update_count = 1;
                 if let Some(parameters) = state.lensflare_parameters {
                     copied
@@ -203,6 +229,54 @@ impl ModelArena {
                     .as_ref()
                     .map(|m| m.duplicate())
                     .transpose()?;
+                if self.frames[src].mirror.is_some() {
+                    let mut verts = Vec::new();
+                    let mut faces = Vec::new();
+                    let (
+                        range,
+                        view_box,
+                        inv_view_box,
+                        mirror_matrix,
+                        bsphere_center,
+                        bsphere_radius,
+                        mirror_flags,
+                        color,
+                    ) = {
+                        let src_mirror = self.frames[src].mirror.as_ref().unwrap();
+                        verts
+                            .try_reserve(src_mirror.verts.len())
+                            .map_err(|_| ModelError::AllocationOverflow)?;
+                        verts.extend_from_slice(&src_mirror.verts);
+                        faces
+                            .try_reserve(src_mirror.faces.len())
+                            .map_err(|_| ModelError::AllocationOverflow)?;
+                        faces.extend_from_slice(&src_mirror.faces);
+                        (
+                            src_mirror.range,
+                            src_mirror.view_box,
+                            src_mirror.inv_view_box,
+                            src_mirror.mirror_matrix,
+                            src_mirror.bsphere_center,
+                            src_mirror.bsphere_radius,
+                            src_mirror.mirror_flags,
+                            src_mirror.color,
+                        )
+                    };
+                    let mut dst_mirror = crate::frame_mirror::I3dMirrorState::constructor();
+                    dst_mirror.range = range;
+                    dst_mirror.view_box = view_box;
+                    dst_mirror.inv_view_box = inv_view_box;
+                    dst_mirror.mirror_matrix = mirror_matrix;
+                    dst_mirror.bsphere_center = bsphere_center;
+                    dst_mirror.bsphere_radius = bsphere_radius;
+                    dst_mirror.verts = verts;
+                    dst_mirror.faces = faces;
+                    dst_mirror.mirror_flags = mirror_flags & !crate::frame_mirror::MIRF_PREPARED;
+                    dst_mirror.color = color;
+                    self.frames[dst].mirror = Some(dst_mirror);
+                    self.frames[dst].visual_bounds = self.frames[src].visual_bounds;
+                    self.graph.discard_hr_bound_vol(to)?;
+                }
                 if state.kind == FrameKind::Target {
                     let live_flags = self.graph.target_state(from)?.flags();
                     self.graph.copy_target_duplicate_flags(to, live_flags)?;
@@ -213,17 +287,32 @@ impl ModelArena {
                     let object = if matches!(subtype, Some(2 | 3)) {
                         self.visual_resource_owner_mut()?
                             .load_singlemesh_instance(original)
+                            .map_err(ModelError::LoadedVisual)?
                     } else if subtype == Some(5) {
                         self.visual_resource_owner_mut()?
                             .load_morph_instance(original)
+                            .map_err(ModelError::LoadedVisual)?
                     } else if subtype == Some(4) {
                         self.visual_resource_owner_mut()?
                             .load_billboard_instance(original)
+                            .map_err(ModelError::LoadedVisual)?
+                    } else if subtype == Some(1) {
+                        let object = self
+                            .visual_resource_owner_mut()?
+                            .create_empty_object_visual(
+                                crate::i3d_object::ObjectVisualType::LitUnconstructed,
+                            )
+                            .map_err(ModelError::LoadedVisual)?;
+                        self.frames[dst].object_resources = Some(object);
+                        self.visual_resource_owner_mut()?
+                            .duplicate_object_visual(object, original)
+                            .map_err(ModelError::LoadedVisual)?;
+                        object
                     } else {
                         self.visual_resource_owner_mut()?
                             .load_plain_instance(original)
-                    }
-                    .map_err(ModelError::LoadedVisual)?;
+                            .map_err(ModelError::LoadedVisual)?
+                    };
                     self.frames[dst].object_resources = Some(object);
                     self.frames[dst].visual_bounds = self.frames[src].visual_bounds;
                     self.graph.discard_hr_bound_vol(to)?;
@@ -1434,5 +1523,143 @@ mod tests {
         // The stray model-kind root has no owning model to release through;
         // it stays resident (arena drops at test end).
         assert_eq!(arena.live_frame_count(), 1);
+    }
+
+    #[test]
+    fn cached_mirror_visual_duplicates_independently_and_releases_with_zero_leaks() {
+        let mut mirror_frame = super::super::tests::frame(1, None, [1., 2., 3.]);
+        mirror_frame.visual = Some(8);
+        mirror_frame.render_flags = 0x10;
+        mirror_frame.logic_flags = 0x00;
+        mirror_frame.name = "mirror0".into();
+        mirror_frame.name_bytes = b"mirror0".to_vec();
+        mirror_frame.mirror = Some(lhr_assets::MirrorRecord {
+            bbox_min: [-1.0, -2.0, -3.0],
+            bbox_max: [1.0, 2.0, 3.0],
+            bsphere_pos: [0.0, 0.5, 0.0],
+            bsphere_radius: 3.75,
+            view_box: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
+            color: [0.25, 0.5, 0.75],
+            range: 100.0,
+            vertices: vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            faces: vec![[0, 1, 2]],
+        });
+        let backing = Arc::new(lhr_assets::Model {
+            materials: vec![],
+            frames: vec![mirror_frame],
+        });
+        let mut arena = ModelArena::default();
+        let src = arena.create_model().unwrap();
+        let dst = arena.create_model().unwrap();
+        arena.load_parsed_into_model(src, backing).unwrap();
+        arena.set_frame_name(dst.root(), Some(b"placed")).unwrap();
+        assert_eq!(arena.duplicate_pristine_cache_model(dst, src), Ok(0));
+        let src_key = arena.model(src).unwrap().frames[0];
+        let dst_key = arena.model(dst).unwrap().frames[0];
+        assert_ne!(src_key, dst_key);
+        assert_eq!(arena.frame(dst_key).unwrap().name_bytes, b"placed.mirror0");
+        let src_mirror = arena.mirror_state(src_key).unwrap();
+        let dst_mirror = arena.mirror_state(dst_key).unwrap();
+        assert_eq!(dst_mirror.verts, src_mirror.verts);
+        assert_eq!(dst_mirror.faces, src_mirror.faces);
+        assert_eq!(dst_mirror.color, [0.25, 0.5, 0.75]);
+        assert_eq!(dst_mirror.range, 100.0);
+        assert!(dst_mirror.has_view_box());
+        assert!(!dst_mirror.is_prepared());
+        assert!(dst_mirror.scene.is_none());
+        assert!(dst_mirror.copies.is_empty());
+        assert_eq!(
+            arena.frame(dst_key).unwrap().visual_bounds,
+            arena.frame(src_key).unwrap().visual_bounds
+        );
+        assert_eq!(
+            arena.state(dst_key).unwrap().visual_flags & crate::frame_mirror::VISF_BOUND_VALID,
+            crate::frame_mirror::VISF_BOUND_VALID
+        );
+        arena.close(src).unwrap();
+        // Destination mirror remains valid and independent after source close.
+        assert_eq!(arena.mirror_state(dst_key).unwrap().verts.len(), 3);
+        arena.close(dst).unwrap();
+        arena.release(src.root()).unwrap();
+        arena.release(dst.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn cached_lit_object_duplicates_and_releases_with_zero_leaks() {
+        let directory =
+            std::env::temp_dir().join(format!("lhr-cache-lit-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let installation = lhr_assets::Installation::open(&directory).unwrap();
+        let mut lit_frame = super::super::tests::frame(1, None, [0.; 3]);
+        lit_frame.visual = Some(1);
+        lit_frame.render_flags = 0;
+        lit_frame.logic_flags = 0;
+        lit_frame.lods = vec![lhr_assets::Lod {
+            distance: 0.,
+            uv_only: None,
+            vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+                .map(|position| lhr_assets::Vertex {
+                    position,
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                })
+                .to_vec(),
+            groups: vec![lhr_assets::FaceGroup {
+                material: 0,
+                indices: vec![0, 1, 2],
+            }],
+        }];
+        let backing = Arc::new(lhr_assets::Model {
+            frames: vec![lit_frame],
+            materials: vec![lhr_assets::Material {
+                flags: 0,
+                ambient: [1.; 3],
+                diffuse: [1.; 3],
+                texture: String::new(),
+                emission: [0.; 3],
+                opacity: 1.,
+                alpha_texture: None,
+                reflection: None,
+                environment_texture: None,
+                animation: None,
+            }],
+        });
+        let mut arena = ModelArena::default();
+        let src = arena.create_model().unwrap();
+        let dst = arena.create_model().unwrap();
+        arena.load_parsed_into_model(src, backing).unwrap();
+        arena
+            .load_plain_visual_resources(src, &installation)
+            .unwrap();
+        assert_eq!(arena.duplicate_pristine_cache_model(dst, src), Ok(0));
+        let src_obj = arena
+            .frame_object_resources(arena.model(src).unwrap().frames[0])
+            .unwrap()
+            .unwrap();
+        let dst_obj = arena
+            .frame_object_resources(arena.model(dst).unwrap().frames[0])
+            .unwrap()
+            .unwrap();
+        assert_ne!(src_obj, dst_obj);
+        arena.close(src).unwrap();
+        assert!(arena
+            .loaded_visual_resources()
+            .unwrap()
+            .object_mesh(dst_obj)
+            .is_ok());
+        arena.close(dst).unwrap();
+        arena.reclaim_unused_visual_buffers().unwrap();
+        let b = arena.loaded_visual_resources().unwrap().backend();
+        assert_eq!(
+            (b.live_graphics(), b.live_allocations(), b.live_textures()),
+            (0, 0, 0)
+        );
+        arena.release(src.root()).unwrap();
+        arena.release(dst.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

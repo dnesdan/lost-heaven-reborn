@@ -735,7 +735,7 @@ fn parse_four_ds_impl(
         let parent = r.u16()? as usize;
         let position = r.vec()?;
         let scale = r.vec()?;
-        if scale.iter().any(|x| *x <= 0.) {
+        if !scene && scale.iter().any(|x| *x <= 0.) {
             return err("nonpositive scale unsupported");
         };
         let rotation_wxyz: [f32; 4] = r.vec()?;
@@ -3826,5 +3826,43 @@ mod animation_archive_tests {
         assert!(read().unwrap_err().0.contains("selected archive read"));
         fs::remove_file(directory.0.join("a0.DTA")).unwrap();
         assert_eq!(read().unwrap(), b"A1");
+    }
+
+    #[test]
+    fn scene_intake_accepts_finite_nonpositive_scale_while_static_rejects_it() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"4DS\0");
+        bytes.extend_from_slice(&29u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // 0 materials
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // 1 frame
+        bytes.push(6); // dummy frame
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // parent = none
+        for v in [0.0f32, 0.0, 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // position
+        }
+        for v in [-1.0f32, 1.0, 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // mirrored + zero finite scale
+        }
+        for v in [1.0f32, 0.0, 0.0, 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // rotation_wxyz
+        }
+        bytes.push(0); // culling
+        let name = b"mirrored";
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name);
+        bytes.push(0); // property length
+        bytes.extend_from_slice(&[0u8; 24]); // dummy bounds
+        bytes.push(0); // animation count
+
+        assert!(
+            parse_four_ds(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonpositive scale unsupported")
+        );
+        let parsed = parse_four_ds_scene(&bytes).unwrap();
+        assert_eq!(parsed.frames.len(), 1);
+        assert_eq!(parsed.frames[0].scale, [-1.0, 1.0, 0.0]);
     }
 }

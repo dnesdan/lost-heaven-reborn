@@ -1865,9 +1865,9 @@ fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable(
     let (content, _) = session.content_and_arena_mut_for_test();
     let detector = content.create_mission_actor_for_test(5);
     content.create_mission_actor_for_test(6);
-    let racecam = content.create_mission_actor_for_test(5);
-    content.actors.world.base_state_mut_for_test(racecam).vtable =
-        crate::actor_world::ActorVtable::Racecam;
+    let opaque = content.create_mission_actor_for_test(5);
+    content.actors.world.base_state_mut_for_test(opaque).vtable =
+        crate::actor_world::ActorVtable::Opaque(0xdead);
     content.create_mission_actor_for_test(6);
     let last = content.create_mission_actor_for_test(5);
     let frame = give_actor_frame(&mut session, detector, [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
@@ -1886,7 +1886,7 @@ fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable(
     session.load_save_progress_mut().progress = Some(LoadProgressScreen::for_mission_open());
     // The unowned class is named first; the owned actors the preflight
     // would refuse too (these doors have no frame) follow.
-    let expected = "unowned GameInit for C_racecam (first at actor 2); unowned C_racecam\u{d7}1@2; owned C_detector\u{d7}2@0, C_door\u{d7}2@1; owned actors that would refuse too: mission actor 1: C_door: no frame (natively dereferenced) | mission actor 3: C_door: no frame (natively dereferenced)";
+    let expected = "unowned GameInit for vtable 0xdead (first at actor 2); unowned vtable 0xdead\u{d7}1@2; owned C_detector\u{d7}2@0, C_door\u{d7}2@1; owned actors that would refuse too: mission actor 1: C_door: no frame (natively dereferenced) | mission actor 3: C_door: no frame (natively dereferenced)";
     let error = session.execute(InitStep::ActorsGameInit).unwrap_err();
     assert_eq!(error.0, format!("ActorsGameInit: {expected}"));
     // No effect: the intern_load clears, the act states, the flag, the
@@ -1912,7 +1912,7 @@ fn actors_game_init_refuses_unowned_classes_with_no_effect_and_stays_rerunnable(
     }
     session.load_save_progress_mut().progress = None;
     let (content, _) = session.content_and_arena_mut_for_test();
-    content.actors.world.base_state_mut_for_test(racecam).vtable =
+    content.actors.world.base_state_mut_for_test(opaque).vtable =
         crate::actor_world::ActorVtable::Detector;
     session.discard_terminal().unwrap();
     assert_eq!(session.owned_counts().unwrap(), Default::default());

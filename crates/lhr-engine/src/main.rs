@@ -773,7 +773,30 @@ fn load(
                 frontier.cursor, frontier.entry, frontier.detail
             );
         }
-        let camera = canonical.camera_control()?;
+        let mut camera = canonical.camera_control()?;
+        if mission.eq_ignore_ascii_case("00menu") && !options.lab && !options.synthetic {
+            let result = (|| -> Result<(), String> {
+                let bytes = installation
+                    .read(&format!("missions/{mission}/scene2.bin"))
+                    .map_err(|e| format!("Menu authored camera input: {e}"))?;
+                let metadata = lhr_assets::parse_scene2(&bytes)
+                    .map_err(|e| format!("Menu authored camera metadata: {e}"))?;
+                if apply_authored_camera_pose(&metadata, "intro_pos", &mut camera)? {
+                    canonical.set_inspection_camera_pose(&camera)?;
+                    camera = canonical.camera_control()?;
+                    println!(
+                        "Canonical 00menu camera: intro_pos (eye={:?}, target={:?})",
+                        camera.eye.to_array(),
+                        camera.target.to_array()
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let cleanup = canonical.close();
+                return Err(format!("{error}; canonical Scene cleanup: {cleanup:?}"));
+            }
+        }
         let mut snapshots = lhr_engine::scene_render::SceneSnapshotSequence::default();
         let snapshot = match canonical.snapshot(viewport, snapshots.next_number()?) {
             Ok(snapshot) => snapshot,
@@ -1086,6 +1109,34 @@ fn load_car(
     }
 }
 
+fn apply_authored_camera_pose(
+    metadata: &lhr_assets::Scene,
+    name: &str,
+    camera: &mut Camera,
+) -> Result<bool, String> {
+    let Some(object) = metadata
+        .objects
+        .iter()
+        .find(|o| o.name.eq_ignore_ascii_case(name))
+    else {
+        return Ok(false);
+    };
+    let (Some(p), Some(q)) = (object.position, object.rotation_wxyz) else {
+        return Ok(false);
+    };
+    let rotation = source_rotation(q)?;
+    let forward = rotation * Vec3::Z;
+    let up = rotation * Vec3::Y;
+    camera.eye = Vec3::new(p[0], p[1], -p[2]);
+    camera.target = camera.eye + Vec3::new(forward.x, forward.y, -forward.z);
+    // I3D_camera::UpdateV uses the complete frame basis. Preserve the
+    // authored roll through the same PC-to-host reflection as forward.
+    // This host metadata view does not resolve original camera ownership.
+    camera.up = Vec3::new(up.x, up.y, -up.z);
+    camera.validate()?;
+    Ok(true)
+}
+
 fn authored_camera(
     installation: &lhr_assets::Installation,
     scene: &Scene,
@@ -1104,23 +1155,8 @@ fn authored_camera(
         metadata.actors.len(),
         metadata.scripts.len()
     );
-    if let Some(object) = metadata
-        .objects
-        .iter()
-        .find(|o| o.name.eq_ignore_ascii_case(name))
-    {
-        if let (Some(p), Some(q)) = (object.position, object.rotation_wxyz) {
-            let rotation = source_rotation(q)?;
-            let forward = rotation * Vec3::Z;
-            let up = rotation * Vec3::Y;
-            camera.eye = Vec3::new(p[0], p[1], -p[2]);
-            camera.target = camera.eye + Vec3::new(forward.x, forward.y, -forward.z);
-            // I3D_camera::UpdateV uses the complete frame basis. Preserve the
-            // authored roll through the same PC-to-host reflection as forward.
-            // This host metadata view does not resolve original camera ownership.
-            camera.up = Vec3::new(up.x, up.y, -up.z);
-            println!("Authored camera: {name}; provisional 50-degree field of view");
-        }
+    if apply_authored_camera_pose(&metadata, name, &mut camera)? {
+        println!("Authored camera: {name}; provisional 50-degree field of view");
     } else {
         println!("Authored camera {name} unavailable; fitted inspection camera");
     }
@@ -2694,6 +2730,7 @@ const MENU_WINDOW_TITLE: &str = "Lost Heaven Reborn — original menu / static s
 pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("MISE01", "Mise 01 — Nabídka, která se neodmítá"),
     ("00menu", "00menu — 3D Hlavní menu"),
+    ("autosalon", "Autosalon"),
     ("intro", "Intro — Lost Heaven"),
     ("intermezzo02", "Intermezzo 02"),
     ("intermezzo03", "Intermezzo 03"),
@@ -2703,8 +2740,23 @@ pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("mise02-ulicka", "Mise 02 — Ulička"),
     ("mise02a-taxi", "Mise 02a — Taxikář"),
     ("mise03-morello", "Mise 03 — Molotov Party"),
+    ("mise04-mesto", "Mise 04 — Běžná rutina (Město)"),
+    ("mise04-krajina", "Mise 04 — Běžná rutina (Venkov)"),
     ("mise05-mesto", "Mise 05 — Fairplay (Město)"),
+    ("mise06-mesto", "Mise 06 — Fairplay (Závod — Město)"),
+    ("mise06-oslava", "Mise 06 — Oslava"),
+    ("mise08-kostel", "Mise 08 — Kněz (Kostel)"),
+    ("mise08-mesto", "Mise 08 — Kněz (Město)"),
+    ("mise11-mesto", "Mise 11 — Návštěva lepších lidí"),
     ("mise12-garage", "Mise 12 — Garáž"),
+    ("mise13-mesto", "Mise 13 — Bon Appétit (Město)"),
+    ("mise14-mesto", "Mise 14 — Všechno nejlepší (Město)"),
+    ("mise16-krajina", "Mise 16 — Jen tak pro radost (Venkov)"),
+    ("mise16-mesto", "Mise 16 — Jen tak pro radost (Město)"),
+    ("mise17-mesto", "Mise 17 — Volební kampaň (Město)"),
+    ("mise18-mesto", "Mise 18 — Kousek štěstí (Město)"),
+    ("mise18-pristav", "Mise 18 — Přístav"),
+    ("mise19-mesto", "Mise 19 — Melouch (Město)"),
     ("freeride", "Volná jízda — Město (Den)"),
     ("freeridenoc", "Volná jízda — Město (Noc)"),
     ("freeitaly", "Volná jízda — Malá Itálie"),
@@ -4665,7 +4717,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (18 scén), 4/N = Režim Volné jízdy, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (34 scén), 4/N = Režim Volné jízdy, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -6126,7 +6178,7 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
-        assert_eq!(VERIFIED_SCENES.len(), 18);
+        assert_eq!(VERIFIED_SCENES.len(), 34);
         assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
         for (scene_id, _) in VERIFIED_SCENES {
@@ -6173,7 +6225,7 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_scene_selector_overlay(idx);
         assert_eq!(overlay.title, "Výběr scény / mise");
-        assert_eq!(overlay.items.len(), 18);
+        assert_eq!(overlay.items.len(), 34);
         assert_eq!(overlay.selected_index, 1);
 
         // Enter launches CustomMission("00menu") and closes selector.
