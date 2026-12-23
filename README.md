@@ -52,10 +52,10 @@ The cards count each binary's own functions, without the C runtime linked into i
 
 | Binary | Implemented | Verified | Stubs (excluded) |
 | --- | ---: | ---: | ---: |
-| `Game.exe` | 3079/4914* | 670 | 0 |
+| `Game.exe` | 3094/4914* | 670 | 0 |
 | `LS3DF.dll` | 1127/1714 | 603 | 0 |
 | `rw_data.dll` | 24/62 + 38 covered | 17 | 0 |
-| `Setup.exe (supplied configuration)` | 5/172 | 5 | 0 |
+| `Setup.exe (supplied configuration)` | 14/172 | 5 | 0 |
 
 *Estimate: frozen inventory union. PS2 `SLUS_206.71` supplies linker naming evidence only, without function coverage. Installer/bootstrap helpers (`DrvMgt.dll`, `INet.dll`, `IJoy.dll`, codecs) are unmeasured boundaries, not zero ports.
 
@@ -92,7 +92,9 @@ obtained original PC installation as the asset root.
 
 **Controls (live gameplay):**
 - **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
-  `E` enter/exit nearby car, `H` horn.
+  `E` enter/exit nearby car, `H` horn, `L` toggle headlights.
+- **Weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q` holster/draw,
+  `F` fire (on foot).
 - **Camera & capture:** arrow keys orbit camera, `C` cycle chase/far/hood view,
   `F12` save screenshot with HUD.
 - **Session:** `Esc` cleanly disposes the mission with zero leaks and returns

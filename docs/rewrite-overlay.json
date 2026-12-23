@@ -34242,6 +34242,198 @@
       "symbol": "lhr_engine::game_tail_helpers::I3dVisual::get_visual_type",
       "tier": "contract",
       "evidence": "mafia-re ls3df/I3D/visuals/I3d_visual.h (100% match) + Rust unit tests in game_tail_helpers"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xd3a0",
+      "name": "C_airplane::GetEnginesPosLocal",
+      "symbol": "lhr_engine::game_final_parity::Airplane::get_engines_pos_local",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_airplane.cpp (0x40d3a0) with unit test airplane_get_engines_pos_local_exact"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x167a0",
+      "name": "C_dyn_object::LineVsBox",
+      "symbol": "lhr_engine::game_final_parity::DynObjectBox::line_vs_box",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_dyn_object.cpp (0x4167a0) with unit test dyn_object_line_vs_box_hits_front_face_and_rejects_cylinder"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x496e0",
+      "name": "C_effects::CreateParticle(class C_effect *, struct S_vector const &, struct S_vector const &, int, class I3D_frame *)",
+      "symbol": "lhr_engine::game_final_parity::EffectsManager::create_particle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/C_effects.cpp (0x4496e0) with unit test effects_create_particle_and_s_particle_lifecycle"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x4a3a0",
+      "name": "C_effects::CreateSParticle",
+      "symbol": "lhr_engine::game_final_parity::EffectsManager::create_s_particle",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/mission/C_effects.cpp (0x44a3a0) with unit test effects_create_particle_and_s_particle_lifecycle"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x5ade0",
+      "name": "C_PhThing::MoveWheel",
+      "symbol": "lhr_engine::game_final_parity::PhThingWheel::move_wheel",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/actors/C_PhThings.cpp (0x45ade0) with unit test phthing_move_wheel_compresses_spring_and_collides"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xab910",
+      "name": "C_traffic_car::ActivateElems",
+      "symbol": "lhr_engine::game_final_parity::TrafficCarSystem::activate_elems",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_trf_c.cpp (0x4ab910) with unit test traffic_car_activate_elems_and_find_last_crossing"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xaf6a0",
+      "name": "C_traffic_car::FindLastCrossing",
+      "symbol": "lhr_engine::game_final_parity::TrafficCarSystem::find_last_crossing",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_trf_c.cpp (0x4af6a0) with unit test traffic_car_activate_elems_and_find_last_crossing"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xb3ea0",
+      "name": "C_traffic_car::LockCrossing",
+      "symbol": "lhr_engine::game_final_parity::TrafficCarSystem::lock_crossing",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_trf_c.cpp (0x4b3ea0) with unit test traffic_car_lock_crossing_four_way_locks_conflicting_lanes"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xdc170",
+      "name": "C_Vehicle::UpdateStrips",
+      "symbol": "lhr_engine::game_final_parity::VehicleStrips::update_strips",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/C_Vehicle_effects.cpp (0x4dc170) with unit test vehicle_update_strips_scales_orients_and_scrolls_uv"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfd6c0",
+      "name": "ai_path::GetSpecNodeA",
+      "symbol": "lhr_engine::game_final_parity::AiPath::get_spec_node_a",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x4fd6c0) with unit test ai_path_get_spec_node_a_b_c_evade_and_block"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xfeb80",
+      "name": "ai_path::GetSpecNodeB",
+      "symbol": "lhr_engine::game_final_parity::AiPath::get_spec_node_b",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x4feb80) with unit test ai_path_get_spec_node_a_b_c_evade_and_block"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0xffdd0",
+      "name": "ai_path::GetSpecNodeC",
+      "symbol": "lhr_engine::game_final_parity::AiPath::get_spec_node_c",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_checkpoints.cpp (0x4ffdd0) with unit test ai_path_get_spec_node_a_b_c_evade_and_block"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x124750",
+      "name": "ai_action_manager::DestroyAction",
+      "symbol": "lhr_engine::game_final_parity::AiActionManager::destroy_action",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ai/jp_ai_entity.cpp (0x524750) with unit test ai_action_manager_destroy_action_handles_all_categories"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x162780",
+      "name": "C_Break_plain_glass::CutMesh",
+      "symbol": "lhr_engine::game_final_parity::BreakPlainGlass::cut_mesh",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/vehicles/VE_BreakageGlass.cpp (0x562780) with unit test break_plain_glass_cut_mesh_filters_and_subdivides"
+    },
+    {
+      "binary": "Game.exe",
+      "rva": "0x203880",
+      "name": "G_IndicatorsClass::OutText",
+      "symbol": "lhr_engine::game_final_parity::IndicatorsRenderer::out_text",
+      "tier": "contract",
+      "evidence": "Ported from mafia-re game/ui/g_indicators.cpp (0x603880) with unit test indicators_out_text_accent_fit_and_underline"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x1000",
+      "name": "SetText",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::set_text",
+      "tier": "contract",
+      "evidence": "mafia-re setup/main.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x1050",
+      "name": "SetDialogText",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::set_dialog_text",
+      "tier": "contract",
+      "evidence": "mafia-re setup/main.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x1210",
+      "name": "ToggleFields",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::toggle_fields",
+      "tier": "contract",
+      "evidence": "mafia-re setup/main.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x1410",
+      "name": "ToggleExpertSettings",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::toggle_expert_settings",
+      "tier": "contract",
+      "evidence": "mafia-re setup/main.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x2bf0",
+      "name": "Error",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::error",
+      "tier": "contract",
+      "evidence": "mafia-re setup/main.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x2ea0",
+      "name": "LoadAdapterRefreshRates",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::load_adapter_refresh_rates",
+      "tier": "contract",
+      "evidence": "mafia-re setup/hw.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x3100",
+      "name": "LoadAdapterModes",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::load_adapter_modes",
+      "tier": "contract",
+      "evidence": "mafia-re setup/hw.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x3ac0",
+      "name": "LoadD3D8",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::load_d3d8",
+      "tier": "contract",
+      "evidence": "mafia-re setup/hw.cpp (100% match) + Rust unit tests in setup_czech_parity"
+    },
+    {
+      "binary": "Setup.exe (supplied configuration)",
+      "rva": "0x3c40",
+      "name": "FreeD3D8",
+      "symbol": "lhr_engine::setup_czech_parity::SetupCzechContext::free_d3d8",
+      "tier": "contract",
+      "evidence": "mafia-re setup/hw.cpp (100% match) + Rust unit tests in setup_czech_parity"
     }
   ],
   "vm": {

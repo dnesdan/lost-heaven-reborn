@@ -626,9 +626,10 @@ class RewriteProgressTests(unittest.TestCase):
         # 39 PhThing/wagon/RailSeats, 39 program/cutscene/effects,
         # 36 GM_Menu/G_Stream/C_circuit, 51 cache/chunk/I3D helpers) in M18,
         # plus +559 new contract ports closing ALL remaining non-STL/non-CRT
-        # Game.exe mafia-re functions across 13 modules in M19.
+        # Game.exe mafia-re functions across 13 modules in M19,
+        # plus +15 final <50% non-STL Game.exe ports in M20 (100% non-STL Game.exe!).
         self.assertEqual(game["stubs"], 0)
-        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559,
+        self.assertEqual(game["ported"], 149 + 1037 + 12 + 3 + 2 + 2 + 3 + 4 + 4 + 16 + 9 + 1 + 5 - 3 - 2 + 189 + 287 + 390 + 412 + 559 + 15,
                          "0 stubs remaining across all binaries")
         self.assertEqual(game["verified"], 149 + 531 - 2 - 2 - 2 - 1 - 3,
                          "differential-tier stubs no longer count as verified")

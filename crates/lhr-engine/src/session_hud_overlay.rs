@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::actor_world::{ActorSource, ActorVtable};
 use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey};
 use crate::game_housekeeping::StagedSubtitle;
@@ -32,6 +33,18 @@ pub enum RadarBlipKind {
     MissionCar,
     /// Ambient living-city traffic vehicle (`CityTickState::traffic_cars`).
     TrafficCar,
+    /// Living-city streetcar / railway tram moving along Lost Heaven's rails.
+    RailwayTram,
+}
+
+/// Active 1930s Lost Heaven Police alert level rendered in the top-center HUD
+/// badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoliceAlertKind {
+    #[default]
+    None,
+    Speeding,
+    Wanted,
 }
 
 /// World-space `[x, z]` radar contact rendered on the circular mini-radar.
@@ -187,6 +200,48 @@ pub struct LiveHudTelemetry {
     pub camera_mode_label: &'static str,
     /// Frame counter, FPS readout, or simulation tick.
     pub fps_or_tick: u64,
+    /// Active 1930s Lost Heaven Police alert badge (`None`, `Speeding`, `Wanted`).
+    pub police_alert: PoliceAlertKind,
+    /// Normalized police alert / chase progress (`0.0..=1.0`, finite-clamped).
+    pub police_progress: f32,
+    /// Equipped weapon display name (e.g. `"COLT 1911"`, `"THOMPSON 1928"`),
+    /// rendered in the bottom-left dark-amber weapon panel when `Some`.
+    pub weapon_label: Option<String>,
+    /// Equipped weapon ammunition `(loaded, reserve)` shown when drawn.
+    pub weapon_ammo: Option<(u16, u16)>,
+    /// `true` when the equipped weapon is holstered (`"POUZDRO"`), `false` when drawn.
+    pub weapon_holstered: bool,
+    /// `true` when vehicle headlights are switched on (shows `"SVETLA"` pill beside dial).
+    pub headlights_on: bool,
+}
+
+impl Default for LiveHudTelemetry {
+    fn default() -> Self {
+        Self {
+            health: 100,
+            max_health: 100,
+            in_car: false,
+            speed_kmh: 0.0,
+            speedometer_mph: true,
+            car_gear: 0,
+            car_rpm_norm: 0.0,
+            player_pos: [0.0; 3],
+            player_yaw_rad: 0.0,
+            radar_cars: Vec::new(),
+            traffic_blips: Vec::new(),
+            subtitle_text: None,
+            objective_text: None,
+            mission_label: String::new(),
+            camera_mode_label: "",
+            fps_or_tick: 0,
+            police_alert: PoliceAlertKind::None,
+            police_progress: 0.0,
+            weapon_label: None,
+            weapon_ammo: None,
+            weapon_holstered: true,
+            headlights_on: false,
+        }
+    }
 }
 
 /// A single screen-space solid-color quad produced by
@@ -328,10 +383,82 @@ pub fn telemetry_from_session_with_text(
             });
         }
     }
+    if let Some(loader) = session.loader() {
+        let world = &loader.content.actors.world;
+        let arena = session.arena();
+        let lookup = ModelFrameLookup::borrow(arena, true);
+        let mut seen_railways = Vec::new();
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                if seen_railways.contains(&actor) {
+                    continue;
+                }
+                let Ok(base) = world.state(actor) else {
+                    continue;
+                };
+                if base.vtable != ActorVtable::Railway {
+                    continue;
+                }
+                seen_railways.push(actor);
+                let mut xz = None;
+                if let Some(frame_ref) = base.frame_id() {
+                    let key = FrameKey(frame_ref.identity());
+                    if let Ok(live_ref) = lookup.reference(key) {
+                        if live_ref == frame_ref {
+                            if let Ok(frame_state) = arena.state(key) {
+                                let pos = if frm_wmat_valid(frame_state.flags) {
+                                    [
+                                        frame_state.world.elements[12],
+                                        frame_state.world.elements[14],
+                                    ]
+                                } else {
+                                    [
+                                        frame_state.local.elements[12],
+                                        frame_state.local.elements[14],
+                                    ]
+                                };
+                                if pos[0].is_finite() && pos[1].is_finite() {
+                                    xz = Some(pos);
+                                }
+                            }
+                        }
+                    }
+                }
+                let chosen = xz
+                    .or_else(|| {
+                        world
+                            .railway(actor)
+                            .ok()
+                            .and_then(|r| r.runtime())
+                            .map(|rt| [rt.pos[0], rt.pos[2]])
+                            .filter(|p| p[0].is_finite() && p[1].is_finite())
+                    })
+                    .unwrap_or_else(|| {
+                        let fallback = base.pos();
+                        [fallback[0], fallback[2]]
+                    });
+                if chosen[0].is_finite() && chosen[1].is_finite() {
+                    traffic_blips.push(RadarBlip {
+                        world_xz: chosen,
+                        kind: RadarBlipKind::RailwayTram,
+                    });
+                }
+            }
+        }
+    }
 
     let game_state = session.game_state();
     let subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
     let objective_text = resolve_staged_objective(game_state.objectives(), text_db);
+
+    let tick_state = session.gameplay_tick_state();
+    let active_weapon = tick_state.weapons.active();
+    let headlights_on = session.headlights_active();
+    let police_alert = tick_state.police_alert;
+    let police_progress = sanitize_unit(tick_state.police_progress);
 
     LiveHudTelemetry {
         health: health.clamp(0, 100),
@@ -354,6 +481,12 @@ pub fn telemetry_from_session_with_text(
         mission_label: mission_label.to_string(),
         camera_mode_label,
         fps_or_tick: tick,
+        police_alert,
+        police_progress,
+        weapon_label: Some(active_weapon.label.to_string()),
+        weapon_ammo: Some((active_weapon.loaded, active_weapon.reserve)),
+        weapon_holstered: tick_state.weapons.holstered,
+        headlights_on,
     }
 }
 
@@ -471,8 +604,9 @@ pub fn build_hud_overlay_vertices(
         n_half * 2.0,
         rgba_u8_to_f32(COL_CRIMSON_BRIGHT),
     );
-    // Ambient living-city traffic blips (drawn under mission cars, clipped inside radar circle).
+    // Ambient living-city traffic & railway tram blips (drawn under mission cars, clipped inside radar circle).
     let traffic_half = (1.8 * layout.scale).max(0.8);
+    let tram_half = (2.5 * layout.scale).max(1.1);
     let blip_half = (2.6 * layout.scale).max(1.0);
     for blip in &telemetry.traffic_blips {
         if let Some([ox, oy]) = world_to_radar_offset(
@@ -483,20 +617,54 @@ pub fn build_hud_overlay_vertices(
             layout.radar_inner_r,
             layout.scale,
         ) {
-            let (half, color) = match blip.kind {
-                RadarBlipKind::TrafficCar => (traffic_half, COL_RADAR_TRAFFIC_AMBER),
-                RadarBlipKind::MissionCar => (blip_half, COL_RADAR_CAR_GOLD),
-            };
-            push_rect_quad(
-                &mut quads,
-                w,
-                h,
-                layout.radar_cx + ox - half,
-                layout.radar_cy + oy - half,
-                half * 2.0,
-                half * 2.0,
-                rgba_u8_to_f32(color),
-            );
+            let bx = layout.radar_cx + ox;
+            let by = layout.radar_cy + oy;
+            match blip.kind {
+                RadarBlipKind::TrafficCar => {
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - traffic_half,
+                        by - traffic_half,
+                        traffic_half * 2.0,
+                        traffic_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_TRAFFIC_AMBER),
+                    );
+                }
+                RadarBlipKind::MissionCar => {
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - blip_half,
+                        by - blip_half,
+                        blip_half * 2.0,
+                        blip_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_CAR_GOLD),
+                    );
+                }
+                RadarBlipKind::RailwayTram => {
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        tram_half + (0.9 * layout.scale).max(0.5),
+                        rgba_u8_to_f32(COL_RADAR_TRAM_BORDER),
+                    );
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        tram_half,
+                        rgba_u8_to_f32(COL_RADAR_TRAM_STEEL_BLUE),
+                    );
+                }
+            }
         }
     }
     // Radar mission car blips (clipped strictly inside radar circle).
@@ -776,6 +944,159 @@ pub fn build_hud_overlay_vertices(
         }
     }
 
+    // 6. Top-center 1930s Police alert badge (Speeding / Wanted).
+    if let Some(pol_rect) = police_alert_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let pol_bw = (1.5 * layout.scale).max(1.0);
+        let (border_col, bg_col) = match pol_rect.kind {
+            PoliceAlertKind::Wanted => (COL_BRASS_HIGHLIGHT, COL_POLICE_NAVY_WANTED_BG),
+            PoliceAlertKind::Speeding | PoliceAlertKind::None => {
+                (COL_BRASS_OUTER, COL_POLICE_NAVY_BG)
+            }
+        };
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            pol_rect.x,
+            pol_rect.y,
+            pol_rect.w,
+            pol_rect.h,
+            rgba_u8_to_f32(border_col),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            pol_rect.x + pol_bw,
+            pol_rect.y + pol_bw,
+            (pol_rect.w - 2.0 * pol_bw).max(1.0),
+            (pol_rect.h - 2.0 * pol_bw).max(1.0),
+            rgba_u8_to_f32(bg_col),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            pol_rect.bar_x,
+            pol_rect.bar_y,
+            pol_rect.bar_w,
+            pol_rect.bar_h,
+            rgba_u8_to_f32(COL_PANEL_RECESS),
+        );
+        if pol_rect.progress > 0.0 {
+            let fill_w = (pol_rect.bar_w * pol_rect.progress).max(1.0);
+            let siren_flip = (telemetry.fps_or_tick / 12).is_multiple_of(2);
+            let (first_col, second_col) = if siren_flip {
+                (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
+            } else {
+                (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
+            };
+            let split_w = fill_w * 0.5;
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                pol_rect.bar_x,
+                pol_rect.bar_y,
+                split_w.max(0.5),
+                pol_rect.bar_h,
+                rgba_u8_to_f32(first_col),
+            );
+            if fill_w > split_w {
+                push_rect_quad(
+                    &mut quads,
+                    w,
+                    h,
+                    pol_rect.bar_x + split_w,
+                    pol_rect.bar_y,
+                    (fill_w - split_w).max(0.5),
+                    pol_rect.bar_h,
+                    rgba_u8_to_f32(second_col),
+                );
+            }
+        }
+    }
+
+    // 7. Bottom-left dark-amber weapon / holster & ammo card.
+    if let Some(wpn_rect) = weapon_card_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let wpn_bw = (1.5 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            wpn_rect.x,
+            wpn_rect.y,
+            wpn_rect.w,
+            wpn_rect.h,
+            rgba_u8_to_f32(COL_BRASS_OUTER),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            wpn_rect.x + wpn_bw,
+            wpn_rect.y + wpn_bw,
+            (wpn_rect.w - 2.0 * wpn_bw).max(1.0),
+            (wpn_rect.h - 2.0 * wpn_bw).max(1.0),
+            rgba_u8_to_f32(COL_WEAPON_PANEL_BG),
+        );
+        let stripe_col = if wpn_rect.holstered {
+            COL_WEAPON_AMBER_ACCENT
+        } else if matches!(telemetry.weapon_ammo, Some((0, _))) {
+            COL_CRIMSON_BRIGHT
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            wpn_rect.x + wpn_bw + (2.0 * layout.scale).max(1.0),
+            wpn_rect.y + wpn_bw + (2.0 * layout.scale).max(1.0),
+            (3.0 * layout.scale).max(1.0),
+            (wpn_rect.h - 2.0 * wpn_bw - (4.0 * layout.scale).max(2.0)).max(1.0),
+            rgba_u8_to_f32(stripe_col),
+        );
+    }
+
+    // 8. Warm-ivory headlights indicator pill beside speedometer (when in_car && headlights_on).
+    if let Some(hl_rect) = headlights_pill_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let hl_bw = (1.2 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            hl_rect.x,
+            hl_rect.y,
+            hl_rect.w,
+            hl_rect.h,
+            rgba_u8_to_f32(COL_HEADLIGHT_IVORY_BORDER),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            hl_rect.x + hl_bw,
+            hl_rect.y + hl_bw,
+            (hl_rect.w - 2.0 * hl_bw).max(1.0),
+            (hl_rect.h - 2.0 * hl_bw).max(1.0),
+            rgba_u8_to_f32(COL_HEADLIGHT_PILL_BG),
+        );
+        let lamp_s = (4.5 * layout.scale)
+            .max(1.5)
+            .min((hl_rect.h - 2.0 * hl_bw).max(1.0));
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            hl_rect.x + hl_bw + (3.5 * layout.scale).max(1.0),
+            hl_rect.y + (hl_rect.h - lamp_s) * 0.5,
+            lamp_s,
+            lamp_s,
+            rgba_u8_to_f32(COL_HEADLIGHT_IVORY_GLOW),
+        );
+    }
+
     quads
 }
 
@@ -881,9 +1202,12 @@ pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: 
 
     draw_radar_widget(&mut canvas, &layout, telemetry);
     draw_health_card(&mut canvas, &layout, telemetry);
+    draw_weapon_card(&mut canvas, &layout, telemetry);
     if telemetry.in_car {
         draw_speedometer_dial(&mut canvas, &layout, telemetry);
+        draw_headlights_pill(&mut canvas, &layout, telemetry);
     }
+    draw_police_alert_badge(&mut canvas, &layout, telemetry);
     draw_subtitle_bar(&mut canvas, &layout, telemetry);
     draw_objective_card(&mut canvas, &layout, telemetry);
 }
@@ -933,6 +1257,18 @@ const COL_RADAR_RING: [u8; 4] = [146, 126, 84, 76];
 const COL_RADAR_CAR_CYAN: [u8; 4] = [84, 220, 236, 255];
 const COL_RADAR_CAR_GOLD: [u8; 4] = [246, 204, 86, 255];
 const COL_RADAR_TRAFFIC_AMBER: [u8; 4] = [218, 152, 64, 215];
+const COL_RADAR_TRAM_STEEL_BLUE: [u8; 4] = [90, 175, 245, 255];
+const COL_RADAR_TRAM_BORDER: [u8; 4] = [10, 18, 28, 235];
+const COL_POLICE_NAVY_BG: [u8; 4] = [14, 24, 48, 232];
+const COL_POLICE_NAVY_WANTED_BG: [u8; 4] = [20, 18, 42, 238];
+const COL_POLICE_SIREN_RED: [u8; 4] = [226, 44, 38, 255];
+const COL_POLICE_SIREN_BLUE: [u8; 4] = [48, 128, 240, 255];
+const COL_WEAPON_PANEL_BG: [u8; 4] = [30, 20, 12, 224];
+const COL_WEAPON_AMBER_ACCENT: [u8; 4] = [206, 144, 52, 235];
+const COL_WEAPON_HOLSTER_MUTED: [u8; 4] = [210, 172, 114, 240];
+const COL_HEADLIGHT_PILL_BG: [u8; 4] = [28, 25, 19, 226];
+const COL_HEADLIGHT_IVORY_BORDER: [u8; 4] = [238, 226, 190, 245];
+const COL_HEADLIGHT_IVORY_GLOW: [u8; 4] = [252, 245, 214, 255];
 const COL_SUBTITLE_BG: [u8; 4] = [16, 13, 11, 218];
 const COL_DIAL_FACE: [u8; 4] = [14, 12, 11, 232];
 const COL_SHADOW: [u8; 4] = [0, 0, 0, 165];
@@ -1220,6 +1556,31 @@ fn push_rect_quad(
     }
     out.push(make_hud_quad(
         [[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+        vw,
+        vh,
+        color,
+    ));
+}
+
+fn push_diamond_quad(
+    out: &mut Vec<HudQuad>,
+    vw: f32,
+    vh: f32,
+    cx: f32,
+    cy: f32,
+    half_radius: f32,
+    color: [f32; 4],
+) {
+    if !cx.is_finite() || !cy.is_finite() || !half_radius.is_finite() || half_radius <= 0.0 {
+        return;
+    }
+    out.push(make_hud_quad(
+        [
+            [cx, cy - half_radius],
+            [cx + half_radius, cy],
+            [cx, cy + half_radius],
+            [cx - half_radius, cy],
+        ],
         vw,
         vh,
         color,
@@ -1524,6 +1885,53 @@ impl Canvas<'_> {
         }
     }
 
+    /// Anti-aliased 45-degree diamond clipped strictly inside a circular region
+    /// (used for steel-blue railway tram blips on the mini-radar).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_diamond_clipped_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        half_radius: f32,
+        color: [u8; 4],
+        clip_cx: f32,
+        clip_cy: f32,
+        clip_r: f32,
+    ) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !half_radius.is_finite()
+            || half_radius <= 0.0
+            || !clip_cx.is_finite()
+            || !clip_cy.is_finite()
+            || !clip_r.is_finite()
+            || clip_r <= 0.0
+        {
+            return;
+        }
+        let ix0 = ((cx - half_radius - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - half_radius - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + half_radius + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + half_radius + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let cdx = px - clip_cx;
+                let cdy = py - clip_cy;
+                let clip_cov = (clip_r + 0.5 - (cdx * cdx + cdy * cdy).sqrt()).clamp(0.0, 1.0);
+                if clip_cov <= 0.0 {
+                    continue;
+                }
+                let manhattan = (px - cx).abs() + (py - cy).abs();
+                let cov = (half_radius + 0.5 - manhattan).clamp(0.0, 1.0) * clip_cov;
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
     /// Render a crisp 5x7 ASCII bitmap string with a 1px dark drop shadow.
     fn draw_text(
         &mut self,
@@ -1626,9 +2034,10 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
     canvas.stroke_ring_aa(cx, cy, mid_r, hi_r, COL_BRASS_OUTER);
     canvas.stroke_ring_aa(cx, cy, hi_r, r_out, COL_BRASS_HIGHLIGHT);
 
-    // Ambient living-city traffic blips (drawn under mission cars, strictly clipped inside r_in).
+    // Ambient living-city traffic & railway tram blips (drawn under mission cars, strictly clipped inside r_in).
     let yaw = sanitize_finite(telemetry.player_yaw_rad);
     let traffic_r = (2.0 * sc).max(0.9);
+    let tram_half = (2.75 * sc).max(1.25);
     let blip_r = (3.0 * sc).max(1.2);
     for blip in &telemetry.traffic_blips {
         if let Some([ox, oy]) = world_to_radar_offset(
@@ -1641,12 +2050,60 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
         ) {
             let bx = cx + ox;
             let by = cy + oy;
-            let (r, color) = match blip.kind {
-                RadarBlipKind::TrafficCar => (traffic_r, COL_RADAR_TRAFFIC_AMBER),
-                RadarBlipKind::MissionCar => (blip_r, COL_RADAR_CAR_GOLD),
-            };
-            canvas.fill_circle_clipped_aa(bx, by, r + 0.75 * sc, [8, 8, 8, 190], cx, cy, r_in);
-            canvas.fill_circle_clipped_aa(bx, by, r, color, cx, cy, r_in);
+            match blip.kind {
+                RadarBlipKind::TrafficCar => {
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        traffic_r + 0.75 * sc,
+                        [8, 8, 8, 190],
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        traffic_r,
+                        COL_RADAR_TRAFFIC_AMBER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                RadarBlipKind::MissionCar => {
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        blip_r + 0.75 * sc,
+                        [8, 8, 8, 190],
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_circle_clipped_aa(bx, by, blip_r, COL_RADAR_CAR_GOLD, cx, cy, r_in);
+                }
+                RadarBlipKind::RailwayTram => {
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        tram_half + (1.0 * sc).max(0.6),
+                        COL_RADAR_TRAM_BORDER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        tram_half,
+                        COL_RADAR_TRAM_STEEL_BLUE,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+            }
         }
     }
 
@@ -2451,6 +2908,453 @@ fn draw_objective_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &
             let ty = body_y + (idx as i32) * geom.line_step;
             canvas.draw_text(tx, ty, line, 1, COL_IVORY, true);
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PoliceAlertGeometry {
+    kind: PoliceAlertKind,
+    label: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    bar_x: f32,
+    bar_y: f32,
+    bar_w: f32,
+    bar_h: f32,
+    progress: f32,
+}
+
+#[derive(Clone, Debug)]
+struct WeaponCardGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    weapon_name: String,
+    status_text: String,
+    holstered: bool,
+    empty_mag: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeadlightsPillGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn police_alert_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<PoliceAlertGeometry> {
+    let label = match telemetry.police_alert {
+        PoliceAlertKind::None => return None,
+        PoliceAlertKind::Speeding => "POLICIE - RYCHLOST",
+        PoliceAlertKind::Wanted => "POLICIE - HLEDANY",
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (10.0 * sc).max(2.0);
+    let pad_y = (6.0 * sc).max(2.0);
+    let badge_w = (176.0 * sc)
+        .min((w * 0.44).max(14.0))
+        .min((w - 2.0 * margin).max(8.0));
+    let badge_h = (34.0 * sc).min((h * 0.22).max(8.0));
+    let x = ((w - badge_w) * 0.5).clamp(0.0, (w - badge_w).max(0.0));
+    let y = margin.clamp(0.0, (h - badge_h).max(0.0));
+
+    let bar_x = (x + pad_x).min(x + badge_w);
+    let bar_w = (badge_w - 2.0 * pad_x).max(2.0);
+    let bar_h = (5.0 * sc).max(2.0).min((badge_h * 0.28).max(1.0));
+    let bar_y = (y + badge_h - pad_y - bar_h).clamp(y + 1.0, (y + badge_h - bar_h).max(y));
+    let progress = sanitize_unit(telemetry.police_progress);
+
+    Some(PoliceAlertGeometry {
+        kind: telemetry.police_alert,
+        label,
+        x,
+        y,
+        w: badge_w,
+        h: badge_h,
+        pad_x,
+        pad_y,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        progress,
+    })
+}
+
+fn draw_police_alert_badge(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) {
+    let Some(geom) =
+        police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+    let is_wanted = geom.kind == PoliceAlertKind::Wanted;
+    let siren_flip = (telemetry.fps_or_tick / 12).is_multiple_of(2);
+
+    // Soft drop shadow + 1930s dark-navy police badge backing.
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 130],
+    );
+    let bg_col = if is_wanted {
+        COL_POLICE_NAVY_WANTED_BG
+    } else {
+        COL_POLICE_NAVY_BG
+    };
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, bg_col);
+
+    // Gold brass Art-Deco outer frame + inner accent hairline.
+    let outer_t = (1.8 * sc).max(1.0);
+    let outer_col = if is_wanted {
+        COL_BRASS_HIGHLIGHT
+    } else {
+        COL_BRASS_OUTER
+    };
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, outer_col);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = outer_t + (1.2 * sc).max(1.0);
+        let inner_col = if is_wanted {
+            COL_CRIMSON
+        } else {
+            COL_BRASS_SHADOW
+        };
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.9 * sc).max(0.6),
+            inner_col,
+        );
+    }
+
+    // Flanking police siren indicator pips in the header row.
+    let pip_r = (2.6 * sc).max(1.1);
+    if geom.w >= 48.0 * sc && geom.h >= 14.0 * sc {
+        let pip_y = geom.y + geom.pad_y + (3.5 * sc).max(1.5);
+        let left_pip_x = geom.x + geom.pad_x + pip_r;
+        let right_pip_x = geom.x + geom.w - geom.pad_x - pip_r;
+        let (left_col, right_col) = if is_wanted {
+            if siren_flip {
+                (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
+            } else {
+                (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
+            }
+        } else if siren_flip {
+            (COL_BRASS_HIGHLIGHT, COL_POLICE_SIREN_BLUE)
+        } else {
+            (COL_POLICE_SIREN_BLUE, COL_BRASS_HIGHLIGHT)
+        };
+        canvas.fill_circle_aa(left_pip_x, pip_y, pip_r, left_col);
+        canvas.fill_circle_aa(right_pip_x, pip_y, pip_r, right_col);
+    }
+
+    // Crisp 5x7 Czech Mafia police banner text.
+    if sc >= 0.55 {
+        let tw = text_width_px(geom.label, 1) as f32;
+        let tx = (geom.x + (geom.w - tw) * 0.5).round() as i32;
+        let ty = (geom.y + geom.pad_y).round() as i32;
+        let text_col = if is_wanted {
+            COL_IVORY_BRIGHT
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        canvas.draw_text(tx, ty, geom.label, 1, text_col, true);
+    }
+
+    // Thin animated red/blue police progress bar underneath.
+    canvas.fill_rect(
+        geom.bar_x,
+        geom.bar_y,
+        geom.bar_w,
+        geom.bar_h,
+        COL_PANEL_RECESS,
+    );
+    canvas.stroke_rect(
+        geom.bar_x - 1.0,
+        geom.bar_y - 1.0,
+        geom.bar_w + 2.0,
+        geom.bar_h + 2.0,
+        1.0,
+        COL_BRASS_SHADOW,
+    );
+    if geom.progress > 0.0 {
+        let fill_w = (geom.bar_w * geom.progress).max(1.0);
+        let ix0 = geom.bar_x.floor() as i32;
+        let ix1 = (geom.bar_x + fill_w).ceil() as i32;
+        let scroll = (telemetry.fps_or_tick / 2) % 16;
+        for px in ix0..ix1 {
+            let local = ((px - ix0).max(0) as u64 + scroll) % 16;
+            let bar_col = if is_wanted {
+                if local < 8 {
+                    COL_POLICE_SIREN_RED
+                } else {
+                    COL_POLICE_SIREN_BLUE
+                }
+            } else if local < 10 {
+                COL_POLICE_SIREN_BLUE
+            } else {
+                COL_POLICE_SIREN_RED
+            };
+            canvas.fill_rect(px as f32, geom.bar_y, 1.0, geom.bar_h, bar_col);
+        }
+        let hi_h = (1.5 * sc).max(1.0).min(geom.bar_h * 0.4);
+        canvas.fill_rect(geom.bar_x, geom.bar_y, fill_w, hi_h, [255, 255, 255, 58]);
+    }
+}
+
+fn weapon_card_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<WeaponCardGeometry> {
+    let raw = telemetry.weapon_label.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let gap = (8.0 * sc).max(2.0);
+    let radar_bottom = layout.radar_cy + layout.radar_outer_r;
+    let avail_h = (layout.card_y - radar_bottom - 2.0 * gap).max(0.0);
+    let desired_h = (38.0 * sc).max(6.0);
+    let card_h = if avail_h >= 6.0 {
+        desired_h.min(avail_h)
+    } else {
+        desired_h.min((h * 0.22).max(4.0))
+    };
+    let card_w = layout.card_w.min((w - layout.card_x).max(6.0)).max(6.0);
+    let x = layout.card_x.clamp(0.0, (w - card_w).max(0.0));
+    let max_y = (layout.card_y - card_h).max(0.0);
+    let y = (layout.card_y - gap - card_h)
+        .max(radar_bottom + gap)
+        .min(max_y)
+        .clamp(0.0, (h - card_h).max(0.0));
+
+    let pad_x = (12.0 * sc).max(3.0);
+    let pad_y = (7.0 * sc).max(2.0);
+    let inner_w = (card_w - pad_x - (10.0 * sc).max(2.0)).max(6.0);
+    let max_chars = ((inner_w / 6.0).floor() as usize).max(6);
+    let first_line = cleaned.lines().next().unwrap_or(&cleaned);
+    let weapon_name = truncate_with_ellipsis(first_line, max_chars);
+
+    let (status_text, empty_mag) = if telemetry.weapon_holstered {
+        ("POUZDRO".to_string(), false)
+    } else if let Some((loaded, reserve)) = telemetry.weapon_ammo {
+        (format!("{loaded} / {reserve}"), loaded == 0)
+    } else {
+        ("PRIPRAVENO".to_string(), false)
+    };
+
+    Some(WeaponCardGeometry {
+        x,
+        y,
+        w: card_w,
+        h: card_h,
+        pad_x,
+        pad_y,
+        weapon_name,
+        status_text,
+        holstered: telemetry.weapon_holstered,
+        empty_mag,
+    })
+}
+
+fn draw_weapon_card(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let Some(geom) =
+        weapon_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + warm dark-amber 1930s card backing.
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 120],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_WEAPON_PANEL_BG);
+
+    // Double brass/amber Art-Deco frame.
+    let outer_t = (1.6 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_OUTER);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = outer_t + (1.2 * sc).max(1.0);
+        let inner_col = if geom.holstered {
+            COL_BRASS_SHADOW
+        } else {
+            COL_WEAPON_AMBER_ACCENT
+        };
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.9 * sc).max(0.6),
+            inner_col,
+        );
+    }
+
+    // Left vertical status stripe (warm amber when holstered, bright gold/crimson when drawn).
+    let stripe_w = (3.0 * sc).max(1.0);
+    let stripe_x = geom.x + outer_t + (2.5 * sc).max(1.0);
+    let stripe_y = geom.y + outer_t + (2.5 * sc).max(1.0);
+    let stripe_h = (geom.h - 2.0 * outer_t - (5.0 * sc).max(2.0)).max(1.0);
+    let stripe_col = if geom.holstered {
+        COL_WEAPON_AMBER_ACCENT
+    } else if geom.empty_mag {
+        COL_CRIMSON_BRIGHT
+    } else {
+        COL_BRASS_HIGHLIGHT
+    };
+    canvas.fill_rect(stripe_x, stripe_y, stripe_w, stripe_h, stripe_col);
+
+    if sc >= 0.55 {
+        let text_x = (stripe_x + stripe_w + (6.0 * sc).max(2.0)).round() as i32;
+        let top_y = (geom.y + geom.pad_y).round() as i32;
+        canvas.draw_text(text_x, top_y, &geom.weapon_name, 1, COL_IVORY_BRIGHT, true);
+
+        let bot_y = (geom.y + geom.h - geom.pad_y - 7.0)
+            .max(geom.y + geom.pad_y + 9.0)
+            .round() as i32;
+        let status_col = if geom.holstered {
+            COL_WEAPON_HOLSTER_MUTED
+        } else if geom.empty_mag {
+            COL_CRIMSON_BRIGHT
+        } else {
+            COL_BRASS_HIGHLIGHT
+        };
+        canvas.draw_text(text_x, bot_y, &geom.status_text, 1, status_col, true);
+
+        if !geom.holstered && telemetry.weapon_ammo.is_some() {
+            let tag = "NABOJE";
+            let tag_w = text_width_px(tag, 1);
+            let right_edge = (geom.x + geom.w - geom.pad_x).round() as i32;
+            let tag_x = right_edge - tag_w;
+            let left_end = text_x + text_width_px(&geom.status_text, 1) + 6;
+            if tag_x > left_end {
+                canvas.draw_text(tag_x, bot_y, tag, 1, COL_CREAM_MUTED, true);
+            }
+        }
+    }
+}
+
+fn headlights_pill_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<HeadlightsPillGeometry> {
+    if !telemetry.in_car || !telemetry.headlights_on || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let pill_w = (64.0 * sc).min((w * 0.24).max(10.0)).max(6.0);
+    let pill_h = (20.0 * sc).min((h * 0.14).max(6.0)).max(4.0);
+    let gap = (8.0 * sc).max(2.0);
+    let x =
+        (layout.speedo_cx - layout.speedo_outer_r - gap - pill_w).clamp(0.0, (w - pill_w).max(0.0));
+    let y = (layout.speedo_cy - layout.speedo_outer_r * 0.55).clamp(0.0, (h - pill_h).max(0.0));
+
+    Some(HeadlightsPillGeometry {
+        x,
+        y,
+        w: pill_w,
+        h: pill_h,
+    })
+}
+
+fn draw_headlights_pill(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let Some(geom) =
+        headlights_pill_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + warm dark-charcoal pill backing.
+    canvas.fill_rect(
+        geom.x + 1.5 * sc,
+        geom.y + 1.5 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 115],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_HEADLIGHT_PILL_BG);
+
+    // Subtle warm-ivory hairline border.
+    let border_t = (1.2 * sc).max(1.0);
+    canvas.stroke_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        border_t,
+        COL_HEADLIGHT_IVORY_BORDER,
+    );
+
+    // Glowing warm-ivory headlamp icon + light beams on the left side of the pill.
+    let bulb_r = (3.0 * sc).max(1.2).min((geom.h * 0.28).max(1.0));
+    let bulb_cx = geom.x + border_t + (6.5 * sc).max(2.0);
+    let bulb_cy = geom.y + geom.h * 0.5;
+    canvas.fill_circle_aa(bulb_cx, bulb_cy, bulb_r + 1.0 * sc, [252, 245, 214, 72]);
+    canvas.fill_circle_aa(bulb_cx, bulb_cy, bulb_r, COL_HEADLIGHT_IVORY_GLOW);
+    if sc >= 0.55 {
+        // Three subtle headlamp beam dashes to the left of the bulb.
+        let ray_x = (bulb_cx - bulb_r - 3.5 * sc).max(geom.x + border_t + 1.0);
+        let ray_w = (2.5 * sc).max(1.0);
+        let ray_h = (1.0 * sc).max(1.0);
+        for dy_off in [-2.5_f32, 0.0, 2.5] {
+            canvas.fill_rect(
+                ray_x,
+                bulb_cy + dy_off * sc - ray_h * 0.5,
+                ray_w,
+                ray_h,
+                COL_HEADLIGHT_IVORY_GLOW,
+            );
+        }
+
+        let label = "SVETLA";
+        let tx = (bulb_cx + bulb_r + (5.0 * sc).max(2.0)).round() as i32;
+        let ty = (geom.y + (geom.h - 7.0) * 0.5).round() as i32;
+        canvas.draw_text(tx, ty, label, 1, COL_HEADLIGHT_IVORY_GLOW, true);
     }
 }
 
@@ -3319,6 +4223,12 @@ mod tests {
             mission_label: "MISE01".to_string(),
             camera_mode_label: "CHASE",
             fps_or_tick: 120,
+            police_alert: PoliceAlertKind::None,
+            police_progress: 0.0,
+            weapon_label: None,
+            weapon_ammo: None,
+            weapon_holstered: true,
+            headlights_on: false,
         }
     }
 
@@ -3891,5 +4801,279 @@ mod tests {
             "expected ellipsis on capped objective line: {:?}",
             obj_lines
         );
+    }
+
+    #[test]
+    fn railway_tram_blips_render_steel_blue_diamonds_inside_radar_and_clip_outside() {
+        let (w, h) = (800u32, 600u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut base = sample_telemetry(false);
+        base.radar_cars.clear();
+
+        let mut with_tram = base.clone();
+        // One tram 55m due West (-X) inside range, one tram 5000m away that must clip.
+        with_tram.traffic_blips = vec![
+            RadarBlip {
+                world_xz: [-55.0, 0.0],
+                kind: RadarBlipKind::RailwayTram,
+            },
+            RadarBlip {
+                world_xz: [-5000.0, 0.0],
+                kind: RadarBlipKind::RailwayTram,
+            },
+        ];
+
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_tram = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_tram, w, h, &with_tram);
+
+        let off = world_to_radar_offset(
+            with_tram.player_pos,
+            with_tram.player_yaw_rad,
+            [-55.0, 0.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("nearby railway tram must project inside radar");
+        let bx = (layout.radar_cx + off[0]).round() as usize;
+        let by = (layout.radar_cy + off[1]).round() as usize;
+        let idx = (by * (w as usize) + bx) * 4;
+
+        // Crisp steel-blue [90, 175, 245]: strong blue > green > red.
+        let px = &rgba_tram[idx..idx + 4];
+        assert!(
+            px[2] > 210 && px[1] > 140 && px[0] < 130 && px[2] > px[1] && px[1] > px[0],
+            "expected steel-blue tram diamond pixel at ({bx}, {by}), got {px:?}"
+        );
+        assert_ne!(
+            &rgba_base[idx..idx + 4],
+            px,
+            "railway tram blip must alter radar pixel"
+        );
+
+        // Diamond shape check: axial tip (+2, 0) stays visibly steel-blue while outer corner (+2, +2) stays dark.
+        let axial_idx = (by * (w as usize) + (bx + 2)) * 4;
+        let corner_idx = ((by + 2) * (w as usize) + (bx + 2)) * 4;
+        let axial_px = &rgba_tram[axial_idx..axial_idx + 4];
+        assert!(
+            axial_px[2] > 140 && axial_px[2] > axial_px[1] && axial_px[1] > axial_px[0],
+            "expected steel-blue diamond tip at (+2, 0), got {axial_px:?}"
+        );
+        assert!(
+            rgba_tram[corner_idx + 2] < 80,
+            "expected diamond corner (+2, +2) outside inner steel-blue fill, got {:?}",
+            &rgba_tram[corner_idx..corner_idx + 4]
+        );
+
+        // GPU quad builder emits border + fill diamond quads for the in-range tram only.
+        let quads_base = build_hud_overlay_vertices(&base, [w, h]);
+        let quads_tram = build_hud_overlay_vertices(&with_tram, [w, h]);
+        assert_eq!(quads_tram.len(), quads_base.len() + 2);
+    }
+
+    #[test]
+    fn police_alert_speeding_and_wanted_render_distinct_top_center_badges() {
+        let (w, h) = (800u32, 600u32);
+        let base = sample_telemetry(true);
+
+        let mut speeding = base.clone();
+        speeding.police_alert = PoliceAlertKind::Speeding;
+        speeding.police_progress = 0.65;
+
+        let mut wanted = base.clone();
+        wanted.police_alert = PoliceAlertKind::Wanted;
+        wanted.police_progress = 0.85;
+
+        let mut rgba_none = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_speed = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_wanted = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_none, w, h, &base);
+        composite_hud_rgba8(&mut rgba_speed, w, h, &speeding);
+        composite_hud_rgba8(&mut rgba_wanted, w, h, &wanted);
+
+        // Top-center region must stay clear when PoliceAlertKind::None.
+        let tc_x0 = w / 2 - 90;
+        let tc_x1 = w / 2 + 90;
+        let tc_y0 = 10;
+        let tc_y1 = 60;
+        assert_eq!(
+            count_nonzero_alpha(&rgba_none, w, tc_x0, tc_y0, tc_x1, tc_y1),
+            0,
+            "top-center must stay clear when police_alert is None"
+        );
+        assert!(
+            count_nonzero_alpha(&rgba_speed, w, tc_x0, tc_y0, tc_x1, tc_y1) > 2_000,
+            "Speeding badge must render visibly in top-center"
+        );
+        assert!(
+            count_nonzero_alpha(&rgba_wanted, w, tc_x0, tc_y0, tc_x1, tc_y1) > 2_000,
+            "Wanted badge must render visibly in top-center"
+        );
+        assert_ne!(
+            rgba_speed, rgba_wanted,
+            "Speeding and Wanted badges must render distinct pixels"
+        );
+
+        // Adversarial non-finite police_progress and tiny viewports must never panic.
+        let mut adversarial = wanted.clone();
+        adversarial.police_progress = f32::NAN;
+        for (vw, vh) in [(64u32, 64u32), (16, 16), (1, 1)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &adversarial);
+            let quads = build_hud_overlay_vertices(&adversarial, [vw, vh]);
+            for q in &quads {
+                for p in q.ndc_positions {
+                    assert!(p[0].is_finite() && p[1].is_finite());
+                }
+            }
+        }
+
+        // GPU quad builder emits additional quads for active police alert.
+        let quads_none = build_hud_overlay_vertices(&base, [w, h]);
+        let quads_wanted = build_hud_overlay_vertices(&wanted, [w, h]);
+        assert!(quads_wanted.len() >= quads_none.len() + 4);
+    }
+
+    #[test]
+    fn weapon_card_renders_drawn_ammo_vs_holstered_without_colliding_with_subtitles_or_radar() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut base = sample_telemetry(false);
+        base.subtitle_text = Some("Podzim 1930 — Přijď k baru, Tommy!".into());
+
+        let mut holstered = base.clone();
+        holstered.weapon_label = Some("COLT 1911".into());
+        holstered.weapon_ammo = Some((7, 42));
+        holstered.weapon_holstered = true;
+
+        let mut drawn = holstered.clone();
+        drawn.weapon_label = Some("THOMPSON 1928".into());
+        drawn.weapon_ammo = Some((50, 150));
+        drawn.weapon_holstered = false;
+
+        let wpn_geom = weapon_card_geometry(w, h, &layout, &drawn)
+            .expect("weapon card geometry expected when weapon_label is Some");
+        let sub_geom =
+            subtitle_bar_geometry(w, h, &layout, &drawn).expect("subtitle bar geometry expected");
+
+        assert_eq!(wpn_geom.status_text, "50 / 150");
+        assert_eq!(
+            weapon_card_geometry(w, h, &layout, &holstered)
+                .unwrap()
+                .status_text,
+            "POUZDRO"
+        );
+
+        // Verify strict non-overlap with radar (above), health card (below), and subtitle bar.
+        let radar_bottom = layout.radar_cy + layout.radar_outer_r;
+        assert!(
+            wpn_geom.y > radar_bottom,
+            "weapon card ({}) must sit below radar bottom ({radar_bottom})",
+            wpn_geom.y
+        );
+        assert!(
+            wpn_geom.y + wpn_geom.h < layout.card_y,
+            "weapon card bottom ({}) must sit above health card top ({})",
+            wpn_geom.y + wpn_geom.h,
+            layout.card_y
+        );
+        let overlaps_sub_x =
+            wpn_geom.x < sub_geom.x + sub_geom.w && wpn_geom.x + wpn_geom.w > sub_geom.x;
+        let overlaps_sub_y =
+            wpn_geom.y < sub_geom.y + sub_geom.h && wpn_geom.y + wpn_geom.h > sub_geom.y;
+        assert!(
+            !(overlaps_sub_x && overlaps_sub_y),
+            "weapon card must not overlap subtitle bar"
+        );
+
+        // Also check non-overlap on 800x600 viewport.
+        let layout_800 = HudLayout::for_viewport(800, 600);
+        let wpn_800 = weapon_card_geometry(800, 600, &layout_800, &drawn).unwrap();
+        let sub_800 = subtitle_bar_geometry(800, 600, &layout_800, &drawn).unwrap();
+        assert!(wpn_800.y > layout_800.radar_cy + layout_800.radar_outer_r);
+        assert!(wpn_800.y + wpn_800.h < layout_800.card_y);
+        assert!(
+            !(wpn_800.x < sub_800.x + sub_800.w
+                && wpn_800.x + wpn_800.w > sub_800.x
+                && wpn_800.y < sub_800.y + sub_800.h
+                && wpn_800.y + wpn_800.h > sub_800.y),
+            "weapon card must not overlap subtitle bar at 800x600"
+        );
+
+        // Render and verify drawn vs holstered produce visibly distinct bottom-left pixels.
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_holstered = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_drawn = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_holstered, w, h, &holstered);
+        composite_hud_rgba8(&mut rgba_drawn, w, h, &drawn);
+
+        let rx0 = wpn_geom.x.floor() as u32;
+        let ry0 = wpn_geom.y.floor() as u32;
+        let rx1 = (wpn_geom.x + wpn_geom.w).ceil() as u32;
+        let ry1 = (wpn_geom.y + wpn_geom.h).ceil() as u32;
+        assert_eq!(count_nonzero_alpha(&rgba_base, w, rx0, ry0, rx1, ry1), 0);
+        assert!(count_nonzero_alpha(&rgba_holstered, w, rx0, ry0, rx1, ry1) > 4_000);
+        assert!(count_nonzero_alpha(&rgba_drawn, w, rx0, ry0, rx1, ry1) > 4_000);
+        assert_ne!(
+            rgba_holstered, rgba_drawn,
+            "drawn ammo card and holstered card must differ visually"
+        );
+
+        let quads_base = build_hud_overlay_vertices(&base, [w, h]);
+        let quads_drawn = build_hud_overlay_vertices(&drawn, [w, h]);
+        assert_eq!(quads_drawn.len(), quads_base.len() + 3);
+    }
+
+    #[test]
+    fn headlights_pill_renders_beside_speedometer_only_when_in_car_and_on() {
+        let (w, h) = (800u32, 600u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut car_off = sample_telemetry(true);
+        car_off.headlights_on = false;
+
+        let mut car_on = car_off.clone();
+        car_on.headlights_on = true;
+
+        let mut foot_on = sample_telemetry(false);
+        foot_on.headlights_on = true;
+
+        assert!(headlights_pill_geometry(w, h, &layout, &car_off).is_none());
+        assert!(headlights_pill_geometry(w, h, &layout, &foot_on).is_none());
+        let pill = headlights_pill_geometry(w, h, &layout, &car_on)
+            .expect("headlights pill expected when in_car && headlights_on");
+
+        // Positioned right beside (to the left of) the speedometer dial.
+        assert!(
+            pill.x + pill.w < layout.speedo_cx - layout.speedo_outer_r,
+            "headlights pill must sit neatly to the left of the speedometer dial"
+        );
+
+        let mut rgba_off = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_on = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_foot = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_off, w, h, &car_off);
+        composite_hud_rgba8(&mut rgba_on, w, h, &car_on);
+        composite_hud_rgba8(&mut rgba_foot, w, h, &foot_on);
+
+        let px0 = pill.x.floor() as u32;
+        let py0 = pill.y.floor() as u32;
+        let px1 = (pill.x + pill.w).ceil() as u32;
+        let py1 = (pill.y + pill.h).ceil() as u32;
+        assert_eq!(count_nonzero_alpha(&rgba_off, w, px0, py0, px1, py1), 0);
+        assert_eq!(count_nonzero_alpha(&rgba_foot, w, px0, py0, px1, py1), 0);
+        assert!(
+            count_nonzero_alpha(&rgba_on, w, px0, py0, px1, py1) > 800,
+            "headlights pill must render visibly beside speedometer"
+        );
+
+        let quads_off = build_hud_overlay_vertices(&car_off, [w, h]);
+        let quads_on = build_hud_overlay_vertices(&car_on, [w, h]);
+        assert_eq!(quads_on.len(), quads_off.len() + 3);
     }
 }

@@ -34,6 +34,7 @@ use crate::native_precision::Pc24PrecisionState;
 use crate::rmorf::{RmorfVisualBackend, RmorfVisualHandle};
 use crate::scene_ownership::SceneKey;
 use crate::script_scheduler::{ActorReferenceId, FrameReferenceId};
+use crate::session_hud_overlay::PoliceAlertKind;
 use crate::session_vehicle_audio_bridge::{
     chassis_direction_and_roll, collect_car_wheel_frames, release_gameplay_audio_bridge,
     step_vehicle_drive, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
@@ -78,6 +79,103 @@ const GROUND_RAY_SPAN_M: f32 = 4.2;
 const CAMERA_PITCH_MIN: f32 = -0.65;
 const CAMERA_PITCH_MAX: f32 = 0.85;
 
+/// Lost Heaven city speed limit (km/h) above which `PoliceAlertKind::Speeding` triggers.
+const POLICE_SPEED_LIMIT_KMH: f32 = 50.0;
+/// Police alert progress decay rate per second when below speed limit and not firing.
+const POLICE_DECAY_PER_SEC: f32 = 0.25;
+/// Police speeding alert build-up rate per second while exceeding [`POLICE_SPEED_LIMIT_KMH`].
+const POLICE_SPEEDING_BUILD_PER_SEC: f32 = 0.35;
+
+/// Lightweight ammo state for one carried firearm slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponSlotState {
+    pub label: &'static str,
+    pub loaded: u16,
+    pub reserve: u16,
+    pub mag_size: u16,
+}
+
+/// Lightweight player weapon inventory and holster state for live gameplay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveWeaponInventory {
+    pub slots: [WeaponSlotState; 2],
+    /// Currently selected slot index (`0` = Colt 1911, `1` = Thompson 1928).
+    pub active_slot: usize,
+    /// `true` when holstered (`POUZDRO`), `false` when drawn.
+    pub holstered: bool,
+}
+
+impl Default for LiveWeaponInventory {
+    fn default() -> Self {
+        Self {
+            slots: [
+                WeaponSlotState {
+                    label: "COLT 1911",
+                    loaded: 7,
+                    reserve: 42,
+                    mag_size: 7,
+                },
+                WeaponSlotState {
+                    label: "THOMPSON 1928",
+                    loaded: 50,
+                    reserve: 150,
+                    mag_size: 50,
+                },
+            ],
+            active_slot: 0,
+            holstered: true,
+        }
+    }
+}
+
+impl LiveWeaponInventory {
+    /// Return the currently selected weapon slot.
+    pub fn active(&self) -> &WeaponSlotState {
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        &self.slots[idx]
+    }
+
+    /// Select a 1-based weapon slot (`1` = Colt 1911, `2` = Thompson 1928) and draw it.
+    pub fn select_and_draw(&mut self, slot_1_based: u8) {
+        if let Some(idx) = usize::from(slot_1_based).checked_sub(1) {
+            if idx < self.slots.len() {
+                self.active_slot = idx;
+                self.holstered = false;
+            }
+        }
+    }
+
+    /// Toggle between holstered (`POUZDRO`) and drawn.
+    pub fn toggle_holster(&mut self) {
+        self.holstered = !self.holstered;
+    }
+
+    /// Attempt to fire one round from the active drawn weapon, auto-reloading
+    /// from reserve when the magazine empties. Returns `true` if a round fired.
+    pub fn fire(&mut self) -> bool {
+        if self.holstered {
+            return false;
+        }
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        let slot = &mut self.slots[idx];
+        if slot.loaded == 0 {
+            if slot.reserve == 0 {
+                return false;
+            }
+            let reload = slot.reserve.min(slot.mag_size);
+            slot.loaded = reload;
+            slot.reserve -= reload;
+        }
+        slot.loaded -= 1;
+        if slot.loaded == 0 && slot.reserve > 0 {
+            let reload = slot.reserve.min(slot.mag_size);
+            slot.loaded = reload;
+            slot.reserve -= reload;
+        }
+        true
+    }
+}
+
 /// Per-frame host player input sampled by the window/runner for [`MissionLoadSession::tick_gameplay`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameplayInputState {
@@ -89,6 +187,11 @@ pub struct GameplayInputState {
     pub horn_pressed: bool,
     pub enter_exit_car_pressed: bool,
     pub camera_cycle_pressed: bool,
+    pub toggle_headlights: bool,
+    /// `Some(1)` for Colt 1911, `Some(2)` for Thompson 1928.
+    pub select_weapon_slot: Option<u8>,
+    pub toggle_holster: bool,
+    pub fire_weapon: bool,
     pub look_yaw_delta: f32,
     pub look_pitch_delta: f32,
 }
@@ -127,6 +230,9 @@ pub struct GameplaySessionState {
     pub audio_bridge: GameplayAudioBridge,
     pub city_tick: CityTickState,
     pub mission_scripts: MissionScriptTickState,
+    pub weapons: LiveWeaponInventory,
+    pub police_alert: PoliceAlertKind,
+    pub police_progress: f32,
     pub initialized_from_scene: bool,
 }
 
@@ -379,6 +485,15 @@ impl MissionLoadSession {
         &self.gameplay_tick
     }
 
+    /// Whether vehicle headlights are currently enabled (respecting interactive
+    /// `L` override, falling back to `session.game_inline.night_mission()`).
+    pub fn headlights_active(&self) -> bool {
+        self.gameplay_tick
+            .city_tick
+            .headlights_override
+            .unwrap_or_else(|| self.game_inline.night_mission())
+    }
+
     /// Execute one interactive gameplay frame (`C_game::Tick` host composition)
     /// over this session's live actors, `ModelArena`, `GameCollision`,
     /// `GameCameraRuntime`, `RmorfState`, `DebrisState`, `IndicatorsState`,
@@ -413,6 +528,12 @@ impl MissionLoadSession {
                 Some(BASE_BLOCK_MAX_PER_TICK),
             )
             .unwrap_or_default();
+
+        // Handle interactive headlights toggle (`L`) before city tick runs.
+        if input.toggle_headlights {
+            let want_lights = !self.headlights_active();
+            self.gameplay_tick.city_tick.headlights_override = Some(want_lights);
+        }
 
         // Living city AI tick (traffic cars, pedestrians, railways, drawbridges)
         // manages its own PC24 precision scope.
@@ -583,6 +704,42 @@ impl MissionLoadSession {
                 &mut player_anim_ticked,
             )?
         };
+
+        // Handle weapon selection (`1`/`2`), holster toggle (`Q`), and firing (`F`).
+        if let Some(slot) = input.select_weapon_slot {
+            self.gameplay_tick.weapons.select_and_draw(slot);
+        }
+        if input.toggle_holster {
+            self.gameplay_tick.weapons.toggle_holster();
+        }
+        let fired_weapon = input.fire_weapon
+            && self.gameplay_tick.in_car.is_none()
+            && self.gameplay_tick.weapons.fire();
+
+        // Update Lost Heaven police speeding / wanted alert state.
+        let in_car_now = self.gameplay_tick.in_car.is_some();
+        let speed_kmh = if in_car_now && self.gameplay_tick.car_speed_mps.is_finite() {
+            self.gameplay_tick.car_speed_mps.abs() * 3.6
+        } else {
+            0.0
+        };
+        let cur_progress = clamp01(self.gameplay_tick.police_progress);
+        if fired_weapon {
+            self.gameplay_tick.police_alert = PoliceAlertKind::Wanted;
+            self.gameplay_tick.police_progress = 1.0;
+        } else if in_car_now && speed_kmh >= POLICE_SPEED_LIMIT_KMH {
+            if self.gameplay_tick.police_alert != PoliceAlertKind::Wanted {
+                self.gameplay_tick.police_alert = PoliceAlertKind::Speeding;
+            }
+            self.gameplay_tick.police_progress =
+                clamp01(cur_progress.max(0.35) + dt_sec * POLICE_SPEEDING_BUILD_PER_SEC);
+        } else {
+            let next_progress = clamp01(cur_progress - dt_sec * POLICE_DECAY_PER_SEC);
+            self.gameplay_tick.police_progress = next_progress;
+            if next_progress <= 0.0 {
+                self.gameplay_tick.police_alert = PoliceAlertKind::None;
+            }
+        }
 
         // Live chase / orbit camera placement.
         let snap_camera = is_first_tick || car_transitioned || camera_cycled;
@@ -2474,6 +2631,230 @@ mod tests {
         assert!(!session.arena.graph.frame_is_on(stop_frame).unwrap());
         assert!(!session.arena.graph.frame_is_on(lightbr_frame).unwrap());
         assert!(!session.arena.graph.frame_is_on(lightbr_bb).unwrap());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn weapons_police_alerts_headlights_toggle_and_tram_radar_telemetry_zero_leaks() {
+        use crate::session_hud_overlay::{telemetry_from_session_with_text, RadarBlipKind};
+
+        let fixture = TestFixture::new("weapons-police-lights");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        // Spawn a synthetic C_railway tram actor (kind 8 -> ActorVtable::Railway) to verify radar blip collection.
+        let (_tram, _tram_frame) =
+            spawn_dummy_actor(&mut session, scene, 8, [25.0, 0.0, 40.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+        session.game_inline.set_night_mission(false);
+
+        let headlight = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(headlight, Some(b"cab.LIGHTLI0"))
+            .unwrap();
+        session
+            .arena
+            .link_frame(headlight, Some(car_frame), 0)
+            .unwrap();
+        session.arena.set_frame_on(headlight, 0).unwrap();
+        session.arena.scene_add_frame(scene, headlight).unwrap();
+        session.arena.release(headlight).unwrap();
+
+        // Initial state: Colt 1911 holstered, no police alert, headlights off.
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(session.gameplay_tick_state().weapons.holstered);
+        assert_eq!(
+            session.gameplay_tick_state().weapons.active().label,
+            "COLT 1911"
+        );
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::None
+        );
+        assert!(!session.headlights_active());
+
+        // Firing while holstered is a no-op.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::None
+        );
+
+        // Select slot 1 (Colt 1911) and fire: decrements ammo and triggers Wanted.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.gameplay_tick_state().weapons.holstered);
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 6);
+        assert_eq!(session.gameplay_tick_state().weapons.active().reserve, 42);
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::Wanted
+        );
+        assert!((session.gameplay_tick_state().police_progress - 1.0).abs() < 1e-6);
+
+        // Fire remaining 6 rounds to verify auto-reload from reserve (42 -> 35, loaded -> 7).
+        for _ in 0..6 {
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
+        assert_eq!(session.gameplay_tick_state().weapons.active().reserve, 35);
+
+        // Select slot 2 (Thompson 1928) and verify telemetry snapshot.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(2),
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        let telem_wpn = telemetry_from_session_with_text(
+            &session, None, false, 0.0, 0, 0.0, [0.0; 3], 0.0, "FREERIDE", "FOLLOW", 10,
+        );
+        assert_eq!(telem_wpn.weapon_label.as_deref(), Some("THOMPSON 1928"));
+        assert_eq!(telem_wpn.weapon_ammo, Some((50, 150)));
+        assert!(!telem_wpn.weapon_holstered);
+        assert_eq!(telem_wpn.police_alert, PoliceAlertKind::Wanted);
+        assert!(
+            telem_wpn.traffic_blips.iter().any(|b| {
+                b.kind == RadarBlipKind::RailwayTram
+                    && (b.world_xz[0] - 25.0).abs() < 1e-3
+                    && (b.world_xz[1] - 40.0).abs() < 1e-3
+            }),
+            "expected RailwayTram blip in telemetry: {:?}",
+            telem_wpn.traffic_blips
+        );
+
+        // Holster (`Q`) and let Wanted alert decay smoothly back to None.
+        session
+            .tick_gameplay(
+                50,
+                &GameplayInputState {
+                    toggle_holster: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().weapons.holstered);
+        for _ in 0..90 {
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::None
+        );
+        assert_eq!(session.gameplay_tick_state().police_progress, 0.0);
+
+        // Board car, toggle headlights ON in daytime (`L`), and accelerate past 50 km/h.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    toggle_headlights: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.headlights_active());
+        assert!(session.arena.graph.frame_is_on(headlight).unwrap());
+
+        let mut last_report = GameTickReport::default();
+        for _ in 0..120 {
+            last_report = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            if last_report.car_speed_kmh >= POLICE_SPEED_LIMIT_KMH + 5.0 {
+                break;
+            }
+        }
+        assert!(
+            last_report.car_speed_kmh >= POLICE_SPEED_LIMIT_KMH,
+            "car_speed_kmh={}",
+            last_report.car_speed_kmh
+        );
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::Speeding
+        );
+        assert!(session.gameplay_tick_state().police_progress >= 0.35);
+
+        let telem_car = telemetry_from_session_with_text(
+            &session,
+            None,
+            true,
+            last_report.car_speed_kmh,
+            last_report.car_gear,
+            0.5,
+            last_report.player_pos,
+            last_report.player_yaw,
+            "FREERIDE",
+            "FOLLOW",
+            last_report.tick_count,
+        );
+        assert!(telem_car.headlights_on);
+        assert_eq!(telem_car.police_alert, PoliceAlertKind::Speeding);
+        assert!(telem_car.police_progress.is_finite() && telem_car.police_progress > 0.0);
+
+        // Toggle headlights OFF (`L`) restores headlight frame cleanly.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_headlights: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.headlights_active());
+        assert!(!session.arena.graph.frame_is_on(headlight).unwrap());
+
+        // Teardown leaves zero leaks.
+        session.release_gameplay_tick_host().unwrap();
+        assert!(!session.arena.graph.frame_is_on(headlight).unwrap());
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

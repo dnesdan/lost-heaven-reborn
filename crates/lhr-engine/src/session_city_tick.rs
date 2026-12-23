@@ -210,6 +210,10 @@ pub struct CityTickState {
     /// so exiting the vehicle keeps it parked in place instead of letting the
     /// autonomous road-pool respawner teleport it away, and allows re-boarding.
     pub commandeered_traffic_cars: Vec<(usize, ActorReferenceId, FrameKey)>,
+    /// Optional interactive override for vehicle headlights (`None` = follow
+    /// `session.game_inline.night_mission()`, `Some(true)` = force ON,
+    /// `Some(false)` = force OFF).
+    pub headlights_override: Option<bool>,
     pub initialized: bool,
 }
 
@@ -833,13 +837,17 @@ fn resolve_player_car_frame(session: &MissionLoadSession) -> Option<FrameKey> {
 }
 
 /// Enable headlight/taillight glow frames on active traffic cars and the
-/// player's car during night missions (`session.game_inline.night_mission()`).
+/// player's car during night missions (`session.game_inline.night_mission()`)
+/// or when overridden via [`CityTickState::headlights_override`].
 ///
 /// Every modified child frame's original `(orig_on, orig_parent)` is saved once
 /// in [`CityTickState::saved_frames`] and cleanly restored by
 /// [`release_city_tick_state`].
 fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickState) -> usize {
-    if !session.game_inline.night_mission() {
+    let want_lights = state
+        .headlights_override
+        .unwrap_or_else(|| session.game_inline.night_mission());
+    if !want_lights {
         if !state.lit_car_headlights.is_empty() {
             for (_, light_frames) in state.lit_car_headlights.drain(..) {
                 for light_frame in light_frames {
@@ -3826,7 +3834,7 @@ mod tests {
 
         let mut city_state = CityTickState::default();
 
-        // Daytime mission: headlights must stay off.
+        // Daytime mission: headlights must stay off by default.
         session.game_inline.set_night_mission(false);
         let r_day = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
         assert_eq!(r_day.traffic_cars_active, 1);
@@ -3834,6 +3842,26 @@ mod tests {
         for &f in should_light.iter().chain(should_stay_off.iter()) {
             assert!(!session.arena.graph.frame_is_on(f).unwrap());
         }
+
+        // Interactive headlights override ON during daytime lights headlights cleanly.
+        city_state.headlights_override = Some(true);
+        let r_override_on = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_override_on.headlights_lit, should_light.len());
+        for &f in &should_light {
+            assert!(session.arena.graph.frame_is_on(f).unwrap());
+        }
+        for &f in &should_stay_off {
+            assert!(!session.arena.graph.frame_is_on(f).unwrap());
+        }
+
+        // Interactive headlights override OFF restores original OFF state cleanly.
+        city_state.headlights_override = Some(false);
+        let r_override_off = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_override_off.headlights_lit, 0);
+        for &f in should_light.iter().chain(should_stay_off.iter()) {
+            assert!(!session.arena.graph.frame_is_on(f).unwrap());
+        }
+        city_state.headlights_override = None;
 
         // Nighttime mission (`MISE01`): headlights/taillights/glows light up, brakes stay off.
         session.game_inline.set_night_mission(true);

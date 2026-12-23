@@ -121,6 +121,7 @@ pub enum ScriptedAction {
     DriveForward,
     DriveTurnRight,
     BoardAndDrive,
+    CityShowcase,
 }
 
 impl ScriptedAction {
@@ -133,8 +134,9 @@ impl ScriptedAction {
             "drive" | "drive-forward" | "drive_forward" => Ok(Self::DriveForward),
             "turn-right" | "drive-turn-right" | "drive_turn_right" => Ok(Self::DriveTurnRight),
             "board" | "board-and-drive" | "board_and_drive" => Ok(Self::BoardAndDrive),
+            "city-showcase" | "city_showcase" | "showcase" => Ok(Self::CityShowcase),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right or board-and-drive"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive or city-showcase"
             )),
         }
     }
@@ -190,6 +192,43 @@ impl ScriptedAction {
                     GameplayInputState {
                         forward: 1.0,
                         enter_exit_car_pressed: tick_index.is_multiple_of(15),
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
+            Self::CityShowcase => {
+                // Ticks 1..=10 (0-based 0..=9): briefly draw Colt 1911 (`1`),
+                // holster (`Q`), board nearby car (`E`) if not yet in car, and
+                // toggle headlights ON (`L`) when daytime.
+                if tick_index < 10 {
+                    return GameplayInputState {
+                        select_weapon_slot: (tick_index == 0).then_some(1),
+                        toggle_holster: tick_index == 3,
+                        enter_exit_car_pressed: !in_car && (tick_index == 5 || tick_index == 8),
+                        toggle_headlights: tick_index == 6,
+                        ..GameplayInputState::default()
+                    };
+                }
+                // Ticks 11..=180+: accelerate smoothly through Lost Heaven
+                // streets with gentle curves so city speeding & radar blips shine.
+                if !in_car {
+                    GameplayInputState {
+                        forward: 1.0,
+                        enter_exit_car_pressed: tick_index.is_multiple_of(15),
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    let (left, right) = if (110..125).contains(&tick_index) {
+                        (0.0, 0.15)
+                    } else if (140..155).contains(&tick_index) {
+                        (0.15, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    GameplayInputState {
+                        forward: 1.0,
+                        left,
+                        right,
                         ..GameplayInputState::default()
                     }
                 }
@@ -337,13 +376,17 @@ impl InteractiveGameplayConfig {
 }
 
 /// Tracks held movement/orbit keys and single-tick edge-triggered actions
-/// (`E` enter/exit car, `C` cycle camera, `F12` screenshot) for the interactive
-/// DX12 window loop.
+/// (`E` enter/exit car, `C` cycle camera, `L` headlights, `1`/`2`/`Q`/`F`
+/// weapons, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
     pending_enter_exit_car: bool,
     pending_camera_cycle: bool,
+    pending_toggle_headlights: bool,
+    pending_select_weapon: Option<u8>,
+    pending_toggle_holster: bool,
+    pending_fire_weapon: bool,
     pending_screenshot: bool,
 }
 
@@ -369,6 +412,11 @@ impl InteractiveInputTracker {
             match code {
                 KeyCode::KeyE => self.pending_enter_exit_car = true,
                 KeyCode::KeyC => self.pending_camera_cycle = true,
+                KeyCode::KeyL => self.pending_toggle_headlights = true,
+                KeyCode::Digit1 => self.pending_select_weapon = Some(1),
+                KeyCode::Digit2 => self.pending_select_weapon = Some(2),
+                KeyCode::KeyQ => self.pending_toggle_holster = true,
+                KeyCode::KeyF => self.pending_fire_weapon = true,
                 KeyCode::F12 => self.pending_screenshot = true,
                 KeyCode::Escape => return true,
                 _ => {}
@@ -383,12 +431,16 @@ impl InteractiveInputTracker {
         self.held.clear();
         self.pending_enter_exit_car = false;
         self.pending_camera_cycle = false;
+        self.pending_toggle_headlights = false;
+        self.pending_select_weapon = None;
+        self.pending_toggle_holster = false;
+        self.pending_fire_weapon = false;
         self.pending_screenshot = false;
     }
 
     /// Consume input for one fixed 16 ms gameplay tick. Held movement and
-    /// camera orbit keys persist until released; `E` and `C` fire for a single
-    /// tick only.
+    /// camera orbit keys persist until released; edge-triggered keys (`E`,
+    /// `C`, `L`, `1`/`2`, `Q`, `F`) fire for a single tick only.
     pub fn take_tick_input(&mut self) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
@@ -403,6 +455,10 @@ impl InteractiveInputTracker {
             - f32::from(u8::from(self.held.contains(&KeyCode::ArrowDown)));
         let enter_exit_car_pressed = std::mem::take(&mut self.pending_enter_exit_car);
         let camera_cycle_pressed = std::mem::take(&mut self.pending_camera_cycle);
+        let toggle_headlights = std::mem::take(&mut self.pending_toggle_headlights);
+        let select_weapon_slot = self.pending_select_weapon.take();
+        let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
+        let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
 
         GameplayInputState {
             forward,
@@ -413,6 +469,10 @@ impl InteractiveInputTracker {
             horn_pressed: self.horn_pressed(),
             enter_exit_car_pressed,
             camera_cycle_pressed,
+            toggle_headlights,
+            select_weapon_slot,
+            toggle_holster,
+            fire_weapon,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD,
             look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD,
         }
@@ -1219,7 +1279,14 @@ fn execute_scripted_capture(
     };
 
     for tick_idx in 0..config.ticks {
-        let input = config.script.input_for_tick(tick_idx, summary.in_car);
+        let mut input = config.script.input_for_tick(tick_idx, summary.in_car);
+        if config.script == ScriptedAction::CityShowcase
+            && input.toggle_headlights
+            && session.headlights_active()
+        {
+            // Keep headlights ON during city-showcase even in night missions.
+            input.toggle_headlights = false;
+        }
         let report = session
             .tick_gameplay(FIXED_TICK_MS, &input)
             .map_err(|error| format!("tick_gameplay failed at tick {}: {error}", tick_idx + 1))?;
@@ -1469,7 +1536,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -2037,6 +2104,25 @@ mod tests {
         let board_already_in_car = ScriptedAction::BoardAndDrive.input_for_tick(0, true);
         assert!(!board_already_in_car.enter_exit_car_pressed);
         assert_eq!(board_already_in_car.forward, 1.0);
+
+        let showcase_t0 = ScriptedAction::CityShowcase.input_for_tick(0, false);
+        assert_eq!(showcase_t0.select_weapon_slot, Some(1));
+        assert!(!showcase_t0.toggle_holster);
+        let showcase_t3 = ScriptedAction::CityShowcase.input_for_tick(3, false);
+        assert!(showcase_t3.toggle_holster);
+        let showcase_t5 = ScriptedAction::CityShowcase.input_for_tick(5, false);
+        assert!(showcase_t5.enter_exit_car_pressed);
+        let showcase_t6 = ScriptedAction::CityShowcase.input_for_tick(6, true);
+        assert!(showcase_t6.toggle_headlights);
+        let showcase_drive = ScriptedAction::CityShowcase.input_for_tick(50, true);
+        assert_eq!(showcase_drive.forward, 1.0);
+        assert!(!showcase_drive.toggle_headlights);
+        let showcase_curve_r = ScriptedAction::CityShowcase.input_for_tick(115, true);
+        assert_eq!(showcase_curve_r.forward, 1.0);
+        assert!(showcase_curve_r.right > 0.0);
+        let showcase_curve_l = ScriptedAction::CityShowcase.input_for_tick(145, true);
+        assert_eq!(showcase_curve_l.forward, 1.0);
+        assert!(showcase_curve_l.left > 0.0);
     }
 
     #[test]
@@ -2057,6 +2143,18 @@ mod tests {
         assert_eq!(
             ScriptedAction::parse("board-and-drive").unwrap(),
             ScriptedAction::BoardAndDrive
+        );
+        assert_eq!(
+            ScriptedAction::parse("city-showcase").unwrap(),
+            ScriptedAction::CityShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("city_showcase").unwrap(),
+            ScriptedAction::CityShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("showcase").unwrap(),
+            ScriptedAction::CityShowcase
         );
         assert!(ScriptedAction::parse("fly").is_err());
     }
@@ -2108,6 +2206,28 @@ mod tests {
         assert!(!tracker.on_key(KeyCode::KeyE, ElementState::Released, false, false));
         assert!(!tracker.on_key(KeyCode::KeyE, ElementState::Pressed, false, false));
         assert!(tracker.take_tick_input().enter_exit_car_pressed);
+
+        // Edge-triggered L (headlights), 1/2 (weapons), Q (holster), F (fire).
+        assert!(!tracker.on_key(KeyCode::KeyL, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::Digit2, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::KeyQ, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::KeyF, ElementState::Pressed, false, false));
+        let edge = tracker.take_tick_input();
+        assert!(edge.toggle_headlights);
+        assert_eq!(edge.select_weapon_slot, Some(2));
+        assert!(edge.toggle_holster);
+        assert!(edge.fire_weapon);
+
+        // Repeat presses of L/1/Q/F must not re-fire.
+        assert!(!tracker.on_key(KeyCode::KeyL, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::Digit1, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::KeyQ, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::KeyF, ElementState::Pressed, true, false));
+        let after_repeat = tracker.take_tick_input();
+        assert!(!after_repeat.toggle_headlights);
+        assert_eq!(after_repeat.select_weapon_slot, None);
+        assert!(!after_repeat.toggle_holster);
+        assert!(!after_repeat.fire_weapon);
 
         // Escape press requests exit; repeat Escape does not.
         assert!(!tracker.on_key(KeyCode::Escape, ElementState::Pressed, true, false));
@@ -2532,6 +2652,7 @@ mod tests {
             mission_label: "FREERIDE".into(),
             camera_mode_label: "FOLLOW",
             fps_or_tick: 1,
+            ..LiveHudTelemetry::default()
         };
 
         let mut sync = SceneGpuSync::default();

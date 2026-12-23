@@ -361,6 +361,10 @@ pub mod game_tail_helpers;
 pub mod game_ui_championship;
 pub mod game_ui_menu_misc;
 
+// Wave 14 / Milestone 20 modules (Final 15 Game.exe + Final 9 Setup.exe -> 100% non-STL/non-CRT across ALL 4 binaries!)
+pub mod game_final_parity;
+pub mod setup_czech_parity;
+
 /// Original engine-library namespace, without moving existing modules or
 /// claiming an additional DLL/Cargo package or a complete LS3DF reconstruction.
 pub mod ls3df {
