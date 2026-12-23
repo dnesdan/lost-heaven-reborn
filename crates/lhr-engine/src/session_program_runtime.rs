@@ -375,7 +375,9 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             DetectorWaitForUse { .. }
             | HumanSet8Slot { .. }
             | HumanHolster(_)
-            | FrameSetPos { .. } => {}
+            | FrameSetPos { .. }
+            | ModelPlayAnim { .. }
+            | RacingMission6Init { .. } => {}
             GetMissionNumber(register) => {
                 if let Some(bank) = fields.floats.as_mut() {
                     if let Some(slot) = bank.get_mut(register) {

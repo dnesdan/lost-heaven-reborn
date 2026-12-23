@@ -186,6 +186,7 @@ impl PauseMenuOverlay {
     pub fn czech_default(selected_index: usize) -> Self {
         let items = vec![
             "Pokračovat".to_string(),
+            "Uložit hru".to_string(),
             "Restartovat misi".to_string(),
             "Hlavní menu".to_string(),
             "Konec".to_string(),
@@ -291,6 +292,9 @@ pub struct LiveHudTelemetry {
     pub game_over: bool,
     /// Optional centered top status toast notification pill.
     pub status_toast: Option<String>,
+    /// `true` during in-engine cutscenes to render 1930s widescreen cinema black
+    /// letterbox bars while suppressing combat/driving HUD widgets.
+    pub cutscene_letterbox: bool,
 }
 
 impl Default for LiveHudTelemetry {
@@ -333,6 +337,7 @@ impl Default for LiveHudTelemetry {
             reloading: false,
             game_over: false,
             status_toast: None,
+            cutscene_letterbox: false,
         }
     }
 }
@@ -623,6 +628,7 @@ pub fn telemetry_from_session_with_text(
         reloading: combat.is_reloading(),
         game_over: combat.game_over,
         status_toast,
+        cutscene_letterbox: false,
     }
 }
 
@@ -1499,6 +1505,16 @@ pub fn composite_hud_rgba8_with_assets(
         width: width as i32,
         height: height as i32,
     };
+
+    if telemetry.cutscene_letterbox {
+        draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
+        if let Some(ref selector) = telemetry.scene_selector {
+            draw_scene_selector_overlay(&mut canvas, selector, assets);
+        } else if let Some(ref pause) = telemetry.pause_menu {
+            draw_pause_menu_overlay(&mut canvas, pause, assets);
+        }
+        return;
+    }
 
     draw_muzzle_flash(&mut canvas, telemetry);
     draw_damage_flash(&mut canvas, telemetry);
@@ -3636,6 +3652,113 @@ fn objective_card_geometry(
         line_step,
         lines,
     })
+}
+
+fn draw_cutscene_letterbox(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let bar_h = ((h * 0.11).round().max(1.0)).min((h * 0.5).floor().max(1.0));
+    let bottom_y = (h - bar_h).max(0.0);
+
+    // Authentic 1930s widescreen cinema black letterbox bars (top and bottom).
+    let black = [0, 0, 0, 255];
+    canvas.fill_rect(0.0, 0.0, w, bar_h, black);
+    canvas.fill_rect(0.0, bottom_y, w, bar_h, black);
+
+    // Subtle 1 px dark-brass inner hairline along each bar's cinema-frame edge.
+    if bar_h >= 2.0 && h >= 4.0 {
+        let hairline = [92, 68, 32, 200];
+        canvas.fill_rect(0.0, bar_h - 1.0, w, 1.0, hairline);
+        canvas.fill_rect(0.0, bottom_y, w, 1.0, hairline);
+    }
+
+    // Render active subtitle cleanly centered inside the bottom letterbox bar.
+    let Some(raw) = telemetry.subtitle_text.as_deref() else {
+        return;
+    };
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let sc = layout.scale;
+    if sc < 0.45 {
+        return;
+    }
+
+    let sub_col = [245, 240, 224, 255];
+    if let Some(font) = hud_font(assets) {
+        let mut line_h = (20.0 * sc).clamp(11.0, 24.0);
+        let line_gap = (4.0 * sc).max(2.0);
+        let max_chars = ((w * 0.78) / (line_h * 0.55).max(4.0)).floor() as usize;
+        let lines = wrap_hud_lines(&cleaned, max_chars.max(8), 2);
+        if lines.is_empty() {
+            return;
+        }
+        let max_block_h = (bar_h - 6.0).max(10.0);
+        let mut total_h =
+            line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32);
+        if total_h > max_block_h {
+            line_h = ((max_block_h - line_gap * (lines.len().saturating_sub(1) as f32))
+                / (lines.len() as f32))
+                .max(9.0);
+            total_h =
+                line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32);
+        }
+        let start_y = bottom_y + ((bar_h - total_h) * 0.5).max(2.0);
+        for (idx, line) in lines.iter().enumerate() {
+            let lw = font.measure_width_px(line, line_h);
+            let tx = ((w - lw) * 0.5).max(4.0);
+            let ty = start_y + (idx as f32) * (line_h + line_gap);
+            font.draw_text_rgba8(
+                canvas.rgba,
+                canvas.width as u32,
+                canvas.height as u32,
+                tx,
+                ty,
+                line_h,
+                sub_col,
+                true,
+                line,
+            );
+        }
+        return;
+    }
+
+    let mut text_scale = if canvas.width >= 960 && sc >= 0.85 {
+        2
+    } else {
+        1
+    };
+    let line_gap = (4.0 * sc).max(2.0);
+    let max_chars = (((w * 0.80) / ((6 * text_scale) as f32)).floor() as usize).max(8);
+    let mut lines = wrap_hud_lines(&cleaned, max_chars, 2);
+    if lines.is_empty() {
+        return;
+    }
+    let mut line_h = (7 * text_scale) as f32;
+    let mut total_h =
+        line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32);
+    if text_scale > 1 && total_h > (bar_h - 4.0) {
+        text_scale = 1;
+        let max_chars_1x = (((w * 0.80) / 6.0).floor() as usize).max(8);
+        lines = wrap_hud_lines(&cleaned, max_chars_1x, 2);
+        line_h = 7.0;
+        total_h = line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32);
+    }
+    let line_step = (line_h + line_gap).round() as i32;
+    let start_y = (bottom_y + ((bar_h - total_h) * 0.5).max(2.0)).round() as i32;
+    for (idx, line) in lines.iter().enumerate() {
+        let lw = text_width_px(line, text_scale) as f32;
+        let tx = ((w - lw) * 0.5).round() as i32;
+        let ty = start_y + (idx as i32) * line_step;
+        canvas.draw_text(tx, ty, line, text_scale, COL_IVORY_BRIGHT, true);
+    }
 }
 
 fn draw_subtitle_bar(
@@ -6880,6 +7003,7 @@ mod tests {
             reloading: false,
             game_over: false,
             status_toast: None,
+            cutscene_letterbox: false,
         }
     }
 
@@ -7898,7 +8022,13 @@ mod tests {
         assert_eq!(pause.title, "HRA POZASTAVENA");
         assert_eq!(
             pause.items,
-            vec!["Pokračovat", "Restartovat misi", "Hlavní menu", "Konec"]
+            vec![
+                "Pokračovat",
+                "Uložit hru",
+                "Restartovat misi",
+                "Hlavní menu",
+                "Konec"
+            ]
         );
         assert_eq!(pause.selected_index, 1);
         assert_eq!(
@@ -8597,6 +8727,114 @@ mod tests {
         for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360)] {
             let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8(&mut buf, vw, vh, &over);
+        }
+    }
+
+    #[test]
+    fn milestone27_pause_menu_czech_default_includes_ulozit_hru_at_index_1() {
+        let pause = PauseMenuOverlay::czech_default(1);
+        assert_eq!(pause.items.len(), 5);
+        assert_eq!(pause.items[0], "Pokračovat");
+        assert_eq!(pause.items[1], "Uložit hru");
+        assert_eq!(pause.items[2], "Restartovat misi");
+        assert_eq!(pause.items[3], "Hlavní menu");
+        assert_eq!(pause.items[4], "Konec");
+        assert_eq!(pause.selected_index, 1);
+
+        // Clamping beyond last index stays at index 4 ("Konec").
+        let clamped = PauseMenuOverlay::czech_default(99);
+        assert_eq!(clamped.selected_index, 4);
+    }
+
+    #[test]
+    fn milestone27_cutscene_letterbox_renders_cinema_bars_and_subtitles_while_suppressing_combat_hud(
+    ) {
+        let (w, h) = (1280u32, 720u32);
+        let bar_h = ((h as f32) * 0.11).round() as u32; // 79 px
+
+        let mut hud = sample_telemetry(true);
+        hud.cutscene_letterbox = true;
+        hud.weapon_label = Some("THOMPSON 1928".to_string());
+        hud.weapon_ammo = Some((50, 150));
+        hud.weapon_holstered = false;
+        hud.cash_usd = Some(500);
+        hud.objective_text = Some("Dojeď do baru Salieri".to_string());
+        hud.subtitle_text = Some("Podzim 1930 — Vítej v Lost Heaven, Tommy!".to_string());
+
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba, w, h, &hud);
+
+        // 1. Top and bottom bars are solid cinema black with subtle dark-brass inner hairlines.
+        let top_idx = (10 * (w as usize) + (w as usize / 2)) * 4;
+        assert_eq!(
+            &rgba[top_idx..top_idx + 4],
+            &[0, 0, 0, 255],
+            "top letterbox bar must be opaque black"
+        );
+        let bottom_corner_idx = (((h - 10) as usize) * (w as usize) + 20) * 4;
+        assert_eq!(
+            &rgba[bottom_corner_idx..bottom_corner_idx + 4],
+            &[0, 0, 0, 255],
+            "bottom letterbox bar must be opaque black"
+        );
+        let top_hairline_idx = (((bar_h - 1) as usize) * (w as usize) + (w as usize / 2)) * 4;
+        assert!(
+            rgba[top_hairline_idx] > 60 && rgba[top_hairline_idx + 3] > 150,
+            "expected dark-brass inner hairline on top bar edge, got {:?}",
+            &rgba[top_hairline_idx..top_hairline_idx + 4]
+        );
+        let bottom_hairline_idx = (((h - bar_h) as usize) * (w as usize) + (w as usize / 2)) * 4;
+        assert!(
+            rgba[bottom_hairline_idx] > 60 && rgba[bottom_hairline_idx + 3] > 150,
+            "expected dark-brass inner hairline on bottom bar edge, got {:?}",
+            &rgba[bottom_hairline_idx..bottom_hairline_idx + 4]
+        );
+
+        // 2. Subtitle text is rendered inside the bottom letterbox bar (bright ivory pixels).
+        let mut bright_sub_px = 0usize;
+        for y in (h - bar_h + 2)..(h - 2) {
+            for x in (w / 4)..(3 * w / 4) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if rgba[idx] >= 220 && rgba[idx + 1] >= 220 && rgba[idx + 2] >= 200 {
+                    bright_sub_px += 1;
+                }
+            }
+        }
+        assert!(
+            bright_sub_px >= 80,
+            "expected bright ivory subtitle text centered in bottom letterbox bar, got {bright_sub_px} px"
+        );
+
+        // 3. Combat/driving HUD (radar, speedometer, health/weapon cards, objective) is suppressed
+        //    across the entire middle widescreen cinema viewport.
+        let middle_alpha = count_nonzero_alpha(&rgba, w, 0, bar_h, w, h - bar_h);
+        assert_eq!(
+            middle_alpha, 0,
+            "middle widescreen cinema frame must have zero combat/driving HUD pixels"
+        );
+
+        // 4. Pause menu still renders over letterbox when opened during a cutscene.
+        let mut paused_cutscene = hud.clone();
+        paused_cutscene.pause_menu = Some(PauseMenuOverlay::czech_default(1));
+        let mut rgba_paused = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_paused, w, h, &paused_cutscene);
+        let center_alpha = count_nonzero_alpha(
+            &rgba_paused,
+            w,
+            w / 2 - 40,
+            h / 2 - 30,
+            w / 2 + 40,
+            h / 2 + 30,
+        );
+        assert!(
+            center_alpha >= 4_800,
+            "pause menu must still render over cutscene letterbox"
+        );
+
+        // 5. Tiny and degenerate viewports never panic.
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &hud);
         }
     }
 }

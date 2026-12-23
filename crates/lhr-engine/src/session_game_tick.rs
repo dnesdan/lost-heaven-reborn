@@ -583,6 +583,12 @@ impl MissionLoadSession {
         &self.gameplay_tick
     }
 
+    /// Mutable view of the live interactive gameplay tick state (e.g., for
+    /// host toast notifications and saved-profile restore).
+    pub fn gameplay_tick_state_mut(&mut self) -> &mut GameplaySessionState {
+        &mut self.gameplay_tick
+    }
+
     /// Enable the `MISE01` ("Nabídka, která se neodmítá") mission state machine
     /// when booting `MISE01` (no-op / inactive for other mission names).
     pub fn enable_mise01_mission(

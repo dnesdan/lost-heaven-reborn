@@ -2743,14 +2743,17 @@ pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("mise04-mesto", "Mise 04 — Běžná rutina (Město)"),
     ("mise04-krajina", "Mise 04 — Běžná rutina (Venkov)"),
     ("mise05-mesto", "Mise 05 — Fairplay (Město)"),
+    ("mise06-autodrom", "Mise 06 — Fairplay (Autodrom)"),
     ("mise06-mesto", "Mise 06 — Fairplay (Závod — Město)"),
     ("mise06-oslava", "Mise 06 — Oslava"),
     ("mise08-kostel", "Mise 08 — Kněz (Kostel)"),
     ("mise08-mesto", "Mise 08 — Kněz (Město)"),
+    ("mise09-krajina", "Mise 09 — Výlet do přírody (Venkov)"),
     ("mise11-mesto", "Mise 11 — Návštěva lepších lidí"),
     ("mise12-garage", "Mise 12 — Garáž"),
     ("mise13-mesto", "Mise 13 — Bon Appétit (Město)"),
     ("mise14-mesto", "Mise 14 — Všechno nejlepší (Město)"),
+    ("mise14-parnik", "Mise 14 — Všechno nejlepší (Parník)"),
     ("mise16-krajina", "Mise 16 — Jen tak pro radost (Venkov)"),
     ("mise16-mesto", "Mise 16 — Jen tak pro radost (Město)"),
     ("mise17-mesto", "Mise 17 — Volební kampaň (Město)"),
@@ -2840,6 +2843,7 @@ enum MenuShellPhase {
 enum MenuShellInput {
     ActivateAction(menu::Action),
     ClickFreeRideButton,
+    ClickLoadGameButton,
     ShortcutKey(KeyCode),
     GameplayEscape,
 }
@@ -2850,6 +2854,7 @@ enum MenuShellTransition {
     NoOp,
     ExitApp,
     EnterLiveGameplay(MenuGameplayLaunch),
+    LoadSavedGame,
     ReturnToMainMenu,
 }
 
@@ -2868,6 +2873,12 @@ fn resolve_menu_shell_transition(
             MenuShellPhase::MainMenu,
             MenuShellInput::ShortcutKey(KeyCode::KeyF | KeyCode::Digit2),
         ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::FreeRide),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::LoadGame))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ClickLoadGameButton)
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyL | KeyCode::Digit5),
+        ) => MenuShellTransition::LoadSavedGame,
         (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Quit))
         | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::Escape)) => {
             MenuShellTransition::ExitApp
@@ -3157,6 +3168,7 @@ struct MainShellApp {
     app: App,
     state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
     menu_freeride_rect: Option<[f32; 4]>,
+    menu_loadgame_rect: Option<[f32; 4]>,
     hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     menu_music: Option<MenuMusicPlayer>,
     menu_pointer_physical: Option<[f32; 2]>,
@@ -3171,6 +3183,7 @@ impl MainShellApp {
     fn new(
         app: App,
         menu_freeride_rect: Option<[f32; 4]>,
+        menu_loadgame_rect: Option<[f32; 4]>,
         hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     ) -> Self {
         let menu_music = if app.mode == AppMode::Menu
@@ -3190,6 +3203,7 @@ impl MainShellApp {
             app,
             state: MenuGameplayStateMachine::default(),
             menu_freeride_rect,
+            menu_loadgame_rect,
             hud_assets,
             menu_music,
             menu_pointer_physical: None,
@@ -3293,8 +3307,38 @@ impl MainShellApp {
             MenuShellTransition::EnterLiveGameplay(launch) => {
                 self.start_live_gameplay(event_loop, launch);
             }
+            MenuShellTransition::LoadSavedGame => {
+                self.load_saved_game_slot_1(event_loop);
+            }
             MenuShellTransition::ReturnToMainMenu => {
                 self.return_to_main_menu(event_loop);
+            }
+        }
+    }
+
+    fn load_saved_game_slot_1(&mut self, event_loop: &ActiveEventLoop) {
+        let save_dir = lhr_engine::save_profile::default_save_dir();
+        match lhr_engine::save_profile::load_slot(&save_dir, 1) {
+            Ok(Some(profile)) => {
+                println!("Loaded saved profile: {}", profile.summary_label());
+                self.start_live_gameplay(
+                    event_loop,
+                    MenuGameplayLaunch::CustomMission(profile.mission_name.clone()),
+                );
+                if let Some(controller) = self.state.active_mut() {
+                    controller.apply_saved_profile(&profile);
+                }
+            }
+            Ok(None) => {
+                println!(
+                    "Žádná uložená hra ve Slotu 1 ({}) — zůstávám v hlavním menu",
+                    save_dir.display()
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "Nepodařilo se načíst uloženou hru ze Slotu 1: {error}; zůstávám v hlavním menu"
+                );
             }
         }
     }
@@ -3726,7 +3770,12 @@ impl ApplicationHandler for MainShellApp {
                                 }
                                 return;
                             }
-                            KeyCode::Digit1 | KeyCode::KeyF | KeyCode::Digit2 | KeyCode::Escape => {
+                            KeyCode::Digit1
+                            | KeyCode::KeyF
+                            | KeyCode::Digit2
+                            | KeyCode::KeyL
+                            | KeyCode::Digit5
+                            | KeyCode::Escape => {
                                 let transition = resolve_menu_shell_transition(
                                     &self.state.phase(),
                                     MenuShellInput::ShortcutKey(code),
@@ -3779,6 +3828,17 @@ impl ApplicationHandler for MainShellApp {
                         let transition = resolve_menu_shell_transition(
                             &self.state.phase(),
                             MenuShellInput::ClickFreeRideButton,
+                        );
+                        self.dispatch_menu_transition(event_loop, transition);
+                    } else if hit_menu_design_rect(
+                        self.menu_loadgame_rect,
+                        self.menu_pointer_physical,
+                        viewport,
+                    ) {
+                        println!("Menu activate: LoadGame (Nahrát hru)");
+                        let transition = resolve_menu_shell_transition(
+                            &self.state.phase(),
+                            MenuShellInput::ClickLoadGameButton,
                         );
                         self.dispatch_menu_transition(event_loop, transition);
                     }
@@ -4691,7 +4751,7 @@ fn run() -> Result<(), String> {
             scene_frame = Some(snapshot.frame);
         }
     }
-    let (ui, menu_freeride_rect, menu_hud_assets) = match &options.root {
+    let (ui, menu_freeride_rect, menu_loadgame_rect, menu_hud_assets) = match &options.root {
         Some(root)
             if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
         {
@@ -4701,10 +4761,14 @@ fn run() -> Result<(), String> {
                 &installation,
                 lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
             );
+            let loadgame_rect = load_menu_item_rect(
+                &installation,
+                lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
+            );
             let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
-            (Some(ui), freeride_rect, Some(hud_assets))
+            (Some(ui), freeride_rect, loadgame_rect, Some(hud_assets))
         }
-        _ => (None, None, None),
+        _ => (None, None, None, None),
     };
     let mode = if ui.is_some() {
         AppMode::Menu
@@ -4717,7 +4781,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (34 scén), 4/N = Režim Volné jízdy, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (36 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -5095,7 +5159,7 @@ fn run() -> Result<(), String> {
         count: 0,
         error: None,
     };
-    let mut shell = MainShellApp::new(app, menu_freeride_rect, menu_hud_assets);
+    let mut shell = MainShellApp::new(app, menu_freeride_rect, menu_loadgame_rect, menu_hud_assets);
     let event_result = event_loop
         .run_app(&mut shell)
         .map_err(|_| "Window event loop failed");
@@ -6128,7 +6192,20 @@ mod menu_live_gameplay_state_machine_tests {
         );
         assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
 
-        // 5. Failed launch keeps the shell cleanly on Main Menu; Esc on Main Menu exits.
+        // 5. Czech Main Menu -> Nahrát hru (LoadGame / click / L / 5) -> LoadSavedGame.
+        for trigger in [
+            MenuShellInput::ActivateAction(menu::Action::LoadGame),
+            MenuShellInput::ClickLoadGameButton,
+            MenuShellInput::ShortcutKey(KeyCode::KeyL),
+            MenuShellInput::ShortcutKey(KeyCode::Digit5),
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&sm.phase(), trigger),
+                MenuShellTransition::LoadSavedGame
+            );
+        }
+
+        // 6. Failed launch keeps the shell cleanly on Main Menu; Esc on Main Menu exits.
         assert!(sm
             .launch(MenuGameplayLaunch::NewGameMise01, |_| Err(
                 "simulated boot failure".into()
@@ -6178,9 +6255,16 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
-        assert_eq!(VERIFIED_SCENES.len(), 34);
+        assert_eq!(VERIFIED_SCENES.len(), 37);
         assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
+        assert!(VERIFIED_SCENES
+            .iter()
+            .any(|(id, _)| *id == "mise06-autodrom"));
+        assert!(VERIFIED_SCENES
+            .iter()
+            .any(|(id, _)| *id == "mise09-krajina"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise14-parnik"));
         for (scene_id, _) in VERIFIED_SCENES {
             let launch = MenuGameplayLaunch::CustomMission((*scene_id).to_string());
             let cfg = launch.build_config(PathBuf::from("game"), [1280, 720], false);
@@ -6225,7 +6309,7 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_scene_selector_overlay(idx);
         assert_eq!(overlay.title, "Výběr scény / mise");
-        assert_eq!(overlay.items.len(), 34);
+        assert_eq!(overlay.items.len(), 37);
         assert_eq!(overlay.selected_index, 1);
 
         // Enter launches CustomMission("00menu") and closes selector.

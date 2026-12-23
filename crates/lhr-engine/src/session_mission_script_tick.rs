@@ -570,7 +570,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                     self.human_8slot_overrides.push((human, enabled));
                 }
             }
-            HumanHolster(_) => {}
+            HumanHolster(_) | ModelPlayAnim { .. } | RacingMission6Init { .. } => {}
             GetMissionNumber(register) => {
                 if let Some(bank) = fields.floats.as_mut() {
                     if let Some(slot) = bank.get_mut(register) {

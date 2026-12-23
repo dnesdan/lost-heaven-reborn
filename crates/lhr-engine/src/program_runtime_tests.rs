@@ -4938,6 +4938,50 @@ fn getmissionnumber_and_frm_setpos_emit_exact_effects() {
     p.discard_runtime_host().unwrap();
 }
 
+#[test]
+fn racing_mission6_init_emits_quad_effect() {
+    let mut memory = Memory::default();
+    let source = b"commandblock 1\nracing_mission6_init 5, 16, 0, 12\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    p.init_fresh_runtime(&mut memory).unwrap();
+    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap();
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::RacingMission6Init {
+        laps: 5,
+        opponents: 16,
+        circuit: 0,
+        car_id: 12,
+    }));
+    p.discard_runtime_host().unwrap();
+}
+
+#[test]
+fn model_playanim_decodes_and_emits_effect() {
+    let mut memory = Memory::default();
+    let frame = FrameReferenceId::from_existing(88);
+    let source = b"commandblock 1\nmodel_playanim 0, \"flag_wave.5ds\"\ncommandblock 0";
+    let mut p = program(source, &mut memory);
+    p.init_fresh_runtime(&mut memory).unwrap();
+    {
+        let fields = &mut p.runtime.as_mut().unwrap().fields;
+        fields.frame_count = 1;
+        fields.frames = Some(vec![RuntimeReferenceSlot::Reference(frame)].into_boxed_slice());
+    }
+    p.call_owned_process(16, &mut DispatchBudget::new(32).unwrap(), &mut memory)
+        .unwrap();
+    let mut expected_name = [0u8; 64];
+    let anim = b"flag_wave.5ds";
+    expected_name[..anim.len()].copy_from_slice(anim);
+    let effects: Vec<RuntimeEffect> = memory.events.iter().map(|e| e.0).collect();
+    assert!(effects.contains(&RuntimeEffect::ModelPlayAnim {
+        frame_identity: frame.identity(),
+        name: expected_name,
+        name_len: anim.len() as u8,
+    }));
+    p.discard_runtime_host().unwrap();
+}
+
 #[path = "program_flow_register_guards_tests.rs"]
 mod flow_register_guards_tests;
 

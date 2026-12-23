@@ -18,6 +18,7 @@ pub(crate) mod session_visual_environment;
 
 use self::session_visual_environment::apply_session_visual_environment;
 use lhr_engine::{
+    cutscene_camera::CutsceneTimelineState,
     frame_transform::FrameKind,
     game_camera_projection::GameCameraProjection,
     game_init_order::{InitStep, PresentedFrame},
@@ -39,6 +40,7 @@ use lhr_engine::{
     model_loading::{ModelArena, ModelError},
     native_precision::Pc24PrecisionState,
     runtime_audio::DeviceAudioOutput,
+    save_profile::{self, GameSaveProfile, SAVE_PROFILE_VERSION},
     scene_ownership::SceneKey,
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
@@ -448,6 +450,7 @@ fn apply_scene_camera_to_frame(
 
 fn resolve_scene_camera_for_snapshot(
     boot_camera: Option<&SceneCameraPose>,
+    cutscene: Option<&CutsceneTimelineState>,
     snapshot: &mut lhr_engine::scene_render::CanonicalSceneSnapshot,
     viewport: [u32; 2],
     summary: &mut TickSummary,
@@ -462,7 +465,19 @@ fn resolve_scene_camera_for_snapshot(
         })
         .or_else(|| boot_camera.cloned());
 
-    if let Some(pose) = chosen {
+    if let Some(mut pose) = chosen {
+        if let Some(cs) = cutscene.filter(|c| c.active) {
+            let animated = cs.animate_camera(
+                pose.eye_pc,
+                pose.forward_pc,
+                pose.up_pc,
+                pose.vertical_fov_radians,
+            );
+            pose.eye_pc = animated.eye_pc;
+            pose.forward_pc = animated.forward_pc;
+            pose.up_pc = animated.up_pc;
+            pose.vertical_fov_radians = animated.vertical_fov_radians;
+        }
         apply_scene_camera_to_frame(&pose, viewport, &mut snapshot.frame);
         summary.camera_pos = pose.eye_pc;
         summary.camera_target = [
@@ -1714,6 +1729,55 @@ fn build_live_hud_telemetry(
     hud
 }
 
+fn build_cutscene_hud_telemetry(
+    cutscene: &CutsceneTimelineState,
+    pause_menu: Option<PauseMenuOverlay>,
+) -> LiveHudTelemetry {
+    LiveHudTelemetry {
+        cutscene_letterbox: true,
+        subtitle_text: cutscene.current_subtitle().map(str::to_string),
+        pause_menu,
+        ..LiveHudTelemetry::default()
+    }
+}
+
+fn build_save_profile_from_session(
+    mission_name: &str,
+    summary: &TickSummary,
+    session: &MissionLoadSession,
+    slot: u8,
+) -> GameSaveProfile {
+    let tick_state = session.gameplay_tick_state();
+    GameSaveProfile {
+        version: SAVE_PROFILE_VERSION,
+        slot,
+        mission_name: mission_name.to_string(),
+        player_pos: summary.player_pos,
+        player_yaw: summary.player_yaw,
+        player_health: tick_state.combat.player_health,
+        car_health: tick_state.combat.car_health,
+        cash_usd: tick_state.freeride_economy.cash_usd,
+        fares_completed: tick_state.freeride_economy.fares_completed,
+        completed_missions: Vec::new(),
+    }
+}
+
+/// Restore saved combat and economy progress from `profile` onto a live
+/// [`MissionLoadSession`] and display the Czech load confirmation toast.
+pub fn apply_saved_profile_to_session(session: &mut MissionLoadSession, profile: &GameSaveProfile) {
+    let state = session.gameplay_tick_state_mut();
+    let max_hp = state.combat.player_max_health.max(1);
+    state.combat.player_health = profile.player_health.clamp(0, max_hp);
+    state.combat.car_health = if profile.car_health.is_finite() {
+        profile.car_health.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    state.freeride_economy.cash_usd = profile.cash_usd;
+    state.freeride_economy.fares_completed = profile.fares_completed;
+    state.combat.set_toast("Hra načtena (Slot 1)", 2500);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_frame_with_hud(
     session: &mut MissionLoadSession,
@@ -1728,6 +1792,7 @@ fn capture_frame_with_hud(
     camera_mode_label: &'static str,
     use_scene_camera: bool,
     boot_scene_camera: Option<&SceneCameraPose>,
+    cutscene: &CutsceneTimelineState,
     path: &Path,
 ) -> Result<(), String> {
     ensure_parent_dir(path)?;
@@ -1735,7 +1800,13 @@ fn capture_frame_with_hud(
         .snapshot_loaded_scene(viewport, sequence)
         .map_err(|error| format!("Snapshot loaded scene failed: {error}"))?;
     if use_scene_camera {
-        resolve_scene_camera_for_snapshot(boot_scene_camera, &mut snapshot, viewport, summary);
+        resolve_scene_camera_for_snapshot(
+            boot_scene_camera,
+            Some(cutscene),
+            &mut snapshot,
+            viewport,
+            summary,
+        );
     }
     let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
     apply_session_visual_environment(
@@ -1756,7 +1827,11 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    if !is_menu_or_cutscene_mission(mission_label) {
+    if cutscene.active {
+        let telemetry = build_cutscene_hud_telemetry(cutscene, None);
+        composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
+            .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
+    } else if !is_menu_or_cutscene_mission(mission_label) {
         let telemetry =
             build_live_hud_telemetry(session, text_db, summary, mission_label, camera_mode_label);
         composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
@@ -1868,6 +1943,7 @@ fn execute_scripted_capture(
     let camera_mode_label = CAMERA_MODE_LABELS[0];
     let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
         || (!boot_info.has_player_actor && boot_info.scene_camera.is_some());
+    let mut cutscene = CutsceneTimelineState::for_scene(&config.mission);
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
     let mut player_anim_ticked_frames: u64 = 0;
@@ -1880,6 +1956,7 @@ fn execute_scripted_capture(
 
     for tick_idx in 0..config.ticks {
         let completed_tick = tick_idx + 1;
+        cutscene.tick(FIXED_TICK_MS);
         if use_scene_camera {
             summary.tick_count = u64::from(completed_tick);
         } else {
@@ -1920,6 +1997,7 @@ fn execute_scripted_capture(
                     camera_mode_label,
                     use_scene_camera,
                     boot_info.scene_camera.as_ref(),
+                    &cutscene,
                     extra_path,
                 )?;
                 captured_paths.push(extra_path.clone());
@@ -1940,6 +2018,7 @@ fn execute_scripted_capture(
         camera_mode_label,
         use_scene_camera,
         boot_info.scene_camera.as_ref(),
+        &cutscene,
         &config.output_path,
     )?;
     captured_paths.push(config.output_path.clone());
@@ -2073,7 +2152,7 @@ pub enum PauseMenuAction {
     QuitApp,
 }
 
-const PAUSE_MENU_ITEM_COUNT: usize = 4;
+const PAUSE_MENU_ITEM_COUNT: usize = 5;
 
 fn handle_full_map_key(
     full_map_open: &mut bool,
@@ -2099,10 +2178,12 @@ fn handle_full_map_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_pause_menu_key(
     pause_menu_open: &mut bool,
     pause_selected: &mut usize,
     pending_pause_action: &mut Option<PauseMenuAction>,
+    save_requested: &mut bool,
     input: &mut InteractiveInputTracker,
     code: KeyCode,
     state: ElementState,
@@ -2146,8 +2227,13 @@ fn handle_pause_menu_key(
                     *pause_menu_open = false;
                     PauseMenuAction::Resume
                 }
-                1 => PauseMenuAction::RestartMission,
-                2 => PauseMenuAction::ReturnToMainMenu,
+                1 => {
+                    *pause_menu_open = false;
+                    *save_requested = true;
+                    PauseMenuAction::Resume
+                }
+                2 => PauseMenuAction::RestartMission,
+                3 => PauseMenuAction::ReturnToMainMenu,
                 _ => PauseMenuAction::QuitApp,
             };
             *pending_pause_action = Some(action);
@@ -2257,6 +2343,7 @@ pub struct LiveGameplaySessionController {
     full_map_open: bool,
     use_scene_camera: bool,
     boot_scene_camera: Option<SceneCameraPose>,
+    cutscene: CutsceneTimelineState,
 }
 
 impl LiveGameplaySessionController {
@@ -2372,8 +2459,10 @@ impl LiveGameplaySessionController {
         let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
             || (!bundle.boot_info.has_player_actor && bundle.boot_info.scene_camera.is_some());
         let boot_scene_camera = bundle.boot_info.scene_camera;
+        let cutscene = CutsceneTimelineState::for_scene(&config.mission);
         let summary = TickSummary {
             player_pos: bundle.boot_info.initial_player_pos,
+            player_yaw: bundle.session.gameplay_tick_state().player_yaw,
             in_car: config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
             ..TickSummary::default()
         };
@@ -2413,6 +2502,7 @@ impl LiveGameplaySessionController {
             full_map_open: false,
             use_scene_camera,
             boot_scene_camera,
+            cutscene,
         }
     }
 
@@ -2452,6 +2542,12 @@ impl LiveGameplaySessionController {
 
         let controller = Self::finish_boot(config, surface_config, bundle);
         Ok((controller, swapchain))
+    }
+
+    /// Restore saved combat and economy progress from `profile` onto this
+    /// active gameplay session.
+    pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) {
+        apply_saved_profile_to_session(&mut self.session, profile);
     }
 
     /// Boot a live gameplay session onto an existing [`LoadingSwapchain`]
@@ -2513,6 +2609,28 @@ impl LiveGameplaySessionController {
         self.pending_pause_action.take()
     }
 
+    fn save_active_session_to_slot_1(&mut self) {
+        let profile =
+            build_save_profile_from_session(&self.config.mission, &self.summary, &self.session, 1);
+        let save_dir = save_profile::default_save_dir();
+        match save_profile::save_slot(&save_dir, 1, &profile) {
+            Ok(path) => {
+                println!("Saved game profile to {}", path.display());
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast("Hra uložena (Slot 1)", 2500);
+            }
+            Err(error) => {
+                eprintln!("Failed to save game profile to Slot 1: {error}");
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast("Chyba uložení", 2500);
+            }
+        }
+    }
+
     /// Forward one keyboard event to the live gameplay map/pause menu or input tracker.
     pub fn handle_key(
         &mut self,
@@ -2532,16 +2650,21 @@ impl LiveGameplaySessionController {
             return GameplayKeyOutcome::Continue;
         }
         let was_paused = self.pause_menu_open;
+        let mut save_requested = false;
         if handle_pause_menu_key(
             &mut self.pause_menu_open,
             &mut self.pause_selected,
             &mut self.pending_pause_action,
+            &mut save_requested,
             &mut self.input,
             code,
             state,
             repeat,
             is_synthetic,
         ) {
+            if save_requested {
+                self.save_active_session_to_slot_1();
+            }
             if was_paused && !self.pause_menu_open {
                 self.last_redraw = Some(Instant::now());
                 self.accumulated_ms = 0;
@@ -2631,6 +2754,7 @@ impl LiveGameplaySessionController {
             }
 
             for _ in 0..ticks_to_run {
+                self.cutscene.tick(FIXED_TICK_MS);
                 let tick_dt_ms = if self.use_scene_camera {
                     self.summary.tick_count = self.summary.tick_count.saturating_add(1);
                     self.has_ticked = true;
@@ -2759,6 +2883,7 @@ impl LiveGameplaySessionController {
         if self.use_scene_camera {
             resolve_scene_camera_for_snapshot(
                 self.boot_scene_camera.as_ref(),
+                Some(&self.cutscene),
                 &mut snapshot,
                 viewport,
                 &mut self.summary,
@@ -2778,7 +2903,18 @@ impl LiveGameplaySessionController {
             snapshot.scene.meshes,
             &snapshot.lighting,
         )?;
-        if is_menu_or_cutscene_mission(&self.config.mission) && !self.pause_menu_open {
+        if self.cutscene.active {
+            let pause_menu = self
+                .pause_menu_open
+                .then(|| PauseMenuOverlay::czech_default(self.pause_selected));
+            let telemetry = build_cutscene_hud_telemetry(&self.cutscene, pause_menu);
+            self.gpu_sync.sync_hud_overlay(
+                &mut self.renderer,
+                viewport,
+                &telemetry,
+                self.hud_assets.as_ref(),
+            )?;
+        } else if is_menu_or_cutscene_mission(&self.config.mission) && !self.pause_menu_open {
             self.gpu_sync
                 .sync_empty_hud_overlay(&mut self.renderer, viewport)?;
         } else {
@@ -3407,7 +3543,17 @@ mod tests {
         let mut open = false;
         let mut selected = 2usize;
         let mut pending: Option<PauseMenuAction> = None;
+        let mut save_requested = false;
         let mut input = InteractiveInputTracker::default();
+
+        // Confirm PauseMenuOverlay::czech_default matches the 5-item layout.
+        let overlay = PauseMenuOverlay::czech_default(1);
+        assert_eq!(overlay.items.len(), PAUSE_MENU_ITEM_COUNT);
+        assert_eq!(overlay.items[0], "Pokračovat");
+        assert_eq!(overlay.items[1], "Uložit hru");
+        assert_eq!(overlay.items[2], "Restartovat misi");
+        assert_eq!(overlay.items[3], "Hlavní menu");
+        assert_eq!(overlay.items[4], "Konec");
 
         // Hold W before pausing to verify pausing clears held movement inputs.
         assert!(!input.on_key(KeyCode::KeyW, ElementState::Pressed, false, false));
@@ -3418,6 +3564,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -3427,26 +3574,29 @@ mod tests {
         assert!(open);
         assert_eq!(selected, 0);
         assert_eq!(pending, None);
+        assert!(!save_requested);
         assert_eq!(input.take_tick_input().forward, 0.0);
 
-        // ArrowUp wraps 0 -> 3 (QuitApp).
+        // ArrowUp wraps 0 -> 4 (Konec / QuitApp).
         assert!(handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::ArrowUp,
             ElementState::Pressed,
             false,
             false,
         ));
-        assert_eq!(selected, 3);
+        assert_eq!(selected, 4);
 
-        // Enter on 3 selects QuitApp.
+        // Enter on 4 selects QuitApp.
         assert!(handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Enter,
             ElementState::Pressed,
@@ -3454,13 +3604,15 @@ mod tests {
             false,
         ));
         assert_eq!(pending.take(), Some(PauseMenuAction::QuitApp));
+        assert!(!save_requested);
 
-        // ArrowDown wraps 3 -> 0, then 0 -> 1 (RestartMission), then 1 -> 2 (ReturnToMainMenu).
-        for expected in [0, 1, 2] {
+        // ArrowDown wraps 4 -> 0, then 0 -> 1 (Uložit hru), 1 -> 2 (Restartovat misi), 2 -> 3 (Hlavní menu).
+        for expected in [0, 1, 2, 3] {
             handle_pause_menu_key(
                 &mut open,
                 &mut selected,
                 &mut pending,
+                &mut save_requested,
                 &mut input,
                 KeyCode::ArrowDown,
                 ElementState::Pressed,
@@ -3473,6 +3625,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Space,
             ElementState::Pressed,
@@ -3480,12 +3633,41 @@ mod tests {
             false,
         );
         assert_eq!(pending.take(), Some(PauseMenuAction::ReturnToMainMenu));
+        assert!(!save_requested);
 
-        // KeyW decrements 2 -> 1 (RestartMission), Enter selects RestartMission.
+        // KeyW decrements 3 -> 2 (Restartovat misi), Enter selects RestartMission.
         handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 2);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut save_requested,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(pending.take(), Some(PauseMenuAction::RestartMission));
+        assert!(!save_requested);
+
+        // KeyW decrements 2 -> 1 (Uložit hru), Enter closes menu, flags save_requested, and resumes.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::KeyW,
             ElementState::Pressed,
@@ -3497,30 +3679,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut input,
-            KeyCode::Enter,
-            ElementState::Pressed,
-            false,
-            false,
-        );
-        assert_eq!(pending.take(), Some(PauseMenuAction::RestartMission));
-
-        // KeyW decrements 1 -> 0 (Resume), Enter closes menu & emits Resume.
-        handle_pause_menu_key(
-            &mut open,
-            &mut selected,
-            &mut pending,
-            &mut input,
-            KeyCode::KeyW,
-            ElementState::Pressed,
-            false,
-            false,
-        );
-        assert_eq!(selected, 0);
-        handle_pause_menu_key(
-            &mut open,
-            &mut selected,
-            &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Enter,
             ElementState::Pressed,
@@ -3528,6 +3687,37 @@ mod tests {
             false,
         );
         assert!(!open);
+        assert!(save_requested);
+        assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
+        save_requested = false;
+
+        // Re-open with Esc (resets to index 0 = Pokračovat), Enter closes menu & emits Resume.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut save_requested,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        assert_eq!(selected, 0);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut save_requested,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(!open);
+        assert!(!save_requested);
         assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
 
         // Esc opens then Esc again closes & resumes.
@@ -3535,6 +3725,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -3546,6 +3737,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
+            &mut save_requested,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -3553,6 +3745,7 @@ mod tests {
             false,
         );
         assert!(!open);
+        assert!(!save_requested);
         assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
     }
 
@@ -4331,6 +4524,7 @@ mod tests {
         let mut pause_menu_open = false;
         let mut pause_selected = 0usize;
         let mut pending_pause_action: Option<PauseMenuAction> = None;
+        let mut save_requested = false;
         let mut input = InteractiveInputTracker::default();
 
         // Tab opens full-screen city map.
@@ -4417,6 +4611,7 @@ mod tests {
             &mut pause_menu_open,
             &mut pause_selected,
             &mut pending_pause_action,
+            &mut save_requested,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -4444,5 +4639,75 @@ mod tests {
             false,
         ));
         assert!(!full_map_open);
+    }
+
+    #[test]
+    fn cutscene_letterbox_telemetry_and_saved_profile_restore_work_as_expected() {
+        // 00menu stays HUD-free (cutscene.active == false), while intro/intermezzo/fmv are active.
+        assert!(!CutsceneTimelineState::for_scene("00menu").active);
+        assert!(!CutsceneTimelineState::for_scene("MISE01").active);
+
+        let mut cutscene = CutsceneTimelineState::for_scene("intro");
+        assert!(cutscene.active);
+        let initial_hud = build_cutscene_hud_telemetry(&cutscene, None);
+        assert!(initial_hud.cutscene_letterbox);
+        assert!(initial_hud.pause_menu.is_none());
+        let first_subtitle = initial_hud
+            .subtitle_text
+            .clone()
+            .expect("intro should have an initial Czech subtitle");
+        assert!(first_subtitle.contains("Lost Heaven"));
+
+        // Advance cutscene timeline and verify subtitle beat advances and pause overlay passes through.
+        for _ in 0..350 {
+            cutscene.tick(FIXED_TICK_MS);
+        }
+        let paused_hud =
+            build_cutscene_hud_telemetry(&cutscene, Some(PauseMenuOverlay::czech_default(1)));
+        assert!(paused_hud.cutscene_letterbox);
+        let later_subtitle = paused_hud
+            .subtitle_text
+            .clone()
+            .expect("intro should still have a Czech subtitle after advancing");
+        assert_ne!(later_subtitle, first_subtitle);
+        let pause = paused_hud
+            .pause_menu
+            .expect("pause overlay should be preserved in cutscene telemetry");
+        assert_eq!(pause.items.len(), 5);
+        assert_eq!(pause.items[1], "Uložit hru");
+
+        // Verify apply_saved_profile_to_session restores combat + economy + Czech toast.
+        let root = std::env::temp_dir().join(format!(
+            "lhr-live-host-save-restore-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+
+        let profile = GameSaveProfile {
+            version: SAVE_PROFILE_VERSION,
+            slot: 1,
+            mission_name: "freeride".to_string(),
+            player_pos: [12.0, 1.5, -24.0],
+            player_yaw: 0.75,
+            player_health: 64,
+            car_health: 78.5,
+            cash_usd: 1450,
+            fares_completed: 7,
+            completed_missions: vec!["MISE01".to_string()],
+        };
+        apply_saved_profile_to_session(&mut session, &profile);
+
+        let state = session.gameplay_tick_state();
+        assert_eq!(state.combat.player_health, 64);
+        assert!((state.combat.car_health - 78.5).abs() < 1e-5);
+        assert_eq!(state.freeride_economy.cash_usd, 1450);
+        assert_eq!(state.freeride_economy.fares_completed, 7);
+        assert_eq!(state.combat.active_toast(), Some("Hra načtena (Slot 1)"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

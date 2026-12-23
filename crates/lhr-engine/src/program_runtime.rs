@@ -480,7 +480,7 @@ impl RuntimeFields {
 /// Decoded parameter payloads for base opcodes whose original `DecodeParams`
 /// arms have exact typed layouts (mafia-re `fe7e746`
 /// `game/mission/C_program.cpp`):
-/// - `STREAM_CREATE` (181): `S_name_params { int reg; char name[64]; }` (:1082-1097)
+/// - `MODEL_PLAYANIM` (124) / `STREAM_CREATE` (181): `S_name_params { int reg; char name[64]; }` (:1081-1097)
 /// - `SOUNDFADE` (36) / `STREAM_FADEVOL` (187): `S_fade_params { int value1, value2; float value3, value4; }` (:1372-1383)
 /// - `COMPAREOWNERWITHEX` (101): `S_compareowner_params { int value1, value2; char name1[16], name2[16]; }` (:1581-1592)
 /// - `POLICEMANAGER_ON` (135): `int[2]` with 0..=2 args defaulting to `(TEXT_ARRESTED=980000, 0)` (:788-803)
@@ -491,6 +491,11 @@ impl RuntimeFields {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendedParameter {
     StreamCreate {
+        register: i32,
+        name: [u8; 64],
+        name_len: u8,
+    },
+    ModelPlayAnim {
         register: i32,
         name: [u8; 64],
         name_len: u8,
@@ -524,7 +529,7 @@ pub enum ExtendedParameter {
 fn supports_extended_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
-        36 | 101 | 135 | 138 | 175 | 181 | 187 | 308 | 310 | 365 | 367
+        36 | 101 | 124 | 135 | 138 | 175 | 181 | 187 | 308 | 310 | 365 | 367
     )
 }
 
@@ -535,7 +540,7 @@ fn decode_extended_parameter(
     let params =
         extrude_params(source).map_err(|error| RuntimeError::Parameter(format!("{error:?}")))?;
     match opcode {
-        181 => {
+        124 | 181 => {
             if params.count != 2 {
                 return Ok(None);
             }
@@ -552,16 +557,25 @@ fn decode_extended_parameter(
             };
             if range.len() >= 64 {
                 return Err(RuntimeError::Parameter(format!(
-                    "stream_create name length {} exceeds 63 bytes",
+                    "opcode {opcode} name length {} exceeds 63 bytes",
                     range.len()
                 )));
             }
             let mut name = [0u8; 64];
             name[..range.len()].copy_from_slice(&source[second + range.start..second + range.end]);
-            Ok(Some(ExtendedParameter::StreamCreate {
-                register,
-                name,
-                name_len: range.len() as u8,
+            let name_len = range.len() as u8;
+            Ok(Some(if opcode == 124 {
+                ExtendedParameter::ModelPlayAnim {
+                    register,
+                    name,
+                    name_len,
+                }
+            } else {
+                ExtendedParameter::StreamCreate {
+                    register,
+                    name,
+                    name_len,
+                }
             }))
         }
         36 | 187 => {
@@ -1131,6 +1145,15 @@ pub enum RuntimeEffect {
     /// game/mission/C_program.cpp:5170-5172, `G_LoadSaveClass::ObjectivesClear`
     /// GAME 0x60b690). No operands.
     MissionObjectivesClear,
+    /// Mission 6 race initialization (`RACING_MISSION6_INIT` 167): matches
+    /// `RacingMisse06(p[0], p[1], p[2], p[3])` (mafia-re
+    /// game/mission/C_program.cpp:5618-5624; GAME 0x549d00).
+    RacingMission6Init {
+        laps: u32,
+        opponents: u32,
+        circuit: u32,
+        car_id: u32,
+    },
     /// Intro subtitle staging (`INTRO_SUBTITLE_ADD` 239): matches
     /// `IntroSubtitlesAdd(p[0], p[1])` (mafia-re 113b5b6
     /// game/mission/C_program.cpp:6033-6039). Carries the raw integer pair;
@@ -1161,6 +1184,16 @@ pub enum RuntimeEffect {
     /// (mafia-re fe7e746 game/mission/C_program.cpp:5475-5485; GAME 0x5b5e90/0x5b6110).
     CreateStream {
         register: usize,
+        name: [u8; 64],
+        name_len: u8,
+    },
+    /// Model animation playback request (`MODEL_PLAYANIM` 124): matches
+    /// `anim_cache.Create(name); anim->SetOptions(I3DANIMOP_LOOP);
+    /// model->SetAnimation(anim, 0, 1.0f, I3DANIMOP_NONE);
+    /// act_mission->AddAnimModel(model, true)`
+    /// (mafia-re game/mission/C_program.cpp:5134-5152).
+    ModelPlayAnim {
+        frame_identity: u32,
         name: [u8; 64],
         name_len: u8,
     },
@@ -5495,6 +5528,48 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     },
                 )?;
             }
+            124 => {
+                // Original CMD_MODEL_PLAYANIM (mafia-re
+                // game/mission/C_program.cpp:5134-5152, dispatching
+                // C_program::Process GAME 0x46d3b0):
+                // if (reg >= 0 && reg < num_frame_regs && frame_regs[reg])
+                //   anim_cache.Create(name); SetAnimation; AddAnimModel;
+                let Some(&ExtendedParameter::ModelPlayAnim {
+                    register,
+                    name,
+                    name_len,
+                }) = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::extended_parameter)
+                else {
+                    return Err(RuntimeError::Domain(
+                        "current model_playanim parameter unavailable",
+                    ));
+                };
+                if register >= 0 && (*self.frame_count as i32) > register {
+                    let frame = self
+                        .frames
+                        .as_ref()
+                        .and_then(|bank| bank.get(register as usize))
+                        .and_then(|slot| match slot {
+                            RuntimeReferenceSlot::Reference(id) => Some(*id),
+                            _ => None,
+                        });
+                    if let Some(frame) = frame {
+                        self.effect(
+                            state,
+                            RuntimeEffect::ModelPlayAnim {
+                                frame_identity: frame.identity(),
+                                name,
+                                name_len,
+                            },
+                        )?;
+                    }
+                }
+            }
             181 => {
                 // STREAM_CREATE (mafia-re fe7e746
                 // game/mission/C_program.cpp:5475-5485):
@@ -5785,6 +5860,22 @@ impl<B: RuntimeBackend> Process<'_, B> {
             166 => {
                 // MISSION_OBJECTIVESCLEAR: ObjectivesClear(), no operands
                 self.effect(state, RuntimeEffect::MissionObjectivesClear)?;
+            }
+            167 => {
+                // Original CMD_RACING_MISSION6_INIT (mafia-re
+                // game/mission/C_program.cpp:5618-5624, dispatching
+                // C_program::Process GAME 0x46d3b0): calls
+                // `RacingMisse06(p[0], p[1], p[2], p[3])` and advances.
+                let [laps, opponents, circuit, car_id] = self.quad_payload(state)?;
+                self.effect(
+                    state,
+                    RuntimeEffect::RacingMission6Init {
+                        laps: laps as u32,
+                        opponents: opponents as u32,
+                        circuit: circuit as u32,
+                        car_id: car_id as u32,
+                    },
+                )?;
             }
             239 => {
                 // INTRO_SUBTITLE_ADD: IntroSubtitlesAdd(p[0], p[1])

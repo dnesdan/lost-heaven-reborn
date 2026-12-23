@@ -904,6 +904,14 @@ pub struct SceneTimeShift {
     pub v_speed: f32,
     pub frame_name: Vec<u8>,
 }
+/// `CT_WEATHER_PARAMS` (`0xaef0`) entry
+/// (mafia-re `game/mission/Mission.cpp:1608-1617`): `(WS_PARAM, value)` pair
+/// passed to `I3D_scene::SetWeatherSystemParam`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneWeatherParam {
+    pub param: i32,
+    pub value: u32,
+}
 /// State of one original scene2 invocation. The caller retains its real scene,
 /// driver and resources; an error leaves their executed effects in place.
 pub struct MissionSceneLoader {
@@ -913,6 +921,10 @@ pub struct MissionSceneLoader {
     pub anim_models: Vec<AnimatedSceneModel>,
     /// Parsed `CT_TSHIFTS` (`0xae02`) / `CT_TSHIFT` (`0xae03`) entries.
     pub time_shifts: Vec<SceneTimeShift>,
+    /// Parsed `CT_WEATHER_PARAMS` (`0xaef0`) `(param, value)` pairs.
+    pub weather_params: Vec<SceneWeatherParam>,
+    /// Parsed `CT_WEATHER_DUMMIES` (`0xaef1`) dummy frame names.
+    pub weather_dummies: Vec<Vec<u8>>,
     pub scene: SceneKey,
     /// Source-only actors/programs use this loader's live map and arena.
     pub content: crate::mission_content_loading::MissionContentOwner,
@@ -952,6 +964,8 @@ impl MissionSceneLoader {
             loaded_objects: Vec::new(),
             anim_models: Vec::new(),
             time_shifts: Vec::new(),
+            weather_params: Vec::new(),
+            weather_dummies: Vec::new(),
             content: crate::mission_content_loading::MissionContentOwner::default(),
             load_map: initialize_scene_load_map(arena, scene)?,
             camera: None,
@@ -981,6 +995,12 @@ impl MissionSceneLoader {
     }
     pub fn time_shifts(&self) -> &[SceneTimeShift] {
         &self.time_shifts
+    }
+    pub fn weather_params(&self) -> &[SceneWeatherParam] {
+        &self.weather_params
+    }
+    pub fn weather_dummies(&self) -> &[Vec<u8>] {
+        &self.weather_dummies
     }
     pub fn set_factory_name_allocator(
         &mut self,
@@ -1025,6 +1045,8 @@ impl MissionSceneLoader {
         }
         self.anim_models.clear();
         self.time_shifts.clear();
+        self.weather_params.clear();
+        self.weather_dummies.clear();
         Ok(())
     }
     /// Executes camera setup before reading the LS header, then consumes fields
@@ -1405,6 +1427,44 @@ impl MissionSceneLoader {
                         .advance_current_to(self.content.cursor)
                         .map_err(|e| (0x544b92, e))?;
                     result.map_err(|detail| (0x544b92, detail))?;
+                }
+                0xaef0 => {
+                    // Mission.cpp:1608-1617 (`CT_WEATHER_PARAMS` 0xaef0):
+                    // reads `(i32 param, u32 value)` pairs while chunk.Size() > 0.
+                    let end = chunk.offset + chunk.raw.len();
+                    while input.cursor() < end {
+                        let param = input.read_u32().map_err(|e| (0x544b92, e))? as i32;
+                        let value = input.read_u32().map_err(|e| (0x544b92, e))?;
+                        self.weather_params.push(SceneWeatherParam { param, value });
+                    }
+                }
+                0xaef1 => {
+                    // Mission.cpp:1618-1635 (`CT_WEATHER_DUMMIES` 0xaef1):
+                    // reads i32 count, then `count` length-prefixed dummy frame names.
+                    let count = input.read_u32().map_err(|e| (0x544b92, e))? as i32;
+                    if count < 0 {
+                        return Err((
+                            0x544b92,
+                            format!("CT_WEATHER_DUMMIES count {count} is negative"),
+                        ));
+                    }
+                    for _ in 0..count {
+                        let len = input.read_u32().map_err(|e| (0x544b92, e))? as i32;
+                        if len < 0 {
+                            return Err((
+                                0x544b92,
+                                format!("CT_WEATHER_DUMMIES name length {len} is negative"),
+                            ));
+                        }
+                        if len == 0 {
+                            continue;
+                        }
+                        let name = input
+                            .read(len as usize)
+                            .map_err(|e| (0x544b92, e))?
+                            .to_vec();
+                        self.weather_dummies.push(name);
+                    }
                 }
                 _ => {
                     return Err((
@@ -5531,6 +5591,65 @@ mod tests {
             );
             loader.release_pending_visual_replacement(arena).unwrap();
             assert!(loader.time_shifts().is_empty());
+        });
+    }
+    #[test]
+    fn weather_params_and_dummies_chunks_parse_and_clear_on_teardown() {
+        with_scene(|driver, arena, resources, screen, scene| {
+            let mut params_payload = Vec::new();
+            for (param, value) in [(0i32, 1u32), (10i32, 500u32)] {
+                params_payload.extend_from_slice(&param.to_le_bytes());
+                params_payload.extend_from_slice(&value.to_le_bytes());
+            }
+            let mut dummies_payload = Vec::new();
+            dummies_payload.extend_from_slice(&3i32.to_le_bytes());
+            let d1 = b"rain_box_01\0";
+            dummies_payload.extend_from_slice(&(d1.len() as i32).to_le_bytes());
+            dummies_payload.extend_from_slice(d1);
+            dummies_payload.extend_from_slice(&0i32.to_le_bytes());
+            let d2 = b"rain_box_02\0";
+            dummies_payload.extend_from_slice(&(d2.len() as i32).to_le_bytes());
+            dummies_payload.extend_from_slice(d2);
+
+            let bytes = chunk(
+                0x4c53,
+                &[
+                    chunk(0xaef0, &params_payload),
+                    chunk(0xaef1, &dummies_payload),
+                ]
+                .concat(),
+            );
+
+            let mut loader =
+                MissionSceneLoader::new(arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+            loader
+                .load_prefix(
+                    driver,
+                    arena,
+                    resources,
+                    screen,
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &bytes,
+                )
+                .unwrap();
+
+            assert_eq!(
+                loader.weather_params(),
+                &[
+                    SceneWeatherParam { param: 0, value: 1 },
+                    SceneWeatherParam {
+                        param: 10,
+                        value: 500,
+                    },
+                ]
+            );
+            assert_eq!(loader.weather_dummies(), &[d1.to_vec(), d2.to_vec()]);
+            loader.release_pending_visual_replacement(arena).unwrap();
+            assert!(loader.weather_params().is_empty());
+            assert!(loader.weather_dummies().is_empty());
         });
     }
     #[test]
