@@ -1534,6 +1534,52 @@ pub struct AudioSyncReport {
     pub siren_synced: bool,
 }
 
+/// Default master music volume multiplier (`0.0..=1.0`).
+const DEFAULT_MUSIC_VOLUME: f32 = 0.75;
+/// Default master SFX volume multiplier (`0.0..=1.0`).
+const DEFAULT_SFX_VOLUME: f32 = 0.85;
+/// Assumed stereo sample rate for procedural spatial ambient synthesis (44.1 kHz).
+const SPATIAL_AMBIENT_SAMPLE_RATE_HZ: f32 = 44_100.0;
+/// Spatial rolloff reference and maximum distances (meters) for nearby traffic cars.
+const SPATIAL_TRAFFIC_REF_M: f32 = 6.0;
+const SPATIAL_TRAFFIC_MAX_M: f32 = 48.0;
+/// Spatial rolloff reference and maximum distances (meters) for nearby streetcar/trams.
+const SPATIAL_TRAM_REF_M: f32 = 8.0;
+const SPATIAL_TRAM_MAX_M: f32 = 60.0;
+/// Spatial rolloff reference and maximum distances (meters) for an approaching pursuer.
+const SPATIAL_PURSUER_REF_M: f32 = 5.0;
+const SPATIAL_PURSUER_MAX_M: f32 = 45.0;
+
+/// Compute finite-guarded inverse-distance spatial attenuation gain in `0.0..=1.0`.
+///
+/// - Returns `0.0` when `distance_m >= max_distance_m`, when `distance_m < 0.0`,
+///   when any argument is non-finite, or when `ref_distance_m <= 0.0` or
+///   `max_distance_m <= 0.0`.
+/// - Returns `1.0` when `0.0 <= distance_m <= ref_distance_m` (and `< max_distance_m`).
+/// - Monotonically decays via inverse-distance rolloff to `0.0` at `max_distance_m`.
+pub fn spatial_distance_gain(distance_m: f32, ref_distance_m: f32, max_distance_m: f32) -> f32 {
+    if !distance_m.is_finite()
+        || !ref_distance_m.is_finite()
+        || !max_distance_m.is_finite()
+        || distance_m < 0.0
+        || ref_distance_m <= 0.0
+        || max_distance_m <= 0.0
+        || distance_m >= max_distance_m
+    {
+        return 0.0;
+    }
+    if distance_m <= ref_distance_m || max_distance_m <= ref_distance_m {
+        return 1.0;
+    }
+    let raw = ref_distance_m / distance_m;
+    let floor = ref_distance_m / max_distance_m;
+    let denom = 1.0 - floor;
+    if denom <= 1e-6 {
+        return 0.0;
+    }
+    ((raw - floor) / denom).clamp(0.0, 1.0)
+}
+
 /// Persistent gameplay audio state and leak-tracked `RuntimeAudio` slot
 /// bindings for engine loop, tire skid, horn, gear-shift, and rhythmic
 /// footstep playback.
@@ -1547,6 +1593,17 @@ pub struct GameplayAudioBridge {
     /// Whether [`sync_gameplay_audio`] may discover already-loaded matching
     /// sounds in `session.audio()` as read-only borrowed slots.
     pub auto_discover_session_sounds: bool,
+    /// Master volume multiplier for background `.ogg` soundtrack mixing (`0.0..=1.0`).
+    pub music_volume: f32,
+    /// Master volume multiplier for SFX, engine, horn, gunshot, siren, voiceover,
+    /// and 3D spatial ambient audio (`0.0..=1.0`).
+    pub sfx_volume: f32,
+    /// Distance in meters to the nearest nearby traffic vehicle, if any.
+    pub nearest_traffic_dist_m: Option<f32>,
+    /// Distance in meters to the nearest nearby streetcar/tram, if any.
+    pub nearest_tram_dist_m: Option<f32>,
+    /// Distance in meters to an approaching pursuer vehicle, if any.
+    pub pursuer_dist_m: Option<f32>,
     engine_gain: f32,
     engine_pitch: f32,
     skid_gain: f32,
@@ -1577,6 +1634,7 @@ pub struct GameplayAudioBridge {
     voice_pcm: Vec<f32>,
     voice_cursor: usize,
     voice_gain: f32,
+    spatial_sample_index: u64,
     owned_sounds: Vec<SoundId>,
 }
 
@@ -1584,6 +1642,11 @@ impl Default for GameplayAudioBridge {
     fn default() -> Self {
         Self {
             auto_discover_session_sounds: true,
+            music_volume: DEFAULT_MUSIC_VOLUME,
+            sfx_volume: DEFAULT_SFX_VOLUME,
+            nearest_traffic_dist_m: None,
+            nearest_tram_dist_m: None,
+            pursuer_dist_m: None,
             engine_gain: 0.0,
             engine_pitch: 0.72,
             skid_gain: 0.0,
@@ -1614,12 +1677,34 @@ impl Default for GameplayAudioBridge {
             voice_pcm: Vec::new(),
             voice_cursor: 0,
             voice_gain: 0.0,
+            spatial_sample_index: 0,
             owned_sounds: Vec::new(),
         }
     }
 }
 
 impl GameplayAudioBridge {
+    /// Set master music and SFX volume multipliers, finite-clamped to `0.0..=1.0`.
+    pub fn set_volume_levels(&mut self, music_volume: f32, sfx_volume: f32) {
+        self.music_volume = clamp01(music_volume);
+        self.sfx_volume = clamp01(sfx_volume);
+    }
+
+    /// Update 3D distances (in meters) to nearby traffic cars, streetcar/trams,
+    /// and approaching pursuers for distance-attenuated spatial ambient mixing.
+    /// Non-finite or negative distances are normalized to `None`.
+    pub fn set_spatial_distances(
+        &mut self,
+        nearest_traffic_dist_m: Option<f32>,
+        nearest_tram_dist_m: Option<f32>,
+        pursuer_dist_m: Option<f32>,
+    ) {
+        let sanitize = |d: Option<f32>| d.filter(|v| v.is_finite() && *v >= 0.0);
+        self.nearest_traffic_dist_m = sanitize(nearest_traffic_dist_m);
+        self.nearest_tram_dist_m = sanitize(nearest_tram_dist_m);
+        self.pursuer_dist_m = sanitize(pursuer_dist_m);
+    }
+
     /// Total footsteps triggered since creation or last release.
     pub fn footstep_count(&self) -> u64 {
         self.footstep_count
@@ -1795,27 +1880,52 @@ impl GameplayAudioBridge {
         self.voice_cursor + 1 < self.voice_pcm.len() && self.voice_gain > 0.0
     }
 
-    /// Additively mix looping background music and any active one-shot voice-over
-    /// underneath already-mixed stereo `f32` SFX/engine PCM, wrapping music
-    /// smoothly at the end of the track, ducking music to `0.45` while voice
-    /// plays, and auto-clearing the voice buffer when it finishes.
+    /// Additively mix looping background music, any active one-shot voice-over,
+    /// and 3D distance-attenuated spatial ambient rumble (nearby traffic,
+    /// streetcar/trams, and approaching pursuers) underneath already-mixed
+    /// stereo `f32` SFX/engine PCM.
+    ///
+    /// Wraps music smoothly at the end of the track, ducks music to `0.45`
+    /// while voice plays, applies `music_volume` to background music and
+    /// `sfx_volume` to voice-over and spatial ambient synthesis, and auto-clears
+    /// the voice buffer when it finishes.
     ///
     /// Returns the number of stereo frames mixed.
     pub fn mix_music_into(&mut self, stereo_out: &mut [f32]) -> usize {
         if stereo_out.len() < 2 {
             return 0;
         }
-        let music_active = self.music_pcm.len() >= 2 && self.music_gain > 0.0;
+        let music_vol = clamp01(self.music_volume);
+        let sfx_vol = clamp01(self.sfx_volume);
+
+        let music_gain = clamp01(self.music_gain) * music_vol;
+        let music_active = self.music_pcm.len() >= 2 && music_gain > 0.0;
+
         let voice_len = self.voice_pcm.len() & !1;
-        let mut voice_active = self.voice_cursor + 1 < voice_len && self.voice_gain > 0.0;
-        if !music_active && !voice_active {
+        let voice_gain = if self.voice_gain.is_finite() {
+            self.voice_gain.clamp(0.0, 2.0) * sfx_vol
+        } else {
+            0.0
+        };
+        let mut voice_active = self.voice_cursor + 1 < voice_len && voice_gain > 0.0;
+
+        let traffic_gain = self.nearest_traffic_dist_m.map_or(0.0, |d| {
+            spatial_distance_gain(d, SPATIAL_TRAFFIC_REF_M, SPATIAL_TRAFFIC_MAX_M)
+        }) * sfx_vol;
+        let tram_gain = self.nearest_tram_dist_m.map_or(0.0, |d| {
+            spatial_distance_gain(d, SPATIAL_TRAM_REF_M, SPATIAL_TRAM_MAX_M)
+        }) * sfx_vol;
+        let pursuer_gain = self.pursuer_dist_m.map_or(0.0, |d| {
+            spatial_distance_gain(d, SPATIAL_PURSUER_REF_M, SPATIAL_PURSUER_MAX_M)
+        }) * sfx_vol;
+        let spatial_active = traffic_gain > 1e-4 || tram_gain > 1e-4 || pursuer_gain > 1e-4;
+
+        if !music_active && !voice_active && !spatial_active {
             return 0;
         }
 
         const VOICE_MUSIC_DUCK: f32 = 0.45;
         let music_len = self.music_pcm.len() & !1;
-        let music_gain = self.music_gain;
-        let voice_gain = self.voice_gain;
         let mut mixed_frames = 0usize;
 
         for frame in stereo_out.as_chunks_mut::<2>().0 {
@@ -1845,11 +1955,65 @@ impl GameplayAudioBridge {
                 }
             }
 
+            if spatial_active {
+                let t = (self.spatial_sample_index as f32) / SPATIAL_AMBIENT_SAMPLE_RATE_HZ;
+                self.spatial_sample_index = self.spatial_sample_index.wrapping_add(1);
+
+                // Subtle low-frequency traffic engine/tire rumble (58 Hz + 116 Hz).
+                if traffic_gain > 1e-4 {
+                    let throb = 0.80 + 0.20 * (TAU * 4.5 * t).sin();
+                    let sig_l = (0.65 * (TAU * 58.0 * t).sin() + 0.35 * (TAU * 116.0 * t).sin())
+                        * throb
+                        * 0.10
+                        * traffic_gain;
+                    let sig_r = (0.65 * (TAU * 58.0 * t + 0.25).sin()
+                        + 0.35 * (TAU * 116.0 * t + 0.50).sin())
+                        * throb
+                        * 0.10
+                        * traffic_gain;
+                    mix_l += sig_l;
+                    mix_r += sig_r;
+                }
+
+                // Metallic rhythmic streetcar/tram rail rumble (46 Hz base + 2.4 Hz rail-joint clack).
+                if tram_gain > 1e-4 {
+                    let rail_base = (TAU * 46.0 * t).sin() * 0.55;
+                    let clack_pulse = (0.5 + 0.5 * (TAU * 2.4 * t).sin()).powi(4);
+                    let metallic_l = (0.60 * (TAU * 185.0 * t).sin()
+                        + 0.40 * (TAU * 310.0 * t).sin())
+                        * (0.25 + 0.75 * clack_pulse);
+                    let metallic_r = (0.60 * (TAU * 185.0 * t + 0.35).sin()
+                        + 0.40 * (TAU * 310.0 * t + 0.60).sin())
+                        * (0.25 + 0.75 * clack_pulse);
+                    mix_l += (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain;
+                    mix_r += (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain;
+                }
+
+                // Tense approaching pursuer engine growl (92 Hz + 184 Hz + 276 Hz with 9 Hz throb).
+                if pursuer_gain > 1e-4 {
+                    let growl_mod = 0.72 + 0.28 * (TAU * 9.0 * t).sin();
+                    let growl_l = (0.55 * (TAU * 92.0 * t).sin()
+                        + 0.30 * (TAU * 184.0 * t).sin()
+                        + 0.15 * (TAU * 276.0 * t).sin())
+                        * growl_mod
+                        * 0.13
+                        * pursuer_gain;
+                    let growl_r = (0.55 * (TAU * 92.0 * t + 0.20).sin()
+                        + 0.30 * (TAU * 184.0 * t + 0.40).sin()
+                        + 0.15 * (TAU * 276.0 * t + 0.60).sin())
+                        * growl_mod
+                        * 0.13
+                        * pursuer_gain;
+                    mix_l += growl_l;
+                    mix_r += growl_r;
+                }
+            }
+
             frame[0] = (frame[0] + mix_l).clamp(-1.0, 1.0);
             frame[1] = (frame[1] + mix_r).clamp(-1.0, 1.0);
             mixed_frames += 1;
 
-            if !music_active && !voice_active {
+            if !music_active && !voice_active && !spatial_active {
                 break;
             }
         }
@@ -2073,7 +2237,7 @@ impl GameplayAudioBridge {
         } else {
             0.0
         };
-        let master = clamp01(input.master_volume);
+        let master = clamp01(input.master_volume) * clamp01(self.sfx_volume);
         let rpm_norm = clamp01(input.car_rpm_norm);
         let load = clamp01(input.engine_load);
         let clutch = clamp01(input.clutch_engagement);
@@ -3413,6 +3577,7 @@ mod tests {
     #[test]
     fn music_mixing_applies_gain_wraps_around_and_clears() {
         let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
         assert!(!bridge.has_music());
 
         // 2 stereo frames: (0.4, -0.4), (0.8, -0.2), plus an extra trailing odd sample
@@ -3442,6 +3607,7 @@ mod tests {
     #[test]
     fn voice_oneshot_ducks_music_auto_finishes_and_clears() {
         let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
         assert!(!bridge.has_voice());
 
         // Steady looping music (0.4, -0.4) at gain 1.0.
@@ -3560,5 +3726,159 @@ mod tests {
             MissionOwnedCounts::default()
         );
         session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn spatial_distance_gain_monotonicity_clamping_and_nan_inf_safety() {
+        // Non-finite, negative, and invalid reference/max bounds safely return 0.0.
+        assert_eq!(spatial_distance_gain(f32::NAN, 6.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(f32::INFINITY, 6.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(f32::NEG_INFINITY, 6.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(-0.01, 6.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(10.0, f32::NAN, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(10.0, 6.0, f32::INFINITY), 0.0);
+        assert_eq!(spatial_distance_gain(10.0, 0.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(10.0, 6.0, 0.0), 0.0);
+
+        // Inside ref_distance clamps to 1.0; at or beyond max_distance returns 0.0.
+        assert_eq!(spatial_distance_gain(0.0, 6.0, 48.0), 1.0);
+        assert_eq!(spatial_distance_gain(3.0, 6.0, 48.0), 1.0);
+        assert_eq!(spatial_distance_gain(6.0, 6.0, 48.0), 1.0);
+        assert_eq!(spatial_distance_gain(48.0, 6.0, 48.0), 0.0);
+        assert_eq!(spatial_distance_gain(120.0, 6.0, 48.0), 0.0);
+
+        // Strictly monotonic inverse-distance decay between ref_distance and max_distance.
+        let distances = [6.0_f32, 9.0, 14.0, 22.0, 34.0, 47.5, 48.0];
+        let gains: Vec<f32> = distances
+            .iter()
+            .map(|&d| spatial_distance_gain(d, 6.0, 48.0))
+            .collect();
+        for &g in &gains {
+            assert!(g.is_finite() && (0.0..=1.0).contains(&g));
+        }
+        for pair in gains.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "expected strict monotonic decay, got {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn master_volume_levels_silence_at_zero_and_produce_audio_at_unity() {
+        let mut bridge = GameplayAudioBridge::default();
+        assert!((bridge.music_volume - 0.75).abs() < 1e-6);
+        assert!((bridge.sfx_volume - 0.85).abs() < 1e-6);
+
+        // Verify clamping and non-finite guarding.
+        bridge.set_volume_levels(2.5, -1.0);
+        assert_eq!(bridge.music_volume, 1.0);
+        assert_eq!(bridge.sfx_volume, 0.0);
+        bridge.set_volume_levels(f32::NAN, f32::INFINITY);
+        assert_eq!(bridge.music_volume, 0.0);
+        assert_eq!(bridge.sfx_volume, 0.0);
+
+        // Load music, voiceover, and nearby spatial sources.
+        bridge.set_music_pcm(vec![0.5, -0.5, 0.4, -0.4], 0.8);
+        bridge.play_voice_pcm([0.3, -0.3].repeat(128), 0.9);
+        bridge.set_spatial_distances(Some(8.0), Some(10.0), Some(7.0));
+        bridge.trigger_gunshot();
+        bridge.set_siren(true);
+
+        // Muting both channels silences mixed output and SFX cue gains cleanly.
+        bridge.set_volume_levels(0.0, 0.0);
+        let muted_cues = bridge.evaluate_cues(&AudioCueInput {
+            dt_s: 0.05,
+            in_car: true,
+            engine_running: true,
+            car_rpm_norm: 0.7,
+            engine_load: 0.8,
+            horn_pressed: true,
+            ..AudioCueInput::default()
+        });
+        assert_eq!(muted_cues.engine_gain, 0.0);
+        assert_eq!(muted_cues.horn_gain, 0.0);
+        assert_eq!(muted_cues.gunshot_gain, 0.0);
+        assert_eq!(muted_cues.siren_gain, 0.0);
+
+        let mut silent_buf = vec![0.0_f32; 512];
+        assert_eq!(bridge.mix_music_into(&mut silent_buf), 0);
+        let silent_energy: f32 = silent_buf.iter().map(|s| s * s).sum();
+        assert_eq!(silent_energy, 0.0);
+
+        // Restoring unity volume levels produces non-zero mixed audio and SFX gains.
+        bridge.set_volume_levels(1.0, 1.0);
+        bridge.trigger_gunshot();
+        let loud_cues = bridge.evaluate_cues(&AudioCueInput {
+            dt_s: 0.05,
+            in_car: true,
+            engine_running: true,
+            car_rpm_norm: 0.7,
+            engine_load: 0.8,
+            horn_pressed: true,
+            ..AudioCueInput::default()
+        });
+        assert!(loud_cues.engine_gain > 0.1);
+        assert!(loud_cues.horn_gain > 0.5);
+        assert!(loud_cues.gunshot_gain > 0.5);
+        assert!(loud_cues.siren_gain > 0.5);
+
+        let mut loud_buf = vec![0.0_f32; 512];
+        assert!(bridge.mix_music_into(&mut loud_buf) > 0);
+        let loud_energy: f32 = loud_buf.iter().map(|s| s * s).sum();
+        assert!(
+            loud_energy > 1.0,
+            "expected substantial audio energy at unity volume, got {loud_energy}"
+        );
+    }
+
+    #[test]
+    fn spatial_ambient_energy_is_higher_when_traffic_and_tram_are_nearby() {
+        let rms_energy = |traffic: Option<f32>, tram: Option<f32>, pursuer: Option<f32>| -> f32 {
+            let mut bridge = GameplayAudioBridge::default();
+            bridge.set_volume_levels(0.0, 1.0);
+            bridge.set_spatial_distances(traffic, tram, pursuer);
+            let mut pcm = vec![0.0_f32; 4096];
+            bridge.mix_music_into(&mut pcm);
+            pcm.iter().map(|s| s * s).sum::<f32>()
+        };
+
+        // Traffic: near (6m) > far (36m) > absent (None) == 0.
+        let traffic_near = rms_energy(Some(6.0), None, None);
+        let traffic_far = rms_energy(Some(36.0), None, None);
+        let traffic_absent = rms_energy(None, None, None);
+        assert_eq!(traffic_absent, 0.0);
+        assert!(
+            traffic_far > 0.0,
+            "expected audible far traffic rumble, got {traffic_far}"
+        );
+        assert!(
+            traffic_near > traffic_far * 4.0,
+            "near traffic energy ({traffic_near}) should exceed far ({traffic_far})"
+        );
+
+        // Tram: near (8m) > far (45m) > out-of-range (80m) == 0.
+        let tram_near = rms_energy(None, Some(8.0), None);
+        let tram_far = rms_energy(None, Some(45.0), None);
+        let tram_out = rms_energy(None, Some(80.0), None);
+        assert_eq!(tram_out, 0.0);
+        assert!(
+            tram_far > 0.0,
+            "expected audible far tram rumble, got {tram_far}"
+        );
+        assert!(
+            tram_near > tram_far * 4.0,
+            "near tram energy ({tram_near}) should exceed far ({tram_far})"
+        );
+
+        // Pursuer: near (5m) > far (32m) > absent == 0.
+        let pursuer_near = rms_energy(None, None, Some(5.0));
+        let pursuer_far = rms_energy(None, None, Some(32.0));
+        assert!(
+            pursuer_far > 0.0 && pursuer_near > pursuer_far * 4.0,
+            "near pursuer energy ({pursuer_near}) should exceed far ({pursuer_far})"
+        );
     }
 }

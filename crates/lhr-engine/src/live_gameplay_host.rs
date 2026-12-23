@@ -24,6 +24,7 @@ use lhr_engine::{
     game_init_order::{InitStep, PresentedFrame},
     game_loadsave_controls::profile_bindings_after_load_save_init,
     game_loadsave_lifecycle::{FreerideState, ProfileFileIntake},
+    game_options::GameOptions,
     host_message_pump::HostMessagePumpMode,
     host_scene_adapters::InspectionScreen,
     indicators::IndicatorsState,
@@ -1725,6 +1726,9 @@ fn build_live_hud_telemetry(
     );
     hud.is_night_mission = is_night_mission(mission_label);
     hud.speed_limiter_on = tick_state.speed_limiter_enabled;
+    hud.rain_intensity = tick_state.weather_particles.rain_intensity;
+    hud.exhaust_smoke_alpha = tick_state.weather_particles.exhaust_smoke_alpha;
+    hud.particle_tick = tick_state.weather_particles.tick_counter;
     apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
     hud
 }
@@ -2153,6 +2157,112 @@ pub enum PauseMenuAction {
 }
 
 const PAUSE_MENU_ITEM_COUNT: usize = 5;
+const OPTIONS_MENU_ITEM_COUNT: usize = 6;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct OptionsMenuKeyResult {
+    consumed: bool,
+    changed_or_closed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_options_menu_key(
+    options_menu_open: &mut bool,
+    options_selected_index: &mut usize,
+    options: &mut GameOptions,
+    input: &mut InteractiveInputTracker,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> OptionsMenuKeyResult {
+    if state == ElementState::Released {
+        if *options_menu_open {
+            let _ = input.on_key(code, state, repeat, is_synthetic);
+            return OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            };
+        }
+        return OptionsMenuKeyResult::default();
+    }
+    if is_synthetic {
+        return OptionsMenuKeyResult {
+            consumed: *options_menu_open,
+            changed_or_closed: false,
+        };
+    }
+    if code == KeyCode::KeyO && !repeat {
+        if *options_menu_open {
+            *options_menu_open = false;
+            return OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            };
+        }
+        *options_menu_open = true;
+        *options_selected_index = 0;
+        input.on_focus_lost();
+        return OptionsMenuKeyResult {
+            consumed: true,
+            changed_or_closed: false,
+        };
+    }
+    if !*options_menu_open {
+        return OptionsMenuKeyResult::default();
+    }
+    match code {
+        KeyCode::Escape if !repeat => {
+            *options_menu_open = false;
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        }
+        KeyCode::ArrowUp => {
+            *options_selected_index =
+                (*options_selected_index + OPTIONS_MENU_ITEM_COUNT - 1) % OPTIONS_MENU_ITEM_COUNT;
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            }
+        }
+        KeyCode::ArrowDown => {
+            *options_selected_index = (*options_selected_index + 1) % OPTIONS_MENU_ITEM_COUNT;
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            }
+        }
+        KeyCode::ArrowLeft => {
+            let _ = options.adjust_item(*options_selected_index, -1);
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        }
+        KeyCode::ArrowRight => {
+            let _ = options.adjust_item(*options_selected_index, 1);
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
+            if options.adjust_item(*options_selected_index, 0) {
+                *options_menu_open = false;
+            }
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        }
+        _ => OptionsMenuKeyResult {
+            consumed: true,
+            changed_or_closed: false,
+        },
+    }
+}
 
 fn handle_full_map_key(
     full_map_open: &mut bool,
@@ -2340,6 +2450,9 @@ pub struct LiveGameplaySessionController {
     pause_menu_open: bool,
     pause_selected: usize,
     pending_pause_action: Option<PauseMenuAction>,
+    options: GameOptions,
+    options_menu_open: bool,
+    options_selected_index: usize,
     full_map_open: bool,
     use_scene_camera: bool,
     boot_scene_camera: Option<SceneCameraPose>,
@@ -2439,8 +2552,21 @@ impl LiveGameplaySessionController {
     fn finish_boot(
         config: InteractiveGameplayConfig,
         surface_config: wgpu::SurfaceConfiguration,
-        bundle: LiveSessionBootBundle,
+        mut bundle: LiveSessionBootBundle,
     ) -> Self {
+        let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
+        bundle
+            .host_audio_bridge
+            .set_volume_levels(options.music_volume, options.sfx_volume);
+        {
+            let tick_state = bundle.session.gameplay_tick_state_mut();
+            tick_state
+                .audio_bridge
+                .set_volume_levels(options.music_volume, options.sfx_volume);
+            tick_state.speed_limiter_enabled = options.speed_limiter_default;
+            tick_state.rain_effects_enabled = options.rain_effects_enabled;
+        }
+
         let mut audio_output = None;
         let audio_device_label =
             match DeviceAudioOutput::open_default(INTERACTIVE_AUDIO_SAMPLE_RATE) {
@@ -2499,6 +2625,9 @@ impl LiveGameplaySessionController {
             pause_menu_open: false,
             pause_selected: 0,
             pending_pause_action: None,
+            options,
+            options_menu_open: false,
+            options_selected_index: 0,
             full_map_open: false,
             use_scene_camera,
             boot_scene_camera,
@@ -2631,7 +2760,29 @@ impl LiveGameplaySessionController {
         }
     }
 
-    /// Forward one keyboard event to the live gameplay map/pause menu or input tracker.
+    fn apply_and_save_options(&mut self) {
+        self.host_audio_bridge
+            .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+        {
+            let tick_state = self.session.gameplay_tick_state_mut();
+            tick_state
+                .audio_bridge
+                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
+            tick_state.rain_effects_enabled = self.options.rain_effects_enabled;
+        }
+        let _ = self.options.save_to_dir(&save_profile::default_save_dir());
+    }
+
+    fn build_options_menu_overlay(&self) -> PauseMenuOverlay {
+        PauseMenuOverlay {
+            title: "NASTAVENÍ".into(),
+            items: self.options.menu_items(),
+            selected_index: self.options_selected_index,
+            footer_hint: "SIPKY: VYBER/ZMENA | ENTER: PREPNUT | ESC: ZPET".into(),
+        }
+    }
+
+    /// Forward one keyboard event to the live gameplay options/map/pause menu or input tracker.
     pub fn handle_key(
         &mut self,
         code: KeyCode,
@@ -2639,6 +2790,27 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
+        let was_options_open = self.options_menu_open;
+        let options_result = handle_options_menu_key(
+            &mut self.options_menu_open,
+            &mut self.options_selected_index,
+            &mut self.options,
+            &mut self.input,
+            code,
+            state,
+            repeat,
+            is_synthetic,
+        );
+        if options_result.consumed {
+            if options_result.changed_or_closed {
+                self.apply_and_save_options();
+            }
+            if was_options_open && !self.options_menu_open && !self.pause_menu_open {
+                self.last_redraw = Some(Instant::now());
+                self.accumulated_ms = 0;
+            }
+            return GameplayKeyOutcome::Continue;
+        }
         if handle_full_map_key(
             &mut self.full_map_open,
             self.pause_menu_open,
@@ -2688,9 +2860,9 @@ impl LiveGameplaySessionController {
     }
 
     /// Forward one mouse button event to the live gameplay input tracker when
-    /// neither the pause menu nor the full-screen city map is open.
+    /// neither the pause menu, options submenu, nor the full-screen city map is open.
     pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        if self.pause_menu_open || self.full_map_open {
+        if self.pause_menu_open || self.options_menu_open || self.full_map_open {
             return;
         }
         self.input.on_mouse_button(button, state);
@@ -2732,8 +2904,8 @@ impl LiveGameplaySessionController {
         let viewport = [self.surface_config.width, self.surface_config.height];
 
         let now = Instant::now();
-        if self.pause_menu_open {
-            // Freeze gameplay simulation while the in-game pause menu is open so
+        if self.pause_menu_open || self.options_menu_open {
+            // Freeze gameplay simulation while the in-game pause/options menu is open so
             // resuming never triggers a wall-clock catch-up burst.
             self.last_redraw = Some(now);
             self.accumulated_ms = 0;
@@ -2836,6 +3008,19 @@ impl LiveGameplaySessionController {
                         camera_target: report.camera_target,
                         ..AudioCueInput::default()
                     };
+                    let (nearest_traffic_dist, nearest_tram_dist, pursuer_dist) = {
+                        let ab = &self.session.gameplay_tick_state().audio_bridge;
+                        (
+                            ab.nearest_traffic_dist_m,
+                            ab.nearest_tram_dist_m,
+                            ab.pursuer_dist_m,
+                        )
+                    };
+                    self.host_audio_bridge.set_spatial_distances(
+                        nearest_traffic_dist,
+                        nearest_tram_dist,
+                        pursuer_dist,
+                    );
                     let _ = sync_gameplay_audio(
                         &mut self.session,
                         &mut self.host_audio_bridge,
@@ -2907,14 +3092,20 @@ impl LiveGameplaySessionController {
             let pause_menu = self
                 .pause_menu_open
                 .then(|| PauseMenuOverlay::czech_default(self.pause_selected));
-            let telemetry = build_cutscene_hud_telemetry(&self.cutscene, pause_menu);
+            let mut telemetry = build_cutscene_hud_telemetry(&self.cutscene, pause_menu);
+            if self.options_menu_open {
+                telemetry.options_menu = Some(self.build_options_menu_overlay());
+            }
             self.gpu_sync.sync_hud_overlay(
                 &mut self.renderer,
                 viewport,
                 &telemetry,
                 self.hud_assets.as_ref(),
             )?;
-        } else if is_menu_or_cutscene_mission(&self.config.mission) && !self.pause_menu_open {
+        } else if is_menu_or_cutscene_mission(&self.config.mission)
+            && !self.pause_menu_open
+            && !self.options_menu_open
+        {
             self.gpu_sync
                 .sync_empty_hud_overlay(&mut self.renderer, viewport)?;
         } else {
@@ -2925,9 +3116,14 @@ impl LiveGameplaySessionController {
                 &self.mission_label,
                 CAMERA_MODE_LABELS[0],
             );
-            telemetry.full_map_open = self.full_map_open && !self.pause_menu_open;
+            telemetry.speedometer_mph = self.options.speedometer_mph;
+            telemetry.full_map_open =
+                self.full_map_open && !self.pause_menu_open && !self.options_menu_open;
             if self.pause_menu_open {
                 telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+            }
+            if self.options_menu_open {
+                telemetry.options_menu = Some(self.build_options_menu_overlay());
             }
             self.gpu_sync.sync_hud_overlay(
                 &mut self.renderer,
@@ -4709,5 +4905,262 @@ mod tests {
         assert_eq!(state.combat.active_toast(), Some("Hra načtena (Slot 1)"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn options_menu_key_state_machine_toggles_navigates_adjusts_and_closes() {
+        let mut open = false;
+        let mut selected = 3usize;
+        let mut options = GameOptions::default();
+        let mut input = InteractiveInputTracker::default();
+
+        // Hold W before opening options to verify opening clears held gameplay keys.
+        assert!(!input.on_key(KeyCode::KeyW, ElementState::Pressed, false, false));
+        assert_eq!(input.take_tick_input().forward, 1.0);
+
+        // Repeat and synthetic KeyO presses do not open the menu.
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::KeyO,
+                ElementState::Pressed,
+                true,
+                false,
+            ),
+            OptionsMenuKeyResult::default()
+        );
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::KeyO,
+                ElementState::Pressed,
+                false,
+                true,
+            ),
+            OptionsMenuKeyResult::default()
+        );
+        assert!(!open);
+
+        // Pressing KeyO opens the options submenu at index 0 and clears movement input.
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::KeyO,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            }
+        );
+        assert!(open);
+        assert_eq!(selected, 0);
+        assert_eq!(input.take_tick_input().forward, 0.0);
+
+        // ArrowRight increments music_volume (row 0); ArrowLeft decrements it back.
+        let initial_music = options.music_volume;
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::ArrowRight,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!(options.music_volume > initial_music);
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::ArrowLeft,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!((options.music_volume - initial_music).abs() < 1e-6);
+
+        // ArrowUp wraps 0 -> 5 ("Zpět"); ArrowDown wraps 5 -> 0 -> 1 -> 2 (speedometer_mph).
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::ArrowUp,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: false,
+            }
+        );
+        assert_eq!(selected, 5);
+        for expected in [0, 1, 2] {
+            let res = handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::ArrowDown,
+                ElementState::Pressed,
+                false,
+                false,
+            );
+            assert!(res.consumed && !res.changed_or_closed);
+            assert_eq!(selected, expected);
+        }
+
+        // Enter on row 2 toggles speedometer_mph without closing the menu.
+        assert!(!options.speedometer_mph);
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::Enter,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!(options.speedometer_mph);
+        assert!(open);
+
+        // Navigate to row 5 ("Zpět") and press Enter to close.
+        for expected in [3, 4, 5] {
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::ArrowDown,
+                ElementState::Pressed,
+                false,
+                false,
+            );
+            assert_eq!(selected, expected);
+        }
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::Enter,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!(!open);
+
+        // Re-open with KeyO and close with Escape.
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::KeyO,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::Escape,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!(!open);
+
+        // Re-open with KeyO and toggle closed with KeyO.
+        handle_options_menu_key(
+            &mut open,
+            &mut selected,
+            &mut options,
+            &mut input,
+            KeyCode::KeyO,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        assert_eq!(
+            handle_options_menu_key(
+                &mut open,
+                &mut selected,
+                &mut options,
+                &mut input,
+                KeyCode::KeyO,
+                ElementState::Pressed,
+                false,
+                false,
+            ),
+            OptionsMenuKeyResult {
+                consumed: true,
+                changed_or_closed: true,
+            }
+        );
+        assert!(!open);
+
+        // Verify overlay construction shape matches Czech Options specification.
+        let overlay = PauseMenuOverlay {
+            title: "NASTAVENÍ".into(),
+            items: options.menu_items(),
+            selected_index: selected,
+            footer_hint: "SIPKY: VYBER/ZMENA | ENTER: PREPNUT | ESC: ZPET".into(),
+        };
+        assert_eq!(overlay.title, "NASTAVENÍ");
+        assert_eq!(overlay.items.len(), OPTIONS_MENU_ITEM_COUNT);
+        assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
+        assert_eq!(overlay.items[5], "Zpět");
     }
 }

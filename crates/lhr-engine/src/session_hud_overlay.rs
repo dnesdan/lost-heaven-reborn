@@ -272,6 +272,8 @@ pub struct LiveHudTelemetry {
     pub objective_distance_m: Option<f32>,
     /// Optional 1930s Mafia pause menu modal overlay.
     pub pause_menu: Option<PauseMenuOverlay>,
+    /// Optional 1930s Mafia options submenu modal overlay (takes priority over `pause_menu`).
+    pub options_menu: Option<PauseMenuOverlay>,
     /// Optional 1930s Mafia scene selector modal overlay.
     pub scene_selector: Option<SceneSelectorOverlay>,
     /// `true` when Mafia 1's full-screen Lost Heaven city map overlay (`M` / `Tab`) is open.
@@ -295,6 +297,12 @@ pub struct LiveHudTelemetry {
     /// `true` during in-engine cutscenes to render 1930s widescreen cinema black
     /// letterbox bars while suppressing combat/driving HUD widgets.
     pub cutscene_letterbox: bool,
+    /// Atmospheric rain streak intensity (`0.0..=1.0`, rendered when `> 0.01`).
+    pub rain_intensity: f32,
+    /// Vehicle exhaust smoke wisp alpha (`0.0..=1.0`, rendered when `in_car && > 0.01`).
+    pub exhaust_smoke_alpha: f32,
+    /// Animation tick counter for atmospheric rain and vehicle exhaust particles.
+    pub particle_tick: u64,
 }
 
 impl Default for LiveHudTelemetry {
@@ -327,6 +335,7 @@ impl Default for LiveHudTelemetry {
             mission_banner: None,
             objective_distance_m: None,
             pause_menu: None,
+            options_menu: None,
             scene_selector: None,
             full_map_open: false,
             car_health: 100.0,
@@ -338,6 +347,9 @@ impl Default for LiveHudTelemetry {
             game_over: false,
             status_toast: None,
             cutscene_letterbox: false,
+            rain_intensity: 0.0,
+            exhaust_smoke_alpha: 0.0,
+            particle_tick: 0,
         }
     }
 }
@@ -618,6 +630,7 @@ pub fn telemetry_from_session_with_text(
         mission_banner: None,
         objective_distance_m,
         pause_menu: None,
+        options_menu: None,
         scene_selector: None,
         full_map_open: false,
         car_health: combat.car_health,
@@ -629,6 +642,9 @@ pub fn telemetry_from_session_with_text(
         game_over: combat.game_over,
         status_toast,
         cutscene_letterbox: false,
+        rain_intensity: 0.0,
+        exhaust_smoke_alpha: 0.0,
+        particle_tick: 0,
     }
 }
 
@@ -1314,7 +1330,7 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
-    // 10. Centered 1930s modal overlay (scene selector or pause menu).
+    // 10. Centered 1930s modal overlay (scene selector, options submenu, or pause menu).
     let active_modal = telemetry
         .scene_selector
         .as_ref()
@@ -1327,6 +1343,18 @@ pub fn build_hud_overlay_vertices(
                 s.selected_index,
                 &s.footer_hint,
             )
+        })
+        .or_else(|| {
+            telemetry.options_menu.as_ref().map(|o| {
+                modal_menu_geometry(
+                    viewport[0],
+                    viewport[1],
+                    &o.title,
+                    &o.items,
+                    o.selected_index,
+                    &o.footer_hint,
+                )
+            })
         })
         .or_else(|| {
             telemetry.pause_menu.as_ref().map(|p| {
@@ -1510,12 +1538,16 @@ pub fn composite_hud_rgba8_with_assets(
         draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
         if let Some(ref selector) = telemetry.scene_selector {
             draw_scene_selector_overlay(&mut canvas, selector, assets);
+        } else if let Some(ref options) = telemetry.options_menu {
+            draw_pause_menu_overlay(&mut canvas, options, assets);
         } else if let Some(ref pause) = telemetry.pause_menu {
             draw_pause_menu_overlay(&mut canvas, pause, assets);
         }
         return;
     }
 
+    draw_rain_streaks(&mut canvas, telemetry);
+    draw_exhaust_smoke(&mut canvas, telemetry);
     draw_muzzle_flash(&mut canvas, telemetry);
     draw_damage_flash(&mut canvas, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
@@ -1537,6 +1569,8 @@ pub fn composite_hud_rgba8_with_assets(
     draw_objective_card(&mut canvas, &layout, telemetry, assets);
     if let Some(ref selector) = telemetry.scene_selector {
         draw_scene_selector_overlay(&mut canvas, selector, assets);
+    } else if let Some(ref options) = telemetry.options_menu {
+        draw_pause_menu_overlay(&mut canvas, options, assets);
     } else if let Some(ref pause) = telemetry.pause_menu {
         draw_pause_menu_overlay(&mut canvas, pause, assets);
     } else if telemetry.full_map_open {
@@ -4903,6 +4937,117 @@ fn draw_status_toast(
     }
 }
 
+/// Deterministic 1930s atmospheric diagonal silver-blue rain streaks across the
+/// viewport, smoothly animated by `particle_tick` with zero heap allocations.
+fn draw_rain_streaks(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    let intensity = sanitize_finite(telemetry.rain_intensity).clamp(0.0, 1.0);
+    if intensity <= 0.01 || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let streak_count = ((intensity * 140.0).round() as usize).clamp(4, 140);
+    let tick_phase = (telemetry.particle_tick % 100_000) as f32;
+    let thickness_scale = (w / 1280.0).min(h / 720.0).clamp(0.35, 1.25);
+
+    for i in 0..streak_count {
+        let mut hash = (i as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        hash ^= hash >> 30;
+        hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash ^= hash >> 27;
+
+        let u0 = ((hash & 0xFFFF) as f32) / 65535.0;
+        let v0 = (((hash >> 16) & 0xFFFF) as f32) / 65535.0;
+        let depth = (((hash >> 32) & 0xFFFF) as f32) / 65535.0;
+
+        let speed_y = 0.018 + depth * 0.024;
+        let wind_x = -0.0045 - depth * 0.0055;
+        let x_frac = (u0 + tick_phase * wind_x).rem_euclid(1.0);
+        let y_frac = (v0 + tick_phase * speed_y).rem_euclid(1.0);
+
+        let x0 = x_frac * w;
+        let y0 = y_frac * h;
+        let len = (h * (0.028 + depth * 0.032)).clamp(1.0, 52.0);
+        let slant = 0.22 + depth * 0.08;
+        let x1 = x0 - len * slant;
+        let y1 = y0 + len;
+
+        let alpha = ((46.0 + depth * 72.0) * (0.45 + 0.55 * intensity))
+            .round()
+            .clamp(1.0, 165.0) as u8;
+        let col = [
+            lerp_u8(168, 206, depth),
+            lerp_u8(192, 224, depth),
+            lerp_u8(220, 248, depth),
+            alpha,
+        ];
+        let r0 = (0.35 + depth * 0.30) * thickness_scale;
+        let r1 = (0.55 + depth * 0.45) * thickness_scale;
+        canvas.draw_tapered_segment_aa([x0, y0], [x1, y1], r0, r1, col, None);
+    }
+}
+
+/// Soft translucent warm-grey exhaust smoke puffs rising gently near lower-center
+/// behind the player's car tailpipe (`x ~ 0.48..0.52 * w`, `y ~ 0.72..0.82 * h`).
+fn draw_exhaust_smoke(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    if !telemetry.in_car || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let alpha_in = sanitize_finite(telemetry.exhaust_smoke_alpha).clamp(0.0, 1.0);
+    if alpha_in <= 0.01 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let tick = (telemetry.particle_tick % 100_000) as f32;
+    let min_dim = w.min(h);
+
+    for i in 0..4usize {
+        let phase = (tick * 0.022 + (i as f32) * 0.25).fract();
+        let env = (phase * 4.0).min(1.0) * (1.0 - phase).powf(0.85);
+        let puff_alpha = alpha_in * env * 0.38;
+        if puff_alpha <= 0.004 {
+            continue;
+        }
+
+        let sway = (phase * TAU + (i as f32) * 1.7).sin() * 0.007 * w;
+        let cx = w * (0.486 + 0.026 * phase) + sway;
+        let cy = h * (0.815 - 0.090 * phase);
+        let radius = (min_dim * (0.018 + 0.026 * phase)).clamp(1.0, 48.0);
+
+        let smoke_col = [
+            lerp_u8(168, 198, phase),
+            lerp_u8(162, 192, phase),
+            lerp_u8(152, 182, phase),
+            255,
+        ];
+
+        let ix0 = ((cx - radius).floor() as i32).max(0);
+        let iy0 = ((cy - radius).floor() as i32).max(0);
+        let ix1 = ((cx + radius).ceil() as i32).min(canvas.width);
+        let iy1 = ((cy + radius).ceil() as i32).min(canvas.height);
+
+        for y in iy0..iy1 {
+            let dy = ((y as f32 + 0.5) - cy) / radius;
+            let dy2 = dy * dy;
+            for x in ix0..ix1 {
+                let dx = ((x as f32 + 0.5) - cx) / radius;
+                let dist_sq = dx * dx + dy2;
+                if dist_sq >= 1.0 {
+                    continue;
+                }
+                let falloff = 1.0 - dist_sq.sqrt();
+                let cov = falloff * falloff * puff_alpha;
+                if cov > 0.002 {
+                    canvas.blend_pixel(x, y, smoke_col, cov);
+                }
+            }
+        }
+    }
+}
+
 /// Subtle warm golden-orange radial muzzle flash glow near bottom-center/lower-right.
 fn draw_muzzle_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     let alpha_in = sanitize_finite(telemetry.muzzle_flash_alpha);
@@ -6993,6 +7138,7 @@ mod tests {
             mission_banner: None,
             objective_distance_m: None,
             pause_menu: None,
+            options_menu: None,
             scene_selector: None,
             full_map_open: false,
             car_health: 100.0,
@@ -7004,6 +7150,9 @@ mod tests {
             game_over: false,
             status_toast: None,
             cutscene_letterbox: false,
+            rain_intensity: 0.0,
+            exhaust_smoke_alpha: 0.0,
+            particle_tick: 0,
         }
     }
 
@@ -8835,6 +8984,184 @@ mod tests {
         for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360)] {
             let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8(&mut buf, vw, vh, &hud);
+        }
+    }
+
+    #[test]
+    fn milestone28_rain_streaks_animate_deterministically_and_are_bounds_safe() {
+        let (w, h) = (1280u32, 720u32);
+        let dry = sample_telemetry(false);
+
+        let mut light_rain = dry.clone();
+        light_rain.rain_intensity = 0.25;
+        light_rain.particle_tick = 10;
+
+        let mut heavy_rain = dry.clone();
+        heavy_rain.rain_intensity = 1.0;
+        heavy_rain.particle_tick = 10;
+
+        let mut heavy_rain_next = heavy_rain.clone();
+        heavy_rain_next.particle_tick = 25;
+
+        let mut rgba_dry = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_light = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_heavy = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_heavy_next = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8(&mut rgba_dry, w, h, &dry);
+        composite_hud_rgba8(&mut rgba_light, w, h, &light_rain);
+        composite_hud_rgba8(&mut rgba_heavy, w, h, &heavy_rain);
+        composite_hud_rgba8(&mut rgba_heavy_next, w, h, &heavy_rain_next);
+
+        // Screen center is empty when dry, but receives silver-blue rain streaks when raining.
+        let dry_center = count_nonzero_alpha(&rgba_dry, w, 260, 120, 1020, 560);
+        let light_center = count_nonzero_alpha(&rgba_light, w, 260, 120, 1020, 560);
+        let heavy_center = count_nonzero_alpha(&rgba_heavy, w, 260, 120, 1020, 560);
+        assert_eq!(dry_center, 0);
+        assert!(
+            light_center > 50,
+            "expected rain streaks in viewport center at 0.25 intensity, got {light_center} px"
+        );
+        assert!(
+            heavy_center > light_center * 2,
+            "heavy rain ({heavy_center} px) should draw noticeably more streaks than light rain ({light_center} px)"
+        );
+
+        // Advancing particle_tick smoothly moves streaks.
+        assert_ne!(rgba_heavy, rgba_heavy_next);
+
+        // Non-finite / adversarial intensity and tiny viewports never panic.
+        let mut nan_rain = heavy_rain.clone();
+        nan_rain.rain_intensity = f32::NAN;
+        let mut rgba_nan = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_nan, w, h, &nan_rain);
+        assert_eq!(rgba_nan, rgba_dry);
+
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &heavy_rain);
+        }
+    }
+
+    #[test]
+    fn milestone28_exhaust_smoke_wisps_render_only_in_car_and_handle_tiny_viewports() {
+        let (w, h) = (1280u32, 720u32);
+
+        let mut on_foot = sample_telemetry(false);
+        on_foot.exhaust_smoke_alpha = 0.85;
+        on_foot.particle_tick = 15;
+
+        let mut in_car_dry = sample_telemetry(true);
+        in_car_dry.exhaust_smoke_alpha = 0.0;
+        in_car_dry.particle_tick = 15;
+
+        let mut in_car_smoke = in_car_dry.clone();
+        in_car_smoke.exhaust_smoke_alpha = 0.85;
+
+        let mut in_car_smoke_later = in_car_smoke.clone();
+        in_car_smoke_later.particle_tick = 32;
+
+        let mut rgba_foot = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_dry = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_smoke = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_later = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8(&mut rgba_foot, w, h, &on_foot);
+        composite_hud_rgba8(&mut rgba_dry, w, h, &in_car_dry);
+        composite_hud_rgba8(&mut rgba_smoke, w, h, &in_car_smoke);
+        composite_hud_rgba8(&mut rgba_later, w, h, &in_car_smoke_later);
+
+        // Exhaust plume region around x ~ 0.45..0.55 * w, y ~ 0.68..0.86 * h.
+        let x0 = (w as f32 * 0.45) as u32;
+        let x1 = (w as f32 * 0.55) as u32;
+        let y0 = (h as f32 * 0.68) as u32;
+        let y1 = (h as f32 * 0.86) as u32;
+
+        assert_eq!(
+            count_nonzero_alpha(&rgba_foot, w, x0, y0, x1, y1),
+            0,
+            "exhaust smoke must not render on foot"
+        );
+        assert_eq!(
+            count_nonzero_alpha(&rgba_dry, w, x0, y0, x1, y1),
+            0,
+            "exhaust smoke must not render when exhaust_smoke_alpha <= 0.01"
+        );
+        let smoke_px = count_nonzero_alpha(&rgba_smoke, w, x0, y0, x1, y1);
+        assert!(
+            smoke_px >= 400,
+            "expected translucent warm-grey exhaust smoke puffs behind car tailpipe, got {smoke_px} px"
+        );
+        assert_ne!(rgba_smoke, rgba_later);
+
+        // Tiny and HD viewports never panic.
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &in_car_smoke);
+        }
+    }
+
+    #[test]
+    fn milestone28_options_menu_takes_priority_over_pause_menu_with_parchment_style() {
+        let assets = synthetic_hud_assets();
+        let options = PauseMenuOverlay {
+            title: "NASTAVENÍ".to_string(),
+            items: vec![
+                "Hlasitost hudby: 80%".to_string(),
+                "Hlasitost efektů: 90%".to_string(),
+                "Tachometr: KM/H".to_string(),
+                "Zpět".to_string(),
+            ],
+            selected_index: 2,
+            footer_hint: "SIPKY: VYBER  |  ENTER: ZMENIT  |  ESC: ZPET".to_string(),
+        };
+
+        let mut pause_only = sample_telemetry(false);
+        pause_only.pause_menu = Some(PauseMenuOverlay::czech_default(0));
+
+        let mut both_menus = pause_only.clone();
+        both_menus.options_menu = Some(options.clone());
+
+        let mut options_only = sample_telemetry(false);
+        options_only.options_menu = Some(options);
+
+        let (w, h) = (1280u32, 720u32);
+        let mut rgba_pause = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_both = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_options = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8_with_assets(&mut rgba_pause, w, h, &pause_only, Some(&assets));
+        composite_hud_rgba8_with_assets(&mut rgba_both, w, h, &both_menus, Some(&assets));
+        composite_hud_rgba8_with_assets(&mut rgba_options, w, h, &options_only, Some(&assets));
+
+        // When both options_menu and pause_menu are Some, options_menu takes modal priority.
+        assert_eq!(rgba_both, rgba_options);
+        assert_ne!(rgba_both, rgba_pause);
+
+        // Parchment texture from `papir3.tga` should cover the options modal body.
+        let mut parchment_px = 0usize;
+        for py in (h / 2 - 80)..(h / 2 + 80) {
+            for px in (w / 2 - 120)..(w / 2 + 120) {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                if rgba_options[idx] > 160
+                    && rgba_options[idx + 1] > 140
+                    && rgba_options[idx + 3] > 200
+                {
+                    parchment_px += 1;
+                }
+            }
+        }
+        assert!(
+            parchment_px >= 10_000,
+            "expected warm papir3.tga parchment pixels in options menu, got {parchment_px}"
+        );
+
+        // Tiny and HD viewports never panic (with and without assets).
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf_a = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            let mut buf_b = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut buf_a, vw, vh, &both_menus, Some(&assets));
+            composite_hud_rgba8_with_assets(&mut buf_b, vw, vh, &both_menus, None);
         }
     }
 }

@@ -2844,6 +2844,7 @@ enum MenuShellInput {
     ActivateAction(menu::Action),
     ClickFreeRideButton,
     ClickLoadGameButton,
+    ClickOptionsButton,
     ShortcutKey(KeyCode),
     GameplayEscape,
 }
@@ -2855,6 +2856,7 @@ enum MenuShellTransition {
     ExitApp,
     EnterLiveGameplay(MenuGameplayLaunch),
     LoadSavedGame,
+    OpenOptions,
     ReturnToMainMenu,
 }
 
@@ -2879,6 +2881,12 @@ fn resolve_menu_shell_transition(
             MenuShellPhase::MainMenu,
             MenuShellInput::ShortcutKey(KeyCode::KeyL | KeyCode::Digit5),
         ) => MenuShellTransition::LoadSavedGame,
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Options))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ClickOptionsButton)
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyO | KeyCode::Digit6),
+        ) => MenuShellTransition::OpenOptions,
         (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Quit))
         | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::Escape)) => {
             MenuShellTransition::ExitApp
@@ -3081,6 +3089,76 @@ fn cycle_freeride_preset(index: &mut usize) -> (&'static str, &'static str) {
     FREERIDE_PRESETS[*index]
 }
 
+const OPTIONS_MENU_ITEM_COUNT: usize = 6;
+
+fn build_options_menu_overlay(
+    options: &lhr_engine::game_options::GameOptions,
+    selected_index: usize,
+) -> lhr_engine::session_hud_overlay::PauseMenuOverlay {
+    let items = options.menu_items();
+    lhr_engine::session_hud_overlay::PauseMenuOverlay {
+        title: "NASTAVENÍ".to_string(),
+        selected_index: selected_index.min(items.len().saturating_sub(1)),
+        items,
+        footer_hint: "Šipky: Výběr / Změnit  |  Enter: Potvrdit  |  Esc: Zpět".to_string(),
+    }
+}
+
+/// Outcome of feeding a key press into the Main Menu Options modal (`6` / `O` / Nastavení).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OptionsMenuKeyOutcome {
+    /// Key was not handled by the options menu.
+    Ignored,
+    /// Options overlay opened, closed, navigated, or modified a setting.
+    RefreshOverlay { save: bool },
+}
+
+fn handle_options_menu_key(
+    open: &mut bool,
+    selected_index: &mut usize,
+    options: &mut lhr_engine::game_options::GameOptions,
+    code: KeyCode,
+) -> OptionsMenuKeyOutcome {
+    if !*open {
+        if matches!(code, KeyCode::KeyO | KeyCode::Digit6) {
+            *open = true;
+            *selected_index = (*selected_index).min(OPTIONS_MENU_ITEM_COUNT - 1);
+            return OptionsMenuKeyOutcome::RefreshOverlay { save: false };
+        }
+        return OptionsMenuKeyOutcome::Ignored;
+    }
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            *selected_index =
+                (*selected_index + OPTIONS_MENU_ITEM_COUNT - 1) % OPTIONS_MENU_ITEM_COUNT;
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            *selected_index = (*selected_index + 1) % OPTIONS_MENU_ITEM_COUNT;
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        }
+        KeyCode::ArrowLeft | KeyCode::KeyA => {
+            let _ = options.adjust_item(*selected_index, -1);
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        }
+        KeyCode::ArrowRight | KeyCode::KeyD => {
+            let _ = options.adjust_item(*selected_index, 1);
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            if options.adjust_item(*selected_index, 0) {
+                *open = false;
+            }
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        }
+        KeyCode::Escape | KeyCode::KeyO | KeyCode::Digit6 => {
+            *open = false;
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        }
+        _ => OptionsMenuKeyOutcome::RefreshOverlay { save: false },
+    }
+}
+
 const MENU_MUSIC_SAMPLE_RATE: u32 =
     lhr_engine::session_vehicle_audio_bridge::mafia_music::MUSIC_SAMPLE_RATE;
 const MENU_MUSIC_TARGET_QUEUED_FRAMES: usize = (MENU_MUSIC_SAMPLE_RATE as usize) / 4;
@@ -3169,12 +3247,16 @@ struct MainShellApp {
     state: MenuGameplayStateMachine<live_gameplay_host::LiveGameplaySessionController>,
     menu_freeride_rect: Option<[f32; 4]>,
     menu_loadgame_rect: Option<[f32; 4]>,
+    menu_options_rect: Option<[f32; 4]>,
     hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     menu_music: Option<MenuMusicPlayer>,
     menu_pointer_physical: Option<[f32; 2]>,
     menu_freeride_hovered: bool,
     scene_selector_open: bool,
     scene_selector_index: usize,
+    options: lhr_engine::game_options::GameOptions,
+    options_open: bool,
+    options_selected_index: usize,
     freeride_preset_index: usize,
     active_launch: Option<MenuGameplayLaunch>,
 }
@@ -3184,9 +3266,13 @@ impl MainShellApp {
         app: App,
         menu_freeride_rect: Option<[f32; 4]>,
         menu_loadgame_rect: Option<[f32; 4]>,
+        menu_options_rect: Option<[f32; 4]>,
         hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     ) -> Self {
-        let menu_music = if app.mode == AppMode::Menu
+        let options = lhr_engine::game_options::GameOptions::load_from_dir(
+            &lhr_engine::save_profile::default_save_dir(),
+        );
+        let mut menu_music = if app.mode == AppMode::Menu
             && !app.options.headless
             && app.options.frames == 0
             && app.lab.is_none()
@@ -3199,30 +3285,44 @@ impl MainShellApp {
         } else {
             None
         };
+        if let Some(music) = menu_music.as_mut() {
+            music
+                .bridge
+                .set_volume_levels(options.music_volume, options.sfx_volume);
+        }
+        let freeride_preset_index = options.freeride_preset_index % FREERIDE_PRESETS.len();
         Self {
             app,
             state: MenuGameplayStateMachine::default(),
             menu_freeride_rect,
             menu_loadgame_rect,
+            menu_options_rect,
             hud_assets,
             menu_music,
             menu_pointer_physical: None,
             menu_freeride_hovered: false,
             scene_selector_open: false,
             scene_selector_index: 0,
-            freeride_preset_index: 0,
+            options,
+            options_open: false,
+            options_selected_index: 0,
+            freeride_preset_index,
             active_launch: None,
         }
     }
 
     fn refresh_menu_overlay(&self) -> Result<(), String> {
-        if !self.scene_selector_open {
+        if !self.scene_selector_open && !self.options_open {
             return self.app.refresh_menu();
         }
         if let (Some(ui), Some(renderer)) = (&self.app.ui, &self.app.renderer) {
             let mut pixels = ui.pixels();
             let telemetry = lhr_engine::session_hud_overlay::LiveHudTelemetry {
-                scene_selector: Some(build_scene_selector_overlay(self.scene_selector_index)),
+                options_menu: self.options_open.then(|| {
+                    build_options_menu_overlay(&self.options, self.options_selected_index)
+                }),
+                scene_selector: (!self.options_open && self.scene_selector_open)
+                    .then(|| build_scene_selector_overlay(self.scene_selector_index)),
                 ..lhr_engine::session_hud_overlay::LiveHudTelemetry::default()
             };
             lhr_engine::session_hud_overlay::composite_hud_rgba8_with_assets(
@@ -3309,6 +3409,17 @@ impl MainShellApp {
             }
             MenuShellTransition::LoadSavedGame => {
                 self.load_saved_game_slot_1(event_loop);
+            }
+            MenuShellTransition::OpenOptions => {
+                self.scene_selector_open = false;
+                self.options_open = true;
+                self.options_selected_index = 0;
+                if let Err(error) = self.refresh_menu_overlay() {
+                    self.app.fail(event_loop, &error);
+                }
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
             }
             MenuShellTransition::ReturnToMainMenu => {
                 self.return_to_main_menu(event_loop);
@@ -3405,6 +3516,7 @@ impl MainShellApp {
             Ok(()) => {
                 self.active_launch = Some(launch);
                 self.scene_selector_open = false;
+                self.options_open = false;
                 self.app.keys.clear();
                 self.app.menu_shift = false;
                 self.app.pointer.leave();
@@ -3504,8 +3616,14 @@ impl MainShellApp {
             self.app.fail(event_loop, &error);
             return;
         }
+        self.options = lhr_engine::game_options::GameOptions::load_from_dir(
+            &lhr_engine::save_profile::default_save_dir(),
+        );
         event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         if let Some(music) = self.menu_music.as_mut() {
+            music
+                .bridge
+                .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
             music.start_output();
         }
         if let Some(window) = self.app.window.as_ref() {
@@ -3654,6 +3772,63 @@ impl ApplicationHandler for MainShellApp {
         }
 
         if self.interactive_menu_active() {
+            if self.options_open {
+                if let WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } = &event
+                {
+                    if key_event.state == ElementState::Pressed && !*is_synthetic {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let allow_repeat = matches!(
+                                code,
+                                KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::KeyW
+                                    | KeyCode::KeyS
+                                    | KeyCode::KeyA
+                                    | KeyCode::KeyD
+                            );
+                            if !key_event.repeat || allow_repeat {
+                                if let OptionsMenuKeyOutcome::RefreshOverlay { save } =
+                                    handle_options_menu_key(
+                                        &mut self.options_open,
+                                        &mut self.options_selected_index,
+                                        &mut self.options,
+                                        code,
+                                    )
+                                {
+                                    if save {
+                                        if let Some(music) = self.menu_music.as_mut() {
+                                            music.bridge.set_volume_levels(
+                                                self.options.music_volume,
+                                                self.options.sfx_volume,
+                                            );
+                                        }
+                                        if let Err(error) = self.options.save_to_dir(
+                                            &lhr_engine::save_profile::default_save_dir(),
+                                        ) {
+                                            eprintln!("Nepodařilo se uložit nastavení: {error}");
+                                        }
+                                    }
+                                    if let Err(error) = self.refresh_menu_overlay() {
+                                        self.app.fail(event_loop, &error);
+                                    }
+                                    if let Some(window) = self.app.window.as_ref() {
+                                        window.request_redraw();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Consume all keyboard input while Options modal is open so held
+                    // keys never fall through to the underlying Czech Main Menu.
+                    return;
+                }
+            }
             if self.scene_selector_open {
                 if let WindowEvent::KeyboardInput {
                     event: key_event,
@@ -3775,6 +3950,8 @@ impl ApplicationHandler for MainShellApp {
                             | KeyCode::Digit2
                             | KeyCode::KeyL
                             | KeyCode::Digit5
+                            | KeyCode::KeyO
+                            | KeyCode::Digit6
                             | KeyCode::Escape => {
                                 let transition = resolve_menu_shell_transition(
                                     &self.state.phase(),
@@ -3796,7 +3973,7 @@ impl ApplicationHandler for MainShellApp {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if self.scene_selector_open {
+                    if self.scene_selector_open || self.options_open {
                         return;
                     }
                     let size = self.app.window.as_ref().unwrap().inner_size();
@@ -3841,11 +4018,22 @@ impl ApplicationHandler for MainShellApp {
                             MenuShellInput::ClickLoadGameButton,
                         );
                         self.dispatch_menu_transition(event_loop, transition);
+                    } else if hit_menu_design_rect(
+                        self.menu_options_rect,
+                        self.menu_pointer_physical,
+                        viewport,
+                    ) {
+                        println!("Menu activate: Options (Nastavení)");
+                        let transition = resolve_menu_shell_transition(
+                            &self.state.phase(),
+                            MenuShellInput::ClickOptionsButton,
+                        );
+                        self.dispatch_menu_transition(event_loop, transition);
                     }
                     return;
                 }
                 WindowEvent::CursorMoved { .. } => {
-                    if self.scene_selector_open {
+                    if self.scene_selector_open || self.options_open {
                         return;
                     }
                     self.app.window_event(event_loop, window_id, event);
@@ -4751,25 +4939,37 @@ fn run() -> Result<(), String> {
             scene_frame = Some(snapshot.frame);
         }
     }
-    let (ui, menu_freeride_rect, menu_loadgame_rect, menu_hud_assets) = match &options.root {
-        Some(root)
-            if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
-        {
-            let installation = lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
-            let ui = menu::MenuUi::load(&installation)?;
-            let freeride_rect = load_menu_item_rect(
-                &installation,
-                lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
-            );
-            let loadgame_rect = load_menu_item_rect(
-                &installation,
-                lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
-            );
-            let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
-            (Some(ui), freeride_rect, loadgame_rect, Some(hud_assets))
-        }
-        _ => (None, None, None, None),
-    };
+    let (ui, menu_freeride_rect, menu_loadgame_rect, menu_options_rect, menu_hud_assets) =
+        match &options.root {
+            Some(root)
+                if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
+            {
+                let installation =
+                    lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
+                let ui = menu::MenuUi::load(&installation)?;
+                let freeride_rect = load_menu_item_rect(
+                    &installation,
+                    lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
+                );
+                let loadgame_rect = load_menu_item_rect(
+                    &installation,
+                    lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
+                );
+                let options_rect = load_menu_item_rect(
+                    &installation,
+                    lhr_engine::main_menu::MAINMENU_ITEM_OPTIONS,
+                );
+                let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
+                (
+                    Some(ui),
+                    freeride_rect,
+                    loadgame_rect,
+                    options_rect,
+                    Some(hud_assets),
+                )
+            }
+            _ => (None, None, None, None, None),
+        };
     let mode = if ui.is_some() {
         AppMode::Menu
     } else {
@@ -4781,7 +4981,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (36 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (37 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -5159,7 +5359,13 @@ fn run() -> Result<(), String> {
         count: 0,
         error: None,
     };
-    let mut shell = MainShellApp::new(app, menu_freeride_rect, menu_loadgame_rect, menu_hud_assets);
+    let mut shell = MainShellApp::new(
+        app,
+        menu_freeride_rect,
+        menu_loadgame_rect,
+        menu_options_rect,
+        menu_hud_assets,
+    );
     let event_result = event_loop
         .run_app(&mut shell)
         .map_err(|_| "Window event loop failed");
@@ -6357,5 +6563,99 @@ mod menu_live_gameplay_state_machine_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn options_menu_key_navigation_toggle_and_close() {
+        // Main Menu triggers for Nastavení (Options).
+        for trigger in [
+            MenuShellInput::ActivateAction(menu::Action::Options),
+            MenuShellInput::ClickOptionsButton,
+            MenuShellInput::ShortcutKey(KeyCode::KeyO),
+            MenuShellInput::ShortcutKey(KeyCode::Digit6),
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&MenuShellPhase::MainMenu, trigger),
+                MenuShellTransition::OpenOptions
+            );
+        }
+
+        let mut open = false;
+        let mut idx = 0usize;
+        let mut options = lhr_engine::game_options::GameOptions::default();
+
+        // Ignored while closed unless KeyO / Digit6.
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyA),
+            OptionsMenuKeyOutcome::Ignored
+        );
+        assert!(!open);
+
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::KeyO),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert!(open);
+        assert_eq!(idx, 0);
+
+        // ArrowRight increments music_volume (0.75 -> 0.85), ArrowLeft decrements back.
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowRight),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!((options.music_volume - 0.85).abs() < 1e-6);
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowLeft),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!((options.music_volume - 0.75).abs() < 1e-6);
+
+        // ArrowDown twice selects row 2 (speedometer_mph), Enter toggles KM/H -> MPH without closing.
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowDown),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowDown),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(idx, 2);
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(open);
+        assert!(options.speedometer_mph);
+
+        let overlay = build_options_menu_overlay(&options, idx);
+        assert_eq!(overlay.title, "NASTAVENÍ");
+        assert_eq!(overlay.items.len(), OPTIONS_MENU_ITEM_COUNT);
+        assert_eq!(overlay.selected_index, 2);
+        assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
+
+        // Wrap ArrowUp from 0 -> 5 ("Zpět"), then Enter closes modal.
+        idx = 0;
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert_eq!(idx, 5);
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!open);
+
+        // Reopen with Digit6 and close with Escape.
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Digit6),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: false }
+        );
+        assert!(open);
+        assert_eq!(
+            handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Escape),
+            OptionsMenuKeyOutcome::RefreshOverlay { save: true }
+        );
+        assert!(!open);
     }
 }

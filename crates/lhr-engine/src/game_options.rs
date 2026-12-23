@@ -1,0 +1,342 @@
+#![forbid(unsafe_code)]
+
+//! Persistent user-configurable game options and Czech options menu helpers.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const OPTIONS_HEADER: &str = "LHR_OPTIONS_V1";
+const OPTIONS_FILENAME: &str = "options.lhropt";
+
+const DEFAULT_MUSIC_VOLUME: f32 = 0.75;
+const DEFAULT_SFX_VOLUME: f32 = 0.85;
+const VOLUME_STEP: f32 = 0.1;
+
+/// Persistent player preferences for audio, HUD units, driving assists, and effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameOptions {
+    pub music_volume: f32,
+    pub sfx_volume: f32,
+    pub speedometer_mph: bool,
+    pub speed_limiter_default: bool,
+    pub rain_effects_enabled: bool,
+    pub freeride_preset_index: usize,
+}
+
+impl Default for GameOptions {
+    fn default() -> Self {
+        Self {
+            music_volume: DEFAULT_MUSIC_VOLUME,
+            sfx_volume: DEFAULT_SFX_VOLUME,
+            speedometer_mph: false,
+            speed_limiter_default: false,
+            rain_effects_enabled: true,
+            freeride_preset_index: 0,
+        }
+    }
+}
+
+fn sanitize_volume(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+fn step_volume(current: f32, fallback: f32, delta: i32) -> f32 {
+    let base = sanitize_volume(current, fallback);
+    let next = (base + VOLUME_STEP * delta as f32).clamp(0.0, 1.0);
+    (next * 100.0).round() / 100.0
+}
+
+impl GameOptions {
+    /// Returns the 6 Czech options menu rows in display order.
+    pub fn menu_items(&self) -> Vec<String> {
+        let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
+        let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
+        vec![
+            format!("Hlasitost hudby: {} %", (music * 100.0).round() as u32),
+            format!("Hlasitost zvuků: {} %", (sfx * 100.0).round() as u32),
+            format!(
+                "Jednotky rychlosti: {}",
+                if self.speedometer_mph { "MPH" } else { "KM/H" }
+            ),
+            format!(
+                "Omezovač rychlosti (F5): {}",
+                if self.speed_limiter_default {
+                    "ZAPNUTO"
+                } else {
+                    "VYPNUTO"
+                }
+            ),
+            format!(
+                "Efekty počasí a částic: {}",
+                if self.rain_effects_enabled {
+                    "ZAPNUTO"
+                } else {
+                    "VYPNUTO"
+                }
+            ),
+            "Zpět".to_string(),
+        ]
+    }
+
+    /// Adjusts the selected options row.
+    ///
+    /// Returns `true` only when row `5` (`"Zpět"`) is confirmed with `delta == 0`.
+    pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
+        match index {
+            0 => {
+                self.music_volume = step_volume(self.music_volume, DEFAULT_MUSIC_VOLUME, delta);
+                false
+            }
+            1 => {
+                self.sfx_volume = step_volume(self.sfx_volume, DEFAULT_SFX_VOLUME, delta);
+                false
+            }
+            2 => {
+                self.speedometer_mph = !self.speedometer_mph;
+                false
+            }
+            3 => {
+                self.speed_limiter_default = !self.speed_limiter_default;
+                false
+            }
+            4 => {
+                self.rain_effects_enabled = !self.rain_effects_enabled;
+                false
+            }
+            5 => delta == 0,
+            _ => false,
+        }
+    }
+
+    /// Serializes options into the deterministic `LHR_OPTIONS_V1` key=value format.
+    pub fn serialize(&self) -> String {
+        let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
+        let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
+        let mut out = String::with_capacity(192);
+        let _ = writeln!(out, "{OPTIONS_HEADER}");
+        let _ = writeln!(out, "music_volume={music:.4}");
+        let _ = writeln!(out, "sfx_volume={sfx:.4}");
+        let _ = writeln!(out, "speedometer_mph={}", self.speedometer_mph);
+        let _ = writeln!(out, "speed_limiter_default={}", self.speed_limiter_default);
+        let _ = writeln!(out, "rain_effects_enabled={}", self.rain_effects_enabled);
+        let _ = writeln!(out, "freeride_preset_index={}", self.freeride_preset_index);
+        out
+    }
+
+    /// Parses options from the `LHR_OPTIONS_V1` key=value format with finite/clamped validation.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut lines = raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+
+        let header = lines
+            .next()
+            .ok_or_else(|| "options file is empty".to_string())?;
+        if header != OPTIONS_HEADER {
+            return Err(format!(
+                "invalid options header '{header}': expected '{OPTIONS_HEADER}'"
+            ));
+        }
+
+        let mut options = Self::default();
+        for line in lines {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!(
+                    "malformed options line '{line}': expected key=value"
+                ));
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "music_volume" => {
+                    let parsed = value
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid music_volume '{value}': {e}"))?;
+                    if !parsed.is_finite() {
+                        return Err(format!("non-finite music_volume '{value}'"));
+                    }
+                    options.music_volume = parsed.clamp(0.0, 1.0);
+                }
+                "sfx_volume" => {
+                    let parsed = value
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid sfx_volume '{value}': {e}"))?;
+                    if !parsed.is_finite() {
+                        return Err(format!("non-finite sfx_volume '{value}'"));
+                    }
+                    options.sfx_volume = parsed.clamp(0.0, 1.0);
+                }
+                "speedometer_mph" => {
+                    options.speedometer_mph = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid speedometer_mph '{value}': {e}"))?;
+                }
+                "speed_limiter_default" => {
+                    options.speed_limiter_default = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid speed_limiter_default '{value}': {e}"))?;
+                }
+                "rain_effects_enabled" => {
+                    options.rain_effects_enabled = value
+                        .parse::<bool>()
+                        .map_err(|e| format!("invalid rain_effects_enabled '{value}': {e}"))?;
+                }
+                "freeride_preset_index" => {
+                    options.freeride_preset_index = value
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid freeride_preset_index '{value}': {e}"))?;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(options)
+    }
+
+    /// Writes `options.lhropt` into `dir`, creating `dir` if needed.
+    pub fn save_to_dir(&self, dir: &Path) -> Result<PathBuf, String> {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create options dir '{}': {e}", dir.display()))?;
+        let path = dir.join(OPTIONS_FILENAME);
+        fs::write(&path, self.serialize())
+            .map_err(|e| format!("failed to write options file '{}': {e}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Reads `options.lhropt` from `dir`, falling back to [`Self::default`] if absent or invalid.
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let path = dir.join(OPTIONS_FILENAME);
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::parse(&raw).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "lhr_game_options_{tag}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn defaults_and_menu_items_match_spec() {
+        let opts = GameOptions::default();
+        assert_eq!(opts.music_volume, 0.75);
+        assert_eq!(opts.sfx_volume, 0.85);
+        assert!(!opts.speedometer_mph);
+        assert!(!opts.speed_limiter_default);
+        assert!(opts.rain_effects_enabled);
+        assert_eq!(opts.freeride_preset_index, 0);
+
+        let items = opts.menu_items();
+        assert_eq!(
+            items,
+            vec![
+                "Hlasitost hudby: 75 %",
+                "Hlasitost zvuků: 85 %",
+                "Jednotky rychlosti: KM/H",
+                "Omezovač rychlosti (F5): VYPNUTO",
+                "Efekty počasí a částic: ZAPNUTO",
+                "Zpět",
+            ]
+        );
+    }
+
+    #[test]
+    fn adjust_item_updates_volumes_toggles_and_back_action() {
+        let mut opts = GameOptions::default();
+
+        assert!(!opts.adjust_item(0, 1));
+        assert!((opts.music_volume - 0.85).abs() < 1e-6);
+        assert!(!opts.adjust_item(0, 5));
+        assert_eq!(opts.music_volume, 1.0);
+        assert!(!opts.adjust_item(0, -12));
+        assert_eq!(opts.music_volume, 0.0);
+
+        assert!(!opts.adjust_item(1, -2));
+        assert!((opts.sfx_volume - 0.65).abs() < 1e-6);
+
+        assert!(!opts.adjust_item(2, 0));
+        assert!(opts.speedometer_mph);
+        assert!(!opts.adjust_item(3, 1));
+        assert!(opts.speed_limiter_default);
+        assert!(!opts.adjust_item(4, -1));
+        assert!(!opts.rain_effects_enabled);
+
+        assert!(!opts.adjust_item(5, 1));
+        assert!(!opts.adjust_item(5, -1));
+        assert!(opts.adjust_item(5, 0));
+        assert!(!opts.adjust_item(99, 0));
+
+        let items = opts.menu_items();
+        assert_eq!(items[2], "Jednotky rychlosti: MPH");
+        assert_eq!(items[3], "Omezovač rychlosti (F5): ZAPNUTO");
+        assert_eq!(items[4], "Efekty počasí a částic: VYPNUTO");
+    }
+
+    #[test]
+    fn serialize_and_parse_roundtrip_and_validation() {
+        let opts = GameOptions {
+            music_volume: 0.4,
+            sfx_volume: 0.9,
+            speedometer_mph: true,
+            speed_limiter_default: true,
+            rain_effects_enabled: false,
+            freeride_preset_index: 3,
+        };
+        let raw = opts.serialize();
+        assert!(raw.starts_with("LHR_OPTIONS_V1\n"));
+        let parsed = GameOptions::parse(&raw).expect("valid options should parse");
+        assert_eq!(parsed, opts);
+
+        // Out-of-range finite volumes clamp to 0.0..=1.0.
+        let clamped = GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=2.5\nsfx_volume=-0.5\n")
+            .expect("finite volumes should clamp");
+        assert_eq!(clamped.music_volume, 1.0);
+        assert_eq!(clamped.sfx_volume, 0.0);
+
+        // Non-finite volumes and bad headers are rejected.
+        assert!(GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=NaN\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V1\nsfx_volume=inf\n").is_err());
+        assert!(GameOptions::parse("WRONG_HEADER\nmusic_volume=0.5\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V1\nmalformed_line\n").is_err());
+    }
+
+    #[test]
+    fn save_and_load_from_dir_with_default_fallback() {
+        let dir = unique_temp_dir("roundtrip");
+        // Missing directory/file falls back to defaults.
+        assert_eq!(GameOptions::load_from_dir(&dir), GameOptions::default());
+
+        let expected = GameOptions {
+            music_volume: 0.35,
+            sfx_volume: 0.6,
+            speedometer_mph: true,
+            speed_limiter_default: false,
+            rain_effects_enabled: false,
+            freeride_preset_index: 2,
+        };
+        let path = expected.save_to_dir(&dir).expect("save should succeed");
+        assert_eq!(path, dir.join("options.lhropt"));
+        assert_eq!(GameOptions::load_from_dir(&dir), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -249,7 +249,7 @@ pub struct GameplayInputState {
 }
 
 /// Persistent interactive gameplay state stored on [`MissionLoadSession`] as `gameplay_tick`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GameplaySessionState {
     pub tick_count: u64,
     pub elapsed_ms: u64,
@@ -290,7 +290,49 @@ pub struct GameplaySessionState {
     pub combat: crate::combat_gameplay::CombatState,
     pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
+    pub weather_particles: crate::weather_particles::WeatherParticleState,
+    pub rain_effects_enabled: bool,
     pub initialized_from_scene: bool,
+}
+
+impl Default for GameplaySessionState {
+    fn default() -> Self {
+        Self {
+            tick_count: 0,
+            elapsed_ms: 0,
+            player_yaw: 0.0,
+            camera_yaw_offset: 0.0,
+            camera_pitch: 0.0,
+            camera_distance_mode: 0,
+            in_car: None,
+            car_speed_mps: 0.0,
+            car_steer_rad: 0.0,
+            car_gear: 0,
+            car_rpm: 0.0,
+            speed_limiter_enabled: false,
+            player_idle_anim_set: None,
+            player_walk_anim_set: None,
+            active_player_anim_kind: 0,
+            player_pre_car_parent: None,
+            saved_player_callback_flags: Vec::new(),
+            active_car_brake_lights: None,
+            saved_brake_light_states: Vec::new(),
+            vehicle_drive: VehicleDriveState::default(),
+            audio_bridge: GameplayAudioBridge::default(),
+            city_tick: CityTickState::default(),
+            mission_scripts: MissionScriptTickState::default(),
+            weapons: LiveWeaponInventory::default(),
+            police_alert: PoliceAlertKind::default(),
+            police_progress: 0.0,
+            mise01: crate::mise01_mission::Mise01MissionState::default(),
+            combat: crate::combat_gameplay::CombatState::default(),
+            freeride_economy: crate::freeride_gameplay::FreerideEconomyState::default(),
+            combat_targets: Vec::new(),
+            weather_particles: crate::weather_particles::WeatherParticleState::default(),
+            rain_effects_enabled: true,
+            initialized_from_scene: false,
+        }
+    }
 }
 
 impl GameplaySessionState {
@@ -307,6 +349,8 @@ impl GameplaySessionState {
             start_pos,
             start_yaw,
         );
+        self.weather_particles =
+            crate::weather_particles::WeatherParticleState::for_mission(mission_name);
         self.enable_freeride_economy(mission_name, start_pos, start_yaw);
     }
 
@@ -322,6 +366,8 @@ impl GameplaySessionState {
             [start_pos[0], start_pos[2]],
             start_yaw,
         );
+        self.weather_particles =
+            crate::weather_particles::WeatherParticleState::for_mission(mission_name);
     }
 }
 
@@ -441,6 +487,16 @@ fn finite_or_zero(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+fn dist_xz_finite(a: [f32; 2], b: [f32; 2]) -> Option<f32> {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+        return None;
+    }
+    let dx = a[0] - b[0];
+    let dz = a[1] - b[1];
+    let d = (dx * dx + dz * dz).sqrt();
+    d.is_finite().then_some(d)
 }
 
 /// Wrap an angle in radians into `(-PI, PI]`.
@@ -736,7 +792,10 @@ impl MissionLoadSession {
             camera_target: core.camera_target,
             master_volume: 1.0,
         };
+        let (nearest_traffic, nearest_tram, pursuer_dist) =
+            self.compute_spatial_audio_distances(core.player_pos);
         let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
+        audio_bridge.set_spatial_distances(nearest_traffic, nearest_tram, pursuer_dist);
         if core.shot_fired {
             audio_bridge.trigger_gunshot();
         }
@@ -926,6 +985,12 @@ impl MissionLoadSession {
         self.gameplay_tick
             .combat
             .step_fuel(dt_ms, in_car_now, speed_kmh);
+        self.gameplay_tick.weather_particles.tick(
+            dt_ms,
+            in_car_now,
+            speed_kmh,
+            self.gameplay_tick.rain_effects_enabled,
+        );
 
         let active_slot = self.gameplay_tick.weapons.active_slot;
         let can_fire_weapon = !in_car_now && self.gameplay_tick.weapons.can_fire_now();
@@ -1019,6 +1084,92 @@ impl MissionLoadSession {
             drive_step,
             shot_fired: fired_weapon,
         })
+    }
+
+    /// Compute nearest XZ distances (meters) from `player_pos` to active living-city
+    /// traffic cars, active railway trams/wagons, and Morello's pursuer for 3D
+    /// spatial ambient audio attenuation.
+    fn compute_spatial_audio_distances(
+        &mut self,
+        player_pos: [f32; 3],
+    ) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let player_xz = [player_pos[0], player_pos[2]];
+
+        let mut nearest_traffic: Option<f32> = None;
+        for car in &self.gameplay_tick.city_tick.traffic_cars {
+            let pos = self
+                .arena
+                .frame_world_position(car.frame)
+                .unwrap_or(car.pos);
+            if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
+                nearest_traffic = Some(nearest_traffic.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
+        let mut tram_frames: Vec<FrameKey> = Vec::new();
+        let mut tram_fallback_positions: Vec<[f32; 3]> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [ActorSource::Primary, ActorSource::Static] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(st) = world.state(actor) else {
+                        continue;
+                    };
+                    if st.vtable != ActorVtable::Railway {
+                        continue;
+                    }
+                    let Some(rt) = world
+                        .railway(actor)
+                        .ok()
+                        .and_then(|r| r.runtime())
+                        .filter(|rt| !rt.back_nodes.is_empty())
+                    else {
+                        continue;
+                    };
+                    if let Some(frame_ref) = st.frame {
+                        let key = FrameKey(frame_ref.identity());
+                        if self.arena.lookup_reference(key) == frame_ref
+                            && self.arena.frame(key).is_ok()
+                        {
+                            tram_frames.push(key);
+                        } else {
+                            tram_fallback_positions.push(rt.pos);
+                        }
+                    } else {
+                        tram_fallback_positions.push(rt.pos);
+                    }
+                    for wf in rt.wagon_frames.iter().flatten() {
+                        tram_frames.push(*wf);
+                    }
+                }
+            }
+        }
+
+        let mut nearest_tram: Option<f32> = None;
+        for frame in tram_frames {
+            if let Ok(pos) = self.arena.frame_world_position(frame) {
+                if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
+                    nearest_tram = Some(nearest_tram.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        for pos in tram_fallback_positions {
+            if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
+                nearest_tram = Some(nearest_tram.map_or(d, |cur| cur.min(d)));
+            }
+        }
+
+        let pursuer_dist =
+            if self.gameplay_tick.mise01.active && self.gameplay_tick.mise01.pursuer_active {
+                dist_xz_finite(player_xz, self.gameplay_tick.mise01.pursuer_xz)
+            } else {
+                None
+            };
+
+        (nearest_traffic, nearest_tram, pursuer_dist)
     }
 
     /// Synchronize `combat_targets` with active city pedestrians and Morello's
@@ -3696,5 +3847,21 @@ mod tests {
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
+    }
+
+    #[test]
+    fn weather_particles_default_and_mission_init_follow_rain_setting() {
+        let mut state = GameplaySessionState::default();
+        assert!(state.rain_effects_enabled);
+        assert!(!state.weather_particles.rain_scene);
+        assert_eq!(state.weather_particles.rain_intensity, 0.0);
+
+        state.enable_freeride_economy("freekrajinanoc", [0.0, 0.0, 0.0], 0.0);
+        assert!(state.weather_particles.rain_scene);
+        assert!((state.weather_particles.rain_intensity - 0.65).abs() < 1e-6);
+
+        state.enable_mise01_mission("mise01", [0.0, 0.0, 0.0], 0.0);
+        assert!(!state.weather_particles.rain_scene);
+        assert_eq!(state.weather_particles.rain_intensity, 0.0);
     }
 }

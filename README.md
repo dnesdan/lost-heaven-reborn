@@ -2,40 +2,44 @@
 
 An independent Rust behavioral reimplementation of *Mafia: The City of Lost
 Heaven* (2002), using your legally obtained original PC assets (`#![forbid(unsafe_code)]`
-across ported game/engine modules; `unsafe` is isolated to low-level host clock
-FFI and optional x87 parity helpers). Behavioral parity is actively developed
-against the original PC binaries and
-[`mafia-re`](https://github.com/Marvisak/mafia-re), with **zero stub functions**
-remaining across all four tracked binaries.
+across gameplay, HUD, audio, and ported engine modules; `unsafe` is isolated to
+low-level host clock FFI and optional x87 parity helpers). Behavioral parity is
+at **100.0% non-STL/non-CRT parity** with [`mafia-re`](https://github.com/Marvisak/mafia-re)
+(`2a0d9f5`) across all four tracked binaries (`Game.exe`, `LS3DF.dll`,
+`rw_data.dll`, and `Setup.exe`), with **zero stub functions** remaining.
 
 ## Status
 
 - **Playable today in DX12 (native window & headless capture):**
-  - **Original Czech main menu & 18 verified real scenes** (`--root /path/to/Mafia`):
-    *Nová hra* (`1`/Enter) launches live `MISE01`, *Volná jízda* (`2`/`F`)
-    launches the active Freeride preset (`4`/`N` cycles `freeride`,
-    `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`), and `3`/`S`
-    opens the in-menu **Scene Selector** across all 18 verified real Mafia
-    scenes (`00menu`, `intro`, `intermezzo02..04`, `fmv intermezzo05`,
-    `fmv konec`, `MISE01`, `mise02-ulicka`, `mise02a-taxi`, `mise03-morello`,
-    `mise05-mesto`, `mise12-garage`, `freeride`, `freeridenoc`, `freeitaly`,
-    `freekrajina`, `freekrajinanoc`). Pressing `Esc` in-game opens the 1930s
-    **Pause Menu** (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*)
-    with **zero resource leaks** across all 44 mission-owned counters on
-    teardown.
-  - **Authentic Mafia 1 (2002) HUD, Czech font & audio:** renders the real
-    Lost Heaven city street map (`maps/0mapar.bmp`) rotating inside the
-    circular radar (plus full-screen city map on `Tab`/`M`), real day/night
-    speedometer dials (`maps/2int.tga` / `maps/2intnoc.tga`), real Czech bitmap
-    fonts (`tables/font0..2.gmf` + `tables/lang_cz.def`) with full Czech
-    diacritics and movie-style drop-shadow subtitles, parchment `papir3.tga`
-    Pause Menu / Scene Selector, authentic **`F5` 60 km/h city speed limiter**,
-    **real Mafia 1 `.ogg` soundtrack music** (`01 - Main Theme.ogg` in the
-    Czech Main Menu, `11 - Night Psycho.ogg`, `19 - Carchase 1.ogg`,
-    `14 - Success.ogg`, `city_music_01..15.ogg`), **real Czech `MISE01`
-    voice-over dialogues** (`sounds/00010010.wav`..`00010030.wav`), and real
-    `.wav` SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`) live via CPAL and
-    exportable to WAV (`--gameplay-audio-out`) for gameplay videos.
+  - **Original Czech Main Menu & 37 verified real PC Mafia scenes**
+    (`--root /path/to/Mafia`): *Nová hra* (`1`/Enter) launches live `MISE01`,
+    *Volná jízda* (`2`/`F`) launches the active Freeride preset (`4`/`N` cycles
+    `freeride`, `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`),
+    `3`/`S` opens the in-menu **Scene Selector** across all **37 verified real
+    PC Mafia scenes** (`00menu`, `autosalon`, `intro`, `intermezzo02..05`,
+    `fmv konec`, `MISE01` through `mise19-mesto`, `mise06-autodrom`,
+    `mise09-krajina`, `mise14-parnik`, and all 5 Freeride presets), `5`/`L`
+    loads persistent Save Slot 1 (*Nahrát hru*), and `6`/`O` or clicking
+    *Nastavení* opens the interactive **Options (`Nastavení`) submenu**
+    (music/SFX volume, KM/H vs. MPH speedometer, default `F5` speed limiter,
+    and weather/exhaust particle effects persisted to disk). Pressing `Esc`
+    in-game opens the 1930s **Pause Menu** (*Pokračovat*, *Uložit hru*,
+    *Restartovat misi*, *Hlavní menu*, *Konec*) with `zero_leaks=true` across
+    all 44 mission-owned counters on teardown.
+  - **Authentic Mafia 1 (2002) HUD, Czech font & 3D spatial audio:** renders
+    the real Lost Heaven city street map (`maps/0mapar.bmp`) rotating inside
+    the circular radar (plus full-screen city map on `Tab`/`M`), real day/night
+    speedometer dials (`maps/2int.tga` / `maps/2intnoc.tga`), real health and
+    weapon HUD plates (`maps/1int.tga` / `maps/1numbers.tga`), parchment
+    `papir3.tga` Pause Menu / Options / Scene Selector modals, real Czech
+    bitmap fonts (`tables/font0..2.gmf` + `tables/lang_cz.def`) with full Czech
+    diacritics and movie-style drop-shadow subtitles, **real `.ogg` soundtrack
+    music** (`01 - Main Theme.ogg` in the Czech Main Menu, `11 - Night Psycho.ogg`,
+    `19 - Carchase 1.ogg`, `14 - Success.ogg`, `city_music_01..15.ogg`),
+    **real Czech `MISE01` voice-over dialogues** (`sounds/00010010.wav`..`00010030.wav`),
+    WAV SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`), and **3D
+    distance-attenuated spatial audio** for nearby city traffic, trams, and
+    pursuers—live via CPAL and exportable to 44.1 kHz WAV (`--gameplay-audio-out`).
   - **Playable First Mission (`MISE01` — *Nabídka, která se neodmítá*):**
     end-to-end progression (`BoardTaxi` -> `EscapeMorello` with visible 3D
     Morello gangster chase car + Paulie & Sam boarding Tommy's taxi + hostile
@@ -43,35 +47,30 @@ remaining across all four tracked binaries.
     -> `MissionComplete` *MISE SPLNĚNA* banner and Don Salieri Czech subtitles),
     zero T-pose characters (`anims/breath01a.5ds` idle animation on all mission
     humans), reproducible headlessly via `--gameplay-script mise01-playthrough`.
+  - **Combat, vehicle systems, police, Freeride economy & presentation:**
+    live weapon combat & reload (`1` Colt 1911, `2` Thompson 1928, `Q`
+    holster/draw, `F`/`LMB` fire with muzzle flash & damage vignette, `R`
+    reload), vehicle structural damage & fuel consumption with authentic
+    **`F5` 60 km/h city speed limiter**, Lost Heaven police speeding fines
+    (`-$20`) & Wanted chases, Freeride taxi passenger economy (`$500` starting
+    cash, `+$200`/fare), persistent Save/Load profiles (*Uložit hru* / *Nahrát
+    hru*), live in-engine cutscene camera playback with 2.35:1 cinema
+    letterbox, and atmospheric rain/weather & vehicle exhaust particles.
   - **Video playback (`PlayLogo` / `IShow`):** decodes `.avi` (pure-Rust
     uncompressed RIFF/AVI) and `.bik`/`.mp4` (via `ffmpeg`) with authentic
     `PlayLogo` (`0x55d460`) letterbox/multi-monitor framing and `Esc`/`Space`
     skip (`--play-video`, `--play-video-capture`).
-  - **Full `C_game::Init` (31/31 steps) & streaming Lost Heaven city:** loads
+  - **Full `C_game::Init` (31/31 steps) & living Lost Heaven city:** loads
     original `scene2.bin`, actors (`293` in `MISE01`, `419` in `freeride`),
     `cache.bin` base blocks (~1,180–1,194 streamed models, ~23k–27k live
-    frames), native LS3DF skybox/fog/ambient/weather, and `road.bin` /
-    `check.bin` graphs.
-  - **Living city simulation & driving:** pooled `C_traffic_car` vehicles
-    driving along `road.bin` links (`11/11` moving cars with `48` lit
-    headlight/taillight frames in `MISE01` Night; `28` cars / `26` moving in
-    `freeride` Day; `19/19` in `freeridenoc`), animated walking pedestrians
+    frames), native LS3DF skybox/fog/ambient/weather, `road.bin` / `check.bin`
+    graphs, pooled `C_traffic_car` vehicles, animated walking pedestrians
     (`walk1.i3d` `.5ds`), `C_Vehicle` 4-wheel drivetrain/suspension physics,
-    horizontal wall/curb/OBB collision response, live brake lights, daytime/night
-    headlights toggle (`L`), weapon/holster HUD (`1`/`2`/`Q`/`F`), taxi
-    boarding/exiting (`E`), 3-mode chase/far/hood camera (`C`), live 44.1 kHz
-    CPAL audio from `a0.dta` (engine, footsteps, horn `H`), and a 60 FPS GPU
-    HUD overlay (speedometer, minimap with traffic/tram/pursuer/objective blips,
-    police alert badge, Czech subtitles and mission objective).
-  - **Live script VM:** both `MISE01` and `freeride` execute live gameplay
-    scripts with **0 isolated frontiers**, surfacing original Czech objectives
-    and subtitles (e.g. `'Podzim 1930'`) and registering police pursuit records.
-- **In progress (parity work):** remaining campaign mission scripts (`mise02`..`mise20`),
-  live combat/AI entity wiring, and any future upstream `mafia-re` additions
-  (currently at **100% non-STL/non-CRT parity** with `mafia-re` `2a0d9f5` across
-  `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and `Setup.exe`). See
-  [goals](docs/GOALS.md), [coverage](COVERAGE.md) and [running](docs/RUNNING.md);
-  detailed milestone history lives in `git log`.
+    horizontal wall/curb/OBB collision response, and live script VM execution
+    with **0 isolated frontiers** in `MISE01` and `freeride`.
+- **Documentation & upstream tracking:** see [goals](docs/GOALS.md),
+  [coverage](COVERAGE.md) and [running](docs/RUNNING.md); detailed milestone
+  history lives in `git log`.
 
 <!-- rewrite-progress:start -->
 ## Rewrite progress
@@ -132,18 +131,21 @@ obtained original PC installation as the asset root.
 - **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
   `E` enter/exit nearby car, `H` horn, `L` toggle headlights, `F5` toggle
   60 km/h city speed limiter.
-- **Weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q` holster/draw,
-  `F` fire (on foot).
+- **Combat & weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q`
+  holster/draw, `F` / `LMB` fire (on foot), `R` reload.
 - **Camera, map & capture:** `Tab` / `M` toggle Full-Screen Lost Heaven City
   Map (`Esc` closes map first), arrow keys orbit camera, `C` cycle
   chase/far/hood view, `F12` save screenshot with HUD.
 - **Session / Pause Menu:** `Esc` toggles the 1930s in-game Pause Menu
-  (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*), cleanly disposing
-  the active session with zero leaks on restart, menu return, or exit.
-- **Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* = `MISE01`, `F` / `2`
-  or *Volná jízda* = active Freeride preset, `3` / `S` = Scene Selector across
-  all 18 verified Mafia scenes, `4` / `N` = cycle Freeride preset, `Esc` /
-  *Konec* = exit).
+  (*Pokračovat*, *Uložit hru*, *Restartovat misi*, *Hlavní menu*, *Konec*),
+  saving persistent profiles or cleanly disposing the active session with
+  `zero_leaks=true` on restart, menu return, or exit.
+- **Czech Main Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* =
+  `MISE01`, `2` / `F` or *Volná jízda* = active Freeride preset, `3` / `S` =
+  Scene Selector across all 37 verified PC Mafia scenes, `4` / `N` = cycle
+  Freeride preset, `5` / `L` or *Nahrát hru* = load saved profile Slot 1,
+  `6` / `O` or *Nastavení* = interactive Options submenu with arrow-key
+  adjustment & `Esc` / *Zpět* save-and-close, `Esc` / *Konec* = exit).
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

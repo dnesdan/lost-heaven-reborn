@@ -134,6 +134,7 @@ pub mod game_inter_city;
 pub mod game_loadsave_controls;
 pub mod game_loadsave_lifecycle;
 pub mod game_mission_systems;
+pub mod game_options;
 pub mod game_spatial_sound;
 pub mod game_track_resources;
 pub mod game_weather_apply;
@@ -319,6 +320,7 @@ pub mod vehicle_wheel_pose;
 pub mod video_player;
 
 pub mod wagon_actor;
+pub mod weather_particles;
 pub mod web_path_graph;
 
 pub mod visual_replacement;
