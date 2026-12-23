@@ -2676,23 +2676,73 @@ impl ApplicationHandler for App {
 
 const MENU_WINDOW_TITLE: &str = "Lost Heaven Reborn — original menu / static scene inspection";
 
+/// Verified real Mafia (2002) scenes selectable from the Czech Main Menu (`3` / `S`).
+pub const VERIFIED_SCENES: &[(&str, &str)] = &[
+    ("MISE01", "Mise 01 - Nabidka, ktera se neodmita"),
+    ("00menu", "00menu - 3D Hlavni menu"),
+    ("intro", "Intro - Lost Heaven"),
+    ("intermezzo02", "Intermezzo 02"),
+    ("intermezzo03", "Intermezzo 03"),
+    ("intermezzo4", "Intermezzo 04"),
+    ("fmv intermezzo05", "Intermezzo 05"),
+    ("fmv konec", "Konec hry (FMV)"),
+    ("mise02-ulicka", "Mise 02 - Ulicka"),
+    ("mise02a-taxi", "Mise 02a - Taxikar"),
+    ("mise03-morello", "Mise 03 - Molotov Party"),
+    ("mise05-mesto", "Mise 05 - Fairplay (Mesto)"),
+    ("mise12-garage", "Mise 12 - Garaz"),
+    ("freeride", "Volna jizda - Mesto (Den)"),
+    ("freeridenoc", "Volna jizda - Mesto (Noc)"),
+    ("freeitaly", "Volna jizda - Mala Italie"),
+    ("freekrajina", "Volna jizda - Venkov (Den)"),
+    ("freekrajinanoc", "Volna jizda - Venkov (Noc)"),
+];
+
+/// Freeride location/time-of-day presets cycled via `4` / `N` in the Czech Main Menu.
+pub const FREERIDE_PRESETS: &[(&str, &str)] = &[
+    ("freeride", "Mesto - Den"),
+    ("freeridenoc", "Mesto - Noc"),
+    ("freeitaly", "Mala Italie"),
+    ("freekrajina", "Venkov - Den"),
+    ("freekrajinanoc", "Venkov - Noc"),
+];
+
 /// Live gameplay mission target launched directly from the Czech Main Menu.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum MenuGameplayLaunch {
     NewGameMise01,
     FreeRide,
+    CustomMission(String),
 }
 
 impl MenuGameplayLaunch {
-    fn mission_name(self) -> &'static str {
+    fn mission_name(&self) -> &str {
         match self {
             Self::NewGameMise01 => "MISE01",
             Self::FreeRide => lhr_engine::mission_load_session::FREERIDE_MISSION,
+            Self::CustomMission(name) => name.as_str(),
+        }
+    }
+
+    fn resolved_with_freeride_preset(self, preset_index: usize) -> Self {
+        match self {
+            Self::FreeRide => {
+                let idx = preset_index % FREERIDE_PRESETS.len();
+                let preset_mission = FREERIDE_PRESETS[idx].0;
+                if preset_mission
+                    .eq_ignore_ascii_case(lhr_engine::mission_load_session::FREERIDE_MISSION)
+                {
+                    Self::FreeRide
+                } else {
+                    Self::CustomMission(preset_mission.to_string())
+                }
+            }
+            other => other,
         }
     }
 
     fn build_config(
-        self,
+        &self,
         root: PathBuf,
         viewport: [u32; 2],
         linear_filtering: bool,
@@ -2701,7 +2751,11 @@ impl MenuGameplayLaunch {
             live_gameplay_host::InteractiveGameplayConfig::new(root, self.mission_name());
         config.viewport = viewport;
         config.linear_filtering = linear_filtering;
-        if self == Self::FreeRide {
+        if matches!(self, Self::FreeRide)
+            || self
+                .mission_name()
+                .eq_ignore_ascii_case(lhr_engine::mission_load_session::FREERIDE_MISSION)
+        {
             config.freeride_selection = Some(live_gameplay_host::default_freeride_selection());
         }
         config
@@ -2725,7 +2779,7 @@ enum MenuShellInput {
 }
 
 /// Pure transition decision for the Czech Main Menu <-> Live Gameplay shell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum MenuShellTransition {
     NoOp,
     ExitApp,
@@ -2795,7 +2849,7 @@ impl<S> MenuGameplayStateMachine<S> {
     fn launch(
         &mut self,
         launch: MenuGameplayLaunch,
-        start: impl FnOnce(MenuGameplayLaunch) -> Result<S, String>,
+        start: impl FnOnce(&MenuGameplayLaunch) -> Result<S, String>,
     ) -> Result<(), String> {
         if let Some((current, _)) = &self.active {
             return Err(format!(
@@ -2804,8 +2858,9 @@ impl<S> MenuGameplayStateMachine<S> {
                 current
             ));
         }
-        let session = start(launch)?;
-        self.active = Some((launch.mission_name().to_string(), session));
+        let mission_name = launch.mission_name().to_string();
+        let session = start(&launch)?;
+        self.active = Some((mission_name, session));
         Ok(())
     }
 
@@ -2883,6 +2938,72 @@ fn draw_menu_hover_underline(texture: &mut Texture, rect: [f32; 4]) {
     }
 }
 
+fn build_scene_selector_overlay(
+    selected_index: usize,
+) -> lhr_engine::session_hud_overlay::SceneSelectorOverlay {
+    let items = VERIFIED_SCENES
+        .iter()
+        .map(|(_, label)| (*label).to_string())
+        .collect();
+    lhr_engine::session_hud_overlay::SceneSelectorOverlay {
+        title: "VYBER SCENY / MISE".to_string(),
+        items,
+        selected_index: selected_index.min(VERIFIED_SCENES.len().saturating_sub(1)),
+        footer_hint: "SIPKY: VYBER  |  ENTER: SPUSTIT  |  ESC: ZAVRIT".to_string(),
+    }
+}
+
+/// Outcome of feeding a key press into the Main Menu Scene Selector (`3` / `S`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SceneSelectorKeyOutcome {
+    /// Key was not handled by the scene selector.
+    Ignored,
+    /// Selector opened, closed, or moved selection; menu overlay should refresh.
+    RefreshOverlay,
+    /// User pressed `Enter` on a verified scene; launch it as a live mission.
+    Launch(MenuGameplayLaunch),
+}
+
+fn handle_scene_selector_key(
+    open: &mut bool,
+    selected_index: &mut usize,
+    code: KeyCode,
+) -> SceneSelectorKeyOutcome {
+    if !*open {
+        if matches!(code, KeyCode::KeyS | KeyCode::Digit3) {
+            *open = true;
+            *selected_index = (*selected_index).min(VERIFIED_SCENES.len().saturating_sub(1));
+            return SceneSelectorKeyOutcome::RefreshOverlay;
+        }
+        return SceneSelectorKeyOutcome::Ignored;
+    }
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            *selected_index = (*selected_index + VERIFIED_SCENES.len() - 1) % VERIFIED_SCENES.len();
+            SceneSelectorKeyOutcome::RefreshOverlay
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            *selected_index = (*selected_index + 1) % VERIFIED_SCENES.len();
+            SceneSelectorKeyOutcome::RefreshOverlay
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            let (scene_id, _) = VERIFIED_SCENES[*selected_index % VERIFIED_SCENES.len()];
+            *open = false;
+            SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::CustomMission(scene_id.to_string()))
+        }
+        KeyCode::Escape | KeyCode::Digit3 => {
+            *open = false;
+            SceneSelectorKeyOutcome::RefreshOverlay
+        }
+        _ => SceneSelectorKeyOutcome::RefreshOverlay,
+    }
+}
+
+fn cycle_freeride_preset(index: &mut usize) -> (&'static str, &'static str) {
+    *index = (*index + 1) % FREERIDE_PRESETS.len();
+    FREERIDE_PRESETS[*index]
+}
+
 /// Single-`EventLoop` host shell that seamlessly switches the active window
 /// between the Czech Main Menu (`App`) and full live playable gameplay
 /// (`LiveGameplaySessionController`) without process restarts or nested loops.
@@ -2892,6 +3013,10 @@ struct MainShellApp {
     menu_freeride_rect: Option<[f32; 4]>,
     menu_pointer_physical: Option<[f32; 2]>,
     menu_freeride_hovered: bool,
+    scene_selector_open: bool,
+    scene_selector_index: usize,
+    freeride_preset_index: usize,
+    active_launch: Option<MenuGameplayLaunch>,
 }
 
 impl MainShellApp {
@@ -2902,7 +3027,34 @@ impl MainShellApp {
             menu_freeride_rect,
             menu_pointer_physical: None,
             menu_freeride_hovered: false,
+            scene_selector_open: false,
+            scene_selector_index: 0,
+            freeride_preset_index: 0,
+            active_launch: None,
         }
+    }
+
+    fn refresh_menu_overlay(&self) -> Result<(), String> {
+        if !self.scene_selector_open {
+            return self.app.refresh_menu();
+        }
+        if let (Some(ui), Some(renderer)) = (&self.app.ui, &self.app.renderer) {
+            let mut pixels = ui.pixels();
+            let telemetry = lhr_engine::session_hud_overlay::LiveHudTelemetry {
+                scene_selector: Some(build_scene_selector_overlay(self.scene_selector_index)),
+                ..lhr_engine::session_hud_overlay::LiveHudTelemetry::default()
+            };
+            lhr_engine::session_hud_overlay::composite_hud_rgba8(
+                &mut pixels.rgba,
+                pixels.width,
+                pixels.height,
+                &telemetry,
+            );
+            if let Some(last_mesh) = self.app.scene.meshes.len().checked_sub(1) {
+                renderer.update_texture(last_mesh, &pixels)?;
+            }
+        }
+        Ok(())
     }
 
     fn interactive_menu_active(&self) -> bool {
@@ -2980,6 +3132,7 @@ impl MainShellApp {
     }
 
     fn start_live_gameplay(&mut self, event_loop: &ActiveEventLoop, launch: MenuGameplayLaunch) {
+        let launch = launch.resolved_with_freeride_preset(self.freeride_preset_index);
         let Some(root) = self.app.options.root.clone() else {
             eprintln!("Cannot start live gameplay without --root installation directory");
             return;
@@ -3023,11 +3176,9 @@ impl MainShellApp {
             return;
         };
 
-        println!(
-            "Czech Main Menu -> launching live playable '{}'...",
-            launch.mission_name()
-        );
-        let launch_result = self.state.launch(launch, |_| {
+        let launch_mission_label = launch.mission_name().to_string();
+        println!("Czech Main Menu -> launching live playable '{launch_mission_label}'...");
+        let launch_result = self.state.launch(launch.clone(), |_| {
             live_gameplay_host::LiveGameplaySessionController::start_on_swapchain(
                 gameplay_config,
                 adapter,
@@ -3037,6 +3188,8 @@ impl MainShellApp {
         });
         match launch_result {
             Ok(()) => {
+                self.active_launch = Some(launch);
+                self.scene_selector_open = false;
                 self.app.keys.clear();
                 self.app.menu_shift = false;
                 self.app.pointer.leave();
@@ -3051,8 +3204,7 @@ impl MainShellApp {
             }
             Err(error) => {
                 eprintln!(
-                    "Cannot start live gameplay '{}': {error}; staying on Czech Main Menu",
-                    launch.mission_name()
+                    "Cannot start live gameplay '{launch_mission_label}': {error}; staying on Czech Main Menu",
                 );
                 if let Err(reconfig_err) = self.reconfigure_menu_swapchain() {
                     self.app.fail(
@@ -3067,7 +3219,36 @@ impl MainShellApp {
         }
     }
 
+    fn restart_live_gameplay(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(relaunch) = self.active_launch.clone() else {
+            self.return_to_main_menu(event_loop);
+            return;
+        };
+        match self
+            .state
+            .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
+        {
+            Ok(Some(report)) => {
+                println!(
+                    "Restarting live gameplay '{}': previous ticks={} zero_leaks={} owned_counts={:?}",
+                    report.mission,
+                    report.ticks_executed,
+                    report.zero_leaks,
+                    report.owned_counts_after_disposal,
+                );
+            }
+            Ok(None) => return,
+            Err(error) => {
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        }
+        self.active_launch = None;
+        self.start_live_gameplay(event_loop, relaunch);
+    }
+
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
+        self.active_launch = None;
         match self
             .state
             .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
@@ -3157,24 +3338,37 @@ impl ApplicationHandler for MainShellApp {
                     ..
                 } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        let outcome = self.state.active_mut().map_or(
-                            live_gameplay_host::GameplayKeyOutcome::Continue,
-                            |controller| {
-                                controller.on_key(code, event.state, event.repeat, is_synthetic)
-                            },
-                        );
-                        if outcome == live_gameplay_host::GameplayKeyOutcome::ExitRequested {
-                            let phase = self.state.phase();
-                            if let MenuShellPhase::LiveGameplay { mission } = &phase {
-                                println!(
-                                    "Esc pressed in live gameplay '{mission}'; tearing down to Czech Main Menu..."
-                                );
-                            }
-                            let transition = resolve_menu_shell_transition(
-                                &phase,
-                                MenuShellInput::GameplayEscape,
+                        let pause_action = self.state.active_mut().and_then(|controller| {
+                            let _ = controller.handle_key(
+                                code,
+                                event.state,
+                                event.repeat,
+                                is_synthetic,
                             );
-                            self.dispatch_menu_transition(event_loop, transition);
+                            controller.take_pause_action()
+                        });
+                        match pause_action {
+                            Some(live_gameplay_host::PauseMenuAction::RestartMission) => {
+                                self.restart_live_gameplay(event_loop);
+                            }
+                            Some(live_gameplay_host::PauseMenuAction::ReturnToMainMenu) => {
+                                let phase = self.state.phase();
+                                if let MenuShellPhase::LiveGameplay { mission } = &phase {
+                                    println!(
+                                        "Returning from live gameplay '{mission}' to Czech Main Menu..."
+                                    );
+                                }
+                                let transition = resolve_menu_shell_transition(
+                                    &phase,
+                                    MenuShellInput::GameplayEscape,
+                                );
+                                self.dispatch_menu_transition(event_loop, transition);
+                            }
+                            Some(live_gameplay_host::PauseMenuAction::QuitApp) => {
+                                self.teardown_live_gameplay_for_exit();
+                                event_loop.exit();
+                            }
+                            Some(live_gameplay_host::PauseMenuAction::Resume) | None => {}
                         }
                     }
                 }
@@ -3229,6 +3423,56 @@ impl ApplicationHandler for MainShellApp {
         }
 
         if self.interactive_menu_active() {
+            if self.scene_selector_open {
+                if let WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } = &event
+                {
+                    if key_event.state == ElementState::Pressed && !*is_synthetic {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let allow_repeat = matches!(
+                                code,
+                                KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::KeyW
+                                    | KeyCode::KeyS
+                            );
+                            if !key_event.repeat || allow_repeat {
+                                match handle_scene_selector_key(
+                                    &mut self.scene_selector_open,
+                                    &mut self.scene_selector_index,
+                                    code,
+                                ) {
+                                    SceneSelectorKeyOutcome::RefreshOverlay => {
+                                        if let Err(error) = self.refresh_menu_overlay() {
+                                            self.app.fail(event_loop, &error);
+                                        }
+                                        if let Some(window) = self.app.window.as_ref() {
+                                            window.request_redraw();
+                                        }
+                                    }
+                                    SceneSelectorKeyOutcome::Launch(launch) => {
+                                        println!(
+                                            "Scene selector launching verified scene '{}'...",
+                                            launch.mission_name()
+                                        );
+                                        self.dispatch_menu_transition(
+                                            event_loop,
+                                            MenuShellTransition::EnterLiveGameplay(launch),
+                                        );
+                                    }
+                                    SceneSelectorKeyOutcome::Ignored => {}
+                                }
+                            }
+                        }
+                    }
+                    // Consume all keyboard input while Scene Selector modal is open so held
+                    // keys never fall through to the underlying Czech Main Menu.
+                    return;
+                }
+            }
             match &event {
                 WindowEvent::KeyboardInput {
                     event: key_event,
@@ -3239,6 +3483,45 @@ impl ApplicationHandler for MainShellApp {
                     && !*is_synthetic =>
                 {
                     if let PhysicalKey::Code(code) = key_event.physical_key {
+                        match handle_scene_selector_key(
+                            &mut self.scene_selector_open,
+                            &mut self.scene_selector_index,
+                            code,
+                        ) {
+                            SceneSelectorKeyOutcome::RefreshOverlay => {
+                                if let Err(error) = self.refresh_menu_overlay() {
+                                    self.app.fail(event_loop, &error);
+                                }
+                                if let Some(window) = self.app.window.as_ref() {
+                                    window.request_redraw();
+                                }
+                                return;
+                            }
+                            SceneSelectorKeyOutcome::Launch(launch) => {
+                                println!(
+                                    "Scene selector launching verified scene '{}'...",
+                                    launch.mission_name()
+                                );
+                                self.dispatch_menu_transition(
+                                    event_loop,
+                                    MenuShellTransition::EnterLiveGameplay(launch),
+                                );
+                                return;
+                            }
+                            SceneSelectorKeyOutcome::Ignored => {}
+                        }
+                        if matches!(code, KeyCode::KeyN | KeyCode::Digit4) {
+                            let (preset_id, preset_label) =
+                                cycle_freeride_preset(&mut self.freeride_preset_index);
+                            println!(
+                                "Freeride preset [{}/{}]: {} ({})",
+                                self.freeride_preset_index + 1,
+                                FREERIDE_PRESETS.len(),
+                                preset_id,
+                                preset_label,
+                            );
+                            return;
+                        }
                         match code {
                             KeyCode::Enter | KeyCode::NumpadEnter => {
                                 let action = self.app.ui.as_ref().unwrap().activate();
@@ -3277,6 +3560,9 @@ impl ApplicationHandler for MainShellApp {
                     button: MouseButton::Left,
                     ..
                 } => {
+                    if self.scene_selector_open {
+                        return;
+                    }
                     let size = self.app.window.as_ref().unwrap().inner_size();
                     let viewport = [size.width, size.height];
                     if self
@@ -3312,6 +3598,9 @@ impl ApplicationHandler for MainShellApp {
                     return;
                 }
                 WindowEvent::CursorMoved { .. } => {
+                    if self.scene_selector_open {
+                        return;
+                    }
                     self.app.window_event(event_loop, window_id, event);
                     self.update_freeride_hover(event_loop);
                     return;
@@ -4234,7 +4523,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: Nová hra (Enter/click/1) -> live MISE01, Volná jízda (click/F/2) -> live Freeride, Konec (Esc) -> exit"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (18 scén), 4/N = Režim Volné jízdy, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -5468,7 +5757,7 @@ mod menu_live_gameplay_state_machine_tests {
     }
 
     impl TestLiveSession {
-        fn open(root: &std::path::Path, launch: MenuGameplayLaunch) -> Result<Self, String> {
+        fn open(root: &std::path::Path, launch: &MenuGameplayLaunch) -> Result<Self, String> {
             let installation = lhr_assets::Installation::open(root)
                 .map_err(|error| format!("open test installation: {error}"))?;
             let session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
@@ -5659,5 +5948,104 @@ mod menu_live_gameplay_state_machine_tests {
             Some([f32::NAN, 280.8]),
             [1280, 720]
         ));
+    }
+
+    #[test]
+    fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
+        assert_eq!(VERIFIED_SCENES.len(), 18);
+        assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
+        for (scene_id, _) in VERIFIED_SCENES {
+            let launch = MenuGameplayLaunch::CustomMission((*scene_id).to_string());
+            let cfg = launch.build_config(PathBuf::from("game"), [1280, 720], false);
+            assert!(
+                cfg.validate().is_ok(),
+                "verified scene '{scene_id}' must pass config validation"
+            );
+        }
+
+        // Scene selector toggle, navigation wrap, launch, and Esc close.
+        let mut open = false;
+        let mut idx = 0usize;
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::KeyA),
+            SceneSelectorKeyOutcome::Ignored
+        );
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::KeyS),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert!(open);
+        assert_eq!(idx, 0);
+
+        // ArrowUp wraps 0 -> 17 ("freekrajinanoc").
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::ArrowUp),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(idx, VERIFIED_SCENES.len() - 1);
+
+        // ArrowDown wraps back to 0 ("MISE01"), then 1 ("00menu").
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::ArrowDown),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(idx, 0);
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::ArrowDown),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(idx, 1);
+
+        let overlay = build_scene_selector_overlay(idx);
+        assert_eq!(overlay.title, "VYBER SCENY / MISE");
+        assert_eq!(overlay.items.len(), 18);
+        assert_eq!(overlay.selected_index, 1);
+
+        // Enter launches CustomMission("00menu") and closes selector.
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::Enter),
+            SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::CustomMission("00menu".into()))
+        );
+        assert!(!open);
+
+        // Digit3 opens, Esc closes.
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::Digit3),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert!(open);
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::Escape),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
+        assert!(!open);
+
+        // Freeride preset cycling covers all 5 presets and wraps cleanly.
+        assert_eq!(FREERIDE_PRESETS.len(), 5);
+        let mut preset_idx = 0usize;
+        assert_eq!(
+            MenuGameplayLaunch::FreeRide
+                .resolved_with_freeride_preset(preset_idx)
+                .mission_name(),
+            "freeride"
+        );
+        let expected_presets = [
+            "freeridenoc",
+            "freeitaly",
+            "freekrajina",
+            "freekrajinanoc",
+            "freeride",
+        ];
+        for expected in expected_presets {
+            let (id, _label) = cycle_freeride_preset(&mut preset_idx);
+            assert_eq!(id, expected);
+            assert_eq!(
+                MenuGameplayLaunch::FreeRide
+                    .resolved_with_freeride_preset(preset_idx)
+                    .mission_name(),
+                expected
+            );
+        }
     }
 }

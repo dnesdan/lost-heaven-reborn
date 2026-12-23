@@ -233,7 +233,24 @@ pub struct GameplaySessionState {
     pub weapons: LiveWeaponInventory,
     pub police_alert: PoliceAlertKind,
     pub police_progress: f32,
+    pub mise01: crate::mise01_mission::Mise01MissionState,
     pub initialized_from_scene: bool,
+}
+
+impl GameplaySessionState {
+    /// Activate (or deactivate) the `MISE01` mission state machine for `mission_name`.
+    pub fn enable_mise01_mission(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+    }
 }
 
 /// Observable per-frame summary returned by [`MissionLoadSession::tick_gameplay`].
@@ -485,6 +502,18 @@ impl MissionLoadSession {
         &self.gameplay_tick
     }
 
+    /// Enable the `MISE01` ("Nabídka, která se neodmítá") mission state machine
+    /// when booting `MISE01` (no-op / inactive for other mission names).
+    pub fn enable_mise01_mission(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.gameplay_tick
+            .enable_mise01_mission(mission_name, start_pos, start_yaw);
+    }
+
     /// Whether vehicle headlights are currently enabled (respecting interactive
     /// `L` override, falling back to `session.game_inline.night_mission()`).
     pub fn headlights_active(&self) -> bool {
@@ -588,13 +617,25 @@ impl MissionLoadSession {
         let _ = sync_gameplay_audio(self, &mut audio_bridge, &cue_input);
         self.gameplay_tick.audio_bridge = audio_bridge;
 
+        let car_speed_kmh = self.gameplay_tick.car_speed_mps.abs() * 3.6;
+        if self.gameplay_tick.mise01.active {
+            let player_yaw = self.gameplay_tick.player_yaw;
+            self.gameplay_tick.mise01.tick(
+                clamped_ms,
+                core.player_pos,
+                player_yaw,
+                in_car,
+                car_speed_kmh,
+            );
+        }
+
         Ok(GameTickReport {
             tick_count: self.gameplay_tick.tick_count,
             dt_ms: clamped_ms,
             player_pos: core.player_pos,
             player_yaw: self.gameplay_tick.player_yaw,
             in_car,
-            car_speed_kmh: self.gameplay_tick.car_speed_mps.abs() * 3.6,
+            car_speed_kmh,
             car_gear: self.gameplay_tick.car_gear,
             camera_pos: core.camera_pos,
             camera_target: core.camera_target,

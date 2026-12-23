@@ -165,6 +165,7 @@ pub mod menu_shared_resources;
 pub mod menu_startup_language;
 pub mod menu_text_drawing;
 pub mod mesh_bounds;
+pub mod mise01_mission;
 pub mod mission_actor_lists;
 pub mod mission_actor_stream;
 pub mod mission_components;

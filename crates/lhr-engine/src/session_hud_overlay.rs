@@ -35,6 +35,12 @@ pub enum RadarBlipKind {
     TrafficCar,
     /// Living-city streetcar / railway tram moving along Lost Heaven's rails.
     RailwayTram,
+    /// Mission waypoint / destination objective (e.g., Salieri's Bar / taxi target),
+    /// rendered as a distinct antique-gold diamond on the mini-radar.
+    Objective,
+    /// Hostile pursuer vehicle (e.g., Morello's gangster car),
+    /// rendered as a bright pulsing/ringed crimson dot on the mini-radar.
+    Pursuer,
 }
 
 /// Active 1930s Lost Heaven Police alert level rendered in the top-center HUD
@@ -163,6 +169,45 @@ pub fn resolve_staged_objective(
     None
 }
 
+/// 1930s Mafia pause menu modal overlay rendered centered over the HUD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PauseMenuOverlay {
+    pub title: String,
+    pub items: Vec<String>,
+    pub selected_index: usize,
+    pub footer_hint: String,
+}
+
+impl PauseMenuOverlay {
+    /// Standard Czech 1930s Mafia pause menu with `selected_index` highlighted.
+    pub fn czech_default(selected_index: usize) -> Self {
+        let items = vec![
+            "POKRACOVAT".to_string(),
+            "RESTARTOVAT MISI".to_string(),
+            "HLAVNI MENU".to_string(),
+            "KONEC".to_string(),
+        ];
+        Self {
+            title: "HRA POZASTAVENA".to_string(),
+            selected_index: selected_index.min(items.len().saturating_sub(1)),
+            items,
+            footer_hint: "SIPKY: VYBER  |  ENTER: POTVRDIT  |  ESC: ZPET".to_string(),
+        }
+    }
+}
+
+/// 1930s Mafia scene / mission selector modal overlay rendered centered over the HUD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneSelectorOverlay {
+    pub title: String,
+    pub items: Vec<String>,
+    pub selected_index: usize,
+    pub footer_hint: String,
+}
+
+/// Type alias for [`LiveHudTelemetry`].
+pub type HudState = LiveHudTelemetry;
+
 /// Live per-frame gameplay HUD telemetry snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveHudTelemetry {
@@ -213,6 +258,14 @@ pub struct LiveHudTelemetry {
     pub weapon_holstered: bool,
     /// `true` when vehicle headlights are switched on (shows `"SVETLA"` pill beside dial).
     pub headlights_on: bool,
+    /// Optional top-center 1930s crimson/gold mission banner (e.g. `"MISE SPLNENA"`).
+    pub mission_banner: Option<String>,
+    /// Optional distance in meters appended neatly to the objective box (e.g. `"(142 m)"`).
+    pub objective_distance_m: Option<f32>,
+    /// Optional 1930s Mafia pause menu modal overlay.
+    pub pause_menu: Option<PauseMenuOverlay>,
+    /// Optional 1930s Mafia scene selector modal overlay.
+    pub scene_selector: Option<SceneSelectorOverlay>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -240,6 +293,10 @@ impl Default for LiveHudTelemetry {
             weapon_ammo: None,
             weapon_holstered: true,
             headlights_on: false,
+            mission_banner: None,
+            objective_distance_m: None,
+            pause_menu: None,
+            scene_selector: None,
         }
     }
 }
@@ -487,6 +544,10 @@ pub fn telemetry_from_session_with_text(
         weapon_ammo: Some((active_weapon.loaded, active_weapon.reserve)),
         weapon_holstered: tick_state.weapons.holstered,
         headlights_on,
+        mission_banner: None,
+        objective_distance_m: None,
+        pause_menu: None,
+        scene_selector: None,
     }
 }
 
@@ -662,6 +723,56 @@ pub fn build_hud_overlay_vertices(
                         by,
                         tram_half,
                         rgba_u8_to_f32(COL_RADAR_TRAM_STEEL_BLUE),
+                    );
+                }
+                RadarBlipKind::Objective => {
+                    let obj_half = (3.4 * layout.scale).max(1.4);
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        obj_half + (1.0 * layout.scale).max(0.6),
+                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_BORDER),
+                    );
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        obj_half,
+                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_GOLD),
+                    );
+                }
+                RadarBlipKind::Pursuer => {
+                    let pulse = if (telemetry.fps_or_tick / 10).is_multiple_of(2) {
+                        1.2
+                    } else {
+                        0.9
+                    };
+                    let ring_half = (3.6 * layout.scale * pulse).max(1.5);
+                    let dot_half = (2.8 * layout.scale).max(1.1);
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - ring_half,
+                        by - ring_half,
+                        ring_half * 2.0,
+                        ring_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_PURSUER_RING),
+                    );
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - dot_half,
+                        by - dot_half,
+                        dot_half * 2.0,
+                        dot_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_PURSUER_CRIMSON),
                     );
                 }
             }
@@ -1097,6 +1208,91 @@ pub fn build_hud_overlay_vertices(
         );
     }
 
+    // 9. Top-center 1930s crimson/gold mission banner (when mission_banner is non-empty).
+    if let Some(banner) = mission_banner_geometry(viewport[0], viewport[1], &layout, telemetry) {
+        let bn_bw = (1.8 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            banner.x,
+            banner.y,
+            banner.w,
+            banner.h,
+            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            banner.x + bn_bw,
+            banner.y + bn_bw,
+            (banner.w - 2.0 * bn_bw).max(1.0),
+            (banner.h - 2.0 * bn_bw).max(1.0),
+            rgba_u8_to_f32(COL_MISSION_BANNER_BG),
+        );
+    }
+
+    // 10. Centered 1930s modal overlay (scene selector or pause menu).
+    let active_modal = telemetry
+        .scene_selector
+        .as_ref()
+        .map(|s| {
+            modal_menu_geometry(
+                viewport[0],
+                viewport[1],
+                &s.title,
+                &s.items,
+                s.selected_index,
+                &s.footer_hint,
+            )
+        })
+        .or_else(|| {
+            telemetry.pause_menu.as_ref().map(|p| {
+                modal_menu_geometry(
+                    viewport[0],
+                    viewport[1],
+                    &p.title,
+                    &p.items,
+                    p.selected_index,
+                    &p.footer_hint,
+                )
+            })
+        });
+    if let Some(modal) = active_modal {
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            0.0,
+            0.0,
+            w,
+            h,
+            rgba_u8_to_f32(COL_MODAL_SCRIM),
+        );
+        let mbw = (2.0 * modal.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            modal.x,
+            modal.y,
+            modal.w,
+            modal.h,
+            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            modal.x + mbw,
+            modal.y + mbw,
+            (modal.w - 2.0 * mbw).max(1.0),
+            (modal.h - 2.0 * mbw).max(1.0),
+            rgba_u8_to_f32(COL_MODAL_BG),
+        );
+    }
+
     quads
 }
 
@@ -1208,8 +1404,14 @@ pub fn composite_hud_rgba8(rgba: &mut [u8], width: u32, height: u32, telemetry: 
         draw_headlights_pill(&mut canvas, &layout, telemetry);
     }
     draw_police_alert_badge(&mut canvas, &layout, telemetry);
+    draw_mission_banner(&mut canvas, &layout, telemetry);
     draw_subtitle_bar(&mut canvas, &layout, telemetry);
     draw_objective_card(&mut canvas, &layout, telemetry);
+    if let Some(ref selector) = telemetry.scene_selector {
+        draw_scene_selector_overlay(&mut canvas, selector);
+    } else if let Some(ref pause) = telemetry.pause_menu {
+        draw_pause_menu_overlay(&mut canvas, pause);
+    }
 }
 
 /// Load a PNG from `png_path`, alpha-composite the 1930s Mafia HUD onto its
@@ -1259,6 +1461,17 @@ const COL_RADAR_CAR_GOLD: [u8; 4] = [246, 204, 86, 255];
 const COL_RADAR_TRAFFIC_AMBER: [u8; 4] = [218, 152, 64, 215];
 const COL_RADAR_TRAM_STEEL_BLUE: [u8; 4] = [90, 175, 245, 255];
 const COL_RADAR_TRAM_BORDER: [u8; 4] = [10, 18, 28, 235];
+const COL_RADAR_OBJECTIVE_GOLD: [u8; 4] = [255, 212, 64, 255];
+const COL_RADAR_OBJECTIVE_BORDER: [u8; 4] = [44, 28, 8, 245];
+const COL_RADAR_PURSUER_CRIMSON: [u8; 4] = [238, 28, 28, 255];
+const COL_RADAR_PURSUER_RING: [u8; 4] = [255, 118, 96, 235];
+const COL_MISSION_BANNER_BG: [u8; 4] = [84, 14, 14, 236];
+const COL_MISSION_BANNER_INNER: [u8; 4] = [56, 10, 10, 224];
+const COL_MODAL_SCRIM: [u8; 4] = [8, 7, 6, 178];
+const COL_MODAL_BG: [u8; 4] = [18, 15, 13, 242];
+const COL_MODAL_HEADER_BG: [u8; 4] = [44, 14, 14, 244];
+const COL_MODAL_ACTIVE_ROW: [u8; 4] = [138, 24, 20, 234];
+const COL_MODAL_ROW_ALT: [u8; 4] = [28, 24, 20, 110];
 const COL_POLICE_NAVY_BG: [u8; 4] = [14, 24, 48, 232];
 const COL_POLICE_NAVY_WANTED_BG: [u8; 4] = [20, 18, 42, 238];
 const COL_POLICE_SIREN_RED: [u8; 4] = [226, 44, 38, 255];
@@ -2103,6 +2316,9 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
                         r_in,
                     );
                 }
+                RadarBlipKind::Objective | RadarBlipKind::Pursuer => {
+                    // Rendered in the priority mission-contact pass above ambient traffic.
+                }
             }
         }
     }
@@ -2126,6 +2342,102 @@ fn draw_radar_widget(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &Li
             };
             canvas.fill_circle_clipped_aa(bx, by, blip_r + 1.0 * sc, [8, 8, 8, 220], cx, cy, r_in);
             canvas.fill_circle_clipped_aa(bx, by, blip_r, blip_color, cx, cy, r_in);
+        }
+    }
+
+    // Priority mission contacts: Objective (gold diamond) & Pursuer (pulsing ringed crimson dot).
+    let obj_half = (3.6 * sc).max(1.5);
+    let pursuer_r = (3.2 * sc).max(1.3);
+    let pursuer_pulse = if (telemetry.fps_or_tick / 10).is_multiple_of(2) {
+        1.25
+    } else {
+        0.92
+    };
+    for blip in &telemetry.traffic_blips {
+        if !matches!(blip.kind, RadarBlipKind::Objective | RadarBlipKind::Pursuer) {
+            continue;
+        }
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            blip.world_xz,
+            RADAR_WORLD_RANGE_METERS,
+            r_in,
+            sc,
+        ) {
+            let bx = cx + ox;
+            let by = cy + oy;
+            match blip.kind {
+                RadarBlipKind::Objective => {
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        obj_half + (1.2 * sc).max(0.7),
+                        COL_RADAR_OBJECTIVE_BORDER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        obj_half,
+                        COL_RADAR_OBJECTIVE_GOLD,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        (obj_half * 0.35).max(0.6),
+                        COL_IVORY_BRIGHT,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                RadarBlipKind::Pursuer => {
+                    let ring_r = pursuer_r * pursuer_pulse + (1.5 * sc).max(0.7);
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        ring_r + (0.9 * sc).max(0.5),
+                        [12, 4, 4, 210],
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        ring_r,
+                        COL_RADAR_PURSUER_RING,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        pursuer_r + (0.6 * sc).max(0.35),
+                        [24, 6, 6, 225],
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_circle_clipped_aa(
+                        bx,
+                        by,
+                        pursuer_r,
+                        COL_RADAR_PURSUER_CRIMSON,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2760,9 +3072,15 @@ fn objective_card_geometry(
     telemetry: &LiveHudTelemetry,
 ) -> Option<ObjectiveCardGeometry> {
     let raw = telemetry.objective_text.as_deref()?;
-    let cleaned = clean_hud_localized_text(raw);
+    let mut cleaned = clean_hud_localized_text(raw);
     if cleaned.is_empty() {
         return None;
+    }
+    if let Some(dist_m) = telemetry.objective_distance_m {
+        if dist_m.is_finite() && dist_m >= 0.0 {
+            let rounded = dist_m.round() as u32;
+            cleaned.push_str(&format!(" ({rounded} m)"));
+        }
     }
 
     let w = width as f32;
@@ -3358,6 +3676,545 @@ fn draw_headlights_pill(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: 
     }
 }
 
+#[derive(Clone, Debug)]
+struct MissionBannerGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_y: f32,
+    text_scale: i32,
+    line_step: i32,
+    lines: Vec<String>,
+}
+
+fn mission_banner_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<MissionBannerGeometry> {
+    let raw = telemetry.mission_banner.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (16.0 * sc).max(4.0);
+    let pad_y = (8.0 * sc).max(2.0);
+
+    // Keep within the top-center corridor so we do not collide with the radar or objective card.
+    let radar_right = layout.radar_cx + layout.radar_outer_r + (12.0 * sc).max(2.0);
+    let corridor_w = (w - 2.0 * radar_right).max(w * 0.44);
+    let max_banner_w = corridor_w.min((w - 2.0 * margin).max(16.0));
+    let inner_w = (max_banner_w - 2.0 * pad_x).max(8.0);
+
+    let single_w_scale2 = text_width_px(&cleaned, 2) as f32;
+    let text_scale = if width >= 960 && single_w_scale2 <= inner_w {
+        2
+    } else {
+        1
+    };
+    let char_step = (6 * text_scale) as f32;
+    let max_chars = ((inner_w / char_step).floor() as usize).max(6);
+    let lines = wrap_hud_lines(&cleaned, max_chars, 2);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let max_line_w = lines
+        .iter()
+        .map(|l| text_width_px(l, text_scale) as f32)
+        .fold(0.0f32, f32::max);
+    let min_banner_w = (140.0 * sc).min(max_banner_w);
+    let banner_w =
+        (max_line_w + 2.0 * pad_x + (16.0 * sc).max(4.0)).clamp(min_banner_w, max_banner_w);
+
+    let line_h = (7 * text_scale) as f32;
+    let line_gap = (4.0 * sc).max(2.0);
+    let line_step = (line_h + line_gap).round() as i32;
+    let text_block_h = if sc >= 0.55 {
+        line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32)
+    } else {
+        (8.0 * sc).max(4.0)
+    };
+    let banner_h = (text_block_h + 2.0 * pad_y).min((h * 0.24).max(10.0));
+
+    let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
+    let base_y = if let Some(pol) = police_alert_geometry(width, height, layout, telemetry) {
+        pol.y + pol.h + (8.0 * sc).max(2.0)
+    } else {
+        margin
+    };
+    let y = base_y.clamp(0.0, (h - banner_h).max(0.0));
+
+    Some(MissionBannerGeometry {
+        x,
+        y,
+        w: banner_w,
+        h: banner_h,
+        pad_y,
+        text_scale,
+        line_step,
+        lines,
+    })
+}
+
+fn draw_mission_banner(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let Some(geom) =
+        mission_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + 1930s crimson-mahogany banner backing.
+    canvas.fill_rect(
+        geom.x + 2.5 * sc,
+        geom.y + 2.5 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 145],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_MISSION_BANNER_BG);
+
+    // Double antique-gold Art Deco frame.
+    let outer_t = (2.0 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_HIGHLIGHT);
+    if geom.w > 14.0 && geom.h > 12.0 {
+        let inset = outer_t + (1.8 * sc).max(1.0);
+        let inner_w = (geom.w - 2.0 * inset).max(1.0);
+        let inner_h = (geom.h - 2.0 * inset).max(1.0);
+        canvas.fill_rect(
+            geom.x + inset,
+            geom.y + inset,
+            inner_w,
+            inner_h,
+            COL_MISSION_BANNER_INNER,
+        );
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            inner_w,
+            inner_h,
+            (1.0 * sc).max(0.7),
+            COL_BRASS_OUTER,
+        );
+    }
+
+    // Flanking antique-gold Art Deco diamonds when banner is wide enough.
+    if geom.w >= 80.0 * sc && geom.h >= 16.0 * sc {
+        let diam_r = (3.2 * sc).max(1.4);
+        let cy = geom.y + geom.h * 0.5;
+        let left_x = geom.x + (11.0 * sc).max(5.0);
+        let right_x = geom.x + geom.w - (11.0 * sc).max(5.0);
+        canvas.fill_diamond_clipped_aa(
+            left_x,
+            cy,
+            diam_r,
+            COL_BRASS_HIGHLIGHT,
+            left_x,
+            cy,
+            diam_r + 2.0,
+        );
+        canvas.fill_diamond_clipped_aa(
+            right_x,
+            cy,
+            diam_r,
+            COL_BRASS_HIGHLIGHT,
+            right_x,
+            cy,
+            diam_r + 2.0,
+        );
+    }
+
+    if sc >= 0.55 {
+        let start_y = (geom.y + geom.pad_y).round() as i32;
+        for (idx, line) in geom.lines.iter().enumerate() {
+            let lw = text_width_px(line, geom.text_scale) as f32;
+            let tx = (geom.x + (geom.w - lw) * 0.5).round() as i32;
+            let ty = start_y + (idx as i32) * geom.line_step;
+            canvas.draw_text(tx, ty, line, geom.text_scale, COL_IVORY_BRIGHT, true);
+        }
+    }
+}
+
+const MAX_VISIBLE_MODAL_ITEMS: usize = 10;
+
+#[derive(Clone, Debug)]
+struct ModalMenuGeometry {
+    scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    header_h: f32,
+    footer_h: f32,
+    list_y: f32,
+    row_h: f32,
+    pad_x: f32,
+    title_scale: i32,
+    item_scale: i32,
+    selected: usize,
+    scroll_start: usize,
+    visible_rows: usize,
+    total_items: usize,
+}
+
+fn truncate_hud_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn modal_menu_geometry(
+    width: u32,
+    height: u32,
+    title: &str,
+    items: &[String],
+    selected_index: usize,
+    footer_hint: &str,
+) -> ModalMenuGeometry {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let msc = (w / 640.0).min(h / 360.0).clamp(0.25, 1.35);
+
+    let title_scale = if width >= 960 && height >= 540 { 2 } else { 1 };
+    let item_scale = if width >= 1100 && height >= 620 && items.len() <= 6 {
+        2
+    } else {
+        1
+    };
+
+    let pad_x = (20.0 * msc.clamp(0.6, 1.2)).max(4.0);
+    let header_h = (if title_scale >= 2 { 44.0 } else { 26.0 } * msc.clamp(0.75, 1.15))
+        .max(14.0)
+        .min(h * 0.24);
+    let footer_h = (26.0 * msc.clamp(0.75, 1.15)).max(12.0).min(h * 0.18);
+    let list_pad_y = (10.0 * msc.clamp(0.6, 1.15)).max(3.0);
+    let row_h = (if item_scale >= 2 { 30.0 } else { 20.0 } * msc.clamp(0.75, 1.15)).max(11.0);
+
+    let max_panel_h = (h * 0.88).max(24.0);
+    let avail_list_h = (max_panel_h - header_h - footer_h - 2.0 * list_pad_y).max(row_h);
+    let max_rows_by_h = (avail_list_h / row_h).floor().max(1.0) as usize;
+    let visible_rows = if items.is_empty() {
+        0
+    } else {
+        items.len().min(MAX_VISIBLE_MODAL_ITEMS).min(max_rows_by_h)
+    };
+
+    let selected = if items.is_empty() {
+        0
+    } else {
+        selected_index.min(items.len() - 1)
+    };
+    let scroll_start = if items.len() <= visible_rows || visible_rows == 0 {
+        0
+    } else {
+        let half = visible_rows / 2;
+        selected
+            .saturating_sub(half)
+            .min(items.len().saturating_sub(visible_rows))
+    };
+
+    let title_w = text_width_px(title, title_scale) as f32 + (48.0 * msc.clamp(0.6, 1.2));
+    let footer_w = text_width_px(footer_hint, 1) as f32;
+    let max_item_w = items
+        .iter()
+        .map(|it| text_width_px(it, item_scale) as f32 + (24.0 * item_scale as f32))
+        .fold(0.0f32, f32::max);
+    let desired_w = title_w.max(footer_w).max(max_item_w) + 2.0 * pad_x + 18.0;
+    let max_panel_w = (w * 0.86).clamp(24.0, 760.0);
+    let min_panel_w = (300.0 * msc.clamp(0.75, 1.2)).min(max_panel_w);
+    let panel_w = desired_w.clamp(min_panel_w, max_panel_w);
+
+    let list_block_h = if visible_rows == 0 {
+        row_h
+    } else {
+        (visible_rows as f32) * row_h
+    };
+    let panel_h = (header_h + 2.0 * list_pad_y + list_block_h + footer_h).min(max_panel_h);
+    let x = ((w - panel_w) * 0.5).clamp(0.0, (w - panel_w).max(0.0));
+    let y = ((h - panel_h) * 0.5).clamp(0.0, (h - panel_h).max(0.0));
+    let list_y = y + header_h + list_pad_y;
+
+    ModalMenuGeometry {
+        scale: msc,
+        x,
+        y,
+        w: panel_w,
+        h: panel_h,
+        header_h,
+        footer_h,
+        list_y,
+        row_h,
+        pad_x,
+        title_scale,
+        item_scale,
+        selected,
+        scroll_start,
+        visible_rows,
+        total_items: items.len(),
+    }
+}
+
+fn draw_modal_menu_overlay(
+    canvas: &mut Canvas<'_>,
+    title: &str,
+    items: &[String],
+    selected_index: usize,
+    footer_hint: &str,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as u32;
+    let h = canvas.height as u32;
+    let geom = modal_menu_geometry(w, h, title, items, selected_index, footer_hint);
+    let msc = geom.scale;
+
+    // 1. Fullscreen semi-transparent dark charcoal backdrop scrim.
+    canvas.fill_rect(0.0, 0.0, w as f32, h as f32, COL_MODAL_SCRIM);
+
+    // 2. Centered panel drop shadow + dark charcoal fill.
+    canvas.fill_rect(
+        geom.x + 5.0 * msc,
+        geom.y + 6.0 * msc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 170],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_MODAL_BG);
+
+    // 3. Crisp crimson-tinted header bar.
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.header_h, COL_MODAL_HEADER_BG);
+
+    // 4. Double antique-gold 1930s Art Deco border + corner accents.
+    let outer_t = (2.2 * msc.clamp(0.7, 1.2)).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_HIGHLIGHT);
+    if geom.w > 18.0 && geom.h > 18.0 {
+        let inset = outer_t + (3.0 * msc.clamp(0.7, 1.2)).max(1.5);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (1.1 * msc.clamp(0.7, 1.2)).max(0.8),
+            COL_BRASS_OUTER,
+        );
+        // Subtle gold Art Deco corner squares.
+        let cs = (4.5 * msc.clamp(0.7, 1.2)).max(2.0);
+        canvas.fill_rect(geom.x + inset, geom.y + inset, cs, cs, COL_BRASS_HIGHLIGHT);
+        canvas.fill_rect(
+            geom.x + geom.w - inset - cs,
+            geom.y + inset,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            geom.x + inset,
+            geom.y + geom.h - inset - cs,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            geom.x + geom.w - inset - cs,
+            geom.y + geom.h - inset - cs,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    // Horizontal gold rule below header.
+    let header_rule_y = geom.y + geom.header_h;
+    canvas.fill_rect(
+        geom.x + outer_t,
+        header_rule_y,
+        (geom.w - 2.0 * outer_t).max(1.0),
+        (1.4 * msc.clamp(0.7, 1.2)).max(1.0),
+        COL_BRASS_OUTER,
+    );
+
+    // Horizontal brass rule above footer.
+    let footer_y = geom.y + geom.h - geom.footer_h;
+    canvas.fill_rect(
+        geom.x + geom.pad_x,
+        footer_y,
+        (geom.w - 2.0 * geom.pad_x).max(1.0),
+        (1.0 * msc.clamp(0.7, 1.2)).max(0.8),
+        COL_BRASS_SHADOW,
+    );
+
+    let scrollable = geom.total_items > geom.visible_rows && geom.visible_rows > 0;
+    let scrollbar_reserve = if scrollable {
+        (12.0 * msc).max(6.0)
+    } else {
+        0.0
+    };
+
+    // 5. Header title text (+ scroll counter when scrollable).
+    if msc >= 0.45 {
+        let title_clean = clean_hud_localized_text(title);
+        let max_title_chars =
+            (((geom.w - 2.0 * geom.pad_x) / (6 * geom.title_scale) as f32).floor() as usize).max(4);
+        let title_fit = truncate_hud_text(&title_clean, max_title_chars);
+        let tw = text_width_px(&title_fit, geom.title_scale) as f32;
+        let tx = (geom.x + (geom.w - tw) * 0.5).round() as i32;
+        let ty = (geom.y + (geom.header_h - (7 * geom.title_scale) as f32) * 0.5).round() as i32;
+        canvas.draw_text(
+            tx,
+            ty,
+            &title_fit,
+            geom.title_scale,
+            COL_BRASS_HIGHLIGHT,
+            true,
+        );
+
+        if scrollable {
+            let counter = format!("{}/{}", geom.selected + 1, geom.total_items);
+            let cw = text_width_px(&counter, 1) as f32;
+            let cx = (geom.x + geom.w - geom.pad_x - cw).round() as i32;
+            let cy = (geom.y + (geom.header_h - 7.0) * 0.5).round() as i32;
+            if cx > tx + tw.ceil() as i32 + 6 {
+                canvas.draw_text(cx, cy, &counter, 1, COL_CREAM_MUTED, true);
+            }
+        }
+    }
+
+    // 6. Menu rows (scrollable window up to 10 visible items).
+    let row_x = geom.x + geom.pad_x;
+    let row_w = (geom.w - 2.0 * geom.pad_x - scrollbar_reserve).max(8.0);
+    let text_inset_x = (10.0 * msc.clamp(0.7, 1.2)).max(4.0);
+    let max_row_chars =
+        (((row_w - 2.0 * text_inset_x) / (6 * geom.item_scale) as f32).floor() as usize).max(4);
+
+    for vis_idx in 0..geom.visible_rows {
+        let item_idx = geom.scroll_start + vis_idx;
+        let Some(item_raw) = items.get(item_idx) else {
+            break;
+        };
+        let ry = geom.list_y + (vis_idx as f32) * geom.row_h;
+        let is_selected = item_idx == geom.selected;
+
+        if is_selected {
+            canvas.fill_rect(
+                row_x,
+                ry + 1.0,
+                row_w,
+                (geom.row_h - 2.0).max(2.0),
+                COL_MODAL_ACTIVE_ROW,
+            );
+            canvas.stroke_rect(
+                row_x,
+                ry + 1.0,
+                row_w,
+                (geom.row_h - 2.0).max(2.0),
+                (1.2 * msc.clamp(0.7, 1.2)).max(1.0),
+                COL_BRASS_HIGHLIGHT,
+            );
+            // Left gold highlight bar.
+            canvas.fill_rect(
+                row_x + 1.0,
+                ry + 2.0,
+                (3.5 * msc.clamp(0.7, 1.2)).max(2.0),
+                (geom.row_h - 4.0).max(1.0),
+                COL_BRASS_HIGHLIGHT,
+            );
+        } else if vis_idx % 2 == 0 {
+            canvas.fill_rect(
+                row_x,
+                ry + 1.0,
+                row_w,
+                (geom.row_h - 2.0).max(2.0),
+                COL_MODAL_ROW_ALT,
+            );
+        }
+
+        if msc >= 0.45 {
+            let item_clean = clean_hud_localized_text(item_raw);
+            let label = if is_selected {
+                format!("> {item_clean}")
+            } else {
+                format!("  {item_clean}")
+            };
+            let fitted = truncate_hud_text(&label, max_row_chars);
+            let tx = (row_x + text_inset_x).round() as i32;
+            let ty = (ry + (geom.row_h - (7 * geom.item_scale) as f32) * 0.5).round() as i32;
+            let color = if is_selected {
+                COL_IVORY_BRIGHT
+            } else {
+                COL_CREAM_MUTED
+            };
+            canvas.draw_text(tx, ty, &fitted, geom.item_scale, color, true);
+        }
+    }
+
+    // 7. Gold scrollbar indicator when items exceed visible window.
+    if scrollable {
+        let track_x = row_x + row_w + (4.0 * msc).max(2.0);
+        let track_w = (4.5 * msc).max(2.0);
+        let track_y = geom.list_y + 2.0;
+        let track_h = ((geom.visible_rows as f32) * geom.row_h - 4.0).max(8.0);
+        canvas.fill_rect(track_x, track_y, track_w, track_h, COL_PANEL_RECESS);
+        canvas.stroke_rect(track_x, track_y, track_w, track_h, 0.8, COL_BRASS_SHADOW);
+
+        let thumb_frac = (geom.visible_rows as f32 / geom.total_items as f32).clamp(0.12, 1.0);
+        let thumb_h = (track_h * thumb_frac).max(6.0).min(track_h);
+        let max_scroll = geom.total_items.saturating_sub(geom.visible_rows).max(1);
+        let scroll_frac = (geom.scroll_start as f32 / max_scroll as f32).clamp(0.0, 1.0);
+        let thumb_y = track_y + (track_h - thumb_h) * scroll_frac;
+        canvas.fill_rect(track_x, thumb_y, track_w, thumb_h, COL_BRASS_HIGHLIGHT);
+    }
+
+    // 8. Centered footer hint.
+    if msc >= 0.45 && !footer_hint.trim().is_empty() {
+        let footer_clean = clean_hud_localized_text(footer_hint);
+        let max_footer_chars = (((geom.w - 2.0 * geom.pad_x) / 6.0).floor() as usize).max(6);
+        let footer_fit = truncate_hud_text(&footer_clean, max_footer_chars);
+        let fw = text_width_px(&footer_fit, 1) as f32;
+        let fx = (geom.x + (geom.w - fw) * 0.5).round() as i32;
+        let fy = (footer_y + (geom.footer_h - 7.0) * 0.5).round() as i32;
+        canvas.draw_text(fx, fy, &footer_fit, 1, COL_CREAM_MUTED, true);
+    }
+}
+
+fn draw_pause_menu_overlay(canvas: &mut Canvas<'_>, pause: &PauseMenuOverlay) {
+    draw_modal_menu_overlay(
+        canvas,
+        &pause.title,
+        &pause.items,
+        pause.selected_index,
+        &pause.footer_hint,
+    );
+}
+
+fn draw_scene_selector_overlay(canvas: &mut Canvas<'_>, selector: &SceneSelectorOverlay) {
+    draw_modal_menu_overlay(
+        canvas,
+        &selector.title,
+        &selector.items,
+        selector.selected_index,
+        &selector.footer_hint,
+    );
+}
+
 // ============================================================================
 // Built-in 5x7 Pixel ASCII Bitmap Font (with Latin-1 / Czech Diacritic Folding)
 // ============================================================================
@@ -3550,6 +4407,21 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         ';' => [
             0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '>' => [
+            0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000,
+        ],
+        '<' => [
+            0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
         ],
         _ => [0; 7],
     }
@@ -4229,6 +5101,10 @@ mod tests {
             weapon_ammo: None,
             weapon_holstered: true,
             headlights_on: false,
+            mission_banner: None,
+            objective_distance_m: None,
+            pause_menu: None,
+            scene_selector: None,
         }
     }
 
@@ -5075,5 +5951,262 @@ mod tests {
         let quads_off = build_hud_overlay_vertices(&car_off, [w, h]);
         let quads_on = build_hud_overlay_vertices(&car_on, [w, h]);
         assert_eq!(quads_on.len(), quads_off.len() + 3);
+    }
+
+    #[test]
+    fn radar_objective_and_pursuer_blips_render_distinct_gold_and_crimson_pixels() {
+        let (w, h) = (800u32, 600u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut base = sample_telemetry(true);
+        base.radar_cars.clear();
+        base.traffic_blips.clear();
+
+        // Objective north-west of player, Pursuer south-east of player (both inside radar range).
+        let obj_xz = [-45.0, 45.0];
+        let pursuer_xz = [45.0, -45.0];
+
+        let mut with_contacts = base.clone();
+        with_contacts.traffic_blips = vec![
+            RadarBlip {
+                world_xz: obj_xz,
+                kind: RadarBlipKind::Objective,
+            },
+            RadarBlip {
+                world_xz: pursuer_xz,
+                kind: RadarBlipKind::Pursuer,
+            },
+        ];
+
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_contacts = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_contacts, w, h, &with_contacts);
+
+        let [obj_ox, obj_oy] = world_to_radar_offset(
+            with_contacts.player_pos,
+            with_contacts.player_yaw_rad,
+            obj_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("objective blip should map inside radar");
+        let [pur_ox, pur_oy] = world_to_radar_offset(
+            with_contacts.player_pos,
+            with_contacts.player_yaw_rad,
+            pursuer_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .expect("pursuer blip should map inside radar");
+
+        let obj_cx = (layout.radar_cx + obj_ox).round() as i32;
+        let obj_cy = (layout.radar_cy + obj_oy).round() as i32;
+        let pur_cx = (layout.radar_cx + pur_ox).round() as i32;
+        let pur_cy = (layout.radar_cy + pur_oy).round() as i32;
+
+        // Inspect patches around each blip center for distinct gold vs crimson pixels.
+        let mut gold_pixels = 0usize;
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let px = (obj_cx + dx) as usize;
+                let py = (obj_cy + dy) as usize;
+                let idx = (py * (w as usize) + px) * 4;
+                let [r, g, b, a] = [
+                    rgba_contacts[idx],
+                    rgba_contacts[idx + 1],
+                    rgba_contacts[idx + 2],
+                    rgba_contacts[idx + 3],
+                ];
+                if a > 200 && r >= 220 && g >= 180 && b <= 120 {
+                    gold_pixels += 1;
+                }
+            }
+        }
+
+        let mut crimson_pixels = 0usize;
+        for dy in -5..=5 {
+            for dx in -5..=5 {
+                let px = (pur_cx + dx) as usize;
+                let py = (pur_cy + dy) as usize;
+                let idx = (py * (w as usize) + px) * 4;
+                let [r, g, b, a] = [
+                    rgba_contacts[idx],
+                    rgba_contacts[idx + 1],
+                    rgba_contacts[idx + 2],
+                    rgba_contacts[idx + 3],
+                ];
+                if a > 200 && r >= 200 && g <= 90 && b <= 90 {
+                    crimson_pixels += 1;
+                }
+            }
+        }
+
+        assert!(
+            gold_pixels >= 6,
+            "expected distinct gold diamond pixels for Objective blip, got {gold_pixels}"
+        );
+        assert!(
+            crimson_pixels >= 8,
+            "expected distinct crimson dot pixels for Pursuer blip, got {crimson_pixels}"
+        );
+
+        let quads_base = build_hud_overlay_vertices(&base, [w, h]);
+        let quads_contacts = build_hud_overlay_vertices(&with_contacts, [w, h]);
+        assert_eq!(
+            quads_contacts.len(),
+            quads_base.len() + 4,
+            "Objective (2 diamond quads) + Pursuer (2 ring/dot quads) should add 4 quads"
+        );
+    }
+
+    #[test]
+    fn mission_banner_and_objective_distance_render_cleanly() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut base = sample_telemetry(true);
+        base.objective_text = Some("DOJED DO SALIERIHO BARU".to_string());
+        base.objective_distance_m = None;
+        base.mission_banner = None;
+
+        let mut upgraded = base.clone();
+        upgraded.objective_distance_m = Some(142.4);
+        upgraded.mission_banner = Some("PRONASLEDOVANI MORELLOVYCH GANGSTERU".to_string());
+
+        // Objective card geometry must append "(142 m)" cleanly.
+        let obj_geom =
+            objective_card_geometry(w, h, &layout, &upgraded).expect("objective card expected");
+        let joined = obj_geom.lines.join(" ");
+        assert!(
+            joined.contains("(142 m)"),
+            "expected '(142 m)' in objective card lines, got '{joined}'"
+        );
+
+        // Mission banner must sit in top-center without colliding with radar or objective card.
+        let banner_geom =
+            mission_banner_geometry(w, h, &layout, &upgraded).expect("mission banner expected");
+        assert!(banner_geom.x > layout.radar_cx + layout.radar_outer_r);
+        assert!(banner_geom.x + banner_geom.w < obj_geom.x);
+
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_upgraded = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_upgraded, w, h, &upgraded);
+
+        let bx0 = banner_geom.x.floor() as u32;
+        let by0 = banner_geom.y.floor() as u32;
+        let bx1 = (banner_geom.x + banner_geom.w).ceil() as u32;
+        let by1 = (banner_geom.y + banner_geom.h).ceil() as u32;
+        assert_eq!(count_nonzero_alpha(&rgba_base, w, bx0, by0, bx1, by1), 0);
+        assert!(
+            count_nonzero_alpha(&rgba_upgraded, w, bx0, by0, bx1, by1) > 4_000,
+            "mission banner should render visibly in top-center"
+        );
+        assert_ne!(
+            rgba_base, rgba_upgraded,
+            "upgraded HUD with mission banner + distance must differ from baseline"
+        );
+
+        // GPU overlay texture path must also render cleanly.
+        let tex = build_hud_overlay_texture(w, h, &upgraded);
+        assert_eq!(tex.width, w);
+        assert_eq!(tex.height, h);
+        assert!(count_nonzero_alpha(&tex.rgba, w, bx0, by0, bx1, by1) > 4_000);
+    }
+
+    #[test]
+    fn pause_menu_and_scene_selector_overlays_render_cleanly_at_hd_and_sd() {
+        let pause = PauseMenuOverlay::czech_default(1);
+        assert_eq!(pause.title, "HRA POZASTAVENA");
+        assert_eq!(
+            pause.items,
+            vec!["POKRACOVAT", "RESTARTOVAT MISI", "HLAVNI MENU", "KONEC"]
+        );
+        assert_eq!(pause.selected_index, 1);
+        assert_eq!(
+            pause.footer_hint,
+            "SIPKY: VYBER  |  ENTER: POTVRDIT  |  ESC: ZPET"
+        );
+
+        let scene_items: Vec<String> = (1..=18)
+            .map(|i| format!("{i:02}. MISE {i:02} - LOST HEAVEN"))
+            .collect();
+        let selector = SceneSelectorOverlay {
+            title: "VYBER SCENY".to_string(),
+            items: scene_items,
+            selected_index: 14,
+            footer_hint: "SIPKY: VYBER  |  ENTER: SPUSTIT  |  ESC: ZPET".to_string(),
+        };
+
+        for (w, h) in [(1280u32, 720u32), (640, 360)] {
+            let mut pause_hud = sample_telemetry(true);
+            pause_hud.pause_menu = Some(pause.clone());
+            let mut rgba_pause = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba_pause, w, h, &pause_hud);
+
+            // Center modal area must be solidly drawn.
+            let center_alpha = count_nonzero_alpha(
+                &rgba_pause,
+                w,
+                w / 2 - 40,
+                h / 2 - 30,
+                w / 2 + 40,
+                h / 2 + 30,
+            );
+            assert!(
+                center_alpha >= 4_800,
+                "pause menu modal should cover screen center at {w}x{h}"
+            );
+
+            let mut selector_hud = sample_telemetry(false);
+            selector_hud.scene_selector = Some(selector.clone());
+            let geom = modal_menu_geometry(
+                w,
+                h,
+                &selector.title,
+                &selector.items,
+                selector.selected_index,
+                &selector.footer_hint,
+            );
+            assert!(
+                geom.visible_rows <= MAX_VISIBLE_MODAL_ITEMS && geom.visible_rows >= 1,
+                "18-item scene selector must use scrollable window (<=10 rows), got {}",
+                geom.visible_rows
+            );
+            assert!(
+                geom.scroll_start <= selector.selected_index
+                    && selector.selected_index < geom.scroll_start + geom.visible_rows,
+                "selected item {} must stay inside scroll window {}..{}",
+                selector.selected_index,
+                geom.scroll_start,
+                geom.scroll_start + geom.visible_rows
+            );
+            assert!(
+                geom.x >= 0.0
+                    && geom.y >= 0.0
+                    && geom.x + geom.w <= w as f32 + 0.5
+                    && geom.y + geom.h <= h as f32 + 0.5,
+                "scene selector modal must fit cleanly inside {w}x{h}"
+            );
+
+            let mut rgba_selector = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba_selector, w, h, &selector_hud);
+            let sel_center_alpha = count_nonzero_alpha(
+                &rgba_selector,
+                w,
+                w / 2 - 40,
+                h / 2 - 30,
+                w / 2 + 40,
+                h / 2 + 30,
+            );
+            assert!(
+                sel_center_alpha >= 4_800,
+                "scene selector modal should cover screen center at {w}x{h}"
+            );
+            assert_ne!(rgba_pause, rgba_selector);
+        }
     }
 }

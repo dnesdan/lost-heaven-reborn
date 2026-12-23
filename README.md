@@ -11,10 +11,27 @@ remaining across all four tracked binaries.
 ## Status
 
 - **Playable today in DX12 (native window & headless capture):**
-  - **Original Czech main menu** (`--root /path/to/Mafia`): *Nová hra* launches
-    live `MISE01`, *Volná jízda* launches live `freeride`, and `Esc` cleanly
-    tears down the active session with **zero resource leaks** across all 44
-    mission-owned counters and returns to the main menu.
+  - **Original Czech main menu & 18 verified real scenes** (`--root /path/to/Mafia`):
+    *Nová hra* (`1`/Enter) launches live `MISE01`, *Volná jízda* (`2`/`F`)
+    launches the active Freeride preset (`4`/`N` cycles `freeride`,
+    `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`), and `3`/`S`
+    opens the in-menu **Scene Selector** across all 18 verified real Mafia
+    scenes (`00menu`, `intro`, `intermezzo02..04`, `fmv intermezzo05`,
+    `fmv konec`, `MISE01`, `mise02-ulicka`, `mise02a-taxi`, `mise03-morello`,
+    `mise05-mesto`, `mise12-garage`, `freeride`, `freeridenoc`, `freeitaly`,
+    `freekrajina`, `freekrajinanoc`). Pressing `Esc` in-game opens the 1930s
+    **Pause Menu** (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*)
+    with **zero resource leaks** across all 44 mission-owned counters on
+    teardown.
+  - **Playable First Mission (`MISE01` — *Nabídka, která se neodmítá*):**
+    end-to-end progression (`BoardTaxi` -> `EscapeMorello` pursuit with hostile
+    crimson radar blip -> `ReachSalieriBar` gold radar beacon & distance meter
+    -> `MissionComplete` *MISE SPLNĚNA* banner and Don Salieri Czech subtitles),
+    reproducible headlessly via `--gameplay-script mise01-playthrough`.
+  - **Video playback (`PlayLogo` / `IShow`):** decodes `.avi` (pure-Rust
+    uncompressed RIFF/AVI) and `.bik`/`.mp4` (via `ffmpeg`) with authentic
+    `PlayLogo` (`0x55d460`) letterbox/multi-monitor framing and `Esc`/`Space`
+    skip (`--play-video`, `--play-video-capture`).
   - **Full `C_game::Init` (31/31 steps) & streaming Lost Heaven city:** loads
     original `scene2.bin`, actors (`293` in `MISE01`, `419` in `freeride`),
     `cache.bin` base blocks (~1,180–1,194 streamed models, ~23k–27k live
@@ -23,20 +40,23 @@ remaining across all four tracked binaries.
   - **Living city simulation & driving:** pooled `C_traffic_car` vehicles
     driving along `road.bin` links (`11/11` moving cars with `48` lit
     headlight/taillight frames in `MISE01` Night; `28` cars / `26` moving in
-    `freeride` Day), animated walking pedestrians (`walk1.i3d` `.5ds`),
-    `C_Vehicle` 4-wheel drivetrain/suspension physics, horizontal wall/curb/OBB
-    collision response, live brake lights, taxi boarding/exiting (`E`), 3-mode
-    chase/far/hood camera (`C`), live 44.1 kHz CPAL audio from `a0.dta`
-    (engine, footsteps, horn `H`), and a 60 FPS GPU HUD overlay (speedometer,
-    minimap with amber traffic blips, Czech subtitles and mission objective).
+    `freeride` Day; `19/19` in `freeridenoc`), animated walking pedestrians
+    (`walk1.i3d` `.5ds`), `C_Vehicle` 4-wheel drivetrain/suspension physics,
+    horizontal wall/curb/OBB collision response, live brake lights, daytime/night
+    headlights toggle (`L`), weapon/holster HUD (`1`/`2`/`Q`/`F`), taxi
+    boarding/exiting (`E`), 3-mode chase/far/hood camera (`C`), live 44.1 kHz
+    CPAL audio from `a0.dta` (engine, footsteps, horn `H`), and a 60 FPS GPU
+    HUD overlay (speedometer, minimap with traffic/tram/pursuer/objective blips,
+    police alert badge, Czech subtitles and mission objective).
   - **Live script VM:** both `MISE01` and `freeride` execute live gameplay
     scripts with **0 isolated frontiers**, surfacing original Czech objectives
     and subtitles (e.g. `'Podzim 1930'`) and registering police pursuit records.
-- **In progress (parity work):** full campaign mission progression from start
-  to completion, live combat/weapon HUD/AI entity wiring, interactive cutscene
-  playback, and completing the remaining `Game.exe` and `LS3DF.dll` ports to
-  full `mafia-re` parity. See [goals](docs/GOALS.md), [coverage](COVERAGE.md)
-  and [running](docs/RUNNING.md); detailed milestone history lives in `git log`.
+- **In progress (parity work):** remaining campaign mission scripts (`mise02`..`mise20`),
+  live combat/AI entity wiring, and any future upstream `mafia-re` additions
+  (currently at **100% non-STL/non-CRT parity** with `mafia-re` `2a0d9f5` across
+  `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and `Setup.exe`). See
+  [goals](docs/GOALS.md), [coverage](COVERAGE.md) and [running](docs/RUNNING.md);
+  detailed milestone history lives in `git log`.
 
 <!-- rewrite-progress:start -->
 ## Rewrite progress
@@ -83,7 +103,10 @@ obtained original PC installation as the asset root.
 
 # Scripted headless DX12 capture (PNG + optional strided video frames, verifies zero leaks)
 ./scripts/run.sh --gameplay-capture out.png --root /path/to/Mafia --mission MISE01 \
-  --gameplay-script board-and-drive --gameplay-ticks 120
+  --gameplay-script mise01-playthrough --gameplay-ticks 1050
+
+# Play or capture a Mafia video (.avi / .bik / .mp4) with PlayLogo letterboxing
+./scripts/run.sh --root /path/to/Mafia --play-video intro --play-video-capture video.png
 
 # Standalone vehicle driving & skeletal animation inspection
 ./scripts/run.sh --root /path/to/Mafia --model models/taxi00.4ds --car-driving
@@ -97,10 +120,13 @@ obtained original PC installation as the asset root.
   `F` fire (on foot).
 - **Camera & capture:** arrow keys orbit camera, `C` cycle chase/far/hood view,
   `F12` save screenshot with HUD.
-- **Session:** `Esc` cleanly disposes the mission with zero leaks and returns
-  to the main menu (or exits when launched directly via `--play-mission`).
+- **Session / Pause Menu:** `Esc` toggles the 1930s in-game Pause Menu
+  (*Pokračovat*, *Restartovat misi*, *Hlavní menu*, *Konec*), cleanly disposing
+  the active session with zero leaks on restart, menu return, or exit.
 - **Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* = `MISE01`, `F` / `2`
-  or *Volná jízda* = `freeride`, `Esc` / *Konec* = exit).
+  or *Volná jízda* = active Freeride preset, `3` / `S` = Scene Selector across
+  all 18 verified Mafia scenes, `4` / `N` = cycle Freeride preset, `Esc` /
+  *Konec* = exit).
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

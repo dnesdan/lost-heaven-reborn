@@ -27,6 +27,7 @@ use lhr_engine::{
     indicators::IndicatorsState,
     load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame},
     loading_surface::LoadingSwapchain,
+    mise01_mission::Mise01MissionState,
     mission_load_session::{
         FreerideAttempt, FreeridePresentation, FreerideRequest, FreerideResult, FreerideRunError,
         FreerideStep, GameTickReport, GameplayInputState, MissionLoadSession, MissionOwnedCounts,
@@ -42,6 +43,7 @@ use lhr_engine::{
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture, composite_hud_on_png,
         load_localized_text_db, telemetry_from_session_with_text, HudTextLookup, LiveHudTelemetry,
+        PauseMenuOverlay, RadarBlip, RadarBlipKind,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
@@ -122,6 +124,7 @@ pub enum ScriptedAction {
     DriveTurnRight,
     BoardAndDrive,
     CityShowcase,
+    Mise01Playthrough,
 }
 
 impl ScriptedAction {
@@ -135,8 +138,11 @@ impl ScriptedAction {
             "turn-right" | "drive-turn-right" | "drive_turn_right" => Ok(Self::DriveTurnRight),
             "board" | "board-and-drive" | "board_and_drive" => Ok(Self::BoardAndDrive),
             "city-showcase" | "city_showcase" | "showcase" => Ok(Self::CityShowcase),
+            "mise01-playthrough" | "mise01_playthrough" | "mise01" | "mission1" => {
+                Ok(Self::Mise01Playthrough)
+            }
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive or city-showcase"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase or mise01-playthrough"
             )),
         }
     }
@@ -229,6 +235,30 @@ impl ScriptedAction {
                         forward: 1.0,
                         left,
                         right,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
+            Self::Mise01Playthrough => {
+                // Ticks 0..10: idle so initial `BoardTaxi` subtitle & objective are visible.
+                if tick_index < 10 {
+                    GameplayInputState::default()
+                } else if tick_index == 10 {
+                    // Tick 10: press `E` to board Tommy's Falconer Yellowcar taxi.
+                    GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    }
+                } else if !in_car {
+                    // Retry boarding every 10 ticks until seated in the taxi.
+                    GameplayInputState {
+                        enter_exit_car_pressed: tick_index.is_multiple_of(10),
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    // Drive smoothly forward toward Salieri's Bar until MissionComplete triggers.
+                    GameplayInputState {
+                        forward: 1.0,
                         ..GameplayInputState::default()
                     }
                 }
@@ -332,6 +362,7 @@ pub struct ScriptedCaptureReport {
     pub final_headlights_lit: usize,
     pub final_railways_moved: usize,
     pub final_bridges_updated: usize,
+    pub final_mise01: Mise01MissionState,
     pub captured_paths: Vec<PathBuf>,
     pub owned_counts_after_disposal: MissionOwnedCounts,
     pub zero_leaks: bool,
@@ -922,6 +953,8 @@ fn boot_mission_session_inner(
         .player_select()
         .map(|select| select.player_pos)
         .unwrap_or([0.0; 3]);
+    let initial_player_yaw = session.gameplay_tick_state().player_yaw;
+    session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
 
     Ok(BootInfo {
         initial_streamed_blocks: initial_stream.blocks_activated,
@@ -1114,6 +1147,38 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_mise01_hud_overlay(hud: &mut LiveHudTelemetry, mise01: &Mise01MissionState) {
+    if !mise01.active {
+        return;
+    }
+    hud.objective_text = mise01
+        .objective_text()
+        .map(str::to_string)
+        .or_else(|| hud.objective_text.take());
+    hud.subtitle_text = mise01
+        .subtitle_text()
+        .map(str::to_string)
+        .or_else(|| hud.subtitle_text.take());
+    hud.mission_banner = mise01.banner_text().map(str::to_string);
+    hud.objective_distance_m = if mise01.is_complete() {
+        None
+    } else {
+        Some(mise01.distance_to_target_m)
+    };
+    if let Some(xz) = mise01.objective_world_xz() {
+        hud.traffic_blips.push(RadarBlip {
+            world_xz: xz,
+            kind: RadarBlipKind::Objective,
+        });
+    }
+    if let Some(xz) = mise01.pursuer_world_xz() {
+        hud.traffic_blips.push(RadarBlip {
+            world_xz: xz,
+            kind: RadarBlipKind::Pursuer,
+        });
+    }
+}
+
 fn build_live_hud_telemetry(
     session: &MissionLoadSession,
     text_db: Option<&lhr_assets::TextDb>,
@@ -1133,7 +1198,7 @@ fn build_live_hud_telemetry(
     } else {
         fallback_camera_label
     };
-    telemetry_from_session_with_text(
+    let mut hud = telemetry_from_session_with_text(
         session,
         text_db.map(|db| db as &dyn HudTextLookup),
         summary.in_car,
@@ -1145,7 +1210,9 @@ fn build_live_hud_telemetry(
         mission_label,
         live_camera_label,
         summary.tick_count,
-    )
+    );
+    apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
+    hud
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1229,6 +1296,15 @@ pub fn run_scripted_gameplay_capture(
                 report.final_railways_moved,
                 report.final_bridges_updated,
             );
+            if report.final_mise01.active {
+                println!(
+                    "MISE01 mission summary: phase={:?} distance_to_bar_m={:.1} escape_progress={:.2} mission_complete={}",
+                    report.final_mise01.phase,
+                    report.final_mise01.distance_to_target_m,
+                    report.final_mise01.escape_progress,
+                    report.final_mise01.is_complete(),
+                );
+            }
             Ok(report)
         }
         (Ok(_), Err(teardown_err)) => Err(format!(
@@ -1358,18 +1434,90 @@ fn execute_scripted_capture(
         final_headlights_lit: summary.headlights_lit,
         final_railways_moved: summary.railways_moved,
         final_bridges_updated: summary.bridges_updated,
+        final_mise01: session.gameplay_tick_state().mise01.clone(),
         captured_paths,
         owned_counts_after_disposal: MissionOwnedCounts::default(),
         zero_leaks: false,
     })
 }
 
-/// Result of feeding one keyboard event into [`LiveGameplaySessionController::on_key`].
+/// Action selected from the in-game 1930s Mafia pause menu (`Esc`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseMenuAction {
+    Resume,
+    RestartMission,
+    ReturnToMainMenu,
+    QuitApp,
+}
+
+const PAUSE_MENU_ITEM_COUNT: usize = 4;
+
+fn handle_pause_menu_key(
+    pause_menu_open: &mut bool,
+    pause_selected: &mut usize,
+    pending_pause_action: &mut Option<PauseMenuAction>,
+    input: &mut InteractiveInputTracker,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> bool {
+    if state == ElementState::Released {
+        if *pause_menu_open {
+            let _ = input.on_key(code, state, repeat, is_synthetic);
+            return true;
+        }
+        return false;
+    }
+    if is_synthetic {
+        return *pause_menu_open;
+    }
+    if code == KeyCode::Escape && !repeat {
+        if *pause_menu_open {
+            *pause_menu_open = false;
+            *pending_pause_action = Some(PauseMenuAction::Resume);
+        } else {
+            *pause_menu_open = true;
+            *pause_selected = 0;
+            input.on_focus_lost();
+        }
+        return true;
+    }
+    if !*pause_menu_open {
+        return false;
+    }
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            *pause_selected = (*pause_selected + PAUSE_MENU_ITEM_COUNT - 1) % PAUSE_MENU_ITEM_COUNT;
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            *pause_selected = (*pause_selected + 1) % PAUSE_MENU_ITEM_COUNT;
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => {
+            let action = match *pause_selected {
+                0 => {
+                    *pause_menu_open = false;
+                    PauseMenuAction::Resume
+                }
+                1 => PauseMenuAction::RestartMission,
+                2 => PauseMenuAction::ReturnToMainMenu,
+                _ => PauseMenuAction::QuitApp,
+            };
+            *pending_pause_action = Some(action);
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Result of feeding one keyboard event into [`LiveGameplaySessionController::handle_key`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GameplayKeyOutcome {
     /// Continue running the active live gameplay session.
     Continue,
-    /// The user newly pressed `Esc` to exit gameplay cleanly.
+    /// Legacy immediate exit signal (pause menu actions are now consumed via
+    /// [`LiveGameplaySessionController::take_pause_action`]).
+    #[allow(dead_code)]
     ExitRequested,
 }
 
@@ -1452,6 +1600,9 @@ pub struct LiveGameplaySessionController {
     last_redraw: Option<Instant>,
     accumulated_ms: u32,
     next_frame_at: Instant,
+    pause_menu_open: bool,
+    pause_selected: usize,
+    pending_pause_action: Option<PauseMenuAction>,
 }
 
 impl LiveGameplaySessionController {
@@ -1566,6 +1717,9 @@ impl LiveGameplaySessionController {
             last_redraw: Some(now),
             accumulated_ms: 0,
             next_frame_at: now,
+            pause_menu_open: false,
+            pause_selected: 0,
+            pending_pause_action: None,
         }
     }
 
@@ -1655,7 +1809,48 @@ impl LiveGameplaySessionController {
         self.next_frame_at
     }
 
-    /// Forward one keyboard event to the live gameplay input tracker.
+    /// Whether the in-game 1930s pause menu (`Esc`) is currently open.
+    #[allow(dead_code)]
+    pub fn is_paused(&self) -> bool {
+        self.pause_menu_open
+    }
+
+    /// Take the latest pending [`PauseMenuAction`] chosen from the in-game pause menu.
+    pub fn take_pause_action(&mut self) -> Option<PauseMenuAction> {
+        self.pending_pause_action.take()
+    }
+
+    /// Forward one keyboard event to the live gameplay pause menu or input tracker.
+    pub fn handle_key(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        is_synthetic: bool,
+    ) -> GameplayKeyOutcome {
+        let was_paused = self.pause_menu_open;
+        if handle_pause_menu_key(
+            &mut self.pause_menu_open,
+            &mut self.pause_selected,
+            &mut self.pending_pause_action,
+            &mut self.input,
+            code,
+            state,
+            repeat,
+            is_synthetic,
+        ) {
+            if was_paused && !self.pause_menu_open {
+                self.last_redraw = Some(Instant::now());
+                self.accumulated_ms = 0;
+            }
+            return GameplayKeyOutcome::Continue;
+        }
+        let _ = self.input.on_key(code, state, repeat, is_synthetic);
+        GameplayKeyOutcome::Continue
+    }
+
+    /// Alias for [`Self::handle_key`].
+    #[allow(dead_code)]
     pub fn on_key(
         &mut self,
         code: KeyCode,
@@ -1663,11 +1858,7 @@ impl LiveGameplaySessionController {
         repeat: bool,
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
-        if self.input.on_key(code, state, repeat, is_synthetic) {
-            GameplayKeyOutcome::ExitRequested
-        } else {
-            GameplayKeyOutcome::Continue
-        }
+        self.handle_key(code, state, repeat, is_synthetic)
     }
 
     /// Clear held movement/vehicle keys when the host window loses focus.
@@ -1706,52 +1897,59 @@ impl LiveGameplaySessionController {
         let viewport = [self.surface_config.width, self.surface_config.height];
 
         let now = Instant::now();
-        let elapsed_ms = self.last_redraw.map_or(FIXED_TICK_MS, |prev| {
-            now.saturating_duration_since(prev)
-                .as_millis()
-                .min(u128::from(MAX_FRAME_ELAPSED_MS)) as u32
-        });
-        self.last_redraw = Some(now);
-        self.accumulated_ms = self.accumulated_ms.saturating_add(elapsed_ms);
+        if self.pause_menu_open {
+            // Freeze gameplay simulation while the in-game pause menu is open so
+            // resuming never triggers a wall-clock catch-up burst.
+            self.last_redraw = Some(now);
+            self.accumulated_ms = 0;
+        } else {
+            let elapsed_ms = self.last_redraw.map_or(FIXED_TICK_MS, |prev| {
+                now.saturating_duration_since(prev)
+                    .as_millis()
+                    .min(u128::from(MAX_FRAME_ELAPSED_MS)) as u32
+            });
+            self.last_redraw = Some(now);
+            self.accumulated_ms = self.accumulated_ms.saturating_add(elapsed_ms);
 
-        let mut ticks_to_run =
-            (self.accumulated_ms / FIXED_TICK_MS).min(MAX_CATCHUP_TICKS_PER_FRAME);
-        self.accumulated_ms %= FIXED_TICK_MS;
-        if !self.has_ticked && ticks_to_run == 0 {
-            ticks_to_run = 1;
-        }
+            let mut ticks_to_run =
+                (self.accumulated_ms / FIXED_TICK_MS).min(MAX_CATCHUP_TICKS_PER_FRAME);
+            self.accumulated_ms %= FIXED_TICK_MS;
+            if !self.has_ticked && ticks_to_run == 0 {
+                ticks_to_run = 1;
+            }
 
-        for _ in 0..ticks_to_run {
-            let input = self.input.take_tick_input();
-            let report = self
-                .session
-                .tick_gameplay(FIXED_TICK_MS, &input)
-                .map_err(|error| format!("tick_gameplay failed: {error}"))?;
-            self.summary = TickSummary::from_report(&report);
-            self.has_ticked = true;
-
-            let frames = stereo_frames_for_ms(
-                INTERACTIVE_AUDIO_SAMPLE_RATE,
-                report.dt_ms,
-                &mut self.audio_frame_remainder,
-            );
-            if frames > 0 {
-                self.audio_pcm_buf.resize(frames * 2, 0.0);
-                if self
+            for _ in 0..ticks_to_run {
+                let input = self.input.take_tick_input();
+                let report = self
                     .session
-                    .audio()
-                    .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
-                    .is_ok()
-                {
-                    if let Some(output) = self.audio_output.as_mut() {
-                        let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
-                        if queued <= MAX_QUEUED_AUDIO_FRAMES {
-                            if let Err(error) = output.push(&self.audio_pcm_buf) {
-                                eprintln!(
-                                    "Live CPAL audio output degraded to silent mode: {error}"
-                                );
-                                let _ = output.clear_queue();
-                                self.audio_output = None;
+                    .tick_gameplay(FIXED_TICK_MS, &input)
+                    .map_err(|error| format!("tick_gameplay failed: {error}"))?;
+                self.summary = TickSummary::from_report(&report);
+                self.has_ticked = true;
+
+                let frames = stereo_frames_for_ms(
+                    INTERACTIVE_AUDIO_SAMPLE_RATE,
+                    report.dt_ms,
+                    &mut self.audio_frame_remainder,
+                );
+                if frames > 0 {
+                    self.audio_pcm_buf.resize(frames * 2, 0.0);
+                    if self
+                        .session
+                        .audio()
+                        .mix_stereo(INTERACTIVE_AUDIO_SAMPLE_RATE, &mut self.audio_pcm_buf)
+                        .is_ok()
+                    {
+                        if let Some(output) = self.audio_output.as_mut() {
+                            let queued = output.status().map(|st| st.queued_frames).unwrap_or(0);
+                            if queued <= MAX_QUEUED_AUDIO_FRAMES {
+                                if let Err(error) = output.push(&self.audio_pcm_buf) {
+                                    eprintln!(
+                                        "Live CPAL audio output degraded to silent mode: {error}"
+                                    );
+                                    let _ = output.clear_queue();
+                                    self.audio_output = None;
+                                }
                             }
                         }
                     }
@@ -1777,13 +1975,16 @@ impl LiveGameplaySessionController {
             snapshot.scene.meshes,
             &snapshot.lighting,
         )?;
-        let telemetry = build_live_hud_telemetry(
+        let mut telemetry = build_live_hud_telemetry(
             &self.session,
             self.text_db.as_ref(),
             &self.summary,
             &self.mission_label,
             CAMERA_MODE_LABELS[0],
         );
+        if self.pause_menu_open {
+            telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+        }
         self.gpu_sync
             .sync_hud_overlay(&mut self.renderer, viewport, &telemetry)?;
         let hud_design = [viewport[0] as f32, viewport[1] as f32];
@@ -1894,6 +2095,8 @@ pub fn run_interactive_gameplay_window(config: InteractiveGameplayConfig) -> Res
 struct InteractiveGameplayApp {
     config: InteractiveGameplayConfig,
     window: Option<Arc<Window>>,
+    adapter: Option<wgpu::Adapter>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
     swapchain: Option<LoadingSwapchain<'static>>,
     controller: Option<LiveGameplaySessionController>,
     exit_requested: bool,
@@ -1905,6 +2108,8 @@ impl InteractiveGameplayApp {
         Self {
             config,
             window: None,
+            adapter: None,
+            surface_config: None,
             swapchain: None,
             controller: None,
             exit_requested: false,
@@ -1957,9 +2162,11 @@ impl InteractiveGameplayApp {
             self.config.clone(),
             &adapter,
             surface,
-            surface_config,
+            surface_config.clone(),
         )?;
         window.request_redraw();
+        self.adapter = Some(adapter);
+        self.surface_config = Some(surface_config);
         self.controller = Some(controller);
         self.swapchain = Some(swapchain);
         self.window = Some(window);
@@ -2009,11 +2216,59 @@ impl ApplicationHandler for InteractiveGameplayApp {
             } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if let Some(controller) = self.controller.as_mut() {
-                        if controller.on_key(code, event.state, event.repeat, is_synthetic)
-                            == GameplayKeyOutcome::ExitRequested
-                        {
-                            self.exit_requested = true;
-                            event_loop.exit();
+                        let _ =
+                            controller.handle_key(code, event.state, event.repeat, is_synthetic);
+                        match controller.take_pause_action() {
+                            Some(PauseMenuAction::ReturnToMainMenu | PauseMenuAction::QuitApp) => {
+                                self.exit_requested = true;
+                                event_loop.exit();
+                            }
+                            Some(PauseMenuAction::RestartMission) => {
+                                println!(
+                                    "Restarting standalone mission '{}'...",
+                                    self.config.mission
+                                );
+                                if let Some(old_controller) = self.controller.take() {
+                                    if let Err(error) = old_controller.shutdown() {
+                                        self.fail(event_loop, error);
+                                        return;
+                                    }
+                                }
+                                match (
+                                    self.adapter.as_ref(),
+                                    self.surface_config.as_mut(),
+                                    self.swapchain.as_mut(),
+                                    self.window.as_ref(),
+                                ) {
+                                    (
+                                        Some(adapter),
+                                        Some(surface_config),
+                                        Some(swapchain),
+                                        Some(win),
+                                    ) => {
+                                        let size = win.inner_size();
+                                        surface_config.width = size.width.max(1);
+                                        surface_config.height = size.height.max(1);
+                                        match LiveGameplaySessionController::start_on_swapchain(
+                                            self.config.clone(),
+                                            adapter,
+                                            swapchain,
+                                            surface_config.clone(),
+                                        ) {
+                                            Ok(new_controller) => {
+                                                self.controller = Some(new_controller);
+                                                win.request_redraw();
+                                            }
+                                            Err(error) => self.fail(event_loop, error),
+                                        }
+                                    }
+                                    _ => {
+                                        self.exit_requested = true;
+                                        event_loop.exit();
+                                    }
+                                }
+                            }
+                            Some(PauseMenuAction::Resume) | None => {}
                         }
                     }
                 }
@@ -2159,7 +2414,254 @@ mod tests {
             ScriptedAction::parse("showcase").unwrap(),
             ScriptedAction::CityShowcase
         );
+        assert_eq!(
+            ScriptedAction::parse("mise01-playthrough").unwrap(),
+            ScriptedAction::Mise01Playthrough
+        );
+        assert_eq!(
+            ScriptedAction::parse("mise01").unwrap(),
+            ScriptedAction::Mise01Playthrough
+        );
+        assert_eq!(
+            ScriptedAction::parse("mission1").unwrap(),
+            ScriptedAction::Mise01Playthrough
+        );
         assert!(ScriptedAction::parse("fly").is_err());
+    }
+
+    #[test]
+    fn mise01_playthrough_script_and_hud_overlay_cover_full_mission_arc() {
+        // Ticks 0..10: idle for BoardTaxi prompt & subtitle visibility.
+        for t in 0..10 {
+            let input = ScriptedAction::Mise01Playthrough.input_for_tick(t, false);
+            assert_eq!(input, GameplayInputState::default());
+        }
+        // Tick 10: press E to board Tommy's taxi.
+        let t10 = ScriptedAction::Mise01Playthrough.input_for_tick(10, false);
+        assert!(t10.enter_exit_car_pressed);
+        assert_eq!(t10.forward, 0.0);
+
+        // Ticks 11..: retry boarding every 10 ticks while not yet in car.
+        assert!(
+            !ScriptedAction::Mise01Playthrough
+                .input_for_tick(15, false)
+                .enter_exit_car_pressed
+        );
+        assert!(
+            ScriptedAction::Mise01Playthrough
+                .input_for_tick(20, false)
+                .enter_exit_car_pressed
+        );
+
+        // Once in car: drive smoothly forward toward Salieri's Bar.
+        let drive = ScriptedAction::Mise01Playthrough.input_for_tick(25, true);
+        assert_eq!(drive.forward, 1.0);
+        assert!(!drive.enter_exit_car_pressed);
+
+        // Verify HUD overlay mapping for active MISE01 phases.
+        let mut mise01 = Mise01MissionState::for_mission("MISE01", [0.0, 0.0, 0.0], 0.0);
+        let mut hud_board = LiveHudTelemetry::default();
+        apply_mise01_hud_overlay(&mut hud_board, &mise01);
+        assert!(hud_board
+            .objective_text
+            .as_deref()
+            .unwrap()
+            .contains("Nastup do taxiku"));
+        assert!(hud_board
+            .subtitle_text
+            .as_deref()
+            .unwrap()
+            .contains("Podzim 1930"));
+        assert_eq!(hud_board.mission_banner, None);
+        assert!(hud_board.objective_distance_m.is_some());
+        assert!(hud_board
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Objective));
+        assert!(!hud_board
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Pursuer));
+
+        // Boarding triggers EscapeMorello with pursuer blip and chase banner.
+        mise01.tick(16, [0.0, 0.0, 0.0], 0.0, true, 0.0);
+        let mut hud_chase = LiveHudTelemetry::default();
+        apply_mise01_hud_overlay(&mut hud_chase, &mise01);
+        assert_eq!(
+            hud_chase.mission_banner.as_deref(),
+            Some("PRONASLEDOVANI MORELLOVYCH GANGSTERU")
+        );
+        assert!(hud_chase
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Objective));
+        assert!(hud_chase
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Pursuer));
+
+        // Arriving at Salieri's Bar completes the mission and clears objective distance.
+        let bar = mise01.salieri_bar_xz;
+        mise01.tick(16, [bar[0], 0.0, bar[1]], 0.0, true, 30.0);
+        assert!(mise01.is_complete());
+        let mut hud_done = LiveHudTelemetry::default();
+        apply_mise01_hud_overlay(&mut hud_done, &mise01);
+        assert_eq!(hud_done.mission_banner.as_deref(), Some("MISE SPLNENA"));
+        assert_eq!(hud_done.objective_distance_m, None);
+    }
+
+    #[test]
+    fn pause_menu_key_state_machine_toggles_navigates_wraps_and_dispatches_actions() {
+        let mut open = false;
+        let mut selected = 2usize;
+        let mut pending: Option<PauseMenuAction> = None;
+        let mut input = InteractiveInputTracker::default();
+
+        // Hold W before pausing to verify pausing clears held movement inputs.
+        assert!(!input.on_key(KeyCode::KeyW, ElementState::Pressed, false, false));
+        assert_eq!(input.take_tick_input().forward, 1.0);
+
+        // Esc opens pause menu at index 0 and clears movement inputs.
+        assert!(handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(open);
+        assert_eq!(selected, 0);
+        assert_eq!(pending, None);
+        assert_eq!(input.take_tick_input().forward, 0.0);
+
+        // ArrowUp wraps 0 -> 3 (QuitApp).
+        assert!(handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::ArrowUp,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert_eq!(selected, 3);
+
+        // Enter on 3 selects QuitApp.
+        assert!(handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert_eq!(pending.take(), Some(PauseMenuAction::QuitApp));
+
+        // ArrowDown wraps 3 -> 0, then 0 -> 1 (RestartMission), then 1 -> 2 (ReturnToMainMenu).
+        for expected in [0, 1, 2] {
+            handle_pause_menu_key(
+                &mut open,
+                &mut selected,
+                &mut pending,
+                &mut input,
+                KeyCode::ArrowDown,
+                ElementState::Pressed,
+                false,
+                false,
+            );
+            assert_eq!(selected, expected);
+        }
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Space,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(pending.take(), Some(PauseMenuAction::ReturnToMainMenu));
+
+        // KeyW decrements 2 -> 1 (RestartMission), Enter selects RestartMission.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 1);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(pending.take(), Some(PauseMenuAction::RestartMission));
+
+        // KeyW decrements 1 -> 0 (Resume), Enter closes menu & emits Resume.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 0);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(!open);
+        assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
+
+        // Esc opens then Esc again closes & resumes.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(!open);
+        assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
     }
 
     #[test]
