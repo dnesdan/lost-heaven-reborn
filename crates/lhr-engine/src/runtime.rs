@@ -1361,6 +1361,7 @@ mod tests {
                 skin: None,
                 morph: None,
                 lensflare: None,
+                mirror: None,
                 target: None,
                 occluder: None,
                 sector: None,

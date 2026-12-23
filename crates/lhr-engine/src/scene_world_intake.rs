@@ -7,7 +7,7 @@
 //! earlier-parent links and real resources survive. Original flags6/7, loadingUI
 //! callback540fd0→5bcc10, native allocation/error timing and GPU upload remain
 //! outside this CPU adapter. No original MissionOpen success is implied.
-//! Visual 4 retains its existing BBRD owner; other derived world types stay gated.
+//! Visual 4/6/8 retain their existing BBRD/lensflare/mirror owners; other derived world types stay gated.
 #![forbid(unsafe_code)]
 use super::*;
 use crate::scene_file_load::LoadHierarchyReport;
@@ -224,10 +224,13 @@ impl ModelArena {
         let si = self.scene_index(scene)?;
         let primary = self.scenes[si].sectors[0];
         for (index, frame) in source.frames.iter().enumerate() {
-            if !matches!(
-                (frame.kind, frame.visual),
-                (1, Some(0 | 4)) | (6, None) | (5, None)
-            ) {
+            let admitted = match (frame.kind, frame.visual) {
+                (1, Some(0 | 4)) | (6, None) | (5, None) => true,
+                (1, Some(6)) => frame.lensflare.is_some(),
+                (1, Some(8)) => frame.mirror.is_some(),
+                _ => false,
+            };
+            if !admitted {
                 return Err(ModelError::UnsupportedFrame {
                     index,
                     kind: frame.kind,
@@ -437,6 +440,149 @@ mod tests {
         }
         arena.destroy_empty_scene_base(scene.root()).unwrap();
         assert_eq!(arena.live_frame_count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lensflare_and_mirror_frames_admit_transfer_and_release_cleanly() {
+        let directory = std::env::temp_dir().join(format!(
+            "lhr-world-lensflare-mirror-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let installation = lhr_assets::Installation::open(&directory).unwrap();
+        let mut arena = ModelArena::default();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+
+        let mut lensflare = super::super::tests::frame(1, None, [1.0, 2.0, 3.0]);
+        lensflare.visual = Some(6);
+        lensflare.lensflare = Some(lhr_assets::LensflareRecord {
+            glows: vec![lhr_assets::LensflareGlowRecord {
+                position: 0.5,
+                material: 0,
+            }],
+        });
+
+        let mut mirror = super::super::tests::frame(1, None, [-1.0, 0.0, 4.0]);
+        mirror.visual = Some(8);
+        mirror.mirror = Some(lhr_assets::MirrorRecord {
+            bbox_min: [-1.0, -1.0, 0.0],
+            bbox_max: [1.0, 1.0, 0.0],
+            bsphere_pos: [0.0, 0.0, 0.0],
+            bsphere_radius: 1.5,
+            view_box: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            color: [1.0, 1.0, 1.0],
+            range: 50.0,
+            vertices: vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0]],
+            faces: vec![[0, 1, 2]],
+        });
+
+        let material = lhr_assets::Material {
+            flags: 1,
+            ambient: [1.0; 3],
+            diffuse: [1.0; 3],
+            texture: String::new(),
+            emission: [0.0; 3],
+            opacity: 1.0,
+            alpha_texture: None,
+            reflection: None,
+            environment_texture: None,
+            animation: None,
+        };
+        let source = Arc::new(lhr_assets::Model {
+            materials: vec![material],
+            frames: vec![lensflare, mirror],
+        });
+
+        let mut progress = CpuSceneWorldProgress::empty(&arena, scene);
+        arena
+            .load_scene_world_parsed_cpu(
+                scene,
+                &installation,
+                source,
+                &[],
+                &mut progress,
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(progress.phase(), CpuSceneWorldPhase::Complete);
+        assert_eq!(progress.staging_model(), None);
+        assert_eq!(progress.transferred_frames(), 2);
+        let frames = progress.frames().to_vec();
+        assert_eq!(arena.scene(scene).unwrap().frames(), frames.as_slice());
+        assert_eq!(arena.state(frames[0]).unwrap().kind, FrameKind::Lensflare);
+        assert_eq!(
+            arena
+                .frame(frames[0])
+                .unwrap()
+                .lensflare_materials
+                .as_ref()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(arena.state(frames[1]).unwrap().kind, FrameKind::Model);
+        assert!(arena.frame(frames[1]).unwrap().mirror.is_some());
+
+        for frame in frames.into_iter().rev() {
+            arena.release(frame).unwrap();
+        }
+        assert!(arena.scene(scene).unwrap().frames().is_empty());
+        for key in arena.scene(scene).unwrap().sectors {
+            arena.release(key.frame()).unwrap();
+        }
+        arena.destroy_empty_scene_base(scene.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lensflare_and_mirror_without_records_still_stop_before_staging() {
+        let directory = std::env::temp_dir().join(format!(
+            "lhr-world-missing-records-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let installation = lhr_assets::Installation::open(&directory).unwrap();
+        for visual in [Some(6), Some(8)] {
+            let mut arena = ModelArena::default();
+            let scene = arena.construct_scene_owner_prefix().unwrap();
+            let mut frame = super::super::tests::frame(1, None, [0.0; 3]);
+            frame.visual = visual;
+            let source = Arc::new(lhr_assets::Model {
+                materials: Vec::new(),
+                frames: vec![frame],
+            });
+            let mut progress = CpuSceneWorldProgress::empty(&arena, scene);
+            let error = arena
+                .load_scene_world_parsed_cpu(
+                    scene,
+                    &installation,
+                    source,
+                    &[],
+                    &mut progress,
+                    &mut |_, _| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error,
+                ModelError::UnsupportedFrame {
+                    index: 0,
+                    kind: 1,
+                    visual,
+                }
+            );
+            assert_eq!(progress.staging_model(), None);
+            assert!(arena.scene(scene).unwrap().frames().is_empty());
+            for key in arena.scene(scene).unwrap().sectors {
+                arena.release(key.frame()).unwrap();
+            }
+            arena.destroy_empty_scene_base(scene.root()).unwrap();
+            assert_eq!(arena.live_frame_count(), 0);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

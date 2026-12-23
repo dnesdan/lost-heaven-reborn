@@ -1190,27 +1190,29 @@ fn a_creatable_static_effect_stops_at_create_s_particle_before_mission_start() {
     let mut attempt = InitAttempt::default();
     let result = attempt.run_with_presentation(&mut session, [64, 64], &mut sequence, |_| Ok(()));
     let Err(InitRunError::Callback(failure)) = result else {
-        panic!("CreateSParticle must stop Init");
+        panic!("ff_manager.GameInit without adopted process input must stop Init");
     };
     assert_eq!(failure.step, InitStep::EffectsStart);
     assert!(
         failure
             .error
             .0
-            .starts_with("EffectsStart: C_effects::CreateSParticle (GAME 0x44a3a0) for effect 0"),
+            .starts_with("EffectsStart: ff_manager.GameInit (GAME 0x4446b0"),
         "{}",
         failure.error.0
     );
-    // Mission_Start and DeRiciConns after LoadStaticParticles never ran;
-    // nothing was created.
-    assert_eq!(session.navigation().node_flags(0), Some(0x7777));
+    // LoadStaticParticles recorded the static emitter and Mission_Start ran
+    // before ff_manager.GameInit stopped; Mission_Done during disposal clears
+    // all static emitters back to zero.
     let effects = session.effects();
-    assert!(!effects.started());
-    assert_eq!(effects.static_particles(), None);
-    assert_eq!(effects.static_emitter_count(), 0);
-    // Mission_Done does nothing for the unstarted mission; owners reach zero
-    // and the process-lifetime table stays.
+    assert!(effects.started());
+    assert_eq!(
+        effects.static_particles(),
+        Some(crate::session_effects::StaticParticlesOutcome::Read { effects: 1 })
+    );
+    assert_eq!(effects.static_emitter_count(), 1);
     discard(&mut session);
+    assert_eq!(session.effects().static_emitter_count(), 0);
     assert_eq!(session.effects().effects().len(), 1);
 }
 

@@ -310,6 +310,7 @@ pub mod vehicle_owner;
 pub mod vehicle_small_accessors;
 pub mod vehicle_sound;
 pub mod vehicle_wheel_pose;
+pub mod video_player;
 
 pub mod wagon_actor;
 pub mod web_path_graph;

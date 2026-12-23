@@ -804,6 +804,7 @@ impl ModelArena {
         let mut state = match (source.kind, source.visual) {
             (1, Some(0 | 1 | 4 | 5)) => I3dFrameState::mesh(),
             (1, Some(6)) => I3dFrameState::lensflare(),
+            (1, Some(8)) => I3dFrameState::model(),
             (1, Some(2 | 3)) => {
                 let mut state = I3dFrameState::mesh();
                 state.kind = FrameKind::Singlemesh;
@@ -860,6 +861,20 @@ impl ModelArena {
                 visual: source.visual,
             });
         }
+        if source.visual == Some(8) && source.mirror.is_none() {
+            return Err(ModelError::UnsupportedFrame {
+                index,
+                kind: source.kind,
+                visual: source.visual,
+            });
+        }
+        if source.visual != Some(8) && source.mirror.is_some() {
+            return Err(ModelError::UnsupportedFrame {
+                index,
+                kind: source.kind,
+                visual: source.visual,
+            });
+        }
         if source.kind == 2 && source.light.is_none() {
             return Err(ModelError::MissingLightRecord(index));
         }
@@ -895,6 +910,10 @@ impl ModelArena {
                 source.render_flags,
                 source.logic_flags,
             ]));
+            if source.visual == Some(8) {
+                state.visual_flags = (state.visual_flags & !crate::frame_mirror::VISF_WBOUND_VALID)
+                    | crate::frame_mirror::VISF_BOUND_VALID;
+            }
         }
         let parent = match source.parent {
             Some(parent) => Some(
@@ -924,6 +943,38 @@ impl ModelArena {
             Some(morph::MorphFrame::load(source.morph.as_ref().ok_or(
                 ModelError::Morph(crate::singlemorph_state::SinglemorphError::Definition),
             )?)?)
+        } else {
+            None
+        };
+        let mirror_state = if let Some(mirror) = &source.mirror {
+            let mut verts = Vec::new();
+            verts
+                .try_reserve(mirror.vertices.len())
+                .map_err(|_| ModelError::AllocationOverflow)?;
+            verts.extend_from_slice(&mirror.vertices);
+            let mut faces = Vec::new();
+            faces
+                .try_reserve(mirror.faces.len())
+                .map_err(|_| ModelError::AllocationOverflow)?;
+            faces.extend_from_slice(&mirror.faces);
+            let mut state = crate::frame_mirror::I3dMirrorState::constructor();
+            state.view_box = SMatrix {
+                elements: mirror.view_box,
+            };
+            state.color = mirror.color;
+            state.range = mirror.range;
+            state.mirror_flags = (state.mirror_flags & !crate::frame_mirror::MIRF_PREPARED)
+                | crate::frame_mirror::MIRF_VIEW_BOX;
+            state.verts = verts;
+            state.faces = faces;
+            Some((
+                state,
+                crate::mesh_bounds::MeshBoundVolume {
+                    bbox: [mirror.bbox_min, mirror.bbox_max],
+                    center: mirror.bsphere_pos,
+                    radius: mirror.bsphere_radius,
+                },
+            ))
         } else {
             None
         };
@@ -970,6 +1021,10 @@ impl ModelArena {
                     radius: 0.01,
                 });
             }
+        }
+        if let Some((mirror_state, bounds)) = mirror_state {
+            self.frames[fi].mirror = Some(mirror_state);
+            self.frames[fi].visual_bounds = Some(bounds);
         }
         morph_poses.push(morph);
         source_frame_keys.push(key);
@@ -3676,6 +3731,7 @@ impl ModelArena {
         // Preflight already checked for derived resources and registrations.
         if self.graph.state(key)?.kind == FrameKind::Model
             && self.frames[i].emitor.is_none()
+            && self.frames[i].mirror.is_none()
             && !shadow_derived_done
         {
             // Host guard for independently constructed ownership graphs. This
@@ -3736,6 +3792,9 @@ impl ModelArena {
         if self.frames[i].projector.is_some() {
             self.release_projector_resources(key)?;
         }
+        if let Some(scene) = self.frames[i].mirror.as_ref().and_then(|m| m.scene) {
+            self.scene_delete_mirror(scene, key)?;
+        }
         self.release_light_sectors(key)?;
         self.graph.destroy_derived(key)?;
         self.remove_frame_name_registration(key)?;
@@ -3755,6 +3814,8 @@ impl ModelArena {
         self.frames[i].dummy_bounds = None;
         self.frames[i].source = None;
         self.frames[i].emitor = None;
+        self.frames[i].mirror = None;
+        self.frames[i].visual_bounds = None;
         self.frames[i].standalone_visual_object = false;
         self.frames[i].user_data = crate::actor_frames::FrameUserData::Null;
         self.callbacks.remove_slot(key);
@@ -4070,6 +4131,23 @@ impl ModelArena {
                 add(materials
                     .capacity()
                     .checked_mul(std::mem::size_of::<crate::visual_resources::MaterialKey>())
+                    .ok_or(ModelError::AllocationOverflow)?)?;
+            }
+            if let Some(mirror) = &f.mirror {
+                add(mirror
+                    .verts
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<[f32; 3]>())
+                    .ok_or(ModelError::AllocationOverflow)?)?;
+                add(mirror
+                    .faces
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<[u16; 3]>())
+                    .ok_or(ModelError::AllocationOverflow)?)?;
+                add(mirror
+                    .copies
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<FrameKey>())
                     .ok_or(ModelError::AllocationOverflow)?)?;
             }
         }
@@ -4560,6 +4638,7 @@ pub(crate) mod tests {
             skin: None,
             morph: None,
             lensflare: None,
+            mirror: None,
             target: None,
             occluder: None,
             sector: None,
@@ -4773,6 +4852,52 @@ pub(crate) mod tests {
         assert_eq!(arena.frame_orig_name_or_empty(root).unwrap(), b"");
         arena.set_frame_name(root, Some(b"m")).unwrap();
         assert_eq!(arena.frame_orig_name_or_empty(root).unwrap(), b"m");
+    }
+    #[test]
+    fn mirror_visual_loads_state_and_releases_cleanly_on_close() {
+        let mut mirror_frame = frame(1, None, [1., 2., 3.]);
+        mirror_frame.visual = Some(8);
+        mirror_frame.render_flags = 0x10;
+        mirror_frame.logic_flags = 0x00;
+        mirror_frame.mirror = Some(lhr_assets::MirrorRecord {
+            bbox_min: [-1.0, -2.0, -3.0],
+            bbox_max: [1.0, 2.0, 3.0],
+            bsphere_pos: [0.0, 0.5, 0.0],
+            bsphere_radius: 3.75,
+            view_box: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
+            color: [0.25, 0.5, 0.75],
+            range: 100.0,
+            vertices: vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            faces: vec![[0, 1, 2]],
+        });
+        let source = Arc::new(Model {
+            materials: vec![],
+            frames: vec![mirror_frame],
+        });
+        let mut arena = ModelArena::default();
+        let model = arena.create_model().unwrap();
+        let key = arena
+            .load_parsed_into_model(model, source)
+            .unwrap()
+            .frames()[0];
+        let state = arena.mirror_state(key).unwrap();
+        assert_eq!(state.verts.len(), 3);
+        assert_eq!(state.faces.len(), 1);
+        assert_eq!(state.color, [0.25, 0.5, 0.75]);
+        assert_eq!(state.range, 100.0);
+        assert!(state.has_view_box());
+        assert!(!state.is_prepared());
+        assert_eq!(
+            arena.state(key).unwrap().visual_flags & crate::frame_mirror::VISF_BOUND_VALID,
+            crate::frame_mirror::VISF_BOUND_VALID
+        );
+        let bytes_while_live = arena.storage_bytes().unwrap();
+        arena.close(model).unwrap();
+        assert!(arena.frame(key).is_err());
+        let bytes_after_close = arena.storage_bytes().unwrap();
+        assert!(bytes_after_close < bytes_while_live);
     }
     #[test]
     fn frame_property_reads_first_nul_terminated_prefix() {

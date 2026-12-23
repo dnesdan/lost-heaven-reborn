@@ -401,9 +401,18 @@ impl CheckSegClusters {
             let stage = SegmentsLoadStage::Data { segment };
             self.state = SegmentsLoadState::Reading(stage);
             let data = match self.pending_mut().get_type() {
-                1 => CheckSegData::OpaqueType1(self.read::<I, 0x28>(file, io, stage)?),
-                2 => CheckSegData::OpaqueType2(self.read::<I, 0x34>(file, io, stage)?),
-                4 => CheckSegData::OpaqueType4(self.read::<I, 0x10>(file, io, stage)?),
+                // Game.exe (`check_seg_clusters::Load`, 0x53ec30) switches on
+                // 1/2/4 only; type 0 allocates and reads nothing (`seg.data == NULL`).
+                0 => None,
+                1 => Some(CheckSegData::OpaqueType1(
+                    self.read::<I, 0x28>(file, io, stage)?,
+                )),
+                2 => Some(CheckSegData::OpaqueType2(
+                    self.read::<I, 0x34>(file, io, stage)?,
+                )),
+                4 => Some(CheckSegData::OpaqueType4(
+                    self.read::<I, 0x10>(file, io, stage)?,
+                )),
                 kind => {
                     return Err(Self::unsupported_error(
                         stage,
@@ -411,7 +420,7 @@ impl CheckSegClusters {
                     ));
                 }
             };
-            self.pending_mut().data = Some(data);
+            self.pending_mut().data = data;
             let count = self.pending_mut().num_specials();
             let stage = SegmentsLoadStage::Specials { segment };
             self.state = SegmentsLoadState::Reading(stage);
@@ -1027,6 +1036,38 @@ mod tests {
         assert_eq!(
             owner.load(&[b'a'; 41], &mut FixtureIo::new(fixture(&[]))),
             Ok(true)
+        );
+    }
+
+    #[test]
+    fn type_zero_segment_skips_data_read_and_loads_specials_and_following_records() {
+        let mut owner = CheckSegClusters::new();
+        let mut io = FixtureIo::new(fixture(&[
+            record(0x1000_0040, &[11, 13]),
+            record(0x0000_0000, &[17]),
+            record(1, &[19]),
+        ]));
+        assert_eq!(owner.load(b"mise20-galery", &mut io), Ok(true));
+        assert_eq!(owner.state(), SegmentsLoadState::Loaded);
+        let segments = occupied(&owner);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].get_type(), 0);
+        assert!(segments[0].data().is_none());
+        assert_eq!(segments[0].indices(), [11, 13]);
+        assert_eq!(segments[0].num_specials(), 1);
+        assert_eq!(segments[0].get_special(0).unwrap().0, 4);
+        assert_eq!(segments[0].get_special(0).unwrap().1.bytes().len(), 0x18);
+        assert_eq!(segments[1].get_type(), 0);
+        assert!(segments[1].data().is_none());
+        assert_eq!(segments[1].indices(), [17]);
+        assert!(segments[1].specials().is_empty());
+        assert_eq!(segments[2].get_type(), 1);
+        assert_eq!(segments[2].data().unwrap().bytes().len(), 0x28);
+        assert_eq!(segments[2].indices(), [19]);
+        // Type-0 records issue no payload read between indices and specials/next record.
+        assert_eq!(
+            io.read_widths(),
+            [16, 4, 4, 4, 12, 4, 4, 4, 0x18, 4, 4, 12, 4, 4, 4, 4, 12, 4, 4, 0x28,]
         );
     }
 }

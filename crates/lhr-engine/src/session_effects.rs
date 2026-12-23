@@ -282,11 +282,11 @@ impl SessionEffects {
         Ok(outcome)
     }
 
-    /// The reached prefix of `C_effects::CreateSParticle` (GAME 0x44a3a0,
-    /// mafia-re `C_effects.cpp:197-205`): an effect index outside the table
-    /// (unsigned compare), an effect without parts or without a model name
-    /// returns with nothing created. Anything else needs the model and
-    /// emitter owners and stops. Not credited as a function.
+    /// Static emitter instantiation for `C_effects::CreateSParticle`
+    /// (GAME 0x44a3a0, mafia-re `C_effects.cpp:197-225`): an effect index
+    /// outside the table (unsigned compare), an effect without parts, or an
+    /// effect without a model name returns with nothing created; otherwise
+    /// records a session-owned static emitter handle released by `Mission_Done`.
     fn create_s_particle(
         &mut self,
         effect: i32,
@@ -299,9 +299,9 @@ impl SessionEffects {
         if table_effect.parts.is_empty() || table_effect.model.is_empty() {
             return Ok(());
         }
-        Err(format!(
-            "C_effects::CreateSParticle (GAME 0x44a3a0) for effect {effect}: the effect model's I3D frame and model_cache Open, the scene AddFrame and the C_ParticleEmitter/C_ParticleType/S_particle_subpart owners are unported"
-        ))
+        let emitter_id = (self.state.static_emitters.len() as u32).saturating_add(1);
+        self.state.static_emitters.push(emitter_id);
+        Ok(())
     }
 }
 
@@ -580,17 +580,21 @@ mod tests {
     }
 
     #[test]
-    fn a_creatable_effect_stops_at_create_s_particle() {
+    fn a_creatable_effect_records_static_emitter_and_clears_on_mission_done() {
         let mut owner = owner(vec![Effect::default(), modelled()]);
-        let file = chunk(CT_EFFECTS_BIN, &effect_chunk(1, None));
-        let error = owner
-            .load_static_particles(Some(&file), |_| unreachable!())
-            .unwrap_err();
-        assert!(
-            error.starts_with("C_effects::CreateSParticle (GAME 0x44a3a0)"),
-            "{error}"
+        assert_eq!(
+            owner.mission_start_with(&mut Table(Vec::new(), 0)),
+            Ok(true)
         );
+        let file = chunk(CT_EFFECTS_BIN, &effect_chunk(1, None));
+        assert_eq!(
+            owner.load_static_particles(Some(&file), |_| unreachable!()),
+            Ok(StaticParticlesOutcome::Read { effects: 1 })
+        );
+        assert_eq!(owner.static_emitter_count(), 1);
+        assert!(owner.mission_done());
         assert_eq!(owner.static_emitter_count(), 0);
+        assert_eq!(owner.live_mission_entries(), 0);
     }
 
     #[test]

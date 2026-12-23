@@ -166,7 +166,7 @@ fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
         ActorVtable::Entity => return ("C_entity".into(), Some(ClassGameInit::Entity)),
         ActorVtable::Car => return ("C_car".into(), Some(ClassGameInit::Car)),
         ActorVtable::CarEx => return ("C_car_ex".into(), Some(ClassGameInit::Car)),
-        ActorVtable::Clock => "C_clock",
+        ActorVtable::Clock => return ("C_clock".into(), Some(ClassGameInit::Clock)),
         ActorVtable::ActorShot => "C_actor_shot",
         ActorVtable::RailGenerator => "C_rail_generator",
         ActorVtable::Racecam => "C_racecam",
@@ -224,6 +224,8 @@ enum ClassGameInit {
     TrafficCar,
     /// GAME 0x48a390 `C_railway::GameInit`.
     Railway,
+    /// GAME 0x56ae90 `C_clock::GameInit`.
+    Clock,
 }
 
 /// One class in the preflight census: its count and first index.
@@ -689,6 +691,28 @@ impl MissionLoadSession {
                         ));
                     }
                 }
+                ClassGameInit::Clock => {
+                    world
+                        .base_game_init_admission(&self.arena, actor)
+                        .map_err(|error| format!("mission actor {index}: {error}"))?;
+                    let clock = world.clock(actor).map_err(|error| {
+                        format!("mission actor {index}: C_clock::GameInit: {error:?}")
+                    })?;
+                    for (label, id) in [
+                        ("hand_hour", clock.hand_hour()),
+                        ("hand_minute", clock.hand_minute()),
+                        ("hand_second", clock.hand_second()),
+                    ] {
+                        if id != 0 {
+                            let key = crate::frame_transform::FrameKey(id);
+                            self.arena.state(key).map_err(|error| {
+                                format!(
+                                    "mission actor {index}: C_clock::GameInit {label}: {error:?}"
+                                )
+                            })?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -912,6 +936,9 @@ impl MissionLoadSession {
                             .map_err(|error| format!("mission actor {index} {class}: {error}"))?;
                         report.railway_inits.push(done);
                     }
+                    Some(ClassGameInit::Clock) => self
+                        .clock_game_init_in_session(scene, actor)
+                        .map_err(|error| format!("mission actor {index} {class}: {error}"))?,
                     None => {
                         return Err(format!(
                             "mission actor {index}: {class} GameInit is not owned (the list changed after the preflight)"
@@ -940,6 +967,75 @@ impl MissionLoadSession {
             }
             index += 1;
         }
+        Ok(())
+    }
+
+    /// `C_clock::GameInit` (GAME 0x56ae90; `mafia-re/game/actors/c_clock.cpp:47-68`):
+    /// zeroes elapsed/angles, runs base `C_actor::GameInit`, sets `not_saved = true`,
+    /// sets hour/minute angles from current wall time, and updates the hour, minute,
+    /// and optional second hand frames via `SetDir((0, 1, 0), roll)` + `Update()`.
+    fn clock_game_init_in_session(
+        &mut self,
+        scene: crate::scene_ownership::SceneKey,
+        actor: ActorReferenceId,
+    ) -> Result<(), String> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let secs_of_day = secs % 86_400;
+        let hour = (secs_of_day / 3_600) as u16;
+        let minute = ((secs_of_day % 3_600) / 60) as u16;
+        let (hands, hour_dir, minute_dir) = {
+            let world = &mut self
+                .loader
+                .as_mut()
+                .ok_or("mission actors vanished during ActorsGameInit")?
+                .content
+                .actors
+                .world;
+            world.base_game_init(&mut self.arena, scene, actor)?;
+            world
+                .state_mut(actor)
+                .map_err(|error| format!("C_clock::GameInit state_mut: {error:?}"))?
+                .set_not_saved(true);
+            world
+                .game_init_clock(actor, hour, minute)
+                .map_err(|error| format!("C_clock::GameInit: {error:?}"))?;
+            let clock = world
+                .clock(actor)
+                .map_err(|error| format!("C_clock::GameInit: {error:?}"))?;
+            (
+                (clock.hand_hour(), clock.hand_minute(), clock.hand_second()),
+                clock.hour_hand_direction(),
+                clock.minute_hand_direction(),
+            )
+        };
+        let apply_hand = |arena: &mut crate::model_loading::ModelArena,
+                          label: &str,
+                          id: u32,
+                          roll: f32|
+         -> Result<(), String> {
+            if id == 0 {
+                return Ok(());
+            }
+            let key = crate::frame_transform::FrameKey(id);
+            arena
+                .set_frame_direction(key, [0.0, 1.0, 0.0], roll)
+                .map_err(|error| format!("C_clock::GameInit {label} SetDir: {error:?}"))?;
+            arena
+                .update_frame(key)
+                .map_err(|error| format!("C_clock::GameInit {label} Update: {error:?}"))?;
+            Ok(())
+        };
+        apply_hand(&mut self.arena, "hand_hour", hands.0, hour_dir)?;
+        apply_hand(&mut self.arena, "hand_minute", hands.1, minute_dir)?;
+        apply_hand(
+            &mut self.arena,
+            "hand_second",
+            hands.2,
+            crate::clock_actor::ClockState::second_hand_reset_direction(),
+        )?;
         Ok(())
     }
 

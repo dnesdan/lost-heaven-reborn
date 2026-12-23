@@ -499,12 +499,15 @@ fn validate_root_path(root: &Path) -> Result<(), String> {
 fn validate_mission_name(mission: &str) -> Result<(), String> {
     if mission.is_empty()
         || mission.len() > 64
+        || mission.starts_with(' ')
+        || mission.ends_with(' ')
         || !mission
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b' '))
     {
         return Err(
-            "Mission name must contain 1..=64 ASCII letters, digits, underscores or hyphens".into(),
+            "Mission name must contain 1..=64 ASCII letters, digits, underscores, hyphens, or internal spaces"
+                .into(),
         );
     }
     Ok(())
@@ -2572,6 +2575,41 @@ mod tests {
             hud_overlay_slot_action(310, Some([1280, 720]), [1920, 1080]),
             HudOverlaySlotAction::ReplaceOnResize(310)
         );
+    }
+
+    #[test]
+    fn validate_mission_name_allows_internal_spaces_and_rejects_unsafe_names() {
+        for valid in [
+            "MISE01",
+            "mise02-saliery",
+            "fmv konec",
+            "fmv intermezzo05",
+            "mission_02",
+        ] {
+            assert!(
+                validate_mission_name(valid).is_ok(),
+                "expected valid mission name: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            " ",
+            " bad",
+            "bad ",
+            "../bad",
+            "..",
+            "a/b",
+            "a\\b",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            "mise02-č",
+        ] {
+            assert!(
+                validate_mission_name(invalid).is_err(),
+                "expected invalid mission name: {invalid:?}"
+            );
+        }
     }
 
     #[test]

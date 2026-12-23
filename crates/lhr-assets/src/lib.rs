@@ -207,6 +207,22 @@ pub struct LensflareGlowRecord {
 pub struct LensflareRecord {
     pub glows: Vec<LensflareGlowRecord>,
 }
+/// Original PC visual-8 mirror suffix consumed by `I3D_mirror::LoadImage`
+/// (LS3DF RVA 0x332e0): local bound volume (40 bytes), view box / color /
+/// range / vertex & face counts (88 bytes), then packed vertices and triangle
+/// indices. Raw source words are preserved without numerical validation.
+#[derive(Debug, Clone)]
+pub struct MirrorRecord {
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub bsphere_pos: [f32; 3],
+    pub bsphere_radius: f32,
+    pub view_box: [f32; 16],
+    pub color: [f32; 3],
+    pub range: f32,
+    pub vertices: Vec<[f32; 3]>,
+    pub faces: Vec<[u16; 3]>,
+}
 /// Raw original PC morph suffix. No morph evaluation or neutral state is implied.
 #[derive(Debug, Clone)]
 pub struct MorphRecord {
@@ -274,6 +290,7 @@ pub struct Frame {
     /// resource ownership belong to the live visual, with separate validation.
     pub morph: Option<MorphRecord>,
     pub lensflare: Option<LensflareRecord>,
+    pub mirror: Option<MirrorRecord>,
     pub parent: Option<usize>,
     pub position: [f32; 3],
     pub scale: [f32; 3],
@@ -681,6 +698,7 @@ fn parse_four_ds_impl(
     let mut total_morph_bytes = 0usize;
     let mut total_occluder_bytes = 0usize;
     let mut total_sector_bytes = 0usize;
+    let mut total_mirror_bytes = 0usize;
     let mut unsupported_billboard = false;
     let mut billboards = Vec::new();
     for _ in 0..count {
@@ -701,7 +719,7 @@ fn parse_four_ds_impl(
             }
             if visual > 1
                 && visual != 4
-                && !(scene && visual == 6)
+                && !(scene && (visual == 6 || visual == 8))
                 && !(allow_skin && visual == 2)
                 && !(allow_morph && visual == 3)
                 && !(allow_plain_morph && visual == 5)
@@ -748,6 +766,7 @@ fn parse_four_ds_impl(
         let mut skin = None;
         let mut morph = None;
         let mut lensflare = None;
+        let mut mirror = None;
         let mut lods: Vec<Lod> = Vec::new();
         let mut instance = None;
         if kind == 6 {
@@ -851,6 +870,67 @@ fn parse_four_ds_impl(
                 });
             }
             lensflare = Some(LensflareRecord { glows });
+        } else if visual == Some(8) {
+            // I3D_mirror::LoadImage reads vis_bound (40 bytes), then
+            // view_box/color/range/num_verts/num_faces (88 bytes), then
+            // packed vertices (num_verts * 12) and faces (num_faces * 6).
+            let bbox_min = r.raw_vec()?;
+            let bbox_max = r.raw_vec()?;
+            let bsphere_pos = r.raw_vec()?;
+            let bsphere_radius = f32::from_bits(r.u32()?);
+            let view_box = r.raw_vec()?;
+            let color = r.raw_vec()?;
+            let range = f32::from_bits(r.u32()?);
+            let num_verts = r.u32()? as i32;
+            let num_faces = r.u32()? as i32;
+            if !(0..=1_000_000).contains(&num_verts) || !(0..=1_000_000).contains(&num_faces) {
+                return err("mirror quota exceeded");
+            }
+            let vertices_count = num_verts as usize;
+            let faces_count = num_faces as usize;
+            let geometry_bytes = vertices_count
+                .checked_mul(12)
+                .and_then(|bytes| {
+                    faces_count
+                        .checked_mul(6)
+                        .and_then(|n| bytes.checked_add(n))
+                })
+                .ok_or_else(|| Error("mirror extent overflow".into()))?;
+            total_mirror_bytes = total_mirror_bytes
+                .checked_add(geometry_bytes)
+                .filter(|&bytes| bytes <= MAX_BYTES)
+                .ok_or_else(|| Error("mirror decoded storage quota exceeded".into()))?;
+            let bytes = r.take(geometry_bytes)?;
+            let (vertex_bytes, face_bytes) = bytes.split_at(vertices_count * 12);
+            mirror = Some(MirrorRecord {
+                bbox_min,
+                bbox_max,
+                bsphere_pos,
+                bsphere_radius,
+                view_box,
+                color,
+                range,
+                vertices: vertex_bytes
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|vertex| {
+                        std::array::from_fn(|i| {
+                            f32::from_le_bytes(vertex[i * 4..i * 4 + 4].try_into().unwrap())
+                        })
+                    })
+                    .collect(),
+                faces: face_bytes
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|face| {
+                        std::array::from_fn(|i| {
+                            u16::from_le_bytes(face[i * 2..i * 2 + 2].try_into().unwrap())
+                        })
+                    })
+                    .collect(),
+            });
         } else if kind == 7 {
             let flags = r.u16()?;
             let count = r.u8()? as usize;
@@ -1123,6 +1203,7 @@ fn parse_four_ds_impl(
             skin,
             morph,
             lensflare,
+            mirror,
             parent: parent.checked_sub(1),
             position,
             scale,
@@ -3332,6 +3413,139 @@ mod lensflare_scene_tests {
                 .unwrap_err()
                 .0
                 .contains("trailing bytes")
+        );
+    }
+}
+
+#[cfg(test)]
+mod mirror_scene_tests {
+    use super::*;
+    fn mirror_fixture(
+        num_verts: i32,
+        num_faces: i32,
+        verts: &[[f32; 3]],
+        faces: &[[u16; 3]],
+    ) -> Vec<u8> {
+        let mut bytes = b"4DS\0".to_vec();
+        bytes.extend(29u16.to_le_bytes());
+        bytes.extend([0; 8]);
+        bytes.extend(0u16.to_le_bytes()); // 0 materials.
+        bytes.extend(1u16.to_le_bytes()); // 1 frame.
+        bytes.extend([1, 8, 0x15, 0x26]); // kind=1 (visual), visual=8 (mirror), render/logic flags.
+        bytes.extend(0u16.to_le_bytes()); // parent = none.
+        for value in [0f32, 0., 0., 1., 1., 1., 1., 0., 0., 0.] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend([0, 6]); // culling=0, name len=6.
+        bytes.extend(b"mirror");
+        bytes.push(0); // No properties.
+        // vis_bound: bbox_min, bbox_max, bsphere_pos, bsphere_radius (40 bytes).
+        for value in [-1f32, -2., -3., 1., 2., 3., 0., 0.5, 0., 3.75] {
+            bytes.extend(value.to_le_bytes());
+        }
+        // view_box (16 floats, 64 bytes).
+        let view_box = [
+            1f32, 0., 0., 0., 0., 2., 0., 0., 0., 0., 3., 0., 4., 5., 6., 1.,
+        ];
+        for value in view_box {
+            bytes.extend(value.to_le_bytes());
+        }
+        // color (3 floats, 12 bytes) and range (1 float, 4 bytes).
+        for value in [0.25f32, 0.5, 0.75, 100.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(num_verts.to_le_bytes());
+        bytes.extend(num_faces.to_le_bytes());
+        for v in verts {
+            for lane in v {
+                bytes.extend(lane.to_le_bytes());
+            }
+        }
+        for f in faces {
+            for idx in f {
+                bytes.extend(idx.to_le_bytes());
+            }
+        }
+        bytes.push(0); // No animations.
+        bytes
+    }
+
+    #[test]
+    fn mirror_parses_bounds_view_box_and_geometry_and_rejects_truncation() {
+        let verts = [[-1.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let faces = [[0u16, 1, 2]];
+        let bytes = mirror_fixture(3, 1, &verts, &faces);
+        // Static intake rejects visual 8.
+        assert!(parse_four_ds(&bytes).is_err());
+        // Scene intake accepts visual 8 and retains all fields.
+        let model = parse_four_ds_scene(&bytes).unwrap();
+        let frame = &model.frames[0];
+        assert_eq!(frame.visual, Some(8));
+        assert!(frame.lods.is_empty());
+        assert_eq!(frame.render_flags, 0x15);
+        assert_eq!(frame.logic_flags, 0x26);
+        let mirror = frame.mirror.as_ref().unwrap();
+        assert_eq!(mirror.bbox_min, [-1.0, -2.0, -3.0]);
+        assert_eq!(mirror.bbox_max, [1.0, 2.0, 3.0]);
+        assert_eq!(mirror.bsphere_pos, [0.0, 0.5, 0.0]);
+        assert_eq!(mirror.bsphere_radius, 3.75);
+        assert_eq!(
+            mirror.view_box,
+            [
+                1., 0., 0., 0., 0., 2., 0., 0., 0., 0., 3., 0., 4., 5., 6., 1.
+            ]
+        );
+        assert_eq!(mirror.color, [0.25, 0.5, 0.75]);
+        assert_eq!(mirror.range, 100.0);
+        assert_eq!(mirror.vertices, verts);
+        assert_eq!(mirror.faces, faces);
+        // Every truncated prefix must fail.
+        for n in 0..bytes.len() {
+            assert!(
+                parse_four_ds_scene(&bytes[..n]).is_err(),
+                "truncated at {n}"
+            );
+        }
+        // Trailing bytes must fail.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(
+            parse_four_ds_scene(&trailing)
+                .unwrap_err()
+                .0
+                .contains("trailing bytes")
+        );
+    }
+
+    #[test]
+    fn mirror_rejects_negative_and_quota_exceeding_counts() {
+        let neg_verts = mirror_fixture(-1, 0, &[], &[]);
+        assert!(
+            parse_four_ds_scene(&neg_verts)
+                .unwrap_err()
+                .0
+                .contains("mirror quota")
+        );
+        let neg_faces = mirror_fixture(0, -5, &[], &[]);
+        assert!(
+            parse_four_ds_scene(&neg_faces)
+                .unwrap_err()
+                .0
+                .contains("mirror quota")
+        );
+        let huge_verts = mirror_fixture(1_000_001, 0, &[], &[]);
+        assert!(
+            parse_four_ds_scene(&huge_verts)
+                .unwrap_err()
+                .0
+                .contains("mirror quota")
+        );
+        let huge_faces = mirror_fixture(0, 1_000_001, &[], &[]);
+        assert!(
+            parse_four_ds_scene(&huge_faces)
+                .unwrap_err()
+                .0
+                .contains("mirror quota")
         );
     }
 }

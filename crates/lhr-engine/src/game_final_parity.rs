@@ -14,6 +14,7 @@
 //! - `0xfd6c0`  `ai_path::GetSpecNodeA`
 //! - `0xfeb80`  `ai_path::GetSpecNodeB`
 //! - `0xffdd0`  `ai_path::GetSpecNodeC`
+//! - `0x123370` `DotProduct` (`GAME 0x523370`)
 //! - `0x124750` `ai_action_manager::DestroyAction`
 //! - `0x162780` `C_Break_plain_glass::CutMesh`
 //! - `0x203880` `G_IndicatorsClass::OutText`
@@ -5008,6 +5009,19 @@ impl IndicatorsRenderer {
 }
 
 // ---------------------------------------------------------------------------
+// 16. DotProduct (RVA 0x123370 / VA 0x00523370)
+// ---------------------------------------------------------------------------
+
+// FUNCTION: GAME 0x523370
+/// Faithful port of `DotProduct` (`game/ai/jp_ai_entity.cpp`, `GAME 0x523370`, `RVA 0x123370`).
+///
+/// Computes the 3D dot product using separate `f32` multiplications and additions
+/// (no fused multiply-add) to match VC6 / PC24 evaluation order.
+pub fn dot_product(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] * b[0]) + (a[1] * b[1]) + (a[2] * b[2])
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -5922,5 +5936,44 @@ mod tests {
         sys.lock_crossing(0, 1);
         assert_eq!(sys.elements[0].driver.lock_crosses.len(), 1);
         assert!(sys.elements[0].driver.lock_crosses[0].first[2][0]);
+    }
+
+    // 16. DotProduct (GAME 0x523370 / RVA 0x123370)
+    #[test]
+    fn dot_product_orthogonal_vectors() {
+        approx(dot_product([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), 0.0, 1e-6);
+        approx(dot_product([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), 0.0, 1e-6);
+        approx(dot_product([2.0, -3.0, 1.0], [1.0, 2.0, 4.0]), 0.0, 1e-6);
+    }
+
+    #[test]
+    fn dot_product_parallel_vectors() {
+        approx(dot_product([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]), 28.0, 1e-6);
+        approx(
+            dot_product([1.0, 2.0, 3.0], [-2.0, -4.0, -6.0]),
+            -28.0,
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn dot_product_negative_components() {
+        approx(
+            dot_product([-1.5, 2.0, -4.0], [-2.0, -3.5, 0.5]),
+            -6.0,
+            1e-6,
+        );
+        approx(
+            dot_product([-1.0, -2.0, -3.0], [-4.0, -5.0, -6.0]),
+            32.0,
+            1e-6,
+        );
+    }
+
+    #[test]
+    fn dot_product_zero_vectors() {
+        approx(dot_product([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 0.0, 1e-6);
+        approx(dot_product([0.0, 0.0, 0.0], [3.5, -7.25, 9.0]), 0.0, 1e-6);
+        approx(dot_product([3.5, -7.25, 9.0], [0.0, 0.0, 0.0]), 0.0, 1e-6);
     }
 }

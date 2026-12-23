@@ -1407,6 +1407,7 @@ pub(crate) mod tests {
             skin: None,
             morph: None,
             lensflare: None,
+            mirror: None,
             parent,
             position,
             scale,

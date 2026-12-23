@@ -83,6 +83,8 @@ struct Options {
     probe_render_capture: Option<PathBuf>,
     probe_post_init_capture: Option<PathBuf>,
     play_mission: bool,
+    play_video: Option<String>,
+    play_video_capture: Option<PathBuf>,
     gameplay_capture: Option<PathBuf>,
     gameplay_script: live_gameplay_host::ScriptedAction,
     gameplay_ticks: u32,
@@ -148,6 +150,8 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
         probe_render_capture: None,
         probe_post_init_capture: None,
         play_mission: false,
+        play_video: None,
+        play_video_capture: None,
         gameplay_capture: None,
         gameplay_script: live_gameplay_host::ScriptedAction::Idle,
         gameplay_ticks: 60,
@@ -200,6 +204,23 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             "--probe-render-capture" => result.probe_render_capture = Some(args.next().ok_or("Missing probe GPU capture output")?.into()),
             "--probe-post-init-capture" => result.probe_post_init_capture = Some(args.next().ok_or("Missing post-Init GPU capture output")?.into()),
             "--play-mission" => result.play_mission = true,
+            "--play-video" => {
+                let target = args.next().ok_or("Missing video name or path")?;
+                if target.trim().is_empty() {
+                    return Err("--play-video requires a non-empty video name or path".into());
+                }
+                result.play_video = Some(target);
+            }
+            "--play-video-capture" => {
+                let path: PathBuf = args
+                    .next()
+                    .ok_or("Missing video capture output")?
+                    .into();
+                if path.as_os_str().is_empty() {
+                    return Err("--play-video-capture requires a non-empty output path".into());
+                }
+                result.play_video_capture = Some(path);
+            }
             "--gameplay-capture" => result.gameplay_capture = Some(args.next().ok_or("Missing gameplay capture output")?.into()),
             "--gameplay-script" => {
                 let raw = args.next().ok_or("Missing gameplay script name")?;
@@ -275,6 +296,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 "--mission-load-probe --root DIRECTORY --mission NAME [--probe-model-dir DIRECTORY ...] [[--probe-render-capture PNG] [--probe-refuse-loading-present N] | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] runs the shared load-session diagnostic. The window presents the Open and Init loading frames and the reached Init Scene on one swapchain, then stops at the first unowned step; it is not playable. A refused loading-screen present (0-based) exercises the Open stop and its disposal. Optional GPU capture renders the actual retained mission Scene, and does not execute gameplay. Other presentation and playback flags are excluded. ",
                 "--freeride-start-probe --root DIRECTORY [--probe-model-dir DIRECTORY ...] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--probe-render-capture PNG | --probe-window-pc24-layout SCALE_X,SCALE_Y,LEFT_MARGIN] diagnoses original Freeride startup. Optional selection is explicit StoreA/StoreB input, not menu execution. Capture draws only the reached Init Scene frame. Window mode explicitly supplies diagnostic layout and PC24 nearest precision for Open/Init loading frames on one swapchain; it is not playable. No implicit selection or filename fallback. ",
                 "--play-mission --root DIRECTORY [--mission NAME] [--freeride-selection CAR,FLAGS,LOCATION,TRAFFIC,PEDESTRIANS,POLICE] [--linear] opens the live interactive DX12 gameplay window (WASD move/drive, Shift sprint, Space handbrake, E enter/exit car, arrows orbit camera, C cycle camera, F12 screenshot with HUD, Esc exit). ",
+                "--play-video NAME_OR_PATH [--root DIRECTORY] [--play-video-capture PNG] [--linear] resolves a video via PlayLogo rules (.avi -> .bik -> .mp4), decodes it, and either writes a letterboxed 1280x720 PNG capture or plays it interactively in a DX12 window (Esc/Space/Enter/click skips). ",
                 "--gameplay-capture PNG --root DIRECTORY [--mission NAME] [--freeride-selection ...] [--gameplay-script idle|walk-forward|drive-forward|drive-turn-right|board-and-drive] [--gameplay-ticks N] [--gameplay-sequence-dir DIR [--gameplay-sequence-stride N]] [--linear] runs scripted 16 ms ticks, captures a DX12 frame (plus optional strided sequence frames) with HUD, and verifies zero leaks on disposal. ",
                 "--audio-capture WAV records the actual mixed driving audio and requires --car-driving. ",
                 "--car-driving requires --root and --model and opens the original MISE01 driving world. W accelerates, S brakes, A/D steer, Space applies the handbrake; R reloads and Escape exits. The chase camera is a host view. ",
@@ -288,6 +310,20 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             ).into()),
             _ => return Err("Unknown command option".into()),
         }
+    }
+    if result.play_video.is_some() {
+        for option in &provided_options {
+            if !matches!(
+                option.as_str(),
+                "--play-video" | "--play-video-capture" | "--root" | "--linear"
+            ) {
+                return Err(format!("{option} is not used by --play-video; omit it"));
+            }
+        }
+        return Ok(result);
+    }
+    if result.play_video_capture.is_some() {
+        return Err("--play-video-capture requires --play-video".into());
     }
     if result.play_mission && result.gameplay_capture.is_some() {
         return Err("--play-mission excludes --gameplay-capture".into());
@@ -3419,6 +3455,7 @@ mod lab_runtime_tests {
                 occluder: None,
                 sector: None,
                 lensflare: None,
+                mirror: None,
                 parent: None,
                 position: [0.; 3],
                 scale: [1.; 3],
@@ -3633,8 +3670,396 @@ impl lhr_engine::clock::ClockBackend for InspectionClock {
         self.0 += milliseconds;
     }
 }
+const VIDEO_CAPTURE_SIZE: [u32; 2] = [1280, 720];
+
+fn resolve_cli_video_path(root: Option<&std::path::Path>, target: &str) -> Result<PathBuf, String> {
+    let base = root.unwrap_or_else(|| std::path::Path::new("."));
+    lhr_engine::video_player::resolve_video_path(base, target).ok_or_else(|| {
+        format!(
+            "Could not resolve video {target:?} under {}",
+            base.display()
+        )
+    })
+}
+
+fn video_fullscreen_quad(texture: Texture) -> Mesh {
+    let w = VIDEO_CAPTURE_SIZE[0] as f32;
+    let h = VIDEO_CAPTURE_SIZE[1] as f32;
+    Mesh {
+        material: Default::default(),
+        vertices: vec![
+            Vertex {
+                position: [0.0, 0.0, 0.0],
+                uv: [0.0, 0.0],
+            },
+            Vertex {
+                position: [w, 0.0, 0.0],
+                uv: [1.0, 0.0],
+            },
+            Vertex {
+                position: [w, h, 0.0],
+                uv: [1.0, 1.0],
+            },
+            Vertex {
+                position: [0.0, h, 0.0],
+                uv: [0.0, 1.0],
+            },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: Some(Arc::new(texture)),
+    }
+}
+
+fn run_play_video_capture(
+    root: Option<&std::path::Path>,
+    target: &str,
+    output_path: &std::path::Path,
+) -> Result<(), String> {
+    let resolved = resolve_cli_video_path(root, target)?;
+    let decoded = lhr_engine::video_player::decode_video_file(&resolved, 1)?;
+    let frame = decoded
+        .frames_rgba
+        .first()
+        .ok_or_else(|| format!("Decoded video {} contained no frames", resolved.display()))?;
+    let [dst_w, dst_h] = VIDEO_CAPTURE_SIZE;
+    let rect = lhr_engine::video_player::compute_play_logo_rect(
+        dst_w,
+        dst_h,
+        decoded.width as f32,
+        decoded.height as f32,
+    );
+    let canvas = lhr_engine::video_player::blit_video_frame_letterboxed(
+        frame,
+        decoded.width,
+        decoded.height,
+        dst_w,
+        dst_h,
+        rect,
+    );
+    let png_bytes =
+        lhr_engine::session_hud_overlay::encode_rgba8_to_png_bytes(dst_w, dst_h, &canvas)?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "Failed to create video capture directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    std::fs::write(output_path, &png_bytes).map_err(|err| {
+        format!(
+            "Failed to write video capture {}: {err}",
+            output_path.display()
+        )
+    })?;
+    println!(
+        "Video capture complete: source={} {}x{} @{:.2}fps rect=({},{},{},{}) output={} ({}x{})",
+        resolved.display(),
+        decoded.width,
+        decoded.height,
+        decoded.fps,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        output_path.display(),
+        dst_w,
+        dst_h,
+    );
+    Ok(())
+}
+
+struct VideoPlayerApp {
+    playback: lhr_engine::video_player::VideoPlaybackState,
+    rect: lhr_engine::video_player::VideoRect,
+    linear: bool,
+    initial_scene: Option<Scene>,
+    uploaded_frame_index: Option<usize>,
+    last_tick: Option<std::time::Instant>,
+    window: Option<Arc<Window>>,
+    swapchain: Option<LoadingSwapchain<'static>>,
+    renderer: Option<Renderer>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    error: Option<String>,
+}
+
+impl VideoPlayerApp {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(message.into());
+        }
+        event_loop.exit();
+    }
+}
+
+impl ApplicationHandler for VideoPlayerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let Ok(window) = event_loop.create_window(
+            Window::default_attributes()
+                .with_title("Lost Heaven Reborn — video playback")
+                .with_inner_size(winit::dpi::LogicalSize::new(
+                    VIDEO_CAPTURE_SIZE[0],
+                    VIDEO_CAPTURE_SIZE[1],
+                )),
+        ) else {
+            self.fail(event_loop, "Cannot create video playback window");
+            return;
+        };
+        let window = Arc::new(window);
+        let instance = lhr_render::instance();
+        let Ok(surface) = instance.create_surface(window.clone()) else {
+            self.fail(event_loop, "Cannot create video presentation surface");
+            return;
+        };
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+        else {
+            self.fail(event_loop, "No presentation adapter for video playback");
+            return;
+        };
+        let size = window.inner_size();
+        let Some(config) =
+            surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))
+        else {
+            self.fail(
+                event_loop,
+                "No presentation configuration for video playback",
+            );
+            return;
+        };
+        let Some(scene) = self.initial_scene.take() else {
+            self.fail(event_loop, "Video playback scene unavailable");
+            return;
+        };
+        let renderer = match pollster::block_on(Renderer::with_adapter(
+            &adapter,
+            &scene,
+            config.format,
+            self.linear,
+        )) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                self.fail(event_loop, error);
+                return;
+            }
+        };
+        let swapchain = LoadingSwapchain::new(surface, &renderer.device);
+        if let Err(error) = swapchain.configure(&config) {
+            self.fail(event_loop, error);
+            return;
+        }
+        self.last_tick = Some(std::time::Instant::now());
+        self.window = Some(window);
+        self.swapchain = Some(swapchain);
+        self.renderer = Some(renderer);
+        self.config = Some(config);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.playback.skip();
+                event_loop.exit();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && matches!(
+                        event.physical_key,
+                        PhysicalKey::Code(KeyCode::Escape | KeyCode::Space | KeyCode::Enter)
+                    ) =>
+            {
+                self.playback.skip();
+                event_loop.exit();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                self.playback.skip();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let (Some(swapchain), Some(config)) = (&self.swapchain, &mut self.config) {
+                        config.width = size.width;
+                        config.height = size.height;
+                        if let Err(error) = swapchain.configure(config) {
+                            self.fail(event_loop, error);
+                        }
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let now = std::time::Instant::now();
+                let dt_ms = self
+                    .last_tick
+                    .map(|prev| now.saturating_duration_since(prev).as_millis().min(250) as u32)
+                    .unwrap_or(0);
+                self.last_tick = Some(now);
+
+                let src_w = self.playback.video().width;
+                let src_h = self.playback.video().height;
+                let rect = self.rect;
+                let next_rgba = {
+                    if self.playback.advance(dt_ms).is_none() {
+                        event_loop.exit();
+                        return;
+                    }
+                    let idx = self.playback.current_frame_index();
+                    if self.uploaded_frame_index != Some(idx) {
+                        self.playback.current_frame().map(|frame| {
+                            (
+                                idx,
+                                lhr_engine::video_player::blit_video_frame_letterboxed(
+                                    frame,
+                                    src_w,
+                                    src_h,
+                                    VIDEO_CAPTURE_SIZE[0],
+                                    VIDEO_CAPTURE_SIZE[1],
+                                    rect,
+                                ),
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let (Some((idx, rgba)), Some(renderer)) = (next_rgba, &self.renderer) {
+                    let texture = Texture {
+                        width: VIDEO_CAPTURE_SIZE[0],
+                        height: VIDEO_CAPTURE_SIZE[1],
+                        rgba,
+                        repeat: [false; 2],
+                    };
+                    if let Err(error) = renderer.update_texture(0, &texture) {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                    self.uploaded_frame_index = Some(idx);
+                }
+                if let (Some(window), Some(swapchain), Some(renderer), Some(config)) =
+                    (&self.window, &self.swapchain, &self.renderer, &self.config)
+                {
+                    let design = [VIDEO_CAPTURE_SIZE[0] as f32, VIDEO_CAPTURE_SIZE[1] as f32];
+                    let result = swapchain.present_redraw(window, renderer, config, |texture| {
+                        let view = texture.create_view(&Default::default());
+                        let encoder =
+                            renderer.render_screen(&view, config.width, config.height, design);
+                        Ok(vec![encoder.finish()])
+                    });
+                    if let Err(error) = result {
+                        self.fail(event_loop, error);
+                        return;
+                    }
+                    window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if !self.playback.finished {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+}
+
+fn run_play_video_interactive(
+    root: Option<&std::path::Path>,
+    target: &str,
+    linear: bool,
+) -> Result<(), String> {
+    let resolved = resolve_cli_video_path(root, target)?;
+    let decoded = lhr_engine::video_player::decode_video_file(
+        &resolved,
+        lhr_engine::video_player::MAX_DECODED_FRAMES,
+    )?;
+    let [dst_w, dst_h] = VIDEO_CAPTURE_SIZE;
+    let rect = lhr_engine::video_player::compute_play_logo_rect(
+        dst_w,
+        dst_h,
+        decoded.width as f32,
+        decoded.height as f32,
+    );
+    let first_rgba = lhr_engine::video_player::blit_video_frame_letterboxed(
+        decoded
+            .frames_rgba
+            .first()
+            .ok_or_else(|| format!("Decoded video {} contained no frames", resolved.display()))?,
+        decoded.width,
+        decoded.height,
+        dst_w,
+        dst_h,
+        rect,
+    );
+    let initial_scene = Scene {
+        meshes: vec![video_fullscreen_quad(Texture {
+            width: dst_w,
+            height: dst_h,
+            rgba: first_rgba,
+            repeat: [false; 2],
+        })],
+    };
+    let width = decoded.width;
+    let height = decoded.height;
+    let fps = decoded.fps;
+    let total_frames = decoded.frames_rgba.len();
+    let playback = lhr_engine::video_player::VideoPlaybackState::new(decoded);
+    let event_loop = EventLoop::new().map_err(|_| "Cannot initialize video playback event loop")?;
+    let mut app = VideoPlayerApp {
+        playback,
+        rect,
+        linear,
+        initial_scene: Some(initial_scene),
+        uploaded_frame_index: Some(0),
+        last_tick: None,
+        window: None,
+        swapchain: None,
+        renderer: None,
+        config: None,
+        error: None,
+    };
+    let event_result = event_loop
+        .run_app(&mut app)
+        .map_err(|_| "Video playback event loop failed");
+    if let Some(renderer) = &app.renderer {
+        renderer.device.poll(wgpu::Maintain::Wait);
+    }
+    event_result?;
+    if let Some(error) = app.error {
+        return Err(error);
+    }
+    println!(
+        "Video playback complete: source={} {}x{} @{:.2}fps frames={} skipped={}",
+        resolved.display(),
+        width,
+        height,
+        fps,
+        total_frames,
+        app.playback.skipped,
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let options = options()?;
+    if let Some(video_target) = options.play_video.as_deref() {
+        if let Some(capture_path) = options.play_video_capture.as_deref() {
+            return run_play_video_capture(options.root.as_deref(), video_target, capture_path);
+        }
+        return run_play_video_interactive(options.root.as_deref(), video_target, options.linear);
+    }
     if let Some(output_path) = options.gameplay_capture.clone() {
         let root = options
             .root
@@ -4578,7 +5003,14 @@ mod mission_probe_option_tests {
 
     #[test]
     fn campaign_directory_names_are_accepted_by_cli_and_direct_probe_validation() {
-        for name in ["mise02-saliery", "mise03-morello", "MISE01", "mission_02"] {
+        for name in [
+            "mise02-saliery",
+            "mise03-morello",
+            "MISE01",
+            "mission_02",
+            "fmv konec",
+            "fmv intermezzo05",
+        ] {
             let args = ["--root", "/synthetic-installation", "--mission", name];
             assert_eq!(parse(&args).unwrap().mission.as_deref(), Some(name));
             let mut probe_args = args.to_vec();
@@ -4596,6 +5028,9 @@ mod mission_probe_option_tests {
         let overlong = "a".repeat(65);
         for name in [
             "",
+            " ",
+            " bad",
+            "bad ",
             "/mise02-saliery",
             "mise02/morello",
             "mise02\\morello",
@@ -4603,7 +5038,6 @@ mod mission_probe_option_tests {
             "..",
             "../mise02",
             "mise02..",
-            "mise02 morello",
             "mise02\tmorello",
             "mise02\nmorello",
             "mise02\0morello",
@@ -4968,6 +5402,52 @@ mod mission_probe_option_tests {
         }
         let mission = parse(&["--root", "/synthetic-installation", "--mission", "MISE01"]).unwrap();
         assert!(!mission.mission_load_probe);
+    }
+
+    #[test]
+    fn play_video_and_capture_option_parsing() {
+        let direct = parse(&["--play-video", "logo1.avi"]).unwrap();
+        assert_eq!(direct.play_video.as_deref(), Some("logo1.avi"));
+        assert_eq!(direct.play_video_capture, None);
+        assert_eq!(direct.root, None);
+
+        let with_root_and_capture = parse(&[
+            "--play-video",
+            "logo2",
+            "--root",
+            "/synthetic-installation",
+            "--play-video-capture",
+            "logo2.png",
+            "--linear",
+        ])
+        .unwrap();
+        assert_eq!(with_root_and_capture.play_video.as_deref(), Some("logo2"));
+        assert_eq!(
+            with_root_and_capture.root,
+            Some(PathBuf::from("/synthetic-installation"))
+        );
+        assert_eq!(
+            with_root_and_capture.play_video_capture,
+            Some(PathBuf::from("logo2.png"))
+        );
+        assert!(with_root_and_capture.linear);
+
+        for invalid in [
+            vec!["--play-video"],
+            vec!["--play-video", ""],
+            vec!["--play-video", "   "],
+            vec!["--play-video-capture", "out.png"],
+            vec!["--play-video", "logo1", "--play-video-capture"],
+            vec!["--play-video", "logo1", "--play-video-capture", ""],
+            vec!["--play-video", "logo1", "--mission", "MISE01"],
+            vec!["--play-video", "logo1", "--play-mission"],
+            vec!["--play-video", "logo1", "--synthetic"],
+        ] {
+            assert!(
+                parse(&invalid).is_err(),
+                "expected invalid play-video args: {invalid:?}"
+            );
+        }
     }
 }
 

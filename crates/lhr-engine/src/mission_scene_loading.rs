@@ -887,11 +887,32 @@ pub struct LoadedSceneObject {
     pub source_offset: usize,
     pub frame: Option<FrameReferenceId>,
 }
+/// `S_anim_model` entry (mafia-re `game/mission/Mission.cpp:1491-1497`,
+/// GAME `0x546d30`): a scene model carrying an animation set at slot 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimatedSceneModel {
+    pub model: FrameKey,
+    pub game_model: bool,
+}
+/// `CT_TSHIFT` (`0xae03`) entry inside `CT_TSHIFTS` (`0xae02`)
+/// (mafia-re `game/mission/Mission.cpp:1506-1542`): UV-scrolling mesh time
+/// shift parameters and target frame name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTimeShift {
+    pub flags: u16,
+    pub u_speed: f32,
+    pub v_speed: f32,
+    pub frame_name: Vec<u8>,
+}
 /// State of one original scene2 invocation. The caller retains its real scene,
 /// driver and resources; an error leaves their executed effects in place.
 pub struct MissionSceneLoader {
     /// Host provenance for completed object records; this owns no frames.
     pub loaded_objects: Vec<LoadedSceneObject>,
+    /// Scene models with an animation set at slot 0 (`C_mission::anim_models`).
+    pub anim_models: Vec<AnimatedSceneModel>,
+    /// Parsed `CT_TSHIFTS` (`0xae02`) / `CT_TSHIFT` (`0xae03`) entries.
+    pub time_shifts: Vec<SceneTimeShift>,
     pub scene: SceneKey,
     /// Source-only actors/programs use this loader's live map and arena.
     pub content: crate::mission_content_loading::MissionContentOwner,
@@ -929,6 +950,8 @@ impl MissionSceneLoader {
         Ok(Self {
             scene,
             loaded_objects: Vec::new(),
+            anim_models: Vec::new(),
+            time_shifts: Vec::new(),
             content: crate::mission_content_loading::MissionContentOwner::default(),
             load_map: initialize_scene_load_map(arena, scene)?,
             camera: None,
@@ -952,6 +975,12 @@ impl MissionSceneLoader {
             factory_name_allocator: None,
             entered: false,
         })
+    }
+    pub fn anim_models(&self) -> &[AnimatedSceneModel] {
+        &self.anim_models
+    }
+    pub fn time_shifts(&self) -> &[SceneTimeShift] {
+        &self.time_shifts
     }
     pub fn set_factory_name_allocator(
         &mut self,
@@ -994,6 +1023,8 @@ impl MissionSceneLoader {
             arena.release(pending.new)?;
             self.pending_visual_replacement = None;
         }
+        self.anim_models.clear();
+        self.time_shifts.clear();
         Ok(())
     }
     /// Executes camera setup before reading the LS header, then consumes fields
@@ -1349,6 +1380,12 @@ impl MissionSceneLoader {
                     input.leave_container().map_err(|e| (0x5446aa, e))?;
                     continue;
                 }
+                0xae02 => {
+                    input.enter_current().map_err(|e| (0x544760, e))?;
+                    self.read_time_shifts(input)?;
+                    input.leave_container().map_err(|e| (0x544760, e))?;
+                    continue;
+                }
                 0xae20 => {
                     let result = self.content.load_actors_with_car_resources(
                         chunk,
@@ -1379,6 +1416,38 @@ impl MissionSceneLoader {
             input.close_current().map_err(|e| (0x404ce0, e))?;
         }
         self.resolve_deferred_sound_links(arena)?;
+        Ok(())
+    }
+    fn read_time_shifts(&mut self, input: &mut MissionSceneInput<'_>) -> Result<(), (u32, String)> {
+        // Mission.cpp:1506-1542 (`CT_TSHIFTS` 0xae02 / `CT_TSHIFT` 0xae03):
+        // loops while chunk.Size() > 0, ascends each subchunk, reads u16 flags,
+        // f32 u_speed, f32 v_speed, i32 len (0..=255), len bytes frame_name,
+        // and descends every subchunk.
+        while let Some(sub) = input.next_chunk().map_err(|e| (0x544760, e))? {
+            if sub.kind == 0xae03 {
+                let flags = input.read_u16().map_err(|e| (0x544760, e))?;
+                let u_speed = f32::from_bits(input.read_u32().map_err(|e| (0x544760, e))?);
+                let v_speed = f32::from_bits(input.read_u32().map_err(|e| (0x544760, e))?);
+                let raw_len = input.read_u32().map_err(|e| (0x544760, e))? as i32;
+                if !(0..=255).contains(&raw_len) {
+                    return Err((
+                        0x544760,
+                        format!("CT_TSHIFT frame name length {raw_len} out of 0..=255 bounds"),
+                    ));
+                }
+                let frame_name = input
+                    .read(raw_len as usize)
+                    .map_err(|e| (0x544760, e))?
+                    .to_vec();
+                self.time_shifts.push(SceneTimeShift {
+                    flags,
+                    u_speed,
+                    v_speed,
+                    frame_name,
+                });
+            }
+            input.close_current().map_err(|e| (0x404ce0, e))?;
+        }
         Ok(())
     }
     fn resolve_deferred_sound_links(
@@ -1675,6 +1744,26 @@ impl MissionSceneLoader {
                             continue;
                         }
                     }
+                    0x4033 => {
+                        let is_sound = match self.current_frame {
+                            Some(frame) => {
+                                let key = FrameKey(frame.identity());
+                                if arena.lookup_reference(key) != frame {
+                                    return Err((0x5445b4, "stale original object frame".into()));
+                                }
+                                arena
+                                    .state(key)
+                                    .map_err(|e| (0x5445b4, format!("{e:?}")))?
+                                    .kind
+                                    == FrameKind::Sound
+                            }
+                            None => false,
+                        };
+                        if !is_sound {
+                            self.object_fields.flags |= 0x10000;
+                        }
+                    }
+                    0xb100 => {}
                     _ => {
                         return Err((
                             0x541b89,
@@ -1749,10 +1838,10 @@ impl MissionSceneLoader {
                         .original_model_animation_set(crate::model_loading::ModelKey(key), 0)
                         .map_err(|e| (0x544645, format!("{e:?}")))?;
                     if set.is_some() {
-                        return Err((
-                            0x54466a,
-                            "original animated-model list insertion546d30 unavailable".into(),
-                        ));
+                        self.anim_models.push(AnimatedSceneModel {
+                            model: key,
+                            game_model: false,
+                        });
                     }
                 }
             }
@@ -1840,6 +1929,9 @@ impl MissionSceneLoader {
                     ))?;
                     let name = bytes[..end].to_vec();
                     input.close_current().map_err(|e| (0x542e16, e))?;
+                    if name.is_empty() {
+                        continue;
+                    }
                     let Some(open) = resource_open.as_mut() else {
                         return Err((
                             0x542e9a,
@@ -5184,6 +5276,368 @@ mod tests {
         assert!(!forward_scene_callback(&mut sink, SCENE_CALLBACK_LOG, 3, 4));
         assert!(forward_scene_callback(&mut sink, 10000, 7, 1));
         assert_eq!(sink.calls, vec![(8, 0x3f80_0000, 1), (10000, 7, 1)]);
+    }
+    #[test]
+    fn ct_hidden_4033_hides_non_sound_and_skips_sound_frames() {
+        // Mission.cpp:1469-1476: CT_HIDDEN sets OBJF_HIDDEN (0x10000) unless
+        // the current frame is FRAME_SOUND, and CT_UNKNOWN_B100 is skipped.
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let mut arena = ModelArena::default();
+            let mut resources = SceneResources::default();
+            let mut textures = TextureResources::new().unwrap();
+            let mut storage = CpuTextureStorage::default();
+            let mut driver = DriverSceneOwner::default();
+            let audio = crate::runtime_audio::RuntimeAudio::default();
+            driver.bind_host_sound_backend(&mut arena, &audio).unwrap();
+            let mut screen = Screen { calls: Vec::new() };
+            let scene = driver
+                .create_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    &mut screen,
+                    &mut MissingImages,
+                    NativeSceneSoundDriver::Initialized,
+                )
+                .unwrap();
+
+            let primary = arena.scene(scene).unwrap().sectors[0].frame();
+            let dummy = driver
+                .create_dummy_frame(&mut arena, &resources, scene)
+                .unwrap();
+            arena.set_frame_name(dummy, Some(b"hidden_dummy")).unwrap();
+            arena.scene_add_frame(scene, dummy).unwrap();
+            arena.link_frame(dummy, Some(primary), 0).unwrap();
+            arena.release(dummy).unwrap();
+
+            let sound = driver
+                .create_sound_frame(&mut arena, &resources, scene)
+                .unwrap()
+                .frame();
+            arena.set_frame_name(sound, Some(b"hidden_sound")).unwrap();
+            arena.scene_add_frame(scene, sound).unwrap();
+            arena.link_frame(sound, Some(primary), 0).unwrap();
+            arena.release(sound).unwrap();
+
+            assert_ne!(arena.state(dummy).unwrap().flags & 1, 0);
+            assert_ne!(arena.state(sound).unwrap().flags & 1, 0);
+
+            let dummy_obj = chunk(
+                0x4010,
+                &[
+                    chunk(0x10, b"hidden_dummy\0"),
+                    chunk(0x4033, &[]),
+                    chunk(0xb100, &[1, 2, 3, 4]),
+                ]
+                .concat(),
+            );
+            let sound_obj = chunk(
+                0x4010,
+                &[chunk(0x10, b"hidden_sound\0"), chunk(0x4033, &[])].concat(),
+            );
+            let bytes = chunk(0x4c53, &chunk(0x4000, &[dummy_obj, sound_obj].concat()));
+
+            let mut loader =
+                MissionSceneLoader::new(&arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+            loader
+                .load_prefix(
+                    &mut driver,
+                    &mut arena,
+                    &resources,
+                    &mut screen,
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &bytes,
+                )
+                .unwrap();
+
+            assert_eq!(loader.finished_objects, 2);
+            assert_eq!(arena.state(dummy).unwrap().flags & 1, 0);
+            assert_ne!(arena.state(sound).unwrap().flags & 1, 0);
+            loader
+                .release_pending_visual_replacement(&mut arena)
+                .unwrap();
+            resources
+                .close_constructed_scene(&mut arena, scene, &mut textures, &mut storage)
+                .unwrap();
+            driver
+                .release_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    scene,
+                )
+                .unwrap();
+        });
+    }
+    #[test]
+    fn animated_model_list_insertion_records_animated_models_and_clears_on_teardown() {
+        // Mission.cpp:1491-1497 (GAME 0x546d30): models with an animation set
+        // at slot 0 are pushed to `anim_models` with `game_model: false`.
+        struct TestControllerFactory;
+        impl crate::model_animation_runtime::ModelControllerFactory for TestControllerFactory {
+            type Error = std::convert::Infallible;
+            fn allocate(
+                &mut self,
+                owner: crate::model_animation_runtime::ModelAnimationDestination,
+            ) -> Result<
+                Option<crate::model_animation_runtime::ModelControllerAllocation>,
+                Self::Error,
+            > {
+                Ok(Some(
+                    crate::model_animation_runtime::ModelControllerAllocation::new(owner, false),
+                ))
+            }
+            fn allocation_failed(
+                &mut self,
+                _: crate::model_animation_runtime::ModelControllerAllocationFailure,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        with_scene(|driver, arena, resources, screen, scene| {
+            let primary = arena.scene(scene).unwrap().sectors[0].frame();
+            let animated = driver.create_model_frame(arena, resources, scene).unwrap();
+            let anim_root = animated.root();
+            arena
+                .set_frame_name(anim_root, Some(b"anim_model"))
+                .unwrap();
+            arena.scene_add_frame(scene, anim_root).unwrap();
+            arena.link_frame(anim_root, Some(primary), 0).unwrap();
+            arena.release(anim_root).unwrap();
+
+            let set = arena.animation_sets_mut().create();
+            arena
+                .set_original_model_animation_set(
+                    animated,
+                    Some(set),
+                    0,
+                    1.0,
+                    0,
+                    &mut TestControllerFactory,
+                )
+                .unwrap();
+            assert!(arena
+                .original_model_animation_set(animated, 0)
+                .unwrap()
+                .is_some());
+
+            let static_model = driver.create_model_frame(arena, resources, scene).unwrap();
+            let static_root = static_model.root();
+            arena
+                .set_frame_name(static_root, Some(b"static_model"))
+                .unwrap();
+            arena.scene_add_frame(scene, static_root).unwrap();
+            arena.link_frame(static_root, Some(primary), 0).unwrap();
+            arena.release(static_root).unwrap();
+
+            let obj1 = chunk(0x4010, &chunk(0x10, b"anim_model\0"));
+            let obj2 = chunk(0x4010, &chunk(0x10, b"static_model\0"));
+            let bytes = chunk(0x4c53, &chunk(0x4000, &[obj1, obj2].concat()));
+
+            let mut loader =
+                MissionSceneLoader::new(arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+            loader
+                .load_prefix(
+                    driver,
+                    arena,
+                    resources,
+                    screen,
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &bytes,
+                )
+                .unwrap();
+
+            assert_eq!(loader.finished_objects, 2);
+            assert_eq!(
+                loader.anim_models(),
+                &[AnimatedSceneModel {
+                    model: anim_root,
+                    game_model: false,
+                }]
+            );
+            loader.release_pending_visual_replacement(arena).unwrap();
+            assert!(loader.anim_models().is_empty());
+        });
+    }
+    #[test]
+    fn time_shifts_chunk_parses_entries_skips_unknown_and_clears_on_teardown() {
+        let make_tshift = |flags: u16, u_speed: f32, v_speed: f32, name: &[u8]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&flags.to_le_bytes());
+            payload.extend_from_slice(&u_speed.to_le_bytes());
+            payload.extend_from_slice(&v_speed.to_le_bytes());
+            payload.extend_from_slice(&(name.len() as i32).to_le_bytes());
+            payload.extend_from_slice(name);
+            chunk(0xae03, &payload)
+        };
+
+        with_scene(|driver, arena, resources, screen, scene| {
+            let tshifts = chunk(
+                0xae02,
+                &[
+                    make_tshift(0x0001, 0.25, -0.5, b"water_mesh"),
+                    chunk(0xae99, &[1, 2, 3, 4]),
+                    make_tshift(0x0003, 1.5, 0.0, b"sky_clouds"),
+                ]
+                .concat(),
+            );
+            let bytes = chunk(0x4c53, &tshifts);
+
+            let mut loader =
+                MissionSceneLoader::new(arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+            loader
+                .load_prefix(
+                    driver,
+                    arena,
+                    resources,
+                    screen,
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &bytes,
+                )
+                .unwrap();
+
+            assert_eq!(
+                loader.time_shifts(),
+                &[
+                    SceneTimeShift {
+                        flags: 0x0001,
+                        u_speed: 0.25,
+                        v_speed: -0.5,
+                        frame_name: b"water_mesh".to_vec(),
+                    },
+                    SceneTimeShift {
+                        flags: 0x0003,
+                        u_speed: 1.5,
+                        v_speed: 0.0,
+                        frame_name: b"sky_clouds".to_vec(),
+                    },
+                ]
+            );
+            loader.release_pending_visual_replacement(arena).unwrap();
+            assert!(loader.time_shifts().is_empty());
+        });
+    }
+    #[test]
+    fn time_shifts_chunk_rejects_out_of_bounds_frame_name_length() {
+        for bad_len in [256i32, -1i32] {
+            with_scene(|driver, arena, resources, screen, scene| {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&0u16.to_le_bytes());
+                payload.extend_from_slice(&0.0f32.to_le_bytes());
+                payload.extend_from_slice(&0.0f32.to_le_bytes());
+                payload.extend_from_slice(&bad_len.to_le_bytes());
+                let bytes = chunk(0x4c53, &chunk(0xae02, &chunk(0xae03, &payload)));
+
+                let mut loader = MissionSceneLoader::new(arena, scene)
+                    .unwrap_or_else(|e| panic!("{}", e.detail));
+                let err = loader
+                    .load_prefix(
+                        driver,
+                        arena,
+                        resources,
+                        screen,
+                        GameCameraProjection {
+                            global_mode: 0,
+                            screen_flag_46f4: false,
+                        },
+                        &bytes,
+                    )
+                    .unwrap_err();
+                assert!(
+                    err.detail.contains("out of 0..=255 bounds"),
+                    "unexpected error for len {bad_len}: {}",
+                    err.detail
+                );
+                loader.release_pending_visual_replacement(arena).unwrap();
+            });
+        }
+    }
+    #[test]
+    fn empty_sound_filename_skips_opening_without_error() {
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let mut arena = ModelArena::default();
+            let mut resources = SceneResources::default();
+            let mut textures = TextureResources::new().unwrap();
+            let mut storage = CpuTextureStorage::default();
+            let mut driver = DriverSceneOwner::default();
+            let audio = crate::runtime_audio::RuntimeAudio::default();
+            driver.bind_host_sound_backend(&mut arena, &audio).unwrap();
+            let mut screen = Screen { calls: Vec::new() };
+            let scene = driver
+                .create_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    &mut screen,
+                    &mut MissingImages,
+                    NativeSceneSoundDriver::Initialized,
+                )
+                .unwrap();
+            let sound_obj = chunk(
+                0x4010,
+                &[
+                    chunk(0x4011, &4u32.to_le_bytes()),
+                    chunk(0x10, b"silent_sound\0"),
+                    chunk(0x4060, &chunk(0x10, b"\0")),
+                ]
+                .concat(),
+            );
+            let bytes = chunk(0x4c53, &chunk(0x4000, &sound_obj));
+
+            let mut loader =
+                MissionSceneLoader::new(&arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+            loader
+                .load_prefix(
+                    &mut driver,
+                    &mut arena,
+                    &resources,
+                    &mut screen,
+                    GameCameraProjection {
+                        global_mode: 0,
+                        screen_flag_46f4: false,
+                    },
+                    &bytes,
+                )
+                .unwrap();
+
+            assert_eq!(loader.finished_objects, 1);
+            loader
+                .release_pending_visual_replacement(&mut arena)
+                .unwrap();
+            resources
+                .close_constructed_scene(&mut arena, scene, &mut textures, &mut storage)
+                .unwrap();
+            driver
+                .release_scene(
+                    &mut DriverSceneContext {
+                        arena: &mut arena,
+                        resources: &mut resources,
+                        textures: &mut textures,
+                        storage: &mut storage,
+                    },
+                    scene,
+                )
+                .unwrap();
+        });
     }
     include!("mission_visual_replacement_tests.rs");
 }

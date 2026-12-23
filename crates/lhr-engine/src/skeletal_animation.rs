@@ -271,6 +271,7 @@ mod tests {
                     skin: None,
                     morph: None,
                     lensflare: None,
+                    mirror: None,
                     parent: None,
                     position: [7., 8., 9.],
                     scale: [1.; 3],

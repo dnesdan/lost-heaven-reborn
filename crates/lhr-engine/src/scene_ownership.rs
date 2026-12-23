@@ -3520,6 +3520,7 @@ mod tests {
                 skin: None,
                 morph: None,
                 lensflare: None,
+                mirror: None,
                 parent: None,
                 position: [0.0; 3],
                 scale: [1.0; 3],

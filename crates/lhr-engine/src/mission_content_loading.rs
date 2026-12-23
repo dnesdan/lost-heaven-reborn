@@ -754,6 +754,72 @@ impl ActorAllocationBackend for ContentMemory {
             },
         )))
     }
+    fn allocate_clock(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed, crate::clock_actor::ClockSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, 0x88)?,
+            base_seed(),
+            crate::clock_actor::ClockSeed {
+                bytes_00_87: [0; 0x88],
+            },
+        )))
+    }
+    fn allocate_actor_shot(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed, crate::actor_shot::ActorShotSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, 0x8c)?,
+            base_seed(),
+            crate::actor_shot::ActorShotSeed {
+                bytes_00_8b: [0; 0x8c],
+            },
+        )))
+    }
+    fn allocate_rail_generator(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed, crate::rail_generator::RailGeneratorSeed)>, String>
+    {
+        Ok(Some((
+            self.actor(bytes, 0x84)?,
+            base_seed(),
+            crate::rail_generator::RailGeneratorSeed {
+                bytes_00_83: [0; 0x84],
+            },
+        )))
+    }
+    fn allocate_car_ex(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed, crate::car_ex_actor::CarExSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, 0x227c)?,
+            base_seed(),
+            crate::car_ex_actor::CarExSeed {
+                car: crate::car_actor::CarSeed {
+                    allocator_fill: 0,
+                    constructor_allocator_tag: 0,
+                    vehicle_allocator_tag: 0,
+                },
+                bytes_221c_227b: [0; 0x60],
+            },
+        )))
+    }
+    fn allocate_racecam(
+        &mut self,
+        bytes: u32,
+    ) -> Result<Option<(u32, BaseActorSeed, crate::racecam::RacecamSeed)>, String> {
+        Ok(Some((
+            self.actor(bytes, 0x88)?,
+            base_seed(),
+            crate::racecam::RacecamSeed {
+                bytes_00_87: [0; 0x88],
+            },
+        )))
+    }
 }
 impl ActorCollectionBackend for ContentMemory {
     fn allocate_collection(
@@ -1457,5 +1523,40 @@ mod human_source_tests {
             }
         );
         arena.close(model).unwrap();
+    }
+    #[test]
+    fn clock_racecam_actor_shot_rail_generator_and_car_ex_allocations_free_with_zero_leaks() {
+        use crate::actor_world::{ActorAllocationBackend, ActorDeallocationBackend};
+        let mut owner = MissionContentOwner::default();
+
+        assert!(owner.memory.allocate_clock(0x84).is_err());
+        assert!(owner.memory.allocate_racecam(0x84).is_err());
+        assert!(owner.memory.allocate_actor_shot(0x88).is_err());
+        assert!(owner.memory.allocate_rail_generator(0x88).is_err());
+        assert!(owner.memory.allocate_car_ex(0x221c).is_err());
+        assert_eq!(owner.live_allocation_count(), 0);
+
+        let (clock_id, _, clock_seed) = owner.memory.allocate_clock(0x88).unwrap().unwrap();
+        assert_eq!(clock_seed.bytes_00_87, [0; 0x88]);
+        let (racecam_id, _, racecam_seed) = owner.memory.allocate_racecam(0x88).unwrap().unwrap();
+        assert_eq!(racecam_seed.bytes_00_87, [0; 0x88]);
+        let (shot_id, _, shot_seed) = owner.memory.allocate_actor_shot(0x8c).unwrap().unwrap();
+        assert_eq!(shot_seed.bytes_00_8b, [0; 0x8c]);
+        let (rail_gen_id, _, rail_gen_seed) =
+            owner.memory.allocate_rail_generator(0x84).unwrap().unwrap();
+        assert_eq!(rail_gen_seed.bytes_00_83, [0; 0x84]);
+        let (car_ex_id, _, car_ex_seed) = owner.memory.allocate_car_ex(0x227c).unwrap().unwrap();
+        assert_eq!(car_ex_seed.bytes_221c_227b, [0; 0x60]);
+        assert_eq!(car_ex_seed.car.allocator_fill, 0);
+        assert_eq!(car_ex_seed.car.constructor_allocator_tag, 0);
+        assert_eq!(car_ex_seed.car.vehicle_allocator_tag, 0);
+        assert_eq!(owner.memory.actors.len(), 5);
+        assert_eq!(owner.live_allocation_count(), 5);
+
+        for id in [clock_id, racecam_id, shot_id, rail_gen_id, car_ex_id] {
+            owner.memory.free_actor(&owner.actors.world, id).unwrap();
+        }
+        assert!(owner.memory.actors.is_empty());
+        assert_eq!(owner.live_allocation_count(), 0);
     }
 }
