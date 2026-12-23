@@ -65,7 +65,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{ElementState, WindowEvent},
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
@@ -492,6 +492,8 @@ pub enum ScriptedAction {
     BoardAndDrive,
     CityShowcase,
     Mise01Playthrough,
+    FreerideTaxi,
+    CombatShowcase,
 }
 
 impl ScriptedAction {
@@ -508,8 +510,10 @@ impl ScriptedAction {
             "mise01-playthrough" | "mise01_playthrough" | "mise01" | "mission1" => {
                 Ok(Self::Mise01Playthrough)
             }
+            "freeride-taxi" | "freeride_taxi" | "taxi" => Ok(Self::FreerideTaxi),
+            "combat-showcase" | "combat_showcase" | "combat" => Ok(Self::CombatShowcase),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase or mise01-playthrough"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi or combat-showcase"
             )),
         }
     }
@@ -630,6 +634,38 @@ impl ScriptedAction {
                     }
                 }
             }
+            Self::FreerideTaxi => {
+                // Drive smoothly forward in the Freeride taxi to pick up the
+                // passenger waypoint and head toward dropoff, exercising the
+                // `$500` cash HUD, vehicle health/fuel gauges, and fare loop.
+                if !in_car && tick_index == 0 {
+                    GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
+            Self::CombatShowcase => {
+                let select_weapon_slot = match tick_index {
+                    0 => Some(1),
+                    115 => Some(2),
+                    _ => None,
+                };
+                let fire_weapon = matches!(tick_index, 4 | 24 | 44)
+                    || ((120..=140).contains(&tick_index) && (tick_index - 120).is_multiple_of(6));
+                let reload_weapon = tick_index == 50;
+                GameplayInputState {
+                    select_weapon_slot,
+                    fire_weapon,
+                    reload_weapon,
+                    ..GameplayInputState::default()
+                }
+            }
         }
     }
 }
@@ -740,6 +776,13 @@ pub struct ScriptedCaptureReport {
     pub final_railways_moved: usize,
     pub final_bridges_updated: usize,
     pub final_mise01: Mise01MissionState,
+    pub shots_fired: u32,
+    pub hits_landed: u32,
+    pub enemies_defeated: u32,
+    pub cash_usd: i32,
+    pub fares_completed: u32,
+    pub fines_paid: u32,
+    pub game_over: bool,
     pub captured_paths: Vec<PathBuf>,
     pub owned_counts_after_disposal: MissionOwnedCounts,
     pub zero_leaks: bool,
@@ -785,7 +828,7 @@ impl InteractiveGameplayConfig {
 
 /// Tracks held movement/orbit keys and single-tick edge-triggered actions
 /// (`E` enter/exit car, `C` cycle camera, `L` headlights, `F5` speed limiter,
-/// `1`/`2`/`Q`/`F` weapons, `F12` screenshot) for the interactive DX12 window loop.
+/// `1`/`2`/`Q`/`F`/LMB/`R` weapons & retry, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
@@ -796,6 +839,8 @@ pub struct InteractiveInputTracker {
     pending_select_weapon: Option<u8>,
     pending_toggle_holster: bool,
     pending_fire_weapon: bool,
+    pending_reload: bool,
+    pending_retry: bool,
     pending_screenshot: bool,
 }
 
@@ -827,12 +872,23 @@ impl InteractiveInputTracker {
                 KeyCode::Digit2 => self.pending_select_weapon = Some(2),
                 KeyCode::KeyQ => self.pending_toggle_holster = true,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
+                KeyCode::KeyR => {
+                    self.pending_reload = true;
+                    self.pending_retry = true;
+                }
                 KeyCode::F12 => self.pending_screenshot = true,
                 KeyCode::Escape => return true,
                 _ => {}
             }
         }
         false
+    }
+
+    /// Process a mouse button event. Left-click triggers weapon fire.
+    pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        if button == MouseButton::Left && state == ElementState::Pressed {
+            self.pending_fire_weapon = true;
+        }
     }
 
     /// Clear all held keys and unconsumed edge triggers on focus loss so no
@@ -846,12 +902,14 @@ impl InteractiveInputTracker {
         self.pending_select_weapon = None;
         self.pending_toggle_holster = false;
         self.pending_fire_weapon = false;
+        self.pending_reload = false;
+        self.pending_retry = false;
         self.pending_screenshot = false;
     }
 
     /// Consume input for one fixed 16 ms gameplay tick. Held movement and
     /// camera orbit keys persist until released; edge-triggered keys (`E`,
-    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`) fire for a single tick only.
+    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`/LMB, `R`) fire for a single tick only.
     pub fn take_tick_input(&mut self) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
@@ -871,6 +929,8 @@ impl InteractiveInputTracker {
         let select_weapon_slot = self.pending_select_weapon.take();
         let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
+        let reload_weapon = std::mem::take(&mut self.pending_reload);
+        let retry_game_over = std::mem::take(&mut self.pending_retry);
 
         GameplayInputState {
             forward,
@@ -886,6 +946,8 @@ impl InteractiveInputTracker {
             select_weapon_slot,
             toggle_holster,
             fire_weapon,
+            reload_weapon,
+            retry_game_over,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD,
             look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD,
         }
@@ -1357,6 +1419,7 @@ fn boot_mission_session_inner(
     };
     let initial_player_yaw = session.gameplay_tick_state().player_yaw;
     session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
+    session.enable_freeride_economy(mission, initial_player_pos, initial_player_yaw);
 
     Ok(BootInfo {
         initial_streamed_blocks: initial_stream.blocks_activated,
@@ -1742,6 +1805,16 @@ pub fn run_scripted_gameplay_capture(
                 report.final_railways_moved,
                 report.final_bridges_updated,
             );
+            println!(
+                "Gameplay combat/economy summary: shots_fired={} hits_landed={} enemies_defeated={} cash_usd=${} fares_completed={} fines_paid={} game_over={}",
+                report.shots_fired,
+                report.hits_landed,
+                report.enemies_defeated,
+                report.cash_usd,
+                report.fares_completed,
+                report.fines_paid,
+                report.game_over,
+            );
             if report.final_mise01.active {
                 println!(
                     "MISE01 mission summary: phase={:?} distance_to_bar_m={:.1} escape_progress={:.2} mission_complete={}",
@@ -1952,6 +2025,7 @@ fn execute_scripted_capture(
         }
     }
 
+    let tick_state = session.gameplay_tick_state();
     Ok(ScriptedCaptureReport {
         mission: config.mission.clone(),
         script: config.script,
@@ -1976,7 +2050,14 @@ fn execute_scripted_capture(
         final_headlights_lit: summary.headlights_lit,
         final_railways_moved: summary.railways_moved,
         final_bridges_updated: summary.bridges_updated,
-        final_mise01: session.gameplay_tick_state().mise01.clone(),
+        final_mise01: tick_state.mise01.clone(),
+        shots_fired: tick_state.combat.shots_fired,
+        hits_landed: tick_state.combat.hits_landed,
+        enemies_defeated: tick_state.combat.enemies_defeated,
+        cash_usd: tick_state.freeride_economy.cash_usd,
+        fares_completed: tick_state.freeride_economy.fares_completed,
+        fines_paid: tick_state.freeride_economy.fines_paid,
+        game_over: tick_state.combat.game_over,
         captured_paths,
         owned_counts_after_disposal: MissionOwnedCounts::default(),
         zero_leaks: false,
@@ -2297,7 +2378,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, Tab/M map, 1/2/Q/F weapon, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, Tab/M map, 1/2/Q/F/LMB/R weapon/reload/retry, Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -2481,6 +2562,15 @@ impl LiveGameplaySessionController {
         is_synthetic: bool,
     ) -> GameplayKeyOutcome {
         self.handle_key(code, state, repeat, is_synthetic)
+    }
+
+    /// Forward one mouse button event to the live gameplay input tracker when
+    /// neither the pause menu nor the full-screen city map is open.
+    pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
+        if self.pause_menu_open || self.full_map_open {
+            return;
+        }
+        self.input.on_mouse_button(button, state);
     }
 
     /// Clear held movement/vehicle keys when the host window loses focus.
@@ -2996,6 +3086,11 @@ impl ApplicationHandler for InteractiveGameplayApp {
                     }
                 }
             }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(controller) = self.controller.as_mut() {
+                    controller.handle_mouse_button(button, state);
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let (Some(controller), Some(swapchain)) =
                     (self.controller.as_mut(), self.swapchain.as_ref())
@@ -3149,7 +3244,81 @@ mod tests {
             ScriptedAction::parse("mission1").unwrap(),
             ScriptedAction::Mise01Playthrough
         );
+        assert_eq!(
+            ScriptedAction::parse("freeride-taxi").unwrap(),
+            ScriptedAction::FreerideTaxi
+        );
+        assert_eq!(
+            ScriptedAction::parse("freeride_taxi").unwrap(),
+            ScriptedAction::FreerideTaxi
+        );
+        assert_eq!(
+            ScriptedAction::parse("taxi").unwrap(),
+            ScriptedAction::FreerideTaxi
+        );
+        assert_eq!(
+            ScriptedAction::parse("combat-showcase").unwrap(),
+            ScriptedAction::CombatShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("combat_showcase").unwrap(),
+            ScriptedAction::CombatShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("combat").unwrap(),
+            ScriptedAction::CombatShowcase
+        );
         assert!(ScriptedAction::parse("fly").is_err());
+    }
+
+    #[test]
+    fn freeride_taxi_and_combat_showcase_scripts_match_m26_schedule() {
+        let taxi_in_car = ScriptedAction::FreerideTaxi.input_for_tick(0, true);
+        assert_eq!(taxi_in_car.forward, 1.0);
+        assert!(!taxi_in_car.enter_exit_car_pressed);
+        let taxi_on_foot = ScriptedAction::FreerideTaxi.input_for_tick(0, false);
+        assert!(taxi_on_foot.enter_exit_car_pressed);
+
+        let c0 = ScriptedAction::CombatShowcase.input_for_tick(0, false);
+        assert_eq!(c0.select_weapon_slot, Some(1));
+        assert!(!c0.fire_weapon);
+        assert!(!c0.reload_weapon);
+
+        for t in [4, 24, 44] {
+            let shot = ScriptedAction::CombatShowcase.input_for_tick(t, false);
+            assert!(shot.fire_weapon, "expected Colt shot at tick {t}");
+            assert!(!shot.reload_weapon);
+        }
+        assert!(
+            !ScriptedAction::CombatShowcase
+                .input_for_tick(5, false)
+                .fire_weapon
+        );
+
+        let reload = ScriptedAction::CombatShowcase.input_for_tick(50, false);
+        assert!(reload.reload_weapon);
+        assert!(!reload.fire_weapon);
+
+        let switch = ScriptedAction::CombatShowcase.input_for_tick(115, false);
+        assert_eq!(switch.select_weapon_slot, Some(2));
+        assert!(!switch.fire_weapon);
+
+        for t in [120, 126, 132, 138] {
+            assert!(
+                ScriptedAction::CombatShowcase
+                    .input_for_tick(t, false)
+                    .fire_weapon,
+                "expected Thompson burst shot at tick {t}"
+            );
+        }
+        for t in [119, 121, 125, 141] {
+            assert!(
+                !ScriptedAction::CombatShowcase
+                    .input_for_tick(t, false)
+                    .fire_weapon,
+                "unexpected shot at tick {t}"
+            );
+        }
     }
 
     #[test]
@@ -3435,27 +3604,41 @@ mod tests {
         assert!(!tracker.on_key(KeyCode::KeyE, ElementState::Pressed, false, false));
         assert!(tracker.take_tick_input().enter_exit_car_pressed);
 
-        // Edge-triggered L (headlights), 1/2 (weapons), Q (holster), F (fire).
+        // Edge-triggered L (headlights), 1/2 (weapons), Q (holster), F (fire), R (reload/retry).
         assert!(!tracker.on_key(KeyCode::KeyL, ElementState::Pressed, false, false));
         assert!(!tracker.on_key(KeyCode::Digit2, ElementState::Pressed, false, false));
         assert!(!tracker.on_key(KeyCode::KeyQ, ElementState::Pressed, false, false));
         assert!(!tracker.on_key(KeyCode::KeyF, ElementState::Pressed, false, false));
+        assert!(!tracker.on_key(KeyCode::KeyR, ElementState::Pressed, false, false));
         let edge = tracker.take_tick_input();
         assert!(edge.toggle_headlights);
         assert_eq!(edge.select_weapon_slot, Some(2));
         assert!(edge.toggle_holster);
         assert!(edge.fire_weapon);
+        assert!(edge.reload_weapon);
+        assert!(edge.retry_game_over);
 
-        // Repeat presses of L/1/Q/F must not re-fire.
+        // Left mouse button triggers fire_weapon for a single tick; release and right click do not.
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        tracker.on_mouse_button(MouseButton::Left, ElementState::Released);
+        assert!(!tracker.take_tick_input().fire_weapon);
+        tracker.on_mouse_button(MouseButton::Left, ElementState::Pressed);
+        assert!(tracker.take_tick_input().fire_weapon);
+        assert!(!tracker.take_tick_input().fire_weapon);
+
+        // Repeat presses of L/1/Q/F/R must not re-fire.
         assert!(!tracker.on_key(KeyCode::KeyL, ElementState::Pressed, true, false));
         assert!(!tracker.on_key(KeyCode::Digit1, ElementState::Pressed, true, false));
         assert!(!tracker.on_key(KeyCode::KeyQ, ElementState::Pressed, true, false));
         assert!(!tracker.on_key(KeyCode::KeyF, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::KeyR, ElementState::Pressed, true, false));
         let after_repeat = tracker.take_tick_input();
         assert!(!after_repeat.toggle_headlights);
         assert_eq!(after_repeat.select_weapon_slot, None);
         assert!(!after_repeat.toggle_holster);
         assert!(!after_repeat.fire_weapon);
+        assert!(!after_repeat.reload_weapon);
+        assert!(!after_repeat.retry_game_over);
 
         // Escape press requests exit; repeat Escape does not.
         assert!(!tracker.on_key(KeyCode::Escape, ElementState::Pressed, true, false));

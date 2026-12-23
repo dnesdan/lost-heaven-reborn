@@ -275,6 +275,22 @@ pub struct LiveHudTelemetry {
     pub scene_selector: Option<SceneSelectorOverlay>,
     /// `true` when Mafia 1's full-screen Lost Heaven city map overlay (`M` / `Tab`) is open.
     pub full_map_open: bool,
+    /// Current vehicle structural health (`0.0..=100.0`, default `100.0`).
+    pub car_health: f32,
+    /// Current vehicle fuel level (`0.0..=1.0`, default `0.85`).
+    pub car_fuel: f32,
+    /// Player cash in 1930s USD (rendered as antique-gold `$500` badge when `Some`).
+    pub cash_usd: Option<i32>,
+    /// Screen-space muzzle flash glow intensity (`0.0..=1.0`, blended when `> 0.01`).
+    pub muzzle_flash_alpha: f32,
+    /// Screen-space crimson damage vignette intensity (`0.0..=1.0`, blended when `> 0.01`).
+    pub damage_flash_alpha: f32,
+    /// `true` while the drawn weapon is actively reloading (`"PŘEBÍJENÍ..."`).
+    pub reloading: bool,
+    /// `true` when Tommy has died and the dramatic `"KONEC HRY"` banner should show.
+    pub game_over: bool,
+    /// Optional centered top status toast notification pill.
+    pub status_toast: Option<String>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -309,6 +325,14 @@ impl Default for LiveHudTelemetry {
             pause_menu: None,
             scene_selector: None,
             full_map_open: false,
+            car_health: 100.0,
+            car_fuel: 0.85,
+            cash_usd: None,
+            muzzle_flash_alpha: 0.0,
+            damage_flash_alpha: 0.0,
+            reloading: false,
+            game_over: false,
+            status_toast: None,
         }
     }
 }
@@ -381,10 +405,6 @@ pub fn telemetry_from_session_with_text(
     tick: u64,
 ) -> LiveHudTelemetry {
     let indicators = session.indicators();
-    let health = match indicators {
-        Some(ind) => ind.lives().min(100) as i32,
-        None => 100,
-    };
 
     let speedometer_mph = if let Some(settings) = session.load_save_progress().settings {
         settings.speedometer_mph
@@ -521,7 +541,8 @@ pub fn telemetry_from_session_with_text(
 
     let game_state = session.game_state();
     let subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
-    let objective_text = resolve_staged_objective(game_state.objectives(), text_db);
+    let mut objective_text = resolve_staged_objective(game_state.objectives(), text_db);
+    let mut objective_distance_m = None;
 
     let tick_state = session.gameplay_tick_state();
     let active_weapon = tick_state.weapons.active();
@@ -529,9 +550,40 @@ pub fn telemetry_from_session_with_text(
     let police_alert = tick_state.police_alert;
     let police_progress = sanitize_unit(tick_state.police_progress);
 
+    let combat = &tick_state.combat;
+    let economy = &tick_state.freeride_economy;
+    let max_health = combat.player_max_health.max(1);
+    let health = combat.player_health.clamp(0, max_health);
+    let cash_usd = if economy.active || economy.fines_paid > 0 {
+        Some(economy.cash_usd)
+    } else {
+        None
+    };
+    let status_toast = combat
+        .active_toast()
+        .or_else(|| economy.active_toast())
+        .map(str::to_string);
+
+    if economy.active {
+        if objective_text.is_none() {
+            objective_text = economy.objective_text().map(str::to_string);
+        }
+        if objective_distance_m.is_none() {
+            objective_distance_m = Some(economy.distance_to_waypoint_m);
+        }
+        if let Some(world_xz) = economy.objective_waypoint_xz() {
+            if world_xz[0].is_finite() && world_xz[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+    }
+
     LiveHudTelemetry {
-        health: health.clamp(0, 100),
-        max_health: 100,
+        health,
+        max_health,
         in_car,
         speed_kmh: sanitize_non_negative(speed_kmh),
         speedometer_mph,
@@ -559,10 +611,18 @@ pub fn telemetry_from_session_with_text(
         is_night_mission: false,
         speed_limiter_on: false,
         mission_banner: None,
-        objective_distance_m: None,
+        objective_distance_m,
         pause_menu: None,
         scene_selector: None,
         full_map_open: false,
+        car_health: combat.car_health,
+        car_fuel: combat.car_fuel,
+        cash_usd,
+        muzzle_flash_alpha: combat.muzzle_flash_alpha(),
+        damage_flash_alpha: combat.damage_flash_alpha(),
+        reloading: combat.is_reloading(),
+        game_over: combat.game_over,
+        status_toast,
     }
 }
 
@@ -1440,16 +1500,23 @@ pub fn composite_hud_rgba8_with_assets(
         height: height as i32,
     };
 
+    draw_muzzle_flash(&mut canvas, telemetry);
+    draw_damage_flash(&mut canvas, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
+    draw_cash_badge(&mut canvas, &layout, telemetry, assets);
     draw_health_card(&mut canvas, &layout, telemetry, assets);
     draw_weapon_card(&mut canvas, &layout, telemetry, assets);
     if telemetry.in_car {
         draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
         draw_headlights_pill(&mut canvas, &layout, telemetry, assets);
         draw_speed_limiter_pill(&mut canvas, &layout, telemetry, assets);
+        if !telemetry.full_map_open {
+            draw_vehicle_gauges(&mut canvas, &layout, telemetry, assets);
+        }
     }
     draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
     draw_mission_banner(&mut canvas, &layout, telemetry, assets);
+    draw_status_toast(&mut canvas, &layout, telemetry, assets);
     draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
     draw_objective_card(&mut canvas, &layout, telemetry, assets);
     if let Some(ref selector) = telemetry.scene_selector {
@@ -1458,6 +1525,8 @@ pub fn composite_hud_rgba8_with_assets(
         draw_pause_menu_overlay(&mut canvas, pause, assets);
     } else if telemetry.full_map_open {
         draw_full_city_map_overlay(&mut canvas, telemetry, assets);
+    } else if telemetry.game_over {
+        draw_game_over_banner(&mut canvas, &layout, assets);
     }
 }
 
@@ -1543,6 +1612,10 @@ const COL_HEADLIGHT_IVORY_GLOW: [u8; 4] = [252, 245, 214, 255];
 const COL_SUBTITLE_BG: [u8; 4] = [16, 13, 11, 218];
 const COL_DIAL_FACE: [u8; 4] = [14, 12, 11, 232];
 const COL_SHADOW: [u8; 4] = [0, 0, 0, 165];
+const COL_CASH_GOLD: [u8; 4] = [248, 212, 92, 255];
+const COL_RELOAD_AMBER: [u8; 4] = [248, 186, 62, 255];
+const COL_FUEL_GOLD: [u8; 4] = [238, 178, 54, 250];
+const COL_TOAST_MAHOGANY: [u8; 4] = [42, 16, 14, 222];
 
 // ============================================================================
 // Shared HUD Layout & Math Helpers
@@ -4054,12 +4127,16 @@ fn draw_weapon_card(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
+    let sc = layout.scale;
+    let is_reloading = telemetry.reloading && !telemetry.weapon_holstered;
     let Some(geom) =
         weapon_card_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     else {
+        if is_reloading && canvas.width > 0 && canvas.height > 0 {
+            draw_standalone_reload_pill(canvas, layout, assets);
+        }
         return;
     };
-    let sc = layout.scale;
 
     // Authentic Mafia 1 ammo/weapon plate (`maps/1int.tga`, `src_rect = [0, 1, 252, 23]`)
     // right above Tommy's health plate when `1int.tga` is loaded.
@@ -4133,13 +4210,16 @@ fn draw_weapon_card(
 
             let status_col = if geom.holstered {
                 COL_WEAPON_HOLSTER_MUTED
+            } else if is_reloading {
+                COL_RELOAD_AMBER
             } else if geom.empty_mag {
                 COL_CRIMSON_BRIGHT
             } else {
                 COL_BRASS_HIGHLIGHT
             };
-            let status_str = if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none()
-            {
+            let status_str = if is_reloading {
+                "PŘEBÍJENÍ..."
+            } else if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
                 "PŘIPRAVENO"
             } else {
                 &geom.status_text
@@ -4193,6 +4273,8 @@ fn draw_weapon_card(
     let stripe_h = (geom.h - 2.0 * outer_t - (5.0 * sc).max(2.0)).max(1.0);
     let stripe_col = if geom.holstered {
         COL_WEAPON_AMBER_ACCENT
+    } else if is_reloading {
+        COL_RELOAD_AMBER
     } else if geom.empty_mag {
         COL_CRIMSON_BRIGHT
     } else {
@@ -4227,19 +4309,23 @@ fn draw_weapon_card(
         };
         let status_col = if geom.holstered {
             COL_WEAPON_HOLSTER_MUTED
+        } else if is_reloading {
+            COL_RELOAD_AMBER
         } else if geom.empty_mag {
             COL_CRIMSON_BRIGHT
         } else {
             COL_BRASS_HIGHLIGHT
         };
-        let status_str = if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
+        let status_str = if is_reloading {
+            "PŘEBÍJENÍ..."
+        } else if font.is_some() && !geom.holstered && telemetry.weapon_ammo.is_none() {
             "PŘIPRAVENO"
         } else {
             &geom.status_text
         };
         canvas.draw_hud_text(text_x, bot_y, status_str, font, line_h, 1, status_col, true);
 
-        if !geom.holstered && telemetry.weapon_ammo.is_some() {
+        if !geom.holstered && !is_reloading && telemetry.weapon_ammo.is_some() {
             let tag = if font.is_some() { "NÁBOJE" } else { "NABOJE" };
             let tag_w = measure_hud_text(tag, font, line_h, 1);
             let right_edge = geom.x + geom.w - geom.pad_x;
@@ -4249,6 +4335,44 @@ fn draw_weapon_card(
                 canvas.draw_hud_text(tag_x, bot_y, tag, font, line_h, 1, COL_CREAM_MUTED, true);
             }
         }
+    }
+}
+
+fn draw_standalone_reload_pill(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let gap = (8.0 * sc).max(2.0);
+    let radar_bottom = layout.radar_cy + layout.radar_outer_r;
+    let pill_w = (128.0 * sc).min((w - layout.card_x).max(8.0)).max(8.0);
+    let pill_h = (24.0 * sc).min((h * 0.16).max(6.0)).max(4.0);
+    let x = layout.card_x.clamp(0.0, (w - pill_w).max(0.0));
+    let y = (layout.card_y - gap - pill_h)
+        .max(radar_bottom + gap)
+        .min((layout.card_y - pill_h).max(0.0))
+        .clamp(0.0, (h - pill_h).max(0.0));
+
+    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, pill_w, pill_h, [0, 0, 0, 120]);
+    canvas.fill_rect(x, y, pill_w, pill_h, COL_WEAPON_PANEL_BG);
+    let border_t = (1.3 * sc).max(1.0);
+    canvas.stroke_rect(x, y, pill_w, pill_h, border_t, COL_RELOAD_AMBER);
+
+    if sc >= 0.55 {
+        let font = hud_font(assets);
+        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let label = "PŘEBÍJENÍ...";
+        let lw = measure_hud_text(label, font, line_h, 1);
+        let tx = x + (pill_w - lw) * 0.5;
+        let ty = if font.is_some() {
+            y + (pill_h - line_h) * 0.5
+        } else {
+            y + (pill_h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_RELOAD_AMBER, true);
     }
 }
 
@@ -4403,6 +4527,461 @@ fn draw_speed_limiter_pill(
             y + (pill_h - 7.0) * 0.5
         };
         canvas.draw_hud_text(tx, ty, label, font, line_h, 1, text_col, true);
+    }
+}
+
+/// Green -> warm amber -> crimson color ramp for normalized vehicle condition `0.0..=1.0`.
+fn car_condition_color(norm: f32) -> [u8; 4] {
+    let t = sanitize_unit(norm);
+    if t >= 0.5 {
+        let k = (t - 0.5) * 2.0;
+        [
+            lerp_u8(234, 74, k),
+            lerp_u8(176, 198, k),
+            lerp_u8(46, 86, k),
+            250,
+        ]
+    } else {
+        let k = t * 2.0;
+        [
+            lerp_u8(216, 234, k),
+            lerp_u8(38, 176, k),
+            lerp_u8(34, 46, k),
+            250,
+        ]
+    }
+}
+
+/// Compact 1930s dark-brass bordered Vehicle Condition (`AUTO`) & Fuel (`PALIVO`)
+/// bars neatly stacked to the left of the speedometer dial (below the KM/H badge).
+fn draw_vehicle_gauges(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if !telemetry.in_car || telemetry.full_map_open || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let gap = (8.0 * sc).max(2.0);
+    let panel_w = (114.0 * sc).min((w * 0.30).max(12.0)).max(8.0);
+    let panel_h = (28.0 * sc).min((h * 0.16).max(8.0)).max(6.0);
+    let x = (layout.speedo_cx - layout.speedo_outer_r - gap - panel_w)
+        .clamp(0.0, (w - panel_w).max(0.0));
+    let y = (layout.speedo_cy + 39.0 * sc).clamp(0.0, (h - panel_h).max(0.0));
+
+    // Soft drop shadow + dark vintage panel backing + brass border.
+    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, panel_w, panel_h, [0, 0, 0, 120]);
+    canvas.fill_rect(x, y, panel_w, panel_h, COL_PANEL_BG);
+    let border_t = (1.3 * sc).max(1.0);
+    canvas.stroke_rect(x, y, panel_w, panel_h, border_t, COL_BRASS_OUTER);
+
+    let pad_x = (5.0 * sc).max(1.5);
+    let pad_y = (4.0 * sc).max(1.0);
+    let row_gap = (3.5 * sc).max(1.0);
+    let inner_h = (panel_h - 2.0 * pad_y - row_gap).max(2.0);
+    let row_h = (inner_h * 0.5).max(1.5);
+
+    let label_w = if sc >= 0.55 {
+        (40.0 * sc).min(panel_w * 0.42)
+    } else {
+        0.0
+    };
+    let bar_x = x + pad_x + label_w;
+    let bar_w = (x + panel_w - pad_x - bar_x).max(2.0);
+
+    let health_norm = (sanitize_finite(telemetry.car_health) / 100.0).clamp(0.0, 1.0);
+    let fuel_norm = sanitize_unit(telemetry.car_fuel);
+    let rows = [
+        ("AUTO", health_norm, car_condition_color(health_norm)),
+        ("PALIVO", fuel_norm, COL_FUEL_GOLD),
+    ];
+
+    let font = hud_font(assets);
+    let line_h = (9.5 * sc).clamp(7.5, 11.0);
+
+    for (idx, (label, frac, fill_col)) in rows.iter().enumerate() {
+        let ry = y + pad_y + (idx as f32) * (row_h + row_gap);
+        if sc >= 0.55 {
+            let ty = if font.is_some() {
+                ry + (row_h - line_h) * 0.5
+            } else {
+                ry + (row_h - 7.0) * 0.5
+            };
+            canvas.draw_hud_text(x + pad_x, ty, label, font, line_h, 1, COL_CREAM_MUTED, true);
+        }
+
+        // Recessed bar track + brass hairline frame.
+        canvas.fill_rect(bar_x, ry, bar_w, row_h, COL_PANEL_RECESS);
+        canvas.stroke_rect(
+            bar_x,
+            ry,
+            bar_w,
+            row_h,
+            (0.9 * sc).max(0.6),
+            COL_BRASS_SHADOW,
+        );
+
+        let inset = (1.0 * sc).max(0.5);
+        let fill_max_w = (bar_w - 2.0 * inset).max(0.0);
+        let fill_h = (row_h - 2.0 * inset).max(1.0);
+        let fill_w = fill_max_w * (*frac);
+        if fill_w > 0.25 {
+            canvas.fill_rect(bar_x + inset, ry + inset, fill_w, fill_h, *fill_col);
+            // Subtle warm top sheen for authentic 1930s enamel finish.
+            if fill_h >= 3.0 {
+                canvas.fill_rect(
+                    bar_x + inset,
+                    ry + inset,
+                    fill_w,
+                    (1.2 * sc).max(1.0),
+                    [255, 248, 224, 70],
+                );
+            }
+        }
+    }
+}
+
+/// Antique-gold 1930s USD cash counter badge neatly below the top-left radar.
+fn draw_cash_badge(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(cash) = telemetry.cash_usd else {
+        return;
+    };
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let label = format!("${}", cash.max(0));
+    let font = hud_font(assets);
+    let line_h = (12.0 * sc).clamp(8.5, 14.0);
+    let text_w = measure_hud_text(&label, font, line_h, 1);
+
+    let pad_x = (10.0 * sc).max(2.0);
+    let badge_w = (text_w + 2.0 * pad_x)
+        .max(76.0 * sc)
+        .min((w * 0.40).max(12.0))
+        .max(8.0);
+    let badge_h = (22.0 * sc).min((h * 0.14).max(6.0)).max(5.0);
+    let gap = (7.0 * sc).max(2.0);
+    let max_x = (w - badge_w).max(0.0);
+    let min_x = (2.0 * sc).min(max_x);
+    let x = (layout.radar_cx - badge_w * 0.5).clamp(min_x, max_x);
+    let y = (layout.radar_cy + layout.radar_outer_r + gap).clamp(0.0, (h - badge_h).max(0.0));
+
+    canvas.fill_rect(x + 1.5 * sc, y + 1.5 * sc, badge_w, badge_h, [0, 0, 0, 128]);
+    canvas.fill_rect(x, y, badge_w, badge_h, [16, 12, 9, 232]);
+    let border_t = (1.4 * sc).max(1.0);
+    canvas.stroke_rect(x, y, badge_w, badge_h, border_t, COL_BRASS_OUTER);
+    if badge_w > 12.0 && badge_h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            (badge_w - 2.0 * inset).max(1.0),
+            (badge_h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if sc >= 0.55 {
+        let tx = x + (badge_w - text_w) * 0.5;
+        let ty = if font.is_some() {
+            y + (badge_h - line_h) * 0.5
+        } else {
+            y + (badge_h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, &label, font, line_h, 1, COL_CASH_GOLD, true);
+    }
+}
+
+/// Centered top status toast pill (dark mahogany + gold trim + warm cream text).
+fn draw_status_toast(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(raw) = telemetry.status_toast.as_deref() else {
+        return;
+    };
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (14.0 * sc).max(3.0);
+    let pill_h = (26.0 * sc).min((h * 0.16).max(6.0)).max(6.0);
+
+    let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
+    let corridor_w = (w - 2.0 * radar_right).max(w * 0.46);
+    let max_w = corridor_w.min((w - 2.0 * margin).max(12.0));
+
+    let font = hud_font(assets);
+    let line_h = (12.5 * sc).clamp(9.0, 14.5);
+    let max_chars = (((max_w - 2.0 * pad_x).max(6.0)) / 6.0).floor() as usize;
+    let first_line = cleaned.lines().next().unwrap_or(&cleaned);
+    let display = truncate_with_ellipsis(first_line, max_chars.max(6));
+    let text_w = measure_hud_text(&display, font, line_h, 1);
+
+    let pill_w = (text_w + 2.0 * pad_x)
+        .max((120.0 * sc).min(max_w))
+        .min(max_w)
+        .max(8.0);
+    let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
+    let mut y = (78.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
+    if let Some(banner) =
+        mission_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    {
+        let below_banner = banner.y + banner.h + (6.0 * sc).max(2.0);
+        if below_banner > y {
+            y = below_banner.clamp(0.0, (h - pill_h).max(0.0));
+        }
+    }
+
+    canvas.fill_rect(x + 2.0 * sc, y + 2.0 * sc, pill_w, pill_h, [0, 0, 0, 128]);
+    canvas.fill_rect(x, y, pill_w, pill_h, COL_TOAST_MAHOGANY);
+    let border_t = (1.4 * sc).max(1.0);
+    canvas.stroke_rect(x, y, pill_w, pill_h, border_t, COL_BRASS_OUTER);
+    if pill_w > 12.0 && pill_h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            (pill_w - 2.0 * inset).max(1.0),
+            (pill_h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if sc >= 0.55 {
+        let tx = x + (pill_w - text_w) * 0.5;
+        let ty = if font.is_some() {
+            y + (pill_h - line_h) * 0.5
+        } else {
+            y + (pill_h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, &display, font, line_h, 1, COL_IVORY_BRIGHT, true);
+    }
+}
+
+/// Subtle warm golden-orange radial muzzle flash glow near bottom-center/lower-right.
+fn draw_muzzle_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    let alpha_in = sanitize_finite(telemetry.muzzle_flash_alpha);
+    if alpha_in <= 0.01 || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let peak_a = alpha_in.clamp(0.0, 1.0) * 0.45;
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let cx = w * 0.58;
+    let cy = h * 0.78;
+    let rx = (w * 0.24).max(2.0);
+    let ry = (h * 0.26).max(2.0);
+
+    let ix0 = ((cx - rx).floor() as i32).max(0);
+    let iy0 = ((cy - ry).floor() as i32).max(0);
+    let ix1 = ((cx + rx).ceil() as i32).min(canvas.width);
+    let iy1 = ((cy + ry).ceil() as i32).min(canvas.height);
+
+    for y in iy0..iy1 {
+        let ny = ((y as f32 + 0.5) - cy) / ry;
+        let ny2 = ny * ny;
+        for x in ix0..ix1 {
+            let nx = ((x as f32 + 0.5) - cx) / rx;
+            let dist_sq = nx * nx + ny2;
+            if dist_sq >= 1.0 {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            let falloff = (1.0 - dist) * (1.0 - dist);
+            let cov = falloff * peak_a;
+            if cov > 0.002 {
+                let col = [
+                    255,
+                    lerp_u8(152, 226, falloff),
+                    lerp_u8(36, 118, falloff * falloff),
+                    255,
+                ];
+                canvas.blend_pixel(x, y, col, cov);
+            }
+        }
+    }
+}
+
+/// Subtle crimson border vignette around the screen edges on player damage.
+fn draw_damage_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    let alpha_in = sanitize_finite(telemetry.damage_flash_alpha);
+    if alpha_in <= 0.01 || canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let peak_a = alpha_in.clamp(0.0, 1.0) * 0.55;
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let edge_x = (w * 0.14).max(2.0);
+    let edge_y = (h * 0.14).max(2.0);
+
+    let inner_x0 = (edge_x.ceil() as i32).min(canvas.width);
+    let inner_x1 = ((w - edge_x).floor() as i32).max(0);
+    let inner_y0 = (edge_y.ceil() as i32).min(canvas.height);
+    let inner_y1 = ((h - edge_y).floor() as i32).max(0);
+    let crimson = [198, 22, 20, 255];
+
+    for y in 0..canvas.height {
+        let py = y as f32 + 0.5;
+        let dy = py.min(h - py);
+        let ty = (1.0 - dy / edge_y).clamp(0.0, 1.0);
+        let in_mid_y = y >= inner_y0 && y < inner_y1;
+
+        for x in 0..canvas.width {
+            if in_mid_y && x >= inner_x0 && x < inner_x1 {
+                continue;
+            }
+            let px = x as f32 + 0.5;
+            let dx = px.min(w - px);
+            let tx = (1.0 - dx / edge_x).clamp(0.0, 1.0);
+            let edge_t = 1.0 - (1.0 - tx) * (1.0 - ty);
+            let cov = edge_t * edge_t * peak_a;
+            if cov > 0.002 {
+                canvas.blend_pixel(x, y, crimson, cov);
+            }
+        }
+    }
+}
+
+/// Dramatic 1930s Mafia dark-vignette `"KONEC HRY"` Game Over banner.
+fn draw_game_over_banner(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+
+    // Dramatic dark-crimson translucent scrim over the viewport.
+    canvas.fill_rect(0.0, 0.0, w, h, [10, 5, 5, 162]);
+
+    let banner_w = (380.0 * sc).min((w * 0.86).max(16.0)).max(10.0);
+    let banner_h = (98.0 * sc).min((h * 0.44).max(12.0)).max(8.0);
+    let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
+    let y = ((h - banner_h) * 0.5).clamp(0.0, (h - banner_h).max(0.0));
+
+    // Drop shadow + deep crimson-mahogany banner body.
+    canvas.fill_rect(
+        x + 3.0 * sc,
+        y + 3.5 * sc,
+        banner_w,
+        banner_h,
+        [0, 0, 0, 175],
+    );
+    canvas.fill_rect(x, y, banner_w, banner_h, COL_MISSION_BANNER_BG);
+
+    let outer_t = (2.0 * sc).max(1.0);
+    canvas.stroke_rect(x, y, banner_w, banner_h, outer_t, COL_BRASS_OUTER);
+
+    if banner_w > 18.0 && banner_h > 14.0 {
+        let inset = outer_t + (2.5 * sc).max(1.0);
+        let inner_w = (banner_w - 2.0 * inset).max(1.0);
+        let inner_h = (banner_h - 2.0 * inset).max(1.0);
+        canvas.fill_rect(
+            x + inset,
+            y + inset,
+            inner_w,
+            inner_h,
+            COL_MISSION_BANNER_INNER,
+        );
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            inner_w,
+            inner_h,
+            (1.0 * sc).max(0.8),
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    // Center gold hairline rule separating title and restart hint.
+    let rule_y = y + banner_h * 0.60;
+    let rule_pad = (22.0 * sc).min(banner_w * 0.20);
+    if banner_w > 2.0 * rule_pad + 4.0 {
+        canvas.fill_rect(
+            x + rule_pad,
+            rule_y,
+            banner_w - 2.0 * rule_pad,
+            (1.2 * sc).max(1.0),
+            COL_BRASS_OUTER,
+        );
+    }
+
+    if sc >= 0.40 {
+        let t_font = title_font(assets);
+        let h_font = hud_font(assets);
+        let title = "KONEC HRY";
+        let subtitle = "STISKNI R PRO RESTART";
+
+        let title_scale = if canvas.width >= 960 {
+            3
+        } else if canvas.width >= 520 {
+            2
+        } else {
+            1
+        };
+        let title_h = (26.0 * sc).clamp(12.0, 32.0);
+        let title_w = measure_hud_text(title, t_font, title_h, title_scale);
+        let title_x = x + (banner_w - title_w) * 0.5;
+        let title_y = if t_font.is_some() {
+            y + (rule_y - y - title_h) * 0.5
+        } else {
+            y + (rule_y - y - (7 * title_scale) as f32) * 0.5
+        };
+        canvas.draw_hud_text(
+            title_x,
+            title_y,
+            title,
+            t_font,
+            title_h,
+            title_scale,
+            COL_BRASS_HIGHLIGHT,
+            true,
+        );
+
+        let sub_h = (12.5 * sc).clamp(8.5, 15.0);
+        let sub_w = measure_hud_text(subtitle, h_font, sub_h, 1);
+        let sub_x = x + (banner_w - sub_w) * 0.5;
+        let sub_y = if h_font.is_some() {
+            rule_y + ((y + banner_h) - rule_y - sub_h) * 0.5
+        } else {
+            rule_y + ((y + banner_h) - rule_y - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(
+            sub_x,
+            sub_y,
+            subtitle,
+            h_font,
+            sub_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
     }
 }
 
@@ -5605,6 +6184,9 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ']' => [
             0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
         ],
+        '$' => [
+            0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100,
+        ],
         _ => [0; 7],
     }
 }
@@ -6290,6 +6872,14 @@ mod tests {
             pause_menu: None,
             scene_selector: None,
             full_map_open: false,
+            car_health: 100.0,
+            car_fuel: 0.85,
+            cash_usd: None,
+            muzzle_flash_alpha: 0.0,
+            damage_flash_alpha: 0.0,
+            reloading: false,
+            game_over: false,
+            status_toast: None,
         }
     }
 
@@ -7791,6 +8381,222 @@ mod tests {
             let mut rgba_b = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8_with_assets(&mut rgba_a, vw, vh, &hud, Some(&assets));
             composite_hud_rgba8_with_assets(&mut rgba_b, vw, vh, &hud, None);
+        }
+    }
+
+    #[test]
+    fn milestone26_vehicle_condition_and_fuel_bars_render_left_of_speedometer() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let mut healthy = sample_telemetry(true);
+        healthy.car_health = 100.0;
+        healthy.car_fuel = 0.85;
+
+        let mut damaged = healthy.clone();
+        damaged.car_health = 15.0;
+        damaged.car_fuel = 0.25;
+
+        let mut rgba_healthy = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_damaged = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_healthy, w, h, &healthy);
+        composite_hud_rgba8(&mut rgba_damaged, w, h, &damaged);
+
+        assert_ne!(rgba_healthy, rgba_damaged);
+
+        // Gauge panel sits left of speedometer dial and below KM/H badge.
+        let gx0 = (layout.speedo_cx - layout.speedo_outer_r - 8.0 - 114.0).floor() as u32;
+        let gx1 = (layout.speedo_cx - layout.speedo_outer_r - 8.0).ceil() as u32;
+        let gy0 = (layout.speedo_cy + 39.0).floor() as u32;
+        let gy1 = (layout.speedo_cy + 67.0).ceil() as u32;
+
+        let mut green_px = 0usize;
+        let mut gold_fuel_px = 0usize;
+        let mut crimson_damaged_px = 0usize;
+        for py in gy0..gy1 {
+            for px in gx0..gx1 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                let [r, g, b, a] = [
+                    rgba_healthy[idx],
+                    rgba_healthy[idx + 1],
+                    rgba_healthy[idx + 2],
+                    rgba_healthy[idx + 3],
+                ];
+                if a > 200 && g >= 165 && r <= 120 && b <= 120 {
+                    green_px += 1;
+                }
+                if a > 200 && r >= 210 && g >= 150 && b <= 90 {
+                    gold_fuel_px += 1;
+                }
+                let [dr, dg, db, da] = [
+                    rgba_damaged[idx],
+                    rgba_damaged[idx + 1],
+                    rgba_damaged[idx + 2],
+                    rgba_damaged[idx + 3],
+                ];
+                if da > 200 && dr >= 195 && dg <= 100 && db <= 65 {
+                    crimson_damaged_px += 1;
+                }
+            }
+        }
+        assert!(
+            green_px >= 100,
+            "expected green car_health fill at 100%, got {green_px}"
+        );
+        assert!(
+            gold_fuel_px >= 80,
+            "expected warm amber-gold car_fuel fill at 85%, got {gold_fuel_px}"
+        );
+        assert!(
+            crimson_damaged_px >= 10,
+            "expected crimson car_health fill at 15%, got {crimson_damaged_px}"
+        );
+    }
+
+    #[test]
+    fn milestone26_cash_badge_renders_antique_gold_below_radar() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        let base = sample_telemetry(false);
+        let mut with_cash = base.clone();
+        with_cash.cash_usd = Some(500);
+
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_cash = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+        composite_hud_rgba8(&mut rgba_cash, w, h, &with_cash);
+
+        let y0 = (layout.radar_cy + layout.radar_outer_r + 4.0).floor() as u32;
+        let y1 = y0 + 30;
+        let x0 = (layout.radar_cx - 50.0).max(0.0).floor() as u32;
+        let x1 = (layout.radar_cx + 50.0).ceil() as u32;
+
+        assert_eq!(count_nonzero_alpha(&rgba_base, w, x0, y0, x1, y1), 0);
+        assert!(
+            count_nonzero_alpha(&rgba_cash, w, x0, y0, x1, y1) >= 1200,
+            "expected cash badge below top-left radar"
+        );
+
+        let mut gold_text_px = 0usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                if rgba_cash[idx + 3] > 220
+                    && rgba_cash[idx] >= 235
+                    && rgba_cash[idx + 1] >= 195
+                    && rgba_cash[idx + 2] <= 115
+                {
+                    gold_text_px += 1;
+                }
+            }
+        }
+        assert!(
+            gold_text_px >= 25,
+            "expected antique-gold '$500' glyph pixels, got {gold_text_px}"
+        );
+    }
+
+    #[test]
+    fn milestone26_reloading_toast_flashes_and_game_over_render_cleanly() {
+        let (w, h) = (1280u32, 720u32);
+        let base = sample_telemetry(false);
+        let mut rgba_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_base, w, h, &base);
+
+        // 1. Reloading indicator (drawn weapon vs holstered).
+        let mut reloading = base.clone();
+        reloading.weapon_label = Some("COLT 1911".to_string());
+        reloading.weapon_ammo = Some((0, 21));
+        reloading.weapon_holstered = false;
+        reloading.reloading = true;
+        let mut not_reloading = reloading.clone();
+        not_reloading.reloading = false;
+
+        let mut rgba_reload = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_no_reload = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_reload, w, h, &reloading);
+        composite_hud_rgba8(&mut rgba_no_reload, w, h, &not_reloading);
+        assert_ne!(rgba_reload, rgba_no_reload);
+
+        // Standalone reload pill when weapon_label is None.
+        let mut standalone_reload = base.clone();
+        standalone_reload.weapon_holstered = false;
+        standalone_reload.reloading = true;
+        let mut rgba_standalone = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_standalone, w, h, &standalone_reload);
+        assert_ne!(rgba_standalone, rgba_base);
+
+        // 2. Status toast pill near y = 78.
+        let mut toast = base.clone();
+        toast.status_toast = Some("VOZIDLO OPRAVENO".to_string());
+        let mut rgba_toast = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_toast, w, h, &toast);
+        let toast_px = count_nonzero_alpha(&rgba_toast, w, w / 2 - 120, 74, w / 2 + 120, 110);
+        assert!(
+            toast_px >= 2000,
+            "expected centered status toast pill near y=78, got {toast_px} px"
+        );
+
+        // 3. Muzzle flash golden-orange radial glow near bottom-center/lower-right.
+        let mut muzzle = base.clone();
+        muzzle.muzzle_flash_alpha = 0.9;
+        let mut rgba_muzzle = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_muzzle, w, h, &muzzle);
+        let mx = (w as f32 * 0.58) as usize;
+        let my = (h as f32 * 0.78) as usize;
+        let midx = (my * (w as usize) + mx) * 4;
+        assert!(
+            rgba_muzzle[midx + 3] > 60 && rgba_muzzle[midx] >= 240 && rgba_muzzle[midx + 1] >= 150,
+            "expected warm golden-orange muzzle flash glow at ({mx},{my}), got {:?}",
+            &rgba_muzzle[midx..midx + 4]
+        );
+
+        // 4. Damage flash crimson border vignette (edges tinted, center untouched).
+        let mut dmg = base.clone();
+        dmg.damage_flash_alpha = 0.85;
+        let mut rgba_dmg = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_dmg, w, h, &dmg);
+        let top_edge_idx = (2 * (w as usize) + (w as usize / 2)) * 4;
+        assert!(
+            rgba_dmg[top_edge_idx + 3] > 60
+                && rgba_dmg[top_edge_idx] >= 180
+                && rgba_dmg[top_edge_idx + 1] <= 40,
+            "expected crimson damage vignette at top edge, got {:?}",
+            &rgba_dmg[top_edge_idx..top_edge_idx + 4]
+        );
+        let center_px =
+            count_nonzero_alpha(&rgba_dmg, w, w / 2 - 40, h / 2 - 40, w / 2 + 40, h / 2 + 40);
+        assert_eq!(
+            center_px, 0,
+            "damage vignette must not tint the screen center"
+        );
+
+        // 5. Game Over banner centered over dark vignette + tiny viewport safety.
+        let mut over = base.clone();
+        over.game_over = true;
+        over.status_toast = Some("TEST".to_string());
+        over.cash_usd = Some(1250);
+        over.muzzle_flash_alpha = 0.5;
+        over.damage_flash_alpha = 0.5;
+        let mut rgba_over = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_over, w, h, &over);
+        let center_over = count_nonzero_alpha(
+            &rgba_over,
+            w,
+            w / 2 - 150,
+            h / 2 - 40,
+            w / 2 + 150,
+            h / 2 + 40,
+        );
+        assert!(
+            center_over >= 20_000,
+            "expected centered KONEC HRY game-over banner, got {center_over} px"
+        );
+
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (640, 360)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &over);
         }
     }
 }

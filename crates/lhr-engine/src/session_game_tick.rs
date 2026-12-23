@@ -154,6 +154,50 @@ impl LiveWeaponInventory {
         self.holstered = !self.holstered;
     }
 
+    /// Returns `true` when the active weapon is drawn and has at least one loaded round.
+    pub fn can_fire_now(&self) -> bool {
+        !self.holstered && self.active().loaded > 0
+    }
+
+    /// Returns `true` when the active weapon is drawn, below magazine capacity,
+    /// and has reserve ammunition available.
+    pub fn can_reload_now(&self) -> bool {
+        if self.holstered {
+            return false;
+        }
+        let slot = self.active();
+        slot.loaded < slot.mag_size && slot.reserve > 0
+    }
+
+    /// Decrement `loaded` by 1 if the weapon is drawn and has loaded rounds.
+    /// Does not auto-reload instantaneously so reload timers can run.
+    pub fn consume_one_round(&mut self) -> bool {
+        if self.holstered {
+            return false;
+        }
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        let slot = &mut self.slots[idx];
+        if slot.loaded == 0 {
+            return false;
+        }
+        slot.loaded -= 1;
+        true
+    }
+
+    /// Fill `loaded` up to `mag_size` from `reserve`. Returns `true` if any rounds were loaded.
+    pub fn finish_reload(&mut self) -> bool {
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        let slot = &mut self.slots[idx];
+        if slot.loaded >= slot.mag_size || slot.reserve == 0 {
+            return false;
+        }
+        let needed = slot.mag_size - slot.loaded;
+        let loaded_now = needed.min(slot.reserve);
+        slot.loaded += loaded_now;
+        slot.reserve -= loaded_now;
+        loaded_now > 0
+    }
+
     /// Attempt to fire one round from the active drawn weapon, auto-reloading
     /// from reserve when the magazine empties. Returns `true` if a round fired.
     pub fn fire(&mut self) -> bool {
@@ -198,6 +242,8 @@ pub struct GameplayInputState {
     pub select_weapon_slot: Option<u8>,
     pub toggle_holster: bool,
     pub fire_weapon: bool,
+    pub reload_weapon: bool,
+    pub retry_game_over: bool,
     pub look_yaw_delta: f32,
     pub look_pitch_delta: f32,
 }
@@ -241,11 +287,15 @@ pub struct GameplaySessionState {
     pub police_alert: PoliceAlertKind,
     pub police_progress: f32,
     pub mise01: crate::mise01_mission::Mise01MissionState,
+    pub combat: crate::combat_gameplay::CombatState,
+    pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
+    pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
     pub initialized_from_scene: bool,
 }
 
 impl GameplaySessionState {
-    /// Activate (or deactivate) the `MISE01` mission state machine for `mission_name`.
+    /// Activate (or deactivate) the `MISE01` mission state machine and
+    /// Freeride economy state for `mission_name`.
     pub fn enable_mise01_mission(
         &mut self,
         mission_name: &str,
@@ -255,6 +305,21 @@ impl GameplaySessionState {
         self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(
             mission_name,
             start_pos,
+            start_yaw,
+        );
+        self.enable_freeride_economy(mission_name, start_pos, start_yaw);
+    }
+
+    /// Activate (or deactivate) the Freeride taxi economy state machine for `mission_name`.
+    pub fn enable_freeride_economy(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.freeride_economy = crate::freeride_gameplay::FreerideEconomyState::for_mission(
+            mission_name,
+            [start_pos[0], start_pos[2]],
             start_yaw,
         );
     }
@@ -281,6 +346,13 @@ pub struct GameTickReport {
     pub light_cache_evaluated: bool,
     pub city_tick: CityTickReport,
     pub mission_scripts: MissionScriptTickReport,
+    pub shots_fired: u32,
+    pub hits_landed: u32,
+    pub enemies_defeated: u32,
+    pub cash_usd: i32,
+    pub fares_completed: u32,
+    pub fines_paid: u32,
+    pub game_over: bool,
 }
 
 /// Default profile camera modes for `GameCameraRuntime::set_car`.
@@ -338,6 +410,7 @@ struct CoreTickOutput {
     rmorf_entries: usize,
     debris_active: usize,
     drive_step: Option<VehicleDriveStepOutput>,
+    shot_fired: bool,
 }
 
 /// Flush non-finite or subnormal floats to `0.0` so every value passed into
@@ -522,6 +595,18 @@ impl MissionLoadSession {
             .enable_mise01_mission(mission_name, start_pos, start_yaw);
     }
 
+    /// Enable the Freeride taxi economy state machine for `mission_name`
+    /// (active on `"free*"` missions, inactive otherwise).
+    pub fn enable_freeride_economy(
+        &mut self,
+        mission_name: &str,
+        start_pos: [f32; 3],
+        start_yaw: f32,
+    ) {
+        self.gameplay_tick
+            .enable_freeride_economy(mission_name, start_pos, start_yaw);
+    }
+
     /// Whether vehicle headlights are currently enabled (respecting interactive
     /// `L` override, falling back to `session.game_inline.night_mission()`).
     pub fn headlights_active(&self) -> bool {
@@ -544,10 +629,34 @@ impl MissionLoadSession {
         let clamped_ms = dt_ms.clamp(GAME_TICK_MIN_MS, GAME_TICK_MAX_MS);
         let dt_sec = clamped_ms as f32 * 0.001_f32;
 
+        // Handle game-over retry or freeze movement/combat inputs while game over.
+        let mut effective_input = input.clone();
+        if self.gameplay_tick.combat.game_over {
+            if input.retry_game_over {
+                self.gameplay_tick.combat.reset_for_retry();
+                self.gameplay_tick.weapons = LiveWeaponInventory::default();
+                self.gameplay_tick.police_alert = PoliceAlertKind::None;
+                self.gameplay_tick.police_progress = 0.0;
+                if let Some(indicators) = self.indicators.as_mut() {
+                    indicators
+                        .player_set_lives(self.gameplay_tick.combat.player_health.max(0) as u32);
+                }
+            } else {
+                effective_input.forward = 0.0;
+                effective_input.backward = 0.0;
+                effective_input.left = 0.0;
+                effective_input.right = 0.0;
+                effective_input.sprint_or_handbrake = false;
+                effective_input.enter_exit_car_pressed = false;
+                effective_input.fire_weapon = false;
+                effective_input.reload_weapon = false;
+            }
+        }
+
         let core = Pc24PrecisionState::run_owner(
             self,
             |session| &mut session.precision,
-            |session| session.tick_gameplay_core(clamped_ms, dt_sec, input),
+            |session| session.tick_gameplay_core(clamped_ms, dt_sec, &effective_input),
         )?;
 
         // Light-cache evaluation and bounded base-block streaming each manage
@@ -622,6 +731,9 @@ impl MissionLoadSession {
             master_volume: 1.0,
         };
         let mut audio_bridge = std::mem::take(&mut self.gameplay_tick.audio_bridge);
+        if core.shot_fired {
+            audio_bridge.trigger_gunshot();
+        }
         let _ = sync_gameplay_audio(self, &mut audio_bridge, &cue_input);
         self.gameplay_tick.audio_bridge = audio_bridge;
 
@@ -636,6 +748,21 @@ impl MissionLoadSession {
                 car_speed_kmh,
             );
         }
+
+        let player_yaw = self.gameplay_tick.player_yaw;
+        let _freeride_out = self.gameplay_tick.freeride_economy.tick(
+            clamped_ms,
+            [core.player_pos[0], core.player_pos[2]],
+            player_yaw,
+            in_car,
+            car_speed_kmh,
+            core.shot_fired,
+            &mut self.gameplay_tick.police_alert,
+            &mut self.gameplay_tick.police_progress,
+        );
+
+        // Keep combat targets synced with newly ticked pedestrians and pursuer.
+        self.sync_combat_targets();
 
         Ok(GameTickReport {
             tick_count: self.gameplay_tick.tick_count,
@@ -656,6 +783,13 @@ impl MissionLoadSession {
             light_cache_evaluated,
             city_tick: city_tick_report,
             mission_scripts: mission_scripts_report,
+            shots_fired: self.gameplay_tick.combat.shots_fired,
+            hits_landed: self.gameplay_tick.combat.hits_landed,
+            enemies_defeated: self.gameplay_tick.combat.enemies_defeated,
+            cash_usd: self.gameplay_tick.freeride_economy.cash_usd,
+            fares_completed: self.gameplay_tick.freeride_economy.fares_completed,
+            fines_paid: self.gameplay_tick.freeride_economy.fines_paid,
+            game_over: self.gameplay_tick.combat.game_over,
         })
     }
 
@@ -760,24 +894,69 @@ impl MissionLoadSession {
             )?
         };
 
-        // Handle weapon selection (`1`/`2`), holster toggle (`Q`), and firing (`F`).
+        // Handle weapon selection (`1`/`2`), holster toggle (`Q`), combat step, and fuel.
         if let Some(slot) = input.select_weapon_slot {
+            let prev_slot = self.gameplay_tick.weapons.active_slot;
             self.gameplay_tick.weapons.select_and_draw(slot);
+            if self.gameplay_tick.weapons.active_slot != prev_slot {
+                self.gameplay_tick.combat.reload_remaining_ms = 0;
+            }
         }
         if input.toggle_holster {
             self.gameplay_tick.weapons.toggle_holster();
+            if self.gameplay_tick.weapons.holstered {
+                self.gameplay_tick.combat.reload_remaining_ms = 0;
+            }
         }
-        let fired_weapon = input.fire_weapon
-            && self.gameplay_tick.in_car.is_none()
-            && self.gameplay_tick.weapons.fire();
 
-        // Update Lost Heaven police speeding / wanted alert state.
         let in_car_now = self.gameplay_tick.in_car.is_some();
         let speed_kmh = if in_car_now && self.gameplay_tick.car_speed_mps.is_finite() {
             self.gameplay_tick.car_speed_mps.abs() * 3.6
         } else {
             0.0
         };
+
+        self.sync_combat_targets();
+        self.gameplay_tick
+            .combat
+            .step_fuel(dt_ms, in_car_now, speed_kmh);
+
+        let active_slot = self.gameplay_tick.weapons.active_slot;
+        let can_fire_weapon = !in_car_now && self.gameplay_tick.weapons.can_fire_now();
+        let can_reload_weapon = !in_car_now && self.gameplay_tick.weapons.can_reload_now();
+        let auto_reload_on_empty_fire = input.fire_weapon
+            && !in_car_now
+            && !self.gameplay_tick.weapons.holstered
+            && self.gameplay_tick.weapons.active().loaded == 0
+            && self.gameplay_tick.weapons.active().reserve > 0;
+        let reload_requested = input.reload_weapon || auto_reload_on_empty_fire;
+        let fire_requested = input.fire_weapon && !in_car_now;
+        let morello_pursuer_xz = (self.gameplay_tick.mise01.active
+            && self.gameplay_tick.mise01.pursuer_active)
+            .then_some(self.gameplay_tick.mise01.pursuer_xz);
+
+        let combat_out = self.gameplay_tick.combat.step_combat(
+            dt_ms,
+            [player_pos[0], player_pos[2]],
+            self.gameplay_tick.player_yaw,
+            in_car_now,
+            fire_requested,
+            reload_requested,
+            active_slot,
+            can_fire_weapon,
+            can_reload_weapon,
+            &mut self.gameplay_tick.combat_targets,
+            morello_pursuer_xz,
+        );
+        if combat_out.reload_completed {
+            self.gameplay_tick.weapons.finish_reload();
+        }
+        if combat_out.shot_fired {
+            self.gameplay_tick.weapons.consume_one_round();
+        }
+        let fired_weapon = combat_out.shot_fired;
+
+        // Update Lost Heaven police speeding / wanted alert state.
         let cur_progress = clamp01(self.gameplay_tick.police_progress);
         if fired_weapon {
             self.gameplay_tick.police_alert = PoliceAlertKind::Wanted;
@@ -832,7 +1011,70 @@ impl MissionLoadSession {
             rmorf_entries,
             debris_active,
             drive_step,
+            shot_fired: fired_weapon,
         })
+    }
+
+    /// Synchronize `combat_targets` with active city pedestrians and Morello's
+    /// pursuer while preserving per-target remaining `health` by `id`.
+    fn sync_combat_targets(&mut self) {
+        const MORELLO_PURSUER_TARGET_ID: u32 = 1;
+        const PEDESTRIAN_TARGET_ID_BASE: u32 = 1_000;
+
+        // Sync active city pedestrians.
+        for ped in &self.gameplay_tick.city_tick.pedestrians {
+            let pos_xz = [ped.pos[0], ped.pos[2]];
+            if !pos_xz[0].is_finite() || !pos_xz[1].is_finite() {
+                continue;
+            }
+            let id = PEDESTRIAN_TARGET_ID_BASE.saturating_add(ped.frame.0);
+            if let Some(existing) = self
+                .gameplay_tick
+                .combat_targets
+                .iter_mut()
+                .find(|t| t.id == id)
+            {
+                existing.pos_xz = pos_xz;
+            } else {
+                self.gameplay_tick
+                    .combat_targets
+                    .push(crate::combat_gameplay::CombatTarget {
+                        id,
+                        pos_xz,
+                        radius_m: 1.0,
+                        health: 100,
+                    });
+            }
+        }
+
+        // Sync Morello's pursuer in MISE01.
+        if self.gameplay_tick.mise01.active && self.gameplay_tick.mise01.pursuer_active {
+            let pursuer_xz = self.gameplay_tick.mise01.pursuer_xz;
+            if pursuer_xz[0].is_finite() && pursuer_xz[1].is_finite() {
+                if let Some(existing) = self
+                    .gameplay_tick
+                    .combat_targets
+                    .iter_mut()
+                    .find(|t| t.id == MORELLO_PURSUER_TARGET_ID)
+                {
+                    existing.pos_xz = pursuer_xz;
+                    existing.radius_m = 2.6;
+                } else {
+                    self.gameplay_tick
+                        .combat_targets
+                        .push(crate::combat_gameplay::CombatTarget {
+                            id: MORELLO_PURSUER_TARGET_ID,
+                            pos_xz: pursuer_xz,
+                            radius_m: 2.6,
+                            health: 100,
+                        });
+                }
+            }
+        } else {
+            self.gameplay_tick
+                .combat_targets
+                .retain(|t| t.id != MORELLO_PURSUER_TARGET_ID);
+        }
     }
 
     fn resolve_gameplay_player_actor(&self) -> Option<ActorReferenceId> {
@@ -1699,7 +1941,13 @@ impl MissionLoadSession {
     ) -> Result<([f32; 3], [f32; 3]), String> {
         let orbit_yaw =
             wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
-        let pitch = self.gameplay_tick.camera_pitch;
+        let recoil_pitch = if self.gameplay_tick.combat.recoil_pitch_rad.is_finite() {
+            self.gameplay_tick.combat.recoil_pitch_rad
+        } else {
+            0.0
+        };
+        let pitch = (self.gameplay_tick.camera_pitch - recoil_pitch)
+            .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
         let in_car = self.gameplay_tick.in_car.is_some();
         let mode = self.gameplay_tick.camera_distance_mode;
 
@@ -1872,6 +2120,12 @@ impl MissionLoadSession {
             return;
         };
         indicators.add_flags(INDF_PLAYER);
+        let clamped_health =
+            self.gameplay_tick
+                .combat
+                .player_health
+                .clamp(0, self.gameplay_tick.combat.player_max_health) as u32;
+        indicators.player_set_lives(clamped_health);
         if let Some(car_actor) = self.gameplay_tick.in_car {
             indicators.add_flags(INDF_TACHOMETR);
             indicators.radar_set_player_car(Some(car_actor));
@@ -1879,7 +2133,7 @@ impl MissionLoadSession {
             indicators.tachometr_set_values(
                 self.gameplay_tick.car_speed_mps.abs(),
                 self.gameplay_tick.car_rpm,
-                1.0,
+                self.gameplay_tick.combat.car_fuel,
                 0.0,
             );
         } else {
@@ -2783,8 +3037,14 @@ mod tests {
         );
         assert!((session.gameplay_tick_state().police_progress - 1.0).abs() < 1e-6);
 
-        // Fire remaining 6 rounds to verify auto-reload from reserve (42 -> 35, loaded -> 7).
+        // Fire remaining 6 rounds (respecting Colt 1911 240ms cooldown) to empty
+        // magazine, then trigger auto-reload on empty fire and let the 900ms reload finish.
         for _ in 0..6 {
+            for _ in 0..4 {
+                session
+                    .tick_gameplay(80, &GameplayInputState::default())
+                    .unwrap();
+            }
             session
                 .tick_gameplay(
                     16,
@@ -2795,6 +3055,24 @@ mod tests {
                 )
                 .unwrap();
         }
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 0);
+        // Pulling trigger on empty mag starts timed reload.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().combat.is_reloading());
+        for _ in 0..15 {
+            session
+                .tick_gameplay(80, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert!(!session.gameplay_tick_state().combat.is_reloading());
         assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
         assert_eq!(session.gameplay_tick_state().weapons.active().reserve, 35);
 
@@ -3038,6 +3316,155 @@ mod tests {
             (final_kmh - 60.0).abs() <= 0.1,
             "expected smooth settle at 60 km/h, got {final_kmh}"
         );
+
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn milestone26_combat_reload_game_over_retry_and_freeride_hud_bridge() {
+        use crate::combat_gameplay::CombatTarget;
+        use crate::session_hud_overlay::{telemetry_from_session_with_text, RadarBlipKind};
+
+        let fixture = TestFixture::new("m26-combat-eco");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Activate Freeride economy via enable_mise01_mission("free_day", ...).
+        session.enable_mise01_mission("free_day", [0.0, 0.0, 0.0], 0.0);
+        assert!(session.gameplay_tick_state().freeride_economy.active);
+
+        // Place a combat target directly ahead (+Z) at 15m with 70 HP.
+        session.gameplay_tick.combat_targets.push(CombatTarget {
+            id: 77,
+            pos_xz: [0.0, 15.0],
+            radius_m: 1.5,
+            health: 70,
+        });
+
+        // Draw Colt 1911 and fire shot 1 (40 dmg -> target 30 HP).
+        let r1 = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r1.shots_fired, 1);
+        assert_eq!(r1.hits_landed, 1);
+        assert_eq!(r1.enemies_defeated, 0);
+        assert_eq!(r1.cash_usd, 500);
+        assert!(!r1.game_over);
+
+        // HUD telemetry reflects muzzle flash, cash, freeride objective, and objective radar blip.
+        let hud1 = telemetry_from_session_with_text(
+            &session, None, false, 0.0, 0, 0.0, [0.0; 3], 0.0, "FREERIDE", "CHASE", 1,
+        );
+        assert!(hud1.muzzle_flash_alpha > 0.5);
+        assert_eq!(hud1.cash_usd, Some(500));
+        assert!(hud1.objective_text.is_some());
+        assert!(hud1.objective_distance_m.is_some());
+        assert!(hud1
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Objective));
+        assert_eq!(hud1.status_toast.as_deref(), Some("ZÁSAH!"));
+
+        // Wait out Colt 1911 cooldown (240ms) and fire shot 2 to defeat target.
+        for _ in 0..4 {
+            session
+                .tick_gameplay(80, &GameplayInputState::default())
+                .unwrap();
+        }
+        let r2 = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r2.shots_fired, 2);
+        assert_eq!(r2.hits_landed, 2);
+        assert_eq!(r2.enemies_defeated, 1);
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 5);
+
+        // Manual reload via R (`reload_weapon = true`).
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    reload_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().combat.is_reloading());
+        let hud_reload = telemetry_from_session_with_text(
+            &session, None, false, 0.0, 0, 0.0, [0.0; 3], 0.0, "FREERIDE", "CHASE", 6,
+        );
+        assert!(hud_reload.reloading);
+        for _ in 0..15 {
+            session
+                .tick_gameplay(80, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert!(!session.gameplay_tick_state().combat.is_reloading());
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
+        assert_eq!(session.gameplay_tick_state().weapons.active().reserve, 40);
+
+        // Apply lethal damage -> game over freezes movement & reports game_over in HUD + report.
+        session.gameplay_tick.combat.apply_player_damage(100);
+        let pos_before_freeze = session.game_inline.player_pos();
+        let r_dead = session
+            .tick_gameplay(
+                50,
+                &GameplayInputState {
+                    forward: 1.0,
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_dead.game_over);
+        assert!((r_dead.player_pos[2] - pos_before_freeze[2]).abs() < 1e-4);
+        assert_eq!(session.indicators().unwrap().lives(), 0);
+        let hud_dead = telemetry_from_session_with_text(
+            &session, None, false, 0.0, 0, 0.0, [0.0; 3], 0.0, "FREERIDE", "CHASE", 22,
+        );
+        assert!(hud_dead.game_over);
+        assert_eq!(hud_dead.health, 0);
+
+        // Retry resets combat, health, weapons, and police alert.
+        let r_retry = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    retry_game_over: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!r_retry.game_over);
+        assert_eq!(session.gameplay_tick_state().combat.player_health, 100);
+        assert_eq!(session.indicators().unwrap().lives(), 100);
+        assert_eq!(
+            session.gameplay_tick_state().police_alert,
+            PoliceAlertKind::None
+        );
+        assert!(session.gameplay_tick_state().weapons.holstered);
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
+        assert_eq!(session.gameplay_tick_state().weapons.active().reserve, 42);
 
         session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
