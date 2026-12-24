@@ -303,6 +303,8 @@ pub struct GameplaySessionState {
     pub police_alert: PoliceAlertKind,
     pub police_progress: f32,
     pub mise01: crate::mise01_mission::Mise01MissionState,
+    pub autodrom_race: crate::campaign_missions::AutodromRaceState,
+    pub mise02a_taxi: crate::campaign_missions::Mise02aTaxiState,
     pub combat: crate::combat_gameplay::CombatState,
     pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
@@ -349,6 +351,8 @@ impl Default for GameplaySessionState {
             police_alert: PoliceAlertKind::default(),
             police_progress: 0.0,
             mise01: crate::mise01_mission::Mise01MissionState::default(),
+            autodrom_race: crate::campaign_missions::AutodromRaceState::default(),
+            mise02a_taxi: crate::campaign_missions::Mise02aTaxiState::default(),
             combat: crate::combat_gameplay::CombatState::default(),
             freeride_economy: crate::freeride_gameplay::FreerideEconomyState::default(),
             combat_targets: Vec::new(),
@@ -369,6 +373,16 @@ impl GameplaySessionState {
         start_yaw: f32,
     ) {
         self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+        self.autodrom_race = crate::campaign_missions::AutodromRaceState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+        self.mise02a_taxi = crate::campaign_missions::Mise02aTaxiState::for_mission(
             mission_name,
             start_pos,
             start_yaw,
@@ -1092,6 +1106,26 @@ impl MissionLoadSession {
             speed_kmh,
             self.gameplay_tick.rain_effects_enabled,
         );
+        if self.gameplay_tick.autodrom_race.active {
+            self.gameplay_tick
+                .autodrom_race
+                .tick(dt_ms, player_pos, speed_kmh);
+        }
+        if self.gameplay_tick.mise02a_taxi.active {
+            let earned = self.gameplay_tick.mise02a_taxi.tick(
+                dt_ms,
+                player_pos,
+                self.gameplay_tick.player_yaw,
+                in_car_now,
+            );
+            if earned > 0 {
+                self.gameplay_tick.freeride_economy.cash_usd = self
+                    .gameplay_tick
+                    .freeride_economy
+                    .cash_usd
+                    .saturating_add(earned);
+            }
+        }
 
         let active_slot = self.gameplay_tick.weapons.active_slot;
         let can_fire_weapon = !in_car_now && self.gameplay_tick.weapons.can_fire_now();
@@ -4666,5 +4700,192 @@ mod tests {
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
+    }
+
+    #[test]
+    fn milestone31_autodrom_and_mise02a_taxi_tick_and_release_zero_leaks() {
+        use crate::campaign_missions::{TaxiShiftPhase, TAXI_SHIFT_PAYOUT_USD};
+
+        // --- Part 1: mise06-autodrom Fairplay circuit race ---
+        {
+            let fixture = TestFixture::new("m31-autodrom");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let (_car, car_frame) =
+                spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            session.enable_mise01_mission("mise06-autodrom", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().autodrom_race.active);
+            assert!(!session.gameplay_tick_state().mise02a_taxi.active);
+            assert!(!session.gameplay_tick_state().mise01.active);
+            let initial_rival0 = session.gameplay_tick_state().autodrom_race.rival_progress[0];
+
+            // Board the race car and tick once -> race clock and AI rivals advance.
+            let r_board = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(r_board.in_car);
+            assert_eq!(
+                session.gameplay_tick_state().autodrom_race.race_elapsed_ms,
+                50
+            );
+            assert!(session.gameplay_tick_state().autodrom_race.rival_progress[0] > initial_rival0);
+
+            // Drive onto checkpoint 0 and verify checkpoint advancement.
+            let cp0 = session
+                .gameplay_tick_state()
+                .autodrom_race
+                .next_checkpoint_xz()
+                .expect("checkpoint 0 active");
+            session
+                .arena
+                .set_frame_position(car_frame, [cp0[0], 0.0, cp0[1]])
+                .unwrap();
+            session.arena.update_frame(car_frame).unwrap();
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .autodrom_race
+                    .checkpoints_passed,
+                1
+            );
+            assert_eq!(
+                session.gameplay_tick_state().autodrom_race.checkpoint_index,
+                1
+            );
+            assert_eq!(
+                session.gameplay_tick_state().autodrom_race.race_elapsed_ms,
+                100
+            );
+
+            // Release and discard with zero leaks.
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Part 2: mise02a-taxi Chapter 2 taxi shift ---
+        {
+            let fixture = TestFixture::new("m31-mise02a-taxi");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let (_car, car_frame) =
+                spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            session.enable_mise01_mission("mise02a-taxi", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().mise02a_taxi.active);
+            assert!(!session.gameplay_tick_state().autodrom_race.active);
+            assert!(!session.gameplay_tick_state().mise01.active);
+            assert_eq!(
+                session.gameplay_tick_state().mise02a_taxi.phase,
+                TaxiShiftPhase::Pickup
+            );
+            let cash_before = session.gameplay_tick_state().freeride_economy.cash_usd;
+
+            // Board the cab and tick once -> shift timer advances.
+            let r_board = session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(r_board.in_car);
+            assert_eq!(session.gameplay_tick_state().mise02a_taxi.elapsed_ms, 50);
+
+            // Drive to customer 1 pickup waypoint -> transitions to Dropoff.
+            let pickup_wp = session
+                .gameplay_tick_state()
+                .mise02a_taxi
+                .waypoint_xz()
+                .expect("pickup waypoint");
+            session
+                .arena
+                .set_frame_position(car_frame, [pickup_wp[0], 0.0, pickup_wp[1]])
+                .unwrap();
+            session.arena.update_frame(car_frame).unwrap();
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().mise02a_taxi.phase,
+                TaxiShiftPhase::Dropoff
+            );
+            assert!(session
+                .gameplay_tick_state()
+                .mise02a_taxi
+                .active_toast()
+                .is_some());
+
+            // Drive to dropoff waypoint -> awards +$100 to both taxi state and freeride_economy.cash_usd.
+            let dropoff_wp = session
+                .gameplay_tick_state()
+                .mise02a_taxi
+                .waypoint_xz()
+                .expect("dropoff waypoint");
+            session
+                .arena
+                .set_frame_position(car_frame, [dropoff_wp[0], 0.0, dropoff_wp[1]])
+                .unwrap();
+            session.arena.update_frame(car_frame).unwrap();
+            let r_drop = session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise02a_taxi
+                    .customers_completed,
+                1
+            );
+            assert_eq!(
+                session.gameplay_tick_state().mise02a_taxi.earnings_usd,
+                TAXI_SHIFT_PAYOUT_USD
+            );
+            assert_eq!(
+                session.gameplay_tick_state().freeride_economy.cash_usd,
+                cash_before + TAXI_SHIFT_PAYOUT_USD
+            );
+            assert_eq!(r_drop.cash_usd, cash_before + TAXI_SHIFT_PAYOUT_USD);
+            assert_eq!(
+                session.gameplay_tick_state().mise02a_taxi.phase,
+                TaxiShiftPhase::Pickup
+            );
+            assert_eq!(session.gameplay_tick_state().mise02a_taxi.customer_index, 1);
+
+            // Release and discard with zero leaks.
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
     }
 }

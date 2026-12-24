@@ -40,22 +40,35 @@ at **100.0% non-STL/non-CRT parity** with [`mafia-re`](https://github.com/Marvis
     WAV SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`), and **3D
     distance-attenuated spatial audio** for nearby city traffic, trams, and
     pursuers—live via CPAL and exportable to 44.1 kHz WAV (`--gameplay-audio-out`).
-  - **Playable First Mission (`MISE01` — *Nabídka, která se neodmítá*):**
-    end-to-end progression (`BoardTaxi` -> `EscapeMorello` with visible 3D
-    Morello gangster chase car + Paulie & Sam boarding Tommy's taxi + hostile
-    crimson radar blip -> `ReachSalieriBar` gold radar beacon & distance meter
-    -> `MissionComplete` *MISE SPLNĚNA* banner and Don Salieri Czech subtitles),
-    zero T-pose characters (`anims/breath01a.5ds` idle animation on all mission
-    humans), reproducible headlessly via `--gameplay-script mise01-playthrough`.
-  - **Combat, vehicle systems, police, Freeride economy & presentation:**
+  - **Playable Story Missions & Freeride (`MISE01`, `mise02a-taxi`,
+    `mise06-autodrom`, Freeride):** end-to-end `MISE01` (*Nabídka, která se
+    neodmítá*: `BoardTaxi` -> `EscapeMorello` with visible 3D Morello chase
+    car, Paulie & Sam companions seated in Tommy's taxi, and crimson radar blip
+    -> `ReachSalieriBar` gold radar beacon -> `MissionComplete` *MISE SPLNĚNA*
+    banner & Don Salieri Czech subtitles), playable **`mise02a-taxi`**
+    (5-passenger Lost Heaven taxi shift with pickup/dropoff waypoints and fare
+    earnings), and playable **`mise06-autodrom`** ("Fairplay" 3-lap circuit
+    race with 3 AI rivals, live position/lap HUD, and race banners), alongside
+    all 5 Freeride presets—reproducible headlessly via `--gameplay-script`
+    (`mise01-playthrough`, `taxi-shift`, `autodrom-race`, `locomotion-showcase`).
+  - **Skeletal Animation Blending, Smooth Mouse-Look, Combat, Vehicle Physics &
+    Presentation:** multi-slot 2-channel skeletal animation blending
+    (`tick_blended_model_animation` + `human_anim_blender.rs`), full stance
+    locomotion (idle/walk/sprint/backpedal/strafe/Colt 1911/Thompson 1928 with
+    stride-synced playback speed), visible seated driver & companions, NPC
+    hit/death reactions, and zero-T-pose cutscenes (`intro` 16/16 humans).
+    Smooth Mouse-Look (`RMB` hold / `F4` lock + `DeviceEvent::MouseMotion`),
     live weapon combat & reload (`1` Colt 1911, `2` Thompson 1928, `Q`
-    holster/draw, `F`/`LMB` fire with muzzle flash & damage vignette, `R`
-    reload), vehicle structural damage & fuel consumption with authentic
-    **`F5` 60 km/h city speed limiter**, Lost Heaven police speeding fines
-    (`-$20`) & Wanted chases, Freeride taxi passenger economy (`$500` starting
-    cash, `+$200`/fare), persistent Save/Load profiles (*Uložit hru* / *Nahrát
-    hru*), live in-engine cutscene camera playback with 2.35:1 cinema
-    letterbox, and atmospheric rain/weather & vehicle exhaust particles.
+    holster/draw, `F`/`LMB` fire with muzzle flash, authentic Mafia 1 dynamic
+    aiming crosshair with hit-marker, & damage vignette, `R` reload),
+    momentum-based vehicle crash physics & camera shake, vehicle structural
+    damage with rising engine damage smoke below 45% car health, fuel
+    consumption & authentic **`F5` 60 km/h city speed limiter**, Lost Heaven
+    police speeding fines (`-$20`) & Wanted chases, Freeride taxi passenger
+    economy (`$500` starting cash, `+$200`/fare), persistent Save/Load profiles
+    (*Uložit hru* / *Nahrát hru*), live in-engine cutscene camera playback with
+    2.35:1 cinema letterbox, and atmospheric rain/weather & vehicle exhaust
+    particles.
   - **Video playback (`PlayLogo` / `IShow`):** decodes `.avi` (pure-Rust
     uncompressed RIFF/AVI) and `.bik`/`.mp4` (via `ffmpeg`) with authentic
     `PlayLogo` (`0x55d460`) letterbox/multi-monitor framing and `Esc`/`Space`
@@ -132,10 +145,12 @@ obtained original PC installation as the asset root.
   `E` enter/exit nearby car, `H` horn, `L` toggle headlights, `F5` toggle
   60 km/h city speed limiter.
 - **Combat & weapons:** `1` draw Colt 1911, `2` draw Thompson 1928, `Q`
-  holster/draw, `F` / `LMB` fire (on foot), `R` reload.
-- **Camera, map & capture:** `Tab` / `M` toggle Full-Screen Lost Heaven City
-  Map (`Esc` closes map first), arrow keys orbit camera, `C` cycle
-  chase/far/hood view, `F12` save screenshot with HUD.
+  holster/draw, `F` / `LMB` fire (on foot, with dynamic aiming crosshair &
+  hit-marker), `R` reload.
+- **Camera, map & capture:** `RMB` hold or `F4` lock for smooth Mouse-Look
+  (`DeviceEvent::MouseMotion`), arrow keys orbit camera, `C` cycle
+  chase/far/hood view, `Tab` / `M` toggle Full-Screen Lost Heaven City Map
+  (`Esc` closes map first), `F12` save screenshot with HUD.
 - **Session / Pause Menu:** `Esc` toggles the 1930s in-game Pause Menu
   (*Pokračovat*, *Uložit hru*, *Restartovat misi*, *Hlavní menu*, *Konec*),
   saving persistent profiles or cleanly disposing the active session with

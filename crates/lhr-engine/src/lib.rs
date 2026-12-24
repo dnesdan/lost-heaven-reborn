@@ -33,6 +33,7 @@ pub mod break_plain_glass_update;
 pub mod bridge_actor;
 pub mod buffer_managers;
 pub mod c_str;
+pub mod campaign_missions;
 pub mod canonical_city_cache;
 mod canonical_scene2_models;
 pub mod car_actor;

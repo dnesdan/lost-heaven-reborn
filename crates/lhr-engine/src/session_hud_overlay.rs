@@ -566,9 +566,10 @@ pub fn telemetry_from_session_with_text(
     }
 
     let game_state = session.game_state();
-    let subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
+    let mut subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
     let mut objective_text = resolve_staged_objective(game_state.objectives(), text_db);
     let mut objective_distance_m = None;
+    let mut mission_banner = None;
 
     let tick_state = session.gameplay_tick_state();
     let active_weapon = tick_state.weapons.active();
@@ -580,12 +581,12 @@ pub fn telemetry_from_session_with_text(
     let economy = &tick_state.freeride_economy;
     let max_health = combat.player_max_health.max(1);
     let health = combat.player_health.clamp(0, max_health);
-    let cash_usd = if economy.active || economy.fines_paid > 0 {
+    let mut cash_usd = if economy.active || economy.fines_paid > 0 {
         Some(economy.cash_usd)
     } else {
         None
     };
-    let status_toast = combat
+    let mut status_toast = combat
         .active_toast()
         .or_else(|| economy.active_toast())
         .map(str::to_string);
@@ -601,6 +602,62 @@ pub fn telemetry_from_session_with_text(
             if world_xz[0].is_finite() && world_xz[1].is_finite() {
                 traffic_blips.push(RadarBlip {
                     world_xz,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+    }
+
+    if tick_state.autodrom_race.active {
+        let race = &tick_state.autodrom_race;
+        if let Some(obj) = race.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (!race.finished).then_some(race.distance_to_checkpoint_m);
+        if subtitle_text.is_none() {
+            subtitle_text = race.subtitle_text().map(str::to_string);
+        }
+        if mission_banner.is_none() {
+            mission_banner = race.active_banner().map(str::to_string);
+        }
+        if let Some(cp) = race.next_checkpoint_xz() {
+            if cp[0].is_finite() && cp[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: cp,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+        for &rival in race.rival_positions_xz() {
+            if rival[0].is_finite() && rival[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: rival,
+                    kind: RadarBlipKind::Pursuer,
+                });
+            }
+        }
+    } else if tick_state.mise02a_taxi.active {
+        let taxi = &tick_state.mise02a_taxi;
+        if let Some(obj) = taxi.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (taxi.phase
+            != crate::campaign_missions::TaxiShiftPhase::ShiftComplete)
+            .then_some(taxi.distance_to_waypoint_m);
+        if subtitle_text.is_none() {
+            subtitle_text = taxi.subtitle_text().map(str::to_string);
+        }
+        if mission_banner.is_none() {
+            mission_banner = taxi.mission_banner().map(str::to_string);
+        }
+        if status_toast.is_none() {
+            status_toast = taxi.active_toast().map(str::to_string);
+        }
+        cash_usd = Some(tick_state.freeride_economy.cash_usd);
+        if let Some(wp) = taxi.waypoint_xz() {
+            if wp[0].is_finite() && wp[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: wp,
                     kind: RadarBlipKind::Objective,
                 });
             }
@@ -636,7 +693,7 @@ pub fn telemetry_from_session_with_text(
         headlights_on,
         is_night_mission: false,
         speed_limiter_on: false,
-        mission_banner: None,
+        mission_banner,
         objective_distance_m,
         pause_menu: None,
         options_menu: None,

@@ -515,6 +515,8 @@ pub enum ScriptedAction {
     FreerideTaxi,
     CombatShowcase,
     LocomotionShowcase,
+    AutodromRace,
+    TaxiShift,
 }
 
 impl ScriptedAction {
@@ -536,8 +538,10 @@ impl ScriptedAction {
             "locomotion-showcase" | "locomotion_showcase" | "anim-showcase" | "locomotion" => {
                 Ok(Self::LocomotionShowcase)
             }
+            "autodrom-race" | "autodrom_race" | "autodrom" | "fairplay" => Ok(Self::AutodromRace),
+            "taxi-shift" | "taxi_shift" | "mise02a-taxi" => Ok(Self::TaxiShift),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase or locomotion-showcase"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race or taxi-shift"
             )),
         }
     }
@@ -719,6 +723,46 @@ impl ScriptedAction {
                 },
                 _ => GameplayInputState::default(),
             },
+            Self::AutodromRace => {
+                // Drive forward on the Fairplay circuit (boarding on tick 0 if
+                // on foot) with gentle right-hand steering through the oval
+                // bends to exercise `mise06-autodrom` race HUD/telemetry.
+                if !in_car && tick_index == 0 {
+                    GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    let (left, right) = if (120..155).contains(&tick_index) {
+                        (0.0, 0.25)
+                    } else if (210..245).contains(&tick_index) {
+                        (0.0, 0.2)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    GameplayInputState {
+                        forward: 1.0,
+                        left,
+                        right,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
+            Self::TaxiShift => {
+                // Drive forward through Lost Heaven (boarding on tick 0 if on
+                // foot) to exercise `mise02a-taxi` 5-passenger shift HUD/telemetry.
+                if !in_car && tick_index == 0 {
+                    GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
         }
     }
 }
@@ -2231,6 +2275,25 @@ fn execute_scripted_capture(
     }
 
     let tick_state = session.gameplay_tick_state();
+    if tick_state.autodrom_race.active {
+        println!(
+            "Autodrom race summary: lap={}/{} position={}/4 checkpoints_passed={} finished={}",
+            tick_state.autodrom_race.current_lap,
+            lhr_engine::campaign_missions::AUTODROM_TOTAL_LAPS,
+            tick_state.autodrom_race.position,
+            tick_state.autodrom_race.checkpoints_passed,
+            tick_state.autodrom_race.finished,
+        );
+    }
+    if tick_state.mise02a_taxi.active {
+        println!(
+            "MISE02A taxi summary: customers_completed={}/{} earnings_usd=${} phase={:?}",
+            tick_state.mise02a_taxi.customers_completed,
+            lhr_engine::campaign_missions::TAXI_SHIFT_TOTAL_CUSTOMERS,
+            tick_state.mise02a_taxi.earnings_usd,
+            tick_state.mise02a_taxi.phase,
+        );
+    }
     Ok(ScriptedCaptureReport {
         mission: config.mission.clone(),
         script: config.script,
@@ -3802,7 +3865,88 @@ mod tests {
             ScriptedAction::parse("locomotion").unwrap(),
             ScriptedAction::LocomotionShowcase
         );
+        assert_eq!(
+            ScriptedAction::parse("autodrom-race").unwrap(),
+            ScriptedAction::AutodromRace
+        );
+        assert_eq!(
+            ScriptedAction::parse("autodrom_race").unwrap(),
+            ScriptedAction::AutodromRace
+        );
+        assert_eq!(
+            ScriptedAction::parse("autodrom").unwrap(),
+            ScriptedAction::AutodromRace
+        );
+        assert_eq!(
+            ScriptedAction::parse("fairplay").unwrap(),
+            ScriptedAction::AutodromRace
+        );
+        assert_eq!(
+            ScriptedAction::parse("taxi-shift").unwrap(),
+            ScriptedAction::TaxiShift
+        );
+        assert_eq!(
+            ScriptedAction::parse("taxi_shift").unwrap(),
+            ScriptedAction::TaxiShift
+        );
+        assert_eq!(
+            ScriptedAction::parse("mise02a-taxi").unwrap(),
+            ScriptedAction::TaxiShift
+        );
         assert!(ScriptedAction::parse("fly").is_err());
+    }
+
+    #[test]
+    fn autodrom_race_and_taxi_shift_scripts_parse_and_drive() {
+        for alias in [
+            "autodrom-race",
+            "autodrom_race",
+            "autodrom",
+            "fairplay",
+            "FairPlay",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::AutodromRace,
+                "failed to parse autodrom alias '{alias}'"
+            );
+        }
+        for alias in ["taxi-shift", "taxi_shift", "mise02a-taxi", "MISE02A-TAXI"] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::TaxiShift,
+                "failed to parse taxi-shift alias '{alias}'"
+            );
+        }
+
+        // AutodromRace boards on tick 0 if on foot, drives forward, and applies gentle steering.
+        let race_foot_t0 = ScriptedAction::AutodromRace.input_for_tick(0, false);
+        assert!(race_foot_t0.enter_exit_car_pressed);
+        assert_eq!(race_foot_t0.forward, 0.0);
+
+        let race_car_t0 = ScriptedAction::AutodromRace.input_for_tick(0, true);
+        assert!(!race_car_t0.enter_exit_car_pressed);
+        assert_eq!(race_car_t0.forward, 1.0);
+        assert_eq!(race_car_t0.left, 0.0);
+        assert_eq!(race_car_t0.right, 0.0);
+
+        let race_steer = ScriptedAction::AutodromRace.input_for_tick(130, true);
+        assert_eq!(race_steer.forward, 1.0);
+        assert!(race_steer.right > 0.0);
+        assert_eq!(race_steer.left, 0.0);
+
+        // TaxiShift boards on tick 0 if on foot and drives forward afterward.
+        let taxi_foot_t0 = ScriptedAction::TaxiShift.input_for_tick(0, false);
+        assert!(taxi_foot_t0.enter_exit_car_pressed);
+        assert_eq!(taxi_foot_t0.forward, 0.0);
+
+        let taxi_car_t0 = ScriptedAction::TaxiShift.input_for_tick(0, true);
+        assert!(!taxi_car_t0.enter_exit_car_pressed);
+        assert_eq!(taxi_car_t0.forward, 1.0);
+
+        let taxi_drive = ScriptedAction::TaxiShift.input_for_tick(40, true);
+        assert!(!taxi_drive.enter_exit_car_pressed);
+        assert_eq!(taxi_drive.forward, 1.0);
     }
 
     #[test]
