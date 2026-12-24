@@ -23,21 +23,55 @@ pub const RELOAD_DURATION_MS: u32 = 900;
 pub const SLOT_COLT_1911: usize = 0;
 /// Weapon slot index for the Thompson 1928 submachine gun.
 pub const SLOT_THOMPSON_1928: usize = 1;
+/// Weapon slot index for the Pump Shotgun.
+pub const SLOT_PUMP_SHOTGUN: usize = 2;
+/// Weapon slot index for the Baseball Bat (melee).
+pub const SLOT_BASEBALL_BAT: usize = 3;
 
 /// Fire cooldown for the Colt 1911 in milliseconds.
 pub const COLT_FIRE_COOLDOWN_MS: u32 = 240;
 /// Fire cooldown for the Thompson 1928 in milliseconds.
 pub const THOMPSON_FIRE_COOLDOWN_MS: u32 = 90;
+/// Fire cooldown for the Pump Shotgun in milliseconds.
+pub const SHOTGUN_FIRE_COOLDOWN_MS: u32 = 650;
+/// Swing cooldown for the Baseball Bat in milliseconds.
+pub const BAT_SWING_COOLDOWN_MS: u32 = 420;
 /// Upward camera recoil kick (radians) for the Colt 1911.
 pub const COLT_RECOIL_PITCH_RAD: f32 = 0.045;
 /// Upward camera recoil kick (radians) for the Thompson 1928.
 pub const THOMPSON_RECOIL_PITCH_RAD: f32 = 0.022;
+/// Upward camera recoil kick (radians) for the Pump Shotgun.
+pub const SHOTGUN_RECOIL_PITCH_RAD: f32 = 0.065;
+/// Subtle camera recoil kick (radians) for a Baseball Bat swing.
+pub const BAT_RECOIL_PITCH_RAD: f32 = 0.015;
 /// Per-shot hit damage for the Colt 1911.
 pub const COLT_DAMAGE: i32 = 40;
 /// Per-shot hit damage for the Thompson 1928.
 pub const THOMPSON_DAMAGE: i32 = 25;
+/// Per-shot hit damage for the Pump Shotgun.
+pub const SHOTGUN_DAMAGE: i32 = 65;
+/// Per-swing hit damage for the Baseball Bat.
+pub const BAT_DAMAGE: i32 = 45;
 /// Maximum horizontal firearm hitscan range in meters.
 pub const WEAPON_MAX_RANGE_M: f32 = 75.0;
+/// Maximum horizontal hitscan range in meters for the Pump Shotgun.
+pub const SHOTGUN_MAX_RANGE_M: f32 = 28.0;
+/// Maximum horizontal melee reach in meters for the Baseball Bat.
+pub const BAT_MELEE_RANGE_M: f32 = 2.8;
+/// Duration in milliseconds of a melee swing animation / feedback window.
+pub const MELEE_SWING_DURATION_MS: u32 = 380;
+
+/// Cooldown in milliseconds for an unarmed punch.
+pub const MELEE_FIST_COOLDOWN_MS: u32 = 350;
+/// Hit damage for an unarmed punch.
+pub const MELEE_FIST_DAMAGE: i32 = 20;
+/// Maximum horizontal melee reach in meters for an unarmed punch.
+pub const MELEE_FIST_RANGE_M: f32 = 2.4;
+
+/// Returns `true` if `slot` is a melee weapon slot (does not consume ammo).
+pub const fn is_melee_slot(slot: usize) -> bool {
+    slot == SLOT_BASEBALL_BAT
+}
 
 /// Maximum distance (meters) at which Morello's pursuers open fire.
 pub const MORELLO_ENGAGE_RANGE_M: f32 = 42.0;
@@ -58,6 +92,7 @@ pub struct CombatState {
     pub car_health: f32,
     pub car_fuel: f32,
     pub muzzle_flash_ms: u32,
+    pub melee_swing_ms: u32,
     pub recoil_pitch_rad: f32,
     pub fire_cooldown_ms: u32,
     pub reload_remaining_ms: u32,
@@ -78,6 +113,7 @@ impl Default for CombatState {
             car_health: DEFAULT_CAR_HEALTH,
             car_fuel: DEFAULT_CAR_FUEL,
             muzzle_flash_ms: 0,
+            melee_swing_ms: 0,
             recoil_pitch_rad: 0.0,
             fire_cooldown_ms: 0,
             reload_remaining_ms: 0,
@@ -105,6 +141,7 @@ pub struct CombatTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CombatTickOutput {
     pub shot_fired: bool,
+    pub melee_swung: bool,
     pub reload_started: bool,
     pub reload_completed: bool,
     pub hit_target_id: Option<u32>,
@@ -122,6 +159,7 @@ impl CombatState {
         self.car_health = DEFAULT_CAR_HEALTH;
         self.car_fuel = DEFAULT_CAR_FUEL;
         self.muzzle_flash_ms = 0;
+        self.melee_swing_ms = 0;
         self.recoil_pitch_rad = 0.0;
         self.fire_cooldown_ms = 0;
         self.reload_remaining_ms = 0;
@@ -144,6 +182,11 @@ impl CombatState {
     /// Returns `true` while a manual reload timer is active.
     pub fn is_reloading(&self) -> bool {
         self.reload_remaining_ms > 0
+    }
+
+    /// Returns `true` while a melee swing animation / feedback timer is active.
+    pub fn is_melee_swinging(&self) -> bool {
+        self.melee_swing_ms > 0
     }
 
     /// Active Czech combat status toast message, if its timer has not expired.
@@ -291,6 +334,7 @@ impl CombatState {
 
         // Decay visual & weapon timers.
         self.muzzle_flash_ms = self.muzzle_flash_ms.saturating_sub(dt_ms);
+        self.melee_swing_ms = self.melee_swing_ms.saturating_sub(dt_ms);
         self.damage_flash_ms = self.damage_flash_ms.saturating_sub(dt_ms);
         self.fire_cooldown_ms = self.fire_cooldown_ms.saturating_sub(dt_ms);
 
@@ -321,36 +365,64 @@ impl CombatState {
         }
 
         if !self.game_over {
-            // Start manual reload if requested and eligible.
-            if reload_requested && !self.is_reloading() && can_reload_weapon {
+            // Start manual reload if requested and eligible (melee weapons do not reload).
+            if reload_requested
+                && !self.is_reloading()
+                && can_reload_weapon
+                && !is_melee_slot(active_slot)
+            {
                 self.reload_remaining_ms = RELOAD_DURATION_MS;
                 output.reload_started = true;
                 self.set_toast("PŘEBÍJENÍ...", RELOAD_DURATION_MS);
             }
 
-            // Fire active weapon if requested and ready.
+            // Fire or swing active weapon if requested and ready.
             if fire_requested
                 && !self.is_reloading()
                 && self.fire_cooldown_ms == 0
                 && can_fire_weapon
             {
-                let (cooldown_ms, recoil_kick, damage) = match active_slot {
+                let melee = is_melee_slot(active_slot);
+                let (cooldown_ms, recoil_kick, damage, max_range_m) = match active_slot {
                     SLOT_THOMPSON_1928 => (
                         THOMPSON_FIRE_COOLDOWN_MS,
                         THOMPSON_RECOIL_PITCH_RAD,
                         THOMPSON_DAMAGE,
+                        WEAPON_MAX_RANGE_M,
                     ),
-                    _ => (COLT_FIRE_COOLDOWN_MS, COLT_RECOIL_PITCH_RAD, COLT_DAMAGE),
+                    SLOT_PUMP_SHOTGUN => (
+                        SHOTGUN_FIRE_COOLDOWN_MS,
+                        SHOTGUN_RECOIL_PITCH_RAD,
+                        SHOTGUN_DAMAGE,
+                        SHOTGUN_MAX_RANGE_M,
+                    ),
+                    SLOT_BASEBALL_BAT => (
+                        BAT_SWING_COOLDOWN_MS,
+                        BAT_RECOIL_PITCH_RAD,
+                        BAT_DAMAGE,
+                        BAT_MELEE_RANGE_M,
+                    ),
+                    _ => (
+                        COLT_FIRE_COOLDOWN_MS,
+                        COLT_RECOIL_PITCH_RAD,
+                        COLT_DAMAGE,
+                        WEAPON_MAX_RANGE_M,
+                    ),
                 };
 
-                self.muzzle_flash_ms = MUZZLE_FLASH_DURATION_MS;
+                if melee {
+                    self.melee_swing_ms = MELEE_SWING_DURATION_MS;
+                    output.melee_swung = true;
+                } else {
+                    self.muzzle_flash_ms = MUZZLE_FLASH_DURATION_MS;
+                    self.shots_fired = self.shots_fired.saturating_add(1);
+                    output.shot_fired = true;
+                }
                 self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil_kick).clamp(0.0, 0.35);
                 self.fire_cooldown_ms = cooldown_ms;
-                self.shots_fired = self.shots_fired.saturating_add(1);
-                output.shot_fired = true;
 
                 if let Some(hit_idx) =
-                    Self::ray_hit_test_xz(player_xz, player_yaw, WEAPON_MAX_RANGE_M, targets)
+                    Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
                 {
                     let target = &mut targets[hit_idx];
                     target.health = target.health.saturating_sub(damage).max(0);
@@ -399,6 +471,46 @@ impl CombatState {
         output.became_game_over = !was_game_over && self.game_over;
         output
     }
+
+    /// Execute an unarmed punch if combat is active and attack cooldown is ready.
+    ///
+    /// Uses [`MELEE_FIST_COOLDOWN_MS`], [`MELEE_FIST_DAMAGE`], and
+    /// [`MELEE_FIST_RANGE_M`], setting `melee_swing_ms = MELEE_SWING_DURATION_MS`
+    /// without muzzle flash or ammo consumption.
+    pub fn step_unarmed_punch(
+        &mut self,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        targets: &mut [CombatTarget],
+    ) -> CombatTickOutput {
+        let mut output = CombatTickOutput::default();
+        if self.game_over || self.is_reloading() || self.fire_cooldown_ms > 0 {
+            return output;
+        }
+
+        self.melee_swing_ms = MELEE_SWING_DURATION_MS;
+        self.recoil_pitch_rad = (self.recoil_pitch_rad + BAT_RECOIL_PITCH_RAD).clamp(0.0, 0.35);
+        self.fire_cooldown_ms = MELEE_FIST_COOLDOWN_MS;
+        output.melee_swung = true;
+
+        if let Some(hit_idx) =
+            Self::ray_hit_test_xz(player_xz, player_yaw, MELEE_FIST_RANGE_M, targets)
+        {
+            let target = &mut targets[hit_idx];
+            target.health = target.health.saturating_sub(MELEE_FIST_DAMAGE).max(0);
+            self.hits_landed = self.hits_landed.saturating_add(1);
+            output.hit_target_id = Some(target.id);
+            if target.health == 0 {
+                self.enemies_defeated = self.enemies_defeated.saturating_add(1);
+                output.enemy_defeated = true;
+                self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+            } else {
+                self.set_toast("ZÁSAH!", 1200);
+            }
+        }
+
+        output
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +550,7 @@ mod tests {
         assert!((combat.car_fuel - 0.85).abs() < 1e-6);
         assert!(!combat.game_over);
         assert_eq!(combat.muzzle_flash_ms, 0);
+        assert_eq!(combat.melee_swing_ms, 0);
         assert_eq!(combat.recoil_pitch_rad, 0.0);
         assert_eq!(combat.fire_cooldown_ms, 0);
         assert_eq!(combat.reload_remaining_ms, 0);
@@ -755,5 +868,209 @@ mod tests {
         let burned_driving = after_idle - combat.car_fuel;
         assert!(burned_driving > 0.005);
         assert!(combat.car_fuel >= 0.0);
+    }
+
+    #[test]
+    fn pump_shotgun_stats_range_cooldown_and_recoil() {
+        assert!(!is_melee_slot(SLOT_COLT_1911));
+        assert!(!is_melee_slot(SLOT_THOMPSON_1928));
+        assert!(!is_melee_slot(SLOT_PUMP_SHOTGUN));
+        assert!(is_melee_slot(SLOT_BASEBALL_BAT));
+
+        let mut combat = CombatState::default();
+        // Target beyond 28m range is missed by the Pump Shotgun.
+        let mut far_targets = [CombatTarget {
+            id: 10,
+            pos_xz: [0.0, 32.0],
+            radius_m: 1.2,
+            health: 100,
+        }];
+        let out_miss = combat.step_combat(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_PUMP_SHOTGUN,
+            true,
+            true,
+            &mut far_targets,
+            None,
+        );
+        assert!(out_miss.shot_fired);
+        assert!(!out_miss.melee_swung);
+        assert_eq!(out_miss.hit_target_id, None);
+        assert_eq!(far_targets[0].health, 100);
+        assert_eq!(combat.fire_cooldown_ms, SHOTGUN_FIRE_COOLDOWN_MS);
+        assert_eq!(combat.muzzle_flash_ms, MUZZLE_FLASH_DURATION_MS);
+        assert_eq!(combat.melee_swing_ms, 0);
+        assert!((combat.recoil_pitch_rad - SHOTGUN_RECOIL_PITCH_RAD).abs() < 1e-6);
+
+        // Cooldown blocks firing before 650ms elapses.
+        let mut close_targets = [CombatTarget {
+            id: 11,
+            pos_xz: [0.0, 20.0],
+            radius_m: 1.2,
+            health: 100,
+        }];
+        let out_blocked = combat.step_combat(
+            500,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_PUMP_SHOTGUN,
+            true,
+            true,
+            &mut close_targets,
+            None,
+        );
+        assert!(!out_blocked.shot_fired);
+        assert_eq!(close_targets[0].health, 100);
+
+        // After full 650ms cooldown, target within 28m takes 65 damage.
+        let out_hit = combat.step_combat(
+            150,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_PUMP_SHOTGUN,
+            true,
+            true,
+            &mut close_targets,
+            None,
+        );
+        assert!(out_hit.shot_fired);
+        assert_eq!(out_hit.hit_target_id, Some(11));
+        assert!(!out_hit.enemy_defeated);
+        assert_eq!(close_targets[0].health, 35);
+        assert_eq!(combat.shots_fired, 2);
+        assert_eq!(combat.hits_landed, 1);
+    }
+
+    #[test]
+    fn baseball_bat_melee_swing_range_damage_no_muzzle_flash_and_unarmed_punch() {
+        let mut combat = CombatState::default();
+        // Reloading a melee slot is ignored.
+        let mut targets = [
+            CombatTarget {
+                id: 20,
+                pos_xz: [0.0, 4.0], // beyond 2.8m bat range
+                radius_m: 1.0,
+                health: 80,
+            },
+            CombatTarget {
+                id: 21,
+                pos_xz: [0.0, 2.2], // within 2.8m bat range and 2.4m fist range
+                radius_m: 1.0,
+                health: 80,
+            },
+        ];
+
+        // Swing Baseball Bat: hits id 21 for 45 damage (80 -> 35), no muzzle flash, no shot_fired.
+        let out_bat = combat.step_combat(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            true,
+            SLOT_BASEBALL_BAT,
+            true,
+            true,
+            &mut targets,
+            None,
+        );
+        assert!(!out_bat.reload_started);
+        assert!(!out_bat.shot_fired);
+        assert!(out_bat.melee_swung);
+        assert_eq!(out_bat.hit_target_id, Some(21));
+        assert!(!out_bat.enemy_defeated);
+        assert_eq!(targets[0].health, 80);
+        assert_eq!(targets[1].health, 35);
+        assert_eq!(combat.fire_cooldown_ms, BAT_SWING_COOLDOWN_MS);
+        assert_eq!(combat.melee_swing_ms, MELEE_SWING_DURATION_MS);
+        assert!(combat.is_melee_swinging());
+        assert_eq!(combat.muzzle_flash_ms, 0);
+        assert_eq!(combat.shots_fired, 0);
+        assert!((combat.recoil_pitch_rad - BAT_RECOIL_PITCH_RAD).abs() < 1e-6);
+
+        // Swing timer decays by dt_ms.
+        let out_decay = combat.step_combat(
+            200,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_BASEBALL_BAT,
+            true,
+            false,
+            &mut targets,
+            None,
+        );
+        assert!(!out_decay.melee_swung);
+        assert_eq!(combat.melee_swing_ms, 180);
+
+        // Advance past remaining 220ms cooldown (420ms total) and finish id 21 -> 0 hp.
+        let out_bat2 = combat.step_combat(
+            220,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_BASEBALL_BAT,
+            true,
+            false,
+            &mut targets,
+            None,
+        );
+        assert!(out_bat2.melee_swung);
+        assert!(out_bat2.enemy_defeated);
+        assert_eq!(targets[1].health, 0);
+        assert_eq!(combat.enemies_defeated, 1);
+        assert_eq!(combat.muzzle_flash_ms, 0);
+
+        // Next swing only has target id 20 at 4.0m (> 2.8m) -> misses.
+        let out_bat_miss = combat.step_combat(
+            420,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_BASEBALL_BAT,
+            true,
+            false,
+            &mut targets,
+            None,
+        );
+        assert!(out_bat_miss.melee_swung);
+        assert_eq!(out_bat_miss.hit_target_id, None);
+        assert_eq!(targets[0].health, 80);
+
+        // Unarmed punch helper hits close target for 20 damage with 350ms cooldown and 380ms swing.
+        combat.fire_cooldown_ms = 0;
+        combat.melee_swing_ms = 0;
+        let mut punch_targets = [CombatTarget {
+            id: 30,
+            pos_xz: [0.0, 2.0],
+            radius_m: 1.0,
+            health: 20,
+        }];
+        let out_punch = combat.step_unarmed_punch([0.0, 0.0], 0.0, &mut punch_targets);
+        assert!(out_punch.melee_swung);
+        assert!(!out_punch.shot_fired);
+        assert_eq!(out_punch.hit_target_id, Some(30));
+        assert!(out_punch.enemy_defeated);
+        assert_eq!(punch_targets[0].health, 0);
+        assert_eq!(combat.fire_cooldown_ms, MELEE_FIST_COOLDOWN_MS);
+        assert_eq!(combat.melee_swing_ms, MELEE_SWING_DURATION_MS);
+        assert_eq!(combat.muzzle_flash_ms, 0);
     }
 }

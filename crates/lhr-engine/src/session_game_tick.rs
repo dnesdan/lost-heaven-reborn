@@ -23,7 +23,7 @@ use crate::animation_catalog::original_anim_info_name;
 use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
 use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
 use crate::frame_camera::CameraKey;
-use crate::frame_lookup::MAX_LOOKUP_VISITS;
+use crate::frame_lookup::{find_child_frame, MAX_LOOKUP_VISITS};
 use crate::frame_transform::{FrameKey, FrameKind};
 use crate::game_camera_begin::{CameraSettings, CAMERA_C_BEHIND_HELLBOY, CAMERA_P_BEHIND};
 use crate::game_collision::NoDynamicCollisionResolver;
@@ -44,6 +44,7 @@ use crate::session_vehicle_audio_bridge::{
     step_vehicle_drive, sync_gameplay_audio, wheel_local_rotation_quat, AudioCueInput,
     GameplayAudioBridge, VehicleDriveParams, VehicleDriveState, VehicleDriveStepOutput,
 };
+use crate::weapon_models;
 
 /// `ENUMF_ALL` (`I3d_common.h:229`).
 const ENUMF_ALL: u32 = 0xffff;
@@ -110,8 +111,9 @@ pub struct WeaponSlotState {
 /// Lightweight player weapon inventory and holster state for live gameplay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveWeaponInventory {
-    pub slots: [WeaponSlotState; 2],
-    /// Currently selected slot index (`0` = Colt 1911, `1` = Thompson 1928).
+    pub slots: [WeaponSlotState; 4],
+    /// Currently selected slot index (`0` = Colt 1911, `1` = Thompson 1928,
+    /// `2` = Pump Shotgun, `3` = Baseball Bat).
     pub active_slot: usize,
     /// `true` when holstered (`POUZDRO`), `false` when drawn.
     pub holstered: bool,
@@ -133,6 +135,18 @@ impl Default for LiveWeaponInventory {
                     reserve: 150,
                     mag_size: 50,
                 },
+                WeaponSlotState {
+                    label: "PUMP SHOTGUN",
+                    loaded: 8,
+                    reserve: 32,
+                    mag_size: 8,
+                },
+                WeaponSlotState {
+                    label: "BASEBALLKA",
+                    loaded: 0,
+                    reserve: 0,
+                    mag_size: 0,
+                },
             ],
             active_slot: 0,
             holstered: true,
@@ -147,7 +161,8 @@ impl LiveWeaponInventory {
         &self.slots[idx]
     }
 
-    /// Select a 1-based weapon slot (`1` = Colt 1911, `2` = Thompson 1928) and draw it.
+    /// Select a 1-based weapon slot (`1` = Colt 1911, `2` = Thompson 1928,
+    /// `3` = Pump Shotgun, `4` = Baseball Bat) and draw it.
     pub fn select_and_draw(&mut self, slot_1_based: u8) {
         if let Some(idx) = usize::from(slot_1_based).checked_sub(1) {
             if idx < self.slots.len() {
@@ -162,19 +177,19 @@ impl LiveWeaponInventory {
         self.holstered = !self.holstered;
     }
 
-    /// Returns `true` when the active weapon is drawn and has at least one loaded round.
+    /// Returns `true` when the active weapon is drawn and ready to fire or swing.
     pub fn can_fire_now(&self) -> bool {
-        !self.holstered && self.active().loaded > 0
+        !self.holstered
+            && (crate::combat_gameplay::is_melee_slot(self.active_slot) || self.active().loaded > 0)
     }
 
-    /// Returns `true` when the active weapon is drawn, below magazine capacity,
+    /// Returns `true` when the active firearm is drawn, below magazine capacity,
     /// and has reserve ammunition available.
     pub fn can_reload_now(&self) -> bool {
-        if self.holstered {
-            return false;
+        !self.holstered && !crate::combat_gameplay::is_melee_slot(self.active_slot) && {
+            let s = self.active();
+            s.loaded < s.mag_size && s.reserve > 0
         }
-        let slot = self.active();
-        slot.loaded < slot.mag_size && slot.reserve > 0
     }
 
     /// Decrement `loaded` by 1 if the weapon is drawn and has loaded rounds.
@@ -246,7 +261,8 @@ pub struct GameplayInputState {
     pub toggle_headlights: bool,
     /// Toggle authentic Mafia 1 `60 km/h` (`F5`) city speed limiter.
     pub toggle_speed_limiter: bool,
-    /// `Some(1)` for Colt 1911, `Some(2)` for Thompson 1928.
+    /// `Some(1)` for Colt 1911, `Some(2)` for Thompson 1928,
+    /// `Some(3)` for Pump Shotgun, `Some(4)` for Baseball Bat.
     pub select_weapon_slot: Option<u8>,
     pub toggle_holster: bool,
     pub fire_weapon: bool,
@@ -300,6 +316,7 @@ pub struct GameplaySessionState {
     pub city_tick: CityTickState,
     pub mission_scripts: MissionScriptTickState,
     pub weapons: LiveWeaponInventory,
+    pub weapon_visual: crate::weapon_models::EquippedWeaponVisualState,
     pub police_alert: PoliceAlertKind,
     pub police_progress: f32,
     pub mise01: crate::mise01_mission::Mise01MissionState,
@@ -348,6 +365,7 @@ impl Default for GameplaySessionState {
             city_tick: CityTickState::default(),
             mission_scripts: MissionScriptTickState::default(),
             weapons: LiveWeaponInventory::default(),
+            weapon_visual: crate::weapon_models::EquippedWeaponVisualState::default(),
             police_alert: PoliceAlertKind::default(),
             police_progress: 0.0,
             mise01: crate::mise01_mission::Mise01MissionState::default(),
@@ -622,6 +640,19 @@ fn yaw_from_direction(dir: [f32; 3]) -> f32 {
 fn direction_from_yaw(yaw: f32) -> [f32; 3] {
     let (s, c) = yaw.sin_cos();
     sanitize_direction([s, 0.0, c])
+}
+
+fn weapon_open_input_name(candidate: &str) -> String {
+    if candidate.len() >= 4
+        && candidate.is_char_boundary(candidate.len() - 4)
+        && candidate[candidate.len() - 4..].eq_ignore_ascii_case(".4ds")
+    {
+        format!("{}.i3d", &candidate[..candidate.len() - 4])
+    } else if candidate.contains('.') {
+        candidate.to_string()
+    } else {
+        format!("{candidate}.i3d")
+    }
 }
 
 fn bytes_contain_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
@@ -1026,13 +1057,19 @@ impl MissionLoadSession {
                 .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
         }
 
-        // Handle weapon selection (`1`/`2`) and holster toggle (`Q`) before
+        // Handle weapon selection (`1`/`2`/`3`/`4`) and holster toggle (`Q`) before
         // locomotion so stance-specific orientation & animation select immediately.
         if let Some(slot) = input.select_weapon_slot {
             let prev_slot = self.gameplay_tick.weapons.active_slot;
+            let was_holstered = self.gameplay_tick.weapons.holstered;
             self.gameplay_tick.weapons.select_and_draw(slot);
-            if self.gameplay_tick.weapons.active_slot != prev_slot {
+            let unholstered_now = was_holstered && !self.gameplay_tick.weapons.holstered;
+            if self.gameplay_tick.weapons.active_slot != prev_slot || unholstered_now {
                 self.gameplay_tick.combat.reload_remaining_ms = 0;
+                if unholstered_now {
+                    self.gameplay_tick.combat.fire_cooldown_ms = 0;
+                    self.gameplay_tick.combat.melee_swing_ms = 0;
+                }
             }
         }
         if input.toggle_holster {
@@ -1133,6 +1170,7 @@ impl MissionLoadSession {
         let auto_reload_on_empty_fire = input.fire_weapon
             && !in_car_now
             && !self.gameplay_tick.weapons.holstered
+            && !crate::combat_gameplay::is_melee_slot(active_slot)
             && self.gameplay_tick.weapons.active().loaded == 0
             && self.gameplay_tick.weapons.active().reserve > 0;
         let reload_requested = input.reload_weapon || auto_reload_on_empty_fire;
@@ -1179,7 +1217,45 @@ impl MissionLoadSession {
                 self.gameplay_tick.city_tick = city_state;
             }
         }
+        let mut melee_swung = combat_out.melee_swung;
+        if !in_car_now
+            && self.gameplay_tick.weapons.holstered
+            && input.fire_weapon
+            && !self.gameplay_tick.combat.game_over
+        {
+            let punch_out = self.gameplay_tick.combat.step_unarmed_punch(
+                [player_pos[0], player_pos[2]],
+                aim_yaw,
+                &mut self.gameplay_tick.combat_targets,
+            );
+            melee_swung |= punch_out.melee_swung;
+            if let Some(target_id) = punch_out.hit_target_id {
+                self.gameplay_tick.crosshair_hit_flash_ms = 220;
+                if target_id >= 1_000 {
+                    let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                    city_tick::trigger_pedestrian_combat_reaction(
+                        self,
+                        &mut city_state,
+                        target_id - 1_000,
+                        punch_out.enemy_defeated,
+                    );
+                    self.gameplay_tick.city_tick = city_state;
+                }
+            }
+        }
+        if melee_swung && !in_car_now {
+            if let Some(pframe) = player_frame {
+                let swing_key =
+                    HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeSwing);
+                if self.apply_player_blended_animation(pframe, swing_key, 0, 0.0, false) {
+                    player_anim_ticked = true;
+                }
+            }
+        }
         let fired_weapon = combat_out.shot_fired;
+        let colt_shot_fired =
+            combat_out.shot_fired && active_slot == crate::combat_gameplay::SLOT_COLT_1911;
+        self.sync_equipped_weapon_mesh(player_frame, dt_ms, colt_shot_fired);
 
         // Smoothly update engine damage smoke telemetry when vehicle hull drops below 45%.
         let target_smoke = if in_car_now
@@ -1679,12 +1755,17 @@ impl MissionLoadSession {
         if in_car {
             return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::CarDriver);
         }
+        if self.gameplay_tick.combat.is_melee_swinging() {
+            return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::MeleeSwing);
+        }
         let stance = if self.gameplay_tick.weapons.holstered {
             HumanWeaponStance::Unarmed
-        } else if self.gameplay_tick.weapons.active_slot == 0 {
-            HumanWeaponStance::Pistol
         } else {
-            HumanWeaponStance::Smg
+            match self.gameplay_tick.weapons.active_slot {
+                0 => HumanWeaponStance::Pistol,
+                1 | 2 => HumanWeaponStance::Smg,
+                _ => HumanWeaponStance::Unarmed,
+            }
         };
         let loco = if !moving {
             HumanLocomotionKind::Idle
@@ -2670,12 +2751,180 @@ impl MissionLoadSession {
         indicators.tick_fade(dt_ms);
     }
 
+    /// Cleanly unlink, close, and release any currently attached 3D weapon
+    /// model from Tommy's hand bone with zero frame/resource leaks.
+    fn detach_equipped_weapon_mesh(&mut self) {
+        let wframe = self.gameplay_tick.weapon_visual.weapon_model_frame.take();
+        self.gameplay_tick.weapon_visual.slide_frame = None;
+        self.gameplay_tick.weapon_visual.attached_slot = None;
+        self.gameplay_tick.weapon_visual.slide_kick_ms = 0;
+
+        if let Some(wframe) = wframe {
+            if self.arena.frame(wframe).is_ok() {
+                let _ = self.arena.link_frame(wframe, None, 0);
+                if self
+                    .arena
+                    .state(wframe)
+                    .is_ok_and(|st| st.kind == FrameKind::Model)
+                {
+                    let _ = self.arena.close(ModelKey(wframe));
+                }
+                let _ = self.arena.release(wframe);
+            }
+        }
+    }
+
+    /// Synchronize the live 3D `.4ds` weapon model attached to Tommy's `"r_hand"`
+    /// bone and advance Colt 1911 `"zaver1"` slide kickback.
+    fn sync_equipped_weapon_mesh(
+        &mut self,
+        player_frame: Option<FrameKey>,
+        dt_ms: u32,
+        colt_shot_fired: bool,
+    ) {
+        if !self.gameplay_tick.weapon_visual.items_loaded {
+            self.gameplay_tick.weapon_visual.items_loaded = true;
+            if let Ok(Some(bytes)) = self.installation.read_optional("tables/predmety.def") {
+                self.gameplay_tick.weapon_visual.items = weapon_models::parse_predmety_def(&bytes);
+            }
+        }
+
+        let desired_slot =
+            if self.gameplay_tick.weapons.holstered || self.gameplay_tick.in_car.is_some() {
+                None
+            } else {
+                Some(self.gameplay_tick.weapons.active_slot)
+            };
+
+        if desired_slot != self.gameplay_tick.weapon_visual.attached_slot {
+            self.detach_equipped_weapon_mesh();
+
+            if let (Some(slot), Some(pframe)) = (desired_slot, player_frame) {
+                if self.arena.frame(pframe).is_ok() {
+                    let hand_frame = find_child_frame(
+                        &self.arena,
+                        pframe,
+                        Some(b"r_hand"),
+                        ENUMF_ALL,
+                        MAX_LOOKUP_VISITS,
+                    )
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        find_child_frame(
+                            &self.arena,
+                            pframe,
+                            Some(b"Rhand"),
+                            ENUMF_ALL,
+                            MAX_LOOKUP_VISITS,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .unwrap_or(pframe);
+
+                    let candidates = weapon_models::resolve_weapon_model_candidates(
+                        &self.gameplay_tick.weapon_visual.items,
+                        slot,
+                    );
+
+                    let mut opened_model: Option<ModelKey> = None;
+                    for candidate in &candidates {
+                        if self
+                            .installation
+                            .read_optional(candidate)
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let Ok(model) = self.arena.create_model() else {
+                            break;
+                        };
+                        let input_name = weapon_open_input_name(candidate);
+                        match self.arena.open_original_static_model(
+                            model,
+                            &self.installation,
+                            &input_name,
+                        ) {
+                            Ok(_content) => {
+                                opened_model = Some(model);
+                                break;
+                            }
+                            Err(mut failure) => {
+                                let _ = self
+                                    .arena
+                                    .transfer_shared_model_content(&mut failure.partial);
+                                let _ = self.arena.close(model);
+                                let _ = self.arena.release(model.root());
+                            }
+                        }
+                    }
+
+                    if let Some(model) = opened_model {
+                        let wframe = model.root();
+                        let _ = self.arena.link_frame(wframe, Some(hand_frame), 0);
+                        let _ = self.arena.set_frame_position(wframe, [0.0, 0.0, 0.0]);
+                        let _ = self.arena.set_frame_direction(wframe, [0.0, 0.0, 1.0], 0.0);
+                        let _ = self.arena.set_frame_on(wframe, 1);
+                        let _ = self.arena.update_frame(wframe);
+
+                        let slide_frame = if slot == crate::combat_gameplay::SLOT_COLT_1911 {
+                            find_child_frame(
+                                &self.arena,
+                                wframe,
+                                Some(weapon_models::COLT_1911_SLIDE_FRAME_NAME.as_bytes()),
+                                ENUMF_ALL,
+                                MAX_LOOKUP_VISITS,
+                            )
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+
+                        self.gameplay_tick.weapon_visual.attached_slot = Some(slot);
+                        self.gameplay_tick.weapon_visual.weapon_model_frame = Some(wframe);
+                        self.gameplay_tick.weapon_visual.slide_frame = slide_frame;
+                        self.gameplay_tick.weapon_visual.slide_kick_ms = 0;
+                    }
+                }
+            }
+        } else if let Some(wframe) = self.gameplay_tick.weapon_visual.weapon_model_frame {
+            if self.arena.frame(wframe).is_ok() {
+                let _ = self.arena.update_frame(wframe);
+            }
+        }
+
+        if colt_shot_fired {
+            self.gameplay_tick.weapon_visual.slide_kick_ms = 120;
+        } else {
+            self.gameplay_tick.weapon_visual.slide_kick_ms = self
+                .gameplay_tick
+                .weapon_visual
+                .slide_kick_ms
+                .saturating_sub(dt_ms);
+        }
+
+        if let Some(slide) = self.gameplay_tick.weapon_visual.slide_frame {
+            if self.arena.frame(slide).is_ok() {
+                let offset_z = self.gameplay_tick.weapon_visual.slide_offset_z();
+                let _ = self.arena.set_frame_position(slide, [0.0, 0.0, offset_z]);
+                let _ = self.arena.update_frame(slide);
+            }
+        }
+    }
+
     /// Zero-leak host teardown for interactive gameplay tick state:
-    /// stops and detaches any animation bound on Tommy's model, restores
-    /// Tommy's pre-car parent frame and visibility if currently seated in a
-    /// vehicle, releases caller references on loaded idle/walk animation sets,
-    /// and resets `self.gameplay_tick` to its default state.
+    /// detaches any attached 3D weapon model, stops and detaches any animation
+    /// bound on Tommy's model, restores Tommy's pre-car parent frame and
+    /// visibility if currently seated in a vehicle, releases caller references
+    /// on loaded idle/walk animation sets, and resets `self.gameplay_tick` to
+    /// its default state.
     pub(crate) fn release_gameplay_tick_host(&mut self) -> Result<(), String> {
+        self.detach_equipped_weapon_mesh();
+
         let player_actor = self.resolve_gameplay_player_actor();
         let player_frame = self.resolve_gameplay_player_frame(player_actor);
 
@@ -4887,5 +5136,544 @@ mod tests {
                 MissionOwnedCounts::default()
             );
         }
+    }
+
+    #[test]
+    fn milestone32_3d_weapon_attach_slide_kickback_melee_and_zero_leaks() {
+        use crate::combat_gameplay::{CombatTarget, BAT_DAMAGE, MELEE_FIST_DAMAGE, SHOTGUN_DAMAGE};
+        use crate::weapon_models::{
+            GAMEITEM_BASEBALL_BAT, GAMEITEM_COLT_1911, GAMEITEM_SHOTGUN, GAMEITEM_THOMPSON,
+            ITEM_DEF_RECORD_BYTES,
+        };
+
+        let fixture = TestFixture::new("m32-3d-weapons");
+
+        // Build synthetic `tables/predmety.def` with authentic GAMEITEM_* indices.
+        let mut predmety = vec![0u8; (GAMEITEM_SHOTGUN + 1) * ITEM_DEF_RECORD_BYTES];
+        let write_item = |buf: &mut [u8], id: usize, name: &[u8], model: &[u8]| {
+            let base = id * ITEM_DEF_RECORD_BYTES;
+            buf[base..base + name.len()].copy_from_slice(name);
+            buf[base + 0x24..base + 0x24 + model.len()].copy_from_slice(model);
+        };
+        write_item(
+            &mut predmety,
+            GAMEITEM_BASEBALL_BAT,
+            b"Baseballka",
+            b"baseball.i3d",
+        );
+        write_item(
+            &mut predmety,
+            GAMEITEM_COLT_1911,
+            b"Colt 1911",
+            b"colt1911.i3d",
+        );
+        write_item(
+            &mut predmety,
+            GAMEITEM_THOMPSON,
+            b"Thompson 1928",
+            b"thompson.i3d",
+        );
+        write_item(&mut predmety, GAMEITEM_SHOTGUN, b"Pumpa", b"pumpa.i3d");
+        fixture.write("tables/predmety.def", &predmety);
+
+        // Synthetic 3D `.4ds` models: Tommy with `r_hand`, Colt 1911 with `zaver1` slide,
+        // plus Thompson, Pump Shotgun, and Baseball Bat.
+        fixture.write(
+            "Models/Tommy.4ds",
+            &four_ds(&[dummy_frame_bytes(b"base"), dummy_frame_bytes(b"r_hand")]),
+        );
+        fixture.write(
+            "Models/colt1911.4ds",
+            &four_ds(&[dummy_frame_bytes(b"zaver1")]),
+        );
+        fixture.write(
+            "Models/thompson.4ds",
+            &four_ds(&[dummy_frame_bytes(b"body")]),
+        );
+        fixture.write("Models/pumpa.4ds", &four_ds(&[dummy_frame_bytes(b"body")]));
+        fixture.write(
+            "Models/baseball.4ds",
+            &four_ds(&[dummy_frame_bytes(b"body")]),
+        );
+
+        // Synthetic `.5ds` clips so idle & MeleeSwing animations bind and tick.
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/boj basb z LH.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/boj box L direct.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/AutoRidicStativ.5ds", &synthetic_5ds(b"base"));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        // Spawn Tommy as a real loaded `I3D_model` containing the `r_hand` bone.
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let player = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(2);
+        let player_model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        assert_eq!(
+            session
+                .caches
+                .open_static_model(
+                    &mut session.arena,
+                    &session.installation,
+                    player_model,
+                    b"Tommy.i3d",
+                    &mut session.cache_memory,
+                )
+                .unwrap(),
+            0
+        );
+        let player_frame = player_model.root();
+        session
+            .arena
+            .link_frame(player_frame, Some(primary), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_position(player_frame, [0.0, 0.0, 0.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(player_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+        session.arena.scene_add_frame(scene, player_frame).unwrap();
+        session.arena.release(player_frame).unwrap();
+        let player_ref = session.arena.lookup_reference(player_frame);
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(player)
+            .frame = Some(player_ref);
+        session.game_inline.set_player(Some(player));
+
+        let r_hand = find_child_frame(
+            &session.arena,
+            player_frame,
+            Some(b"r_hand"),
+            ENUMF_ALL,
+            MAX_LOOKUP_VISITS,
+        )
+        .unwrap()
+        .expect("Tommy model must contain r_hand bone");
+
+        // Nearby car for in-car detach/re-attach verification.
+        let (_car, _car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+        // Verify 4-slot inventory defaults.
+        let inv = session.gameplay_tick_state().weapons;
+        assert_eq!(inv.slots.len(), 4);
+        assert_eq!(inv.slots[0].label, "COLT 1911");
+        assert_eq!(
+            (
+                inv.slots[0].loaded,
+                inv.slots[0].reserve,
+                inv.slots[0].mag_size
+            ),
+            (7, 42, 7)
+        );
+        assert_eq!(inv.slots[1].label, "THOMPSON 1928");
+        assert_eq!(
+            (
+                inv.slots[1].loaded,
+                inv.slots[1].reserve,
+                inv.slots[1].mag_size
+            ),
+            (50, 150, 50)
+        );
+        assert_eq!(inv.slots[2].label, "PUMP SHOTGUN");
+        assert_eq!(
+            (
+                inv.slots[2].loaded,
+                inv.slots[2].reserve,
+                inv.slots[2].mag_size
+            ),
+            (8, 32, 8)
+        );
+        assert_eq!(inv.slots[3].label, "BASEBALLKA");
+        assert_eq!(
+            (
+                inv.slots[3].loaded,
+                inv.slots[3].reserve,
+                inv.slots[3].mag_size
+            ),
+            (0, 0, 0)
+        );
+
+        // Tick 1 (holstered): predmety.def loads lazily, no 3D weapon attached.
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(session.gameplay_tick_state().weapon_visual.items_loaded);
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.items.len(),
+            GAMEITEM_SHOTGUN + 1
+        );
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            None
+        );
+        assert_eq!(
+            session
+                .gameplay_tick_state()
+                .weapon_visual
+                .weapon_model_frame,
+            None
+        );
+
+        // Select slot 1 (Colt 1911) and fire: attaches to `r_hand`, caches `zaver1`, kicks slide back -0.04m!
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(0)
+        );
+        let colt_frame = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .expect("Colt 1911 3D model attached");
+        assert_eq!(
+            session.arena.links(colt_frame).unwrap().parent,
+            Some(r_hand)
+        );
+        let slide_frame = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .slide_frame
+            .expect("Colt 1911 zaver1 slide cached");
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.slide_kick_ms,
+            120
+        );
+        let slide_pos_kick = session.arena.frame_local_position(slide_frame).unwrap();
+        assert!(
+            (slide_pos_kick[2] - (-0.04)).abs() < 1e-5,
+            "slide_pos_kick={slide_pos_kick:?}"
+        );
+
+        // Decay slide kickback over 60ms -> halfway (-0.02m), then another 60ms -> back to 0.0m.
+        session
+            .tick_gameplay(60, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.slide_kick_ms,
+            60
+        );
+        let slide_pos_mid = session.arena.frame_local_position(slide_frame).unwrap();
+        assert!(
+            (slide_pos_mid[2] - (-0.02)).abs() < 1e-5,
+            "slide_pos_mid={slide_pos_mid:?}"
+        );
+        session
+            .tick_gameplay(60, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(session.gameplay_tick_state().weapon_visual.slide_kick_ms, 0);
+        let slide_pos_rest = session.arena.frame_local_position(slide_frame).unwrap();
+        assert!(
+            slide_pos_rest[2].abs() < 1e-5,
+            "slide_pos_rest={slide_pos_rest:?}"
+        );
+
+        // Switch to slot 2 (Thompson 1928): old Colt model cleanly released, Thompson attached to `r_hand`.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(2),
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.frame(colt_frame).is_err());
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(1)
+        );
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.slide_frame,
+            None
+        );
+        let thompson_frame = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .expect("Thompson 3D model attached");
+        assert_eq!(
+            session.arena.links(thompson_frame).unwrap().parent,
+            Some(r_hand)
+        );
+
+        // Switch to slot 3 (Pump Shotgun) and verify SMG stance + 65 dmg hitscan within 28m.
+        session.gameplay_tick.combat_targets.push(CombatTarget {
+            id: 320,
+            pos_xz: [0.0, 10.0],
+            radius_m: 1.2,
+            health: 100,
+        });
+        for _ in 0..4 {
+            session
+                .tick_gameplay(80, &GameplayInputState::default())
+                .unwrap();
+        }
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(3),
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.frame(thompson_frame).is_err());
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(2)
+        );
+        let shotgun_frame = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .expect("Pump Shotgun 3D model attached");
+        assert_eq!(
+            session.arena.links(shotgun_frame).unwrap().parent,
+            Some(r_hand)
+        );
+        assert_eq!(session.gameplay_tick_state().weapons.active().loaded, 7);
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::Idle
+            ))
+        );
+        let target_hp = session
+            .gameplay_tick
+            .combat_targets
+            .iter()
+            .find(|t| t.id == 320)
+            .unwrap()
+            .health;
+        assert_eq!(target_hp, 100 - SHOTGUN_DAMAGE);
+
+        // Switch to slot 4 (Baseball Bat): melee slot can fire without ammo, cannot reload.
+        // Wait out shotgun fire cooldown (650ms) before swinging.
+        for _ in 0..10 {
+            session
+                .tick_gameplay(70, &GameplayInputState::default())
+                .unwrap();
+        }
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(4),
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.frame(shotgun_frame).is_err());
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(3)
+        );
+        let bat_frame = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .expect("Baseball Bat 3D model attached");
+        assert_eq!(session.arena.links(bat_frame).unwrap().parent, Some(r_hand));
+        assert!(session.gameplay_tick_state().weapons.can_fire_now());
+        assert!(!session.gameplay_tick_state().weapons.can_reload_now());
+
+        // Place close melee target 2.0m ahead (+Z) and swing Baseball Bat.
+        session.gameplay_tick.combat_targets.push(CombatTarget {
+            id: 321,
+            pos_xz: [0.0, 2.0],
+            radius_m: 1.0,
+            health: 100,
+        });
+        let shots_before_bat = session.gameplay_tick_state().combat.shots_fired;
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().combat.shots_fired,
+            shots_before_bat
+        );
+        assert!(session.gameplay_tick_state().combat.is_melee_swinging());
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::MeleeSwing
+            ))
+        );
+        let melee_hp_after_bat = session
+            .gameplay_tick
+            .combat_targets
+            .iter()
+            .find(|t| t.id == 321)
+            .unwrap()
+            .health;
+        assert_eq!(melee_hp_after_bat, 100 - BAT_DAMAGE);
+
+        // Holster (`Q`): detaches Baseball Bat cleanly. Wait out melee cooldown, then unarmed punch!
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_holster: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.arena.frame(bat_frame).is_err());
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            None
+        );
+        assert_eq!(
+            session
+                .gameplay_tick_state()
+                .weapon_visual
+                .weapon_model_frame,
+            None
+        );
+        for _ in 0..8 {
+            session
+                .tick_gameplay(60, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert!(!session.gameplay_tick_state().combat.is_melee_swinging());
+
+        // Unarmed fist punch while holstered hits target within 2.4m for MELEE_FIST_DAMAGE (20).
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().combat.is_melee_swinging());
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::MeleeSwing
+            ))
+        );
+        let melee_hp_after_punch = session
+            .gameplay_tick
+            .combat_targets
+            .iter()
+            .find(|t| t.id == 321)
+            .unwrap()
+            .health;
+        assert_eq!(melee_hp_after_punch, 100 - BAT_DAMAGE - MELEE_FIST_DAMAGE);
+
+        // Equip Colt 1911, board car -> weapon detaches while driving; exit car -> re-attaches!
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(0)
+        );
+        let colt_before_car = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .unwrap();
+
+        let r_car = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_car.in_car);
+        assert!(session.arena.frame(colt_before_car).is_err());
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            None
+        );
+
+        let r_foot = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!r_foot.in_car);
+        assert_eq!(
+            session.gameplay_tick_state().weapon_visual.attached_slot,
+            Some(0)
+        );
+        let colt_final = session
+            .gameplay_tick_state()
+            .weapon_visual
+            .weapon_model_frame
+            .expect("Colt re-attached after car exit");
+        assert_eq!(
+            session.arena.links(colt_final).unwrap().parent,
+            Some(r_hand)
+        );
+
+        // Teardown while weapon is still attached must leave strictly zero leaks!
+        session.release_gameplay_tick_host().unwrap();
+        assert!(session.arena.frame(colt_final).is_err());
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

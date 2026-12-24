@@ -517,6 +517,7 @@ pub enum ScriptedAction {
     LocomotionShowcase,
     AutodromRace,
     TaxiShift,
+    WeaponShowcase,
 }
 
 impl ScriptedAction {
@@ -540,8 +541,9 @@ impl ScriptedAction {
             }
             "autodrom-race" | "autodrom_race" | "autodrom" | "fairplay" => Ok(Self::AutodromRace),
             "taxi-shift" | "taxi_shift" | "mise02a-taxi" => Ok(Self::TaxiShift),
+            "weapon-showcase" | "weapon_showcase" | "weapons" => Ok(Self::WeaponShowcase),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race or taxi-shift"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift or weapon-showcase"
             )),
         }
     }
@@ -763,6 +765,24 @@ impl ScriptedAction {
                     }
                 }
             }
+            Self::WeaponShowcase => {
+                // Deterministic 175-tick showcase exercising all 4 3D weapons in
+                // Tommy's hand: Colt 1911 (1), Thompson 1928 (2), Pump Shotgun
+                // (3), and Baseball Bat (4).
+                let select_weapon_slot = match tick_index {
+                    0 => Some(1),
+                    45 => Some(2),
+                    95 => Some(3),
+                    140 => Some(4),
+                    _ => None,
+                };
+                let fire_weapon = matches!(tick_index, 12 | 30 | 55 | 62 | 69 | 110 | 155);
+                GameplayInputState {
+                    select_weapon_slot,
+                    fire_weapon,
+                    ..GameplayInputState::default()
+                }
+            }
         }
     }
 }
@@ -925,8 +945,8 @@ impl InteractiveGameplayConfig {
 
 /// Tracks held movement/orbit keys, mouse-look camera deltas, and single-tick
 /// edge-triggered actions (`E` enter/exit car, `C` cycle camera, `L` headlights,
-/// `F4` mouse-look lock, `F5` speed limiter, `1`/`2`/`Q`/`F`/LMB/`R` weapons &
-/// retry, `F12` screenshot) for the interactive DX12 window loop.
+/// `F4` mouse-look lock, `F5` speed limiter, `1`/`2`/`3`/`4`/`Q`/`F`/LMB/`R`
+/// weapons & retry, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
@@ -990,6 +1010,8 @@ impl InteractiveInputTracker {
                 KeyCode::F5 => self.pending_toggle_speed_limiter = true,
                 KeyCode::Digit1 => self.pending_select_weapon = Some(1),
                 KeyCode::Digit2 => self.pending_select_weapon = Some(2),
+                KeyCode::Digit3 => self.pending_select_weapon = Some(3),
+                KeyCode::Digit4 => self.pending_select_weapon = Some(4),
                 KeyCode::KeyQ => self.pending_toggle_holster = true,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
                 KeyCode::KeyR => {
@@ -1070,8 +1092,8 @@ impl InteractiveInputTracker {
 
     /// Consume input for one fixed 16 ms gameplay tick. Held movement and
     /// camera orbit keys persist until released; edge-triggered keys (`E`,
-    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`/LMB, `R`) and pending mouse-look
-    /// deltas fire for a single tick only.
+    /// `C`, `L`, `F5`, `1`/`2`/`3`/`4`, `Q`, `F`/LMB, `R`) and pending
+    /// mouse-look deltas fire for a single tick only.
     pub fn take_tick_input(&mut self) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
@@ -2779,7 +2801,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1/2/Q/F/LMB/R weapon/reload/retry, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1/2/3/4/Q/F/LMB/R weapon/reload/retry, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -5766,5 +5788,91 @@ mod tests {
         let still_zero = tracker.take_tick_input();
         assert_eq!(still_zero.look_yaw_delta, 0.0);
         assert_eq!(still_zero.look_pitch_delta, 0.0);
+    }
+
+    #[test]
+    fn digit3_and_digit4_select_pump_shotgun_and_baseball_bat_as_edge_triggers() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // Digit3 selects slot 3 (Pump Shotgun) for a single tick.
+        assert!(!tracker.on_key(KeyCode::Digit3, ElementState::Pressed, false, false));
+        let t1 = tracker.take_tick_input();
+        assert_eq!(t1.select_weapon_slot, Some(3));
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+
+        // Digit4 selects slot 4 (Baseball Bat) for a single tick.
+        assert!(!tracker.on_key(KeyCode::Digit4, ElementState::Pressed, false, false));
+        let t2 = tracker.take_tick_input();
+        assert_eq!(t2.select_weapon_slot, Some(4));
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+
+        // Repeat, synthetic, and release events must not trigger Digit3/Digit4.
+        assert!(!tracker.on_key(KeyCode::Digit3, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::Digit4, ElementState::Pressed, true, false));
+        assert!(!tracker.on_key(KeyCode::Digit3, ElementState::Pressed, false, true));
+        assert!(!tracker.on_key(KeyCode::Digit4, ElementState::Pressed, false, true));
+        assert!(!tracker.on_key(KeyCode::Digit3, ElementState::Released, false, false));
+        assert!(!tracker.on_key(KeyCode::Digit4, ElementState::Released, false, false));
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+
+        // Focus loss clears an unconsumed Digit3 or Digit4 selection.
+        assert!(!tracker.on_key(KeyCode::Digit3, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+        assert!(!tracker.on_key(KeyCode::Digit4, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+    }
+
+    #[test]
+    fn weapon_showcase_script_parses_and_matches_m32_keyframes() {
+        for alias in [
+            "weapon-showcase",
+            "weapon_showcase",
+            "weapons",
+            "Weapon-Showcase",
+            " WEAPONS ",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::WeaponShowcase,
+                "failed to parse weapon showcase alias '{alias}'"
+            );
+        }
+
+        let expected_select = |t: u32| match t {
+            0 => Some(1),
+            45 => Some(2),
+            95 => Some(3),
+            140 => Some(4),
+            _ => None,
+        };
+        let expected_fire = |t: u32| matches!(t, 12 | 30 | 55 | 62 | 69 | 110 | 155);
+
+        for t in 0..=180 {
+            let inp = ScriptedAction::WeaponShowcase.input_for_tick(t, false);
+            assert_eq!(
+                inp.select_weapon_slot,
+                expected_select(t),
+                "unexpected weapon slot at tick {t}"
+            );
+            assert_eq!(
+                inp.fire_weapon,
+                expected_fire(t),
+                "unexpected fire_weapon at tick {t}"
+            );
+            assert_eq!(inp.forward, 0.0);
+            assert_eq!(inp.backward, 0.0);
+            assert_eq!(inp.left, 0.0);
+            assert_eq!(inp.right, 0.0);
+            assert!(!inp.reload_weapon);
+            assert!(!inp.toggle_holster);
+        }
+
+        // Post-sequence (>= 175) is clean default idle.
+        assert_eq!(
+            ScriptedAction::WeaponShowcase.input_for_tick(175, false),
+            GameplayInputState::default()
+        );
     }
 }

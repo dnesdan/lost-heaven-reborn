@@ -47,6 +47,7 @@ pub enum HumanLocomotionKind {
     CarPassenger,
     HitReaction,
     Death,
+    MeleeSwing,
 }
 
 /// Complete animation selection key combining weapon stance and locomotion kind.
@@ -75,6 +76,8 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
         HumanLocomotionKind::HitReaction => (0x00ca, 0x00c4),
         // smrt stoj bricho A.I3D / smrt pad dozadu.I3D
         HumanLocomotionKind::Death => (0x0086, 0x006a),
+        // boj basb z LH.i3d / boj box L direct.i3d
+        HumanLocomotionKind::MeleeSwing => (0x00a9, 0x00b9),
         _ => {
             let base = match key.stance {
                 HumanWeaponStance::Unarmed => 0x0000,
@@ -91,18 +94,22 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
                 HumanLocomotionKind::CarDriver
                 | HumanLocomotionKind::CarPassenger
                 | HumanLocomotionKind::HitReaction
-                | HumanLocomotionKind::Death => unreachable!(),
+                | HumanLocomotionKind::Death
+                | HumanLocomotionKind::MeleeSwing => unreachable!(),
             }
         }
     }
 }
 
 /// Returns whether a locomotion kind loops (`I3DANIMOP_LOOP`) or plays once
-/// (`I3DANIMOP_ONCE`). `HitReaction` and `Death` are one-shots; all others loop.
+/// (`I3DANIMOP_ONCE`). `HitReaction`, `Death`, and `MeleeSwing` are one-shots;
+/// all others loop.
 pub fn is_looping(loco: HumanLocomotionKind) -> bool {
     !matches!(
         loco,
-        HumanLocomotionKind::HitReaction | HumanLocomotionKind::Death
+        HumanLocomotionKind::HitReaction
+            | HumanLocomotionKind::Death
+            | HumanLocomotionKind::MeleeSwing
     )
 }
 
@@ -127,7 +134,8 @@ pub fn nominal_speed_mps(loco: HumanLocomotionKind) -> f32 {
         | HumanLocomotionKind::CarDriver
         | HumanLocomotionKind::CarPassenger
         | HumanLocomotionKind::HitReaction
-        | HumanLocomotionKind::Death => 0.0,
+        | HumanLocomotionKind::Death
+        | HumanLocomotionKind::MeleeSwing => 0.0,
     }
 }
 
@@ -442,7 +450,7 @@ mod tests {
         HumanWeaponStance::Smg,
     ];
 
-    const ALL_LOCOS: [HumanLocomotionKind; 10] = [
+    const ALL_LOCOS: [HumanLocomotionKind; 11] = [
         HumanLocomotionKind::Idle,
         HumanLocomotionKind::Walk,
         HumanLocomotionKind::Run,
@@ -453,6 +461,7 @@ mod tests {
         HumanLocomotionKind::CarPassenger,
         HumanLocomotionKind::HitReaction,
         HumanLocomotionKind::Death,
+        HumanLocomotionKind::MeleeSwing,
     ];
 
     fn catalog_filename(code: u32) -> Option<&'static [u8]> {
@@ -481,6 +490,10 @@ mod tests {
             assert_eq!(
                 catalog_codes_for(HumanAnimKey::new(stance, HumanLocomotionKind::Death)),
                 (0x0086, 0x006a)
+            );
+            assert_eq!(
+                catalog_codes_for(HumanAnimKey::new(stance, HumanLocomotionKind::MeleeSwing)),
+                (0x00a9, 0x00b9)
             );
         }
 
@@ -513,6 +526,14 @@ mod tests {
             catalog_filename(0x006a),
             Some(b"smrt pad dozadu.I3D".as_slice())
         );
+        assert_eq!(
+            catalog_filename(0x00a9),
+            Some(b"boj basb z LH.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(0x00b9),
+            Some(b"boj box L direct.i3d".as_slice())
+        );
 
         // Verify stance-banked locomotion codes and unarmed fallbacks.
         let stance_bases = [
@@ -537,8 +558,9 @@ mod tests {
             }
         }
 
-        // Every single primary and fallback code across all 30 combinations must
+        // Every single primary and fallback code across all 33 combinations must
         // exist in ORIGINAL_ANIMATION_CATALOG.
+        let mut checked_pairs = 0usize;
         for stance in ALL_STANCES {
             for loco in ALL_LOCOS {
                 let (primary, fallback) = catalog_codes_for(HumanAnimKey::new(stance, loco));
@@ -550,8 +572,10 @@ mod tests {
                     catalog_filename(fallback).is_some(),
                     "fallback code 0x{fallback:04x} for ({stance:?}, {loco:?}) missing from catalog"
                 );
+                checked_pairs += 1;
             }
         }
+        assert_eq!(checked_pairs, 33);
     }
 
     #[test]
@@ -559,7 +583,9 @@ mod tests {
         for loco in ALL_LOCOS {
             let expected_loop = !matches!(
                 loco,
-                HumanLocomotionKind::HitReaction | HumanLocomotionKind::Death
+                HumanLocomotionKind::HitReaction
+                    | HumanLocomotionKind::Death
+                    | HumanLocomotionKind::MeleeSwing
             );
             assert_eq!(is_looping(loco), expected_loop, "{loco:?}");
             assert_eq!(
@@ -585,6 +611,7 @@ mod tests {
         assert_eq!(nominal_speed_mps(HumanLocomotionKind::CarPassenger), 0.0);
         assert_eq!(nominal_speed_mps(HumanLocomotionKind::HitReaction), 0.0);
         assert_eq!(nominal_speed_mps(HumanLocomotionKind::Death), 0.0);
+        assert_eq!(nominal_speed_mps(HumanLocomotionKind::MeleeSwing), 0.0);
 
         // Exact nominal speed -> 1.0x scaling.
         assert_eq!(

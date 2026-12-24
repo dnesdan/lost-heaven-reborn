@@ -688,7 +688,8 @@ pub fn telemetry_from_session_with_text(
         police_alert,
         police_progress,
         weapon_label: Some(active_weapon.label.to_string()),
-        weapon_ammo: Some((active_weapon.loaded, active_weapon.reserve)),
+        weapon_ammo: (active_weapon.mag_size > 0)
+            .then_some((active_weapon.loaded, active_weapon.reserve)),
         weapon_holstered: tick_state.weapons.holstered,
         headlights_on,
         is_night_mission: false,
