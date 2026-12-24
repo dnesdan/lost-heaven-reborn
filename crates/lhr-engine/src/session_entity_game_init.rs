@@ -17,7 +17,7 @@ use crate::frame_transform::FrameKey;
 use crate::game_housekeeping::GameInlineState;
 use crate::human_actor::HUMANF_EVENT_HIT_FROM_PLAYER;
 use crate::original_program::{
-    program_is_event_id, RuntimeBackend, RuntimeEffect, RuntimeStage, RuntimeView,
+    program_is_event_id, RuntimeBackend, RuntimeEffect, RuntimeError, RuntimeStage, RuntimeView,
 };
 use crate::program_parameters::ScalarParameter;
 use crate::scene_ownership::SceneKey;
@@ -235,12 +235,26 @@ impl MissionLoadSession {
                         .set_owner(Some(actor))
                         .map_err(|error| format!("C_entity::GameInit actor = this: {error:?}"))?;
                     if program.fresh_init_admitted() {
-                        program.init_fresh_runtime(&mut effects).map_err(|error| {
-                            format!("C_entity::GameInit C_program::Init: {error:?}")
-                        })?;
+                        match program.init_fresh_runtime(&mut effects) {
+                            Ok(_) => {}
+                            Err(RuntimeError::Compile(_)) => {
+                                // Native `C_entity::GameInit` (`jp_ai_entity.cpp:863-864`) calls
+                                // void `C_program::Init()` and continues mission boot even when a
+                                // retail entity script contains a compile typo (e.g.
+                                // `EmptyInstruction` in `mise08-hotel` or `RejectedWordCount` in
+                                // `mise15-mesto`). Leave the runtime in `CompileInterrupted` so
+                                // gameplay tick isolates it and `entity_game_done_in_session`
+                                // discards it with zero leaks.
+                            }
+                            Err(error) => {
+                                return Err(format!(
+                                    "C_entity::GameInit C_program::Init: {error:?}"
+                                ));
+                            }
+                        }
                     }
                     let events = match program.runtime() {
-                        Some(runtime) => {
+                        Some(runtime) if runtime.stage == RuntimeStage::Ready => {
                             let (has_use_ab, param) =
                                 program_is_event_id(&runtime.instructions, EVENT_USE_AB);
                             let (has_hit, _) =
@@ -248,7 +262,7 @@ impl MissionLoadSession {
                             let use_ab = has_use_ab.then_some(param.unwrap_or(0) as u32);
                             (use_ab, has_hit)
                         }
-                        None => (None, false),
+                        Some(_) | None => (None, false),
                     };
                     Ok::<(Option<u32>, bool), String>(events)
                 })
@@ -414,7 +428,9 @@ impl MissionLoadSession {
                                 format!("C_entity::GameDone C_program::Done: {error:?}")
                             })?;
                         }
-                        let _ = program.discard_runtime_host();
+                        program.discard_runtime_host().map_err(|error| {
+                            format!("C_entity::GameDone discard_runtime_host: {error:?}")
+                        })?;
                     }
                     Ok::<(), String>(())
                 })
@@ -763,5 +779,81 @@ mod tests {
         assert_eq!(after.driver_sound_frames, before.driver_sound_frames);
         assert_eq!(after.audio_sounds, before.audio_sounds);
         assert_eq!(after.live_frames, before.live_frames);
+    }
+
+    #[test]
+    fn entity_game_init_tolerates_script_compile_error_and_tears_down_with_zero_leaks() {
+        for (tag, source) in [
+            ("empty-instr", b"event use_AB, 2014\n   \nend".as_slice()),
+            ("bad-word-count", b"enemy_lookto 1, 2, 3, 4\nend".as_slice()),
+        ] {
+            let fixture = TestFixture::new(tag);
+            let (mut session, scene) = open_test_session(&fixture);
+            let entity = session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .create_mission_actor_for_test(27);
+            let (_model, neck_key) = attach_entity_rig(&mut session, scene, entity);
+            {
+                let world = &mut session.loader.as_mut().unwrap().content.actors.world;
+                world.human_mut(entity).unwrap().human_type_mask = HUMAN_TYPE_MAFIA;
+                let mut prog_mem = TestProgramBackend::default();
+                world
+                    .with_program_dispatch_lease(entity, ActorProgramKind::Entity, |_, program| {
+                        program
+                            .set_source_code(Some(source), &mut prog_mem)
+                            .unwrap();
+                    })
+                    .unwrap();
+            }
+            let before = session.owned_counts().unwrap();
+
+            let report = session.entity_game_init_in_session(scene, entity).unwrap();
+            assert_eq!(report.actor, entity);
+            assert!(!report.human.is_player);
+            assert_eq!(report.faction, ENTITY_FACTION_MAFIOSO);
+            assert!(!report.using_object_added);
+            assert!(session.using_object.objects().is_empty());
+            {
+                let world = &session.loader.as_ref().unwrap().content.actors.world;
+                let human = world.human(entity).unwrap();
+                let ent = world.entity(entity).unwrap();
+                let runtime = ent
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .expect("failed compile leaves CompileInterrupted runtime for isolation");
+                assert_eq!(runtime.stage, RuntimeStage::CompileInterrupted);
+                assert_eq!(
+                    human.game_init_fields().human_flags.unwrap_or(0)
+                        & HUMANF_EVENT_HIT_FROM_PLAYER,
+                    0
+                );
+                assert!(human.inventory().can_have_big_weapon());
+                assert_eq!(ent.game_init_state().neck, Some(neck_key));
+                assert!(ent.game_init_state().fight_modes.has_corner_hide_info());
+                assert!(ent.talkman_enabled());
+            }
+
+            session.entity_game_done_in_session(entity).unwrap();
+            assert!(session.using_object.objects().is_empty());
+            {
+                let world = &session.loader.as_ref().unwrap().content.actors.world;
+                let ent = world.entity(entity).unwrap();
+                assert!(!ent.holds_game_init_state());
+                assert!(!ent.game_init_state().fight_modes.has_corner_hide_info());
+                assert!(ent.program().unwrap().runtime().is_none());
+                assert!(!world.program_disposal_pending());
+            }
+            let after = session.owned_counts().unwrap();
+            assert_eq!(after.poses, 0);
+            assert_eq!(after.pose_faults, 0);
+            assert_eq!(after.collision_dynamic_objects, 0);
+            assert_eq!(after.driver_sound_frames, before.driver_sound_frames);
+            assert_eq!(after.audio_sounds, before.audio_sounds);
+            assert_eq!(after.live_frames, before.live_frames);
+        }
     }
 }

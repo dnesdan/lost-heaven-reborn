@@ -322,7 +322,10 @@ pub struct GameplaySessionState {
     pub mise01: crate::mise01_mission::Mise01MissionState,
     pub autodrom_race: crate::campaign_missions::AutodromRaceState,
     pub mise02a_taxi: crate::campaign_missions::Mise02aTaxiState,
+    pub mise03_morello: crate::campaign_missions::Mise03MorelloState,
+    pub mise14_parnik: crate::campaign_missions::Mise14ParnikState,
     pub combat: crate::combat_gameplay::CombatState,
+    pub ballistics_fx: crate::ballistics_fx::BallisticsFxState,
     pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
     pub weather_particles: crate::weather_particles::WeatherParticleState,
@@ -371,7 +374,10 @@ impl Default for GameplaySessionState {
             mise01: crate::mise01_mission::Mise01MissionState::default(),
             autodrom_race: crate::campaign_missions::AutodromRaceState::default(),
             mise02a_taxi: crate::campaign_missions::Mise02aTaxiState::default(),
+            mise03_morello: crate::campaign_missions::Mise03MorelloState::default(),
+            mise14_parnik: crate::campaign_missions::Mise14ParnikState::default(),
             combat: crate::combat_gameplay::CombatState::default(),
+            ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
             freeride_economy: crate::freeride_gameplay::FreerideEconomyState::default(),
             combat_targets: Vec::new(),
             weather_particles: crate::weather_particles::WeatherParticleState::default(),
@@ -401,6 +407,16 @@ impl GameplaySessionState {
             start_yaw,
         );
         self.mise02a_taxi = crate::campaign_missions::Mise02aTaxiState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+        self.mise03_morello = crate::campaign_missions::Mise03MorelloState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+        self.mise14_parnik = crate::campaign_missions::Mise14ParnikState::for_mission(
             mission_name,
             start_pos,
             start_yaw,
@@ -806,6 +822,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.crosshair_hit_flash_ms = 0;
                 self.gameplay_tick.engine_smoke_alpha = 0.0;
                 self.gameplay_tick.player_moving = false;
+                self.gameplay_tick.ballistics_fx.clear();
                 if let Some(indicators) = self.indicators.as_mut() {
                     indicators
                         .player_set_lives(self.gameplay_tick.combat.player_health.max(0) as u32);
@@ -1143,6 +1160,7 @@ impl MissionLoadSession {
             speed_kmh,
             self.gameplay_tick.rain_effects_enabled,
         );
+        self.gameplay_tick.ballistics_fx.tick(dt_ms);
         if self.gameplay_tick.autodrom_race.active {
             self.gameplay_tick
                 .autodrom_race
@@ -1203,6 +1221,9 @@ impl MissionLoadSession {
         }
         if combat_out.shot_fired {
             self.gameplay_tick.weapons.consume_one_round();
+            self.gameplay_tick
+                .ballistics_fx
+                .spawn_gunshot(active_slot, combat_out.hit_target_id.is_some());
         }
         if let Some(target_id) = combat_out.hit_target_id {
             self.gameplay_tick.crosshair_hit_flash_ms = 220;
@@ -1217,6 +1238,7 @@ impl MissionLoadSession {
                 self.gameplay_tick.city_tick = city_state;
             }
         }
+        let mut punch_swung = false;
         let mut melee_swung = combat_out.melee_swung;
         if !in_car_now
             && self.gameplay_tick.weapons.holstered
@@ -1228,7 +1250,8 @@ impl MissionLoadSession {
                 aim_yaw,
                 &mut self.gameplay_tick.combat_targets,
             );
-            melee_swung |= punch_out.melee_swung;
+            punch_swung = punch_out.melee_swung;
+            melee_swung |= punch_swung;
             if let Some(target_id) = punch_out.hit_target_id {
                 self.gameplay_tick.crosshair_hit_flash_ms = 220;
                 if target_id >= 1_000 {
@@ -1242,6 +1265,17 @@ impl MissionLoadSession {
                     self.gameplay_tick.city_tick = city_state;
                 }
             }
+        }
+        let attack_triggered = combat_out.shot_fired || combat_out.melee_swung || punch_swung;
+        if self.gameplay_tick.mise03_morello.active {
+            self.gameplay_tick
+                .mise03_morello
+                .tick(dt_ms, player_pos, attack_triggered, in_car_now);
+        }
+        if self.gameplay_tick.mise14_parnik.active {
+            self.gameplay_tick
+                .mise14_parnik
+                .tick(dt_ms, player_pos, attack_triggered);
         }
         if melee_swung && !in_car_now {
             if let Some(pframe) = player_frame {
@@ -5675,5 +5709,343 @@ mod tests {
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()
         );
+    }
+
+    #[test]
+    fn milestone33_ballistics_fx_mise03_and_mise14_tick_zero_leaks() {
+        use crate::campaign_missions::{MorelloPhase, ParnikPhase};
+        use crate::combat_gameplay::CombatTarget;
+
+        // --- Part 1: Gunshot ballistics FX (casings, tracers, impact sparks, muzzle star, retry clear) ---
+        {
+            let fixture = TestFixture::new("m33-ballistics-fx");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, _player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            // Place target directly ahead so Colt 1911 shot lands and spawns 5 impact sparks.
+            session.gameplay_tick.combat_targets.push(CombatTarget {
+                id: 330,
+                pos_xz: [0.0, 10.0],
+                radius_m: 1.5,
+                health: 100,
+            });
+
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(1),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+
+            let fx = &session.gameplay_tick_state().ballistics_fx;
+            assert_eq!(fx.casings.len(), 1);
+            assert!(!fx.casings[0].is_shotgun_hull);
+            assert_eq!(fx.tracers.len(), 1);
+            assert!(!fx.tracers[0].is_pellet);
+            assert_eq!(fx.sparks.len(), 5);
+            assert_eq!(fx.muzzle_star_ms, 75);
+            assert!((fx.muzzle_star_scale - 1.0).abs() < 1e-6);
+
+            // Advance time so muzzle star and tracers expire, while casing remains briefly.
+            for _ in 0..4 {
+                session
+                    .tick_gameplay(50, &GameplayInputState::default())
+                    .unwrap();
+            }
+            assert_eq!(
+                session.gameplay_tick_state().ballistics_fx.muzzle_star_ms,
+                0
+            );
+            assert!(session
+                .gameplay_tick_state()
+                .ballistics_fx
+                .tracers
+                .is_empty());
+
+            // Clear targets and fire Pump Shotgun (slot 3): spawns red hull + 5 buckshot pellet tracers.
+            session.gameplay_tick.combat_targets.clear();
+            for _ in 0..4 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+            }
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(3),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+
+            let fx_shotgun = &session.gameplay_tick_state().ballistics_fx;
+            assert!(fx_shotgun.casings.iter().any(|c| c.is_shotgun_hull));
+            assert_eq!(fx_shotgun.tracers.len(), 5);
+            assert!(fx_shotgun.tracers.iter().all(|t| t.is_pellet));
+            assert_eq!(fx_shotgun.muzzle_star_ms, 75);
+            assert!((fx_shotgun.muzzle_star_scale - 1.6).abs() < 1e-6);
+
+            // Retry from game over must clear all active ballistics FX.
+            session.gameplay_tick.combat.game_over = true;
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        retry_game_over: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            let fx_cleared = &session.gameplay_tick_state().ballistics_fx;
+            assert!(fx_cleared.casings.is_empty());
+            assert!(fx_cleared.tracers.is_empty());
+            assert!(fx_cleared.sparks.is_empty());
+            assert_eq!(fx_cleared.muzzle_star_ms, 0);
+
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Part 2: mise03-morello ("Molotov Party") progression ---
+        {
+            let fixture = TestFixture::new("m33-mise03-morello");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            session.enable_mise01_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().mise03_morello.active);
+            assert!(!session.gameplay_tick_state().mise14_parnik.active);
+            assert!(!session.gameplay_tick_state().mise01.active);
+            assert_eq!(
+                session.gameplay_tick_state().mise03_morello.phase,
+                MorelloPhase::SmashCars
+            );
+
+            // Car 0: move within attack reach (6m away, outside 4.5m contact radius) and trigger unarmed punch.
+            let car0 = session.gameplay_tick_state().mise03_morello.car_xz[0];
+            session
+                .arena
+                .set_frame_position(player_frame, [car0[0], 0.0, car0[1] - 6.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise03_morello
+                    .cars_destroyed_count,
+                1
+            );
+
+            // Wait out melee cooldown, then smash car 1 with Baseball Bat (slot 4).
+            for _ in 0..8 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+            }
+            let car1 = session.gameplay_tick_state().mise03_morello.car_xz[1];
+            session
+                .arena
+                .set_frame_position(player_frame, [car1[0], 0.0, car1[1] - 6.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(4),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise03_morello
+                    .cars_destroyed_count,
+                2
+            );
+
+            // Wait out cooldown, then destroy car 2 with Colt 1911 shot (slot 1) -> EscapeToSalieri.
+            for _ in 0..8 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+            }
+            let car2 = session.gameplay_tick_state().mise03_morello.car_xz[2];
+            session
+                .arena
+                .set_frame_position(player_frame, [car2[0], 0.0, car2[1] - 6.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(1),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise03_morello
+                    .cars_destroyed_count,
+                3
+            );
+            assert_eq!(
+                session.gameplay_tick_state().mise03_morello.phase,
+                MorelloPhase::EscapeToSalieri
+            );
+
+            // Escape back to Salieri's bar -> MissionComplete.
+            let escape = session
+                .gameplay_tick_state()
+                .mise03_morello
+                .escape_target_xz()
+                .expect("escape waypoint active");
+            session
+                .arena
+                .set_frame_position(player_frame, [escape[0], 0.0, escape[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().mise03_morello.phase,
+                MorelloPhase::MissionComplete
+            );
+            assert!(session
+                .gameplay_tick_state()
+                .mise03_morello
+                .mission_banner()
+                .is_some());
+
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Part 3: mise14-parnik ("Všechno nejlepší — Parník") progression ---
+        {
+            let fixture = TestFixture::new("m33-mise14-parnik");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            session.enable_mise01_mission("mise14-parnik", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().mise14_parnik.active);
+            assert!(!session.gameplay_tick_state().mise03_morello.active);
+            assert!(!session.gameplay_tick_state().mise01.active);
+            assert_eq!(
+                session.gameplay_tick_state().mise14_parnik.phase,
+                ParnikPhase::FindCouncilman
+            );
+
+            // Approach the councilman on the upper deck stage -> EliminateCouncilman.
+            let councilman = session.gameplay_tick_state().mise14_parnik.councilman_xz;
+            session
+                .arena
+                .set_frame_position(player_frame, [councilman[0], 0.0, councilman[1] - 8.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().mise14_parnik.phase,
+                ParnikPhase::EliminateCouncilman
+            );
+
+            // Fire Colt 1911 at the councilman -> spawns ballistics FX & transitions to EscapeToBoat.
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(1),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(session.gameplay_tick_state().ballistics_fx.casings.len(), 1);
+            assert_eq!(
+                session.gameplay_tick_state().mise14_parnik.phase,
+                ParnikPhase::EscapeToBoat
+            );
+
+            // Reach Paulie's stern escape boat -> MissionComplete.
+            let boat = session
+                .gameplay_tick_state()
+                .mise14_parnik
+                .active_waypoint_xz()
+                .expect("boat waypoint active");
+            session
+                .arena
+                .set_frame_position(player_frame, [boat[0], 0.0, boat[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().mise14_parnik.phase,
+                ParnikPhase::MissionComplete
+            );
+            assert!(session
+                .gameplay_tick_state()
+                .mise14_parnik
+                .mission_banner()
+                .is_some());
+
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
     }
 }

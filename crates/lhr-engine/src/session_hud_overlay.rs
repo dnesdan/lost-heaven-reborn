@@ -309,6 +309,8 @@ pub struct LiveHudTelemetry {
     pub crosshair_hit_flash: f32,
     /// Dark hood engine damage smoke alpha (`0.0..=1.0`, rendered when `car_health < 45%`).
     pub engine_smoke_alpha: f32,
+    /// Live screen-space gunfire ballistics FX state (muzzle star, tracers, casings, sparks).
+    pub ballistics_fx: crate::ballistics_fx::BallisticsFxState,
 }
 
 impl Default for LiveHudTelemetry {
@@ -359,6 +361,7 @@ impl Default for LiveHudTelemetry {
             crosshair_spread: 0.0,
             crosshair_hit_flash: 0.0,
             engine_smoke_alpha: 0.0,
+            ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
         }
     }
 }
@@ -662,6 +665,70 @@ pub fn telemetry_from_session_with_text(
                 });
             }
         }
+    } else if tick_state.mise03_morello.active {
+        let morello = &tick_state.mise03_morello;
+        if let Some(obj) = morello.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (morello.phase
+            != crate::campaign_missions::MorelloPhase::MissionComplete)
+            .then_some(morello.distance_to_target_m);
+        if subtitle_text.is_none() {
+            subtitle_text = morello.subtitle_text().map(str::to_string);
+        }
+        if mission_banner.is_none() {
+            mission_banner = morello.mission_banner().map(str::to_string);
+        }
+        if status_toast.is_none() {
+            status_toast = morello.active_toast().map(str::to_string);
+        }
+        for target in morello.remaining_car_targets() {
+            if target[0].is_finite() && target[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: target,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+        if let Some(escape) = morello.escape_target_xz() {
+            if escape[0].is_finite() && escape[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: escape,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+        if morello.guard_xz[0].is_finite() && morello.guard_xz[1].is_finite() {
+            traffic_blips.push(RadarBlip {
+                world_xz: morello.guard_xz,
+                kind: RadarBlipKind::Pursuer,
+            });
+        }
+    } else if tick_state.mise14_parnik.active {
+        let parnik = &tick_state.mise14_parnik;
+        if let Some(obj) = parnik.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (parnik.phase
+            != crate::campaign_missions::ParnikPhase::MissionComplete)
+            .then_some(parnik.distance_to_target_m);
+        if subtitle_text.is_none() {
+            subtitle_text = parnik.subtitle_text().map(str::to_string);
+        }
+        if mission_banner.is_none() {
+            mission_banner = parnik.mission_banner().map(str::to_string);
+        }
+        if status_toast.is_none() {
+            status_toast = parnik.active_toast().map(str::to_string);
+        }
+        if let Some(wp) = parnik.active_waypoint_xz() {
+            if wp[0].is_finite() && wp[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: wp,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
     }
 
     LiveHudTelemetry {
@@ -715,6 +782,7 @@ pub fn telemetry_from_session_with_text(
         crosshair_spread: 0.0,
         crosshair_hit_flash: 0.0,
         engine_smoke_alpha: 0.0,
+        ballistics_fx: tick_state.ballistics_fx.clone(),
     }
 }
 
@@ -1620,6 +1688,7 @@ pub fn composite_hud_rgba8_with_assets(
     draw_exhaust_smoke(&mut canvas, telemetry);
     draw_engine_damage_smoke(&mut canvas, telemetry);
     draw_muzzle_flash(&mut canvas, telemetry);
+    draw_ballistics_fx(&mut canvas, &layout, telemetry);
     draw_damage_flash(&mut canvas, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
     draw_cash_badge(&mut canvas, &layout, telemetry, assets);
@@ -5342,6 +5411,258 @@ fn draw_muzzle_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     }
 }
 
+/// Screen-space gunfire ballistics FX: 8-point star muzzle flash, bullet and
+/// buckshot tracers, tumbling ejected brass casings / crimson shotgun hulls,
+/// and glowing impact sparks.
+fn draw_ballistics_fx(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    if canvas.width <= 0
+        || canvas.height <= 0
+        || telemetry.full_map_open
+        || telemetry.cutscene_letterbox
+        || telemetry.in_car
+        || telemetry.pause_menu.is_some()
+        || telemetry.options_menu.is_some()
+    {
+        return;
+    }
+
+    let fx = &telemetry.ballistics_fx;
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = if layout.scale.is_finite() {
+        layout.scale.clamp(0.14, 1.0)
+    } else {
+        1.0
+    };
+
+    // 1. Bullet & buckshot tracers (warm white-gold AA streaks).
+    for tracer in &fx.tracers {
+        if !tracer.start_x.is_finite()
+            || !tracer.start_y.is_finite()
+            || !tracer.end_x.is_finite()
+            || !tracer.end_y.is_finite()
+        {
+            continue;
+        }
+        if !(-2.0..=3.0).contains(&tracer.start_x)
+            || !(-2.0..=3.0).contains(&tracer.start_y)
+            || !(-2.0..=3.0).contains(&tracer.end_x)
+            || !(-2.0..=3.0).contains(&tracer.end_y)
+        {
+            continue;
+        }
+        let alpha = sanitize_unit(tracer.alpha());
+        if alpha <= 0.01 {
+            continue;
+        }
+        let p0 = [tracer.start_x * w, tracer.start_y * h];
+        let p1 = [tracer.end_x * w, tracer.end_y * h];
+        let core_a = (240.0 * alpha).round().clamp(1.0, 255.0) as u8;
+        let glow_a = (105.0 * alpha).round().clamp(1.0, 220.0) as u8;
+        let (r0, r1) = if tracer.is_pellet {
+            ((1.15 * sc).max(0.45), (0.55 * sc).max(0.30))
+        } else {
+            ((1.55 * sc).max(0.55), (0.75 * sc).max(0.35))
+        };
+        canvas.draw_tapered_segment_aa(p0, p1, r0 * 1.9, r1 * 1.7, [255, 198, 92, glow_a], None);
+        canvas.draw_tapered_segment_aa(p0, p1, r0, r1, [255, 242, 185, core_a], None);
+    }
+
+    // 2. 8-point Star Muzzle Flash (4 primary cardinal + 4 secondary diagonal rays).
+    let star_alpha = sanitize_unit(fx.muzzle_star_alpha());
+    if star_alpha > 0.01 {
+        let cx = 0.54 * w;
+        let cy = 0.55 * h;
+        let raw_scale = if fx.muzzle_star_scale.is_finite() {
+            fx.muzzle_star_scale
+        } else {
+            1.0
+        };
+        let radius = raw_scale.clamp(0.5, 2.5) * sc * 18.0;
+        let halo_a = (112.0 * star_alpha).round().clamp(1.0, 255.0) as u8;
+        let outer_a = (225.0 * star_alpha).round().clamp(1.0, 255.0) as u8;
+        let core_a = (252.0 * star_alpha).round().clamp(1.0, 255.0) as u8;
+
+        canvas.fill_circle_aa(cx, cy, (radius * 0.55).max(0.8), [255, 152, 36, halo_a]);
+
+        // 4 primary cardinal rays (0, 90, 180, 270 deg).
+        let primary_base_r = (radius * 0.19).max(0.6);
+        let primary_tip_r = (0.45 * sc).max(0.25);
+        for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let tip = [cx + dx * radius, cy + dy * radius];
+            let inner_tip = [cx + dx * (radius * 0.84), cy + dy * (radius * 0.84)];
+            canvas.draw_tapered_segment_aa(
+                [cx, cy],
+                tip,
+                primary_base_r * 1.25,
+                primary_tip_r,
+                [255, 174, 48, outer_a],
+                None,
+            );
+            canvas.draw_tapered_segment_aa(
+                [cx, cy],
+                inner_tip,
+                primary_base_r * 0.72,
+                primary_tip_r * 0.7,
+                [255, 248, 214, core_a],
+                None,
+            );
+        }
+
+        // 4 secondary diagonal rays (45, 135, 225, 315 deg).
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let diag_len = radius * 0.72;
+        let diag_base_r = (radius * 0.14).max(0.5);
+        let diag_tip_r = (0.38 * sc).max(0.20);
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let dx = sx * inv_sqrt2;
+            let dy = sy * inv_sqrt2;
+            let tip = [cx + dx * diag_len, cy + dy * diag_len];
+            let inner_tip = [cx + dx * (diag_len * 0.82), cy + dy * (diag_len * 0.82)];
+            canvas.draw_tapered_segment_aa(
+                [cx, cy],
+                tip,
+                diag_base_r * 1.2,
+                diag_tip_r,
+                [255, 166, 44, outer_a],
+                None,
+            );
+            canvas.draw_tapered_segment_aa(
+                [cx, cy],
+                inner_tip,
+                diag_base_r * 0.68,
+                diag_tip_r * 0.65,
+                [255, 244, 198, core_a],
+                None,
+            );
+        }
+
+        canvas.fill_circle_aa(cx, cy, (radius * 0.25).max(0.6), [255, 253, 236, core_a]);
+    }
+
+    // 3. Ejected brass shell casings & crimson 12-gauge shotgun hulls.
+    for casing in &fx.casings {
+        if !casing.x_norm.is_finite()
+            || !casing.y_norm.is_finite()
+            || !casing.vx_norm.is_finite()
+            || !casing.vy_norm.is_finite()
+        {
+            continue;
+        }
+        if !(-0.5..=1.5).contains(&casing.x_norm) || !(-0.5..=1.5).contains(&casing.y_norm) {
+            continue;
+        }
+        let alpha = sanitize_unit(casing.alpha());
+        if alpha <= 0.01 {
+            continue;
+        }
+        let cx = casing.x_norm * w;
+        let cy = casing.y_norm * h;
+        let spin_rate = if casing.is_shotgun_hull {
+            0.013_f32
+        } else {
+            0.022_f32
+        };
+        let vel_angle = casing.vy_norm.atan2(casing.vx_norm);
+        let angle = if vel_angle.is_finite() {
+            (casing.age_ms as f32) * spin_rate + vel_angle
+        } else {
+            (casing.age_ms as f32) * spin_rate
+        };
+        let (sin_a, cos_a) = angle.sin_cos();
+        let body_a = (245.0 * alpha).round().clamp(1.0, 255.0) as u8;
+        let outline_a = (195.0 * alpha).round().clamp(1.0, 220.0) as u8;
+        let glint_a = (165.0 * alpha).round().clamp(1.0, 230.0) as u8;
+
+        if casing.is_shotgun_hull {
+            let half_len = (4.6 * sc).max(1.2);
+            let rad = (2.1 * sc).max(0.65);
+            let p_back = [cx - cos_a * half_len, cy - sin_a * half_len];
+            let p_front = [cx + cos_a * half_len, cy + sin_a * half_len];
+            let p_mid = [
+                cx - cos_a * (half_len * 0.28),
+                cy - sin_a * (half_len * 0.28),
+            ];
+            canvas.draw_tapered_segment_aa(
+                p_back,
+                p_front,
+                rad + 0.65,
+                rad + 0.65,
+                [22, 14, 10, outline_a],
+                None,
+            );
+            // Crimson plastic hull body.
+            canvas.draw_tapered_segment_aa(p_mid, p_front, rad, rad, [198, 44, 34, body_a], None);
+            // Gleaming brass head/base.
+            canvas.draw_tapered_segment_aa(p_back, p_mid, rad, rad, [236, 198, 88, body_a], None);
+            canvas.draw_tapered_segment_aa(
+                p_back,
+                p_mid,
+                rad * 0.42,
+                rad * 0.42,
+                [255, 236, 160, glint_a],
+                None,
+            );
+        } else {
+            let half_len = (3.4 * sc).max(1.0);
+            let rad = (1.55 * sc).max(0.55);
+            let p0 = [cx - cos_a * half_len, cy - sin_a * half_len];
+            let p1 = [cx + cos_a * half_len, cy + sin_a * half_len];
+            canvas.draw_tapered_segment_aa(
+                p0,
+                p1,
+                rad + 0.6,
+                rad + 0.6,
+                [24, 18, 10, outline_a],
+                None,
+            );
+            canvas.draw_tapered_segment_aa(p0, p1, rad, rad, [236, 198, 88, body_a], None);
+            canvas.draw_tapered_segment_aa(
+                p0,
+                p1,
+                rad * 0.45,
+                rad * 0.45,
+                [255, 236, 160, glint_a],
+                None,
+            );
+        }
+    }
+
+    // 4. Glowing orange-gold impact sparks.
+    for spark in &fx.sparks {
+        if !spark.x_norm.is_finite()
+            || !spark.y_norm.is_finite()
+            || !spark.vx_norm.is_finite()
+            || !spark.vy_norm.is_finite()
+        {
+            continue;
+        }
+        if !(-0.5..=1.5).contains(&spark.x_norm) || !(-0.5..=1.5).contains(&spark.y_norm) {
+            continue;
+        }
+        let alpha = sanitize_unit(spark.alpha());
+        if alpha <= 0.01 {
+            continue;
+        }
+        let cx = spark.x_norm * w;
+        let cy = spark.y_norm * h;
+        let max_tail = (14.0 * sc).max(2.0);
+        let tail_dx = (-spark.vx_norm * 0.022 * w).clamp(-max_tail, max_tail);
+        let tail_dy = (-spark.vy_norm * 0.022 * h).clamp(-max_tail, max_tail);
+        let streak_a = (220.0 * alpha).round().clamp(1.0, 255.0) as u8;
+        let core_a = (250.0 * alpha).round().clamp(1.0, 255.0) as u8;
+        canvas.draw_tapered_segment_aa(
+            [cx, cy],
+            [cx + tail_dx, cy + tail_dy],
+            (1.4 * sc).max(0.5),
+            (0.4 * sc).max(0.25),
+            [255, 168, 42, streak_a],
+            None,
+        );
+        canvas.fill_circle_aa(cx, cy, (1.8 * sc).max(0.6), [255, 232, 138, core_a]);
+    }
+}
+
 /// Subtle crimson border vignette around the screen edges on player damage.
 fn draw_damage_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     let alpha_in = sanitize_finite(telemetry.damage_flash_alpha);
@@ -7406,6 +7727,7 @@ mod tests {
             crosshair_spread: 0.0,
             crosshair_hit_flash: 0.0,
             engine_smoke_alpha: 0.0,
+            ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
         }
     }
 
@@ -9628,5 +9950,319 @@ mod tests {
             let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8(&mut buf, vw, vh, &in_car_smoking);
         }
+    }
+
+    #[test]
+    fn milestone33_ballistics_fx_renders_muzzle_star_tracers_casings_and_sparks() {
+        let (w, h) = (1280u32, 720u32);
+        let baseline_tel = sample_telemetry(false);
+        let mut baseline_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut baseline_rgba, w, h, &baseline_tel);
+
+        // 1. Colt 1911 shot: 8-point muzzle star + single tracer + ejected brass casing.
+        let mut colt_tel = sample_telemetry(false);
+        colt_tel.ballistics_fx.spawn_gunshot(0, false);
+        assert_eq!(colt_tel.ballistics_fx.tracers.len(), 1);
+        assert_eq!(colt_tel.ballistics_fx.casings.len(), 1);
+        assert!(!colt_tel.ballistics_fx.casings[0].is_shotgun_hull);
+
+        let mut colt_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut colt_rgba, w, h, &colt_tel);
+
+        let star_cx = (0.54 * w as f32).round() as u32;
+        let star_cy = (0.55 * h as f32).round() as u32;
+        let star_center_idx = ((star_cy as usize) * (w as usize) + (star_cx as usize)) * 4;
+        assert!(
+            colt_rgba[star_center_idx] >= 240
+                && colt_rgba[star_center_idx + 1] >= 230
+                && colt_rgba[star_center_idx + 3] >= 200,
+            "expected bright white-gold muzzle star core at ({star_cx}, {star_cy}), got {:?}",
+            &colt_rgba[star_center_idx..star_center_idx + 4]
+        );
+        // Check cardinal arm (+12 px right) and diagonal arm (+7, +7) of 8-point star.
+        let cardinal_idx = ((star_cy as usize) * (w as usize) + (star_cx as usize + 12)) * 4;
+        let diag_idx = (((star_cy + 7) as usize) * (w as usize) + (star_cx as usize + 7)) * 4;
+        assert!(
+            colt_rgba[cardinal_idx + 3] > 60 && colt_rgba[cardinal_idx] >= 220,
+            "expected bright cardinal ray on 8-point muzzle star, got {:?}",
+            &colt_rgba[cardinal_idx..cardinal_idx + 4]
+        );
+        assert!(
+            colt_rgba[diag_idx + 3] > 40 && colt_rgba[diag_idx] >= 200,
+            "expected bright diagonal ray on 8-point muzzle star, got {:?}",
+            &colt_rgba[diag_idx..diag_idx + 4]
+        );
+
+        // Verify Colt tracer draws warm white-gold pixels near midpoint between muzzle and crosshair.
+        let t0 = colt_tel.ballistics_fx.tracers[0];
+        let mid_x = (((t0.start_x + t0.end_x) * 0.5) * w as f32).round() as u32;
+        let mid_y = (((t0.start_y + t0.end_y) * 0.5) * h as f32).round() as u32;
+        let colt_tracer_px = count_nonzero_alpha(
+            &colt_rgba,
+            w,
+            mid_x.saturating_sub(3),
+            mid_y.saturating_sub(3),
+            (mid_x + 4).min(w),
+            (mid_y + 4).min(h),
+        );
+        assert!(
+            colt_tracer_px > 0,
+            "expected warm white-gold Colt tracer pixels near ({mid_x}, {mid_y})"
+        );
+
+        // Advance past muzzle star + tracer lifetime (120 ms) to inspect the arcing brass casing alone.
+        let mut colt_casing_tel = colt_tel.clone();
+        colt_casing_tel.ballistics_fx.tick(120);
+        assert_eq!(colt_casing_tel.ballistics_fx.muzzle_star_alpha(), 0.0);
+        assert!(colt_casing_tel.ballistics_fx.tracers.is_empty());
+        assert_eq!(colt_casing_tel.ballistics_fx.casings.len(), 1);
+        let mut colt_casing_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut colt_casing_rgba, w, h, &colt_casing_tel);
+
+        let casing = colt_casing_tel.ballistics_fx.casings[0];
+        let cas_x = (casing.x_norm * w as f32).round() as u32;
+        let cas_y = (casing.y_norm * h as f32).round() as u32;
+        let mut brass_px = 0usize;
+        for y in cas_y.saturating_sub(8)..(cas_y + 9).min(h) {
+            for x in cas_x.saturating_sub(8)..(cas_x + 9).min(w) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if colt_casing_rgba[idx + 3] > 150
+                    && colt_casing_rgba[idx] >= 200
+                    && colt_casing_rgba[idx + 1] >= 165
+                    && colt_casing_rgba[idx + 2] <= 140
+                {
+                    brass_px += 1;
+                }
+            }
+        }
+        assert!(
+            brass_px >= 6,
+            "expected gleaming brass Colt casing pixels around ({cas_x}, {cas_y}), got {brass_px}"
+        );
+
+        // 2. Pump Shotgun shot: larger muzzle star, 5 simultaneous buckshot tracers, and crimson hull.
+        let mut sg_tel = sample_telemetry(false);
+        sg_tel.ballistics_fx.spawn_gunshot(2, false);
+        assert_eq!(sg_tel.ballistics_fx.tracers.len(), 5);
+        assert_eq!(sg_tel.ballistics_fx.casings.len(), 1);
+        assert!(sg_tel.ballistics_fx.casings[0].is_shotgun_hull);
+
+        let mut sg_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut sg_rgba, w, h, &sg_tel);
+
+        // Shotgun muzzle star (scale 1.6) covers more area than Colt muzzle star (scale 1.0).
+        let colt_star_px = count_nonzero_alpha(
+            &colt_rgba,
+            w,
+            star_cx.saturating_sub(35),
+            star_cy.saturating_sub(35),
+            (star_cx + 36).min(w),
+            (star_cy + 36).min(h),
+        );
+        let sg_star_px = count_nonzero_alpha(
+            &sg_rgba,
+            w,
+            star_cx.saturating_sub(35),
+            star_cy.saturating_sub(35),
+            (star_cx + 36).min(w),
+            (star_cy + 36).min(h),
+        );
+        assert!(
+            sg_star_px > colt_star_px,
+            "expected larger Pump Shotgun muzzle star ({sg_star_px}) > Colt ({colt_star_px})"
+        );
+
+        // Every single one of the 5 buckshot pellet tracers must draw lit pixels at its endpoint.
+        for (i, pellet) in sg_tel.ballistics_fx.tracers.iter().enumerate() {
+            let ex = (pellet.end_x * w as f32).round() as u32;
+            let ey = (pellet.end_y * h as f32).round() as u32;
+            let lit = count_nonzero_alpha(
+                &sg_rgba,
+                w,
+                ex.saturating_sub(2),
+                ey.saturating_sub(2),
+                (ex + 3).min(w),
+                (ey + 3).min(h),
+            );
+            assert!(
+                lit > 0,
+                "expected buckshot pellet tracer #{i} pixels at endpoint ({ex}, {ey})"
+            );
+        }
+
+        // Advance past muzzle star + pellet tracers (140 ms) to inspect crimson shotgun hull + brass base.
+        let mut sg_hull_tel = sg_tel.clone();
+        sg_hull_tel.ballistics_fx.tick(140);
+        assert_eq!(sg_hull_tel.ballistics_fx.muzzle_star_alpha(), 0.0);
+        assert!(sg_hull_tel.ballistics_fx.tracers.is_empty());
+        assert_eq!(sg_hull_tel.ballistics_fx.casings.len(), 1);
+        let mut sg_hull_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut sg_hull_rgba, w, h, &sg_hull_tel);
+
+        let hull = sg_hull_tel.ballistics_fx.casings[0];
+        let hx = (hull.x_norm * w as f32).round() as u32;
+        let hy = (hull.y_norm * h as f32).round() as u32;
+        let mut crimson_px = 0usize;
+        let mut hull_brass_px = 0usize;
+        for y in hy.saturating_sub(10)..(hy + 11).min(h) {
+            for x in hx.saturating_sub(10)..(hx + 11).min(w) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if sg_hull_rgba[idx + 3] > 140 {
+                    if sg_hull_rgba[idx] >= 150
+                        && sg_hull_rgba[idx + 1] <= 80
+                        && sg_hull_rgba[idx + 2] <= 75
+                    {
+                        crimson_px += 1;
+                    } else if sg_hull_rgba[idx] >= 190
+                        && sg_hull_rgba[idx + 1] >= 155
+                        && sg_hull_rgba[idx + 2] <= 140
+                    {
+                        hull_brass_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            crimson_px >= 6,
+            "expected crimson red shotgun hull pixels around ({hx}, {hy}), got {crimson_px}"
+        );
+        assert!(
+            hull_brass_px >= 3,
+            "expected brass base pixels on shotgun hull around ({hx}, {hy}), got {hull_brass_px}"
+        );
+
+        // 3. Impact sparks burst outward and render glowing orange-gold dots/streaks.
+        let mut spark_tel = sample_telemetry(false);
+        spark_tel.ballistics_fx.spawn_gunshot(0, true);
+        spark_tel.ballistics_fx.tick(120);
+        assert_eq!(spark_tel.ballistics_fx.muzzle_star_alpha(), 0.0);
+        assert!(spark_tel.ballistics_fx.tracers.is_empty());
+        assert_eq!(spark_tel.ballistics_fx.sparks.len(), 5);
+
+        let mut spark_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut spark_rgba, w, h, &spark_tel);
+
+        for (i, spark) in spark_tel.ballistics_fx.sparks.iter().enumerate() {
+            let sx = (spark.x_norm * w as f32).round() as u32;
+            let sy = (spark.y_norm * h as f32).round() as u32;
+            let mut glow_px = 0usize;
+            for y in sy.saturating_sub(4)..(sy + 5).min(h) {
+                for x in sx.saturating_sub(4)..(sx + 5).min(w) {
+                    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    if spark_rgba[idx + 3] > 50
+                        && spark_rgba[idx] >= 200
+                        && spark_rgba[idx + 1] >= 120
+                    {
+                        glow_px += 1;
+                    }
+                }
+            }
+            assert!(
+                glow_px > 0,
+                "expected glowing orange-gold impact spark #{i} at ({sx}, {sy})"
+            );
+        }
+
+        // 4. Suppressed in car, full map, cutscene, pause menu, and options menu.
+        let mut in_car_tel = sample_telemetry(true);
+        let mut in_car_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut in_car_base, w, h, &in_car_tel);
+        in_car_tel.ballistics_fx.spawn_gunshot(2, true);
+        let mut in_car_fx = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut in_car_fx, w, h, &in_car_tel);
+        assert_eq!(
+            in_car_base, in_car_fx,
+            "ballistics FX must be suppressed while in_car"
+        );
+
+        let mut map_base_tel = sample_telemetry(false);
+        map_base_tel.full_map_open = true;
+        let mut map_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut map_base, w, h, &map_base_tel);
+        let mut map_fx_tel = map_base_tel.clone();
+        map_fx_tel.ballistics_fx.spawn_gunshot(2, true);
+        let mut map_fx = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut map_fx, w, h, &map_fx_tel);
+        assert_eq!(
+            map_base, map_fx,
+            "ballistics FX must be suppressed when full_map_open"
+        );
+
+        let mut pause_base_tel = sample_telemetry(false);
+        pause_base_tel.pause_menu = Some(PauseMenuOverlay::czech_default(0));
+        let mut pause_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut pause_base, w, h, &pause_base_tel);
+        let mut pause_fx_tel = pause_base_tel.clone();
+        pause_fx_tel.ballistics_fx.spawn_gunshot(2, true);
+        let mut pause_fx = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut pause_fx, w, h, &pause_fx_tel);
+        assert_eq!(
+            pause_base, pause_fx,
+            "ballistics FX must be suppressed when pause_menu is open"
+        );
+
+        let mut opt_base_tel = sample_telemetry(false);
+        opt_base_tel.options_menu = Some(PauseMenuOverlay::czech_default(0));
+        let mut opt_base = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut opt_base, w, h, &opt_base_tel);
+        let mut opt_fx_tel = opt_base_tel.clone();
+        opt_fx_tel.ballistics_fx.spawn_gunshot(2, true);
+        let mut opt_fx = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut opt_fx, w, h, &opt_fx_tel);
+        assert_eq!(
+            opt_base, opt_fx,
+            "ballistics FX must be suppressed when options_menu is open"
+        );
+
+        // 5. Non-finite particle values and tiny/HD viewports never panic.
+        let mut nan_tel = sample_telemetry(false);
+        nan_tel.ballistics_fx.muzzle_star_ms = 50;
+        nan_tel.ballistics_fx.muzzle_star_scale = f32::NAN;
+        nan_tel
+            .ballistics_fx
+            .casings
+            .push(crate::ballistics_fx::ShellCasing {
+                x_norm: f32::NAN,
+                y_norm: 0.5,
+                vx_norm: f32::INFINITY,
+                vy_norm: 0.0,
+                age_ms: 0,
+                life_ms: 500,
+                is_shotgun_hull: true,
+            });
+        nan_tel
+            .ballistics_fx
+            .tracers
+            .push(crate::ballistics_fx::BulletTracer {
+                start_x: 0.54,
+                start_y: f32::NEG_INFINITY,
+                end_x: 0.50,
+                end_y: 0.50,
+                age_ms: 0,
+                life_ms: 80,
+                is_pellet: false,
+            });
+        nan_tel
+            .ballistics_fx
+            .sparks
+            .push(crate::ballistics_fx::ImpactSpark {
+                x_norm: 0.50,
+                y_norm: f32::NAN,
+                vx_norm: 0.2,
+                vy_norm: -0.2,
+                age_ms: 0,
+                life_ms: 200,
+            });
+
+        let mut active_all = sg_tel.clone();
+        active_all.ballistics_fx.spawn_gunshot(0, true);
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &active_all);
+            composite_hud_rgba8(&mut buf, vw, vh, &nan_tel);
+        }
+
+        // Empty baseline remains unaffected by default BallisticsFxState.
+        assert_ne!(baseline_rgba, colt_rgba);
     }
 }

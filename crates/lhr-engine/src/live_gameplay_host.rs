@@ -518,6 +518,8 @@ pub enum ScriptedAction {
     AutodromRace,
     TaxiShift,
     WeaponShowcase,
+    MorelloParty,
+    ParnikMission,
 }
 
 impl ScriptedAction {
@@ -542,8 +544,10 @@ impl ScriptedAction {
             "autodrom-race" | "autodrom_race" | "autodrom" | "fairplay" => Ok(Self::AutodromRace),
             "taxi-shift" | "taxi_shift" | "mise02a-taxi" => Ok(Self::TaxiShift),
             "weapon-showcase" | "weapon_showcase" | "weapons" => Ok(Self::WeaponShowcase),
+            "morello-party" | "morello_party" | "mise03-morello" => Ok(Self::MorelloParty),
+            "parnik-mission" | "parnik_mission" | "mise14-parnik" => Ok(Self::ParnikMission),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift or weapon-showcase"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party or parnik-mission"
             )),
         }
     }
@@ -780,6 +784,27 @@ impl ScriptedAction {
                 GameplayInputState {
                     select_weapon_slot,
                     fire_weapon,
+                    ..GameplayInputState::default()
+                }
+            }
+            Self::MorelloParty => {
+                // Draw Baseball Bat (4) on tick 0, sprint toward Morello's cars,
+                // and swing periodically every 30 ticks to exercise `mise03-morello`.
+                GameplayInputState {
+                    select_weapon_slot: (tick_index == 0).then_some(4),
+                    forward: 1.0,
+                    sprint_or_handbrake: true,
+                    fire_weapon: tick_index > 0 && tick_index.is_multiple_of(30),
+                    ..GameplayInputState::default()
+                }
+            }
+            Self::ParnikMission => {
+                // Draw Colt 1911 (1) on tick 0, walk forward along the steamboat
+                // deck, and fire on tick 70 to exercise `mise14-parnik`.
+                GameplayInputState {
+                    select_weapon_slot: (tick_index == 0).then_some(1),
+                    forward: 1.0,
+                    fire_weapon: tick_index == 70,
                     ..GameplayInputState::default()
                 }
             }
@@ -2314,6 +2339,20 @@ fn execute_scripted_capture(
             lhr_engine::campaign_missions::TAXI_SHIFT_TOTAL_CUSTOMERS,
             tick_state.mise02a_taxi.earnings_usd,
             tick_state.mise02a_taxi.phase,
+        );
+    }
+    if tick_state.mise03_morello.active {
+        println!(
+            "MISE03 Morello summary: cars_destroyed={}/{} phase={:?}",
+            tick_state.mise03_morello.cars_destroyed_count,
+            lhr_engine::campaign_missions::MORELLO_TOTAL_CARS,
+            tick_state.mise03_morello.phase,
+        );
+    }
+    if tick_state.mise14_parnik.active {
+        println!(
+            "MISE14 Parnik summary: phase={:?} distance_to_target_m={:.1}",
+            tick_state.mise14_parnik.phase, tick_state.mise14_parnik.distance_to_target_m,
         );
     }
     Ok(ScriptedCaptureReport {
@@ -5874,5 +5913,83 @@ mod tests {
             ScriptedAction::WeaponShowcase.input_for_tick(175, false),
             GameplayInputState::default()
         );
+    }
+
+    #[test]
+    fn morello_party_script_parses_and_matches_m33_keyframes() {
+        for alias in [
+            "morello-party",
+            "morello_party",
+            "mise03-morello",
+            "Morello-Party",
+            " MISE03-MORELLO ",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::MorelloParty,
+                "failed to parse morello party alias '{alias}'"
+            );
+        }
+
+        for t in 0..=120 {
+            let inp = ScriptedAction::MorelloParty.input_for_tick(t, false);
+            assert_eq!(
+                inp.select_weapon_slot,
+                (t == 0).then_some(4),
+                "unexpected weapon slot at tick {t}"
+            );
+            assert_eq!(inp.forward, 1.0, "expected forward sprint at tick {t}");
+            assert!(
+                inp.sprint_or_handbrake,
+                "expected sprint_or_handbrake at tick {t}"
+            );
+            assert_eq!(
+                inp.fire_weapon,
+                t > 0 && t.is_multiple_of(30),
+                "unexpected swing at tick {t}"
+            );
+            assert_eq!(inp.backward, 0.0);
+            assert_eq!(inp.left, 0.0);
+            assert_eq!(inp.right, 0.0);
+            assert!(!inp.reload_weapon);
+            assert!(!inp.toggle_holster);
+        }
+    }
+
+    #[test]
+    fn parnik_mission_script_parses_and_matches_m33_keyframes() {
+        for alias in [
+            "parnik-mission",
+            "parnik_mission",
+            "mise14-parnik",
+            "Parnik-Mission",
+            " MISE14-PARNIK ",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::ParnikMission,
+                "failed to parse parnik mission alias '{alias}'"
+            );
+        }
+
+        for t in 0..=100 {
+            let inp = ScriptedAction::ParnikMission.input_for_tick(t, false);
+            assert_eq!(
+                inp.select_weapon_slot,
+                (t == 0).then_some(1),
+                "unexpected weapon slot at tick {t}"
+            );
+            assert_eq!(inp.forward, 1.0, "expected forward walk at tick {t}");
+            assert!(
+                !inp.sprint_or_handbrake,
+                "expected steady deck walk at tick {t}"
+            );
+            assert_eq!(inp.fire_weapon, t == 70, "unexpected shot at tick {t}");
+            assert_eq!(inp.backward, 0.0);
+            assert_eq!(inp.left, 0.0);
+            assert_eq!(inp.right, 0.0);
+            assert!(!inp.reload_weapon);
+            assert!(!inp.toggle_holster);
+        }
     }
 }

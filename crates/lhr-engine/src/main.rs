@@ -2746,6 +2746,7 @@ pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("mise06-autodrom", "Mise 06 — Fairplay (Autodrom)"),
     ("mise06-mesto", "Mise 06 — Fairplay (Závod — Město)"),
     ("mise06-oslava", "Mise 06 — Oslava"),
+    ("mise08-hotel", "Mise 08 — Kněz (Hotel Corleone)"),
     ("mise08-kostel", "Mise 08 — Kněz (Kostel)"),
     ("mise08-mesto", "Mise 08 — Kněz (Město)"),
     ("mise09-krajina", "Mise 09 — Výlet do přírody (Venkov)"),
@@ -2754,6 +2755,7 @@ pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("mise13-mesto", "Mise 13 — Bon Appétit (Město)"),
     ("mise14-mesto", "Mise 14 — Všechno nejlepší (Město)"),
     ("mise14-parnik", "Mise 14 — Všechno nejlepší (Parník)"),
+    ("mise15-mesto", "Mise 15 — Bastard se štěstím (Město)"),
     ("mise16-krajina", "Mise 16 — Jen tak pro radost (Venkov)"),
     ("mise16-mesto", "Mise 16 — Jen tak pro radost (Město)"),
     ("mise17-mesto", "Mise 17 — Volební kampaň (Město)"),
@@ -5023,7 +5025,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (37 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (39 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -6503,16 +6505,18 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
-        assert_eq!(VERIFIED_SCENES.len(), 37);
+        assert_eq!(VERIFIED_SCENES.len(), 39);
         assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
         assert!(VERIFIED_SCENES
             .iter()
             .any(|(id, _)| *id == "mise06-autodrom"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise08-hotel"));
         assert!(VERIFIED_SCENES
             .iter()
             .any(|(id, _)| *id == "mise09-krajina"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise14-parnik"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise15-mesto"));
         for (scene_id, _) in VERIFIED_SCENES {
             let launch = MenuGameplayLaunch::CustomMission((*scene_id).to_string());
             let cfg = launch.build_config(PathBuf::from("game"), [1280, 720], false);
@@ -6557,7 +6561,7 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_scene_selector_overlay(idx);
         assert_eq!(overlay.title, "Výběr scény / mise");
-        assert_eq!(overlay.items.len(), 37);
+        assert_eq!(overlay.items.len(), 39);
         assert_eq!(overlay.selected_index, 1);
 
         // Enter launches CustomMission("00menu") and closes selector.

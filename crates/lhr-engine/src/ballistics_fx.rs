@@ -1,0 +1,622 @@
+//! Deterministic screen-space gunfire ballistics visual effects simulation.
+//!
+//! Tracks ejected shell casings, bullet/buckshot tracers, impact sparks, and
+//! barrel muzzle-star flash state with fixed capacities, finite-value guards,
+//! and zero heap allocations during [`BallisticsFxState::tick`].
+
+#![forbid(unsafe_code)]
+
+use std::f32::consts::TAU;
+
+/// Maximum number of active ejected shell casings tracked at once.
+pub const MAX_SHELL_CASINGS: usize = 24;
+/// Maximum number of active bullet/pellet tracers tracked at once.
+pub const MAX_BULLET_TRACERS: usize = 16;
+/// Maximum number of active impact sparks tracked at once.
+pub const MAX_IMPACT_SPARKS: usize = 24;
+
+const SLOT_COLT_1911: usize = 0;
+const SLOT_THOMPSON_1928: usize = 1;
+const SLOT_PUMP_SHOTGUN: usize = 2;
+
+const MUZZLE_STAR_DURATION_MS: u32 = 75;
+const COLT_MUZZLE_STAR_SCALE: f32 = 1.0;
+const THOMPSON_MUZZLE_STAR_SCALE: f32 = 1.2;
+const SHOTGUN_MUZZLE_STAR_SCALE: f32 = 1.6;
+
+const CASING_ORIGIN_X: f32 = 0.55;
+const CASING_ORIGIN_Y: f32 = 0.56;
+const TRACER_START_X: f32 = 0.54;
+const TRACER_START_Y: f32 = 0.55;
+const CROSSHAIR_X: f32 = 0.50;
+const CROSSHAIR_Y: f32 = 0.50;
+
+const SHOTGUN_PELLET_COUNT: usize = 5;
+const IMPACT_SPARK_COUNT: usize = 5;
+
+const CASING_GRAVITY_NORM: f32 = 1.9;
+const SPARK_GRAVITY_NORM: f32 = 0.9;
+
+const DEFAULT_PRNG_SEED: u32 = 0x5A17_1930;
+
+/// Ejected cartridge casing or 12-gauge shotgun hull arcing across the viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellCasing {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub vx_norm: f32,
+    pub vy_norm: f32,
+    pub age_ms: u32,
+    pub life_ms: u32,
+    pub is_shotgun_hull: bool,
+}
+
+impl ShellCasing {
+    /// Returns opacity in `[0.0, 1.0]`, holding full brightness for the first
+    /// 70% of lifetime and smoothly fading out across the final 30%.
+    pub fn alpha(&self) -> f32 {
+        if self.life_ms == 0 || self.age_ms >= self.life_ms {
+            return 0.0;
+        }
+        let progress = (self.age_ms as f32 / self.life_ms as f32).clamp(0.0, 1.0);
+        if progress <= 0.7 {
+            1.0
+        } else {
+            ((1.0 - progress) / 0.3).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Short-lived bullet or shotgun pellet streak from muzzle toward crosshair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BulletTracer {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub end_x: f32,
+    pub end_y: f32,
+    pub age_ms: u32,
+    pub life_ms: u32,
+    pub is_pellet: bool,
+}
+
+impl BulletTracer {
+    /// Returns opacity in `[0.0, 1.0]`, fading linearly to `0.0` at expiration.
+    pub fn alpha(&self) -> f32 {
+        if self.life_ms == 0 || self.age_ms >= self.life_ms {
+            return 0.0;
+        }
+        (1.0 - (self.age_ms as f32 / self.life_ms as f32)).clamp(0.0, 1.0)
+    }
+}
+
+/// Hot impact spark bursting outward from the crosshair when a shot lands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImpactSpark {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub vx_norm: f32,
+    pub vy_norm: f32,
+    pub age_ms: u32,
+    pub life_ms: u32,
+}
+
+impl ImpactSpark {
+    /// Returns opacity in `[0.0, 1.0]`, fading linearly to `0.0` at expiration.
+    pub fn alpha(&self) -> f32 {
+        if self.life_ms == 0 || self.age_ms >= self.life_ms {
+            return 0.0;
+        }
+        (1.0 - (self.age_ms as f32 / self.life_ms as f32)).clamp(0.0, 1.0)
+    }
+}
+
+/// Fixed-capacity deterministic state for gunfire ballistics visual effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BallisticsFxState {
+    pub casings: Vec<ShellCasing>,
+    pub tracers: Vec<BulletTracer>,
+    pub sparks: Vec<ImpactSpark>,
+    pub muzzle_star_ms: u32,
+    pub muzzle_star_scale: f32,
+    prng: u32,
+}
+
+impl Default for BallisticsFxState {
+    fn default() -> Self {
+        Self {
+            casings: Vec::with_capacity(MAX_SHELL_CASINGS),
+            tracers: Vec::with_capacity(MAX_BULLET_TRACERS),
+            sparks: Vec::with_capacity(MAX_IMPACT_SPARKS),
+            muzzle_star_ms: 0,
+            muzzle_star_scale: COLT_MUZZLE_STAR_SCALE,
+            prng: DEFAULT_PRNG_SEED,
+        }
+    }
+}
+
+fn push_capped<T>(items: &mut Vec<T>, item: T, max_len: usize) {
+    if max_len == 0 {
+        items.clear();
+        return;
+    }
+    while items.len() >= max_len {
+        items.remove(0);
+    }
+    items.push(item);
+}
+
+impl BallisticsFxState {
+    /// Creates a new pre-allocated [`BallisticsFxState`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        self.prng = self
+            .prng
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.prng
+    }
+
+    /// Returns a deterministic finite float in `[0.0, 1.0)`.
+    fn next_unit_f32(&mut self) -> f32 {
+        ((self.next_u32() >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    /// Returns a deterministic finite float in `[-1.0, 1.0)`.
+    fn next_signed_f32(&mut self) -> f32 {
+        self.next_unit_f32() * 2.0 - 1.0
+    }
+
+    /// Spawns muzzle star flash, ejected shell casing, bullet/buckshot tracers,
+    /// and (when `hit_landed` is `true`) an outward burst of impact sparks.
+    pub fn spawn_gunshot(&mut self, weapon_slot: usize, hit_landed: bool) {
+        self.muzzle_star_ms = MUZZLE_STAR_DURATION_MS;
+        self.muzzle_star_scale = match weapon_slot {
+            SLOT_COLT_1911 => COLT_MUZZLE_STAR_SCALE,
+            SLOT_THOMPSON_1928 => THOMPSON_MUZZLE_STAR_SCALE,
+            SLOT_PUMP_SHOTGUN => SHOTGUN_MUZZLE_STAR_SCALE,
+            _ => COLT_MUZZLE_STAR_SCALE,
+        };
+
+        let is_shotgun = weapon_slot == SLOT_PUMP_SHOTGUN;
+
+        // Eject 1 shell casing arcing up-right from the ejection port.
+        let casing_vx = if is_shotgun {
+            0.22 + self.next_unit_f32() * 0.14
+        } else {
+            0.26 + self.next_unit_f32() * 0.18
+        };
+        let casing_vy = if is_shotgun {
+            -(0.40 + self.next_unit_f32() * 0.14)
+        } else {
+            -(0.44 + self.next_unit_f32() * 0.18)
+        };
+        let casing_life_ms = 680 + (self.next_u32() % 181);
+        push_capped(
+            &mut self.casings,
+            ShellCasing {
+                x_norm: CASING_ORIGIN_X,
+                y_norm: CASING_ORIGIN_Y,
+                vx_norm: casing_vx,
+                vy_norm: casing_vy,
+                age_ms: 0,
+                life_ms: casing_life_ms,
+                is_shotgun_hull: is_shotgun,
+            },
+            MAX_SHELL_CASINGS,
+        );
+
+        // Spawn tracer(s) from barrel muzzle toward crosshair with organic spread.
+        let (tracer_count, spread_radius, base_life_ms) = if is_shotgun {
+            (SHOTGUN_PELLET_COUNT, 0.042_f32, 90_u32)
+        } else if weapon_slot == SLOT_THOMPSON_1928 {
+            (1, 0.014_f32, 75_u32)
+        } else {
+            (1, 0.008_f32, 80_u32)
+        };
+
+        for _ in 0..tracer_count {
+            let spread_x = self.next_signed_f32() * spread_radius;
+            let spread_y = self.next_signed_f32() * spread_radius;
+            let life_ms = base_life_ms + (self.next_u32() % 21);
+            push_capped(
+                &mut self.tracers,
+                BulletTracer {
+                    start_x: TRACER_START_X,
+                    start_y: TRACER_START_Y,
+                    end_x: CROSSHAIR_X + spread_x,
+                    end_y: CROSSHAIR_Y + spread_y,
+                    age_ms: 0,
+                    life_ms,
+                    is_pellet: is_shotgun,
+                },
+                MAX_BULLET_TRACERS,
+            );
+        }
+
+        // Spawn 5 outward impact sparks when the shot connects.
+        if hit_landed {
+            let angle_offset = self.next_unit_f32() * TAU;
+            for i in 0..IMPACT_SPARK_COUNT {
+                let sector = (i as f32) * (TAU / IMPACT_SPARK_COUNT as f32);
+                let jitter = self.next_signed_f32() * 0.25;
+                let angle = angle_offset + sector + jitter;
+                let speed = 0.22 + self.next_unit_f32() * 0.28;
+                let vx_norm = angle.cos() * speed;
+                let vy_norm = angle.sin() * speed - 0.06;
+                let life_ms = 220 + (self.next_u32() % 121);
+                push_capped(
+                    &mut self.sparks,
+                    ImpactSpark {
+                        x_norm: CROSSHAIR_X,
+                        y_norm: CROSSHAIR_Y,
+                        vx_norm,
+                        vy_norm,
+                        age_ms: 0,
+                        life_ms,
+                    },
+                    MAX_IMPACT_SPARKS,
+                );
+            }
+        }
+    }
+
+    /// Advances all timers, physics, and expirations by `dt_ms` milliseconds.
+    /// Performs zero heap allocations and drops any non-finite or expired particles.
+    pub fn tick(&mut self, dt_ms: u32) {
+        self.muzzle_star_ms = self.muzzle_star_ms.saturating_sub(dt_ms);
+        if !self.muzzle_star_scale.is_finite() {
+            self.muzzle_star_scale = COLT_MUZZLE_STAR_SCALE;
+        }
+
+        let dt = dt_ms as f32 * 0.001;
+
+        self.casings.retain_mut(|casing| {
+            casing.age_ms = casing.age_ms.saturating_add(dt_ms);
+            if casing.age_ms >= casing.life_ms {
+                return false;
+            }
+            if !casing.x_norm.is_finite()
+                || !casing.y_norm.is_finite()
+                || !casing.vx_norm.is_finite()
+                || !casing.vy_norm.is_finite()
+            {
+                return false;
+            }
+            casing.x_norm += casing.vx_norm * dt;
+            casing.y_norm += casing.vy_norm * dt;
+            casing.vy_norm += CASING_GRAVITY_NORM * dt;
+            casing.x_norm.is_finite()
+                && casing.y_norm.is_finite()
+                && casing.vx_norm.is_finite()
+                && casing.vy_norm.is_finite()
+        });
+
+        self.tracers.retain_mut(|tracer| {
+            tracer.age_ms = tracer.age_ms.saturating_add(dt_ms);
+            if tracer.age_ms >= tracer.life_ms {
+                return false;
+            }
+            tracer.start_x.is_finite()
+                && tracer.start_y.is_finite()
+                && tracer.end_x.is_finite()
+                && tracer.end_y.is_finite()
+        });
+
+        self.sparks.retain_mut(|spark| {
+            spark.age_ms = spark.age_ms.saturating_add(dt_ms);
+            if spark.age_ms >= spark.life_ms {
+                return false;
+            }
+            if !spark.x_norm.is_finite()
+                || !spark.y_norm.is_finite()
+                || !spark.vx_norm.is_finite()
+                || !spark.vy_norm.is_finite()
+            {
+                return false;
+            }
+            spark.x_norm += spark.vx_norm * dt;
+            spark.y_norm += spark.vy_norm * dt;
+            spark.vy_norm += SPARK_GRAVITY_NORM * dt;
+            spark.x_norm.is_finite()
+                && spark.y_norm.is_finite()
+                && spark.vx_norm.is_finite()
+                && spark.vy_norm.is_finite()
+        });
+    }
+
+    /// Returns normalized muzzle star flash alpha in `[0.0, 1.0]`.
+    pub fn muzzle_star_alpha(&self) -> f32 {
+        (self.muzzle_star_ms as f32 / MUZZLE_STAR_DURATION_MS as f32).clamp(0.0, 1.0)
+    }
+
+    /// Clears all active particles and resets muzzle-star state without shrinking
+    /// internal buffer capacities.
+    pub fn clear(&mut self) {
+        self.casings.clear();
+        self.tracers.clear();
+        self.sparks.clear();
+        self.muzzle_star_ms = 0;
+        self.muzzle_star_scale = COLT_MUZZLE_STAR_SCALE;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_state_is_empty_and_preallocated() {
+        let fx = BallisticsFxState::default();
+        assert!(fx.casings.is_empty());
+        assert!(fx.tracers.is_empty());
+        assert!(fx.sparks.is_empty());
+        assert_eq!(fx.muzzle_star_ms, 0);
+        assert_eq!(fx.muzzle_star_alpha(), 0.0);
+        assert!(fx.casings.capacity() >= MAX_SHELL_CASINGS);
+        assert!(fx.tracers.capacity() >= MAX_BULLET_TRACERS);
+        assert!(fx.sparks.capacity() >= MAX_IMPACT_SPARKS);
+    }
+
+    #[test]
+    fn colt_and_thompson_spawn_brass_casing_single_tracer_and_scales() {
+        let mut colt_fx = BallisticsFxState::default();
+        colt_fx.spawn_gunshot(0, false);
+
+        assert_eq!(colt_fx.muzzle_star_ms, 75);
+        assert!((colt_fx.muzzle_star_scale - 1.0).abs() < 1e-6);
+        assert!((colt_fx.muzzle_star_alpha() - 1.0).abs() < 1e-6);
+        assert_eq!(colt_fx.casings.len(), 1);
+        assert_eq!(colt_fx.tracers.len(), 1);
+        assert!(colt_fx.sparks.is_empty());
+
+        let casing = colt_fx.casings[0];
+        assert!(!casing.is_shotgun_hull);
+        assert!((casing.x_norm - 0.55).abs() < 1e-6);
+        assert!((casing.y_norm - 0.56).abs() < 1e-6);
+        assert!(casing.vx_norm > 0.0, "casing must arc right");
+        assert!(casing.vy_norm < 0.0, "casing must arc upward");
+
+        let tracer = colt_fx.tracers[0];
+        assert!(!tracer.is_pellet);
+        assert!((tracer.start_x - 0.54).abs() < 1e-6);
+        assert!((tracer.start_y - 0.55).abs() < 1e-6);
+        assert!((tracer.end_x - 0.50).abs() <= 0.02);
+        assert!((tracer.end_y - 0.50).abs() <= 0.02);
+
+        let mut thompson_fx = BallisticsFxState::default();
+        thompson_fx.spawn_gunshot(1, false);
+        assert_eq!(thompson_fx.muzzle_star_ms, 75);
+        assert!((thompson_fx.muzzle_star_scale - 1.2).abs() < 1e-6);
+        assert_eq!(thompson_fx.casings.len(), 1);
+        assert!(!thompson_fx.casings[0].is_shotgun_hull);
+        assert_eq!(thompson_fx.tracers.len(), 1);
+        assert!(!thompson_fx.tracers[0].is_pellet);
+        assert!(thompson_fx.sparks.is_empty());
+    }
+
+    #[test]
+    fn pump_shotgun_spawns_red_hull_five_buckshot_pellets_and_large_muzzle_star() {
+        let mut fx = BallisticsFxState::default();
+        fx.spawn_gunshot(2, false);
+
+        assert_eq!(fx.muzzle_star_ms, 75);
+        assert!((fx.muzzle_star_scale - 1.6).abs() < 1e-6);
+        assert_eq!(fx.casings.len(), 1);
+        assert!(fx.casings[0].is_shotgun_hull);
+        assert_eq!(fx.tracers.len(), 5);
+        assert!(fx.tracers.iter().all(|t| t.is_pellet));
+        assert!(fx.sparks.is_empty());
+
+        // Buckshot pellets should have distinct spread endpoints near crosshair.
+        for tracer in &fx.tracers {
+            assert!((tracer.start_x - 0.54).abs() < 1e-6);
+            assert!((tracer.start_y - 0.55).abs() < 1e-6);
+            assert!((tracer.end_x - 0.50).abs() <= 0.05);
+            assert!((tracer.end_y - 0.50).abs() <= 0.05);
+        }
+        assert!(fx.tracers.windows(2).any(|w| w[0].end_x != w[1].end_x));
+    }
+
+    #[test]
+    fn hit_landed_spawns_five_outward_impact_sparks() {
+        let mut fx = BallisticsFxState::default();
+        fx.spawn_gunshot(0, true);
+
+        assert_eq!(fx.sparks.len(), 5);
+        for spark in &fx.sparks {
+            assert!((spark.x_norm - 0.50).abs() < 1e-6);
+            assert!((spark.y_norm - 0.50).abs() < 1e-6);
+            let speed_sq = spark.vx_norm * spark.vx_norm + spark.vy_norm * spark.vy_norm;
+            assert!(speed_sq > 0.01, "spark should burst outward");
+        }
+    }
+
+    #[test]
+    fn tick_applies_gravity_decays_muzzle_star_and_expires_particles() {
+        let mut fx = BallisticsFxState::default();
+        fx.spawn_gunshot(0, true);
+
+        let initial_casing = fx.casings[0];
+        let initial_spark = fx.sparks[0];
+
+        // Advance by 50 ms (dt = 0.05 s) and check exact Euler step + gravity.
+        fx.tick(50);
+        assert_eq!(fx.muzzle_star_ms, 25);
+        assert!((fx.muzzle_star_alpha() - (25.0 / 75.0)).abs() < 1e-5);
+
+        let stepped_casing = fx.casings[0];
+        assert_eq!(stepped_casing.age_ms, 50);
+        assert!(
+            (stepped_casing.x_norm - (initial_casing.x_norm + initial_casing.vx_norm * 0.05)).abs()
+                < 1e-6
+        );
+        assert!(
+            (stepped_casing.y_norm - (initial_casing.y_norm + initial_casing.vy_norm * 0.05)).abs()
+                < 1e-6
+        );
+        assert!((stepped_casing.vy_norm - (initial_casing.vy_norm + 1.9 * 0.05)).abs() < 1e-6);
+
+        let stepped_spark = fx.sparks[0];
+        assert_eq!(stepped_spark.age_ms, 50);
+        assert!(
+            (stepped_spark.x_norm - (initial_spark.x_norm + initial_spark.vx_norm * 0.05)).abs()
+                < 1e-6
+        );
+        assert!(
+            (stepped_spark.y_norm - (initial_spark.y_norm + initial_spark.vy_norm * 0.05)).abs()
+                < 1e-6
+        );
+        assert!((stepped_spark.vy_norm - (initial_spark.vy_norm + 0.9 * 0.05)).abs() < 1e-6);
+
+        // Tracers expire quickly (~80..100 ms), muzzle star at 75 ms.
+        fx.tick(100);
+        assert_eq!(fx.muzzle_star_ms, 0);
+        assert_eq!(fx.muzzle_star_alpha(), 0.0);
+        assert!(fx.tracers.is_empty());
+        assert!(!fx.casings.is_empty());
+
+        // Sparks expire within ~350 ms; casings expire within ~1000 ms.
+        fx.tick(400);
+        assert!(fx.sparks.is_empty());
+        assert!(!fx.casings.is_empty());
+
+        fx.tick(1000);
+        assert!(fx.casings.is_empty());
+    }
+
+    #[test]
+    fn particle_alpha_helpers_fade_as_expected() {
+        let mut casing = ShellCasing {
+            x_norm: 0.55,
+            y_norm: 0.56,
+            vx_norm: 0.3,
+            vy_norm: -0.4,
+            age_ms: 0,
+            life_ms: 1000,
+            is_shotgun_hull: false,
+        };
+        assert_eq!(casing.alpha(), 1.0);
+        casing.age_ms = 700;
+        assert_eq!(casing.alpha(), 1.0);
+        casing.age_ms = 850;
+        assert!((casing.alpha() - 0.5).abs() < 1e-5);
+        casing.age_ms = 1000;
+        assert_eq!(casing.alpha(), 0.0);
+
+        let tracer = BulletTracer {
+            start_x: 0.54,
+            start_y: 0.55,
+            end_x: 0.50,
+            end_y: 0.50,
+            age_ms: 40,
+            life_ms: 80,
+            is_pellet: false,
+        };
+        assert!((tracer.alpha() - 0.5).abs() < 1e-5);
+
+        let spark = ImpactSpark {
+            x_norm: 0.50,
+            y_norm: 0.50,
+            vx_norm: 0.1,
+            vy_norm: -0.1,
+            age_ms: 75,
+            life_ms: 300,
+        };
+        assert!((spark.alpha() - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn capacity_caps_are_strictly_enforced_without_growing_buffers() {
+        let mut fx = BallisticsFxState::default();
+        let initial_casing_cap = fx.casings.capacity();
+        let initial_tracer_cap = fx.tracers.capacity();
+        let initial_spark_cap = fx.sparks.capacity();
+
+        for _ in 0..40 {
+            fx.spawn_gunshot(2, true);
+        }
+
+        assert_eq!(fx.casings.len(), MAX_SHELL_CASINGS);
+        assert_eq!(fx.tracers.len(), MAX_BULLET_TRACERS);
+        assert_eq!(fx.sparks.len(), MAX_IMPACT_SPARKS);
+        assert_eq!(fx.casings.capacity(), initial_casing_cap);
+        assert_eq!(fx.tracers.capacity(), initial_tracer_cap);
+        assert_eq!(fx.sparks.capacity(), initial_spark_cap);
+    }
+
+    #[test]
+    fn non_finite_particles_are_dropped_during_tick() {
+        let mut fx = BallisticsFxState::default();
+        fx.casings.push(ShellCasing {
+            x_norm: f32::NAN,
+            y_norm: 0.5,
+            vx_norm: 0.1,
+            vy_norm: 0.1,
+            age_ms: 0,
+            life_ms: 500,
+            is_shotgun_hull: false,
+        });
+        fx.tracers.push(BulletTracer {
+            start_x: 0.54,
+            start_y: f32::INFINITY,
+            end_x: 0.50,
+            end_y: 0.50,
+            age_ms: 0,
+            life_ms: 100,
+            is_pellet: false,
+        });
+        fx.sparks.push(ImpactSpark {
+            x_norm: 0.5,
+            y_norm: 0.5,
+            vx_norm: f32::NEG_INFINITY,
+            vy_norm: 0.0,
+            age_ms: 0,
+            life_ms: 200,
+        });
+        fx.muzzle_star_scale = f32::NAN;
+
+        fx.tick(16);
+
+        assert!(fx.casings.is_empty());
+        assert!(fx.tracers.is_empty());
+        assert!(fx.sparks.is_empty());
+        assert!(fx.muzzle_star_scale.is_finite());
+    }
+
+    #[test]
+    fn clear_empties_all_vectors_and_resets_muzzle_star() {
+        let mut fx = BallisticsFxState::default();
+        fx.spawn_gunshot(2, true);
+        assert!(!fx.casings.is_empty());
+        assert!(!fx.tracers.is_empty());
+        assert!(!fx.sparks.is_empty());
+        assert_eq!(fx.muzzle_star_ms, 75);
+
+        fx.clear();
+
+        assert!(fx.casings.is_empty());
+        assert!(fx.tracers.is_empty());
+        assert!(fx.sparks.is_empty());
+        assert_eq!(fx.muzzle_star_ms, 0);
+        assert_eq!(fx.muzzle_star_alpha(), 0.0);
+        assert!((fx.muzzle_star_scale - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deterministic_prng_produces_identical_sequences() {
+        let mut a = BallisticsFxState::default();
+        let mut b = BallisticsFxState::default();
+
+        for (slot, hit) in [(0, false), (1, true), (2, true), (2, false)] {
+            a.spawn_gunshot(slot, hit);
+            b.spawn_gunshot(slot, hit);
+            a.tick(33);
+            b.tick(33);
+        }
+
+        assert_eq!(a, b);
+    }
+}

@@ -24,6 +24,7 @@ pub mod animation_pose;
 pub mod animation_set_keys;
 pub mod animation_set_store;
 mod arena_frame_names;
+pub mod ballistics_fx;
 pub mod billboard_state;
 pub mod box_new_actor;
 pub mod break_plain_glass;
