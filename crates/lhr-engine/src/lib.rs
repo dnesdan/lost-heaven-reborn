@@ -142,6 +142,7 @@ pub mod glass_subdivision;
 pub mod host_message_pump;
 pub mod host_scene_adapters;
 pub mod human_actor;
+pub mod human_anim_blender;
 pub mod human_move_coll;
 pub mod i3d_object;
 pub mod indexed_sound_manager;

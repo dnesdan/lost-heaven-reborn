@@ -510,6 +510,7 @@ pub enum ScriptedAction {
     Mise01Playthrough,
     FreerideTaxi,
     CombatShowcase,
+    LocomotionShowcase,
 }
 
 impl ScriptedAction {
@@ -528,8 +529,11 @@ impl ScriptedAction {
             }
             "freeride-taxi" | "freeride_taxi" | "taxi" => Ok(Self::FreerideTaxi),
             "combat-showcase" | "combat_showcase" | "combat" => Ok(Self::CombatShowcase),
+            "locomotion-showcase" | "locomotion_showcase" | "anim-showcase" | "locomotion" => {
+                Ok(Self::LocomotionShowcase)
+            }
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi or combat-showcase"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase or locomotion-showcase"
             )),
         }
     }
@@ -682,6 +686,35 @@ impl ScriptedAction {
                     ..GameplayInputState::default()
                 }
             }
+            Self::LocomotionShowcase => match tick_index {
+                0..=24 => GameplayInputState::default(),
+                25..=84 => GameplayInputState {
+                    forward: 1.0,
+                    ..GameplayInputState::default()
+                },
+                85..=139 => GameplayInputState {
+                    forward: 1.0,
+                    sprint_or_handbrake: true,
+                    ..GameplayInputState::default()
+                },
+                140..=174 => GameplayInputState {
+                    backward: 1.0,
+                    ..GameplayInputState::default()
+                },
+                175..=214 => GameplayInputState {
+                    right: 1.0,
+                    select_weapon_slot: (tick_index == 175).then_some(1),
+                    fire_weapon: matches!(tick_index, 185 | 200),
+                    ..GameplayInputState::default()
+                },
+                215..=259 => GameplayInputState {
+                    forward: 1.0,
+                    select_weapon_slot: (tick_index == 215).then_some(2),
+                    fire_weapon: matches!(tick_index, 225 | 232 | 239),
+                    ..GameplayInputState::default()
+                },
+                _ => GameplayInputState::default(),
+            },
         }
     }
 }
@@ -1962,6 +1995,11 @@ fn execute_scripted_capture(
         let completed_tick = tick_idx + 1;
         cutscene.tick(FIXED_TICK_MS);
         if use_scene_camera {
+            if cutscene.active {
+                if let Ok(animated) = session.tick_cutscene_animations(FIXED_TICK_MS) {
+                    summary.mission_humans_animated = animated;
+                }
+            }
             summary.tick_count = u64::from(completed_tick);
         } else {
             let mut input = config.script.input_for_tick(tick_idx, summary.in_car);
@@ -2928,6 +2966,11 @@ impl LiveGameplaySessionController {
             for _ in 0..ticks_to_run {
                 self.cutscene.tick(FIXED_TICK_MS);
                 let tick_dt_ms = if self.use_scene_camera {
+                    if self.cutscene.active {
+                        if let Ok(animated) = self.session.tick_cutscene_animations(FIXED_TICK_MS) {
+                            self.summary.mission_humans_animated = animated;
+                        }
+                    }
                     self.summary.tick_count = self.summary.tick_count.saturating_add(1);
                     self.has_ticked = true;
                     FIXED_TICK_MS
@@ -3600,7 +3643,127 @@ mod tests {
             ScriptedAction::parse("combat").unwrap(),
             ScriptedAction::CombatShowcase
         );
+        assert_eq!(
+            ScriptedAction::parse("locomotion-showcase").unwrap(),
+            ScriptedAction::LocomotionShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("locomotion_showcase").unwrap(),
+            ScriptedAction::LocomotionShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("anim-showcase").unwrap(),
+            ScriptedAction::LocomotionShowcase
+        );
+        assert_eq!(
+            ScriptedAction::parse("locomotion").unwrap(),
+            ScriptedAction::LocomotionShowcase
+        );
         assert!(ScriptedAction::parse("fly").is_err());
+    }
+
+    #[test]
+    fn locomotion_showcase_script_parses_and_matches_m29_keyframes() {
+        for alias in [
+            "locomotion-showcase",
+            "locomotion_showcase",
+            "anim-showcase",
+            "locomotion",
+            "Locomotion-Showcase",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::LocomotionShowcase,
+                "failed to parse alias '{alias}'"
+            );
+        }
+
+        // 0..25: idle breathing (default)
+        for t in [0, 12, 24] {
+            assert_eq!(
+                ScriptedAction::LocomotionShowcase.input_for_tick(t, false),
+                GameplayInputState::default(),
+                "expected idle default at tick {t}"
+            );
+        }
+
+        // 25..85: walk forward
+        for t in [25, 50, 84] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.forward, 1.0);
+            assert_eq!(inp.backward, 0.0);
+            assert_eq!(inp.right, 0.0);
+            assert!(!inp.sprint_or_handbrake);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(!inp.fire_weapon);
+        }
+
+        // 85..140: sprint forward
+        for t in [85, 110, 139] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.forward, 1.0);
+            assert!(inp.sprint_or_handbrake);
+            assert_eq!(inp.backward, 0.0);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(!inp.fire_weapon);
+        }
+
+        // 140..175: backpedal
+        for t in [140, 160, 174] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.backward, 1.0);
+            assert_eq!(inp.forward, 0.0);
+            assert!(!inp.sprint_or_handbrake);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(!inp.fire_weapon);
+        }
+
+        // 175..215: draw Colt 1911 on tick 175, strafe right, fire on 185 & 200
+        let t175 = ScriptedAction::LocomotionShowcase.input_for_tick(175, false);
+        assert_eq!(t175.select_weapon_slot, Some(1));
+        assert_eq!(t175.right, 1.0);
+        assert!(!t175.fire_weapon);
+
+        for t in [176, 184, 186, 199, 201, 214] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.right, 1.0);
+            assert_eq!(inp.forward, 0.0);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(!inp.fire_weapon, "unexpected Colt shot at tick {t}");
+        }
+        for t in [185, 200] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.right, 1.0);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(inp.fire_weapon, "expected Colt shot at tick {t}");
+        }
+
+        // 215..260: switch to Thompson 1928 on tick 215, walk forward, fire burst on 225, 232, 239
+        let t215 = ScriptedAction::LocomotionShowcase.input_for_tick(215, false);
+        assert_eq!(t215.select_weapon_slot, Some(2));
+        assert_eq!(t215.forward, 1.0);
+        assert_eq!(t215.right, 0.0);
+        assert!(!t215.fire_weapon);
+
+        for t in [216, 224, 226, 231, 233, 238, 240, 259] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.forward, 1.0);
+            assert_eq!(inp.right, 0.0);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(!inp.fire_weapon, "unexpected Thompson shot at tick {t}");
+        }
+        for t in [225, 232, 239] {
+            let inp = ScriptedAction::LocomotionShowcase.input_for_tick(t, false);
+            assert_eq!(inp.forward, 1.0);
+            assert_eq!(inp.select_weapon_slot, None);
+            assert!(inp.fire_weapon, "expected Thompson burst shot at tick {t}");
+        }
+
+        // Post-sequence (>= 260): idle default
+        assert_eq!(
+            ScriptedAction::LocomotionShowcase.input_for_tick(260, false),
+            GameplayInputState::default()
+        );
     }
 
     #[test]

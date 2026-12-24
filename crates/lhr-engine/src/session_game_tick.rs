@@ -28,6 +28,10 @@ use crate::frame_transform::{FrameKey, FrameKind};
 use crate::game_camera_begin::{CameraSettings, CAMERA_C_BEHIND_HELLBOY, CAMERA_P_BEHIND};
 use crate::game_collision::NoDynamicCollisionResolver;
 use crate::human_actor::ACTOR_PLAYER;
+use crate::human_anim_blender::{
+    catalog_codes_for, stride_synced_delta_ms, HumanAnimBlender, HumanAnimKey, HumanAnimSetCache,
+    HumanLocomotionKind, HumanWeaponStance,
+};
 use crate::indicators::{INDF_PLAYER, INDF_TACHOMETR};
 use crate::model_loading::{ModelArena, ModelKey};
 use crate::native_precision::Pc24PrecisionState;
@@ -57,15 +61,19 @@ const ANIM_KIND_NONE: u8 = 0;
 const ANIM_KIND_IDLE: u8 = 1;
 const ANIM_KIND_WALK: u8 = 2;
 
-/// On-foot locomotion constants (m/s).
-const FOOT_WALK_SPEED_MPS: f32 = 2.6;
-const FOOT_SPRINT_SPEED_MPS: f32 = 5.2;
+/// On-foot locomotion constants (m/s), stride-accurate for Mafia 1 `.5ds` clips.
+const FOOT_WALK_SPEED_MPS: f32 = 1.75;
+const FOOT_SPRINT_SPEED_MPS: f32 = 4.35;
+const FOOT_BACK_SPEED_MPS: f32 = 1.35;
+const FOOT_STRAFE_SPEED_MPS: f32 = 1.65;
 const FOOT_TURN_RATE: f32 = 10.0;
 
 /// Car interaction & slope-sampling constants.
 const CAR_BOARD_MAX_DIST_SQ: f32 = 6.0 * 6.0;
 const CAR_EXIT_LEFT_OFFSET_M: f32 = 2.0;
 const CAR_SLOPE_HALF_SPAN_M: f32 = 1.4;
+/// Local driver-seat offset inside a vehicle frame so Tommy sits visibly behind the wheel.
+const DRIVER_SEAT_LOCAL_OFFSET: [f32; 3] = [-0.38, 0.28, 0.05];
 
 /// Incremental city `cache.bin` streaming radius & per-tick activation budget.
 const BASE_BLOCK_STREAM_RADIUS_M: f32 = 170.0;
@@ -268,6 +276,8 @@ pub struct GameplaySessionState {
     pub player_walk_anim_set: Option<AnimationSetKey>,
     /// `0` = none, `1` = idle, `2` = walk.
     pub active_player_anim_kind: u8,
+    pub player_anim_blender: HumanAnimBlender,
+    pub player_anim_cache: HumanAnimSetCache,
     pub player_pre_car_parent: Option<FrameKey>,
     /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
     /// Tommy's child frames while host gameplay animation playback runs,
@@ -313,6 +323,8 @@ impl Default for GameplaySessionState {
             player_idle_anim_set: None,
             player_walk_anim_set: None,
             active_player_anim_kind: 0,
+            player_anim_blender: HumanAnimBlender::new(),
+            player_anim_cache: HumanAnimSetCache::new(),
             player_pre_car_parent: None,
             saved_player_callback_flags: Vec::new(),
             active_car_brake_lights: None,
@@ -678,6 +690,16 @@ impl MissionLoadSession {
             .unwrap_or_else(|| self.game_inline.night_mission())
     }
 
+    /// Tick human breathing/idle animations during cutscenes so standing actors
+    /// never freeze in T-pose while interactive gameplay is paused.
+    pub fn tick_cutscene_animations(&mut self, dt_ms: u32) -> Result<usize, String> {
+        self.open_terminal_guard()?;
+        let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+        let result = city_tick::tick_cutscene_human_animations(self, &mut city_state, dt_ms);
+        self.gameplay_tick.city_tick = city_state;
+        result
+    }
+
     /// Execute one interactive gameplay frame (`C_game::Tick` host composition)
     /// over this session's live actors, `ModelArena`, `GameCollision`,
     /// `GameCameraRuntime`, `RmorfState`, `DebrisState`, `IndicatorsState`,
@@ -940,26 +962,8 @@ impl MissionLoadSession {
                 .clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
         }
 
-        // Locomotion & animation.
-        let mut player_anim_ticked = false;
-        let mut drive_step = None;
-        let player_pos = if let Some(car_actor) = self.gameplay_tick.in_car {
-            let (pos, step_out) =
-                self.tick_driving_in_car(car_actor, player_actor, player_frame, dt_sec, input)?;
-            drive_step = step_out;
-            pos
-        } else {
-            self.tick_on_foot_movement(
-                player_actor,
-                player_frame,
-                dt_ms,
-                dt_sec,
-                input,
-                &mut player_anim_ticked,
-            )?
-        };
-
-        // Handle weapon selection (`1`/`2`), holster toggle (`Q`), combat step, and fuel.
+        // Handle weapon selection (`1`/`2`) and holster toggle (`Q`) before
+        // locomotion so stance-specific orientation & animation select immediately.
         if let Some(slot) = input.select_weapon_slot {
             let prev_slot = self.gameplay_tick.weapons.active_slot;
             self.gameplay_tick.weapons.select_and_draw(slot);
@@ -973,6 +977,32 @@ impl MissionLoadSession {
                 self.gameplay_tick.combat.reload_remaining_ms = 0;
             }
         }
+
+        // Locomotion & animation.
+        let mut player_anim_ticked = false;
+        let mut drive_step = None;
+        let player_pos = if let Some(car_actor) = self.gameplay_tick.in_car {
+            let (pos, step_out) = self.tick_driving_in_car(
+                car_actor,
+                player_actor,
+                player_frame,
+                dt_ms,
+                dt_sec,
+                input,
+                &mut player_anim_ticked,
+            )?;
+            drive_step = step_out;
+            pos
+        } else {
+            self.tick_on_foot_movement(
+                player_actor,
+                player_frame,
+                dt_ms,
+                dt_sec,
+                input,
+                &mut player_anim_ticked,
+            )?
+        };
 
         let in_car_now = self.gameplay_tick.in_car.is_some();
         let speed_kmh = if in_car_now && self.gameplay_tick.car_speed_mps.is_finite() {
@@ -1024,6 +1054,18 @@ impl MissionLoadSession {
         }
         if combat_out.shot_fired {
             self.gameplay_tick.weapons.consume_one_round();
+        }
+        if let Some(target_id) = combat_out.hit_target_id {
+            if target_id >= 1_000 {
+                let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
+                city_tick::trigger_pedestrian_combat_reaction(
+                    self,
+                    &mut city_state,
+                    target_id - 1_000,
+                    combat_out.enemy_defeated,
+                );
+                self.gameplay_tick.city_tick = city_state;
+            }
         }
         let fired_weapon = combat_out.shot_fired;
 
@@ -1377,14 +1419,14 @@ impl MissionLoadSession {
             }
         }
 
-        // Load Tommy's standing idle & walk `.5ds` animation sets so Tommy
-        // drops out of T-pose immediately on tick 1.
+        // Pre-resolve Tommy's standing idle & walk `.5ds` animation sets via the
+        // player animation cache so Tommy drops out of T-pose immediately on tick 1.
         let idle_set = self
-            .load_gameplay_anim_set(ANIM_PLAYER_IDLE_PRIMARY)
-            .or_else(|| self.load_gameplay_anim_set(ANIM_PLAYER_IDLE_FALLBACK));
+            .resolve_player_anim_code(ANIM_PLAYER_IDLE_PRIMARY)
+            .or_else(|| self.resolve_player_anim_code(ANIM_PLAYER_IDLE_FALLBACK));
         let walk_set = self
-            .load_gameplay_anim_set(ANIM_PLAYER_WALK_PRIMARY)
-            .or_else(|| self.load_gameplay_anim_set(ANIM_PLAYER_WALK_FALLBACK));
+            .resolve_player_anim_code(ANIM_PLAYER_WALK_PRIMARY)
+            .or_else(|| self.resolve_player_anim_code(ANIM_PLAYER_WALK_FALLBACK));
 
         if let Some(key) = idle_set {
             if let Ok(owner) = self.arena.animation_sets_mut().get_mut(key) {
@@ -1400,14 +1442,40 @@ impl MissionLoadSession {
         self.gameplay_tick.player_idle_anim_set = idle_set;
         self.gameplay_tick.player_walk_anim_set = walk_set;
 
-        if self.gameplay_tick.in_car.is_none() {
-            if let (Some(pframe), Some(idle_key)) = (player_frame, idle_set) {
-                self.bind_player_animation(pframe, idle_key, ANIM_KIND_IDLE);
+        if let Some(car_actor) = initial_car {
+            if let (Some(pframe), Some(cframe)) =
+                (player_frame, self.resolve_live_actor_frame(car_actor))
+            {
+                if self.gameplay_tick.player_pre_car_parent.is_none() {
+                    if let Ok(links) = self.arena.links(pframe) {
+                        if links.parent != Some(cframe) {
+                            self.gameplay_tick.player_pre_car_parent = links.parent;
+                        }
+                    }
+                }
+                let _ = self.arena.link_frame(pframe, Some(cframe), 0);
+                let _ = self
+                    .arena
+                    .set_frame_position(pframe, DRIVER_SEAT_LOCAL_OFFSET);
+                let _ = self.arena.set_frame_direction(pframe, [0.0, 0.0, 1.0], 0.0);
+                let _ = self.arena.set_frame_on(pframe, 1);
+                let _ = self.arena.update_frame(pframe);
+                let _ = self.apply_player_blended_animation(
+                    pframe,
+                    HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::CarDriver),
+                    0,
+                    0.0,
+                    true,
+                );
             }
         } else if let Some(pframe) = player_frame {
-            // Hide unposed standing player frame while seated in a vehicle
-            // (matches `handle_enter_exit_car`; restored on car exit or teardown).
-            let _ = self.arena.set_frame_on(pframe, 0);
+            let _ = self.apply_player_blended_animation(
+                pframe,
+                HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle),
+                0,
+                0.0,
+                true,
+            );
         }
         Ok(())
     }
@@ -1437,23 +1505,96 @@ impl MissionLoadSession {
         }
     }
 
-    fn bind_player_animation(
+    fn resolve_player_anim_code(&mut self, code: u32) -> Option<AnimationSetKey> {
+        if let Some(cached) = self.gameplay_tick.player_anim_cache.get(code) {
+            return cached;
+        }
+        let loaded = self.load_gameplay_anim_set(code);
+        self.gameplay_tick.player_anim_cache.insert(code, loaded);
+        loaded
+    }
+
+    fn resolve_player_anim_set(&mut self, key: HumanAnimKey) -> Option<AnimationSetKey> {
+        let (primary, fallback) = catalog_codes_for(key);
+        if let Some(set) = self.resolve_player_anim_code(primary) {
+            return Some(set);
+        }
+        if fallback != primary {
+            if let Some(set) = self.resolve_player_anim_code(fallback) {
+                return Some(set);
+            }
+        }
+        if primary != ANIM_PLAYER_IDLE_PRIMARY && fallback != ANIM_PLAYER_IDLE_PRIMARY {
+            if let Some(set) = self.resolve_player_anim_code(ANIM_PLAYER_IDLE_PRIMARY) {
+                return Some(set);
+            }
+        }
+        if primary != ANIM_PLAYER_IDLE_FALLBACK && fallback != ANIM_PLAYER_IDLE_FALLBACK {
+            if let Some(set) = self.resolve_player_anim_code(ANIM_PLAYER_IDLE_FALLBACK) {
+                return Some(set);
+            }
+        }
+        None
+    }
+
+    fn desired_player_anim_key(
+        &self,
+        input: &GameplayInputState,
+        in_car: bool,
+        moving: bool,
+    ) -> HumanAnimKey {
+        if self.gameplay_tick.combat.game_over {
+            return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Death);
+        }
+        if in_car {
+            return HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::CarDriver);
+        }
+        let stance = if self.gameplay_tick.weapons.holstered {
+            HumanWeaponStance::Unarmed
+        } else if self.gameplay_tick.weapons.active_slot == 0 {
+            HumanWeaponStance::Pistol
+        } else {
+            HumanWeaponStance::Smg
+        };
+        let loco = if !moving {
+            HumanLocomotionKind::Idle
+        } else if input.sprint_or_handbrake && input.forward > 0.1 {
+            HumanLocomotionKind::Run
+        } else if input.backward > 0.1 && input.forward <= 0.1 {
+            HumanLocomotionKind::Back
+        } else if input.left > 0.1 && input.forward <= 0.1 && input.backward <= 0.1 {
+            HumanLocomotionKind::StrafeLeft
+        } else if input.right > 0.1 && input.forward <= 0.1 && input.backward <= 0.1 {
+            HumanLocomotionKind::StrafeRight
+        } else {
+            HumanLocomotionKind::Walk
+        };
+        HumanAnimKey::new(stance, loco)
+    }
+
+    fn apply_player_blended_animation(
         &mut self,
         player_frame: FrameKey,
-        anim_set: AnimationSetKey,
-        anim_kind: u8,
-    ) {
+        key: HumanAnimKey,
+        dt_ms: u32,
+        actual_speed_mps: f32,
+        instant: bool,
+    ) -> bool {
         if !self
             .arena
             .state(player_frame)
             .is_ok_and(|st| st.kind == FrameKind::Model)
         {
-            return;
+            return false;
         }
         let model = ModelKey(player_frame);
         let Ok(model_frames) = self.arena.model(model).map(|m| m.frames.clone()) else {
-            return;
+            return false;
         };
+        let Some(set_key) = self.resolve_player_anim_set(key) else {
+            return false;
+        };
+
         if self.gameplay_tick.saved_player_callback_flags.is_empty() {
             const UNOWNED_ANIM_CALLBACK_FLAGS: u32 = 0x1200 | 0x800;
             for child in model_frames {
@@ -1467,13 +1608,51 @@ impl MissionLoadSession {
                 }
             }
         }
-        if self
-            .arena
-            .set_model_animation_set_host(model, Some(anim_set), 0, 1.0, I3DANIMOP_LOOP as i32)
-            .is_ok()
-        {
-            self.gameplay_tick.active_player_anim_kind = anim_kind;
+
+        let trans_cmd = self
+            .gameplay_tick
+            .player_anim_blender
+            .request_transition(key, set_key, instant);
+        if let Some(stop_slot) = trans_cmd.stop_inactive_slot {
+            let _ = self.arena.stop_original_model_animation(model, stop_slot);
+            let _ = self
+                .arena
+                .set_model_animation_set_host(model, None, stop_slot, 0.0, 0);
         }
+        if let Some((slot, set, weight, op)) = trans_cmd.bind_slot {
+            let _ = self
+                .arena
+                .set_model_animation_set_host(model, Some(set), slot, weight, op);
+        }
+
+        let adv_cmd = self.gameplay_tick.player_anim_blender.advance_blend(dt_ms);
+        if let Some(stop_slot) = adv_cmd.stop_inactive_slot {
+            let _ = self.arena.stop_original_model_animation(model, stop_slot);
+            let _ = self
+                .arena
+                .set_model_animation_set_host(model, None, stop_slot, 0.0, 0);
+        }
+        for (slot, weight) in adv_cmd.set_blends {
+            if self.gameplay_tick.player_anim_blender.slot_sets[slot as usize].is_some() {
+                let _ = self
+                    .arena
+                    .set_original_model_animation_blend(model, slot, weight);
+            }
+        }
+
+        self.gameplay_tick.active_player_anim_kind = match key.loco {
+            HumanLocomotionKind::Walk
+            | HumanLocomotionKind::Run
+            | HumanLocomotionKind::Back
+            | HumanLocomotionKind::StrafeLeft
+            | HumanLocomotionKind::StrafeRight => ANIM_KIND_WALK,
+            _ => ANIM_KIND_IDLE,
+        };
+
+        let scaled_dt = stride_synced_delta_ms(dt_ms, actual_speed_mps, key.loco);
+        self.arena
+            .tick_blended_model_animation(model, scaled_dt)
+            .unwrap_or(false)
     }
 
     fn handle_enter_exit_car(
@@ -1567,9 +1746,9 @@ impl MissionLoadSession {
                 indicators.remove_flags(INDF_TACHOMETR);
             }
 
-            if let Some(idle_key) = self.gameplay_tick.player_idle_anim_set {
-                self.bind_player_animation(pframe, idle_key, ANIM_KIND_IDLE);
-            }
+            let exit_key =
+                self.desired_player_anim_key(&GameplayInputState::default(), false, false);
+            let _ = self.apply_player_blended_animation(pframe, exit_key, 0, 0.0, true);
 
             return Ok(true);
         }
@@ -1611,14 +1790,6 @@ impl MissionLoadSession {
             }
         }
 
-        let seat_local = self
-            .loader
-            .as_ref()
-            .and_then(|loader| loader.content.actors.world.car(car_actor).ok())
-            .and_then(|car| car.v_seat_pos(0).or_else(|| car.seat_pos(0)))
-            .map(flush_vec3)
-            .unwrap_or([0.0, 0.35, 0.0]);
-
         self.gameplay_tick.player_pre_car_parent =
             self.arena.links(pframe).ok().and_then(|links| links.parent);
 
@@ -1626,17 +1797,24 @@ impl MissionLoadSession {
             .link_frame(pframe, Some(car_frame), 0)
             .map_err(|error| format!("board car LinkTo: {error:?}"))?;
         self.arena
-            .set_frame_position(pframe, seat_local)
+            .set_frame_position(pframe, DRIVER_SEAT_LOCAL_OFFSET)
             .map_err(|error| format!("board car SetPos: {error:?}"))?;
         self.arena
             .set_frame_direction(pframe, [0.0, 0.0, 1.0], 0.0)
             .map_err(|error| format!("board car SetDir: {error:?}"))?;
         self.arena
-            .set_frame_on(pframe, 0)
-            .map_err(|error| format!("board car SetOn(0): {error:?}"))?;
+            .set_frame_on(pframe, 1)
+            .map_err(|error| format!("board car SetOn(1): {error:?}"))?;
         self.arena
             .update_frame(pframe)
             .map_err(|error| format!("board car Update: {error:?}"))?;
+        let _ = self.apply_player_blended_animation(
+            pframe,
+            HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::CarDriver),
+            0,
+            0.0,
+            true,
+        );
 
         if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
             if let Ok(human) = loader.content.actors.world.human_mut(actor) {
@@ -1828,16 +2006,33 @@ impl MissionLoadSession {
         let wish_z = cam_cos * move_fwd - cam_sin * move_right;
         let wish_len = (wish_x * wish_x + wish_z * wish_z).sqrt();
 
-        let (new_pos, moving) = if wish_len > 1e-4 {
+        let moving = wish_len > 1e-4;
+        let anim_key = self.desired_player_anim_key(input, false, moving);
+        let weapon_drawn = !self.gameplay_tick.weapons.holstered;
+
+        let (new_pos, actual_speed_mps) = if moving {
             let dir_x = wish_x / wish_len;
             let dir_z = wish_z / wish_len;
-            let speed = if input.sprint_or_handbrake {
-                FOOT_SPRINT_SPEED_MPS
-            } else {
-                FOOT_WALK_SPEED_MPS
+            let speed = match anim_key.loco {
+                HumanLocomotionKind::Run => FOOT_SPRINT_SPEED_MPS,
+                HumanLocomotionKind::Back => FOOT_BACK_SPEED_MPS,
+                HumanLocomotionKind::StrafeLeft | HumanLocomotionKind::StrafeRight => {
+                    FOOT_STRAFE_SPEED_MPS
+                }
+                _ => FOOT_WALK_SPEED_MPS,
             };
 
-            let target_yaw = wrap_angle(dir_x.atan2(dir_z));
+            let target_yaw = if weapon_drawn
+                || matches!(
+                    anim_key.loco,
+                    HumanLocomotionKind::Back
+                        | HumanLocomotionKind::StrafeLeft
+                        | HumanLocomotionKind::StrafeRight
+                ) {
+                cam_yaw
+            } else {
+                wrap_angle(dir_x.atan2(dir_z))
+            };
             let yaw_diff = wrap_angle(target_yaw - self.gameplay_tick.player_yaw);
             let turn_alpha = (FOOT_TURN_RATE * dt_sec).min(1.0);
             let yaw_step = yaw_diff * turn_alpha;
@@ -1871,76 +2066,74 @@ impl MissionLoadSession {
                     base.set_dir(facing);
                 }
             }
+            let actual_dx = next_pos[0] - cur_pos[0];
+            let actual_dz = next_pos[2] - cur_pos[2];
+            let actual_speed = if dt_sec > 1e-5 {
+                ((actual_dx * actual_dx + actual_dz * actual_dz).sqrt() / dt_sec).min(speed)
+            } else {
+                speed
+            };
             self.game_inline.set_player_pos(next_pos);
-            self.game_inline.set_player_speed(speed);
-            (next_pos, true)
+            self.game_inline.set_player_speed(actual_speed);
+            (next_pos, actual_speed)
         } else {
             let grounded_y = self.query_ground_height(cur_pos);
             let next_pos = [flush_pc24(cur_pos[0]), grounded_y, flush_pc24(cur_pos[2])];
+            let mut needs_update = false;
             if (grounded_y - cur_pos[1]).abs() > 1e-4 {
                 self.arena
                     .set_frame_position(pframe, next_pos)
                     .map_err(|error| format!("on-foot idle ground SetPos: {error:?}"))?;
+                needs_update = true;
+            }
+            if weapon_drawn
+                && !self.gameplay_tick.combat.game_over
+                && self.gameplay_tick.camera_yaw_offset.abs() > 1e-4
+            {
+                let yaw_diff = wrap_angle(cam_yaw - self.gameplay_tick.player_yaw);
+                let turn_alpha = (FOOT_TURN_RATE * dt_sec).min(1.0);
+                let yaw_step = yaw_diff * turn_alpha;
+                self.gameplay_tick.player_yaw =
+                    wrap_angle(self.gameplay_tick.player_yaw + yaw_step);
+                self.gameplay_tick.camera_yaw_offset =
+                    wrap_angle(self.gameplay_tick.camera_yaw_offset - yaw_step);
+                let facing = direction_from_yaw(self.gameplay_tick.player_yaw);
+                self.arena
+                    .set_frame_direction(pframe, facing, 0.0)
+                    .map_err(|error| format!("on-foot aim SetDir: {error:?}"))?;
+                if let (Some(actor), Some(loader)) = (player_actor, self.loader.as_mut()) {
+                    if let Ok(base) = loader.content.actors.world.state_mut_inner(actor) {
+                        base.set_dir(facing);
+                    }
+                }
+                needs_update = true;
+            }
+            if needs_update {
                 self.arena
                     .update_frame(pframe)
-                    .map_err(|error| format!("on-foot idle ground Update: {error:?}"))?;
+                    .map_err(|error| format!("on-foot idle Update: {error:?}"))?;
             }
             self.game_inline.set_player_pos(next_pos);
             self.game_inline.set_player_speed(0.0);
-            (next_pos, false)
+            (next_pos, 0.0)
         };
 
-        // Switch between idle and walk animation sets and advance Tommy's skeleton.
-        let desired_anim = if moving {
-            if self.gameplay_tick.player_walk_anim_set.is_some() {
-                ANIM_KIND_WALK
-            } else if self.gameplay_tick.player_idle_anim_set.is_some() {
-                ANIM_KIND_IDLE
-            } else {
-                ANIM_KIND_NONE
-            }
-        } else if self.gameplay_tick.player_idle_anim_set.is_some() {
-            ANIM_KIND_IDLE
-        } else {
-            ANIM_KIND_NONE
-        };
-
-        if desired_anim != ANIM_KIND_NONE
-            && desired_anim != self.gameplay_tick.active_player_anim_kind
-        {
-            let target_set = if desired_anim == ANIM_KIND_WALK {
-                self.gameplay_tick.player_walk_anim_set
-            } else {
-                self.gameplay_tick.player_idle_anim_set
-            };
-            if let Some(key) = target_set {
-                self.bind_player_animation(pframe, key, desired_anim);
-            }
-        }
-
-        if self.gameplay_tick.active_player_anim_kind != ANIM_KIND_NONE
-            && self
-                .arena
-                .state(pframe)
-                .is_ok_and(|st| st.kind == FrameKind::Model)
-            && self.arena.model(ModelKey(pframe)).is_ok()
-        {
-            *player_anim_ticked = self
-                .arena
-                .tick_original_model_animation(ModelKey(pframe), dt_ms as i32)
-                .unwrap_or(false);
-        }
+        *player_anim_ticked =
+            self.apply_player_blended_animation(pframe, anim_key, dt_ms, actual_speed_mps, false);
 
         Ok(new_pos)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tick_driving_in_car(
         &mut self,
         car_actor: ActorReferenceId,
         player_actor: Option<ActorReferenceId>,
         player_frame: Option<FrameKey>,
+        dt_ms: u32,
         dt_sec: f32,
         input: &GameplayInputState,
+        player_anim_ticked: &mut bool,
     ) -> Result<([f32; 3], Option<VehicleDriveStepOutput>), String> {
         let Some(car_frame) = self.resolve_live_actor_frame(car_actor) else {
             return Ok((self.game_inline.player_pos(), None));
@@ -2054,9 +2247,13 @@ impl MissionLoadSession {
         let braking = brake_or_rev > 0.05 || input.sprint_or_handbrake;
         self.sync_player_car_brake_lights(car_frame, braking);
 
-        // Keep Tommy's seated frame world transform synchronized with the car.
+        // Keep Tommy's seated frame world transform synchronized with the car
+        // and play his live seated driver animation inside the cab.
         if let Some(pframe) = player_frame {
             let _ = self.arena.update_frame(pframe);
+            let driver_key = self.desired_player_anim_key(input, true, false);
+            *player_anim_ticked =
+                self.apply_player_blended_animation(pframe, driver_key, dt_ms, 0.0, false);
         }
 
         let gear = drive.gear;
@@ -2312,7 +2509,11 @@ impl MissionLoadSession {
         let player_frame = self.resolve_gameplay_player_frame(player_actor);
 
         if let Some(pframe) = player_frame {
-            if self.gameplay_tick.active_player_anim_kind != ANIM_KIND_NONE {
+            if self.gameplay_tick.active_player_anim_kind != ANIM_KIND_NONE
+                || self.gameplay_tick.player_anim_blender.active_key.is_some()
+                || self.gameplay_tick.player_anim_blender.slot_sets[0].is_some()
+                || self.gameplay_tick.player_anim_blender.slot_sets[1].is_some()
+            {
                 if self
                     .arena
                     .state(pframe)
@@ -2320,10 +2521,12 @@ impl MissionLoadSession {
                     && self.arena.model(ModelKey(pframe)).is_ok()
                 {
                     let model = ModelKey(pframe);
-                    let _ = self.arena.stop_original_model_animation(model, 0);
-                    let _ = self
-                        .arena
-                        .set_model_animation_set_host(model, None, 0, 0.0, 0);
+                    for slot in [0u32, 1u32] {
+                        let _ = self.arena.stop_original_model_animation(model, slot);
+                        let _ = self
+                            .arena
+                            .set_model_animation_set_host(model, None, slot, 0.0, 0);
+                    }
                 }
                 self.gameplay_tick.active_player_anim_kind = ANIM_KIND_NONE;
             }
@@ -2355,6 +2558,7 @@ impl MissionLoadSession {
             }
         }
 
+        self.gameplay_tick.player_anim_blender.reset();
         self.restore_saved_brake_lights();
 
         for (child, bits) in self.gameplay_tick.saved_player_callback_flags.drain(..) {
@@ -2363,20 +2567,40 @@ impl MissionLoadSession {
             }
         }
 
-        if let Some(idle_key) = self.gameplay_tick.player_idle_anim_set.take() {
-            if let Err(error) = self.arena.animation_sets_mut().release(idle_key) {
-                self.gameplay_tick.player_idle_anim_set = Some(idle_key);
+        let cached_keys: Vec<AnimationSetKey> = self
+            .gameplay_tick
+            .player_anim_cache
+            .drain_loaded_keys()
+            .collect();
+        let mut released_cache_keys = Vec::with_capacity(cached_keys.len());
+        for key in cached_keys {
+            if let Err(error) = self.arena.animation_sets_mut().release(key) {
                 return Err(format!(
-                    "gameplay_tick idle I3D_animation_set::Release: {error:?}"
+                    "gameplay_tick cached I3D_animation_set::Release: {error:?}"
                 ));
+            }
+            released_cache_keys.push(key);
+        }
+
+        if let Some(idle_key) = self.gameplay_tick.player_idle_anim_set.take() {
+            if !released_cache_keys.contains(&idle_key) {
+                if let Err(error) = self.arena.animation_sets_mut().release(idle_key) {
+                    self.gameplay_tick.player_idle_anim_set = Some(idle_key);
+                    return Err(format!(
+                        "gameplay_tick idle I3D_animation_set::Release: {error:?}"
+                    ));
+                }
+                released_cache_keys.push(idle_key);
             }
         }
         if let Some(walk_key) = self.gameplay_tick.player_walk_anim_set.take() {
-            if let Err(error) = self.arena.animation_sets_mut().release(walk_key) {
-                self.gameplay_tick.player_walk_anim_set = Some(walk_key);
-                return Err(format!(
-                    "gameplay_tick walk I3D_animation_set::Release: {error:?}"
-                ));
+            if !released_cache_keys.contains(&walk_key) {
+                if let Err(error) = self.arena.animation_sets_mut().release(walk_key) {
+                    self.gameplay_tick.player_walk_anim_set = Some(walk_key);
+                    return Err(format!(
+                        "gameplay_tick walk I3D_animation_set::Release: {error:?}"
+                    ));
+                }
             }
         }
 
@@ -2658,7 +2882,7 @@ mod tests {
             .unwrap();
         assert_eq!(r_clamp_lo.dt_ms, 1);
 
-        // Walk forward (+Z) for 10 ticks @ 50ms (= 0.5s -> ~1.3m).
+        // Walk forward (+Z) for 10 ticks @ 50ms (= 0.5s @ 1.75 m/s -> ~0.875m).
         let walk_input = GameplayInputState {
             forward: 1.0,
             ..GameplayInputState::default()
@@ -2668,14 +2892,14 @@ mod tests {
             last = session.tick_gameplay(50, &walk_input).unwrap();
         }
         assert!(
-            last.player_pos[2] > 21.1 && last.player_pos[2] < 21.5,
+            last.player_pos[2] > 20.7 && last.player_pos[2] < 21.05,
             "walked pos={:?}",
             last.player_pos
         );
         let cam_world = session.arena.frame_world_position(cam.frame()).unwrap();
         assert!(cam_world[2] < last.player_pos[2]);
 
-        // Sprint forward (+Z) covers twice the distance per second (~5.2 m/s).
+        // Sprint forward (+Z) covers ~4.35 m/s (= ~2.175m over 0.5s).
         let z_before_sprint = last.player_pos[2];
         let sprint_input = GameplayInputState {
             forward: 1.0,
@@ -2686,12 +2910,12 @@ mod tests {
             last = session.tick_gameplay(50, &sprint_input).unwrap();
         }
         assert!(
-            last.player_pos[2] - z_before_sprint > 2.4,
+            last.player_pos[2] - z_before_sprint > 2.0,
             "sprint delta={}",
             last.player_pos[2] - z_before_sprint
         );
 
-        // Strafe right (+X) turns yaw smoothly positive and moves +X.
+        // Pure strafe right (+X) sidesteps +X while keeping facing aligned with camera.
         let x_before_right = last.player_pos[0];
         let right_input = GameplayInputState {
             right: 1.0,
@@ -2701,6 +2925,21 @@ mod tests {
             last = session.tick_gameplay(50, &right_input).unwrap();
         }
         assert!(last.player_pos[0] > x_before_right + 0.3);
+        assert!(
+            last.player_yaw.abs() < 0.05,
+            "strafe yaw={}",
+            last.player_yaw
+        );
+
+        // Diagonal forward-right walk turns yaw smoothly positive and continues +X.
+        let diag_input = GameplayInputState {
+            forward: 1.0,
+            right: 1.0,
+            ..GameplayInputState::default()
+        };
+        for _ in 0..5 {
+            last = session.tick_gameplay(50, &diag_input).unwrap();
+        }
         assert!(last.player_yaw > 0.1, "yaw={}", last.player_yaw);
         let live_pos = session.arena.frame_world_position(player_frame).unwrap();
         assert!((live_pos[0] - last.player_pos[0]).abs() < 1e-4);
@@ -2751,7 +2990,7 @@ mod tests {
         let r_board = session.tick_gameplay(16, &board_input).unwrap();
         assert!(r_board.in_car);
         assert_eq!(session.gameplay_tick_state().in_car, Some(car));
-        assert!(!session.arena.graph.frame_is_on(player_frame).unwrap());
+        assert!(session.arena.graph.frame_is_on(player_frame).unwrap());
         assert_eq!(session.camera_runtime.car_frame(), Some(car_frame));
         assert_eq!(session.indicators().unwrap().radar_player_car(), Some(car));
         assert!(session.indicators().unwrap().is_shown(INDF_TACHOMETR));
@@ -3863,5 +4102,231 @@ mod tests {
         state.enable_mise01_mission("mise01", [0.0, 0.0, 0.0], 0.0);
         assert!(!state.weather_particles.rain_scene);
         assert_eq!(state.weather_particles.rain_intensity, 0.0);
+    }
+
+    #[test]
+    fn milestone29_blended_stance_locomotion_visible_driver_cutscene_and_zero_leaks() {
+        let fixture = TestFixture::new("m29-anim-blend");
+        fixture.write("Models/Tommy.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/walk1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/run1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/back1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/strafL1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/strafR1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/AutoRidicStativ.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/smrt stoj bricho A.5ds", &synthetic_5ds(b"base"));
+
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let player = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(2);
+        let player_model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        assert_eq!(
+            session
+                .caches
+                .open_static_model(
+                    &mut session.arena,
+                    &session.installation,
+                    player_model,
+                    b"Tommy.i3d",
+                    &mut session.cache_memory,
+                )
+                .unwrap(),
+            0
+        );
+        let player_frame = player_model.root();
+        session
+            .arena
+            .link_frame(player_frame, Some(primary), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_position(player_frame, [0.0, 0.0, 0.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(player_frame, [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+        session.arena.scene_add_frame(scene, player_frame).unwrap();
+        session.arena.release(player_frame).unwrap();
+        let player_ref = session.arena.lookup_reference(player_frame);
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(player)
+            .frame = Some(player_ref);
+        session.game_inline.set_player(Some(player));
+
+        let (_car, car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [1.5, 0.0, 0.0], [0.0, 0.0, 1.0]);
+
+        // Cutscene helper ticks standing humans without T-pose.
+        let cutscene_animated = session.tick_cutscene_animations(16).unwrap();
+        assert!(cutscene_animated >= 1);
+
+        // Tick 1: unarmed idle on slot 0.
+        let r_idle = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(r_idle.player_anim_ticked);
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::Idle
+            ))
+        );
+
+        // Tick 2: draw Pistol & walk forward -> initiates 2-slot cross-fade.
+        let r_walk = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    forward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_walk.player_anim_ticked);
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Pistol,
+                HumanLocomotionKind::Walk
+            ))
+        );
+        assert!(session.gameplay_tick_state().player_anim_blender.blending);
+
+        // Finish cross-fade (~250ms total) and verify outgoing slot stops cleanly.
+        for _ in 0..6 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        forward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert!(!session.gameplay_tick_state().player_anim_blender.blending);
+
+        // With Pistol drawn, strafing right moves +X at ~FOOT_STRAFE_SPEED_MPS
+        // while keeping Tommy facing cam_yaw (~0 rad instead of turning right).
+        let x_before_strafe = session.game_inline.player_pos()[0];
+        for _ in 0..4 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        right: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        let strafe_dx = session.game_inline.player_pos()[0] - x_before_strafe;
+        assert!(
+            (strafe_dx - FOOT_STRAFE_SPEED_MPS * 0.2).abs() < 0.08,
+            "strafe_dx={strafe_dx}"
+        );
+        assert!(
+            session.gameplay_tick_state().player_yaw.abs() < 0.05,
+            "weapon-drawn yaw should face cam_yaw, got {}",
+            session.gameplay_tick_state().player_yaw
+        );
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Pistol,
+                HumanLocomotionKind::StrafeRight
+            ))
+        );
+
+        // Switch to SMG and walk backward at ~FOOT_BACK_SPEED_MPS.
+        let z_before_back = session.game_inline.player_pos()[2];
+        for _ in 0..4 {
+            session
+                .tick_gameplay(
+                    50,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(2),
+                        backward: 1.0,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+        }
+        let back_dz = z_before_back - session.game_inline.player_pos()[2];
+        assert!(
+            (back_dz - FOOT_BACK_SPEED_MPS * 0.2).abs() < 0.08,
+            "back_dz={back_dz}"
+        );
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::Back
+            ))
+        );
+
+        // Board car: Tommy stays visible inside cab at driver seat with CarDriver anim ticking.
+        let r_car = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_car.in_car);
+        assert!(r_car.player_anim_ticked);
+        assert!(session.arena.graph.frame_is_on(player_frame).unwrap());
+        assert_eq!(
+            session.arena.links(player_frame).unwrap().parent,
+            Some(car_frame)
+        );
+        let seat_pos = session.arena.frame_local_position(player_frame).unwrap();
+        for (a, b) in seat_pos.iter().zip(DRIVER_SEAT_LOCAL_OFFSET) {
+            assert!((a - b).abs() < 1e-4, "seat_pos={seat_pos:?}");
+        }
+        assert_eq!(
+            session.gameplay_tick_state().player_anim_blender.active_key,
+            Some(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::CarDriver
+            ))
+        );
+
+        // Teardown leaves zero leaked frames or animation sets.
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

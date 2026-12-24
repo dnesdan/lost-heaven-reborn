@@ -1128,6 +1128,7 @@ struct OwnedModelTick<'a> {
     arena: &'a mut ModelArena,
     model: ModelKey,
     pose_written: bool,
+    allow_multi_slot_blend: bool,
 }
 impl LiveModelTickOwner for OwnedModelTick<'_> {
     type Error = ModelAnimationTickError;
@@ -1165,6 +1166,7 @@ impl LiveModelTickOwner for OwnedModelTick<'_> {
             animation_sets: &self.arena.animation_sets,
             failure: None,
             pose_written: false,
+            allow_multi_slot_blend: self.allow_multi_slot_blend,
         };
         // This is the actual stored InterpolatorSet. It remains in place and
         // callbacks receive that same mutable state, including reached clocks.
@@ -1190,6 +1192,7 @@ struct OwnedInterpolatorTick<'a> {
     animation_sets: &'a crate::animation_set_store::AnimationSetArena,
     failure: Option<ModelAnimationTickError>,
     pose_written: bool,
+    allow_multi_slot_blend: bool,
 }
 impl OwnedInterpolatorTick<'_> {
     fn unsupported(
@@ -1201,6 +1204,157 @@ impl OwnedInterpolatorTick<'_> {
             evaluator: Some(evaluator),
             slot: Some(slot),
             feature,
+        }
+    }
+    fn sample_slot_position(
+        &self,
+        id: EvaluatorId,
+        slot_index: usize,
+        track_index: usize,
+        time: u32,
+    ) -> Result<[f32; 3], ModelAnimationTickError> {
+        if let Some(key) = self.view.driver_animation(slot_index) {
+            let owner = self.animation_sets.get(key).map_err(|_| {
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                })
+            })?;
+            let anim = owner
+                .anims()
+                .and_then(|anims| anims.get(track_index))
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            let (times, values) = anim
+                .position_keys()
+                .ok_or_else(|| Self::unsupported(id, slot_index, "position channel unavailable"))?;
+            lhr_assets::animation::sample_position_keys(times, &values, time).map_err(|error| {
+                ModelAnimationTickError::Sampling {
+                    evaluator: id,
+                    slot: slot_index,
+                    message: error.to_string(),
+                }
+            })
+        } else {
+            let resource = self.view.live_animation(slot_index).ok_or(
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                }),
+            )?;
+            let track = resource
+                .source()
+                .tracks
+                .get(track_index)
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            track
+                .position
+                .as_ref()
+                .ok_or_else(|| Self::unsupported(id, slot_index, "position channel unavailable"))?
+                .sample_position_channel(time)
+                .map_err(|error| ModelAnimationTickError::Sampling {
+                    evaluator: id,
+                    slot: slot_index,
+                    message: error.to_string(),
+                })
+        }
+    }
+    fn sample_slot_rotation(
+        &self,
+        id: EvaluatorId,
+        slot_index: usize,
+        track_index: usize,
+        time: u32,
+    ) -> Result<crate::native_transform::SQuat, ModelAnimationTickError> {
+        if let Some(key) = self.view.driver_animation(slot_index) {
+            let owner = self.animation_sets.get(key).map_err(|_| {
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                })
+            })?;
+            let anim = owner
+                .anims()
+                .and_then(|anims| anims.get(track_index))
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            let (times, values) = anim
+                .rotation_keys()
+                .ok_or_else(|| Self::unsupported(id, slot_index, "rotation channel unavailable"))?;
+            crate::rotation_animation::sample_rotation_keys(times, &values, time).map_err(|error| {
+                ModelAnimationTickError::Sampling {
+                    evaluator: id,
+                    slot: slot_index,
+                    message: format!("{error:?}"),
+                }
+            })
+        } else {
+            let resource = self.view.live_animation(slot_index).ok_or(
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                }),
+            )?;
+            let track = resource
+                .source()
+                .tracks
+                .get(track_index)
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            sample_rotation_channel(
+                track.rotation.as_ref().ok_or_else(|| {
+                    Self::unsupported(id, slot_index, "rotation channel unavailable")
+                })?,
+                time,
+            )
+            .map_err(|error| ModelAnimationTickError::Sampling {
+                evaluator: id,
+                slot: slot_index,
+                message: format!("{error:?}"),
+            })
+        }
+    }
+    fn sample_slot_scale(
+        &self,
+        id: EvaluatorId,
+        slot_index: usize,
+        track_index: usize,
+        time: u32,
+    ) -> Result<[f32; 3], ModelAnimationTickError> {
+        if let Some(key) = self.view.driver_animation(slot_index) {
+            let owner = self.animation_sets.get(key).map_err(|_| {
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                })
+            })?;
+            let anim = owner
+                .anims()
+                .and_then(|anims| anims.get(track_index))
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            let (times, values) = anim
+                .scale_keys()
+                .ok_or_else(|| Self::unsupported(id, slot_index, "scale channel unavailable"))?;
+            lhr_assets::animation::sample_scale_keys(times, &values, time).map_err(|error| {
+                ModelAnimationTickError::Sampling {
+                    evaluator: id,
+                    slot: slot_index,
+                    message: error.to_string(),
+                }
+            })
+        } else {
+            let resource = self.view.live_animation(slot_index).ok_or(
+                ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
+                    slot: slot_index,
+                }),
+            )?;
+            let track = resource
+                .source()
+                .tracks
+                .get(track_index)
+                .ok_or_else(|| Self::unsupported(id, slot_index, "bound track unavailable"))?;
+            track
+                .scale
+                .as_ref()
+                .ok_or_else(|| Self::unsupported(id, slot_index, "scale channel unavailable"))?
+                .sample_scale_channel(time)
+                .map_err(|error| ModelAnimationTickError::Sampling {
+                    evaluator: id,
+                    slot: slot_index,
+                    message: error.to_string(),
+                })
         }
     }
     fn evaluate_frame(
@@ -1217,154 +1371,201 @@ impl OwnedInterpolatorTick<'_> {
         let mut position = None;
         let mut rotation = None;
         let mut scale = None;
-        let mut contributor = None;
-        // The original helper is channel-major: position slots, rotation slots,
-        // scale slots, pose, destination writes, then note dispatch. Numeric
-        // sampling is preflighted within this evaluator; no native arithmetic
-        // exception-prefix claim is made outside the verified sampler domain.
-        for channel in [2u16, 4, 8] {
+        if !self.allow_multi_slot_blend {
+            let mut contributor = None;
+            // The original helper is channel-major: position slots, rotation slots,
+            // scale slots, pose, destination writes, then note dispatch. Numeric
+            // sampling is preflighted within this evaluator; no native arithmetic
+            // exception-prefix claim is made outside the verified sampler domain.
+            for channel in [2u16, 4, 8] {
+                for slot_index in 0..8 {
+                    let binding = evaluator.bindings[slot_index];
+                    let slot = &set.slots[slot_index];
+                    if binding.flags & channel == 0 || !slot.enabled {
+                        continue;
+                    }
+                    // Native ordered comparisons skip nonpositive weights; NaNs
+                    // reach the sampling branch and are explicitly unadmitted.
+                    if slot.weight <= 0. {
+                        continue;
+                    }
+                    if slot.weight.to_bits() != 1f32.to_bits() {
+                        return Err(Self::unsupported(id, slot_index, "non-unit slot weight"));
+                    }
+                    if contributor.is_some_and(|previous| previous != slot_index) {
+                        return Err(Self::unsupported(
+                            id,
+                            slot_index,
+                            "multiple contributing slots",
+                        ));
+                    }
+                    contributor = Some(slot_index);
+                    let time = u32::try_from(slot.current).map_err(|_| {
+                        Self::unsupported(id, slot_index, "negative evaluator time")
+                    })?;
+                    if channel == 2 {
+                        position = Some(self.sample_slot_position(
+                            id,
+                            slot_index,
+                            binding.track_index,
+                            time,
+                        )?);
+                    } else if channel == 4 {
+                        rotation = Some(self.sample_slot_rotation(
+                            id,
+                            slot_index,
+                            binding.track_index,
+                            time,
+                        )?);
+                    } else {
+                        scale = Some(self.sample_slot_scale(
+                            id,
+                            slot_index,
+                            binding.track_index,
+                            time,
+                        )?);
+                    }
+                }
+            }
+        } else {
+            // Multi-slot cross-fade blending: blend all enabled slots with
+            // finite positive weight per channel (2 = position, 4 = rotation,
+            // 8 = scale).
+            let mut pos_acc = [0.0f32; 3];
+            let mut pos_weight = 0.0f32;
+            let mut pos_first = None;
+            let mut pos_count = 0usize;
             for slot_index in 0..8 {
                 let binding = evaluator.bindings[slot_index];
                 let slot = &set.slots[slot_index];
-                if binding.flags & channel == 0 || !slot.enabled {
+                if binding.flags & 2 == 0
+                    || !slot.enabled
+                    || !slot.weight.is_finite()
+                    || slot.weight <= 0.0
+                {
                     continue;
                 }
-                // Native ordered comparisons skip nonpositive weights; NaNs
-                // reach the sampling branch and are explicitly unadmitted.
-                if slot.weight <= 0. {
-                    continue;
-                }
-                if slot.weight.to_bits() != 1f32.to_bits() {
-                    return Err(Self::unsupported(id, slot_index, "non-unit slot weight"));
-                }
-                if contributor.is_some_and(|previous| previous != slot_index) {
-                    return Err(Self::unsupported(
-                        id,
-                        slot_index,
-                        "multiple contributing slots",
-                    ));
-                }
-                contributor = Some(slot_index);
                 let time = u32::try_from(slot.current)
                     .map_err(|_| Self::unsupported(id, slot_index, "negative evaluator time"))?;
-                if let Some(key) = self.view.driver_animation(slot_index) {
-                    let owner = self.animation_sets.get(key).map_err(|_| {
-                        ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
-                            slot: slot_index,
-                        })
-                    })?;
-                    let anim = owner
-                        .anims()
-                        .and_then(|anims| anims.get(binding.track_index))
-                        .ok_or_else(|| {
-                            Self::unsupported(id, slot_index, "bound track unavailable")
-                        })?;
-                    if channel == 2 {
-                        let (times, values) = anim.position_keys().ok_or_else(|| {
-                            Self::unsupported(id, slot_index, "position channel unavailable")
-                        })?;
-                        position = Some(
-                            lhr_assets::animation::sample_position_keys(times, &values, time)
-                                .map_err(|error| ModelAnimationTickError::Sampling {
-                                    evaluator: id,
-                                    slot: slot_index,
-                                    message: error.to_string(),
-                                })?,
-                        );
-                    } else if channel == 4 {
-                        let (times, values) = anim.rotation_keys().ok_or_else(|| {
-                            Self::unsupported(id, slot_index, "rotation channel unavailable")
-                        })?;
-                        rotation = Some(
-                            crate::rotation_animation::sample_rotation_keys(times, &values, time)
-                                .map_err(|error| ModelAnimationTickError::Sampling {
-                                evaluator: id,
-                                slot: slot_index,
-                                message: format!("{error:?}"),
-                            })?,
-                        );
-                    } else {
-                        let (times, values) = anim.scale_keys().ok_or_else(|| {
-                            Self::unsupported(id, slot_index, "scale channel unavailable")
-                        })?;
-                        scale = Some(
-                            lhr_assets::animation::sample_scale_keys(times, &values, time)
-                                .map_err(|error| ModelAnimationTickError::Sampling {
-                                    evaluator: id,
-                                    slot: slot_index,
-                                    message: error.to_string(),
-                                })?,
-                        );
+                let sample =
+                    self.sample_slot_position(id, slot_index, binding.track_index, time)?;
+                if pos_first.is_none() {
+                    pos_first = Some(sample);
+                }
+                let w = slot.weight;
+                for (acc, &component) in pos_acc.iter_mut().zip(&sample) {
+                    *acc += component * w;
+                }
+                pos_weight += w;
+                pos_count += 1;
+            }
+            if pos_count == 1 {
+                position = pos_first;
+            } else if pos_count > 1 && pos_weight.is_finite() && pos_weight > 0.0 {
+                position = Some([
+                    pos_acc[0] / pos_weight,
+                    pos_acc[1] / pos_weight,
+                    pos_acc[2] / pos_weight,
+                ]);
+            } else if pos_count > 1 {
+                position = pos_first;
+            }
+
+            let mut rot_acc = [0.0f32; 4];
+            let mut rot_first: Option<crate::native_transform::SQuat> = None;
+            let mut rot_count = 0usize;
+            for slot_index in 0..8 {
+                let binding = evaluator.bindings[slot_index];
+                let slot = &set.slots[slot_index];
+                if binding.flags & 4 == 0
+                    || !slot.enabled
+                    || !slot.weight.is_finite()
+                    || slot.weight <= 0.0
+                {
+                    continue;
+                }
+                let time = u32::try_from(slot.current)
+                    .map_err(|_| Self::unsupported(id, slot_index, "negative evaluator time"))?;
+                let sample =
+                    self.sample_slot_rotation(id, slot_index, binding.track_index, time)?;
+                let w = slot.weight;
+                if rot_first.is_none() {
+                    rot_first = Some(sample);
+                    for (acc, &component) in rot_acc.iter_mut().zip(&sample.wxyz) {
+                        *acc = component * w;
                     }
                 } else {
-                    let resource = self.view.live_animation(slot_index).ok_or(
-                        ModelAnimationTickError::Interpolator(TickError::MissingAnimationSet {
-                            slot: slot_index,
-                        }),
-                    )?;
-                    let track = resource
-                        .source()
-                        .tracks
-                        .get(binding.track_index)
-                        .ok_or_else(|| {
-                            Self::unsupported(id, slot_index, "bound track unavailable")
-                        })?;
-                    if channel == 2 {
-                        position = Some(
-                            track
-                                .position
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    Self::unsupported(
-                                        id,
-                                        slot_index,
-                                        "position channel unavailable",
-                                    )
-                                })?
-                                .sample_position_channel(time)
-                                .map_err(|error| ModelAnimationTickError::Sampling {
-                                    evaluator: id,
-                                    slot: slot_index,
-                                    message: error.to_string(),
-                                })?,
-                        );
-                    } else if channel == 4 {
-                        rotation = Some(
-                            sample_rotation_channel(
-                                track.rotation.as_ref().ok_or_else(|| {
-                                    Self::unsupported(
-                                        id,
-                                        slot_index,
-                                        "rotation channel unavailable",
-                                    )
-                                })?,
-                                time,
-                            )
-                            .map_err(|error| {
-                                ModelAnimationTickError::Sampling {
-                                    evaluator: id,
-                                    slot: slot_index,
-                                    message: format!("{error:?}"),
-                                }
-                            })?,
-                        );
-                    } else {
-                        scale = Some(
-                            track
-                                .scale
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    Self::unsupported(id, slot_index, "scale channel unavailable")
-                                })?
-                                .sample_scale_channel(time)
-                                .map_err(|error| ModelAnimationTickError::Sampling {
-                                    evaluator: id,
-                                    slot: slot_index,
-                                    message: error.to_string(),
-                                })?,
-                        );
+                    let dot = rot_acc[0] * sample.wxyz[0]
+                        + rot_acc[1] * sample.wxyz[1]
+                        + rot_acc[2] * sample.wxyz[2]
+                        + rot_acc[3] * sample.wxyz[3];
+                    let signed_w = if dot < 0.0 { -w } else { w };
+                    for (acc, &component) in rot_acc.iter_mut().zip(&sample.wxyz) {
+                        *acc += component * signed_w;
                     }
                 }
+                rot_count += 1;
+            }
+            if rot_count == 1 {
+                rotation = rot_first;
+            } else if let Some(first) = rot_first {
+                let len_sq = rot_acc[0] * rot_acc[0]
+                    + rot_acc[1] * rot_acc[1]
+                    + rot_acc[2] * rot_acc[2]
+                    + rot_acc[3] * rot_acc[3];
+                if len_sq.is_finite() && len_sq > 1e-12 {
+                    let inv_len = 1.0 / len_sq.sqrt();
+                    let wxyz = rot_acc.map(|component| {
+                        let normalized = component * inv_len;
+                        if normalized.abs() < 1e-12 {
+                            0.0
+                        } else {
+                            normalized
+                        }
+                    });
+                    rotation = Some(crate::native_transform::SQuat { wxyz });
+                } else {
+                    rotation = Some(first);
+                }
+            }
+
+            let mut scale_acc = [0.0f32; 3];
+            let mut scale_weight = 0.0f32;
+            let mut scale_first = None;
+            let mut scale_count = 0usize;
+            for slot_index in 0..8 {
+                let binding = evaluator.bindings[slot_index];
+                let slot = &set.slots[slot_index];
+                if binding.flags & 8 == 0
+                    || !slot.enabled
+                    || !slot.weight.is_finite()
+                    || slot.weight <= 0.0
+                {
+                    continue;
+                }
+                let time = u32::try_from(slot.current)
+                    .map_err(|_| Self::unsupported(id, slot_index, "negative evaluator time"))?;
+                let sample = self.sample_slot_scale(id, slot_index, binding.track_index, time)?;
+                if scale_first.is_none() {
+                    scale_first = Some(sample);
+                }
+                let w = slot.weight;
+                for (acc, &component) in scale_acc.iter_mut().zip(&sample) {
+                    *acc += component * w;
+                }
+                scale_weight += w;
+                scale_count += 1;
+            }
+            if scale_count == 1 {
+                scale = scale_first;
+            } else if scale_count > 1 && scale_weight.is_finite() && scale_weight > 0.0 {
+                scale = Some([
+                    scale_acc[0] / scale_weight,
+                    scale_acc[1] / scale_weight,
+                    scale_acc[2] / scale_weight,
+                ]);
+            } else if scale_count > 1 {
+                scale = scale_first;
             }
         }
         let destination = evaluator.destination;
@@ -1479,13 +1680,11 @@ impl InterpolatorBackend for OwnedInterpolatorTick<'_> {
 }
 
 impl ModelArena {
-    /// Explicit native model Tick ordering on its actual owned controller.
-    /// Returns whether the nonnull/nonempty entry guard admitted the body.
-    /// This does not select an animation or schedule a scene/game update.
-    pub fn tick_original_model_animation(
+    fn tick_model_animation_inner(
         &mut self,
         model: ModelKey,
         delta: i32,
+        allow_multi_slot_blend: bool,
     ) -> Result<bool, ModelAnimationTickError> {
         let mi = self.model_index(model)?;
         if self.models[mi].closing {
@@ -1495,6 +1694,7 @@ impl ModelArena {
             arena: self,
             model,
             pose_written: false,
+            allow_multi_slot_blend,
         };
         let result = tick_live_model(&mut owner, delta);
         if result.is_err() {
@@ -1508,6 +1708,30 @@ impl ModelArena {
             }
         }
         result
+    }
+
+    /// Explicit native model Tick ordering on its actual owned controller.
+    /// Returns whether the nonnull/nonempty entry guard admitted the body.
+    /// This does not select an animation or schedule a scene/game update.
+    pub fn tick_original_model_animation(
+        &mut self,
+        model: ModelKey,
+        delta: i32,
+    ) -> Result<bool, ModelAnimationTickError> {
+        self.tick_model_animation_inner(model, delta, false)
+    }
+
+    /// Multi-slot cross-fade blended skeletal animation tick on the model's
+    /// actual owned controller. Mirrors [`Self::tick_original_model_animation`]
+    /// while admitting weighted blending across multiple active slots per
+    /// channel (weighted average for position/scale, shortest-arc weighted
+    /// quaternion NLERP for rotation).
+    pub fn tick_blended_model_animation(
+        &mut self,
+        model: ModelKey,
+        delta: i32,
+    ) -> Result<bool, ModelAnimationTickError> {
+        self.tick_model_animation_inner(model, delta, true)
     }
 }
 
@@ -1538,6 +1762,7 @@ impl LiveModelTimesOwner for OwnedModelTick<'_> {
             animation_sets: &self.arena.animation_sets,
             failure: None,
             pose_written: false,
+            allow_multi_slot_blend: self.allow_multi_slot_blend,
         };
         let result = state.tick_with_times(&mut backend, times);
         self.pose_written |= backend.pose_written;
@@ -1571,6 +1796,7 @@ impl ModelArena {
             arena: self,
             model,
             pose_written: false,
+            allow_multi_slot_blend: false,
         };
         let result = tick_live_model_with_times(&mut owner, times);
         if result.is_err() {
@@ -3067,6 +3293,259 @@ mod tests {
         assert!(arena.original_model_controller(model2).unwrap().is_none());
         arena.close(model2).unwrap();
         arena.release(model2.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    fn custom_prs_live_resource(
+        name: &[u8],
+        pos: [f32; 3],
+        rot_wxyz: [f32; 4],
+        scale: [f32; 3],
+    ) -> LiveAnimationResource {
+        let flags: u16 = 2 | 4 | 8;
+        let mut payload = vec![0; 4 + 8];
+        payload[..2].copy_from_slice(&1u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&10u16.to_le_bytes());
+        let name_offset = payload.len() as u32;
+        payload[4..8].copy_from_slice(&name_offset.to_le_bytes());
+        payload.extend_from_slice(name);
+        payload.push(0);
+        let track_offset = payload.len() as u32;
+        payload[8..12].copy_from_slice(&track_offset.to_le_bytes());
+        payload.extend(flags.to_le_bytes());
+        payload.extend(0u16.to_le_bytes());
+        // Channel order in 5DS: ROT (4), POS (2), SCALE (8).
+        for channel in [4u16, 2, 8] {
+            payload.extend(2u16.to_le_bytes());
+            payload.extend(0u16.to_le_bytes());
+            payload.extend(10u16.to_le_bytes());
+            payload.extend(0u16.to_le_bytes());
+            match channel {
+                4 => {
+                    for _ in 0..2 {
+                        for v in rot_wxyz {
+                            payload.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+                2 => {
+                    for _ in 0..2 {
+                        for v in pos {
+                            payload.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {
+                    for _ in 0..2 {
+                        for v in scale {
+                            payload.extend(v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        let mut bytes = b"5DS\0".to_vec();
+        bytes.extend(20u16.to_le_bytes());
+        bytes.extend([0; 8]);
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(payload);
+        let parsed_set = Arc::new(lhr_assets::animation::parse_5ds(&bytes).unwrap());
+        LiveAnimationResource::new(parsed_set, 2).unwrap()
+    }
+
+    #[test]
+    fn blended_tick_cross_fades_position_rotation_and_scale_with_shortest_arc_quaternions() {
+        let mut arena = ModelArena::default();
+        let (model, frames) = load(&mut arena, parsed(&[b"bone"]));
+        let bone = frames[0];
+
+        let half_90 = std::f32::consts::FRAC_PI_4;
+        let q0 = [1.0f32, 0.0, 0.0, 0.0];
+        // Same 90-degree Y rotation encoded in the opposite quaternion hemisphere (dot < 0).
+        let q1_opposite = [-half_90.cos(), 0.0, -half_90.sin(), 0.0];
+
+        let anim0 = custom_prs_live_resource(b"bone", [0.0, 4.0, 8.0], q0, [1.0, 2.0, 3.0]);
+        let anim1 =
+            custom_prs_live_resource(b"bone", [4.0, 8.0, 0.0], q1_opposite, [5.0, 6.0, 7.0]);
+
+        let mut factory = Factory::default();
+        arena
+            .set_original_model_animation(model, Some(&anim0), 0, 0.75, 0, &mut factory)
+            .unwrap();
+        arena
+            .set_original_model_animation(model, Some(&anim1), 1, 0.25, 0, &mut factory)
+            .unwrap();
+
+        // 0.75 / 0.25 blend succeeds without Unsupported("multiple contributing slots").
+        assert!(arena.tick_blended_model_animation(model, 0).unwrap());
+        let pos_75_25 = arena.frame_local_position(bone).unwrap();
+        let scale_75_25 = arena.state(bone).unwrap().scale;
+        let rot_75_25 = arena.state(bone).unwrap().rotation.wxyz;
+        for (actual, expected) in pos_75_25.iter().zip([1.0f32, 5.0, 6.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        for (actual, expected) in scale_75_25.iter().zip([2.0f32, 3.0, 4.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        let raw_w = 0.75 + 0.25 * half_90.cos();
+        let raw_y = 0.25 * half_90.sin();
+        let norm = (raw_w * raw_w + raw_y * raw_y).sqrt();
+        let expected_rot_75_25 = [raw_w / norm, 0.0, raw_y / norm, 0.0];
+        for (actual, expected) in rot_75_25.iter().zip(expected_rot_75_25) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        // 0.5 / 0.5 blend: exact midpoint along shortest arc (45 deg around Y).
+        arena
+            .set_original_model_animation_blend(model, 0, 0.5)
+            .unwrap();
+        arena
+            .set_original_model_animation_blend(model, 1, 0.5)
+            .unwrap();
+        assert!(arena.tick_blended_model_animation(model, 40).unwrap());
+        let pos_50_50 = arena.frame_local_position(bone).unwrap();
+        let scale_50_50 = arena.state(bone).unwrap().scale;
+        let rot_50_50 = arena.state(bone).unwrap().rotation.wxyz;
+        for (actual, expected) in pos_50_50.iter().zip([2.0f32, 6.0, 4.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        for (actual, expected) in scale_50_50.iter().zip([3.0f32, 4.0, 5.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        let half_45 = std::f32::consts::FRAC_PI_8;
+        let expected_rot_50_50 = [half_45.cos(), 0.0, half_45.sin(), 0.0];
+        for (actual, expected) in rot_50_50.iter().zip(expected_rot_50_50) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        // Opposite-hemisphere identical rotation (q and -q) at 0.5 / 0.5 stays normalized, never cancels.
+        let anim_neg_id =
+            custom_prs_live_resource(b"bone", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [1.0; 3]);
+        arena
+            .set_original_model_animation(model, Some(&anim_neg_id), 1, 0.5, 0, &mut factory)
+            .unwrap();
+        assert!(arena.tick_blended_model_animation(model, 40).unwrap());
+        let rot_same = arena.state(bone).unwrap().rotation.wxyz;
+        for (actual, expected) in rot_same.iter().zip([1.0f32, 0.0, 0.0, 0.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        arena.close(model).unwrap();
+        arena.release(model.root()).unwrap();
+        assert_eq!(arena.live_frame_count(), 0);
+    }
+
+    #[test]
+    fn blended_tick_supports_driver_animation_sets_and_skips_inactive_or_nonpositive_slots() {
+        use crate::animation_set_keys::{
+            AnimationSetData, FrameAnim, ANIMF_POS, ANIMF_ROT, ANIMF_SCALE,
+        };
+        let build_driver_set =
+            |arena: &mut ModelArena, pos: [f32; 3], rot_wxyz: [f32; 4], scale: [f32; 3]| {
+                let push_f32 = |words: &mut Vec<u16>, v: f32| {
+                    let bits = v.to_bits();
+                    words.push((bits & 0xffff) as u16);
+                    words.push((bits >> 16) as u16);
+                };
+                let mut keys_words = vec![(ANIMF_ROT | ANIMF_POS | ANIMF_SCALE) as u16, 0];
+                keys_words.push(1);
+                keys_words.push(0);
+                for v in rot_wxyz {
+                    push_f32(&mut keys_words, v);
+                }
+                keys_words.push(1);
+                keys_words.push(0);
+                for v in pos {
+                    push_f32(&mut keys_words, v);
+                }
+                keys_words.push(1);
+                keys_words.push(0);
+                for v in scale {
+                    push_f32(&mut keys_words, v);
+                }
+                let key = arena.animation_sets_mut().create();
+                let owner = arena.animation_sets_mut().get_mut(key).unwrap();
+                owner.set_options(2);
+                owner.data = Some(AnimationSetData {
+                    num_anims: 1,
+                    end_time: 10,
+                    anims: vec![FrameAnim {
+                        frame_name: b"boneA".to_vec(),
+                        keys_words,
+                        guard_lo: 0,
+                        guard_hi: 0,
+                    }],
+                });
+                key
+            };
+
+        let mut arena = ModelArena::default();
+        let (model, frames) = load(&mut arena, parsed(&[b"boneA"]));
+        let bone = frames[0];
+
+        let half_90 = std::f32::consts::FRAC_PI_4;
+        let set0 = build_driver_set(
+            &mut arena,
+            [10.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        let set1 = build_driver_set(
+            &mut arena,
+            [2.0, 8.0, 4.0],
+            [-half_90.cos(), 0.0, 0.0, -half_90.sin()],
+            [5.0, 5.0, 5.0],
+        );
+        let set2 = build_driver_set(
+            &mut arena,
+            [999.0, 999.0, 999.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [99.0, 99.0, 99.0],
+        );
+
+        let mut factory = Factory::default();
+        // Unnormalized weights 3.0 and 1.0 normalize to 0.75 / 0.25.
+        arena
+            .set_original_model_animation_set(model, Some(set0), 0, 3.0, 0, &mut factory)
+            .unwrap();
+        arena
+            .set_original_model_animation_set(model, Some(set1), 1, 1.0, 0, &mut factory)
+            .unwrap();
+        // Zero-weight slot 2 must not contribute.
+        arena
+            .set_original_model_animation_set(model, Some(set2), 2, 0.0, 0, &mut factory)
+            .unwrap();
+
+        assert!(arena.tick_blended_model_animation(model, 0).unwrap());
+        let pos = arena.frame_local_position(bone).unwrap();
+        let scale = arena.state(bone).unwrap().scale;
+        let rot = arena.state(bone).unwrap().rotation.wxyz;
+        for (actual, expected) in pos.iter().zip([8.0f32, 2.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        for (actual, expected) in scale.iter().zip([2.0f32, 2.0, 2.0]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+        let raw_w = 3.0 + 1.0 * half_90.cos();
+        let raw_z = 1.0 * half_90.sin();
+        let norm = (raw_w * raw_w + raw_z * raw_z).sqrt();
+        for (actual, expected) in rot.iter().zip([raw_w / norm, 0.0, 0.0, raw_z / norm]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+        }
+
+        // Verify NaN weight slot is also skipped cleanly in blended mode.
+        arena
+            .set_original_model_animation_blend(model, 2, f32::NAN)
+            .unwrap();
+        assert!(arena.tick_blended_model_animation(model, 40).unwrap());
+        assert_eq!(arena.frame_local_position(bone).unwrap(), pos);
+
+        arena.close(model).unwrap();
+        arena.release(model.root()).unwrap();
+        assert_eq!(arena.animation_sets_mut().release(set0), Ok(0));
+        assert_eq!(arena.animation_sets_mut().release(set1), Ok(0));
+        assert_eq!(arena.animation_sets_mut().release(set2), Ok(0));
+        assert_eq!(arena.animation_sets().live_count(), 0);
         assert_eq!(arena.live_frame_count(), 0);
     }
 }

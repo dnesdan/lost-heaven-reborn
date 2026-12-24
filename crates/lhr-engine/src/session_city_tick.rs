@@ -23,11 +23,12 @@
 //!   - `C_bridge::AI` (`GAME 0x567fb0`, RVA `0x167fb0`)
 //!   - `C_bridge::Update` (`GAME 0x568540`, RVA `0x168540`)
 //!
-//! Host ownership invariant: [`tick_city_actors`] creates zero new arena
-//! frames, sounds, poses, dynamic collisions, or using-objects, and lazily
-//! loads at most one shared pedestrian walk `AnimationSetKey` (cached in
-//! [`CityTickState::pedestrian_walk_anim_set`] and released by
-//! [`release_city_tick_state`]). Every pre-existing frame whose visibility or
+//! Host ownership invariant: [`tick_city_actors`] and
+//! [`tick_cutscene_human_animations`] create zero new arena frames, sounds,
+//! poses, dynamic collisions, or using-objects, and lazily load at most the
+//! shared animation sets cached on [`CityTickState`] (walk, idle, alt-idle,
+//! hit, death, and seated passenger), all released by
+//! [`release_city_tick_state`]. Every pre-existing frame whose visibility or
 //! parent link is modified is recorded in [`CityTickState::saved_frames`], and
 //! every masked animation callback flag is recorded in
 //! [`CityTickState::saved_ped_callback_flags`]; all are cleanly restored by
@@ -39,7 +40,7 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::actor_world::{ActorSource, ActorVtable};
-use crate::animation_blending::I3DANIMOP_LOOP;
+use crate::animation_blending::{I3DANIMOP_LOOP, I3DANIMOP_ONCE};
 use crate::animation_catalog::original_anim_info_name;
 use crate::animation_set_store::{open_animation_set_from_installation, AnimationSetKey};
 use crate::bridge_actor::{PARNIKS, PARNIK_NODES, PARNIK_ROUTES};
@@ -112,12 +113,37 @@ const PED_MAX_PATH_NODES: usize = 8;
 const ANIM_PED_WALK_PRIMARY: u32 = 0x0006; // "walk1.i3d"
 const ANIM_PED_WALK_FALLBACK: u32 = 0x0005; // "run1.i3d"
 
-/// `ORIGINAL_ANIMATION_CATALOG` code for standing human breathing idle loop.
+/// `ORIGINAL_ANIMATION_CATALOG` codes for standing human breathing idle loops.
 const ANIM_HUMAN_IDLE_PRIMARY: u32 = 0x0001; // "breath01a.i3d" ("anims/breath01a.5ds")
+const ANIM_HUMAN_IDLE_ALT: u32 = 0x0002; // "breath01b.i3d" ("anims/breath01b.5ds")
+
+/// `ORIGINAL_ANIMATION_CATALOG` codes for NPC combat hit reactions (`I3DANIMOP_ONCE`).
+const ANIM_HUMAN_HIT_PRIMARY: u32 = 0x00ca; // "zasah Sm bricho.i3d"
+const ANIM_HUMAN_HIT_FALLBACK: u32 = 0x00c4; // "zasah Sm rameno FR.i3d"
+
+/// `ORIGINAL_ANIMATION_CATALOG` codes for NPC combat death collapse (`I3DANIMOP_ONCE`).
+const ANIM_HUMAN_DEATH_PRIMARY: u32 = 0x0086; // "smrt stoj bricho A.i3d"
+const ANIM_HUMAN_DEATH_FALLBACK: u32 = 0x006a; // "smrt pad dozadu.I3D"
+
+/// `ORIGINAL_ANIMATION_CATALOG` codes for seated car passenger idle loop.
+const ANIM_HUMAN_PASSENGER_PRIMARY: u32 = 0x00f8; // "AutoSpolStativ.i3d"
+const ANIM_HUMAN_PASSENGER_FALLBACK: u32 = 0x00f6; // "AutoRidicStativ.i3d"
+
+/// Hit reaction stagger duration (ms) before resuming normal idle/walk playback.
+const NPC_HIT_ANIM_DURATION_MS: u32 = 450;
+
+/// Reference walking speed (m/s) for stride-synced pedestrian walk animation playback.
+const PED_WALK_STRIDE_REF_MPS: f32 = 1.55;
+
+/// Minimum frame displacement (m) to treat a pedestrian as actively walking.
+const PED_MIN_WALK_DISPLACEMENT_M: f32 = 0.002;
 
 /// Horizontal spawn radius (meters) around Tommy's taxi in `MISE01` within
 /// which mission companions (Paulie & Sam) board the taxi once Tommy gets in.
 const MISE01_TAXI_BOARD_RADIUS_M: f32 = 20.0;
+
+/// Car-local passenger seat positions for `MISE01` seated companions (Paulie & Sam).
+const MISE01_PASSENGER_SEAT_OFFSETS: [[f32; 3]; 2] = [[-0.42, 0.25, -0.50], [0.42, 0.25, -0.50]];
 
 /// Unowned note/boundary callback flags (`0x1200 | 0x800`) masked off
 /// pedestrian bone child frames while walk playback runs, restored cleanly
@@ -190,6 +216,12 @@ pub struct ActivePedestrianState {
     pub pos: [f32; 3],
     pub yaw: f32,
     pub speed_mps: f32,
+    /// `true` when currently bound to `walk1`, `false` when bound to `breath01a` idle.
+    pub is_walking_anim: bool,
+    /// `true` once defeated in combat (stops walking, collapses via death anim).
+    pub defeated: bool,
+    /// Remaining hit-flinch animation duration (ms) before resuming idle/walk.
+    pub hit_anim_ms: u32,
 }
 
 /// Runtime idle-animation and taxi-boarding state for one mission human/enemy/player actor.
@@ -201,6 +233,8 @@ pub struct ActiveMissionHumanState {
     pub spawn_pos: [f32; 3],
     pub bound_idle_anim: bool,
     pub boarded_taxi: bool,
+    pub defeated: bool,
+    pub hit_anim_ms: u32,
 }
 
 /// Persistent Living City AI runtime state stored inside `GameplayTickHost`
@@ -221,17 +255,42 @@ pub struct CityTickState {
     /// Guards one-shot lazy loading of [`Self::pedestrian_walk_anim_set`].
     pub pedestrian_walk_anim_attempted: bool,
     /// Shared looping breathing idle `.5ds` animation set (`breath01a.5ds`)
-    /// lazily loaded for mission humans/enemies and released cleanly in
-    /// [`release_city_tick_state`].
+    /// lazily loaded for pedestrians, mission humans, and cutscene characters,
+    /// and released cleanly in [`release_city_tick_state`].
     pub human_idle_anim_set: Option<AnimationSetKey>,
     /// Guards one-shot lazy loading of [`Self::human_idle_anim_set`].
     pub human_idle_anim_attempted: bool,
-    /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
-    /// pedestrian child frames while walk playback runs, restored cleanly in
+    /// Optional variety breathing idle `.5ds` animation set (`breath01b.5ds`)
+    /// lazily loaded for cutscene characters and released cleanly in
     /// [`release_city_tick_state`].
+    pub human_idle_alt_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::human_idle_alt_anim_set`].
+    pub human_idle_alt_anim_attempted: bool,
+    /// Shared one-shot combat hit flinch `.5ds` animation set (`zasah Sm bricho`)
+    /// lazily loaded for NPCs and released cleanly in [`release_city_tick_state`].
+    pub human_hit_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::human_hit_anim_set`].
+    pub human_hit_anim_attempted: bool,
+    /// Shared one-shot combat death collapse `.5ds` animation set (`smrt stoj bricho A`)
+    /// lazily loaded for NPCs and released cleanly in [`release_city_tick_state`].
+    pub human_death_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::human_death_anim_set`].
+    pub human_death_anim_attempted: bool,
+    /// Shared looping seated car passenger `.5ds` animation set (`AutoSpolStativ`)
+    /// lazily loaded for `MISE01` companions and released cleanly in
+    /// [`release_city_tick_state`].
+    pub human_passenger_anim_set: Option<AnimationSetKey>,
+    /// Guards one-shot lazy loading of [`Self::human_passenger_anim_set`].
+    pub human_passenger_anim_attempted: bool,
+    /// Original note/boundary callback flags (`0x1200 | 0x800`) masked off
+    /// pedestrian/human child frames while animation playback runs, restored
+    /// cleanly in [`release_city_tick_state`].
     pub saved_ped_callback_flags: Vec<(FrameKey, u32)>,
-    /// Pedestrian models currently bound to [`Self::pedestrian_walk_anim_set`].
+    /// Pedestrian models currently bound to city-tick animation sets.
     pub animated_ped_models: Vec<ModelKey>,
+    /// Cutscene human models discovered by [`tick_cutscene_human_animations`]
+    /// and bound to shared breathing idle loops, unbound in [`release_city_tick_state`].
+    pub cutscene_human_models: Vec<ModelKey>,
     /// Cached headlight/taillight frame lists per inspected car root so
     /// nighttime headlight activation avoids walking car hierarchies every tick.
     pub lit_car_headlights: Vec<(FrameKey, Vec<FrameKey>)>,
@@ -283,8 +342,18 @@ pub fn tick_city_actors(
 /// `BridgeRelease`, `TrafficCarRelease`, or `RailwayRelease` during terminal
 /// disposal; guarantees zero resource leaks across all 44 `MissionOwnedCounts`.
 pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut CityTickState) {
-    // Stop and unbind looping walk animations on every animated pedestrian model
-    // before releasing the shared animation set so refcounts return to zero.
+    let owned_anim_sets: [Option<AnimationSetKey>; 6] = [
+        state.pedestrian_walk_anim_set,
+        state.human_idle_anim_set,
+        state.human_idle_alt_anim_set,
+        state.human_hit_anim_set,
+        state.human_death_anim_set,
+        state.human_passenger_anim_set,
+    ];
+    let is_owned_anim_set = |key: AnimationSetKey| owned_anim_sets.contains(&Some(key));
+
+    // Stop and unbind animations on every animated pedestrian model before
+    // releasing any shared animation set so refcounts return to zero.
     for model in state.animated_ped_models.drain(..) {
         let root = model.root();
         if session
@@ -300,28 +369,22 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
         }
     }
 
-    // Stop and unbind looping idle breathing animations on mission human/enemy
-    // models before releasing the shared idle animation set.
-    let idle_key_for_unbind = state.human_idle_anim_set;
-    for human in state.mission_humans.drain(..) {
-        if !human.bound_idle_anim {
-            continue;
-        }
-        let model = ModelKey(human.frame);
+    // Defensive unbind for any tracked pedestrian whose model still holds one
+    // of our owned animation sets.
+    for ped in &state.pedestrians {
+        let model = ModelKey(ped.frame);
         if session
             .arena
-            .state(human.frame)
+            .state(ped.frame)
             .is_ok_and(|st| st.kind == FrameKind::Model)
             && session.arena.model(model).is_ok()
         {
-            let still_ours = idle_key_for_unbind.is_some_and(|idle_key| {
-                session
-                    .arena
-                    .original_model_driver_animation_set(model, 0)
-                    .ok()
-                    .flatten()
-                    == Some(idle_key)
-            });
+            let still_ours = session
+                .arena
+                .original_model_driver_animation_set(model, 0)
+                .ok()
+                .flatten()
+                .is_some_and(is_owned_anim_set);
             if still_ours {
                 let _ = session.arena.stop_original_model_animation(model, 0);
                 let _ = session
@@ -331,22 +394,77 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
         }
     }
 
-    // Restore original unowned callback flag bits on still-live pedestrian and
-    // mission human bones.
+    // Stop and unbind idle, passenger, hit, or death animations on mission
+    // human/enemy models before releasing shared animation sets.
+    for human in state.mission_humans.drain(..) {
+        let model = ModelKey(human.frame);
+        if session
+            .arena
+            .state(human.frame)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+            && session.arena.model(model).is_ok()
+        {
+            let still_ours = session
+                .arena
+                .original_model_driver_animation_set(model, 0)
+                .ok()
+                .flatten()
+                .is_some_and(is_owned_anim_set);
+            if still_ours {
+                let _ = session.arena.stop_original_model_animation(model, 0);
+                let _ = session
+                    .arena
+                    .set_model_animation_set_host(model, None, 0, 0.0, 0);
+            }
+        }
+    }
+
+    // Stop and unbind breathing idle animations on discovered cutscene human
+    // models before releasing shared animation sets.
+    for model in state.cutscene_human_models.drain(..) {
+        let root = model.root();
+        if session
+            .arena
+            .state(root)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+            && session.arena.model(model).is_ok()
+        {
+            let still_ours = session
+                .arena
+                .original_model_driver_animation_set(model, 0)
+                .ok()
+                .flatten()
+                .is_some_and(is_owned_anim_set);
+            if still_ours {
+                let _ = session.arena.stop_original_model_animation(model, 0);
+                let _ = session
+                    .arena
+                    .set_model_animation_set_host(model, None, 0, 0.0, 0);
+            }
+        }
+    }
+
+    // Restore original unowned callback flag bits on still-live pedestrian,
+    // mission human, and cutscene human bones.
     for (child, bits) in state.saved_ped_callback_flags.drain(..) {
         if session.arena.frame(child).is_ok() {
             let _ = session.arena.graph.change_flags(child, 0, bits);
         }
     }
 
-    // Release caller reference on the shared pedestrian walk animation set.
-    if let Some(walk_key) = state.pedestrian_walk_anim_set.take() {
-        let _ = session.arena.animation_sets_mut().release(walk_key);
-    }
-
-    // Release caller reference on the shared human idle breathing animation set.
-    if let Some(idle_key) = state.human_idle_anim_set.take() {
-        let _ = session.arena.animation_sets_mut().release(idle_key);
+    // Release caller references on every shared animation set owned by CityTickState.
+    for anim_key in [
+        state.pedestrian_walk_anim_set.take(),
+        state.human_idle_anim_set.take(),
+        state.human_idle_alt_anim_set.take(),
+        state.human_hit_anim_set.take(),
+        state.human_death_anim_set.take(),
+        state.human_passenger_anim_set.take(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = session.arena.animation_sets_mut().release(anim_key);
     }
 
     // Clear activation flags on pooled traffic cars still tracked by statics.
@@ -1888,6 +2006,26 @@ fn load_pedestrian_anim_set(
     }
 }
 
+fn mask_unowned_callback_flags(
+    arena: &mut ModelArena,
+    saved_callback_flags: &mut Vec<(FrameKey, u32)>,
+    model: ModelKey,
+) {
+    let Ok(model_frames) = arena.model(model).map(|m| m.frames.clone()) else {
+        return;
+    };
+    for child in model_frames {
+        if !saved_callback_flags.iter().any(|&(f, _)| f == child) {
+            if let Ok(st) = arena.state(child) {
+                let bits = st.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
+                if bits != 0 && arena.graph.change_flags(child, bits, 0).is_ok() {
+                    saved_callback_flags.push((child, bits));
+                }
+            }
+        }
+    }
+}
+
 fn ensure_pedestrian_walk_anim_set(
     session: &mut MissionLoadSession,
     state: &mut CityTickState,
@@ -1910,13 +2048,102 @@ fn ensure_pedestrian_walk_anim_set(
     walk_set
 }
 
-fn bind_pedestrian_walk_animation(
+fn ensure_human_idle_alt_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.human_idle_alt_anim_set.is_some() {
+        return state.human_idle_alt_anim_set;
+    }
+    if state.human_idle_alt_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.human_idle_alt_anim_attempted = true;
+    let alt_set = load_pedestrian_anim_set(session, ANIM_HUMAN_IDLE_ALT);
+    if let Some(key) = alt_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_LOOP);
+        }
+    }
+    state.human_idle_alt_anim_set = alt_set;
+    alt_set
+}
+
+fn ensure_human_hit_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.human_hit_anim_set.is_some() {
+        return state.human_hit_anim_set;
+    }
+    if state.human_hit_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.human_hit_anim_attempted = true;
+    let hit_set = load_pedestrian_anim_set(session, ANIM_HUMAN_HIT_PRIMARY)
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_HIT_FALLBACK));
+    if let Some(key) = hit_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_ONCE);
+        }
+    }
+    state.human_hit_anim_set = hit_set;
+    hit_set
+}
+
+fn ensure_human_death_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.human_death_anim_set.is_some() {
+        return state.human_death_anim_set;
+    }
+    if state.human_death_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.human_death_anim_attempted = true;
+    let death_set = load_pedestrian_anim_set(session, ANIM_HUMAN_DEATH_PRIMARY)
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_DEATH_FALLBACK));
+    if let Some(key) = death_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_ONCE);
+        }
+    }
+    state.human_death_anim_set = death_set;
+    death_set
+}
+
+fn ensure_human_passenger_anim_set(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+) -> Option<AnimationSetKey> {
+    if state.human_passenger_anim_set.is_some() {
+        return state.human_passenger_anim_set;
+    }
+    if state.human_passenger_anim_attempted || session.host_message_pump.mode().is_none() {
+        return None;
+    }
+    state.human_passenger_anim_attempted = true;
+    let pass_set = load_pedestrian_anim_set(session, ANIM_HUMAN_PASSENGER_PRIMARY)
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_PASSENGER_FALLBACK))
+        .or_else(|| load_pedestrian_anim_set(session, ANIM_HUMAN_IDLE_PRIMARY));
+    if let Some(key) = pass_set {
+        if let Ok(owner) = session.arena.animation_sets_mut().get_mut(key) {
+            owner.set_options(I3DANIMOP_LOOP);
+        }
+    }
+    state.human_passenger_anim_set = pass_set;
+    pass_set
+}
+
+fn bind_pedestrian_loop_animation(
     arena: &mut ModelArena,
     saved_ped_callback_flags: &mut Vec<(FrameKey, u32)>,
     animated_ped_models: &mut Vec<ModelKey>,
     prng_state: &mut u32,
     ped_frame: FrameKey,
-    walk_set: AnimationSetKey,
+    anim_set: AnimationSetKey,
+    stagger: bool,
 ) -> bool {
     if !arena
         .state(ped_frame)
@@ -1925,39 +2152,181 @@ fn bind_pedestrian_walk_animation(
         return false;
     }
     let model = ModelKey(ped_frame);
-    if animated_ped_models.contains(&model) {
-        return true;
-    }
-    let Ok(model_frames) = arena.model(model).map(|m| m.frames.clone()) else {
+    if arena.model(model).is_err() {
         return false;
-    };
-    for child in model_frames {
-        if !saved_ped_callback_flags.iter().any(|&(f, _)| f == child) {
-            if let Ok(st) = arena.state(child) {
-                let bits = st.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
-                if bits != 0 && arena.graph.change_flags(child, bits, 0).is_ok() {
-                    saved_ped_callback_flags.push((child, bits));
-                }
-            }
-        }
     }
+    mask_unowned_callback_flags(arena, saved_ped_callback_flags, model);
     if arena
-        .set_model_animation_set_host(model, Some(walk_set), 0, 1.0, I3DANIMOP_LOOP as i32)
+        .set_model_animation_set_host(model, Some(anim_set), 0, 1.0, I3DANIMOP_LOOP as i32)
         .is_ok()
     {
-        let duration_ms = arena
-            .animation_sets()
-            .get(walk_set)
-            .map(|owner| owner.end_time_ms())
-            .unwrap_or(0);
-        if duration_ms > 0 {
-            let stagger_ms = ((next_prng(prng_state) as usize) % (duration_ms as usize)) as i32;
-            let _ = arena.set_original_model_animation_time(model, 0, stagger_ms);
+        if stagger {
+            let duration_ms = arena
+                .animation_sets()
+                .get(anim_set)
+                .map(|owner| owner.end_time_ms())
+                .unwrap_or(0);
+            if duration_ms > 0 {
+                let stagger_ms = ((next_prng(prng_state) as usize) % (duration_ms as usize)) as i32;
+                let _ = arena.set_original_model_animation_time(model, 0, stagger_ms);
+            }
         }
-        animated_ped_models.push(model);
+        if !animated_ped_models.contains(&model) {
+            animated_ped_models.push(model);
+        }
         true
     } else {
         false
+    }
+}
+
+fn compute_pedestrian_stride_delta_ms(dt_ms: u32, speed_mps: f32) -> i32 {
+    if !speed_mps.is_finite() || speed_mps <= 0.0 {
+        return (dt_ms as f32).clamp(6.0, 45.0).round() as i32;
+    }
+    ((dt_ms as f32) * (speed_mps / PED_WALK_STRIDE_REF_MPS))
+        .clamp(6.0, 45.0)
+        .round() as i32
+}
+
+/// Trigger a combat hit-flinch or death-collapse reaction on a live pedestrian
+/// or mission human matching `target_frame_id` (`frame.0 == target_frame_id`).
+///
+/// - When `defeated` is `true`, marks `defeated = true` (halting walking),
+///   lazily loads `human_death_anim_set` (`0x0086`, fallback `0x006a`), and
+///   binds it with `I3DANIMOP_ONCE` (`1`) so subsequent ticks collapse the
+///   character cleanly to the ground.
+/// - When `defeated` is `false`, sets `hit_anim_ms = 450`, lazily loads
+///   `human_hit_anim_set` (`0x00ca`, fallback `0x00c4`), and binds it with
+///   `I3DANIMOP_ONCE` (`1`); once `hit_anim_ms` expires, normal idle/walk
+///   playback resumes automatically.
+pub fn trigger_pedestrian_combat_reaction(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    target_frame_id: u32,
+    defeated: bool,
+) {
+    if native_precision::current_precision().is_some() {
+        trigger_pedestrian_combat_reaction_inner(session, state, target_frame_id, defeated);
+    } else {
+        Pc24PrecisionState::run_owner(
+            session,
+            |s| &mut s.precision,
+            |s| trigger_pedestrian_combat_reaction_inner(s, state, target_frame_id, defeated),
+        );
+    }
+}
+
+fn trigger_pedestrian_combat_reaction_inner(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    target_frame_id: u32,
+    defeated: bool,
+) {
+    if let Some(ped_idx) = state
+        .pedestrians
+        .iter()
+        .position(|ped| ped.frame.0 == target_frame_id)
+    {
+        if !defeated && state.pedestrians[ped_idx].defeated {
+            return;
+        }
+        let frame = state.pedestrians[ped_idx].frame;
+        if session.arena.frame(frame).is_err() {
+            return;
+        }
+        if defeated {
+            state.pedestrians[ped_idx].defeated = true;
+            state.pedestrians[ped_idx].hit_anim_ms = 0;
+            state.pedestrians[ped_idx].is_walking_anim = false;
+        } else {
+            state.pedestrians[ped_idx].hit_anim_ms = NPC_HIT_ANIM_DURATION_MS;
+            state.pedestrians[ped_idx].is_walking_anim = false;
+        }
+        let anim_set = if defeated {
+            ensure_human_death_anim_set(session, state)
+        } else {
+            ensure_human_hit_anim_set(session, state)
+        };
+        if let Some(set_key) = anim_set {
+            let model = ModelKey(frame);
+            if session
+                .arena
+                .state(frame)
+                .is_ok_and(|st| st.kind == FrameKind::Model)
+                && session.arena.model(model).is_ok()
+            {
+                mask_unowned_callback_flags(
+                    &mut session.arena,
+                    &mut state.saved_ped_callback_flags,
+                    model,
+                );
+                if session
+                    .arena
+                    .set_model_animation_set_host(
+                        model,
+                        Some(set_key),
+                        0,
+                        1.0,
+                        I3DANIMOP_ONCE as i32,
+                    )
+                    .is_ok()
+                    && !state.animated_ped_models.contains(&model)
+                {
+                    state.animated_ped_models.push(model);
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(human_idx) = state
+        .mission_humans
+        .iter()
+        .position(|human| human.frame.0 == target_frame_id)
+    {
+        if !defeated && state.mission_humans[human_idx].defeated {
+            return;
+        }
+        let frame = state.mission_humans[human_idx].frame;
+        if session.arena.frame(frame).is_err() {
+            return;
+        }
+        if defeated {
+            state.mission_humans[human_idx].defeated = true;
+            state.mission_humans[human_idx].hit_anim_ms = 0;
+            state.mission_humans[human_idx].bound_idle_anim = false;
+        } else {
+            state.mission_humans[human_idx].hit_anim_ms = NPC_HIT_ANIM_DURATION_MS;
+            state.mission_humans[human_idx].bound_idle_anim = false;
+        }
+        let anim_set = if defeated {
+            ensure_human_death_anim_set(session, state)
+        } else {
+            ensure_human_hit_anim_set(session, state)
+        };
+        if let Some(set_key) = anim_set {
+            let model = ModelKey(frame);
+            if session
+                .arena
+                .state(frame)
+                .is_ok_and(|st| st.kind == FrameKind::Model)
+                && session.arena.model(model).is_ok()
+            {
+                mask_unowned_callback_flags(
+                    &mut session.arena,
+                    &mut state.saved_ped_callback_flags,
+                    model,
+                );
+                let _ = session.arena.set_model_animation_set_host(
+                    model,
+                    Some(set_key),
+                    0,
+                    1.0,
+                    I3DANIMOP_ONCE as i32,
+                );
+            }
+        }
     }
 }
 
@@ -2101,6 +2470,9 @@ fn tick_pedestrians(
                         pos: start_pos,
                         yaw: init_yaw,
                         speed_mps: flush_pc24(speed),
+                        is_walking_anim: false,
+                        defeated: false,
+                        hit_anim_ms: 0,
                     });
                     spawned_for_gen += 1;
                 }
@@ -2141,15 +2513,20 @@ fn tick_pedestrians(
         state.pedestrians.push(ped);
     }
 
-    // Lazily load the shared looping walk `.5ds` animation set once any
-    // pedestrian is active, then bind unbound pedestrian models with staggered
-    // phases so pedestrians walk naturally instead of marching in lockstep.
-    let walk_anim_set = if state.pedestrians.is_empty() {
-        None
+    // Lazily load both the shared walk loop (`walk1`) and the standing breathing
+    // idle loop (`breath01a`) once any pedestrian is active, then bind newly
+    // spawned pedestrian models with staggered phases so they do not march in lockstep.
+    let (walk_anim_set, idle_anim_set) = if state.pedestrians.is_empty() {
+        (None, None)
     } else {
-        ensure_pedestrian_walk_anim_set(session, state)
+        (
+            ensure_pedestrian_walk_anim_set(session, state),
+            ensure_human_idle_anim_set(session, state),
+        )
     };
-    if let Some(walk_set) = walk_anim_set {
+    let distinct_idle_set = idle_anim_set.filter(|&idle| Some(idle) != walk_anim_set);
+
+    if walk_anim_set.is_some() || distinct_idle_set.is_some() {
         let CityTickState {
             pedestrians,
             saved_ped_callback_flags,
@@ -2157,16 +2534,38 @@ fn tick_pedestrians(
             prng_state,
             ..
         } = state;
-        for ped in pedestrians.iter() {
-            if session.arena.frame(ped.frame).is_ok() {
-                bind_pedestrian_walk_animation(
+        for ped in pedestrians.iter_mut() {
+            if ped.defeated || ped.hit_anim_ms > 0 || session.arena.frame(ped.frame).is_err() {
+                continue;
+            }
+            let model = ModelKey(ped.frame);
+            if animated_ped_models.contains(&model) {
+                continue;
+            }
+            if let Some(walk_set) = walk_anim_set {
+                if bind_pedestrian_loop_animation(
                     &mut session.arena,
                     saved_ped_callback_flags,
                     animated_ped_models,
                     prng_state,
                     ped.frame,
                     walk_set,
-                );
+                    true,
+                ) {
+                    ped.is_walking_anim = true;
+                }
+            } else if let Some(idle_set) = distinct_idle_set {
+                if bind_pedestrian_loop_animation(
+                    &mut session.arena,
+                    saved_ped_callback_flags,
+                    animated_ped_models,
+                    prng_state,
+                    ped.frame,
+                    idle_set,
+                    true,
+                ) {
+                    ped.is_walking_anim = false;
+                }
             }
         }
     }
@@ -2178,93 +2577,194 @@ fn tick_pedestrians(
     let CityTickState {
         pedestrians,
         traffic_cars,
+        saved_ped_callback_flags,
         animated_ped_models,
+        prng_state,
         ..
     } = state;
 
     for ped in pedestrians.iter_mut() {
-        if ped.waypoints.is_empty() || session.arena.frame(ped.frame).is_err() {
+        if session.arena.frame(ped.frame).is_err() {
             continue;
         }
-        let target = ped.waypoints[ped.waypoint_idx % ped.waypoints.len()];
-        let dx = target[0] - ped.pos[0];
-        let dz = target[2] - ped.pos[2];
-        let dist = (dx * dx + dz * dz).sqrt();
+        let model = ModelKey(ped.frame);
 
-        if dist <= PED_WAYPOINT_REACH_M || !dist.is_finite() {
-            ped.waypoint_idx = (ped.waypoint_idx + 1) % ped.waypoints.len();
-            continue;
-        }
-
-        // Yield briefly if player or an active traffic car is right in front.
-        let dir_x = dx / dist;
-        let dir_z = dz / dist;
-        let mut blocked = false;
-        if let Some(pp) = player_pos {
-            let pdx = pp[0] - ped.pos[0];
-            let pdz = pp[2] - ped.pos[2];
-            if pdx * pdx + pdz * pdz < yield_r2 && (pdx * dir_x + pdz * dir_z) > 0.0 {
-                blocked = true;
-            }
-        }
-        if !blocked {
-            for car in traffic_cars.iter() {
-                let cdx = car.pos[0] - ped.pos[0];
-                let cdz = car.pos[2] - ped.pos[2];
-                if cdx * cdx + cdz * cdz < yield_r2 && (cdx * dir_x + cdz * dir_z) > 0.0 {
-                    blocked = true;
-                    break;
-                }
-            }
-        }
-        if blocked {
-            // Pause walk animation smoothly at current pose while yielding.
-            continue;
-        }
-
-        let step = (ped.speed_mps * dt_sec).min(dist);
-        let next_x = flush_pc24(ped.pos[0] + dir_x * step);
-        let next_z = flush_pc24(ped.pos[2] + dir_z * step);
-        let next_y = query_ground_height_bounded(
-            &session.collision,
-            [next_x, ped.pos[1], next_z],
-            GROUND_MAX_SNAP_DELTA_M,
-        );
-        let next_pos = flush_vec3([next_x, next_y, next_z]);
-
-        let target_yaw = yaw_from_direction([dir_x, 0.0, dir_z]);
-        let yaw_diff = wrap_angle(target_yaw - ped.yaw);
-        let alpha = (PED_TURN_RATE_RAD_S * dt_sec).min(1.0);
-        ped.yaw = wrap_angle(ped.yaw + yaw_diff * alpha);
-        let facing = direction_from_yaw(ped.yaw);
-
-        let moved = dist_sq_3d(ped.pos, next_pos) > 1e-8;
-        ped.pos = next_pos;
-
-        session
-            .arena
-            .set_frame_position(ped.frame, next_pos)
-            .map_err(|error| format!("pedestrian SetPos: {error:?}"))?;
-        session
-            .arena
-            .set_frame_direction(ped.frame, facing, 0.0)
-            .map_err(|error| format!("pedestrian SetDir: {error:?}"))?;
-        session
-            .arena
-            .update_frame(ped.frame)
-            .map_err(|error| format!("pedestrian Update: {error:?}"))?;
-
-        if moved {
-            moved_count += 1;
-            let model = ModelKey(ped.frame);
-            if animated_ped_models.contains(&model)
-                && session.arena.model(model).is_ok()
+        // Defeated pedestrians stop walking and keep ticking their collapse animation.
+        if ped.defeated {
+            if session.arena.model(model).is_ok()
                 && session
                     .arena
                     .tick_original_model_animation(model, dt_ms as i32)
                     .unwrap_or(false)
             {
                 animated_count += 1;
+            }
+            continue;
+        }
+
+        // Hit-flinch reaction pauses walking until `hit_anim_ms` expires.
+        if ped.hit_anim_ms > 0 {
+            ped.hit_anim_ms = ped.hit_anim_ms.saturating_sub(dt_ms);
+            if ped.hit_anim_ms > 0 {
+                if session.arena.model(model).is_ok()
+                    && session
+                        .arena
+                        .tick_original_model_animation(model, dt_ms as i32)
+                        .unwrap_or(false)
+                {
+                    animated_count += 1;
+                }
+                continue;
+            }
+        }
+
+        let mut stopped = ped.waypoints.is_empty();
+        let mut dir_x = 0.0f32;
+        let mut dir_z = 0.0f32;
+        let mut dist = 0.0f32;
+
+        if !stopped {
+            let mut target = ped.waypoints[ped.waypoint_idx % ped.waypoints.len()];
+            let mut dx = target[0] - ped.pos[0];
+            let mut dz = target[2] - ped.pos[2];
+            dist = (dx * dx + dz * dz).sqrt();
+            if dist <= PED_WAYPOINT_REACH_M || !dist.is_finite() {
+                ped.waypoint_idx = (ped.waypoint_idx + 1) % ped.waypoints.len();
+                target = ped.waypoints[ped.waypoint_idx % ped.waypoints.len()];
+                dx = target[0] - ped.pos[0];
+                dz = target[2] - ped.pos[2];
+                dist = (dx * dx + dz * dz).sqrt();
+            }
+            if dist <= PED_WAYPOINT_REACH_M || !dist.is_finite() {
+                stopped = true;
+            } else {
+                dir_x = dx / dist;
+                dir_z = dz / dist;
+            }
+        }
+
+        // Yield smoothly if player or an active traffic car is right in front.
+        if !stopped {
+            if let Some(pp) = player_pos {
+                let pdx = pp[0] - ped.pos[0];
+                let pdz = pp[2] - ped.pos[2];
+                if pdx * pdx + pdz * pdz < yield_r2 && (pdx * dir_x + pdz * dir_z) > 0.0 {
+                    stopped = true;
+                }
+            }
+        }
+        if !stopped {
+            for car in traffic_cars.iter() {
+                let cdx = car.pos[0] - ped.pos[0];
+                let cdz = car.pos[2] - ped.pos[2];
+                if cdx * cdx + cdz * cdz < yield_r2 && (cdx * dir_x + cdz * dir_z) > 0.0 {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+
+        if !stopped {
+            let step = (ped.speed_mps * dt_sec).min(dist);
+            let next_x = flush_pc24(ped.pos[0] + dir_x * step);
+            let next_z = flush_pc24(ped.pos[2] + dir_z * step);
+            let next_y = query_ground_height_bounded(
+                &session.collision,
+                [next_x, ped.pos[1], next_z],
+                GROUND_MAX_SNAP_DELTA_M,
+            );
+            let next_pos = flush_vec3([next_x, next_y, next_z]);
+
+            let target_yaw = yaw_from_direction([dir_x, 0.0, dir_z]);
+            let yaw_diff = wrap_angle(target_yaw - ped.yaw);
+            let alpha = (PED_TURN_RATE_RAD_S * dt_sec).min(1.0);
+            ped.yaw = wrap_angle(ped.yaw + yaw_diff * alpha);
+            let facing = direction_from_yaw(ped.yaw);
+
+            let moved_dist = dist_sq_3d(ped.pos, next_pos).sqrt();
+            ped.pos = next_pos;
+
+            session
+                .arena
+                .set_frame_position(ped.frame, next_pos)
+                .map_err(|error| format!("pedestrian SetPos: {error:?}"))?;
+            session
+                .arena
+                .set_frame_direction(ped.frame, facing, 0.0)
+                .map_err(|error| format!("pedestrian SetDir: {error:?}"))?;
+            session
+                .arena
+                .update_frame(ped.frame)
+                .map_err(|error| format!("pedestrian Update: {error:?}"))?;
+
+            if moved_dist < PED_MIN_WALK_DISPLACEMENT_M {
+                stopped = true;
+            } else {
+                moved_count += 1;
+                if let Some(walk_set) = walk_anim_set {
+                    let current_set = session
+                        .arena
+                        .original_model_driver_animation_set(model, 0)
+                        .ok()
+                        .flatten();
+                    if (!ped.is_walking_anim || current_set != Some(walk_set))
+                        && bind_pedestrian_loop_animation(
+                            &mut session.arena,
+                            saved_ped_callback_flags,
+                            animated_ped_models,
+                            prng_state,
+                            ped.frame,
+                            walk_set,
+                            false,
+                        )
+                    {
+                        ped.is_walking_anim = true;
+                    }
+                    let stride_delta_ms = compute_pedestrian_stride_delta_ms(dt_ms, ped.speed_mps);
+                    if animated_ped_models.contains(&model)
+                        && session.arena.model(model).is_ok()
+                        && session
+                            .arena
+                            .tick_original_model_animation(model, stride_delta_ms)
+                            .unwrap_or(false)
+                    {
+                        animated_count += 1;
+                    }
+                }
+            }
+        }
+
+        if stopped {
+            // Switch from `walk1` to `breath01a` idle when stopped/yielding so
+            // pedestrians stand naturally instead of treading water in place.
+            if let Some(idle_set) = distinct_idle_set {
+                let current_set = session
+                    .arena
+                    .original_model_driver_animation_set(model, 0)
+                    .ok()
+                    .flatten();
+                if (ped.is_walking_anim || current_set != Some(idle_set))
+                    && bind_pedestrian_loop_animation(
+                        &mut session.arena,
+                        saved_ped_callback_flags,
+                        animated_ped_models,
+                        prng_state,
+                        ped.frame,
+                        idle_set,
+                        true,
+                    )
+                {
+                    ped.is_walking_anim = false;
+                }
+                if animated_ped_models.contains(&model)
+                    && session.arena.model(model).is_ok()
+                    && session
+                        .arena
+                        .tick_original_model_animation(model, dt_ms as i32)
+                        .unwrap_or(false)
+                {
+                    animated_count += 1;
+                }
             }
         }
     }
@@ -2304,6 +2804,7 @@ fn bind_human_idle_animation(
     prng_state: &mut u32,
     human_frame: FrameKey,
     idle_set: AnimationSetKey,
+    allow_overwrite_set: Option<AnimationSetKey>,
 ) -> bool {
     if !arena
         .state(human_frame)
@@ -2312,29 +2813,20 @@ fn bind_human_idle_animation(
         return false;
     }
     let model = ModelKey(human_frame);
-    let Ok(model_frames) = arena.model(model).map(|m| m.frames.clone()) else {
+    if arena.model(model).is_err() {
         return false;
-    };
+    }
     // Do not clobber an animation already bound on slot 0 (e.g. player walk or
-    // mission script animation).
-    if arena
+    // mission script animation), unless we are explicitly recovering from our
+    // own transient hit-flinch animation.
+    let existing = arena
         .original_model_driver_animation_set(model, 0)
         .ok()
-        .flatten()
-        .is_some()
-    {
+        .flatten();
+    if existing.is_some() && existing != allow_overwrite_set {
         return false;
     }
-    for child in model_frames {
-        if !saved_callback_flags.iter().any(|&(f, _)| f == child) {
-            if let Ok(st) = arena.state(child) {
-                let bits = st.flags & UNOWNED_ANIM_CALLBACK_FLAGS;
-                if bits != 0 && arena.graph.change_flags(child, bits, 0).is_ok() {
-                    saved_callback_flags.push((child, bits));
-                }
-            }
-        }
-    }
+    mask_unowned_callback_flags(arena, saved_callback_flags, model);
     if arena
         .set_model_animation_set_host(model, Some(idle_set), 0, 1.0, I3DANIMOP_LOOP as i32)
         .is_ok()
@@ -2405,6 +2897,7 @@ fn tick_mission_humans(
                 }
                 if state.pedestrians.iter().any(|p| p.frame == frame)
                     || state.mission_humans.iter().any(|h| h.frame == frame)
+                    || state.cutscene_human_models.contains(&ModelKey(frame))
                     || discovered.iter().any(|h| h.frame == frame)
                 {
                     continue;
@@ -2432,6 +2925,8 @@ fn tick_mission_humans(
                     spawn_pos,
                     bound_idle_anim: false,
                     boarded_taxi: false,
+                    defeated: false,
+                    hit_anim_ms: 0,
                 });
             }
         }
@@ -2443,35 +2938,100 @@ fn tick_mission_humans(
     }
 
     // In `MISE01`, once Tommy boards his taxi (`phase != Mise01Phase::BoardTaxi`),
-    // board nearby sidewalk companions (Paulie & Sam within 20 m of the taxi)
-    // by hiding their sidewalk model frames (saved for clean restoration).
+    // seat nearby companions (Paulie & Sam within 20 m of the taxi) visibly
+    // inside the cab linked to `car_frame` with `AutoSpolStativ` passenger pose.
     let mise01_boarded = session.gameplay_tick.mise01.active
         && session.gameplay_tick.mise01.phase != Mise01Phase::BoardTaxi;
+    let player_car_frame = if mise01_boarded {
+        resolve_player_car_frame(session)
+    } else {
+        None
+    };
+    let passenger_set = if mise01_boarded && player_car_frame.is_some() {
+        ensure_human_passenger_anim_set(session, state)
+    } else {
+        state.human_passenger_anim_set
+    };
     if mise01_boarded {
         let taxi_xz = session.gameplay_tick.mise01.taxi_xz;
         let taxi_pos = [taxi_xz[0], 0.0, taxi_xz[1]];
         let board_r2 = MISE01_TAXI_BOARD_RADIUS_M * MISE01_TAXI_BOARD_RADIUS_M;
+        let mut boarded_count = state
+            .mission_humans
+            .iter()
+            .filter(|h| h.boarded_taxi)
+            .count();
         let CityTickState {
             mission_humans,
             saved_frames,
+            saved_ped_callback_flags,
+            prng_state,
             ..
         } = state;
         for human in mission_humans.iter_mut() {
-            if human.is_player || human.boarded_taxi {
+            if human.is_player || human.boarded_taxi || human.defeated {
                 continue;
             }
             if dist_sq_xz(human.spawn_pos, taxi_pos) <= board_r2 {
                 save_frame_state_once(&session.arena, saved_frames, human.frame);
-                let _ = session.arena.set_frame_on(human.frame, 0);
-                let _ = session.arena.update_frame(human.frame);
+                if let Some(car_frame) = player_car_frame {
+                    let seat_offset = MISE01_PASSENGER_SEAT_OFFSETS
+                        [boarded_count % MISE01_PASSENGER_SEAT_OFFSETS.len()];
+                    boarded_count += 1;
+                    let _ = session.arena.link_frame(human.frame, Some(car_frame), 0);
+                    let _ = session.arena.set_frame_on(human.frame, 1);
+                    let _ = session.arena.set_frame_position(human.frame, seat_offset);
+                    let _ = session
+                        .arena
+                        .set_frame_direction(human.frame, [0.0, 0.0, 1.0], 0.0);
+                    let _ = session.arena.update_frame(human.frame);
+                    if let Some(pass_set) = passenger_set {
+                        let model = ModelKey(human.frame);
+                        mask_unowned_callback_flags(
+                            &mut session.arena,
+                            saved_ped_callback_flags,
+                            model,
+                        );
+                        if session
+                            .arena
+                            .set_model_animation_set_host(
+                                model,
+                                Some(pass_set),
+                                0,
+                                1.0,
+                                I3DANIMOP_LOOP as i32,
+                            )
+                            .is_ok()
+                        {
+                            let duration_ms = session
+                                .arena
+                                .animation_sets()
+                                .get(pass_set)
+                                .map(|owner| owner.end_time_ms())
+                                .unwrap_or(0);
+                            if duration_ms > 0 {
+                                let stagger_ms = ((next_prng(prng_state) as usize)
+                                    % (duration_ms as usize))
+                                    as i32;
+                                let _ = session
+                                    .arena
+                                    .set_original_model_animation_time(model, 0, stagger_ms);
+                            }
+                            human.bound_idle_anim = true;
+                        }
+                    }
+                } else {
+                    let _ = session.arena.set_frame_on(human.frame, 0);
+                    let _ = session.arena.update_frame(human.frame);
+                }
                 human.boarded_taxi = true;
             }
         }
     }
 
-    let Some(idle_set) = ensure_human_idle_anim_set(session, state) else {
-        return Ok(0);
-    };
+    let idle_set = ensure_human_idle_anim_set(session, state);
+    let hit_set = state.human_hit_anim_set;
+    let death_set = state.human_death_anim_set;
 
     let player_managed_by_gameplay = session.gameplay_tick.active_player_anim_kind != 0
         || session.gameplay_tick.in_car.is_some();
@@ -2485,12 +3045,43 @@ fn tick_mission_humans(
     } = state;
 
     for human in mission_humans.iter_mut() {
-        if human.boarded_taxi {
-            continue;
-        }
         if human.is_player && player_managed_by_gameplay {
             continue;
         }
+        let model = ModelKey(human.frame);
+
+        if human.defeated {
+            if death_set.is_some()
+                && session
+                    .arena
+                    .original_model_driver_animation_set(model, 0)
+                    .ok()
+                    .flatten()
+                    == death_set
+                && session
+                    .arena
+                    .tick_original_model_animation(model, dt_ms as i32)
+                    .unwrap_or(false)
+            {
+                animated_count += 1;
+            }
+            continue;
+        }
+
+        if human.hit_anim_ms > 0 {
+            human.hit_anim_ms = human.hit_anim_ms.saturating_sub(dt_ms);
+            if human.hit_anim_ms > 0 {
+                if session
+                    .arena
+                    .tick_original_model_animation(model, dt_ms as i32)
+                    .unwrap_or(false)
+                {
+                    animated_count += 1;
+                }
+                continue;
+            }
+        }
+
         if !session
             .arena
             .graph
@@ -2500,14 +3091,56 @@ fn tick_mission_humans(
             continue;
         }
 
-        let model = ModelKey(human.frame);
+        if human.boarded_taxi {
+            if let Some(pass_set) = passenger_set {
+                let current_set = session
+                    .arena
+                    .original_model_driver_animation_set(model, 0)
+                    .ok()
+                    .flatten();
+                if current_set != Some(pass_set) {
+                    mask_unowned_callback_flags(
+                        &mut session.arena,
+                        saved_ped_callback_flags,
+                        model,
+                    );
+                    if session
+                        .arena
+                        .set_model_animation_set_host(
+                            model,
+                            Some(pass_set),
+                            0,
+                            1.0,
+                            I3DANIMOP_LOOP as i32,
+                        )
+                        .is_ok()
+                    {
+                        human.bound_idle_anim = true;
+                    }
+                }
+                if session
+                    .arena
+                    .tick_original_model_animation(model, dt_ms as i32)
+                    .unwrap_or(false)
+                {
+                    animated_count += 1;
+                }
+            }
+            continue;
+        }
+
+        let Some(idle_key) = idle_set else {
+            continue;
+        };
+
         if !human.bound_idle_anim
             && bind_human_idle_animation(
                 &mut session.arena,
                 saved_ped_callback_flags,
                 prng_state,
                 human.frame,
-                idle_set,
+                idle_key,
+                hit_set,
             )
         {
             human.bound_idle_anim = true;
@@ -2519,7 +3152,7 @@ fn tick_mission_humans(
                 .original_model_driver_animation_set(model, 0)
                 .ok()
                 .flatten()
-                == Some(idle_set);
+                == Some(idle_key);
             if !still_ours {
                 human.bound_idle_anim = false;
                 continue;
@@ -2533,6 +3166,285 @@ fn tick_mission_humans(
             }
         }
     }
+
+    Ok(animated_count)
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 2c: Cutscene Human Idle Animation (`intro`, `intermezzo*`, `fmv*`)
+// ---------------------------------------------------------------------------
+
+fn frame_name_is_human_bone(name: &[u8]) -> bool {
+    let local = trim_nul_and_local_name(name);
+    local.eq_ignore_ascii_case(b"base")
+        || local.eq_ignore_ascii_case(b"pelvis")
+        || local.eq_ignore_ascii_case(b"neck")
+        || local.eq_ignore_ascii_case(b"head")
+}
+
+fn model_has_human_skeleton_bones(arena: &ModelArena, model: ModelKey) -> bool {
+    let Ok(loaded) = arena.model(model) else {
+        return false;
+    };
+    if loaded.closing {
+        return false;
+    }
+    let mut has_bone = false;
+    for &member in &loaded.frames {
+        if let Ok(name) = arena.frame_name_or_empty(member) {
+            if frame_name_is_wheel(name) {
+                return false;
+            }
+            if frame_name_is_human_bone(name) {
+                has_bone = true;
+            }
+        }
+    }
+    if has_bone {
+        return true;
+    }
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(model.root()) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(name) = arena.frame_name_or_empty(key) {
+            if frame_name_is_wheel(name) {
+                return false;
+            }
+            if frame_name_is_human_bone(name) {
+                has_bone = true;
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    has_bone
+}
+
+/// Discover and tick breathing idle animations on ALL human models in a cutscene
+/// (`intro`, `intermezzo*`, `fmv*`) so zero characters remain frozen in T-pose.
+///
+/// Discovers both `ActorVtable::Human | Entity | Player` actors AND non-actor
+/// live `FrameKind::Model` frames in `session.arena` containing human skeleton
+/// bones (`base`, `pelvis`, `neck`, or `head`) not already tracked. Lazily loads
+/// `human_idle_anim_set` (`0x0001` `breath01a`) plus optional variety
+/// `human_idle_alt_anim_set` (`0x0002` `breath01b`), masks unowned callback
+/// flags (`0x1200 | 0x800`), binds without clobbering existing animations, and
+/// ticks every discovered human model by `dt_ms`.
+pub fn tick_cutscene_human_animations(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_ms: u32,
+) -> Result<usize, String> {
+    let clamped_ms = dt_ms.clamp(CITY_TICK_MIN_MS, CITY_TICK_MAX_MS);
+    if native_precision::current_precision().is_some() {
+        tick_cutscene_human_animations_inner(session, state, clamped_ms)
+    } else {
+        Pc24PrecisionState::run_owner(
+            session,
+            |s| &mut s.precision,
+            |s| tick_cutscene_human_animations_inner(s, state, clamped_ms),
+        )
+    }
+}
+
+fn tick_cutscene_human_animations_inner(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_ms: u32,
+) -> Result<usize, String> {
+    if state.prng_state == 0 {
+        state.prng_state = DEFAULT_PRNG_SEED;
+    }
+
+    let primary_idle = ensure_human_idle_anim_set(session, state);
+    let alt_idle = ensure_human_idle_alt_anim_set(session, state);
+    let Some(default_idle) = primary_idle.or(alt_idle) else {
+        return Ok(0);
+    };
+
+    // Prune any cutscene human model whose root frame is no longer live.
+    state.cutscene_human_models.retain(|&model| {
+        let root = model.root();
+        session
+            .arena
+            .state(root)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+            && session.arena.model(model).is_ok()
+    });
+
+    // Collect non-human actor frames so vehicle/prop models with a `base` child
+    // are excluded from the arena skeleton scan.
+    let mut non_human_frames: Vec<FrameKey> = state.traffic_cars.iter().map(|c| c.frame).collect();
+    let mut candidates: Vec<ModelKey> = Vec::new();
+
+    if let Some(loader) = session.loader.as_ref() {
+        let world = &loader.content.actors.world;
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                let Ok(base) = world.state(actor) else {
+                    continue;
+                };
+                let Some(frame) = resolve_live_actor_frame(session, actor) else {
+                    continue;
+                };
+                if matches!(
+                    base.vtable,
+                    ActorVtable::Human | ActorVtable::Entity | ActorVtable::Player
+                ) {
+                    let model = ModelKey(frame);
+                    if session
+                        .arena
+                        .state(frame)
+                        .is_ok_and(|st| st.kind == FrameKind::Model)
+                        && session.arena.model(model).is_ok()
+                        && !state.pedestrians.iter().any(|p| p.frame == frame)
+                        && !state.mission_humans.iter().any(|h| h.frame == frame)
+                        && !state.cutscene_human_models.contains(&model)
+                        && !candidates.contains(&model)
+                    {
+                        candidates.push(model);
+                    }
+                } else if matches!(
+                    base.vtable,
+                    ActorVtable::Car
+                        | ActorVtable::CarEx
+                        | ActorVtable::TrafficCar
+                        | ActorVtable::Railway
+                        | ActorVtable::Bridge
+                        | ActorVtable::Door
+                        | ActorVtable::Pumper
+                ) && !non_human_frames.contains(&frame)
+                {
+                    non_human_frames.push(frame);
+                }
+            }
+        }
+    }
+
+    // Also scan all live in-scene `FrameKind::Model` entries in `session.arena`
+    // for cutscene character models containing human skeleton bones (`base`,
+    // `pelvis`, `neck`, or `head`) that are not already tracked. Models with
+    // neither a parent link nor scene ownership are off-scene cache prototypes
+    // and are intentionally skipped.
+    let scene_owned: Vec<FrameKey> = session
+        .scene()
+        .ok()
+        .flatten()
+        .and_then(|scene_key| session.arena.scene_owned_frames(scene_key).ok())
+        .map(|frames| frames.to_vec())
+        .unwrap_or_default();
+    let arena_models: Vec<ModelKey> = session
+        .arena
+        .models
+        .iter()
+        .filter(|loaded| !loaded.closing)
+        .map(|loaded| loaded.key)
+        .collect();
+    for model in arena_models {
+        let root = model.root();
+        if non_human_frames.contains(&root)
+            || state.pedestrians.iter().any(|p| p.frame == root)
+            || state.mission_humans.iter().any(|h| h.frame == root)
+            || state.cutscene_human_models.contains(&model)
+            || candidates.contains(&model)
+        {
+            continue;
+        }
+        let in_scene = session
+            .arena
+            .links(root)
+            .ok()
+            .is_some_and(|links| links.parent.is_some())
+            || scene_owned.contains(&root);
+        if !in_scene {
+            continue;
+        }
+        if !session
+            .arena
+            .state(root)
+            .is_ok_and(|st| st.kind == FrameKind::Model)
+        {
+            continue;
+        }
+        if model_has_human_skeleton_bones(&session.arena, model) {
+            candidates.push(model);
+        }
+    }
+
+    // Bind breathing idle loop onto newly discovered models without clobbering
+    // any scripted animation already bound on slot 0.
+    let CityTickState {
+        cutscene_human_models,
+        saved_ped_callback_flags,
+        prng_state,
+        ..
+    } = state;
+
+    for model in candidates {
+        let chosen_idle = match (primary_idle, alt_idle) {
+            (Some(p), Some(a)) => {
+                if (next_prng(prng_state) & 1) == 1 {
+                    a
+                } else {
+                    p
+                }
+            }
+            _ => default_idle,
+        };
+        if bind_human_idle_animation(
+            &mut session.arena,
+            saved_ped_callback_flags,
+            prng_state,
+            model.root(),
+            chosen_idle,
+            None,
+        ) {
+            cutscene_human_models.push(model);
+        }
+    }
+
+    let mut animated_count = 0usize;
+    let mut still_owned: Vec<ModelKey> = Vec::with_capacity(cutscene_human_models.len());
+    for &model in cutscene_human_models.iter() {
+        let current_set = session
+            .arena
+            .original_model_driver_animation_set(model, 0)
+            .ok()
+            .flatten();
+        let is_ours =
+            current_set.is_some() && (current_set == primary_idle || current_set == alt_idle);
+        if !is_ours {
+            continue;
+        }
+        still_owned.push(model);
+        if session
+            .arena
+            .tick_original_model_animation(model, dt_ms as i32)
+            .unwrap_or(false)
+        {
+            animated_count += 1;
+        }
+    }
+    *cutscene_human_models = still_owned;
 
     Ok(animated_count)
 }
@@ -3883,28 +4795,35 @@ mod tests {
     }
 
     fn synthetic_5ds(bone_name: &[u8]) -> Vec<u8> {
+        synthetic_5ds_bones(&[bone_name])
+    }
+
+    fn synthetic_5ds_bones(bone_names: &[&[u8]]) -> Vec<u8> {
         let mut key_words: Vec<u16> = vec![ANIMF_ROT as u16, 0, 1, 0];
         for bits in [1.0f32.to_bits(), 0u32, 0u32, 0u32] {
             key_words.push((bits & 0xffff) as u16);
             key_words.push((bits >> 16) as u16);
         }
         let mut payload = Vec::new();
-        payload.extend_from_slice(&1u16.to_le_bytes()); // num_anims
+        payload.extend_from_slice(&(bone_names.len() as u16).to_le_bytes()); // num_anims
         payload.extend_from_slice(&10u16.to_le_bytes()); // end_time (400 ms)
         let table = payload.len();
-        payload.resize(table + 8, 0);
-        let name_at = payload.len() as u32;
-        payload.extend_from_slice(bone_name);
-        payload.push(0);
-        if !payload.len().is_multiple_of(2) {
+        payload.resize(table + bone_names.len() * 8, 0);
+        for (i, bone_name) in bone_names.iter().enumerate() {
+            let name_at = payload.len() as u32;
+            payload.extend_from_slice(bone_name);
             payload.push(0);
+            if !payload.len().is_multiple_of(2) {
+                payload.push(0);
+            }
+            let keys_at = payload.len() as u32;
+            for &word in &key_words {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+            let entry = table + i * 8;
+            payload[entry..entry + 4].copy_from_slice(&name_at.to_le_bytes());
+            payload[entry + 4..entry + 8].copy_from_slice(&keys_at.to_le_bytes());
         }
-        let keys_at = payload.len() as u32;
-        for word in key_words {
-            payload.extend_from_slice(&word.to_le_bytes());
-        }
-        payload[table..table + 4].copy_from_slice(&name_at.to_le_bytes());
-        payload[table + 4..table + 8].copy_from_slice(&keys_at.to_le_bytes());
 
         let mut bytes = b"5DS\0".to_vec();
         bytes.extend_from_slice(&20u16.to_le_bytes());
@@ -4341,11 +5260,13 @@ mod tests {
         let fixture = TestFixture::new("mission-humans-idle");
         fixture.write("Models/paulie.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
         fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/AutoSpolStativ.5ds", &synthetic_5ds(b"base"));
 
         let (mut session, scene, _cam) = open_city_test_session(&fixture);
         session
             .select_host_message_pump(HostMessagePumpMode::NoWindow)
             .unwrap();
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
 
         let (tommy, tommy_model) = spawn_model_actor(
             &mut session,
@@ -4381,7 +5302,7 @@ mod tests {
             b"paulie.i3d",
             [60.0, 0.0, 60.0],
         );
-        let (taxi_actor, _taxi_frame) = spawn_dummy_actor(
+        let (taxi_actor, taxi_frame) = spawn_dummy_actor(
             &mut session,
             scene,
             4,
@@ -4446,21 +5367,63 @@ mod tests {
         session.gameplay_tick.mise01.phase = Mise01Phase::EscapeMorello;
 
         let r2 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
-        // Paulie & Sam (within 20 m of taxi) board and hide; Tommy is in_car; only FarGuard animates.
-        assert_eq!(r2.mission_humans_animated, 1);
-        assert!(!session
+        // Paulie & Sam (within 20 m of taxi) stay visible, linked inside the cab in
+        // passenger seats playing `AutoSpolStativ`; Tommy is in_car; FarGuard idles.
+        assert_eq!(r2.mission_humans_animated, 3);
+        let pass_set = city_state
+            .human_passenger_anim_set
+            .expect("AutoSpolStativ passenger anim set should be loaded");
+        assert!(session
             .arena
             .graph
             .frame_is_on(paulie_model.root())
             .unwrap());
-        assert!(!session.arena.graph.frame_is_on(sam_model.root()).unwrap());
+        assert!(session.arena.graph.frame_is_on(sam_model.root()).unwrap());
         assert!(session
             .arena
             .graph
             .frame_is_on(far_npc_model.root())
             .unwrap());
+        assert_eq!(
+            session.arena.links(paulie_model.root()).unwrap().parent,
+            Some(taxi_frame)
+        );
+        assert_eq!(
+            session.arena.links(sam_model.root()).unwrap().parent,
+            Some(taxi_frame)
+        );
+        let paulie_local = session
+            .arena
+            .frame_local_position(paulie_model.root())
+            .unwrap();
+        let sam_local = session
+            .arena
+            .frame_local_position(sam_model.root())
+            .unwrap();
+        assert!(
+            dist_sq_3d(paulie_local, [-0.42, 0.25, -0.50]) < 1e-4,
+            "Paulie should sit in left passenger seat: {paulie_local:?}"
+        );
+        assert!(
+            dist_sq_3d(sam_local, [0.42, 0.25, -0.50]) < 1e-4,
+            "Sam should sit in right passenger seat: {sam_local:?}"
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(paulie_model, 0)
+                .unwrap(),
+            Some(pass_set)
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(sam_model, 0)
+                .unwrap(),
+            Some(pass_set)
+        );
 
-        // Clean release restores visibility, callback flags, and unbinds all idle animations.
+        // Clean release restores original parents, visibility, callback flags, and unbinds all animations.
         release_city_tick_state(&mut session, &mut city_state);
         assert_eq!(city_state, CityTickState::default());
         assert!(session
@@ -4469,6 +5432,14 @@ mod tests {
             .frame_is_on(paulie_model.root())
             .unwrap());
         assert!(session.arena.graph.frame_is_on(sam_model.root()).unwrap());
+        assert_eq!(
+            session.arena.links(paulie_model.root()).unwrap().parent,
+            Some(primary)
+        );
+        assert_eq!(
+            session.arena.links(sam_model.root()).unwrap().parent,
+            Some(primary)
+        );
         assert_eq!(
             session.arena.state(paulie_bone).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
             UNOWNED_ANIM_CALLBACK_FLAGS
@@ -4484,6 +5455,563 @@ mod tests {
         }
 
         session.gameplay_tick.in_car = None;
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn pedestrian_switches_to_breath_idle_on_yield_resumes_walk_with_stride_sync_and_zero_leaks() {
+        let fixture = TestFixture::new("pedestrian-idle-switch");
+        fixture.write("Models/ped01.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/walk1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        let walk_nodes = [
+            ([0.0, 0.0, 0.0], 0x0001, vec![(1, 0, 20.0)]),
+            ([0.0, 0.0, 20.0], 0x0001, vec![(2, 0, 20.0)]),
+            ([20.0, 0.0, 20.0], 0x0001, vec![(3, 0, 20.0)]),
+            ([20.0, 0.0, 0.0], 0x0001, vec![(0, 0, 20.0)]),
+        ];
+        fixture.write("missions/mise01/check.bin", &build_check_bin(&walk_nodes));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        let (player, player_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            2,
+            Some(b"Tommy"),
+            [-100.0, 0.0, -100.0],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+
+        let (gen_actor, _gen_frame) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            18,
+            Some(b"ped_gen"),
+            [10.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0],
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.push(1u8);
+        for scalar in [100.0f32, 100.0, 50.0, 90.0, 50.0] {
+            payload.extend_from_slice(&scalar.to_le_bytes());
+        }
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        let mut name_rec = [0u8; 17];
+        name_rec[..9].copy_from_slice(b"ped01.i3d");
+        payload.extend_from_slice(&name_rec);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .load_traffic_generator_for_test(gen_actor, &payload);
+
+        {
+            let driver = &mut session.driver;
+            let resources = &session.resources;
+            let mut create_model = |arena: &mut ModelArena| {
+                driver
+                    .create_model_frame(arena, resources, scene)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let caches = &mut session.caches;
+            let installation = &session.installation;
+            let cache_memory = &mut session.cache_memory;
+            let mut open_model = |arena: &mut ModelArena, target: ModelKey, name: &[u8]| {
+                caches
+                    .open_static_model(arena, installation, target, name, cache_memory)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let mut rng = session.game_inline.random_source();
+            let mut rand = || rng.next_raw().ok_or_else(|| "rng gone".to_string());
+            let mut owners = TrafficGameInitOwners {
+                arena: &mut session.arena,
+                scene,
+                frame_actor_buffer: &mut session.frame_actor_buffer,
+                create_model: &mut create_model,
+                open_model: &mut open_model,
+                rand: &mut rand,
+                ratios: &session.traffic_ratios,
+                statics: &mut session.traffic_generator,
+                don_ocas: session.game_inline.don_ocas(),
+            };
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .traffic_generator_game_init(&mut owners, gen_actor)
+                .unwrap();
+        }
+
+        let mut city_state = CityTickState::default();
+        let r1 = tick_city_actors(&mut session, &mut city_state, 33).unwrap();
+        assert_eq!(r1.pedestrians_moved, 1);
+        assert_eq!(r1.pedestrians_animated, 1);
+        let walk_set = city_state.pedestrian_walk_anim_set.unwrap();
+        let idle_set = city_state.human_idle_anim_set.unwrap();
+        assert_ne!(walk_set, idle_set);
+        assert!(city_state.pedestrians[0].is_walking_anim);
+        let m0 = ModelKey(city_state.pedestrians[0].frame);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(m0, 0)
+                .unwrap(),
+            Some(walk_set)
+        );
+
+        // Verify stride-synced delta calculation formula.
+        assert_eq!(compute_pedestrian_stride_delta_ms(30, 1.55), 30);
+        assert_eq!(compute_pedestrian_stride_delta_ms(50, 1.75), 45);
+        assert_eq!(compute_pedestrian_stride_delta_ms(4, 1.25), 6);
+
+        // Block pedestrian with Tommy -> switches from walk1 to breath01a idle.
+        let p0 = &city_state.pedestrians[0];
+        let wp0 = p0.waypoints[p0.waypoint_idx % p0.waypoints.len()];
+        let dir0 = sanitize_direction([wp0[0] - p0.pos[0], 0.0, wp0[2] - p0.pos[2]]);
+        let block_pos = [
+            p0.pos[0] + dir0[0] * 1.0,
+            p0.pos[1],
+            p0.pos[2] + dir0[2] * 1.0,
+        ];
+        session
+            .arena
+            .set_frame_position(player_frame, block_pos)
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+
+        let r_yield = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_yield.pedestrians_moved, 0);
+        assert_eq!(r_yield.pedestrians_animated, 1);
+        assert!(!city_state.pedestrians[0].is_walking_anim);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(m0, 0)
+                .unwrap(),
+            Some(idle_set)
+        );
+
+        // Move Tommy away -> switches back to walk1 and resumes walking.
+        session
+            .arena
+            .set_frame_position(player_frame, [-100.0, 0.0, -100.0])
+            .unwrap();
+        session.arena.update_frame(player_frame).unwrap();
+
+        let r_resume = tick_city_actors(&mut session, &mut city_state, 33).unwrap();
+        assert_eq!(r_resume.pedestrians_moved, 1);
+        assert_eq!(r_resume.pedestrians_animated, 1);
+        assert!(city_state.pedestrians[0].is_walking_anim);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(m0, 0)
+                .unwrap(),
+            Some(walk_set)
+        );
+
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn npc_combat_hit_and_death_reactions_play_once_resume_or_collapse_with_zero_leaks() {
+        let fixture = TestFixture::new("npc-combat-reactions");
+        fixture.write("Models/ped01.4ds", &four_ds(&[dummy_frame_bytes(b"base")]));
+        fixture.write("Anims/walk1.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/zasah Sm bricho.5ds", &synthetic_5ds(b"base"));
+        fixture.write("Anims/smrt stoj bricho A.5ds", &synthetic_5ds(b"base"));
+        let walk_nodes = [
+            ([0.0, 0.0, 0.0], 0x0001, vec![(1, 0, 25.0)]),
+            ([0.0, 0.0, 25.0], 0x0001, vec![(0, 0, 25.0)]),
+        ];
+        fixture.write("missions/mise01/check.bin", &build_check_bin(&walk_nodes));
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+
+        let (gen_actor, _) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            18,
+            Some(b"ped_gen"),
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        );
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.push(1u8);
+        for scalar in [100.0f32, 100.0, 50.0, 90.0, 50.0] {
+            payload.extend_from_slice(&scalar.to_le_bytes());
+        }
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        let mut name_rec = [0u8; 17];
+        name_rec[..9].copy_from_slice(b"ped01.i3d");
+        payload.extend_from_slice(&name_rec);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .load_traffic_generator_for_test(gen_actor, &payload);
+        {
+            let driver = &mut session.driver;
+            let resources = &session.resources;
+            let mut create_model = |arena: &mut ModelArena| {
+                driver
+                    .create_model_frame(arena, resources, scene)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let caches = &mut session.caches;
+            let installation = &session.installation;
+            let cache_memory = &mut session.cache_memory;
+            let mut open_model = |arena: &mut ModelArena, target: ModelKey, name: &[u8]| {
+                caches
+                    .open_static_model(arena, installation, target, name, cache_memory)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let mut rng = session.game_inline.random_source();
+            let mut rand = || rng.next_raw().ok_or_else(|| "rng gone".to_string());
+            let mut owners = TrafficGameInitOwners {
+                arena: &mut session.arena,
+                scene,
+                frame_actor_buffer: &mut session.frame_actor_buffer,
+                create_model: &mut create_model,
+                open_model: &mut open_model,
+                rand: &mut rand,
+                ratios: &session.traffic_ratios,
+                statics: &mut session.traffic_generator,
+                don_ocas: session.game_inline.don_ocas(),
+            };
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .traffic_generator_game_init(&mut owners, gen_actor)
+                .unwrap();
+        }
+
+        let (_guard_actor, guard_model) = spawn_model_actor(
+            &mut session,
+            scene,
+            27,
+            b"Guard",
+            b"ped01.i3d",
+            [15.0, 0.0, 15.0],
+        );
+
+        let mut city_state = CityTickState::default();
+        tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        let ped_frame = city_state.pedestrians[0].frame;
+        let ped_model = ModelKey(ped_frame);
+        let walk_set = city_state.pedestrian_walk_anim_set.unwrap();
+        let idle_set = city_state.human_idle_anim_set.unwrap();
+
+        // Non-lethal hit on pedestrian & mission guard -> binds hit anim for 450 ms.
+        trigger_pedestrian_combat_reaction(&mut session, &mut city_state, ped_frame.0, false);
+        trigger_pedestrian_combat_reaction(
+            &mut session,
+            &mut city_state,
+            guard_model.root().0,
+            false,
+        );
+        let hit_set = city_state
+            .human_hit_anim_set
+            .expect("human_hit_anim_set should load");
+        assert_eq!(city_state.pedestrians[0].hit_anim_ms, 450);
+        assert_eq!(city_state.mission_humans[0].hit_anim_ms, 450);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(ped_model, 0)
+                .unwrap(),
+            Some(hit_set)
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(guard_model, 0)
+                .unwrap(),
+            Some(hit_set)
+        );
+
+        // During the 450 ms stagger, pedestrian stays put and plays hit anim.
+        let pos_during_hit = city_state.pedestrians[0].pos;
+        let r_hit = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_hit.pedestrians_moved, 0);
+        assert_eq!(r_hit.pedestrians_animated, 1);
+        assert_eq!(r_hit.mission_humans_animated, 1);
+        assert_eq!(city_state.pedestrians[0].pos, pos_during_hit);
+
+        // After 450 ms expires, pedestrian resumes walking and guard resumes idle.
+        for _ in 0..8 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        assert_eq!(city_state.pedestrians[0].hit_anim_ms, 0);
+        assert!(city_state.pedestrians[0].is_walking_anim);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(ped_model, 0)
+                .unwrap(),
+            Some(walk_set)
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(guard_model, 0)
+                .unwrap(),
+            Some(idle_set)
+        );
+
+        // Defeat both pedestrian and mission guard -> stop walking, bind death collapse.
+        trigger_pedestrian_combat_reaction(&mut session, &mut city_state, ped_frame.0, true);
+        trigger_pedestrian_combat_reaction(
+            &mut session,
+            &mut city_state,
+            guard_model.root().0,
+            true,
+        );
+        let death_set = city_state
+            .human_death_anim_set
+            .expect("human_death_anim_set should load");
+        assert!(city_state.pedestrians[0].defeated);
+        assert!(city_state.mission_humans[0].defeated);
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(ped_model, 0)
+                .unwrap(),
+            Some(death_set)
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(guard_model, 0)
+                .unwrap(),
+            Some(death_set)
+        );
+
+        let pos_at_death = city_state.pedestrians[0].pos;
+        let r_dead = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(r_dead.pedestrians_moved, 0);
+        assert_eq!(r_dead.pedestrians_animated, 1);
+        assert_eq!(r_dead.mission_humans_animated, 1);
+        assert_eq!(city_state.pedestrians[0].pos, pos_at_death);
+
+        // Clean release unbinds & releases all anim sets with zero leaks.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(ped_model, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(guard_model, 0)
+                .unwrap(),
+            None
+        );
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn cutscene_human_animations_discover_actors_and_arena_skeletons_with_zero_leaks() {
+        let fixture = TestFixture::new("cutscene-humans");
+        fixture.write(
+            "Models/detective.4ds",
+            &four_ds(&[dummy_frame_bytes(b"base"), dummy_frame_bytes(b"head")]),
+        );
+        fixture.write(
+            "Models/scene_npc.4ds",
+            &four_ds(&[dummy_frame_bytes(b"pelvis"), dummy_frame_bytes(b"neck")]),
+        );
+        fixture.write(
+            "Models/crate_prop.4ds",
+            &four_ds(&[dummy_frame_bytes(b"box_mesh")]),
+        );
+        fixture.write(
+            "Anims/breath01a.5ds",
+            &synthetic_5ds_bones(&[b"base", b"pelvis", b"neck", b"head"]),
+        );
+        fixture.write(
+            "Anims/breath01b.5ds",
+            &synthetic_5ds_bones(&[b"base", b"pelvis", b"neck", b"head"]),
+        );
+
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+        session
+            .select_host_message_pump(HostMessagePumpMode::NoWindow)
+            .unwrap();
+        let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+
+        // 1. Actor-backed cutscene character (`ActorVtable::Entity`).
+        let (_detective_actor, detective_model) = spawn_model_actor(
+            &mut session,
+            scene,
+            27,
+            b"Norman",
+            b"detective.i3d",
+            [2.0, 0.0, 2.0],
+        );
+
+        // 2. Non-actor raw `FrameKind::Model` in `session.arena` with human bones (`pelvis`, `neck`).
+        let raw_human_model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        session
+            .caches
+            .open_static_model(
+                &mut session.arena,
+                &session.installation,
+                raw_human_model,
+                b"scene_npc.i3d",
+                &mut session.cache_memory,
+            )
+            .unwrap();
+        session
+            .arena
+            .link_frame(raw_human_model.root(), Some(primary), 0)
+            .unwrap();
+        session
+            .arena
+            .set_frame_on(raw_human_model.root(), 1)
+            .unwrap();
+        session
+            .arena
+            .scene_add_frame(scene, raw_human_model.root())
+            .unwrap();
+        session.arena.release(raw_human_model.root()).unwrap();
+
+        // 3. Non-human static prop model (no human skeleton bones) must NOT be animated.
+        let prop_model = session
+            .driver
+            .create_model_frame(&mut session.arena, &session.resources, scene)
+            .unwrap();
+        session
+            .caches
+            .open_static_model(
+                &mut session.arena,
+                &session.installation,
+                prop_model,
+                b"crate_prop.i3d",
+                &mut session.cache_memory,
+            )
+            .unwrap();
+        session
+            .arena
+            .link_frame(prop_model.root(), Some(primary), 0)
+            .unwrap();
+        session.arena.set_frame_on(prop_model.root(), 1).unwrap();
+        session
+            .arena
+            .scene_add_frame(scene, prop_model.root())
+            .unwrap();
+        session.arena.release(prop_model.root()).unwrap();
+
+        // Plant unowned callback flags on the non-actor cutscene skeleton bone.
+        let raw_bone = session.arena.model(raw_human_model).unwrap().frames[0];
+        session
+            .arena
+            .graph
+            .change_flags(raw_bone, 0, UNOWNED_ANIM_CALLBACK_FLAGS)
+            .unwrap();
+
+        let mut city_state = CityTickState::default();
+        let animated = tick_cutscene_human_animations(&mut session, &mut city_state, 33).unwrap();
+        assert_eq!(animated, 2);
+        assert!(city_state.human_idle_anim_set.is_some());
+        assert!(city_state.human_idle_alt_anim_set.is_some());
+        assert_eq!(city_state.cutscene_human_models.len(), 2);
+
+        // Callback flags masked off during playback.
+        assert_eq!(
+            session.arena.state(raw_bone).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
+            0
+        );
+
+        // Both human models are bound; prop model remains untouched.
+        assert!(session
+            .arena
+            .original_model_driver_animation_set(detective_model, 0)
+            .unwrap()
+            .is_some());
+        assert!(session
+            .arena
+            .original_model_driver_animation_set(raw_human_model, 0)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(prop_model, 0)
+                .unwrap(),
+            None
+        );
+
+        // Clean release restores callback flags, unbinds animations, and releases both idle sets.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        assert_eq!(
+            session.arena.state(raw_bone).unwrap().flags & UNOWNED_ANIM_CALLBACK_FLAGS,
+            UNOWNED_ANIM_CALLBACK_FLAGS
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(detective_model, 0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .arena
+                .original_model_driver_animation_set(raw_human_model, 0)
+                .unwrap(),
+            None
+        );
+
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),
