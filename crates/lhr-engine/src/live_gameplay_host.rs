@@ -68,7 +68,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
@@ -99,6 +99,10 @@ const MAX_SCRIPTED_TICKS: u32 = 60_000;
 const CAMERA_ORBIT_YAW_STEP_RAD: f32 = 0.035;
 /// Orbit camera pitch step per 16 ms tick when Up/Down arrow is held.
 const CAMERA_ORBIT_PITCH_STEP_RAD: f32 = 0.025;
+/// Mouse-look angular sensitivity in radians per pixel of pointer motion.
+pub const MOUSE_LOOK_RAD_PER_PX: f32 = 0.0032;
+/// Maximum mouse-look angular delta applied in a single 16 ms tick (radians).
+pub const MAX_MOUSE_LOOK_DELTA_RAD: f32 = 0.25;
 /// Native `I3DERR_GENERIC` returned by camera-less `Open` scene render.
 const I3DERR_GENERIC: u32 = 0x8000_0005;
 
@@ -875,9 +879,10 @@ impl InteractiveGameplayConfig {
     }
 }
 
-/// Tracks held movement/orbit keys and single-tick edge-triggered actions
-/// (`E` enter/exit car, `C` cycle camera, `L` headlights, `F5` speed limiter,
-/// `1`/`2`/`Q`/`F`/LMB/`R` weapons & retry, `F12` screenshot) for the interactive DX12 window loop.
+/// Tracks held movement/orbit keys, mouse-look camera deltas, and single-tick
+/// edge-triggered actions (`E` enter/exit car, `C` cycle camera, `L` headlights,
+/// `F4` mouse-look lock, `F5` speed limiter, `1`/`2`/`Q`/`F`/LMB/`R` weapons &
+/// retry, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
@@ -891,9 +896,30 @@ pub struct InteractiveInputTracker {
     pending_reload: bool,
     pending_retry: bool,
     pending_screenshot: bool,
+    pending_mouse_yaw_delta: f32,
+    pending_mouse_pitch_delta: f32,
+    right_mouse_held: bool,
+    mouse_look_locked: bool,
+    last_cursor_pos: Option<[f64; 2]>,
 }
 
 impl InteractiveInputTracker {
+    fn accumulate_mouse_delta(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let yaw_delta = (dx as f32) * MOUSE_LOOK_RAD_PER_PX;
+        let pitch_delta = (-dy as f32) * MOUSE_LOOK_RAD_PER_PX;
+        if yaw_delta.is_finite() {
+            self.pending_mouse_yaw_delta = (self.pending_mouse_yaw_delta + yaw_delta)
+                .clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD);
+        }
+        if pitch_delta.is_finite() {
+            self.pending_mouse_pitch_delta = (self.pending_mouse_pitch_delta + pitch_delta)
+                .clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD);
+        }
+    }
+
     /// Process one keyboard event. Returns `true` when `Esc` is newly pressed
     /// to request a clean exit.
     pub fn on_key(
@@ -916,6 +942,7 @@ impl InteractiveInputTracker {
                 KeyCode::KeyE => self.pending_enter_exit_car = true,
                 KeyCode::KeyC => self.pending_camera_cycle = true,
                 KeyCode::KeyL => self.pending_toggle_headlights = true,
+                KeyCode::F4 => self.mouse_look_locked = !self.mouse_look_locked,
                 KeyCode::F5 => self.pending_toggle_speed_limiter = true,
                 KeyCode::Digit1 => self.pending_select_weapon = Some(1),
                 KeyCode::Digit2 => self.pending_select_weapon = Some(2),
@@ -933,15 +960,52 @@ impl InteractiveInputTracker {
         false
     }
 
-    /// Process a mouse button event. Left-click triggers weapon fire.
+    /// Process a mouse button event. Left-click triggers weapon fire; holding
+    /// right-click enables smooth mouse-look camera control.
     pub fn on_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        if button == MouseButton::Left && state == ElementState::Pressed {
-            self.pending_fire_weapon = true;
+        match button {
+            MouseButton::Left if state == ElementState::Pressed => {
+                self.pending_fire_weapon = true;
+            }
+            MouseButton::Right => {
+                let pressed = state == ElementState::Pressed;
+                self.right_mouse_held = pressed;
+                if !pressed {
+                    self.last_cursor_pos = None;
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Clear all held keys and unconsumed edge triggers on focus loss so no
-    /// movement or vehicle action stays latched across window switches.
+    /// Process absolute cursor coordinates `(x, y)` from `WindowEvent::CursorMoved`.
+    /// When `enabled` and either RMB is held or `F4` mouse-look lock is active,
+    /// accumulates finite clamped yaw/pitch deltas from `last_cursor_pos`;
+    /// always updates `last_cursor_pos` for finite coordinates.
+    pub fn on_cursor_moved(&mut self, x: f64, y: f64, enabled: bool) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if enabled && (self.right_mouse_held || self.mouse_look_locked) {
+            if let Some([prev_x, prev_y]) = self.last_cursor_pos {
+                self.accumulate_mouse_delta(x - prev_x, y - prev_y);
+            }
+        }
+        self.last_cursor_pos = Some([x, y]);
+    }
+
+    /// Process relative raw mouse motion `(dx, dy)` from `DeviceEvent::MouseMotion`.
+    /// When `enabled` and either RMB is held or `F4` mouse-look lock is active,
+    /// accumulates finite clamped yaw/pitch deltas.
+    pub fn on_raw_mouse_motion(&mut self, dx: f64, dy: f64, enabled: bool) {
+        if enabled && (self.right_mouse_held || self.mouse_look_locked) {
+            self.accumulate_mouse_delta(dx, dy);
+        }
+    }
+
+    /// Clear all held keys, unconsumed edge triggers, and mouse-look drag state
+    /// on focus loss so no movement, camera drag, or vehicle action stays
+    /// latched across window switches.
     pub fn on_focus_lost(&mut self) {
         self.held.clear();
         self.pending_enter_exit_car = false;
@@ -954,11 +1018,16 @@ impl InteractiveInputTracker {
         self.pending_reload = false;
         self.pending_retry = false;
         self.pending_screenshot = false;
+        self.pending_mouse_yaw_delta = 0.0;
+        self.pending_mouse_pitch_delta = 0.0;
+        self.right_mouse_held = false;
+        self.last_cursor_pos = None;
     }
 
     /// Consume input for one fixed 16 ms gameplay tick. Held movement and
     /// camera orbit keys persist until released; edge-triggered keys (`E`,
-    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`/LMB, `R`) fire for a single tick only.
+    /// `C`, `L`, `F5`, `1`/`2`, `Q`, `F`/LMB, `R`) and pending mouse-look
+    /// deltas fire for a single tick only.
     pub fn take_tick_input(&mut self) -> GameplayInputState {
         let forward = f32::from(u8::from(self.held.contains(&KeyCode::KeyW)));
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
@@ -980,6 +1049,18 @@ impl InteractiveInputTracker {
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
         let reload_weapon = std::mem::take(&mut self.pending_reload);
         let retry_game_over = std::mem::take(&mut self.pending_retry);
+        let raw_mouse_yaw = std::mem::take(&mut self.pending_mouse_yaw_delta);
+        let mouse_yaw_delta = if raw_mouse_yaw.is_finite() {
+            raw_mouse_yaw.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
+        } else {
+            0.0
+        };
+        let raw_mouse_pitch = std::mem::take(&mut self.pending_mouse_pitch_delta);
+        let mouse_pitch_delta = if raw_mouse_pitch.is_finite() {
+            raw_mouse_pitch.clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD)
+        } else {
+            0.0
+        };
 
         GameplayInputState {
             forward,
@@ -997,8 +1078,8 @@ impl InteractiveInputTracker {
             fire_weapon,
             reload_weapon,
             retry_game_over,
-            look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD,
-            look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD,
+            look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD + mouse_yaw_delta,
+            look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD + mouse_pitch_delta,
         }
     }
 
@@ -1762,6 +1843,9 @@ fn build_live_hud_telemetry(
     hud.rain_intensity = tick_state.weather_particles.rain_intensity;
     hud.exhaust_smoke_alpha = tick_state.weather_particles.exhaust_smoke_alpha;
     hud.particle_tick = tick_state.weather_particles.tick_counter;
+    hud.crosshair_spread = tick_state.crosshair_spread();
+    hud.crosshair_hit_flash = tick_state.crosshair_hit_flash();
+    hud.engine_smoke_alpha = tick_state.engine_smoke_alpha;
     apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
     hud
 }
@@ -2492,6 +2576,7 @@ pub struct LiveGameplaySessionController {
     options_menu_open: bool,
     options_selected_index: usize,
     full_map_open: bool,
+    raw_mouse_motion_seen: bool,
     use_scene_camera: bool,
     boot_scene_camera: Option<SceneCameraPose>,
     cutscene: CutsceneTimelineState,
@@ -2631,7 +2716,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F5 speed limiter, Tab/M map, 1/2/Q/F/LMB/R weapon/reload/retry, Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1/2/Q/F/LMB/R weapon/reload/retry, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -2667,6 +2752,7 @@ impl LiveGameplaySessionController {
             options_menu_open: false,
             options_selected_index: 0,
             full_map_open: false,
+            raw_mouse_motion_seen: false,
             use_scene_camera,
             boot_scene_camera,
             cutscene,
@@ -2897,13 +2983,39 @@ impl LiveGameplaySessionController {
         self.handle_key(code, state, repeat, is_synthetic)
     }
 
+    fn mouse_look_enabled(&self) -> bool {
+        !self.pause_menu_open && !self.options_menu_open && !self.full_map_open
+    }
+
     /// Forward one mouse button event to the live gameplay input tracker when
     /// neither the pause menu, options submenu, nor the full-screen city map is open.
     pub fn handle_mouse_button(&mut self, button: MouseButton, state: ElementState) {
-        if self.pause_menu_open || self.options_menu_open || self.full_map_open {
+        if !self.mouse_look_enabled() {
+            if button == MouseButton::Right && state == ElementState::Released {
+                self.input.on_mouse_button(button, state);
+            }
             return;
         }
         self.input.on_mouse_button(button, state);
+    }
+
+    /// Forward a window cursor-position update to the live mouse-look tracker.
+    /// Automatically suppressed once relative raw mouse motion events are active
+    /// so physical mouse movement is never double-counted.
+    pub fn handle_cursor_moved(&mut self, x: f64, y: f64) {
+        if self.raw_mouse_motion_seen {
+            return;
+        }
+        let enabled = self.mouse_look_enabled();
+        self.input.on_cursor_moved(x, y, enabled);
+    }
+
+    /// Forward relative raw mouse motion (`DeviceEvent::MouseMotion`) to the
+    /// live mouse-look tracker.
+    pub fn handle_raw_mouse_motion(&mut self, dx: f64, dy: f64) {
+        self.raw_mouse_motion_seen = true;
+        let enabled = self.mouse_look_enabled();
+        self.input.on_raw_mouse_motion(dx, dy, enabled);
     }
 
     /// Clear held movement/vehicle keys when the host window loses focus.
@@ -3287,6 +3399,8 @@ struct InteractiveGameplayApp {
     surface_config: Option<wgpu::SurfaceConfiguration>,
     swapchain: Option<LoadingSwapchain<'static>>,
     controller: Option<LiveGameplaySessionController>,
+    window_focused: bool,
+    raw_mouse_motion_seen: bool,
     exit_requested: bool,
     error: Option<String>,
 }
@@ -3300,6 +3414,8 @@ impl InteractiveGameplayApp {
             surface_config: None,
             swapchain: None,
             controller: None,
+            window_focused: true,
+            raw_mouse_motion_seen: false,
             exit_requested: false,
             error: None,
         }
@@ -3392,9 +3508,12 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 self.exit_requested = true;
                 event_loop.exit();
             }
-            WindowEvent::Focused(false) => {
-                if let Some(controller) = self.controller.as_mut() {
-                    controller.on_focus_lost();
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    if let Some(controller) = self.controller.as_mut() {
+                        controller.on_focus_lost();
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -3461,6 +3580,13 @@ impl ApplicationHandler for InteractiveGameplayApp {
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.window_focused && !self.raw_mouse_motion_seen {
+                    if let Some(controller) = self.controller.as_mut() {
+                        controller.handle_cursor_moved(position.x, position.y);
+                    }
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(controller) = self.controller.as_mut() {
                     controller.handle_mouse_button(button, state);
@@ -3485,6 +3611,23 @@ impl ApplicationHandler for InteractiveGameplayApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if self.exit_requested || !self.window_focused {
+            return;
+        }
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            self.raw_mouse_motion_seen = true;
+            if let Some(controller) = self.controller.as_mut() {
+                controller.handle_raw_mouse_motion(dx, dy);
+            }
         }
     }
 
@@ -5325,5 +5468,159 @@ mod tests {
         assert_eq!(overlay.items.len(), OPTIONS_MENU_ITEM_COUNT);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
         assert_eq!(overlay.items[5], "Zpět");
+    }
+
+    #[test]
+    fn mouse_look_rmb_hold_tracks_cursor_and_raw_motion_and_clears_on_release() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // Moving the cursor without RMB held or F4 lock active updates baseline only.
+        tracker.on_cursor_moved(100.0, 200.0, true);
+        tracker.on_cursor_moved(140.0, 180.0, true);
+        let idle_tick = tracker.take_tick_input();
+        assert_eq!(idle_tick.look_yaw_delta, 0.0);
+        assert_eq!(idle_tick.look_pitch_delta, 0.0);
+        assert_eq!(tracker.last_cursor_pos, Some([140.0, 180.0]));
+
+        // Holding RMB enables cursor-delta accumulation; moving up (-dy) pitches positively.
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        assert!(tracker.right_mouse_held);
+        tracker.on_cursor_moved(165.0, 160.0, true);
+        let tick1 = tracker.take_tick_input();
+        assert!((tick1.look_yaw_delta - 25.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!((tick1.look_pitch_delta - 20.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+
+        // Drained deltas reset to zero on the following tick.
+        let tick2 = tracker.take_tick_input();
+        assert_eq!(tick2.look_yaw_delta, 0.0);
+        assert_eq!(tick2.look_pitch_delta, 0.0);
+
+        // Disabled state (e.g. pause/options/map open) suppresses deltas while updating baseline.
+        tracker.on_cursor_moved(200.0, 220.0, false);
+        tracker.on_raw_mouse_motion(30.0, -15.0, false);
+        let disabled_tick = tracker.take_tick_input();
+        assert_eq!(disabled_tick.look_yaw_delta, 0.0);
+        assert_eq!(disabled_tick.look_pitch_delta, 0.0);
+        assert_eq!(tracker.last_cursor_pos, Some([200.0, 220.0]));
+
+        // Mouse-look adds cleanly on top of keyboard arrow orbit deltas.
+        assert!(!tracker.on_key(KeyCode::ArrowRight, ElementState::Pressed, false, false));
+        tracker.on_raw_mouse_motion(10.0, -5.0, true);
+        let combined = tracker.take_tick_input();
+        assert!(
+            (combined.look_yaw_delta - (CAMERA_ORBIT_YAW_STEP_RAD + 10.0 * MOUSE_LOOK_RAD_PER_PX))
+                .abs()
+                < 1e-6
+        );
+        assert!((combined.look_pitch_delta - 5.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!(!tracker.on_key(KeyCode::ArrowRight, ElementState::Released, false, false));
+
+        // Releasing RMB clears right_mouse_held and last_cursor_pos so re-pressing never jumps.
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Released);
+        assert!(!tracker.right_mouse_held);
+        assert_eq!(tracker.last_cursor_pos, None);
+        tracker.on_raw_mouse_motion(20.0, 20.0, true);
+        assert_eq!(tracker.take_tick_input().look_yaw_delta, 0.0);
+
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        tracker.on_cursor_moved(500.0, 400.0, true);
+        let first_after_repress = tracker.take_tick_input();
+        assert_eq!(first_after_repress.look_yaw_delta, 0.0);
+        assert_eq!(first_after_repress.look_pitch_delta, 0.0);
+        assert_eq!(tracker.last_cursor_pos, Some([500.0, 400.0]));
+    }
+
+    #[test]
+    fn mouse_look_f4_toggle_enables_and_disables_locked_camera_orbit() {
+        let mut tracker = InteractiveInputTracker::default();
+        assert!(!tracker.mouse_look_locked);
+
+        // Synthetic and repeat F4 presses do not toggle lock.
+        assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, false, true));
+        assert!(!tracker.mouse_look_locked);
+        assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, true, false));
+        assert!(!tracker.mouse_look_locked);
+
+        // Fresh F4 press locks mouse-look ON without requiring RMB.
+        assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, false, false));
+        assert!(tracker.mouse_look_locked);
+        assert!(!tracker.on_key(KeyCode::F4, ElementState::Released, false, false));
+
+        tracker.on_cursor_moved(300.0, 300.0, true);
+        tracker.on_cursor_moved(290.0, 315.0, true);
+        let tick = tracker.take_tick_input();
+        assert!((tick.look_yaw_delta - (-10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+        assert!((tick.look_pitch_delta - (-15.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+
+        // Raw mouse motion also works while F4 lock is active.
+        tracker.on_raw_mouse_motion(12.0, -8.0, true);
+        let raw_tick = tracker.take_tick_input();
+        assert!((raw_tick.look_yaw_delta - 12.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!((raw_tick.look_pitch_delta - 8.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+
+        // Pressing F4 again disables mouse-look lock.
+        assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, false, false));
+        assert!(!tracker.mouse_look_locked);
+        tracker.on_raw_mouse_motion(40.0, -40.0, true);
+        let after_unlock = tracker.take_tick_input();
+        assert_eq!(after_unlock.look_yaw_delta, 0.0);
+        assert_eq!(after_unlock.look_pitch_delta, 0.0);
+    }
+
+    #[test]
+    fn mouse_look_clamps_extreme_deltas_and_ignores_non_finite_values() {
+        let mut tracker = InteractiveInputTracker::default();
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+
+        // Single huge spike clamps to +/- MAX_MOUSE_LOOK_DELTA_RAD.
+        tracker.on_raw_mouse_motion(5000.0, -5000.0, true);
+        let clamped_pos = tracker.take_tick_input();
+        assert!((clamped_pos.look_yaw_delta - MAX_MOUSE_LOOK_DELTA_RAD).abs() < 1e-6);
+        assert!((clamped_pos.look_pitch_delta - MAX_MOUSE_LOOK_DELTA_RAD).abs() < 1e-6);
+
+        // Multiple deltas accumulating past negative limit clamp cleanly.
+        tracker.on_raw_mouse_motion(-60.0, 60.0, true);
+        tracker.on_raw_mouse_motion(-60.0, 60.0, true);
+        let clamped_neg = tracker.take_tick_input();
+        assert!((clamped_neg.look_yaw_delta - (-MAX_MOUSE_LOOK_DELTA_RAD)).abs() < 1e-6);
+        assert!((clamped_neg.look_pitch_delta - (-MAX_MOUSE_LOOK_DELTA_RAD)).abs() < 1e-6);
+
+        // Non-finite cursor or raw values are ignored without corrupting state.
+        tracker.on_cursor_moved(100.0, 100.0, true);
+        tracker.on_cursor_moved(f64::NAN, 120.0, true);
+        tracker.on_cursor_moved(120.0, f64::INFINITY, true);
+        tracker.on_raw_mouse_motion(f64::NAN, f64::NEG_INFINITY, true);
+        assert_eq!(tracker.last_cursor_pos, Some([100.0, 100.0]));
+        let clean = tracker.take_tick_input();
+        assert_eq!(clean.look_yaw_delta, 0.0);
+        assert_eq!(clean.look_pitch_delta, 0.0);
+    }
+
+    #[test]
+    fn mouse_look_focus_loss_resets_deltas_rmb_hold_and_cursor_baseline() {
+        let mut tracker = InteractiveInputTracker::default();
+        tracker.on_cursor_moved(250.0, 180.0, true);
+        tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
+        tracker.on_cursor_moved(280.0, 160.0, true);
+        assert!(tracker.pending_mouse_yaw_delta > 0.0);
+        assert!(tracker.pending_mouse_pitch_delta > 0.0);
+        assert!(tracker.right_mouse_held);
+        assert_eq!(tracker.last_cursor_pos, Some([280.0, 160.0]));
+
+        tracker.on_focus_lost();
+        assert_eq!(tracker.pending_mouse_yaw_delta, 0.0);
+        assert_eq!(tracker.pending_mouse_pitch_delta, 0.0);
+        assert!(!tracker.right_mouse_held);
+        assert_eq!(tracker.last_cursor_pos, None);
+
+        let after_blur = tracker.take_tick_input();
+        assert_eq!(after_blur.look_yaw_delta, 0.0);
+        assert_eq!(after_blur.look_pitch_delta, 0.0);
+
+        // Motion after blur does not accumulate until RMB is pressed again.
+        tracker.on_raw_mouse_motion(50.0, -50.0, true);
+        let still_zero = tracker.take_tick_input();
+        assert_eq!(still_zero.look_yaw_delta, 0.0);
+        assert_eq!(still_zero.look_pitch_delta, 0.0);
     }
 }

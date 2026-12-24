@@ -268,10 +268,16 @@ pub struct GameplaySessionState {
     pub camera_distance_mode: u8,
     pub in_car: Option<ActorReferenceId>,
     pub car_speed_mps: f32,
+    pub prev_car_speed_mps: f32,
     pub car_steer_rad: f32,
     pub car_gear: i32,
     pub car_rpm: f32,
     pub speed_limiter_enabled: bool,
+    pub crash_shake_ms: u32,
+    pub crash_shake_intensity: f32,
+    pub crosshair_hit_flash_ms: u32,
+    pub engine_smoke_alpha: f32,
+    pub player_moving: bool,
     pub player_idle_anim_set: Option<AnimationSetKey>,
     pub player_walk_anim_set: Option<AnimationSetKey>,
     /// `0` = none, `1` = idle, `2` = walk.
@@ -316,10 +322,16 @@ impl Default for GameplaySessionState {
             camera_distance_mode: 0,
             in_car: None,
             car_speed_mps: 0.0,
+            prev_car_speed_mps: 0.0,
             car_steer_rad: 0.0,
             car_gear: 0,
             car_rpm: 0.0,
             speed_limiter_enabled: false,
+            crash_shake_ms: 0,
+            crash_shake_intensity: 0.0,
+            crosshair_hit_flash_ms: 0,
+            engine_smoke_alpha: 0.0,
+            player_moving: false,
             player_idle_anim_set: None,
             player_walk_anim_set: None,
             active_player_anim_kind: 0,
@@ -380,6 +392,28 @@ impl GameplaySessionState {
         );
         self.weather_particles =
             crate::weather_particles::WeatherParticleState::for_mission(mission_name);
+    }
+
+    /// Normalized `[0.0, 1.0]` dynamic crosshair bloom combining weapon recoil
+    /// kick and on-foot movement spread.
+    pub fn crosshair_spread(&self) -> f32 {
+        let recoil = if self.combat.recoil_pitch_rad.is_finite() {
+            self.combat.recoil_pitch_rad
+        } else {
+            0.0
+        };
+        let moving_bloom = if self.player_moving { 0.25 } else { 0.0 };
+        let raw = recoil * 6.0 + moving_bloom;
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Normalized `[0.0, 1.0]` hit-marker flash alpha after landing a shot.
+    pub fn crosshair_hit_flash(&self) -> f32 {
+        (self.crosshair_hit_flash_ms as f32 / 220.0).clamp(0.0, 1.0)
     }
 }
 
@@ -721,6 +755,12 @@ impl MissionLoadSession {
                 self.gameplay_tick.weapons = LiveWeaponInventory::default();
                 self.gameplay_tick.police_alert = PoliceAlertKind::None;
                 self.gameplay_tick.police_progress = 0.0;
+                self.gameplay_tick.prev_car_speed_mps = 0.0;
+                self.gameplay_tick.crash_shake_ms = 0;
+                self.gameplay_tick.crash_shake_intensity = 0.0;
+                self.gameplay_tick.crosshair_hit_flash_ms = 0;
+                self.gameplay_tick.engine_smoke_alpha = 0.0;
+                self.gameplay_tick.player_moving = false;
                 if let Some(indicators) = self.indicators.as_mut() {
                     indicators
                         .player_set_lives(self.gameplay_tick.combat.player_health.max(0) as u32);
@@ -913,12 +953,20 @@ impl MissionLoadSession {
             self.initialize_gameplay_from_scene(scene, active_camera, player_actor, player_frame)?;
         }
 
-        // Advance counters.
+        // Advance counters and decay transient crash-shake / hit-flash timers.
         self.gameplay_tick.tick_count = self.gameplay_tick.tick_count.saturating_add(1);
         self.gameplay_tick.elapsed_ms = self
             .gameplay_tick
             .elapsed_ms
             .saturating_add(u64::from(dt_ms));
+        self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.saturating_sub(dt_ms);
+        if self.gameplay_tick.crash_shake_ms == 0 {
+            self.gameplay_tick.crash_shake_intensity = 0.0;
+        }
+        self.gameplay_tick.crosshair_hit_flash_ms = self
+            .gameplay_tick
+            .crosshair_hit_flash_ms
+            .saturating_sub(dt_ms);
 
         // Ensure `in_car` still names a live car frame if one is stored.
         if let Some(car_actor) = self.gameplay_tick.in_car {
@@ -926,9 +974,11 @@ impl MissionLoadSession {
                 self.restore_saved_brake_lights();
                 self.gameplay_tick.in_car = None;
                 self.gameplay_tick.car_speed_mps = 0.0;
+                self.gameplay_tick.prev_car_speed_mps = 0.0;
                 self.gameplay_tick.car_steer_rad = 0.0;
                 self.gameplay_tick.car_gear = 0;
                 self.gameplay_tick.car_rpm = 0.0;
+                self.gameplay_tick.engine_smoke_alpha = 0.0;
                 self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
             }
         }
@@ -981,8 +1031,9 @@ impl MissionLoadSession {
         // Locomotion & animation.
         let mut player_anim_ticked = false;
         let mut drive_step = None;
+        let mut collision_impact = false;
         let player_pos = if let Some(car_actor) = self.gameplay_tick.in_car {
-            let (pos, step_out) = self.tick_driving_in_car(
+            let (pos, step_out, coll_impact) = self.tick_driving_in_car(
                 car_actor,
                 player_actor,
                 player_frame,
@@ -992,6 +1043,7 @@ impl MissionLoadSession {
                 &mut player_anim_ticked,
             )?;
             drive_step = step_out;
+            collision_impact = coll_impact;
             pos
         } else {
             self.tick_on_foot_movement(
@@ -1005,6 +1057,25 @@ impl MissionLoadSession {
         };
 
         let in_car_now = self.gameplay_tick.in_car.is_some();
+        if in_car_now {
+            let prev_speed = finite_or_zero(self.gameplay_tick.prev_car_speed_mps).abs();
+            let cur_speed = finite_or_zero(self.gameplay_tick.car_speed_mps).abs();
+            let speed_drop = (prev_speed - cur_speed).max(0.0);
+            let braking_only = clamp01(input.backward) >= 0.5 || input.sprint_or_handbrake;
+            if speed_drop > 3.5 && (collision_impact || !braking_only) {
+                let damage = (speed_drop * 3.2).clamp(4.0, 28.0);
+                self.gameplay_tick.combat.apply_car_damage(damage, true);
+                self.gameplay_tick.crash_shake_ms = 280;
+                self.gameplay_tick.crash_shake_intensity = (speed_drop / 12.0).clamp(0.15, 1.0);
+                if damage >= 10.0 {
+                    self.gameplay_tick.combat.set_toast("NÁRAZ!", 1200);
+                }
+            }
+            self.gameplay_tick.prev_car_speed_mps = cur_speed;
+        } else {
+            self.gameplay_tick.prev_car_speed_mps = 0.0;
+        }
+
         let speed_kmh = if in_car_now && self.gameplay_tick.car_speed_mps.is_finite() {
             self.gameplay_tick.car_speed_mps.abs() * 3.6
         } else {
@@ -1036,10 +1107,16 @@ impl MissionLoadSession {
             && self.gameplay_tick.mise01.pursuer_active)
             .then_some(self.gameplay_tick.mise01.pursuer_xz);
 
+        let aim_yaw = if !self.gameplay_tick.weapons.holstered {
+            wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset)
+        } else {
+            self.gameplay_tick.player_yaw
+        };
+
         let combat_out = self.gameplay_tick.combat.step_combat(
             dt_ms,
             [player_pos[0], player_pos[2]],
-            self.gameplay_tick.player_yaw,
+            aim_yaw,
             in_car_now,
             fire_requested,
             reload_requested,
@@ -1056,6 +1133,7 @@ impl MissionLoadSession {
             self.gameplay_tick.weapons.consume_one_round();
         }
         if let Some(target_id) = combat_out.hit_target_id {
+            self.gameplay_tick.crosshair_hit_flash_ms = 220;
             if target_id >= 1_000 {
                 let mut city_state = std::mem::take(&mut self.gameplay_tick.city_tick);
                 city_tick::trigger_pedestrian_combat_reaction(
@@ -1068,6 +1146,24 @@ impl MissionLoadSession {
             }
         }
         let fired_weapon = combat_out.shot_fired;
+
+        // Smoothly update engine damage smoke telemetry when vehicle hull drops below 45%.
+        let target_smoke = if in_car_now
+            && self.gameplay_tick.combat.car_health.is_finite()
+            && self.gameplay_tick.combat.car_health < 45.0
+        {
+            ((45.0 - self.gameplay_tick.combat.car_health) / 45.0).clamp(0.20, 0.85)
+        } else {
+            0.0
+        };
+        let cur_smoke = clamp01(self.gameplay_tick.engine_smoke_alpha);
+        let smoke_blend = (1.0 - (-6.0 * dt_sec).exp()).clamp(0.0, 1.0);
+        let next_smoke = cur_smoke + (target_smoke - cur_smoke) * smoke_blend;
+        self.gameplay_tick.engine_smoke_alpha = if next_smoke.is_finite() && next_smoke >= 1e-4 {
+            next_smoke.clamp(0.0, 0.85)
+        } else {
+            0.0
+        };
 
         // Update Lost Heaven police speeding / wanted alert state.
         let cur_progress = clamp01(self.gameplay_tick.police_progress);
@@ -1729,9 +1825,11 @@ impl MissionLoadSession {
             self.gameplay_tick.in_car = None;
             self.gameplay_tick.player_yaw = yaw_from_direction(horiz_dir);
             self.gameplay_tick.car_speed_mps = 0.0;
+            self.gameplay_tick.prev_car_speed_mps = 0.0;
             self.gameplay_tick.car_steer_rad = 0.0;
             self.gameplay_tick.car_gear = 0;
             self.gameplay_tick.car_rpm = 0.0;
+            self.gameplay_tick.engine_smoke_alpha = 0.0;
             self.gameplay_tick.vehicle_drive = VehicleDriveState::default();
             self.game_inline.set_player_pos(exit_pos);
             self.game_inline.set_player_speed(0.0);
@@ -1829,6 +1927,7 @@ impl MissionLoadSession {
         self.gameplay_tick.in_car = Some(car_actor);
         self.gameplay_tick.player_yaw = yaw_from_direction(car_dir);
         self.gameplay_tick.car_speed_mps = 0.0;
+        self.gameplay_tick.prev_car_speed_mps = 0.0;
         self.gameplay_tick.car_steer_rad = 0.0;
         self.gameplay_tick.car_gear = 1;
         self.gameplay_tick.car_rpm = 0.15;
@@ -1989,6 +2088,7 @@ impl MissionLoadSession {
         player_anim_ticked: &mut bool,
     ) -> Result<[f32; 3], String> {
         let Some(pframe) = player_frame else {
+            self.gameplay_tick.player_moving = false;
             return Ok(self.game_inline.player_pos());
         };
         let cur_pos = self
@@ -2007,6 +2107,7 @@ impl MissionLoadSession {
         let wish_len = (wish_x * wish_x + wish_z * wish_z).sqrt();
 
         let moving = wish_len > 1e-4;
+        self.gameplay_tick.player_moving = moving;
         let anim_key = self.desired_player_anim_key(input, false, moving);
         let weapon_drawn = !self.gameplay_tick.weapons.holstered;
 
@@ -2134,9 +2235,10 @@ impl MissionLoadSession {
         dt_sec: f32,
         input: &GameplayInputState,
         player_anim_ticked: &mut bool,
-    ) -> Result<([f32; 3], Option<VehicleDriveStepOutput>), String> {
+    ) -> Result<([f32; 3], Option<VehicleDriveStepOutput>, bool), String> {
+        self.gameplay_tick.player_moving = false;
         let Some(car_frame) = self.resolve_live_actor_frame(car_actor) else {
-            return Ok((self.game_inline.player_pos(), None));
+            return Ok((self.game_inline.player_pos(), None, false));
         };
         let cur_pos = self
             .arena
@@ -2193,6 +2295,7 @@ impl MissionLoadSession {
         );
         let (next_x, center_y, next_z) = (coll.pos[0], coll.pos[1], coll.pos[2]);
         let speed = flush_pc24(coll.adjusted_speed_mps);
+        let collision_impact = coll.hit_wall || coll.hit_traffic || coll.hit_curb;
         self.gameplay_tick.vehicle_drive.speed_mps = speed;
 
         // Ground height raycast at front/rear samples for slope pitch.
@@ -2281,7 +2384,7 @@ impl MissionLoadSession {
         self.game_inline.set_player_pos(next_pos);
         self.game_inline.set_player_speed(speed.abs());
 
-        Ok((next_pos, Some(drive)))
+        Ok((next_pos, Some(drive), collision_impact))
     }
 
     fn tick_chase_camera(
@@ -2356,11 +2459,39 @@ impl MissionLoadSession {
             (cam_pos, cam_target)
         };
 
-        let Some(cam) = active_camera else {
-            return Ok((desired_pos, target));
+        let shake_offset = if self.gameplay_tick.crash_shake_ms > 0 {
+            let intensity = clamp01(self.gameplay_tick.crash_shake_intensity);
+            let decay = (self.gameplay_tick.crash_shake_ms as f32 / 280.0).clamp(0.0, 1.0);
+            let amp = 0.14 * intensity * decay;
+            let phase = (self.gameplay_tick.elapsed_ms as f32) * 0.045 + 0.7;
+            let sx = flush_pc24(amp * phase.sin());
+            let sy = flush_pc24(amp * (phase * 1.7 + 1.1).cos());
+            let sz = flush_pc24(amp * (phase * 1.3 + 2.3).sin());
+            if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+                [sx, sy, sz]
+            } else {
+                [0.0; 3]
+            }
+        } else {
+            [0.0; 3]
         };
 
-        let final_pos = if snap || mode == 2 {
+        let shaken_target = [
+            flush_pc24(target[0] + shake_offset[0] * 0.5),
+            flush_pc24(target[1] - shake_offset[1] * 0.5),
+            flush_pc24(target[2] + shake_offset[2] * 0.5),
+        ];
+
+        let Some(cam) = active_camera else {
+            let shaken_desired = [
+                flush_pc24(desired_pos[0] + shake_offset[0]),
+                flush_pc24(desired_pos[1] + shake_offset[1]),
+                flush_pc24(desired_pos[2] + shake_offset[2]),
+            ];
+            return Ok((shaken_desired, shaken_target));
+        };
+
+        let smoothed_pos = if snap || mode == 2 {
             desired_pos
         } else {
             let cur_pos = self
@@ -2376,10 +2507,16 @@ impl MissionLoadSession {
             ]
         };
 
+        let final_pos = [
+            flush_pc24(smoothed_pos[0] + shake_offset[0]),
+            flush_pc24(smoothed_pos[1] + shake_offset[1]),
+            flush_pc24(smoothed_pos[2] + shake_offset[2]),
+        ];
+
         let look_dir = sanitize_direction([
-            target[0] - final_pos[0],
-            target[1] - final_pos[1],
-            target[2] - final_pos[2],
+            shaken_target[0] - final_pos[0],
+            shaken_target[1] - final_pos[1],
+            shaken_target[2] - final_pos[2],
         ]);
 
         // Ensure the camera frame is parented to the primary sector when unlinked.
@@ -2403,7 +2540,7 @@ impl MissionLoadSession {
             .update_frame(cam.frame())
             .map_err(|error| format!("chase camera Update: {error:?}"))?;
 
-        Ok((final_pos, target))
+        Ok((final_pos, shaken_target))
     }
 
     fn query_ground_height(&self, pos: [f32; 3]) -> f32 {
@@ -4318,6 +4455,207 @@ mod tests {
         );
 
         // Teardown leaves zero leaked frames or animation sets.
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn milestone30_crash_impact_engine_smoke_and_crosshair_telemetry() {
+        use crate::combat_gameplay::CombatTarget;
+
+        let fixture = TestFixture::new("m30-crash-smoke-aim");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _player_frame) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (_car, _car_frame) =
+            spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+
+        // Initial telemetry: zero crosshair spread, hit flash, shake, and smoke.
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert_eq!(session.gameplay_tick_state().crosshair_spread(), 0.0);
+        assert_eq!(session.gameplay_tick_state().crosshair_hit_flash(), 0.0);
+        assert_eq!(session.gameplay_tick_state().crash_shake_ms, 0);
+        assert_eq!(session.gameplay_tick_state().engine_smoke_alpha, 0.0);
+        assert!(!session.gameplay_tick_state().player_moving);
+
+        // Moving on foot raises player_moving and crosshair_spread to >= 0.25.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    forward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().player_moving);
+        assert!(
+            (session.gameplay_tick_state().crosshair_spread() - 0.25).abs() < 1e-5,
+            "spread={}",
+            session.gameplay_tick_state().crosshair_spread()
+        );
+
+        // Camera-aligned aiming: place target to the right (+X) while Tommy faces +Z,
+        // orbit camera +90 deg and draw+fire Colt 1911 on the same tick.
+        let cur_pos = session.game_inline.player_pos();
+        session.gameplay_tick.combat_targets.push(CombatTarget {
+            id: 301,
+            pos_xz: [cur_pos[0] + 15.0, cur_pos[2]],
+            radius_m: 1.2,
+            health: 100,
+        });
+        let r_shot = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    select_weapon_slot: Some(1),
+                    look_yaw_delta: FRAC_PI_2,
+                    fire_weapon: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r_shot.shots_fired, 1);
+        assert_eq!(r_shot.hits_landed, 1);
+        assert_eq!(session.gameplay_tick_state().crosshair_hit_flash_ms, 220);
+        assert!((session.gameplay_tick_state().crosshair_hit_flash() - 1.0).abs() < 1e-6);
+        assert!(
+            session.gameplay_tick_state().crosshair_spread() > 0.2,
+            "recoil spread={}",
+            session.gameplay_tick_state().crosshair_spread()
+        );
+
+        // Hit flash decays smoothly to 0.0 over 250ms.
+        for _ in 0..5 {
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert_eq!(session.gameplay_tick_state().crosshair_hit_flash_ms, 0);
+        assert_eq!(session.gameplay_tick_state().crosshair_hit_flash(), 0.0);
+
+        // Non-finite recoil guard keeps crosshair_spread finite.
+        session.gameplay_tick.combat.recoil_pitch_rad = f32::NAN;
+        assert!(session.gameplay_tick_state().crosshair_spread().is_finite());
+        session.gameplay_tick.combat.recoil_pitch_rad = 0.0;
+
+        // Board car for crash impact & engine smoke tests.
+        let r_board = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_board.in_car);
+        assert!(!session.gameplay_tick_state().player_moving);
+        let initial_car_hp = session.gameplay_tick_state().combat.car_health;
+        assert!((initial_car_hp - 100.0).abs() < 1e-4);
+
+        // Hard braking alone (without collision) must NOT trigger crash damage.
+        session.gameplay_tick.prev_car_speed_mps = 10.0;
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    backward: 1.0,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!((session.gameplay_tick_state().combat.car_health - initial_car_hp).abs() < 1e-4);
+        assert_eq!(session.gameplay_tick_state().crash_shake_ms, 0);
+
+        // Sudden unbraked speed drop (> 3.5 m/s) deals crash damage, sets shake, and shows "NÁRAZ!" toast.
+        let cam_before_crash = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap()
+            .camera_pos;
+        session.gameplay_tick.prev_car_speed_mps = 12.0;
+        let r_crash = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        let hp_after_crash = session.gameplay_tick_state().combat.car_health;
+        // speed_drop = 12.0 -> damage = (12.0 * 3.2).clamp(4.0, 28.0) = 28.0.
+        assert!(
+            (initial_car_hp - hp_after_crash - 28.0).abs() < 0.1,
+            "hp_before={initial_car_hp} hp_after={hp_after_crash}"
+        );
+        assert_eq!(session.gameplay_tick_state().crash_shake_ms, 280);
+        assert!(
+            (0.95..=1.0).contains(&session.gameplay_tick_state().crash_shake_intensity),
+            "intensity={}",
+            session.gameplay_tick_state().crash_shake_intensity
+        );
+        assert_eq!(
+            session.gameplay_tick_state().combat.active_toast(),
+            Some("NÁRAZ!")
+        );
+        assert!(r_crash.camera_pos.iter().all(|c| c.is_finite()));
+        assert!(r_crash.camera_target.iter().all(|c| c.is_finite()));
+        let shake_delta = ((r_crash.camera_pos[0] - cam_before_crash[0]).powi(2)
+            + (r_crash.camera_pos[1] - cam_before_crash[1]).powi(2)
+            + (r_crash.camera_pos[2] - cam_before_crash[2]).powi(2))
+        .sqrt();
+        assert!(
+            shake_delta > 0.005 && shake_delta < 0.30,
+            "expected bounded camera shake delta, got {shake_delta}"
+        );
+
+        // Car health is 72.0 (>= 45.0): engine smoke remains inactive.
+        assert_eq!(session.gameplay_tick_state().engine_smoke_alpha, 0.0);
+
+        // Crash shake decays cleanly to 0 over 300ms.
+        for _ in 0..6 {
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+        }
+        assert_eq!(session.gameplay_tick_state().crash_shake_ms, 0);
+        assert_eq!(session.gameplay_tick_state().crash_shake_intensity, 0.0);
+
+        // Drop car health below 45% (e.g., to 20.0) and verify engine_smoke_alpha rises smoothly
+        // toward ((45.0 - 20.0) / 45.0) ~= 0.5556.
+        session.gameplay_tick.combat.car_health = 20.0;
+        for _ in 0..20 {
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+        }
+        let expected_smoke = ((45.0_f32 - 20.0) / 45.0).clamp(0.20, 0.85);
+        assert!(
+            (session.gameplay_tick_state().engine_smoke_alpha - expected_smoke).abs() < 0.02,
+            "smoke={} expected={expected_smoke}",
+            session.gameplay_tick_state().engine_smoke_alpha
+        );
+
+        // Exiting the car clears engine_smoke_alpha back to 0.0.
+        let r_exit = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!r_exit.in_car);
+        assert_eq!(session.gameplay_tick_state().engine_smoke_alpha, 0.0);
+
+        // Teardown leaves zero leaks.
         session.release_gameplay_tick_host().unwrap();
         assert_eq!(
             *session.gameplay_tick_state(),

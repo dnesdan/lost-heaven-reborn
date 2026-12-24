@@ -3259,6 +3259,7 @@ struct MainShellApp {
     options_selected_index: usize,
     freeride_preset_index: usize,
     active_launch: Option<MenuGameplayLaunch>,
+    gameplay_window_focused: bool,
 }
 
 impl MainShellApp {
@@ -3308,6 +3309,7 @@ impl MainShellApp {
             options_selected_index: 0,
             freeride_preset_index,
             active_launch: None,
+            gameplay_window_focused: true,
         }
     }
 
@@ -3663,6 +3665,16 @@ impl ApplicationHandler for MainShellApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let WindowEvent::Focused(focused) = event {
+            if self
+                .app
+                .window
+                .as_ref()
+                .is_some_and(|window| window.id() == window_id)
+            {
+                self.gameplay_window_focused = focused;
+            }
+        }
         if self.state.active().is_some() {
             if let Some(window) = self.app.window.as_ref() {
                 if window.id() != window_id {
@@ -3676,9 +3688,24 @@ impl ApplicationHandler for MainShellApp {
                     self.teardown_live_gameplay_for_exit();
                     event_loop.exit();
                 }
-                WindowEvent::Focused(false) => {
+                WindowEvent::Focused(focused) => {
+                    self.gameplay_window_focused = focused;
+                    if !focused {
+                        if let Some(controller) = self.state.active_mut() {
+                            controller.on_focus_lost();
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
                     if let Some(controller) = self.state.active_mut() {
-                        controller.on_focus_lost();
+                        controller.handle_mouse_button(button, state);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if self.gameplay_window_focused {
+                        if let Some(controller) = self.state.active_mut() {
+                            controller.handle_cursor_moved(position.x, position.y);
+                        }
                     }
                 }
                 WindowEvent::KeyboardInput {
@@ -4045,6 +4072,21 @@ impl ApplicationHandler for MainShellApp {
         }
 
         self.app.window_event(event_loop, window_id, event);
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if self.gameplay_window_focused {
+            if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                if let Some(controller) = self.state.active_mut() {
+                    controller.handle_raw_mouse_motion(dx, dy);
+                }
+            }
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

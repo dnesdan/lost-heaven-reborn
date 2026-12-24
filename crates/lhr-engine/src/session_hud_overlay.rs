@@ -303,6 +303,12 @@ pub struct LiveHudTelemetry {
     pub exhaust_smoke_alpha: f32,
     /// Animation tick counter for atmospheric rain and vehicle exhaust particles.
     pub particle_tick: u64,
+    /// Dynamic aim crosshair spread bloom (`0.0..=1.0`, from recoil/movement).
+    pub crosshair_spread: f32,
+    /// Crimson hit-marker flash intensity (`0.0..=1.0`, triggered when a shot hits).
+    pub crosshair_hit_flash: f32,
+    /// Dark hood engine damage smoke alpha (`0.0..=1.0`, rendered when `car_health < 45%`).
+    pub engine_smoke_alpha: f32,
 }
 
 impl Default for LiveHudTelemetry {
@@ -350,6 +356,9 @@ impl Default for LiveHudTelemetry {
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
+            crosshair_spread: 0.0,
+            crosshair_hit_flash: 0.0,
+            engine_smoke_alpha: 0.0,
         }
     }
 }
@@ -645,6 +654,9 @@ pub fn telemetry_from_session_with_text(
         rain_intensity: 0.0,
         exhaust_smoke_alpha: 0.0,
         particle_tick: 0,
+        crosshair_spread: 0.0,
+        crosshair_hit_flash: 0.0,
+        engine_smoke_alpha: 0.0,
     }
 }
 
@@ -1548,12 +1560,14 @@ pub fn composite_hud_rgba8_with_assets(
 
     draw_rain_streaks(&mut canvas, telemetry);
     draw_exhaust_smoke(&mut canvas, telemetry);
+    draw_engine_damage_smoke(&mut canvas, telemetry);
     draw_muzzle_flash(&mut canvas, telemetry);
     draw_damage_flash(&mut canvas, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
     draw_cash_badge(&mut canvas, &layout, telemetry, assets);
     draw_health_card(&mut canvas, &layout, telemetry, assets);
     draw_weapon_card(&mut canvas, &layout, telemetry, assets);
+    draw_aim_crosshair(&mut canvas, &layout, telemetry);
     if telemetry.in_car {
         draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
         draw_headlights_pill(&mut canvas, &layout, telemetry, assets);
@@ -5048,6 +5062,184 @@ fn draw_exhaust_smoke(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     }
 }
 
+/// Dark charcoal-grey hood engine damage smoke wisps rising near the front car
+/// hood (`x ~ 0.47..0.53 * w`, `y ~ 0.46..0.58 * h`), animated by
+/// `telemetry.particle_tick` and distinct from lower tailpipe exhaust.
+fn draw_engine_damage_smoke(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    if !telemetry.in_car
+        || telemetry.full_map_open
+        || telemetry.cutscene_letterbox
+        || canvas.width <= 0
+        || canvas.height <= 0
+    {
+        return;
+    }
+    let alpha_in = sanitize_finite(telemetry.engine_smoke_alpha).clamp(0.0, 1.0);
+    if alpha_in <= 0.01 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let tick = (telemetry.particle_tick % 100_000) as f32;
+    let min_dim = w.min(h);
+
+    for i in 0..4usize {
+        let phase = (tick * 0.026 + (i as f32) * 0.25).fract();
+        let env = (phase * 4.0).min(1.0) * (1.0 - phase).powf(0.80);
+        let puff_alpha = alpha_in * env * 0.58;
+        if puff_alpha <= 0.004 {
+            continue;
+        }
+
+        let lane_offset = ((i as f32) - 1.5) * 0.0065 * w;
+        let sway = (phase * TAU + (i as f32) * 1.45).sin() * 0.0085 * w;
+        let cx = (w * 0.50 + lane_offset + sway).clamp(w * 0.47, w * 0.53);
+        let cy = h * (0.58 - 0.12 * phase);
+        let radius = (min_dim * (0.016 + 0.024 * phase)).clamp(1.0, 44.0);
+
+        // Dark charcoal-grey engine smoke (thick soot near hood, softer grey as it rises).
+        let smoke_col = [
+            lerp_u8(28, 62, phase),
+            lerp_u8(26, 58, phase),
+            lerp_u8(24, 56, phase),
+            255,
+        ];
+
+        let ix0 = ((cx - radius).floor() as i32).max(0);
+        let iy0 = ((cy - radius).floor() as i32).max(0);
+        let ix1 = ((cx + radius).ceil() as i32).min(canvas.width);
+        let iy1 = ((cy + radius).ceil() as i32).min(canvas.height);
+
+        for y in iy0..iy1 {
+            let dy = ((y as f32 + 0.5) - cy) / radius;
+            let dy2 = dy * dy;
+            for x in ix0..ix1 {
+                let dx = ((x as f32 + 0.5) - cx) / radius;
+                let dist_sq = dx * dx + dy2;
+                if dist_sq >= 1.0 {
+                    continue;
+                }
+                let falloff = 1.0 - dist_sq.sqrt();
+                let cov = falloff * falloff * puff_alpha;
+                if cov > 0.002 {
+                    canvas.blend_pixel(x, y, smoke_col, cov);
+                }
+            }
+        }
+    }
+}
+
+/// Authentic 1930s Mafia 1 dynamic on-foot aim crosshair centered on the
+/// viewport with warm ivory/brass ticks, dark contrast outline, recoil/movement
+/// spread bloom, and a crimson 4-diagonal X hit-marker flash.
+fn draw_aim_crosshair(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    if telemetry.in_car
+        || telemetry.weapon_holstered
+        || telemetry.full_map_open
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || telemetry.pause_menu.is_some()
+        || telemetry.options_menu.is_some()
+        || telemetry.scene_selector.is_some()
+        || canvas.width <= 0
+        || canvas.height <= 0
+    {
+        return;
+    }
+
+    let sc = layout.scale;
+    let cx = canvas.width as f32 * 0.5;
+    let cy = canvas.height as f32 * 0.5;
+    let spread = sanitize_unit(telemetry.crosshair_spread);
+    let hit_flash = sanitize_unit(telemetry.crosshair_hit_flash);
+
+    let gap = (4.0 + spread * 14.0) * sc;
+    let tick_len = (7.5 * sc).max(1.0);
+    let tick_thick = (2.0 * sc).max(1.0);
+    let outline_pad = 1.0;
+
+    let base_col: [u8; 4] = [245, 232, 196, 225];
+    let crimson_col: [u8; 4] = [238, 38, 30, 248];
+    let tick_col = if hit_flash > 0.01 {
+        let t = (0.35 + 0.65 * hit_flash).clamp(0.0, 1.0);
+        [
+            lerp_u8(base_col[0], crimson_col[0], t),
+            lerp_u8(base_col[1], crimson_col[1], t),
+            lerp_u8(base_col[2], crimson_col[2], t),
+            lerp_u8(base_col[3], crimson_col[3], t),
+        ]
+    } else {
+        base_col
+    };
+    let outline_col: [u8; 4] = [10, 8, 7, 210];
+
+    let ticks = [
+        // Left tick
+        (
+            cx - gap - tick_len,
+            cy - tick_thick * 0.5,
+            tick_len,
+            tick_thick,
+        ),
+        // Right tick
+        (cx + gap, cy - tick_thick * 0.5, tick_len, tick_thick),
+        // Top tick
+        (
+            cx - tick_thick * 0.5,
+            cy - gap - tick_len,
+            tick_thick,
+            tick_len,
+        ),
+        // Bottom tick
+        (cx - tick_thick * 0.5, cy + gap, tick_thick, tick_len),
+    ];
+
+    for (rx, ry, rw, rh) in ticks {
+        canvas.fill_rect(
+            rx - outline_pad,
+            ry - outline_pad,
+            rw + 2.0 * outline_pad,
+            rh + 2.0 * outline_pad,
+            outline_col,
+        );
+        canvas.fill_rect(rx, ry, rw, rh, tick_col);
+    }
+
+    // Crisp center pip with 1 px dark outline.
+    let pip_size = (2.0 * sc).max(1.0);
+    let pip_x = cx - pip_size * 0.5;
+    let pip_y = cy - pip_size * 0.5;
+    canvas.fill_rect(
+        pip_x - outline_pad,
+        pip_y - outline_pad,
+        pip_size + 2.0 * outline_pad,
+        pip_size + 2.0 * outline_pad,
+        outline_col,
+    );
+    canvas.fill_rect(pip_x, pip_y, pip_size, pip_size, tick_col);
+
+    // Subtle crimson 4-diagonal X hit-marker around center on hit flash.
+    if hit_flash > 0.01 {
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let diag_in = (3.0 * sc).max(1.0);
+        let diag_out = diag_in + (5.5 * sc * (0.45 + 0.55 * hit_flash)).max(1.0);
+        let hit_a = (245.0 * hit_flash).round().clamp(16.0, 248.0) as u8;
+        let hit_outline_a = (180.0 * hit_flash).round().clamp(12.0, 200.0) as u8;
+        let hit_col = [238, 38, 30, hit_a];
+        let hit_outline = [12, 6, 6, hit_outline_a];
+        let hit_r = (0.95 * sc).max(0.5);
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let p0 = [cx + sx * inv_sqrt2 * diag_in, cy + sy * inv_sqrt2 * diag_in];
+            let p1 = [
+                cx + sx * inv_sqrt2 * diag_out,
+                cy + sy * inv_sqrt2 * diag_out,
+            ];
+            canvas.draw_tapered_segment_aa(p0, p1, hit_r + 0.9, hit_r + 0.9, hit_outline, None);
+            canvas.draw_tapered_segment_aa(p0, p1, hit_r, hit_r, hit_col, None);
+        }
+    }
+}
+
 /// Subtle warm golden-orange radial muzzle flash glow near bottom-center/lower-right.
 fn draw_muzzle_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     let alpha_in = sanitize_finite(telemetry.muzzle_flash_alpha);
@@ -7153,6 +7345,9 @@ mod tests {
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
+            crosshair_spread: 0.0,
+            crosshair_hit_flash: 0.0,
+            engine_smoke_alpha: 0.0,
         }
     }
 
@@ -9162,6 +9357,218 @@ mod tests {
             let mut buf_b = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8_with_assets(&mut buf_a, vw, vh, &both_menus, Some(&assets));
             composite_hud_rgba8_with_assets(&mut buf_b, vw, vh, &both_menus, None);
+        }
+    }
+
+    #[test]
+    fn milestone30_aim_crosshair_renders_expands_and_flashes_crimson_on_hit() {
+        let (w, h) = (1280u32, 720u32);
+        let cx = w / 2;
+        let cy = h / 2;
+
+        // 1. Holstered on foot -> no crosshair at center.
+        let holstered = sample_telemetry(false);
+        let mut rgba_holstered = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_holstered, w, h, &holstered);
+        assert_eq!(
+            count_nonzero_alpha(&rgba_holstered, w, cx - 35, cy - 35, cx + 35, cy + 35),
+            0,
+            "crosshair must not render when weapon is holstered"
+        );
+
+        // 2. Drawn while in car -> no crosshair at center.
+        let mut in_car_drawn = sample_telemetry(true);
+        in_car_drawn.weapon_holstered = false;
+        let mut rgba_in_car = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_in_car, w, h, &in_car_drawn);
+        assert_eq!(
+            count_nonzero_alpha(&rgba_in_car, w, cx - 35, cy - 35, cx + 35, cy + 35),
+            0,
+            "crosshair must not render while driving in car"
+        );
+
+        // 3. Drawn on foot with tight spread (0.0) -> crisp ivory ticks + center pip.
+        let mut tight = sample_telemetry(false);
+        tight.weapon_holstered = false;
+        tight.crosshair_spread = 0.0;
+        let mut rgba_tight = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_tight, w, h, &tight);
+
+        let tight_px = count_nonzero_alpha(&rgba_tight, w, cx - 16, cy - 16, cx + 16, cy + 16);
+        assert!(
+            tight_px >= 60,
+            "expected crosshair ticks and center pip when weapon is drawn on foot, got {tight_px} px"
+        );
+        // Tight right tick at x = cx + 7, y = cy is warm ivory; outer bloom region x = cx + 21 is empty.
+        let tight_inner_idx = ((cy as usize) * (w as usize) + (cx as usize + 7)) * 4;
+        let tight_outer_idx = ((cy as usize) * (w as usize) + (cx as usize + 21)) * 4;
+        assert!(
+            rgba_tight[tight_inner_idx] >= 205
+                && rgba_tight[tight_inner_idx + 1] >= 195
+                && rgba_tight[tight_inner_idx + 2] >= 160
+                && rgba_tight[tight_inner_idx + 3] >= 200,
+            "expected warm ivory/brass right tick at tight spread, got {:?}",
+            &rgba_tight[tight_inner_idx..tight_inner_idx + 4]
+        );
+        assert_eq!(
+            rgba_tight[tight_outer_idx + 3],
+            0,
+            "outer bloom position must be empty at spread = 0.0"
+        );
+
+        // 4. Expanded spread (1.0) -> ticks move outward from gap=4 to gap=18.
+        let mut wide = tight.clone();
+        wide.crosshair_spread = 1.0;
+        let mut rgba_wide = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_wide, w, h, &wide);
+
+        let wide_inner_idx = ((cy as usize) * (w as usize) + (cx as usize + 7)) * 4;
+        let wide_outer_idx = ((cy as usize) * (w as usize) + (cx as usize + 21)) * 4;
+        assert_eq!(
+            rgba_wide[wide_inner_idx + 3],
+            0,
+            "inner tight-tick position must clear when spread expands to 1.0"
+        );
+        assert!(
+            rgba_wide[wide_outer_idx] >= 205 && rgba_wide[wide_outer_idx + 3] >= 200,
+            "expected right tick expanded outward at spread = 1.0, got {:?}",
+            &rgba_wide[wide_outer_idx..wide_outer_idx + 4]
+        );
+
+        // 5. Hit flash (> 0.5) -> bright crimson ticks + 4-diagonal X hit-marker.
+        let mut hit = tight.clone();
+        hit.crosshair_hit_flash = 0.85;
+        let mut rgba_hit = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_hit, w, h, &hit);
+
+        let hit_tick_idx = ((cy as usize) * (w as usize) + (cx as usize + 7)) * 4;
+        assert!(
+            rgba_hit[hit_tick_idx] >= 205
+                && rgba_hit[hit_tick_idx + 1] <= 90
+                && rgba_hit[hit_tick_idx + 2] <= 80
+                && rgba_hit[hit_tick_idx + 3] >= 200,
+            "expected bright crimson tick on crosshair_hit_flash = 0.85, got {:?}",
+            &rgba_hit[hit_tick_idx..hit_tick_idx + 4]
+        );
+        // Diagonal X hit-marker pixel at (cx + 4, cy + 4) is crimson on hit flash and empty otherwise.
+        let diag_idx = (((cy + 4) as usize) * (w as usize) + (cx as usize + 4)) * 4;
+        assert_eq!(
+            rgba_tight[diag_idx + 3],
+            0,
+            "diagonal hit-marker must be absent when crosshair_hit_flash == 0"
+        );
+        assert!(
+            rgba_hit[diag_idx] >= 180
+                && rgba_hit[diag_idx + 1] <= 90
+                && rgba_hit[diag_idx + 3] >= 120,
+            "expected crimson diagonal X hit-marker pixel on hit flash, got {:?}",
+            &rgba_hit[diag_idx..diag_idx + 4]
+        );
+
+        // 6. Suppressed during menus / full map / game over / cutscene and safe on tiny viewports.
+        let mut suppressed_game_over = hit.clone();
+        suppressed_game_over.game_over = true;
+        let mut suppressed_map = hit.clone();
+        suppressed_map.full_map_open = true;
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &hit);
+            composite_hud_rgba8(&mut buf, vw, vh, &suppressed_game_over);
+            composite_hud_rgba8(&mut buf, vw, vh, &suppressed_map);
+        }
+    }
+
+    #[test]
+    fn milestone30_engine_damage_smoke_renders_near_hood_and_handles_tiny_viewports() {
+        let (w, h) = (1280u32, 720u32);
+
+        let mut on_foot = sample_telemetry(false);
+        on_foot.engine_smoke_alpha = 0.85;
+        on_foot.particle_tick = 18;
+
+        let mut in_car_healthy = sample_telemetry(true);
+        in_car_healthy.engine_smoke_alpha = 0.0;
+        in_car_healthy.particle_tick = 18;
+
+        let mut in_car_smoking = in_car_healthy.clone();
+        in_car_smoking.engine_smoke_alpha = 0.85;
+
+        let mut in_car_smoking_later = in_car_smoking.clone();
+        in_car_smoking_later.particle_tick = 35;
+
+        let mut rgba_foot = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_healthy = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_smoking = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_later = vec![0u8; (w as usize) * (h as usize) * 4];
+
+        composite_hud_rgba8(&mut rgba_foot, w, h, &on_foot);
+        composite_hud_rgba8(&mut rgba_healthy, w, h, &in_car_healthy);
+        composite_hud_rgba8(&mut rgba_smoking, w, h, &in_car_smoking);
+        composite_hud_rgba8(&mut rgba_later, w, h, &in_car_smoking_later);
+
+        // Hood engine smoke region: x ~ 0.44..0.56 * w, y ~ 0.42..0.62 * h (distinct from lower exhaust).
+        let x0 = (w as f32 * 0.44) as u32;
+        let x1 = (w as f32 * 0.56) as u32;
+        let y0 = (h as f32 * 0.42) as u32;
+        let y1 = (h as f32 * 0.62) as u32;
+
+        assert_eq!(
+            count_nonzero_alpha(&rgba_foot, w, x0, y0, x1, y1),
+            0,
+            "engine damage smoke must not render on foot"
+        );
+        assert_eq!(
+            count_nonzero_alpha(&rgba_healthy, w, x0, y0, x1, y1),
+            0,
+            "engine damage smoke must not render when engine_smoke_alpha <= 0.01"
+        );
+        let smoke_px = count_nonzero_alpha(&rgba_smoking, w, x0, y0, x1, y1);
+        assert!(
+            smoke_px >= 400,
+            "expected dark charcoal-grey hood engine smoke wisps, got {smoke_px} px"
+        );
+
+        // Verify pixels in hood region are dark charcoal-grey (not warm light-grey tailpipe exhaust).
+        let mut dark_charcoal_px = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if rgba_smoking[idx + 3] > 20
+                    && rgba_smoking[idx] <= 80
+                    && rgba_smoking[idx + 1] <= 80
+                    && rgba_smoking[idx + 2] <= 80
+                {
+                    dark_charcoal_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_charcoal_px >= 300,
+            "expected dark charcoal-grey smoke pixels near hood, got {dark_charcoal_px}"
+        );
+
+        // Tailpipe exhaust region (y ~ 0.68..0.86 * h) stays untouched by hood engine smoke.
+        let ex_y0 = (h as f32 * 0.68) as u32;
+        let ex_y1 = (h as f32 * 0.86) as u32;
+        assert_eq!(
+            count_nonzero_alpha(&rgba_smoking, w, x0, ex_y0, x1, ex_y1),
+            0,
+            "hood engine smoke must stay distinct from lower tailpipe exhaust region"
+        );
+
+        // Advancing particle_tick animates the rising wisps.
+        assert_ne!(rgba_smoking, rgba_later);
+
+        // Non-finite alpha and tiny/HD viewports never panic.
+        let mut nan_smoke = in_car_smoking.clone();
+        nan_smoke.engine_smoke_alpha = f32::NAN;
+        let mut rgba_nan = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_nan, w, h, &nan_smoke);
+        assert_eq!(rgba_nan, rgba_healthy);
+
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &in_car_smoking);
         }
     }
 }
