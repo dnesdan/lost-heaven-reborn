@@ -10,108 +10,123 @@ at **100.0% non-STL/non-CRT parity** with [`mafia-re`](https://github.com/Marvis
 
 ## Status
 
-- **Playable today in DX12 (native window & headless capture):**
-  - **Original Czech Main Menu & all 79/79 verified real PC Mafia scenes (100% of `a1.dta` + `a8.dta`)**
+- **Playable today on Vulkan / Direct3D 12 / Metal (native window & headless capture, Milestones 36–40; defaults to Vulkan on Windows — set `WGPU_BACKEND=dx12` for Direct3D 12):**
+  - **Original Czech Main Menu, Profile/Credits & all 79/79 verified real PC Mafia scenes (100% of `a1.dta` + `a8.dta`):**
     (`--root /path/to/Mafia`): *Nová hra* (`1`/Enter) launches live `MISE01`,
     *Volná jízda* (`2`/`F`) launches the active Freeride preset (`4`/`N` cycles
     `freeride`, `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`),
     `3`/`S` opens the in-menu **Scene Selector** across all **79/79 verified real
     PC Mafia scenes** (100% of the retail PC installation: `00menu`, `TUTORIAL`,
-    `EXTREME` Freeride Extreme, `autosalon`, `intro`, `02NORMANCELA`,
-    `intermezzo02..05`, `fmv konec`, every chapter from `MISE01` through
-    `MISE20-GALERY` including all Salieri's Bar briefings, Hotel Corleone,
-    Clark's Motel, Airport, Prosecutor's Villa, Old Prison, First National Bank,
-    Art Gallery, Steamboat, Raceway, and all 5 Freeride presets), `5`/`L`
-    loads persistent Save Slot 1 (*Nahrát hru*), `6`/`O` or clicking
-    *Nastavení* opens the interactive **Options (`Nastavení`) submenu**,
-    `7`/`T` or *Výuka* launches `TUTORIAL`, and `8`/`X` or *Extrémní jízda*
-    launches `EXTREME`
-    (music/SFX volume, KM/H vs. MPH speedometer, default `F5` speed limiter,
-    and weather/exhaust particle effects persisted to disk). Pressing `Esc`
-    in-game opens the 1930s **Pause Menu** (*Pokračovat*, *Uložit hru*,
-    *Restartovat misi*, *Hlavní menu*, *Konec*) with `zero_leaks=true` across
-    all 44 mission-owned counters on teardown.
-  - **Authentic Mafia 1 (2002) HUD, Czech font & 3D spatial audio:** renders
-    the real Lost Heaven city street map (`maps/0mapar.bmp`) rotating inside
-    the circular radar (plus full-screen city map on `Tab`/`M`), real day/night
-    speedometer dials (`maps/2int.tga` / `maps/2intnoc.tga`), real health and
-    weapon HUD plates (`maps/1int.tga` / `maps/1numbers.tga`), parchment
-    `papir3.tga` Pause Menu / Options / Scene Selector modals, real Czech
-    bitmap fonts (`tables/font0..2.gmf` + `tables/lang_cz.def`) with full Czech
-    diacritics and movie-style drop-shadow subtitles, **real `.ogg` soundtrack
-    music** (`01 - Main Theme.ogg` in the Czech Main Menu, `11 - Night Psycho.ogg`,
-    `19 - Carchase 1.ogg`, `14 - Success.ogg`, `city_music_01..15.ogg`),
-    **real Czech `MISE01` voice-over dialogues** (`sounds/00010010.wav`..`00010030.wav`),
-    WAV SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`), and **3D
-    distance-attenuated spatial audio** for nearby city traffic, trams, and
-    pursuers—live via CPAL and exportable to 44.1 kHz WAV (`--gameplay-audio-out`).
-  - **Full 20-Chapter Story Campaign Progression (`MISE01` -> `MISE20-GALERY` ->
-    `fmv konec`) & Freeride Modes:** end-to-end `MISE01` (*Nabídka, která se
-    neodmítá*: `BoardTaxi` -> `EscapeMorello` with visible 3D Morello chase
-    car, Paulie & Sam companions seated in Tommy's taxi, and crimson radar blip
-    -> `ReachSalieriBar` gold radar beacon -> `MissionComplete` *MISE SPLNĚNA*
-    banner & Don Salieri Czech subtitles), playable **`mise02a-taxi`**
-    (5-passenger Lost Heaven taxi shift with pickup/dropoff waypoints and fare
-    earnings), playable **`mise03-morello`** ("Molotov Party" courtyard
-    car-smashing with patrol guard & escape to Salieri's bar), playable
-    **`mise06-autodrom`** ("Fairplay" 3-lap circuit race with 3 AI rivals, live
-    position/lap HUD, and race banners), playable **`mise14-parnik`** ("Happy
-    Birthday" steamboat infiltration, councilman elimination & stern escape
-    boat), and universal playable chapter progression across all 20 retail
-    Mafia chapters (including Salieri briefings, Hotel Corleone, Clark's Motel,
-    Airport, Prosecutor's Villa, Old Prison, First National Bank, Art Gallery
-    `MISE20-GALERY`, Tutorial, and Freeride Extreme) with seamless **`Enter`
-    next-chapter transitions** (disposing each completed session with
-    `zero_leaks=true`) alongside all 5 Freeride presets—reproducible headlessly
-    via `--gameplay-script` (`mise01-playthrough`, `taxi-shift`,
-    `morello-party`, `autodrom-race`, `parnik-mission`, `weapon-showcase`,
-    `molotov-showcase`, `gallery-finale`, `locomotion-showcase`).
-  - **Skeletal Animation Blending, Real 3D Weapons, Throwables (`C_grenade` /
-    `NewExplosion`), Authentic `C_human::Hit` Combat, Mouse-Look, Vehicle
-    Physics & Presentation:** multi-slot 2-channel skeletal animation blending
-    (`tick_blended_model_animation` + `human_anim_blender.rs`), full stance
-    locomotion (idle/walk/sprint/backpedal/strafe/Colt 1911/Thompson 1928/Pump
-    Shotgun/Baseball Bat `MeleeSwing` with stride-synced playback speed),
-    visible seated driver & companions, NPC hit/death reactions, and
-    zero-T-pose cutscenes (`intro` 16/16 humans). Real 3D `.4ds` equipped
-    weapons attached to Tommy's `"r_hand"` bone (`tables/predmety.def`): Colt
-    1911 (`1`, with `"zaver1"` slide kickback), Thompson 1928 (`2`), Pump
-    Shotgun (`3`), Baseball Bat (`4`, `MeleeSwing` animation), **Molotov
-    Cocktails (`5`, `2mol.4ds`)**, and **Frag Grenades (`6`, `2grenade.4ds`)**,
-    plus unarmed fist punch when holstered (`Q`). Authentic `C_grenade` /
-    `NewExplosion` ballistic arcs, bouncing 5-second Frag Grenade detonations,
-    shattering Molotov fire pools with radial blast & DoT damage, authentic
-    **`C_human::Hit` hit-zones** (head/torso/limb damage multipliers &
-    close-range shotgun scaling), **hostile enemy return fire** with incoming
-    crimson-orange tracers & screen blood-splash droplets, and wall-mounted
-    **`G` Medkits** (`+50 HP`). Gunfire ballistics FX (`ballistics_fx.rs`):
-    8-point fiery barrel muzzle star, golden bullet tracers (5 buckshot pellets
-    for Pump Shotgun), flying brass shell casings & red 12-gauge shotgun hulls,
-    and impact sparks. Smooth Mouse-Look (`RMB` hold / `F4` lock +
-    `DeviceEvent::MouseMotion`), authentic Mafia 1 dynamic aiming crosshair
-    with hit-marker, damage vignette & `R` reload, momentum-based vehicle crash
-    physics & camera shake, vehicle structural damage with rising engine damage
-    smoke below 45% car health, fuel consumption & authentic **`F5` 60 km/h
-    city speed limiter**, Lost Heaven police speeding fines (`-$20`) & Wanted
-    chases, Freeride taxi passenger economy (`$500` starting cash, `+$200`/fare),
-    persistent Save/Load profiles (*Uložit hru* / *Nahrát hru*), live in-engine
-    cutscene camera playback with 2.35:1 cinema letterbox, and atmospheric
-    rain/weather & vehicle exhaust particles.
+    `EXTREME` Freeride Extreme, `autosalon`, `intro`, `02NORMANCELA` Norman's
+    Cafe, `intermezzo02..05`, `fmv konec`, every chapter from `MISE01` through
+    `MISE20-GALERY` Art Gallery, verified interior and street spawns including
+    `02NORMANCELA`, `MISE20-GALERY`, and `freeridenoc` street gas station, plus
+    all 5 Freeride presets), `5`/`L` loads persistent Save Slot 1 (*Nahrát hru*),
+    `6`/`O` or *Nastavení* opens the interactive **Options (`Nastavení`) submenu**
+    (music/SFX volume, KM/H vs. MPH speedometer, default `F5` speed limiter, and
+    weather/exhaust effects persisted to disk), `7`/`T` or *Výuka* launches
+    `TUTORIAL`, `8`/`X` or *Extrémní jízda* launches `EXTREME`, `C`/`9` opens
+    scrolling **Credits** (`tables/credits.def`, 234 entries), `P`/`0` opens the
+    **Profile selector** (`GM_ProfileSelect`) with native **`GStream`-encrypted
+    `savegame/mafiaNNN.sav` / `mafiaNNN.000` persistence**, and *Encyklopedie aut*
+    launches the interactive 3D **Carcyclopedia** (`autosalon`, rendering live
+    `.4ds` vehicles on the `"NGon02"` turntable with 1930s parchment specs for
+    82–83 retail cars). Pressing `Esc` in-game opens the 1930s **Pause Menu**
+    (*Pokračovat*, *Uložit hru*, *Restartovat misi*, *Hlavní menu*, *Konec*) with
+    `zero_leaks=true` across all 44 mission-owned counters on teardown.
+  - **Z-Buffered 3D GPU World FX & Dynamic Point/Spot Lights (M36):** real
+    depth-tested 3D GPU World FX (`WorldFxBatch` / `scene.wgsl`) rendering
+    3D fireballs, flickering Molotov flames, billowing smoke, 3D barrel muzzle
+    stars, 3D tracer beams, and 3D tumbling brass casings, shotgun hulls,
+    bottles, and grenades, paired with up to 8 live **Dynamic Point & Spot
+    Lights** (`MAX_DYNAMIC_LIGHTS = 8`: night vehicle headlights illuminating
+    3D Lost Heaven streets, weapon muzzle flashes, Molotov fire pools, and
+    explosion flash lights).
+  - **Authentic Mafia 1 (2002) HUD, Full Czech Dubbing, 37-Track Soundtrack &
+    Seamless Vehicle Audio (M38):** renders the real Lost Heaven city street map
+    (`maps/0mapar.bmp`) rotating inside the circular radar (plus full-screen
+    city map on `Tab`/`M`), day/night speedometer dials (`maps/2int.tga` /
+    `maps/2intnoc.tga`), health and weapon HUD plates (`maps/1int.tga` /
+    `maps/1numbers.tga`), parchment `papir3.tga` Pause / Options / Scene Selector
+    / Carcyclopedia modals, Czech bitmap fonts (`tables/font0..2.gmf` +
+    `tables/lang_cz.def`) with movie-style drop-shadow subtitles, **live Czech
+    chapter voice-over dubbing across all 20 chapters** decoded from `A0.dta`
+    (pure-Rust PCM WAV decoder with `0.45x` automatic music ducking), **full
+    37-track `AB.dta` `.ogg` soundtrack routing** (`01 - Main Theme.ogg`,
+    `city_music_01..15.ogg`, combat/pursuit/success themes), **authentic
+    seamless `A0.dta` vehicle sound loops** (`fordt_0.wav` / `pneu.wav` /
+    `horn1.wav` / `gear1.wav`) with 4-gear RPM pitch modulation, WAV SFX, and
+    3D distance-attenuated spatial audio—live via CPAL and exportable to
+    44.1 kHz WAV (`--gameplay-audio-out`).
+  - **Full 20-Chapter Story Campaign, Freeride Modes & 5-Challenge Freeride
+    Extreme:** end-to-end `MISE01` (*Nabídka, která se neodmítá*),
+    `mise02a-taxi`, `mise03-morello`, `mise06-autodrom`, `mise14-parnik`, and
+    universal playable chapter progression across all 20 retail chapters through
+    `MISE20-GALERY` -> `fmv konec` with seamless **`Enter` next-chapter
+    transitions** (`zero_leaks=true` teardown), all 5 Freeride presets, and a
+    **5-challenge Freeride Extreme rotation** unlocking bonus prototype cars—
+    reproducible headlessly via `--gameplay-script` (`mise01-playthrough`,
+    `taxi-shift`, `morello-party`, `autodrom-race`, `parnik-mission`,
+    `weapon-showcase`, `molotov-showcase`, `gallery-finale`,
+    `locomotion-showcase`, `combat-mechanics-showcase`,
+    `carcyclopedia-showcase`).
+  - **3D Skinned Hostiles, Combat Mechanics, Crouch/Jump, Doors, Trams &
+    Lockpicking (M37):** real 3D skinned hostile `C_entity` NPCs with 2-channel
+    skeletal animation (idle/aim/fire/hit/death collapse) and dropped weapon
+    pickups; **Crouch** (`Ctrl`, Mafia 1 `0x2000`/`0x4000`/`0x8000` crouch banks
+    + tightened crosshair) and **Jump** (`Space`, `0x005f`); smooth interactive
+    **`C_door` doors** (`E`), **`C_railway` tram boarding/riding** (`E`),
+    authentic **`INDF_THIEF` car lockpicking progress bar** (`2.2s`, `0x00f5`),
+    and live ambient permissive actor ticks (`C_seagull`, `C_airplane`,
+    `C_bottle`, `C_dyn_object`). Builds on multi-slot 2-channel skeletal
+    blending (`human_anim_blender.rs`), real 3D `.4ds` equipped weapons in
+    Tommy's `"r_hand"` (`tables/predmety.def`: Colt 1911 with `"zaver1"` slide
+    kickback, Thompson 1928, Pump Shotgun, Baseball Bat `MeleeSwing`, Molotov
+    Cocktail `2mol.4ds`, Frag Grenade `2grenade.4ds`, plus unarmed punch),
+    authentic `C_grenade`/`NewExplosion` arcs & fire pools, `C_human::Hit`
+    hit-zones, `G` Medkits (`+50 HP`), smooth Mouse-Look (`RMB` / `F4`),
+    momentum-based vehicle crash physics & engine smoke, fuel & `F5` 60 km/h
+    speed limiter, police speeding fines/Wanted chases, Freeride taxi economy,
+    in-engine 2.35:1 cutscene letterbox, and weather/exhaust particles.
   - **Video playback (`PlayLogo` / `IShow`):** decodes `.avi` (pure-Rust
     uncompressed RIFF/AVI) and `.bik`/`.mp4` (via `ffmpeg`) with authentic
     `PlayLogo` (`0x55d460`) letterbox/multi-monitor framing and `Esc`/`Space`
     skip (`--play-video`, `--play-video-capture`).
-  - **Full `C_game::Init` (31/31 steps) & living Lost Heaven city:** loads
-    original `scene2.bin`, actors (`293` in `MISE01`, `419` in `freeride`),
-    `cache.bin` base blocks (~1,180–1,194 streamed models, ~23k–27k live
-    frames), native LS3DF skybox/fog/ambient/weather, `road.bin` / `check.bin`
-    graphs, pooled `C_traffic_car` vehicles, animated walking pedestrians
-    (`walk1.i3d` `.5ds`), `C_Vehicle` 4-wheel drivetrain/suspension physics,
-    horizontal wall/curb/OBB collision response, and live script VM execution
-    with **0 isolated frontiers** in `MISE01` and `freeride`.
+  - **Full `C_game::Init` (31/31 steps) & Live Native `scene2.bin` Script VM
+    Execution (M39–M40):** loads original `scene2.bin`, actors (`293` in
+    `MISE01`, `419` in `freeride`), `cache.bin` base blocks (~1,180–1,194
+    streamed models, ~23k–27k live frames), native LS3DF skybox/fog/ambient/
+    weather, `road.bin`/`check.bin` graphs, pooled `C_traffic_car` vehicles,
+    animated pedestrians (`walk1.i3d` `.5ds`), `C_Vehicle` 4-wheel suspension
+    physics, and wall/curb/OBB collision. Milestones 39–40 added **31 newly
+    executed native `scene2.bin` Script VM opcodes** (23 Base + 8 Entity —
+    including `HUMAN_TALK` wired directly to live Czech dubbing,
+    `DOOR_LOCK`/`DOOR_ENABLEUS`, `ENDOFMISSION`, `CHANGE_MISSION`, `SETCOMPASS`,
+    `SETCITYTRAFFICVISIBLE`, `FRM_LINKTO`, `MODEL_STOPANIM`, `ENEMY_PLAYANIM`,
+    `ENEMY_MOVE`, `ENEMY_LOOKTO`, `ENEMY_GROUP_NEW`/`ADD`, `ENEMY_MOVE_TO_CAR`,
+    `HUMAN_CANDIE`, `HUMAN_FORCE_SETTOCAR`, and `EMITPARTICLE`), slashing live
+    frontiers across chapters (`MISE01` 0 frontiers, `freeride` 0 frontiers,
+    `mise14-parnik` 64 -> <12, `MISE20-GALERY` 42 -> <6).
 - **Documentation & upstream tracking:** see [goals](docs/GOALS.md),
   [coverage](COVERAGE.md) and [running](docs/RUNNING.md); detailed milestone
   history lives in `git log`.
+
+### Current Scope & Remaining Parity Notes
+
+- **What runs via Rust host gameplay helpers vs. native `scene2.bin` scripts:**
+  All 79/79 retail scenes load native `scene2.bin`, `cache.bin`, `tree.klz`,
+  `road.bin`, `check.bin`, and native Script VM programs, and 31 additional
+  Base/Entity opcodes now execute natively inside the live VM (`MISE01` and
+  `freeride` reach 0 isolated frontiers). However, full chapter mission flow
+  across all 20 story chapters, the 5-challenge Freeride Extreme rotation, and
+  the Carcyclopedia showroom still rely on Rust host gameplay state machines
+  (`campaign_missions.rs`, `session_game_tick.rs`) alongside the native VM
+  rather than 100% unmodified original `scene2.bin` mission scripts.
+- **Remaining native rendering & engine parity gaps:** dynamic D3D8 shadow maps
+  and planar vehicle mirrors, facial mesh morphs during cutscenes, full native
+  `C_recorder` `.rep` cutscene replay without host helpers, binary-level native
+  savegame actor restoration beyond `GStream` profile/slot persistence, and
+  remaining un-decompiled `Game.exe` functions outside the `mafia-re` baseline.
 
 <!-- rewrite-progress:start -->
 ## Rewrite progress
@@ -143,7 +158,9 @@ Gap: All 62 own functions address-evidenced and audited: 24 behavior ports with 
 ## Build and run
 
 Rust 1.99.1 and locked dependencies are required. Use your own legally
-obtained original PC installation as the asset root.
+obtained original PC installation as the asset root. Graphics backend: Vulkan
+on Linux, Metal on macOS, and Vulkan by default on Windows (set
+`WGPU_BACKEND=dx12` on Windows to select Direct3D 12).
 
 ```sh
 ./scripts/setup.sh
@@ -152,13 +169,17 @@ obtained original PC installation as the asset root.
 # Launch the original Czech main menu (Nová hra -> MISE01, Volná jízda -> Freeride)
 ./scripts/run.sh --root /path/to/Mafia
 
-# Jump directly into live interactive DX12 gameplay
+# Jump directly into live interactive gameplay (set WGPU_BACKEND=dx12 on Windows for Direct3D 12)
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission MISE01
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission freeride
 
-# Scripted headless DX12 capture (PNG + optional strided video frames, verifies zero leaks)
+# Scripted headless captures (PNG + optional strided video frames & WAV, verifies zero leaks)
 ./scripts/run.sh --gameplay-capture out.png --root /path/to/Mafia --mission MISE01 \
   --gameplay-script mise01-playthrough --gameplay-ticks 1050
+./scripts/run.sh --gameplay-capture combat.png --root /path/to/Mafia --mission MISE20-GALERY \
+  --gameplay-script combat-mechanics-showcase --gameplay-ticks 240
+./scripts/run.sh --gameplay-capture carcyclopedia.png --root /path/to/Mafia --mission autosalon \
+  --gameplay-script carcyclopedia-showcase --gameplay-ticks 120
 
 # Play or capture a Mafia video (.avi / .bik / .mp4) with PlayLogo letterboxing
 ./scripts/run.sh --root /path/to/Mafia --play-video intro --play-video-capture video.png
@@ -169,19 +190,22 @@ obtained original PC installation as the asset root.
 ```
 
 **Controls (live gameplay):**
-- **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
-  `E` enter/exit nearby car, `H` horn, `L` toggle headlights, `F5` toggle
-  60 km/h city speed limiter.
+- **On foot / driving / world interaction:** `WASD` move/drive, `Shift` sprint,
+  `Ctrl` crouch (Mafia 1 `0x2000`/`0x4000`/`0x8000` crouch banks + tightened
+  crosshair), `Space` jump (`0x005f`) on foot / handbrake in vehicle, `E`
+  interact (enter/exit car, lockpick locked vehicles via the `2.2s` `INDF_THIEF`
+  progress bar, open/close `C_door` doors, board/exit `C_railway` trams), `H`
+  horn, `L` toggle dynamic headlights, `F5` toggle 60 km/h city speed limiter.
 - **Combat, throwables & Medkits:** `1` draw Colt 1911 (3D `.4ds` in `"r_hand"`
   with `"zaver1"` slide kickback), `2` draw Thompson 1928, `3` draw Pump
   Shotgun, `4` draw Baseball Bat (`MeleeSwing`), `5` draw Molotov Cocktail
-  (`2mol.4ds`, shatters into burning fire pool), `6` draw Frag Grenade
-  (`2grenade.4ds`, bounces with 5 s fuse & `NewExplosion` blast), `Q`
-  holster/draw (unarmed fist punch when holstered), `F` / `LMB` fire/swing/throw
-  (on foot, with authentic `C_human::Hit` hit-zones, hostile enemy return fire,
-  barrel muzzle star, golden/crimson tracers, flying brass casings / red
-  12-gauge hulls, impact sparks, dynamic aiming crosshair & hit-marker), `R`
-  reload, `G` use nearby Medkit (`+50 HP`).
+  (`2mol.4ds`, shatters into 3D burning fire pool + dynamic light), `6` draw
+  Frag Grenade (`2grenade.4ds`, bounces with 5 s fuse & 3D `NewExplosion`
+  blast), `Q` holster/draw (unarmed fist punch when holstered), `F` / `LMB`
+  fire/swing/throw (against 3D skinned hostile `C_entity` NPCs with `C_human::Hit`
+  hit-zones, dropped weapon pickups, 3D GPU muzzle stars, 3D tracers, tumbling
+  brass casings / red 12-gauge hulls, dynamic muzzle/explosion lights, and
+  dynamic crosshair with hit-marker), `R` reload, `G` use nearby Medkit (`+50 HP`).
 - **Camera, map & capture:** `RMB` hold or `F4` lock for smooth Mouse-Look
   (`DeviceEvent::MouseMotion`), arrow keys orbit camera, `C` cycle
   chase/far/hood view, `Tab` / `M` toggle Full-Screen Lost Heaven City Map
@@ -190,15 +214,20 @@ obtained original PC installation as the asset root.
   next story chapter once a chapter completes (all 20 retail chapters with
   `zero_leaks=true` teardown); `Esc` toggles the 1930s in-game Pause Menu
   (*Pokračovat*, *Uložit hru*, *Restartovat misi*, *Hlavní menu*, *Konec*),
-  saving persistent profiles or cleanly disposing the active session with
-  `zero_leaks=true` on restart, menu return, or exit.
-- **Czech Main Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* =
-  `MISE01`, `2` / `F` or *Volná jízda* = active Freeride preset, `3` / `S` =
-  Scene Selector across all 79/79 verified PC Mafia scenes, `4` / `N` = cycle
-  Freeride preset, `5` / `L` or *Nahrát hru* = load saved profile Slot 1,
-  `6` / `O` or *Nastavení* = interactive Options submenu, `7` / `T` or *Výuka* =
-  `TUTORIAL`, `8` / `X` or *Extrémní jízda* = `EXTREME`, *Intro* = `intro`,
-  *Encyklopedie aut* = `autosalon`, `Esc` / *Konec* = exit).
+  saving `GStream`-encrypted `savegame/mafiaNNN.sav` / `mafiaNNN.000` profiles
+  or cleanly disposing the active session with `zero_leaks=true` on restart,
+  menu return, or exit.
+- **Czech Main Menu & Carcyclopedia:** arrow keys / `Tab` / mouse (`1` or
+  *Nová hra* = `MISE01`, `2` / `F` or *Volná jízda* = active Freeride preset,
+  `3` / `S` = Scene Selector across all 79/79 verified PC Mafia scenes, `4` /
+  `N` = cycle Freeride preset, `5` / `L` or *Nahrát hru* = load saved profile
+  Slot 1, `6` / `O` or *Nastavení* = interactive Options submenu, `7` / `T` or
+  *Výuka* = `TUTORIAL`, `8` / `X` or *Extrémní jízda* = `EXTREME` 5-challenge
+  rotation, `C` / `9` = scrolling Credits from `tables/credits.def`, `P` / `0` =
+  Profile selector `GM_ProfileSelect`, *Intro* = `intro`, *Encyklopedie aut* =
+  3D `autosalon` Carcyclopedia (`Left`/`Right` or `A`/`D` browse cars,
+  `Up`/`Down` zoom, `R` toggle `"NGon02"` turntable rotation, `Esc` return),
+  `Esc` / *Konec* = exit).
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

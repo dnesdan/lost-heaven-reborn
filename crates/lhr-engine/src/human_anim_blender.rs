@@ -48,19 +48,48 @@ pub enum HumanLocomotionKind {
     HitReaction,
     Death,
     MeleeSwing,
+    Jump,
+    Lockpick,
+    AlertAim,
+    Firing,
 }
 
-/// Complete animation selection key combining weapon stance and locomotion kind.
+/// Complete animation selection key combining weapon stance, locomotion kind,
+/// and crouch posture.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct HumanAnimKey {
     pub stance: HumanWeaponStance,
     pub loco: HumanLocomotionKind,
+    pub crouched: bool,
 }
 
 impl HumanAnimKey {
-    /// Construct a [`HumanAnimKey`] from a weapon stance and locomotion kind.
+    /// Construct a standing [`HumanAnimKey`] from a weapon stance and locomotion kind.
     pub const fn new(stance: HumanWeaponStance, loco: HumanLocomotionKind) -> Self {
-        Self { stance, loco }
+        Self {
+            stance,
+            loco,
+            crouched: false,
+        }
+    }
+
+    /// Construct a [`HumanAnimKey`] with explicit crouch posture.
+    pub const fn new_crouched(
+        stance: HumanWeaponStance,
+        loco: HumanLocomotionKind,
+        crouched: bool,
+    ) -> Self {
+        Self {
+            stance,
+            loco,
+            crouched,
+        }
+    }
+
+    /// Return a copy of this key with `crouched` set to the requested posture.
+    pub const fn with_crouch(mut self, crouched: bool) -> Self {
+        self.crouched = crouched;
+        self
     }
 }
 
@@ -78,38 +107,67 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
         HumanLocomotionKind::Death => (0x0086, 0x006a),
         // boj basb z LH.i3d / boj box L direct.i3d
         HumanLocomotionKind::MeleeSwing => (0x00a9, 0x00b9),
+        // jump1.i3d / !doskok.i3d
+        HumanLocomotionKind::Jump => (0x005f, 0x0067),
+        // KradeniAuta01.i3d / breath01a.i3d
+        HumanLocomotionKind::Lockpick => (0x00f5, 0x0001),
+        // enm streh pis stat A.i3d / breath02a.i3d
+        HumanLocomotionKind::AlertAim => (0x0222, 0x0201),
+        // enm roh pis stoj fire01 L.i3d / enm streh pis stat A.i3d
+        HumanLocomotionKind::Firing => (0x0253, 0x0222),
         _ => {
-            let base = match key.stance {
+            let standing_base = match key.stance {
                 HumanWeaponStance::Unarmed => 0x0000,
                 HumanWeaponStance::Pistol => 0x0200,
                 HumanWeaponStance::Smg => 0x0400,
             };
-            match key.loco {
-                HumanLocomotionKind::Idle => (base | 0x0001, 0x0001),
-                HumanLocomotionKind::Run => (base | 0x0005, 0x0005),
-                HumanLocomotionKind::Walk => (base | 0x0006, 0x0006),
-                HumanLocomotionKind::Back => (base | 0x0007, 0x0007),
-                HumanLocomotionKind::StrafeLeft => (base | 0x000b, 0x000b),
-                HumanLocomotionKind::StrafeRight => (base | 0x000c, 0x000c),
+            let base = if key.crouched {
+                match key.stance {
+                    HumanWeaponStance::Unarmed => 0x2000,
+                    HumanWeaponStance::Pistol => 0x4000,
+                    HumanWeaponStance::Smg => 0x8000,
+                }
+            } else {
+                standing_base
+            };
+            let offset = match key.loco {
+                HumanLocomotionKind::Idle => 0x0001,
+                HumanLocomotionKind::Run => 0x0005,
+                HumanLocomotionKind::Walk => 0x0006,
+                HumanLocomotionKind::Back => 0x0007,
+                HumanLocomotionKind::StrafeLeft => 0x000b,
+                HumanLocomotionKind::StrafeRight => 0x000c,
                 HumanLocomotionKind::CarDriver
                 | HumanLocomotionKind::CarPassenger
                 | HumanLocomotionKind::HitReaction
                 | HumanLocomotionKind::Death
-                | HumanLocomotionKind::MeleeSwing => unreachable!(),
-            }
+                | HumanLocomotionKind::MeleeSwing
+                | HumanLocomotionKind::Jump
+                | HumanLocomotionKind::Lockpick
+                | HumanLocomotionKind::AlertAim
+                | HumanLocomotionKind::Firing => unreachable!(),
+            };
+            let fallback = if key.crouched {
+                standing_base | offset
+            } else {
+                offset
+            };
+            (base | offset, fallback)
         }
     }
 }
 
 /// Returns whether a locomotion kind loops (`I3DANIMOP_LOOP`) or plays once
-/// (`I3DANIMOP_ONCE`). `HitReaction`, `Death`, and `MeleeSwing` are one-shots;
-/// all others loop.
+/// (`I3DANIMOP_ONCE`). `HitReaction`, `Death`, `MeleeSwing`, `Jump`, and
+/// `Firing` are one-shots; all others loop.
 pub fn is_looping(loco: HumanLocomotionKind) -> bool {
     !matches!(
         loco,
         HumanLocomotionKind::HitReaction
             | HumanLocomotionKind::Death
             | HumanLocomotionKind::MeleeSwing
+            | HumanLocomotionKind::Jump
+            | HumanLocomotionKind::Firing
     )
 }
 
@@ -135,7 +193,11 @@ pub fn nominal_speed_mps(loco: HumanLocomotionKind) -> f32 {
         | HumanLocomotionKind::CarPassenger
         | HumanLocomotionKind::HitReaction
         | HumanLocomotionKind::Death
-        | HumanLocomotionKind::MeleeSwing => 0.0,
+        | HumanLocomotionKind::MeleeSwing
+        | HumanLocomotionKind::Jump
+        | HumanLocomotionKind::Lockpick
+        | HumanLocomotionKind::AlertAim
+        | HumanLocomotionKind::Firing => 0.0,
     }
 }
 
@@ -251,7 +313,15 @@ impl HumanAnimBlender {
             };
         }
 
-        let old_slot = current_slot;
+        let old_slot = if self.blending {
+            if self.slot_weights[0] >= self.slot_weights[1] {
+                0u32
+            } else {
+                1u32
+            }
+        } else {
+            current_slot
+        };
         let new_slot = 1 - old_slot;
         self.slot_sets[new_slot as usize] = Some(set);
         self.slot_weights[new_slot as usize] = CROSSFADE_INCOMING_WEIGHT;
@@ -450,7 +520,7 @@ mod tests {
         HumanWeaponStance::Smg,
     ];
 
-    const ALL_LOCOS: [HumanLocomotionKind; 11] = [
+    const ALL_LOCOS: [HumanLocomotionKind; 15] = [
         HumanLocomotionKind::Idle,
         HumanLocomotionKind::Walk,
         HumanLocomotionKind::Run,
@@ -462,6 +532,10 @@ mod tests {
         HumanLocomotionKind::HitReaction,
         HumanLocomotionKind::Death,
         HumanLocomotionKind::MeleeSwing,
+        HumanLocomotionKind::Jump,
+        HumanLocomotionKind::Lockpick,
+        HumanLocomotionKind::AlertAim,
+        HumanLocomotionKind::Firing,
     ];
 
     fn catalog_filename(code: u32) -> Option<&'static [u8]> {
@@ -558,24 +632,95 @@ mod tests {
             }
         }
 
-        // Every single primary and fallback code across all 33 combinations must
-        // exist in ORIGINAL_ANIMATION_CATALOG.
+        // Every single primary and fallback code across all standing + crouched
+        // combinations must exist in ORIGINAL_ANIMATION_CATALOG.
         let mut checked_pairs = 0usize;
         for stance in ALL_STANCES {
             for loco in ALL_LOCOS {
-                let (primary, fallback) = catalog_codes_for(HumanAnimKey::new(stance, loco));
-                assert!(
-                    catalog_filename(primary).is_some(),
-                    "primary code 0x{primary:04x} for ({stance:?}, {loco:?}) missing from catalog"
-                );
-                assert!(
-                    catalog_filename(fallback).is_some(),
-                    "fallback code 0x{fallback:04x} for ({stance:?}, {loco:?}) missing from catalog"
-                );
-                checked_pairs += 1;
+                for crouched in [false, true] {
+                    let (primary, fallback) =
+                        catalog_codes_for(HumanAnimKey::new_crouched(stance, loco, crouched));
+                    assert!(
+                        catalog_filename(primary).is_some(),
+                        "primary code 0x{primary:04x} for ({stance:?}, {loco:?}, crouched={crouched}) missing from catalog"
+                    );
+                    assert!(
+                        catalog_filename(fallback).is_some(),
+                        "fallback code 0x{fallback:04x} for ({stance:?}, {loco:?}, crouched={crouched}) missing from catalog"
+                    );
+                    checked_pairs += 1;
+                }
             }
         }
-        assert_eq!(checked_pairs, 33);
+        assert_eq!(checked_pairs, 90);
+
+        // Verify authentic Mafia 1 crouch banks (0x2000 unarmed, 0x4000 pistol, 0x8000 SMG)
+        // and Jump / Lockpick / AlertAim / Firing action codes.
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::Idle,
+                true
+            )),
+            (0x2001, 0x0001)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Pistol,
+                HumanLocomotionKind::Walk,
+                true
+            )),
+            (0x4006, 0x0206)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Smg,
+                HumanLocomotionKind::Run,
+                true
+            )),
+            (0x8005, 0x0405)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::Jump
+            )),
+            (0x005f, 0x0067)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Unarmed,
+                HumanLocomotionKind::Lockpick
+            )),
+            (0x00f5, 0x0001)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Pistol,
+                HumanLocomotionKind::AlertAim
+            )),
+            (0x0222, 0x0201)
+        );
+        assert_eq!(
+            catalog_codes_for(HumanAnimKey::new(
+                HumanWeaponStance::Pistol,
+                HumanLocomotionKind::Firing
+            )),
+            (0x0253, 0x0222)
+        );
+        assert_eq!(catalog_filename(0x005f), Some(b"jump1.i3d".as_slice()));
+        assert_eq!(
+            catalog_filename(0x00f5),
+            Some(b"KradeniAuta01.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(0x0222),
+            Some(b"enm streh pis stat A.i3d".as_slice())
+        );
+        assert_eq!(
+            catalog_filename(0x0253),
+            Some(b"enm roh pis stoj fire01 L.i3d".as_slice())
+        );
     }
 
     #[test]
@@ -586,6 +731,8 @@ mod tests {
                 HumanLocomotionKind::HitReaction
                     | HumanLocomotionKind::Death
                     | HumanLocomotionKind::MeleeSwing
+                    | HumanLocomotionKind::Jump
+                    | HumanLocomotionKind::Firing
             );
             assert_eq!(is_looping(loco), expected_loop, "{loco:?}");
             assert_eq!(
@@ -820,6 +967,35 @@ mod tests {
         // Reset clears all slots and state.
         blender.reset();
         assert_eq!(blender, HumanAnimBlender::new());
+    }
+
+    #[test]
+    fn rapid_transition_while_blending_retains_heavier_slot() {
+        let mut arena = AnimationSetArena::default();
+        let idle_set = arena.create();
+        let walk_set = arena.create();
+        let run_set = arena.create();
+
+        let idle_key = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Idle);
+        let walk_key = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Walk);
+        let run_key = HumanAnimKey::new(HumanWeaponStance::Unarmed, HumanLocomotionKind::Run);
+
+        let mut blender = HumanAnimBlender::new();
+        blender.request_transition(idle_key, idle_set, false);
+        // Start blending idle (slot 0, weight 0.95) -> walk (slot 1, weight 0.05).
+        blender.request_transition(walk_key, walk_set, false);
+        assert_eq!(blender.slot_sets, [Some(idle_set), Some(walk_set)]);
+        assert!(blender.slot_weights[0] > blender.slot_weights[1]);
+
+        // Immediately request run while slot 0 still dominates: slot 0 (idle) is retained,
+        // and low-weight slot 1 (walk) is overwritten with run.
+        let to_run = blender.request_transition(run_key, run_set, false);
+        assert_eq!(
+            to_run.bind_slot,
+            Some((1, run_set, CROSSFADE_INCOMING_WEIGHT, I3DANIMOP_LOOP as i32))
+        );
+        assert_eq!(blender.slot_sets, [Some(idle_set), Some(run_set)]);
+        assert_eq!(blender.active_slot, 1);
     }
 
     #[test]

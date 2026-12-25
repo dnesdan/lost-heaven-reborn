@@ -1049,14 +1049,23 @@ impl GStream {
             self.read_cursor = 0;
             return false;
         };
-        let header_len = data.len().min(STREAM_HEAD_BYTES);
-        let mut head_bytes = [0u8; STREAM_HEAD_BYTES];
-        head_bytes[..header_len].copy_from_slice(&data[..header_len]);
-        for (i, word) in self.head.iter_mut().enumerate() {
-            *word = read_u32_le(&head_bytes, i * 4).unwrap_or(0);
+        if data.len() < STREAM_HEAD_BYTES {
+            self.read_data = None;
+            self.read_cursor = 0;
+            return false;
         }
+        let mut head = [0u32; 6];
+        for (i, word) in head.iter_mut().enumerate() {
+            *word = read_u32_le(&data[..STREAM_HEAD_BYTES], i * 4).unwrap_or(0);
+        }
+        if head[0] != self.magic {
+            self.read_data = None;
+            self.read_cursor = 0;
+            return false;
+        }
+        self.head = head;
         self.read_data = Some(data);
-        self.read_cursor = header_len;
+        self.read_cursor = STREAM_HEAD_BYTES;
         true
     }
 
@@ -1084,10 +1093,13 @@ impl GStream {
     }
 
     pub fn close_write<H: LoadSaveHost + ?Sized>(&mut self, host: &mut H, path: &str) -> bool {
-        if let Some(data) = self.write_data.take() {
-            let _ = host.write_file(path, &data);
-        }
-        self.close()
+        let wrote = if let Some(data) = self.write_data.take() {
+            host.write_file(path, &data)
+        } else {
+            false
+        };
+        let _ = self.close();
+        wrote
     }
 
     pub fn crypt_in_place(&mut self, data: &mut [u8]) {
@@ -1182,20 +1194,18 @@ impl GStream {
         };
         let available = src.len().saturating_sub(self.read_cursor);
         let to_read = dst.len().min(available);
+        if to_read == 0 {
+            return 0;
+        }
         if !self.crypt {
-            if to_read > 0 {
-                dst[..to_read].copy_from_slice(&src[self.read_cursor..self.read_cursor + to_read]);
-                self.read_cursor = self.read_cursor.saturating_add(to_read);
-            }
+            dst[..to_read].copy_from_slice(&src[self.read_cursor..self.read_cursor + to_read]);
+            self.read_cursor = self.read_cursor.saturating_add(to_read);
             return to_read;
         }
-        let mut data = vec![0u8; dst.len()];
-        if to_read > 0 {
-            data[..to_read].copy_from_slice(&src[self.read_cursor..self.read_cursor + to_read]);
-            self.read_cursor = self.read_cursor.saturating_add(to_read);
-        }
+        let mut data = src[self.read_cursor..self.read_cursor + to_read].to_vec();
+        self.read_cursor = self.read_cursor.saturating_add(to_read);
         self.decrypt_in_place(&mut data);
-        dst.copy_from_slice(&data);
+        dst[..to_read].copy_from_slice(&data);
         to_read
     }
 }
@@ -1764,7 +1774,7 @@ impl LoadSaveClass {
                                         &sniper_binding,
                                         false,
                                         NUM_CONTROLS as i32,
-                                    ) != 0
+                                    ) >= 0
                                     {
                                         let key = ControlBinding {
                                             device: CONTROL_KEY,
@@ -1773,7 +1783,7 @@ impl LoadSaveClass {
                                             half: CONTROL_AXIS_FULL,
                                         };
                                         if self.find_binding(CTRL_SNIPER as i32, &key, false, -1)
-                                            != 0
+                                            >= 0
                                         {
                                             self.set_binding(
                                                 CTRL_SNIPER as i32,
@@ -1855,7 +1865,7 @@ impl LoadSaveClass {
                 let mut buf = [0u8; SAVEGAME_HEAD_BYTES];
                 if stream.read_adr(&mut buf) == SAVEGAME_HEAD_BYTES {
                     if let Some(mut head) = SaveGameFileHead::from_bytes(&buf) {
-                        if head.version == SAVEGAME_VERSION {
+                        if head.magic == SAVEGAME_HEAD_MAGIC && head.version == SAVEGAME_VERSION {
                             head.number = i as u32;
                             self.savegames.push(head);
                         }
@@ -1932,12 +1942,14 @@ impl LoadSaveClass {
             let mut head_buf = [0u8; SAVEGAME_HEAD_BYTES];
             if stream.read_adr(&mut head_buf) == SAVEGAME_HEAD_BYTES {
                 if let Some(parsed_head) = SaveGameFileHead::from_bytes(&head_buf) {
-                    *head = parsed_head;
-                    if head.version == SAVEGAME_VERSION {
-                        let mut info_buf = [0u8; SAVEGAME_INFO_BYTES];
-                        if stream.read_adr(&mut info_buf) == SAVEGAME_INFO_BYTES {
-                            if let Some(parsed_info) = SaveGameInfo::from_bytes(&info_buf) {
-                                *info = parsed_info;
+                    if parsed_head.magic == SAVEGAME_HEAD_MAGIC {
+                        *head = parsed_head;
+                        if head.version == SAVEGAME_VERSION {
+                            let mut info_buf = [0u8; SAVEGAME_INFO_BYTES];
+                            if stream.read_adr(&mut info_buf) == SAVEGAME_INFO_BYTES {
+                                if let Some(parsed_info) = SaveGameInfo::from_bytes(&info_buf) {
+                                    *info = parsed_info;
+                                }
                             }
                         }
                     }
@@ -1958,97 +1970,103 @@ impl LoadSaveClass {
         );
 
         if stream.open_read(host, &path) {
+            let mut header_valid = false;
             // Pass 1: mission open, garage repair, freeride restore, pre-init game data, actor spawn
-            let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
-            if stream.read_adr(&mut sg_buf) == SAVEGAME_HEAD_BYTES {
-                if let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) {
-                    self.savegame = sg_head;
-                    host.mission_game_done();
-                    if self.savegame.version == SAVEGAME_VERSION {
-                        if let Some(info_bytes) = stream.read(SAVEGAME_INFO_BYTES as u32) {
-                            if let Some(info) = SaveGameInfo::from_bytes(&info_bytes) {
-                                self.steal_cars = info.steal_cars;
-                            }
-                        }
-                        let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
-                        if stream.read_adr(&mut gh_buf) == SAVEGAME_GAME_HEAD_BYTES {
-                            if let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) {
-                                let mission_name = head.mission_str();
-                                if mission_name != host.mission_name() {
-                                    self.progress =
-                                        Some(LoadProgressState::new(0, 0.7, mission_name.clone()));
-                                    host.mission_close();
-                                    host.mission_open(&mission_name, false, u32::MAX, true);
-                                } else {
-                                    self.progress =
-                                        Some(LoadProgressState::new(0, 0.0, mission_name.clone()));
-                                }
-                                let klz_name = format!("missions\\{}\\tree.klz", mission_name);
-                                host.mission_load_collision(&klz_name, true);
-                                host.car_db_load_details();
-                                for i in 0..MAX_GARAGE_CARS {
-                                    self.shown_cars[i] = head.shown_cars[i] & !CAR_LEVEL_MASK;
-                                    self.garage[i].actor = None;
-                                    self.garage[i].car = head.garage_cars[i] & !CAR_LEVEL_MASK;
-                                    host.car_db_repair_index(&mut self.shown_cars[i]);
-                                    host.car_db_repair_index(&mut self.garage[i].car);
-                                }
-                                host.car_db_unload_details();
-                                self.freeride.active = head.freeride_active != 0;
-                                self.freeride.police_density =
-                                    sanitize_finite(head.freeride_police_density, 1.0);
-                                self.freeride.traffic_density =
-                                    sanitize_finite(head.freeride_traffic_density, 1.0);
-                                self.freeride.pedestrian_density =
-                                    sanitize_finite(head.freeride_pedestrian_density, 1.0);
-                                if head.size > 0 {
-                                    if let Some(data) = stream.read(head.size) {
-                                        host.mission_game_load_before(&data);
-                                    }
-                                }
-                                if head.groups_size > 0 {
-                                    let _ = stream.read(head.groups_size);
-                                }
-                                if head.follow_size > 0 {
-                                    let _ = stream.read(head.follow_size);
-                                }
+            'pass1: {
+                let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
+                if stream.read_adr(&mut sg_buf) != SAVEGAME_HEAD_BYTES {
+                    break 'pass1;
+                }
+                let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) else {
+                    break 'pass1;
+                };
+                if sg_head.magic != SAVEGAME_HEAD_MAGIC || sg_head.version != SAVEGAME_VERSION {
+                    break 'pass1;
+                }
+                self.savegame = sg_head;
+                header_valid = true;
+                host.mission_game_done();
+                let Some(info_bytes) = stream.read(SAVEGAME_INFO_BYTES as u32) else {
+                    break 'pass1;
+                };
+                if let Some(info) = SaveGameInfo::from_bytes(&info_bytes) {
+                    self.steal_cars = info.steal_cars;
+                }
+                let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
+                if stream.read_adr(&mut gh_buf) != SAVEGAME_GAME_HEAD_BYTES {
+                    break 'pass1;
+                }
+                let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) else {
+                    break 'pass1;
+                };
+                let mission_name = head.mission_str();
+                if mission_name != host.mission_name() {
+                    self.progress = Some(LoadProgressState::new(0, 0.7, mission_name.clone()));
+                    host.mission_close();
+                    host.mission_open(&mission_name, false, u32::MAX, true);
+                } else {
+                    self.progress = Some(LoadProgressState::new(0, 0.0, mission_name.clone()));
+                }
+                let klz_name = format!("missions\\{}\\tree.klz", mission_name);
+                host.mission_load_collision(&klz_name, true);
+                host.car_db_load_details();
+                for i in 0..MAX_GARAGE_CARS {
+                    self.shown_cars[i] = head.shown_cars[i] & !CAR_LEVEL_MASK;
+                    self.garage[i].actor = None;
+                    self.garage[i].car = head.garage_cars[i] & !CAR_LEVEL_MASK;
+                    host.car_db_repair_index(&mut self.shown_cars[i]);
+                    host.car_db_repair_index(&mut self.garage[i].car);
+                }
+                host.car_db_unload_details();
+                self.freeride.active = head.freeride_active != 0;
+                self.freeride.police_density = sanitize_finite(head.freeride_police_density, 1.0);
+                self.freeride.traffic_density = sanitize_finite(head.freeride_traffic_density, 1.0);
+                self.freeride.pedestrian_density =
+                    sanitize_finite(head.freeride_pedestrian_density, 1.0);
+                if head.size > 0 {
+                    let Some(data) = stream.read(head.size) else {
+                        break 'pass1;
+                    };
+                    host.mission_game_load_before(&data);
+                }
+                if head.groups_size > 0 && stream.read(head.groups_size).is_none() {
+                    break 'pass1;
+                }
+                if head.follow_size > 0 && stream.read(head.follow_size).is_none() {
+                    break 'pass1;
+                }
 
-                                for _ in 0..MAX_SAVE_ACTORS {
-                                    let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
-                                    if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES {
-                                        break;
-                                    }
-                                    let Some(actor_head) = SaveGameActorHead::from_bytes(&ah_buf)
-                                    else {
-                                        break;
-                                    };
-                                    let _ = stream.read(actor_head.size);
-                                    let target_name = actor_head.name_str();
-                                    let actors = host.mission_actors();
-                                    let found = actors.iter().find(|a| {
-                                        a.frame_name.as_deref() == Some(target_name.as_str())
-                                    });
-                                    let garage_slot = actor_head.garage_slot as usize;
-                                    if let Some(existing) = found {
-                                        if garage_slot < MAX_GARAGE_CARS {
-                                            self.garage[garage_slot].actor = Some(existing.id);
-                                        }
-                                    } else {
-                                        let in_garage = garage_slot < MAX_GARAGE_CARS;
-                                        if let Some(created_id) = host
-                                            .mission_create_and_init_actor(
-                                                actor_head.actor_type,
-                                                &target_name,
-                                                &actor_head.model_str(),
-                                                in_garage,
-                                            )
-                                        {
-                                            if in_garage {
-                                                self.garage[garage_slot].actor = Some(created_id);
-                                            }
-                                        }
-                                    }
-                                }
+                for _ in 0..MAX_SAVE_ACTORS {
+                    let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
+                    if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES {
+                        break;
+                    }
+                    let Some(actor_head) = SaveGameActorHead::from_bytes(&ah_buf) else {
+                        break;
+                    };
+                    if actor_head.size > 0 && stream.read(actor_head.size).is_none() {
+                        break;
+                    }
+                    let target_name = actor_head.name_str();
+                    let actors = host.mission_actors();
+                    let found = actors
+                        .iter()
+                        .find(|a| a.frame_name.as_deref() == Some(target_name.as_str()));
+                    let garage_slot = actor_head.garage_slot as usize;
+                    if let Some(existing) = found {
+                        if garage_slot < MAX_GARAGE_CARS {
+                            self.garage[garage_slot].actor = Some(existing.id);
+                        }
+                    } else {
+                        let in_garage = garage_slot < MAX_GARAGE_CARS;
+                        if let Some(created_id) = host.mission_create_and_init_actor(
+                            actor_head.actor_type,
+                            &target_name,
+                            &actor_head.model_str(),
+                            in_garage,
+                        ) {
+                            if in_garage {
+                                self.garage[garage_slot].actor = Some(created_id);
                             }
                         }
                     }
@@ -2056,51 +2074,69 @@ impl LoadSaveClass {
             }
             stream.close();
 
+            if !header_valid {
+                return;
+            }
+
             host.mission_game_init();
             self.progress = None;
 
             // Pass 2: restore actor GUIDs
             if stream.open_read(host, &path) {
-                let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
-                if stream.read_adr(&mut sg_buf) == SAVEGAME_HEAD_BYTES {
-                    if let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) {
-                        self.savegame = sg_head;
-                        if self.savegame.version == SAVEGAME_VERSION {
-                            let _ = stream.read(SAVEGAME_INFO_BYTES as u32);
-                            let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
-                            if stream.read_adr(&mut gh_buf) == SAVEGAME_GAME_HEAD_BYTES {
-                                if let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) {
-                                    if head.size > 0 {
-                                        let _ = stream.read(head.size);
-                                    }
-                                    if head.groups_size > 0 {
-                                        let _ = stream.read(head.groups_size);
-                                    }
-                                    if head.follow_size > 0 {
-                                        let _ = stream.read(head.follow_size);
-                                    }
-                                    for _ in 0..MAX_SAVE_ACTORS {
-                                        let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
-                                        if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES
-                                        {
-                                            break;
-                                        }
-                                        let Some(actor_head) =
-                                            SaveGameActorHead::from_bytes(&ah_buf)
-                                        else {
-                                            break;
-                                        };
-                                        let data = stream.read(actor_head.size).unwrap_or_default();
-                                        let target_name = actor_head.name_str();
-                                        let actors = host.mission_actors();
-                                        if let Some(found) = actors.iter().find(|a| {
-                                            a.frame_name.as_deref() == Some(target_name.as_str())
-                                        }) {
-                                            host.actor_load_guid(found.id, &data);
-                                        }
-                                    }
-                                }
-                            }
+                'pass2: {
+                    let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
+                    if stream.read_adr(&mut sg_buf) != SAVEGAME_HEAD_BYTES {
+                        break 'pass2;
+                    }
+                    let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) else {
+                        break 'pass2;
+                    };
+                    if sg_head.magic != SAVEGAME_HEAD_MAGIC || sg_head.version != SAVEGAME_VERSION {
+                        break 'pass2;
+                    }
+                    self.savegame = sg_head;
+                    if stream.read(SAVEGAME_INFO_BYTES as u32).is_none() {
+                        break 'pass2;
+                    }
+                    let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
+                    if stream.read_adr(&mut gh_buf) != SAVEGAME_GAME_HEAD_BYTES {
+                        break 'pass2;
+                    }
+                    let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) else {
+                        break 'pass2;
+                    };
+                    if head.size > 0 && stream.read(head.size).is_none() {
+                        break 'pass2;
+                    }
+                    if head.groups_size > 0 && stream.read(head.groups_size).is_none() {
+                        break 'pass2;
+                    }
+                    if head.follow_size > 0 && stream.read(head.follow_size).is_none() {
+                        break 'pass2;
+                    }
+                    for _ in 0..MAX_SAVE_ACTORS {
+                        let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
+                        if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES {
+                            break;
+                        }
+                        let Some(actor_head) = SaveGameActorHead::from_bytes(&ah_buf) else {
+                            break;
+                        };
+                        let data = if actor_head.size == 0 {
+                            Vec::new()
+                        } else {
+                            let Some(bytes) = stream.read(actor_head.size) else {
+                                break;
+                            };
+                            bytes
+                        };
+                        let target_name = actor_head.name_str();
+                        let actors = host.mission_actors();
+                        if let Some(found) = actors
+                            .iter()
+                            .find(|a| a.frame_name.as_deref() == Some(target_name.as_str()))
+                        {
+                            host.actor_load_guid(found.id, &data);
                         }
                     }
                 }
@@ -2109,64 +2145,83 @@ impl LoadSaveClass {
 
             // Pass 3: restore game state, actors, AI groups and follow manager
             if stream.open_read(host, &path) {
-                let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
-                if stream.read_adr(&mut sg_buf) == SAVEGAME_HEAD_BYTES {
-                    if let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) {
-                        self.savegame = sg_head;
-                        if self.savegame.version == SAVEGAME_VERSION {
-                            let _ = stream.read(SAVEGAME_INFO_BYTES as u32);
-                            let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
-                            if stream.read_adr(&mut gh_buf) == SAVEGAME_GAME_HEAD_BYTES {
-                                if let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) {
-                                    if head.size > 0 {
-                                        if let Some(data) = stream.read(head.size) {
-                                            host.mission_game_load(&data);
-                                        }
-                                    }
-                                    let groups = if head.groups_size > 0 {
-                                        stream.read(head.groups_size)
-                                    } else {
-                                        None
-                                    };
-                                    let follow = if head.follow_size > 0 {
-                                        stream.read(head.follow_size)
-                                    } else {
-                                        None
-                                    };
-                                    for _ in 0..MAX_SAVE_ACTORS {
-                                        let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
-                                        if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES
-                                        {
-                                            break;
-                                        }
-                                        let Some(actor_head) =
-                                            SaveGameActorHead::from_bytes(&ah_buf)
-                                        else {
-                                            break;
-                                        };
-                                        let data = stream.read(actor_head.size).unwrap_or_default();
-                                        let target_name = actor_head.name_str();
-                                        let actors = host.mission_actors();
-                                        if let Some(found) = actors.iter().find(|a| {
-                                            a.frame_name.as_deref() == Some(target_name.as_str())
-                                        }) {
-                                            if found.actor_type == ACTOR_PLAYER
-                                                && !host.mission_has_player()
-                                            {
-                                                host.mission_set_player(found.id);
-                                            }
-                                            host.actor_load(found.id, &data);
-                                        }
-                                    }
-                                    if let Some(groups_data) = groups {
-                                        host.ai_groups_load(&groups_data);
-                                    }
-                                    if let Some(follow_data) = follow {
-                                        host.ai_follow_load(&follow_data);
-                                    }
-                                }
-                            }
+                'pass3: {
+                    let mut sg_buf = [0u8; SAVEGAME_HEAD_BYTES];
+                    if stream.read_adr(&mut sg_buf) != SAVEGAME_HEAD_BYTES {
+                        break 'pass3;
+                    }
+                    let Some(sg_head) = SaveGameFileHead::from_bytes(&sg_buf) else {
+                        break 'pass3;
+                    };
+                    if sg_head.magic != SAVEGAME_HEAD_MAGIC || sg_head.version != SAVEGAME_VERSION {
+                        break 'pass3;
+                    }
+                    self.savegame = sg_head;
+                    if stream.read(SAVEGAME_INFO_BYTES as u32).is_none() {
+                        break 'pass3;
+                    }
+                    let mut gh_buf = [0u8; SAVEGAME_GAME_HEAD_BYTES];
+                    if stream.read_adr(&mut gh_buf) != SAVEGAME_GAME_HEAD_BYTES {
+                        break 'pass3;
+                    }
+                    let Some(head) = SaveGameGameHead::from_bytes(&gh_buf) else {
+                        break 'pass3;
+                    };
+                    if head.size > 0 {
+                        let Some(data) = stream.read(head.size) else {
+                            break 'pass3;
+                        };
+                        host.mission_game_load(&data);
+                    }
+                    let groups = if head.groups_size > 0 {
+                        let Some(data) = stream.read(head.groups_size) else {
+                            break 'pass3;
+                        };
+                        Some(data)
+                    } else {
+                        None
+                    };
+                    let follow = if head.follow_size > 0 {
+                        let Some(data) = stream.read(head.follow_size) else {
+                            break 'pass3;
+                        };
+                        Some(data)
+                    } else {
+                        None
+                    };
+                    for _ in 0..MAX_SAVE_ACTORS {
+                        let mut ah_buf = [0u8; SAVEGAME_ACTOR_HEAD_BYTES];
+                        if stream.read_adr(&mut ah_buf) != SAVEGAME_ACTOR_HEAD_BYTES {
+                            break;
                         }
+                        let Some(actor_head) = SaveGameActorHead::from_bytes(&ah_buf) else {
+                            break;
+                        };
+                        let data = if actor_head.size == 0 {
+                            Vec::new()
+                        } else {
+                            let Some(bytes) = stream.read(actor_head.size) else {
+                                break;
+                            };
+                            bytes
+                        };
+                        let target_name = actor_head.name_str();
+                        let actors = host.mission_actors();
+                        if let Some(found) = actors
+                            .iter()
+                            .find(|a| a.frame_name.as_deref() == Some(target_name.as_str()))
+                        {
+                            if found.actor_type == ACTOR_PLAYER && !host.mission_has_player() {
+                                host.mission_set_player(found.id);
+                            }
+                            host.actor_load(found.id, &data);
+                        }
+                    }
+                    if let Some(groups_data) = groups {
+                        host.ai_groups_load(&groups_data);
+                    }
+                    if let Some(follow_data) = follow {
+                        host.ai_follow_load(&follow_data);
                     }
                 }
                 stream.close();
@@ -2187,6 +2242,9 @@ impl LoadSaveClass {
         size: u32,
         host: &H,
     ) {
+        if (size as usize) > MAX_STREAM_RECORD_BYTES {
+            return;
+        }
         let Some(info) = host.actor_info(actor_id) else {
             return;
         };
@@ -2271,6 +2329,15 @@ impl LoadSaveClass {
         stream.write_adr(&info.to_bytes());
 
         let size = host.mission_game_save_get_size(full);
+        let groups_size = host.ai_groups_size();
+        let follow_size = host.ai_follow_size();
+        if (size as usize) > MAX_STREAM_RECORD_BYTES
+            || (groups_size as usize) > MAX_STREAM_RECORD_BYTES
+            || (follow_size as usize) > MAX_STREAM_RECORD_BYTES
+        {
+            stream.close();
+            return;
+        }
         let mut game_head = SaveGameGameHead::default();
         copy_c_str(&mut game_head.mission, host.mission_name().as_bytes());
         for i in 0..MAX_GARAGE_CARS {
@@ -2278,8 +2345,8 @@ impl LoadSaveClass {
             game_head.shown_cars[i] = self.shown_cars[i] & !CAR_LEVEL_MASK;
         }
         game_head.size = size;
-        game_head.groups_size = host.ai_groups_size();
-        game_head.follow_size = host.ai_follow_size();
+        game_head.groups_size = groups_size;
+        game_head.follow_size = follow_size;
         game_head.freeride_active = u32::from(self.freeride.active);
         game_head.freeride_police_density = self.freeride.police_density;
         game_head.freeride_traffic_density = self.freeride.traffic_density;
@@ -4782,5 +4849,88 @@ mod tests {
         assert_eq!(host.credits_font_calls, vec![true, false]);
         assert!(!host.drawn_scaled_texts.is_empty());
         assert_eq!(host.drawn_scaled_texts[0].text, "DIRECTOR");
+    }
+
+    #[test]
+    fn profile_load_preserves_sniper_binding_without_false_conflict() {
+        let mut host = MockHost::new();
+        let mut ls = LoadSaveClass::new();
+        assert!(ls.profile_create("SniperTester", &mut host));
+        ls.all_default(&mut host);
+        let default_sniper = ls.bindings[CTRL_SNIPER];
+        assert_eq!(default_sniper.device, CONTROL_KEY);
+        assert_eq!(default_sniper.code, DIK_R);
+        ls.profile_save(&mut host);
+
+        ls.bindings[CTRL_SNIPER] = ControlBinding::default();
+        ls.profile_load(&mut host);
+        assert!(!ls.load_failed);
+        assert_eq!(ls.bindings[CTRL_SNIPER], default_sniper);
+    }
+
+    #[test]
+    fn gstream_rejects_truncated_and_wrong_magic_and_reports_write_result() {
+        let mut host = MockHost::new();
+        // Truncated header (< STREAM_HEAD_BYTES) rejected
+        host.write_file("savegame\\trunc.sav", &[1u8; STREAM_HEAD_BYTES - 1]);
+        let mut s = GStream::new();
+        s.set_params(PROFILE_MAGIC, true, false);
+        assert!(!s.open_read(&host, "savegame\\trunc.sav"));
+
+        // Wrong stream magic rejected
+        let mut bad_magic = vec![0u8; STREAM_HEAD_BYTES + 8];
+        write_u32_le(&mut bad_magic, 0, 0xDEAD_BEEF);
+        host.write_file("savegame\\badmagic.sav", &bad_magic);
+        assert!(!s.open_read(&host, "savegame\\badmagic.sav"));
+
+        // close_write returns true on successful write and false when unopened
+        let mut w = GStream::new();
+        w.set_params(PROFILE_MAGIC, true, false);
+        assert!(!w.close_write(&mut host, "savegame\\empty.sav"));
+        assert!(w.open_write());
+        w.write_adr(&[1, 2, 3, 4]);
+        assert!(w.close_write(&mut host, "savegame\\good.sav"));
+        assert!(s.open_read(&host, "savegame\\good.sav"));
+        let mut out = [0u8; 4];
+        assert_eq!(s.read_adr(&mut out), 4);
+        assert_eq!(out, [1, 2, 3, 4]);
+        // EOF read_adr does not overwrite buffer or corrupt state
+        let mut eof = [0xAAu8; 4];
+        assert_eq!(s.read_adr(&mut eof), 0);
+        assert_eq!(eof, [0xAAu8; 4]);
+    }
+
+    #[test]
+    fn save_game_load_rejects_bad_magic_or_version_without_overwriting_state() {
+        let mut host = MockHost::new();
+        let mut ls = LoadSaveClass::new();
+        ls.profile.number = 0;
+        ls.savegame.number = 2;
+        ls.savegame.mission_name_id = 7777;
+
+        let bad_head = SaveGameFileHead {
+            magic: 0x1234_5678,
+            version: SAVEGAME_VERSION,
+            mission_name_id: 9999,
+            ..SaveGameFileHead::default()
+        };
+
+        let mut stream = GStream::new();
+        stream.set_params(SAVEGAME_MAGIC, true, false);
+        assert!(stream.open_write());
+        stream.write_adr(&bad_head.to_bytes());
+        assert!(stream.close_write(&mut host, "savegame\\mafia000.002"));
+
+        ls.save_game_load(&mut host);
+        assert_eq!(ls.savegame.mission_name_id, 7777);
+
+        let mut loaded_head = SaveGameFileHead::default();
+        let mut loaded_info = SaveGameInfo::default();
+        ls.savegames.push(SaveGameFileHead {
+            number: 2,
+            ..SaveGameFileHead::default()
+        });
+        ls.save_game_load_header(0, &mut loaded_head, &mut loaded_info, &host);
+        assert_eq!(loaded_head.magic, 0);
     }
 }

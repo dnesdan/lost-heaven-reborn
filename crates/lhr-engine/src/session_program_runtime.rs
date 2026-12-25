@@ -21,7 +21,8 @@ pub struct SessionProgramEffects<'a> {
     lights: crate::mission_effects::SessionLightGraph,
     police: &'a mut crate::police_state::PoliceGameInitState,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
-    mission_number: i32,
+    mission_counters: &'a mut crate::mission_actor_lists::MissionCounterState,
+    next_ai_group_id: &'a mut u32,
 }
 
 impl SessionProgramEffects<'_> {
@@ -380,11 +381,42 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             | HumanHolster(_)
             | FrameSetPos { .. }
             | ModelPlayAnim { .. }
-            | RacingMission6Init { .. } => {}
+            | ModelStopAnim(_)
+            | RacingMission6Init { .. }
+            | SoundFade { .. }
+            | EndOfMission { .. }
+            | ChangeMission { .. }
+            | LoadDifferences { .. }
+            | HumanTalk { .. }
+            | SetCompass(_)
+            | DebugText { .. }
+            | ConsoleAddText(_)
+            | EntityMove { .. }
+            | EntityPlayAnim { .. }
+            | EntityLockState { .. }
+            | EntityLookTo { .. }
+            | EntityGroupAdd { .. }
+            | EntityMoveToCar { .. }
+            | HumanCanDie { .. }
+            | HumanLookToActor { .. }
+            | EmitParticle { .. }
+            | HumanForceSetToCar { .. } => {}
+            SetMissionNumber(n) => {
+                self.mission_counters.set_mission_number(n);
+            }
+            EntityGroupNew { float_register, .. } => {
+                *self.next_ai_group_id = self.next_ai_group_id.saturating_add(1).max(1);
+                let group_id = *self.next_ai_group_id;
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = group_id as f32;
+                    }
+                }
+            }
             GetMissionNumber(register) => {
                 if let Some(bank) = fields.floats.as_mut() {
                     if let Some(slot) = bank.get_mut(register) {
-                        *slot = self.mission_number as f32;
+                        *slot = self.mission_counters.get_mission_number() as f32;
                     }
                 }
             }
@@ -791,7 +823,8 @@ impl MissionLoadSession {
             lights,
             police: &mut self.police_init,
             indicators: self.indicators.as_mut(),
-            mission_number: self.mission_counters.get_mission_number(),
+            mission_counters: &mut self.mission_counters,
+            next_ai_group_id: &mut self.gameplay_tick.mission_scripts.next_ai_group_id,
         };
         self.loader
             .as_mut()
@@ -817,7 +850,8 @@ impl MissionLoadSession {
             lights,
             police: &mut self.police_init,
             indicators: self.indicators.as_mut(),
-            mission_number: self.mission_counters.get_mission_number(),
+            mission_counters: &mut self.mission_counters,
+            next_ai_group_id: &mut self.gameplay_tick.mission_scripts.next_ai_group_id,
         };
         self.loader
             .as_mut()
@@ -854,7 +888,8 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
-                    mission_number: session.mission_counters.get_mission_number(),
+                    mission_counters: &mut session.mission_counters,
+                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
                 };
                 operation(
                     &mut session.loader.as_mut().unwrap().content.actors.world,
@@ -904,7 +939,11 @@ impl MissionLoadSession {
                         lights,
                         police: &mut session.police_init,
                         indicators: session.indicators.as_mut(),
-                        mission_number: session.mission_counters.get_mission_number(),
+                        mission_counters: &mut session.mission_counters,
+                        next_ai_group_id: &mut session
+                            .gameplay_tick
+                            .mission_scripts
+                            .next_ai_group_id,
                     })
             },
         )
@@ -943,7 +982,8 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
-                    mission_number: session.mission_counters.get_mission_number(),
+                    mission_counters: &mut session.mission_counters,
+                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
                 };
                 session
                     .loader
@@ -1005,7 +1045,8 @@ impl MissionLoadSession {
                     lights,
                     police: &mut session.police_init,
                     indicators: session.indicators.as_mut(),
-                    mission_number: session.mission_counters.get_mission_number(),
+                    mission_counters: &mut session.mission_counters,
+                    next_ai_group_id: &mut session.gameplay_tick.mission_scripts.next_ai_group_id,
                 };
                 session
                     .loader

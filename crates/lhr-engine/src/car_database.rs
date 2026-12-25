@@ -746,7 +746,7 @@ impl CarDatabase {
     /// invalid or not found.
     pub fn get_idx_by_model_long(&self, model: &[u8], variant: &mut u32) -> u32 {
         let full = c_str_prefix(model);
-        let name = match full.iter().rposition(|&byte| byte == b'\\') {
+        let name = match full.iter().rposition(|&byte| byte == b'\\' || byte == b'/') {
             Some(pos) => &full[pos + 1..],
             None => full,
         };
@@ -1867,6 +1867,11 @@ mod tests {
             1
         );
         assert_eq!(variant, 3);
+        assert_eq!(
+            db.get_idx_by_model_long(b"models/cars/FORDTTUD02.i3d", &mut variant),
+            1
+        );
+        assert_eq!(variant, 2);
 
         // Variant digit > '4' or < '0' clamps to 0.
         assert_eq!(

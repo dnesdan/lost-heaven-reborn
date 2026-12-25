@@ -471,6 +471,25 @@ impl HostileAiTracker {
         }
     }
 
+    /// Updates a registered living shooter's world position while preserving its
+    /// current `health`. Returns `false` if `pos` is non-finite or no living shooter
+    /// with `id` is currently tracked.
+    pub fn update_shooter_pos_only(&mut self, id: u32, pos: [f32; 3]) -> bool {
+        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+            return false;
+        }
+        if let Some(shooter) = self
+            .shooters
+            .iter_mut()
+            .find(|s| s.id == id && s.health > 0)
+        {
+            shooter.pos = pos;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Removes a shooter by `id`. Returns `true` if a matching shooter was removed.
     pub fn remove_shooter(&mut self, id: u32) -> bool {
         let before = self.shooters.len();

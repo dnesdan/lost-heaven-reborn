@@ -395,6 +395,79 @@ pub trait LookupWorldBackend {
         let _ = enabled;
         Err(LookupError::UnsupportedWorldBackend)
     }
+    /// Script `DOOR_LOCK` (`39`, `C_program.cpp:3618`): sets `DoorState::locked`
+    /// on an `ACTOR_DOOR` (silent no-op on non-doors). Default refuses.
+    fn set_door_locked(
+        &mut self,
+        actor: ActorReferenceId,
+        locked: bool,
+    ) -> Result<(), LookupError> {
+        let _ = (actor, locked);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `DOOR_ENABLEUS` (`41`, `C_program.cpp:3648`): toggles `DOORF_NO_USE`
+    /// on an `ACTOR_DOOR` (silent no-op on non-doors). Default refuses.
+    fn set_door_enable_using(
+        &mut self,
+        actor: ActorReferenceId,
+        enabled: bool,
+    ) -> Result<(), LookupError> {
+        let _ = (actor, enabled);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `HUMAN_ISWEAPON` (`62`, `C_program.cpp:4029`): returns `Some(has)`
+    /// for a human actor, `None` for non-humans. Default refuses.
+    fn human_is_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, LookupError> {
+        let _ = (actor, weapon_id);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `HUMAN_CANADDWEAPON` (`60`, `C_program.cpp:3936`): returns
+    /// `Some(can_add)` for a human actor, `None` for non-humans. Default refuses.
+    fn human_can_add_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, LookupError> {
+        let _ = (actor, weapon_id);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `ACTOR_SETPLACEMENT` (`110`, `C_program.cpp:4787`): positions and
+    /// orients `actor`'s frame to match `target_frame`. Default refuses.
+    fn set_actor_placement(
+        &mut self,
+        actor: ActorReferenceId,
+        target_frame: FrameReferenceId,
+    ) -> Result<(), LookupError> {
+        let _ = (actor, target_frame);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `GETENEMYAISTATE` (`174`, `C_program.cpp:5698`): returns normalized
+    /// entity AI state (`Some(state)`) or `None` for non-entities. Default refuses.
+    fn entity_ai_state(&self, actor: ActorReferenceId) -> Result<Option<u32>, LookupError> {
+        let _ = actor;
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `FRM_LINKTO` (`17`, `C_program.cpp:3438`): reparents `child` under
+    /// `parent` (or the scene's primary sector when `parent` is `None`), with a
+    /// safe cycle guard. Default refuses.
+    fn link_frame_to(
+        &mut self,
+        child: FrameReferenceId,
+        parent: Option<FrameReferenceId>,
+    ) -> Result<(), LookupError> {
+        let _ = (child, parent);
+        Err(LookupError::UnsupportedWorldBackend)
+    }
+    /// Script `MODEL_STOPANIM` (`125`, `C_program.cpp:5153`): stops slot-0 model
+    /// animation on `frame` when it is a `FRAME_MODEL`. Default refuses.
+    fn stop_model_anim(&mut self, frame: FrameReferenceId) -> Result<(), LookupError> {
+        let _ = frame;
+        Err(LookupError::UnsupportedWorldBackend)
+    }
 }
 pub struct LiveActor<'a> {
     pub lifetime: &'a ActorLifetime,

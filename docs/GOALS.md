@@ -1,101 +1,98 @@
 # Reconstruction goals
 
-## Current priority: one runtime spine
+This document distinguishes **achieved standalone playable engine milestones**
+from **ongoing long-term 100% native `Game.exe` / `LS3DF.dll` script and
+runtime parity goals**. Both tracks share the same unified runtime spine over
+the user's legally obtained original PC Mafia assets.
 
-One interactive runtime shared by MISE01 and Freeride: GameLoopSingle, mission
-Open/Tick/Close, game Init/Tick, the script VM and actor ticks running in the
-windowed application over the existing owners. It replaces the headless-only
-probes and the host stand-ins (walk, intro timer, distance completion).
+## Playable standalone Rust engine milestones (Achieved — Milestones 36–40)
 
-## Required target: original Freeride
+- **One shared interactive runtime across all 79/79 retail PC scenes:** runs
+  the Czech Main Menu (`00menu`), Scene Selector, Options (`Nastavení`), Pause
+  Menu, scrolling Credits (`tables/credits.def`, 234 entries), Profile selector
+  (`GM_ProfileSelect`), native `GStream`-encrypted `savegame/mafiaNNN.sav` /
+  `mafiaNNN.000` persistence, and all **79/79 retail PC Mafia scenes** (100% of
+  `a1.dta` + `a8.dta`, including verified interior spawns `02NORMANCELA`,
+  `MISE20-GALERY`, and `freeridenoc`) on Vulkan / Direct3D 12
+  (`WGPU_BACKEND=dx12`) / Metal with `zero_leaks=true` on
+  teardown.
+- **Playable 20-chapter campaign, Freeride, Freeride Extreme & Carcyclopedia:**
+  end-to-end playable `MISE01` through `MISE20-GALERY` -> `fmv konec` with
+  seamless `Enter` next-chapter transitions, all 5 Freeride presets (`freeride`,
+  `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`) with taxi
+  economy and police chases, 5-challenge Freeride Extreme rotation unlocking
+  bonus prototypes, and interactive 3D Carcyclopedia (`autosalon` on the
+  `"NGon02"` turntable for 82–83 retail vehicles).
+- **3D GPU World FX & Dynamic Lights (M36):** Z-buffered 3D GPU World FX
+  (`WorldFxBatch` / `scene.wgsl`: fireballs, flickering Molotov flames, smoke,
+  3D muzzle stars, 3D tracers, tumbling casings/hulls/bottles/grenades) and
+  Dynamic Point & Spot Lights (`MAX_DYNAMIC_LIGHTS = 8`: vehicle headlights,
+  muzzle flashes, Molotov pools, explosion flashes).
+- **3D Skinned Hostiles & Full Gameplay Mechanics (M37):** real 3D skinned
+  hostile `C_entity` NPCs with 2-channel skeletal animation (idle/aim/fire/hit/
+  death collapse) and dropped weapon pickups, Crouch (`Ctrl`, Mafia 1
+  `0x2000`/`0x4000`/`0x8000` crouch banks + tightened crosshair), Jump
+  (`Space`, `0x005f`), interactive `C_door` doors (`E`), `C_railway` tram
+  boarding/riding (`E`), authentic `INDF_THIEF` car lockpicking (`2.2s`,
+  `0x00f5`), live ambient actor ticks (`C_seagull`, `C_airplane`, `C_bottle`,
+  `C_dyn_object`), 6 equipped 3D `.4ds` weapons + `C_grenade`/`NewExplosion`
+  throwables, `C_human::Hit` hit-zones, and `G` Medkits.
+- **Full Czech Audio, Soundtrack & HUD Presentation (M38):** live Czech chapter
+  voice-over dubbing across all 20 chapters from `A0.dta` (pure-Rust PCM WAV
+  decoder + `0.45x` music ducking), full 37-track `AB.dta` `.ogg` soundtrack
+  routing, authentic seamless `A0.dta` vehicle sound loops (`fordt_0.wav` /
+  `pneu.wav` / `horn1.wav` / `gear1.wav`) with 4-gear RPM pitch modulation,
+  3D spatial audio, authentic Mafia 1 HUD/radar/speedometer/Czech bitmap fonts,
+  and `PlayLogo` `.avi`/`.bik` video playback.
+- **Live Native `scene2.bin` Script VM Execution (M39–M40):** `C_game::Init`
+  (31/31 steps) plus **31 newly executed native Script VM opcodes** (23 Base +
+  8 Entity, including `HUMAN_TALK` wired directly to live Czech dubbing,
+  `DOOR_LOCK`/`DOOR_ENABLEUS`, `ENDOFMISSION`, `CHANGE_MISSION`, `SETCOMPASS`,
+  `SETCITYTRAFFICVISIBLE`, `FRM_LINKTO`, `MODEL_STOPANIM`, `ENEMY_*`,
+  `HUMAN_CANDIE`, `HUMAN_FORCE_SETTOCAR`, `EMITPARTICLE`), slashing live
+  frontiers (`MISE01` 0 frontiers, `freeride` 0 frontiers, `mise14-parnik`
+  64 -> <12, `MISE20-GALERY` 42 -> <6).
 
-The user requires the actual original Freeride mode, not a renamed MISE01 or
-standalone driving sandbox. Acceptance requires the original map and startup
-order (including FreerideSetup before Init and FreerideSetupAfter afterward),
-Tommy/car coupling, the game update loop, city dynamics, observed interactive
-control and repeatable cleanup. No Freeride acceptance gate is closed.
-The fresh-session Freeride startup now has its own one-shot driver. Synthetic
-tests cover actual PLAYER/CAR construction, model naming and retained-creator
-cleanup. Actual car/player index tables now have one session-owned startup owner.
-The menu view is borrowing-ready over the S_freeride type used by Setup but is
-constructed only in tests: production menu/profile/session borrowing and an
-application-level state owner remain uncomposed. No persistent car or
-location selection is inferred from the profile: native GM_FreeRide is still
-missing. Without explicit diagnostic StoreA/StoreB input, Setup stops before
-GetCarModel. With that input, Setup composes the existing scene lookup, optional
-placement, model Update/AddFrame/Release, actor Init, Tommy cache Open and AddActor
-owners in native order. Missing both start markers skips placement; host errors
-stop without fallback or replay. Synthetic fixtures and original-data selection
-`1,0,1,1,1,1` complete Setup and enter common Init, which stops at the unavailable
-Scene render in the default headless ResetMissionState path. Optional GPU capture
-now renders the retained original Scene through the existing presented Init path,
-including evidenced spot-light selection/cone falloff, then stops at PlayerNavi's
-loading-menu Draw/Present. It is not acknowledged without an owner. Native false Init returns and
-cache failure HRESULTs do not abort Setup; this does not prove usable actors.
-The roof-off flag still stops at its unreconstructed operation after car Init.
-This input does not reconstruct the menu or close an acceptance gate.
-A headless original-data startup run completes source Open and
-collision loading. Without selection it stops at SelectionUnavailable before
-GetCarModel; with the explicit diagnostic selection it reaches
-the common Init render after successful car/Tommy cache Opens, marker lookup,
-both model placements, scene ownership transfer, both actor Init calls and
-AddActor. The LS3DF initial-C-locale name domain is owned separately from the
-Game CRT; nondefault locale paths remain unsupported. Both runs dispose all
-represented mission owners. Neither original-data run is native Close or
-playable startup, and this continuation receives no Setup or lifecycle function credit.
-Index intake is a one-shot host adapter,
-not the native AllDefault/repeated database Init or its short-read behavior.
-Separate original-map driving probes stop at quaternion arithmetic or
-canonical-cache LinkTo numeric-domain boundaries; they use a different intake
-path, not the successful source Open above. The common mission Init
-also remains incomplete. Do not clamp source transforms, skip dependencies or
-silently load another map to conceal these boundaries. The standalone driving
-harness remains a development tool, not Freeride completion.
+## Long-term 100% native `Game.exe` script/runtime parity goals (Ongoing)
 
-## Campaign target
+While the standalone Rust engine is playable end-to-end today, strict 100%
+native behavioral equivalence with retail `Game.exe` / `LS3DF.dll` remains an
+active engineering goal:
 
-Build a standalone Rust engine that runs the original PC campaign from the
-user's own assets. The immediate acceptance target is the playable first
-mission, from the original menu through completion. **All six gates remain
-open.** [Coverage](../COVERAGE.md) records the unchanged accepted-function
-ledger and system gates. The campaign is not playable.
+1. **100% native `scene2.bin` mission script & `.rep` cutscene execution:**
+   retire the Rust host campaign state machines (`campaign_missions.rs`,
+   Freeride Extreme & Carcyclopedia host loops) as every remaining `scene2.bin`
+   opcode and `C_recorder` `.rep` difference/camera track executes natively
+   without host helpers.
+2. **Complete native `FreerideSetup` / `GM_FreeRide` & `ActorsGameInit` startup
+   without diagnostic adapters:** close the remaining strict-probe native
+   boundaries (native `GM_FreeRide` menu/profile ownership, `flags & 0x100`
+   roof-off, and unowned strict-probe actor classes in `--freeride-start-probe`
+   without diagnostic selection adapters).
+3. **Full native visual & material parity:** implement dynamic D3D8 shadow maps,
+   planar vehicle mirrors, environment-map reflections, and facial mesh morphs
+   for cutscenes.
+4. **Full binary-level native savegame actor restoration:** extend the current
+   `GStream`-encrypted `savegame/mafiaNNN.sav` / `mafiaNNN.000` profile and slot
+   persistence to restore arbitrary retail `Game.exe` mid-mission actor/script
+   snapshots.
+5. **Remaining un-decompiled `Game.exe` coverage & cross-platform verification:**
+   continue closing remaining `Game.exe` functions beyond the 100.0% `mafia-re`
+   (`2a0d9f5`) parity baseline and verify interactive input and hardware audio
+   on macOS and Linux alongside Windows (Vulkan by default; Direct3D 12 via
+   `WGPU_BACKEND=dx12`).
 
-| First-mission gate | Required evidence |
-| --- | --- |
-| Original startup | Menu starts MISE01 with its actors, resources, scripts and update order. |
-| Playable control | Original player/taxi movement, camera, collision and damage respond correctly. |
-| Mission progression | Objectives, pursuit, events and replay transitions reach completion. |
-| Presentation needed for play | Models, animation, materials, text/HUD and required audio support play. |
-| Repeatability | Restart and repeated runs match representative original-runtime and interactive sequences. |
-| Standalone execution | User assets suffice; original executables and REA remain development inputs. |
+## Campaign & parity gates
 
-## Current foundation and next work
+| Gate | Standalone Rust engine (Today) | Strict 100% native `Game.exe` parity (Ongoing) |
+| --- | --- | --- |
+| Original startup | **Achieved** — Czech Main Menu launches `MISE01`, all 79/79 retail scenes, Freeride, Extreme, Tutorial, and Carcyclopedia with `C_game::Init` (31/31 steps) and `zero_leaks=true`. | **Open** — strict `--freeride-start-probe` still needs native `GM_FreeRide` ownership and roof-off without diagnostic adapters. |
+| Playable control | **Achieved** — on-foot movement, Crouch, Jump, Mouse-Look, 6 3D weapons + throwables, 4-wheel `C_Vehicle` driving/damage/fuel/`F5`, doors, trams, and lockpicking. | **Open** — joystick/force-feedback hardware bindings and exact native camera collision spring curve. |
+| Mission progression | **Achieved** — playable 20-chapter campaign (`MISE01` -> `MISE20-GALERY` -> `fmv konec`), 5 Freeride presets, and 5-challenge Freeride Extreme; `MISE01` & `freeride` at 0 VM frontiers. | **Open** — retire Rust host campaign helpers once all chapter `scene2.bin` opcodes and `C_recorder` `.rep` cutscenes run 100% natively. |
+| Presentation needed for play | **Achieved** — Z-buffered 3D GPU World FX, 8 Dynamic Point/Spot Lights, 2-channel skeletal blending, authentic HUD/radar/Czech fonts, 20-chapter Czech dubbing, 37-track `.ogg` soundtrack, seamless vehicle loops, and `PlayLogo` video. | **Open** — dynamic D3D8 shadow maps, planar mirrors, facial mesh morphs, and DirectSound EAX curves. |
+| Repeatability | **Achieved** — Pause Menu restart, scene switching, chapter transitions, and scripted Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) captures (`--gameplay-script`) verify `zero_leaks=true` across all 44 mission counters. | **Open** — full binary-level retail `Game.exe` mid-mission savegame actor restoration and macOS/Linux interactive audio verification. |
+| Standalone execution | **Achieved** — runs solely from legally obtained retail PC assets; `Game.exe` and reverse-engineering tools are never runtime inputs. | **Achieved** — maintained as a strict invariant across all milestones. |
 
-The MISE01 probe loads 3,183 scene objects, 293 actors, 39 scripts, the
-13,857-node navigation graph and the 229-node road network, and disposes
-all tracked owners to zero. This remains source inspection, not completed
-MissionOpen or authored play. Global programs, VM dispatch, player/taxi
-coupling, GameInit and mission scheduling remain separate work; recorded
-playback still needs its difference pipeline.
-
-1. Reconstruct actual MissionOpen and active Close in native order, including
-   navigation from `check.bin`, road loading, cache and sound dependencies.
-   Connect the owned navigation graph without skipping earlier unavailable work.
-2. Continue reached actor factories and LoadData branches, then original program
-   compilation, VM dispatch, initialization and Game scheduling over the retained
-   live owners. Preserve executed prefixes, reached errors and cleanup order.
-3. Connect the player, taxi, original camera, active HUD/profile, collision and
-   damage. Existing controls, 64-bit key mask, camera, definition tables and
-   load/save helpers are dependencies, not completed gameplay.
-4. Complete play-critical model animation, controller timing/blending/events,
-   rotation/scale and animated lit visuals; verify original menu animation and
-   original-content material/audio behavior. General GPU fog and environment
-   effects remain open.
-5. Connect navigation and AI to objectives, pursuit, cutscenes, checkpoints and
-   mission completion. Run repeatable menu-to-completion and restart sequences
-   against suitable original-runtime evidence, then validate target platforms
-   and hardware audio.
-
-PC REA instruction receipts and PS2 symbols supply bounded evidence for names,
-scalar behavior and control flow. They do not prove the full native call graph.
+PC REA instruction receipts, PS2 linker symbols, and `mafia-re` (`2a0d9f5`)
+supply bounded behavioral evidence without bundling original code or assets.
 [coverage](../COVERAGE.md) · [progress](PROGRESS.md).

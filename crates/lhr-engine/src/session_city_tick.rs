@@ -163,6 +163,12 @@ const GROUND_RAY_UP_M: f32 = 1.2;
 const GROUND_RAY_SPAN_M: f32 = 4.2;
 const GROUND_MAX_SNAP_DELTA_M: f32 = 2.5;
 
+/// Permissive ambient `ActorVtable::Base` actor type codes (`C_actor.h`).
+const ACTOR_TYPE_DYN_OBJECT: u32 = 9;
+const ACTOR_TYPE_BOTTLE: u32 = 10;
+const ACTOR_TYPE_AIRPLANE: u32 = 22;
+const ACTOR_TYPE_SEAGULL: u32 = 23;
+
 /// Observable per-frame summary returned by [`tick_city_actors`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CityTickReport {
@@ -174,6 +180,7 @@ pub struct CityTickReport {
     pub headlights_lit: usize,
     pub railways_moved: usize,
     pub bridges_updated: usize,
+    pub ambient_actors_updated: usize,
 }
 
 /// Original frame visibility and parent link recorded before the city ticker
@@ -237,6 +244,66 @@ pub struct ActiveMissionHumanState {
     pub hit_anim_ms: u32,
 }
 
+/// Runtime flight state for one permissive `C_seagull` (actor type 23).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSeagullState {
+    pub actor: ActorReferenceId,
+    pub frame: FrameKey,
+    pub center: [f32; 3],
+    pub orig_pos: [f32; 3],
+    pub orig_dir: [f32; 3],
+    pub orig_rot: SQuat,
+    pub radius_m: f32,
+    pub angle_rad: f32,
+    pub angular_speed: f32,
+    pub bob_phase: f32,
+    pub bob_amp_m: f32,
+}
+
+/// Runtime wide-circle flight & propeller spin state for one permissive `C_airplane` (actor type 22).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveAirplaneState {
+    pub actor: ActorReferenceId,
+    pub frame: FrameKey,
+    pub prop_frame: Option<FrameKey>,
+    pub orig_prop_rot: Option<SQuat>,
+    pub center: [f32; 3],
+    pub orig_pos: [f32; 3],
+    pub orig_dir: [f32; 3],
+    pub orig_rot: SQuat,
+    pub radius_m: f32,
+    pub angle_rad: f32,
+    pub angular_speed: f32,
+    pub prop_spin_rad: f32,
+}
+
+/// Runtime shatterable state for one permissive `C_bottle` (actor type 10).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveBottleState {
+    pub actor: ActorReferenceId,
+    pub frame: FrameKey,
+    pub orig_pos: [f32; 3],
+    pub orig_dir: [f32; 3],
+    pub orig_rot: SQuat,
+    pub shattered: bool,
+}
+
+/// Runtime impact-launch & bounce physics state for one permissive `C_dyn_object` (actor type 9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveDynObjectState {
+    pub actor: ActorReferenceId,
+    pub frame: FrameKey,
+    pub orig_pos: [f32; 3],
+    pub orig_dir: [f32; 3],
+    pub orig_rot: SQuat,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub spin_rad: f32,
+    pub spin_vel: f32,
+    pub ground_y: f32,
+    pub active_physics: bool,
+}
+
 /// Persistent Living City AI runtime state stored inside `GameplayTickHost`
 /// or `MissionLoadSession`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -248,6 +315,12 @@ pub struct CityTickState {
     /// Tracked mission human/enemy/player actors animated with the shared
     /// breathing idle loop (and boarded into Tommy's taxi in `MISE01`).
     pub mission_humans: Vec<ActiveMissionHumanState>,
+    /// Live permissive ambient actors (`C_seagull` 23, `C_airplane` 22,
+    /// `C_bottle` 10, `C_dyn_object` 9), all restored on `release_city_tick_state`.
+    pub ambient_seagulls: Vec<ActiveSeagullState>,
+    pub ambient_airplanes: Vec<ActiveAirplaneState>,
+    pub ambient_bottles: Vec<ActiveBottleState>,
+    pub ambient_dyn_objects: Vec<ActiveDynObjectState>,
     pub saved_frames: Vec<SavedFrameState>,
     /// Shared looping walk `.5ds` animation set lazily loaded for generated
     /// pedestrians and released cleanly in [`release_city_tick_state`].
@@ -494,6 +567,65 @@ pub fn release_city_tick_state(session: &mut MissionLoadSession, state: &mut Cit
         }
     }
 
+    // Restore original transforms on still-live permissive ambient actors
+    // (seagulls, airplanes + propellers, bottles, dynamic objects) before
+    // `saved_frames` restores visibility and parent links.
+    for gull in state.ambient_seagulls.drain(..) {
+        if session.arena.frame(gull.frame).is_ok() {
+            let _ = session.arena.set_frame_position(gull.frame, gull.orig_pos);
+            let _ = session
+                .arena
+                .graph
+                .assign_rotation(gull.frame, gull.orig_rot);
+            let _ = session.arena.update_frame(gull.frame);
+        }
+    }
+    for plane in state.ambient_airplanes.drain(..) {
+        if let (Some(prop_frame), Some(orig_prop_rot)) = (plane.prop_frame, plane.orig_prop_rot) {
+            if session.arena.frame(prop_frame).is_ok() {
+                let _ = session
+                    .arena
+                    .graph
+                    .assign_rotation(prop_frame, orig_prop_rot);
+                let _ = session.arena.update_frame(prop_frame);
+            }
+        }
+        if session.arena.frame(plane.frame).is_ok() {
+            let _ = session
+                .arena
+                .set_frame_position(plane.frame, plane.orig_pos);
+            let _ = session
+                .arena
+                .graph
+                .assign_rotation(plane.frame, plane.orig_rot);
+            let _ = session.arena.update_frame(plane.frame);
+        }
+    }
+    for bottle in state.ambient_bottles.drain(..) {
+        if session.arena.frame(bottle.frame).is_ok() {
+            let _ = session
+                .arena
+                .set_frame_position(bottle.frame, bottle.orig_pos);
+            let _ = session
+                .arena
+                .graph
+                .assign_rotation(bottle.frame, bottle.orig_rot);
+            let _ = session.arena.update_frame(bottle.frame);
+        }
+    }
+    for dyn_obj in state.ambient_dyn_objects.drain(..) {
+        if session.arena.frame(dyn_obj.frame).is_ok() {
+            let _ = session
+                .arena
+                .set_frame_position(dyn_obj.frame, dyn_obj.orig_pos);
+            let _ = session
+                .arena
+                .graph
+                .assign_rotation(dyn_obj.frame, dyn_obj.orig_rot);
+            let _ = session.arena.update_frame(dyn_obj.frame);
+        }
+    }
+
     // Restore original frame visibility and parent links on still-live frames.
     for saved in state.saved_frames.drain(..).rev() {
         if session.arena.frame(saved.frame).is_ok() {
@@ -564,6 +696,8 @@ fn tick_city_actors_inner(
 
     let bridges_updated = tick_bridges(session, dt_ms)?;
 
+    let ambient_actors_updated = tick_ambient_actors(session, state, dt_sec)?;
+
     Ok(CityTickReport {
         traffic_cars_active,
         traffic_cars_moved,
@@ -573,6 +707,7 @@ fn tick_city_actors_inner(
         headlights_lit,
         railways_moved,
         bridges_updated,
+        ambient_actors_updated,
     })
 }
 
@@ -685,6 +820,48 @@ fn vec_mul_matrix(v: [f32; 3], m: &SMatrix) -> [f32; 3] {
         v[0] * e[1] + v[1] * e[5] + v[2] * e[9] + e[13],
         v[0] * e[2] + v[1] * e[6] + v[2] * e[10] + e[14],
     ])
+}
+
+/// Convert a world-space position into the parent-local coordinate space of `frame`
+/// so `set_frame_position` places `frame` at `world_pos` even under rotated, scaled,
+/// or translated parent frames.
+fn world_pos_to_frame_local(
+    arena: &mut ModelArena,
+    frame: FrameKey,
+    world_pos: [f32; 3],
+) -> [f32; 3] {
+    let parent = arena.links(frame).ok().and_then(|l| l.parent);
+    let Some(parent_key) = parent else {
+        return flush_vec3(world_pos);
+    };
+    let Ok(parent_world) = arena.world_matrix(parent_key) else {
+        return flush_vec3(world_pos);
+    };
+    let e = &parent_world.elements;
+    let d0 = f64::from(world_pos[0]) - f64::from(e[12]);
+    let d1 = f64::from(world_pos[1]) - f64::from(e[13]);
+    let d2 = f64::from(world_pos[2]) - f64::from(e[14]);
+    let a00 = f64::from(e[0]);
+    let a01 = f64::from(e[4]);
+    let a02 = f64::from(e[8]);
+    let a10 = f64::from(e[1]);
+    let a11 = f64::from(e[5]);
+    let a12 = f64::from(e[9]);
+    let a20 = f64::from(e[2]);
+    let a21 = f64::from(e[6]);
+    let a22 = f64::from(e[10]);
+
+    let c00 = a11 * a22 - a12 * a21;
+    let c01 = a10 * a22 - a12 * a20;
+    let c02 = a10 * a21 - a11 * a20;
+    let det = a00 * c00 - a01 * c01 + a02 * c02;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return flush_vec3([d0 as f32, d1 as f32, d2 as f32]);
+    }
+    let lx = (d0 * c00 - a01 * (d1 * a22 - a12 * d2) + a02 * (d1 * a21 - a11 * d2)) / det;
+    let ly = (a00 * (d1 * a22 - a12 * d2) - d0 * c01 + a02 * (a10 * d2 - d1 * a20)) / det;
+    let lz = (a00 * (a11 * d2 - d1 * a21) - a01 * (a10 * d2 - d1 * a20) + d0 * c02) / det;
+    flush_vec3([lx as f32, ly as f32, lz as f32])
 }
 
 fn next_prng(state: &mut u32) -> u32 {
@@ -2898,6 +3075,11 @@ fn tick_mission_humans(
                 if state.pedestrians.iter().any(|p| p.frame == frame)
                     || state.mission_humans.iter().any(|h| h.frame == frame)
                     || state.cutscene_human_models.contains(&ModelKey(frame))
+                    || session
+                        .gameplay_tick
+                        .hostile_visuals
+                        .iter()
+                        .any(|h| h.frame == frame)
                     || discovered.iter().any(|h| h.frame == frame)
                 {
                     continue;
@@ -3046,6 +3228,14 @@ fn tick_mission_humans(
 
     for human in mission_humans.iter_mut() {
         if human.is_player && player_managed_by_gameplay {
+            continue;
+        }
+        if session
+            .gameplay_tick
+            .hostile_visuals
+            .iter()
+            .any(|h| h.frame == human.frame)
+        {
             continue;
         }
         let model = ModelKey(human.frame);
@@ -3870,6 +4060,435 @@ fn tick_bridges(session: &mut MissionLoadSession, dt_ms: u32) -> Result<usize, S
         updated += 1;
     }
     Ok(updated)
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem 5: Permissive Ambient Actors (`C_seagull` 23, `C_airplane` 22,
+// `C_bottle` 10, `C_dyn_object` 9)
+// ---------------------------------------------------------------------------
+
+fn ambient_bytes_contain_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_upper.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_upper))
+}
+
+fn find_airplane_propeller_frame(arena: &ModelArena, root: FrameKey) -> Option<FrameKey> {
+    let mut stack = Vec::new();
+    if let Ok(links) = arena.links(root) {
+        let mut child = links.child;
+        while let Some(c) = child {
+            stack.push(c);
+            child = arena.links(c).ok().and_then(|l| l.next);
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(key) = stack.pop() {
+        if visited >= MAX_LOOKUP_VISITS {
+            break;
+        }
+        visited += 1;
+        if let Ok(name) = arena.frame_name_or_empty(key) {
+            let trimmed = match name.iter().position(|&b| b == 0) {
+                Some(nul) => &name[..nul],
+                None => name,
+            };
+            if ambient_bytes_contain_ci(trimmed, b"VRTUL")
+                || ambient_bytes_contain_ci(trimmed, b"PROP")
+            {
+                return Some(key);
+            }
+        }
+        if let Ok(links) = arena.links(key) {
+            let mut child = links.child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = arena.links(c).ok().and_then(|l| l.next);
+            }
+        }
+    }
+    None
+}
+
+fn discover_ambient_actors(session: &mut MissionLoadSession, state: &mut CityTickState) {
+    if state.prng_state == 0 {
+        state.prng_state = DEFAULT_PRNG_SEED;
+    }
+    let mut candidates: Vec<(ActorReferenceId, u32, FrameKey)> = Vec::new();
+    if let Some(loader) = session.loader.as_ref() {
+        let world = &loader.content.actors.world;
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                if candidates.iter().any(|&(existing, _, _)| existing == actor) {
+                    continue;
+                }
+                let Ok(base) = world.state(actor) else {
+                    continue;
+                };
+                if base.vtable != ActorVtable::Base {
+                    continue;
+                }
+                let kind = base.actor_type();
+                if !matches!(
+                    kind,
+                    ACTOR_TYPE_DYN_OBJECT
+                        | ACTOR_TYPE_BOTTLE
+                        | ACTOR_TYPE_AIRPLANE
+                        | ACTOR_TYPE_SEAGULL
+                ) {
+                    continue;
+                }
+                let already_tracked = match kind {
+                    ACTOR_TYPE_SEAGULL => state.ambient_seagulls.iter().any(|g| g.actor == actor),
+                    ACTOR_TYPE_AIRPLANE => state.ambient_airplanes.iter().any(|p| p.actor == actor),
+                    ACTOR_TYPE_BOTTLE => state.ambient_bottles.iter().any(|b| b.actor == actor),
+                    ACTOR_TYPE_DYN_OBJECT => {
+                        state.ambient_dyn_objects.iter().any(|d| d.actor == actor)
+                    }
+                    _ => true,
+                };
+                if already_tracked {
+                    continue;
+                }
+                if let Some(frame) = resolve_live_actor_frame(session, actor) {
+                    candidates.push((actor, kind, frame));
+                }
+            }
+        }
+    }
+
+    for (actor, kind, frame) in candidates {
+        let Ok(raw_world_pos) = session.arena.frame_world_position(frame) else {
+            continue;
+        };
+        if !is_finite_vec3(raw_world_pos) {
+            continue;
+        }
+        let world_pos = flush_vec3(raw_world_pos);
+        let orig_pos = session
+            .arena
+            .graph
+            .frame_local_position(frame)
+            .ok()
+            .filter(|&p| is_finite_vec3(p))
+            .map(flush_vec3)
+            .unwrap_or(world_pos);
+        let orig_dir = session
+            .arena
+            .frame_world_direction(frame)
+            .map(sanitize_direction)
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let orig_rot = session.arena.graph.frame_rotation(frame).unwrap_or(SQuat {
+            wxyz: [1.0, 0.0, 0.0, 0.0],
+        });
+
+        match kind {
+            ACTOR_TYPE_SEAGULL => {
+                save_frame_state_once(&session.arena, &mut state.saved_frames, frame);
+                let radius_m = flush_pc24(12.0 + next_prng_unit(&mut state.prng_state) * 14.0);
+                let angular_speed = flush_pc24(0.45 + next_prng_unit(&mut state.prng_state) * 0.40);
+                let bob_phase = flush_pc24(next_prng_unit(&mut state.prng_state) * TAU);
+                let bob_amp_m = flush_pc24(0.65 + next_prng_unit(&mut state.prng_state) * 0.75);
+                let center = [
+                    flush_pc24(world_pos[0] - radius_m),
+                    world_pos[1],
+                    world_pos[2],
+                ];
+                state.ambient_seagulls.push(ActiveSeagullState {
+                    actor,
+                    frame,
+                    center,
+                    orig_pos,
+                    orig_dir,
+                    orig_rot,
+                    radius_m,
+                    angle_rad: 0.0,
+                    angular_speed,
+                    bob_phase,
+                    bob_amp_m,
+                });
+            }
+            ACTOR_TYPE_AIRPLANE => {
+                save_frame_state_once(&session.arena, &mut state.saved_frames, frame);
+                let prop_frame = find_airplane_propeller_frame(&session.arena, frame);
+                let orig_prop_rot = prop_frame.and_then(|pf| {
+                    save_frame_state_once(&session.arena, &mut state.saved_frames, pf);
+                    session.arena.graph.frame_rotation(pf).ok()
+                });
+                let radius_m = flush_pc24(150.0 + next_prng_unit(&mut state.prng_state) * 80.0);
+                let angular_speed = flush_pc24(0.14 + next_prng_unit(&mut state.prng_state) * 0.08);
+                let center = [
+                    flush_pc24(world_pos[0] - radius_m),
+                    world_pos[1],
+                    world_pos[2],
+                ];
+                state.ambient_airplanes.push(ActiveAirplaneState {
+                    actor,
+                    frame,
+                    prop_frame,
+                    orig_prop_rot,
+                    center,
+                    orig_pos,
+                    orig_dir,
+                    orig_rot,
+                    radius_m,
+                    angle_rad: 0.0,
+                    angular_speed,
+                    prop_spin_rad: 0.0,
+                });
+            }
+            ACTOR_TYPE_BOTTLE => {
+                save_frame_state_once(&session.arena, &mut state.saved_frames, frame);
+                state.ambient_bottles.push(ActiveBottleState {
+                    actor,
+                    frame,
+                    orig_pos,
+                    orig_dir,
+                    orig_rot,
+                    shattered: false,
+                });
+            }
+            ACTOR_TYPE_DYN_OBJECT => {
+                save_frame_state_once(&session.arena, &mut state.saved_frames, frame);
+                let ground_y = query_ground_height_bounded(
+                    &session.collision,
+                    world_pos,
+                    GROUND_MAX_SNAP_DELTA_M,
+                );
+                state.ambient_dyn_objects.push(ActiveDynObjectState {
+                    actor,
+                    frame,
+                    orig_pos,
+                    orig_dir,
+                    orig_rot,
+                    pos: world_pos,
+                    vel: [0.0; 3],
+                    spin_rad: 0.0,
+                    spin_vel: 0.0,
+                    ground_y,
+                    active_physics: false,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn tick_ambient_actors(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    dt_sec: f32,
+) -> Result<usize, String> {
+    discover_ambient_actors(session, state);
+
+    state
+        .ambient_seagulls
+        .retain(|g| session.arena.frame(g.frame).is_ok());
+    state
+        .ambient_airplanes
+        .retain(|p| session.arena.frame(p.frame).is_ok());
+    state
+        .ambient_bottles
+        .retain(|b| session.arena.frame(b.frame).is_ok());
+    state
+        .ambient_dyn_objects
+        .retain(|d| session.arena.frame(d.frame).is_ok());
+
+    let mut updated = 0usize;
+
+    // 1. Seagulls (`C_seagull`, type 23): circular flight + sine bobbing + bank.
+    for gull in &mut state.ambient_seagulls {
+        gull.angle_rad = wrap_angle(gull.angle_rad + gull.angular_speed * dt_sec);
+        gull.bob_phase = wrap_angle(gull.bob_phase + 2.2 * dt_sec);
+        let (sin_a, cos_a) = gull.angle_rad.sin_cos();
+        let next_pos = [
+            flush_pc24(gull.center[0] + gull.radius_m * cos_a),
+            flush_pc24(gull.center[1] + gull.bob_amp_m * gull.bob_phase.sin()),
+            flush_pc24(gull.center[2] + gull.radius_m * sin_a),
+        ];
+        let tangent =
+            sanitize_direction([-sin_a, gull.bob_amp_m * 0.22 * gull.bob_phase.cos(), cos_a]);
+        let local_pos = world_pos_to_frame_local(&mut session.arena, gull.frame, next_pos);
+        let _ = session.arena.set_frame_position(gull.frame, local_pos);
+        let _ = session.arena.set_frame_direction(gull.frame, tangent, 0.26);
+        let _ = session.arena.update_frame(gull.frame);
+        updated += 1;
+    }
+
+    // 2. Airplanes (`C_airplane`, type 22): wide circular flight + propeller spin.
+    for plane in &mut state.ambient_airplanes {
+        plane.angle_rad = wrap_angle(plane.angle_rad + plane.angular_speed * dt_sec);
+        let (sin_a, cos_a) = plane.angle_rad.sin_cos();
+        let next_pos = [
+            flush_pc24(plane.center[0] + plane.radius_m * cos_a),
+            plane.center[1],
+            flush_pc24(plane.center[2] + plane.radius_m * sin_a),
+        ];
+        let tangent = sanitize_direction([-sin_a, 0.0, cos_a]);
+        let local_pos = world_pos_to_frame_local(&mut session.arena, plane.frame, next_pos);
+        let _ = session.arena.set_frame_position(plane.frame, local_pos);
+        let _ = session
+            .arena
+            .set_frame_direction(plane.frame, tangent, 0.16);
+        let _ = session.arena.update_frame(plane.frame);
+
+        if let Some(prop_frame) = plane.prop_frame {
+            if session.arena.frame(prop_frame).is_ok() {
+                plane.prop_spin_rad = wrap_angle(plane.prop_spin_rad + 28.0 * dt_sec);
+                let half = plane.prop_spin_rad * 0.5;
+                let (s, c) = half.sin_cos();
+                let spin_q = SQuat {
+                    wxyz: [flush_pc24(c), 0.0, 0.0, flush_pc24(s)],
+                };
+                let base_q = plane.orig_prop_rot.unwrap_or(SQuat {
+                    wxyz: [1.0, 0.0, 0.0, 0.0],
+                });
+                let _ = session
+                    .arena
+                    .graph
+                    .assign_rotation(prop_frame, base_q.compose(spin_q));
+                let _ = session.arena.update_frame(prop_frame);
+            }
+        }
+        updated += 1;
+    }
+
+    // 3. Dynamic objects (`C_dyn_object`, type 9): launched/bouncing gravity & damping.
+    for obj in &mut state.ambient_dyn_objects {
+        if !obj.active_physics {
+            continue;
+        }
+        obj.vel[1] = flush_pc24(obj.vel[1] - 9.81 * dt_sec);
+        let next_x = flush_pc24(obj.pos[0] + obj.vel[0] * dt_sec);
+        let mut next_y = flush_pc24(obj.pos[1] + obj.vel[1] * dt_sec);
+        let next_z = flush_pc24(obj.pos[2] + obj.vel[2] * dt_sec);
+
+        let gy = if session.collision.loaded_level() {
+            query_ground_height_bounded(
+                &session.collision,
+                [next_x, next_y.max(obj.ground_y), next_z],
+                GROUND_MAX_SNAP_DELTA_M,
+            )
+        } else {
+            obj.ground_y
+        };
+        if next_y <= gy {
+            next_y = gy;
+            if obj.vel[1] < -0.6 {
+                obj.vel[1] = flush_pc24(-obj.vel[1] * 0.35);
+            } else {
+                obj.vel[1] = 0.0;
+            }
+            let damp = (1.0 - 4.5 * dt_sec).clamp(0.0, 1.0);
+            obj.vel[0] = flush_pc24(obj.vel[0] * damp);
+            obj.vel[2] = flush_pc24(obj.vel[2] * damp);
+            obj.spin_vel = flush_pc24(obj.spin_vel * damp);
+        }
+
+        obj.pos = [next_x, next_y, next_z];
+        obj.spin_rad = wrap_angle(obj.spin_rad + obj.spin_vel * dt_sec);
+        let speed_sq = obj.vel[0] * obj.vel[0] + obj.vel[1] * obj.vel[1] + obj.vel[2] * obj.vel[2];
+        if speed_sq < 0.01 && next_y <= gy + 0.01 {
+            obj.vel = [0.0; 3];
+            obj.spin_vel = 0.0;
+            obj.active_physics = false;
+        }
+
+        let local_pos = world_pos_to_frame_local(&mut session.arena, obj.frame, obj.pos);
+        let _ = session.arena.set_frame_position(obj.frame, local_pos);
+        let half = obj.spin_rad * 0.5;
+        let (s, c) = half.sin_cos();
+        let spin_q = SQuat {
+            wxyz: [flush_pc24(c), 0.0, flush_pc24(s), 0.0],
+        };
+        let _ = session
+            .arena
+            .graph
+            .assign_rotation(obj.frame, obj.orig_rot.compose(spin_q));
+        let _ = session.arena.update_frame(obj.frame);
+        updated += 1;
+    }
+
+    Ok(updated)
+}
+
+/// Apply a gunshot, melee, or explosion impact at `pos` (`radius` m, impulse `power`)
+/// to shatter nearby `C_bottle` (type 10) actors and launch nearby `C_dyn_object`
+/// (type 9) props with gravity and bounce damping.
+///
+/// Returns `(bottles_shattered, dyn_objects_launched)`.
+pub fn apply_ambient_impact(
+    session: &mut MissionLoadSession,
+    state: &mut CityTickState,
+    pos: [f32; 3],
+    radius: f32,
+    power: f32,
+) -> (usize, usize) {
+    if !is_finite_vec3(pos)
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !power.is_finite()
+        || power <= 0.0
+    {
+        return (0, 0);
+    }
+    discover_ambient_actors(session, state);
+
+    let r_sq = radius * radius;
+    let mut bottles_shattered = 0usize;
+    let mut dyn_launched = 0usize;
+
+    for bottle in &mut state.ambient_bottles {
+        if bottle.shattered || session.arena.frame(bottle.frame).is_err() {
+            continue;
+        }
+        let bpos = session
+            .arena
+            .frame_world_position(bottle.frame)
+            .unwrap_or(bottle.orig_pos);
+        if dist_sq_3d(pos, bpos) <= r_sq {
+            save_frame_state_once(&session.arena, &mut state.saved_frames, bottle.frame);
+            let _ = session.arena.set_frame_on(bottle.frame, 0);
+            let _ = session.arena.update_frame(bottle.frame);
+            bottle.shattered = true;
+            bottles_shattered += 1;
+        }
+    }
+
+    for obj in &mut state.ambient_dyn_objects {
+        if session.arena.frame(obj.frame).is_err() {
+            continue;
+        }
+        let d_sq = dist_sq_3d(pos, obj.pos);
+        if d_sq <= r_sq {
+            save_frame_state_once(&session.arena, &mut state.saved_frames, obj.frame);
+            let dist = d_sq.sqrt();
+            let falloff = (1.0 - dist / radius).clamp(0.25, 1.0);
+            let dx = obj.pos[0] - pos[0];
+            let dz = obj.pos[2] - pos[2];
+            let horiz = (dx * dx + dz * dz).sqrt();
+            let (dir_x, dir_z) = if horiz > 1e-4 {
+                (dx / horiz, dz / horiz)
+            } else {
+                (1.0, 0.0)
+            };
+            let impulse = power * falloff;
+            obj.vel[0] = flush_pc24(obj.vel[0] + dir_x * impulse);
+            obj.vel[1] = flush_pc24((obj.vel[1] + impulse * 0.55).clamp(2.2, 9.5));
+            obj.vel[2] = flush_pc24(obj.vel[2] + dir_z * impulse);
+            obj.spin_vel = flush_pc24((impulse * 1.4).clamp(2.0, 12.0));
+            obj.active_physics = true;
+            dyn_launched += 1;
+        }
+    }
+
+    (bottles_shattered, dyn_launched)
 }
 
 // ---------------------------------------------------------------------------
@@ -6147,6 +6766,125 @@ mod tests {
         assert_eq!(city_state, CityTickState::default());
         assert!(!session.arena.graph.frame_is_on(chase_frame).unwrap());
         assert!(!session.arena.graph.frame_is_on(other_frame).unwrap());
+
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn permissive_ambient_actors_seagull_airplane_bottle_dyn_object_zero_leaks() {
+        let fixture = TestFixture::new("permissive-ambient");
+        let (mut session, scene, _cam) = open_city_test_session(&fixture);
+
+        let spawn_permissive_base = |session: &mut MissionLoadSession,
+                                     actor_type: u32,
+                                     name: &[u8],
+                                     pos: [f32; 3]|
+         -> (ActorReferenceId, FrameKey) {
+            let (actor, frame) =
+                spawn_dummy_actor(session, scene, 1, Some(name), pos, [0.0, 0.0, 1.0]);
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .base_state_mut_for_test(actor)
+                .word_10 = actor_type;
+            (actor, frame)
+        };
+
+        let (_gull_actor, gull_frame) = spawn_permissive_base(
+            &mut session,
+            ACTOR_TYPE_SEAGULL,
+            b"racek01",
+            [30.0, 18.0, 40.0],
+        );
+        let (_plane_actor, plane_frame) = spawn_permissive_base(
+            &mut session,
+            ACTOR_TYPE_AIRPLANE,
+            b"letadlo01",
+            [100.0, 80.0, 100.0],
+        );
+        let prop_frame = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(prop_frame, Some(b"letadlo01.vrtule"))
+            .unwrap();
+        session
+            .arena
+            .link_frame(prop_frame, Some(plane_frame), 0)
+            .unwrap();
+        session.arena.scene_add_frame(scene, prop_frame).unwrap();
+        session.arena.release(prop_frame).unwrap();
+
+        let (_bottle_actor, bottle_frame) =
+            spawn_permissive_base(&mut session, ACTOR_TYPE_BOTTLE, b"lahev01", [5.0, 0.0, 5.0]);
+        let (_crate_actor, crate_frame) = spawn_permissive_base(
+            &mut session,
+            ACTOR_TYPE_DYN_OBJECT,
+            b"bedna01",
+            [6.0, 0.0, 5.0],
+        );
+
+        let orig_gull_pos = session.arena.frame_world_position(gull_frame).unwrap();
+        let orig_plane_pos = session.arena.frame_world_position(plane_frame).unwrap();
+        let orig_prop_rot = session.arena.graph.frame_rotation(prop_frame).unwrap();
+        let orig_crate_pos = session.arena.frame_world_position(crate_frame).unwrap();
+
+        let mut city_state = CityTickState::default();
+        let rep1 = tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        assert_eq!(city_state.ambient_seagulls.len(), 1);
+        assert_eq!(city_state.ambient_airplanes.len(), 1);
+        assert_eq!(city_state.ambient_airplanes[0].prop_frame, Some(prop_frame));
+        assert_eq!(city_state.ambient_bottles.len(), 1);
+        assert_eq!(city_state.ambient_dyn_objects.len(), 1);
+        assert!(rep1.ambient_actors_updated >= 2);
+
+        // Seagull & airplane fly along circular paths, propeller spins.
+        for _ in 0..5 {
+            tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        }
+        let gull_moved_pos = session.arena.frame_world_position(gull_frame).unwrap();
+        let plane_moved_pos = session.arena.frame_world_position(plane_frame).unwrap();
+        let prop_moved_rot = session.arena.graph.frame_rotation(prop_frame).unwrap();
+        assert!(dist_sq_3d(orig_gull_pos, gull_moved_pos) > 0.5);
+        assert!(dist_sq_3d(orig_plane_pos, plane_moved_pos) > 1.0);
+        assert_ne!(prop_moved_rot, orig_prop_rot);
+
+        // Apply impact near bottle & crate: bottle shatters (set_frame_on 0), crate launches!
+        let (shattered, launched) =
+            apply_ambient_impact(&mut session, &mut city_state, [5.2, 0.0, 5.0], 2.5, 6.0);
+        assert_eq!(shattered, 1);
+        assert_eq!(launched, 1);
+        assert!(!session.arena.graph.frame_is_on(bottle_frame).unwrap());
+        assert!(city_state.ambient_dyn_objects[0].active_physics);
+
+        // Tick physics: crate launches up & away, then bounces and settles back onto ground.
+        tick_city_actors(&mut session, &mut city_state, 50).unwrap();
+        let crate_air_pos = session.arena.frame_world_position(crate_frame).unwrap();
+        assert!(
+            crate_air_pos[1] > 0.05,
+            "crate should pop upward: {crate_air_pos:?}"
+        );
+        assert!(dist_sq_xz(orig_crate_pos, crate_air_pos) > 0.01);
+
+        // Teardown restores all transforms, propeller rotation, and bottle visibility with zero leaks.
+        release_city_tick_state(&mut session, &mut city_state);
+        assert_eq!(city_state, CityTickState::default());
+        assert!(session.arena.graph.frame_is_on(bottle_frame).unwrap());
+        let restored_gull = session.arena.frame_world_position(gull_frame).unwrap();
+        let restored_crate = session.arena.frame_world_position(crate_frame).unwrap();
+        assert!(dist_sq_3d(orig_gull_pos, restored_gull) < 1e-4);
+        assert!(dist_sq_3d(orig_crate_pos, restored_crate) < 1e-4);
+        assert_eq!(
+            session.arena.graph.frame_rotation(prop_frame).unwrap(),
+            orig_prop_rot
+        );
 
         session.discard_terminal().unwrap();
         assert_eq!(

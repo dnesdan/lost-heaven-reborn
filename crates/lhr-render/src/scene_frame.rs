@@ -63,9 +63,15 @@ impl Renderer {
                                 height,
                                 number != 0,
                                 false,
+                                None,
                             )),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
+                let lights = if number == 0 {
+                    &self.zero_dynamic_lights_buffer
+                } else {
+                    &self.dynamic_lights_buffer
+                };
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Canonical Scene pass camera"),
                     layout: &self.camera_layout,
@@ -77,6 +83,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 1,
                             resource: environment.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: lights.as_entire_binding(),
                         },
                     ],
                 })
@@ -124,59 +134,64 @@ impl Renderer {
             );
             pass.set_scissor_rect(left, top, right - left, bottom - top);
             pass.set_bind_group(0, &cameras[number], &[]);
-            // Engine face-group selection supplies source order. Preserve that
-            // membership, then apply the existing material queue policy.
-            let mut ordered = layer.draws.clone();
-            let all = self.draw_order(self.draws.len(), layer.view_projection);
-            let rank: HashMap<_, _> = all.into_iter().enumerate().map(|(r, i)| (i, r)).collect();
-            if number == 0 {
-                let distance = |index: usize| match self.draws[index].policy {
-                    RenderMaterial::Original(m) => Vec3::from_array(m.sort_center).length_squared(),
-                    RenderMaterial::Legacy => 0.,
-                    RenderMaterial::OriginalNull { sort_center, .. } => {
-                        Vec3::from_array(sort_center).length_squared()
-                    }
-                };
-                ordered.sort_by(|&a, &b| {
-                    distance(b)
-                        .total_cmp(&distance(a))
-                        .then_with(|| rank[&a].cmp(&rank[&b]))
-                });
-            } else {
-                ordered.sort_by_key(|i| rank[i]);
-            }
-            for index in ordered {
-                let draw = &self.draws[index];
-                match draw.policy {
-                    RenderMaterial::Legacy => pass.set_pipeline(if number == 0 {
-                        &self.backdrop_pipeline
-                    } else {
-                        &self.pipeline
-                    }),
-                    RenderMaterial::OriginalNull { visual_z_bias, .. } => {
-                        let key = PipelineKey {
-                            alpha: AlphaMode::Opaque,
-                            two_sided: current_cull.is_none(),
-                            front_face: current_cull.unwrap_or(FrontFace::CounterClockwise),
-                            visual_z_bias,
-                        };
-                        pass.set_pipeline(&self.original_pipelines[&(key, number != 0)]);
-                        pass.set_bind_group(2, &draw.parameters, &[]);
-                        pass.set_bind_group(3, &draw.lighting_material.group, &[]);
-                        pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
-                    }
-                    RenderMaterial::Original(m) => {
-                        current_cull = (!m.two_sided).then_some(m.front_face);
-                        pass.set_pipeline(&self.original_pipelines[&(m.into(), number != 0)]);
-                        pass.set_bind_group(2, &draw.parameters, &[]);
-                        pass.set_bind_group(3, &draw.lighting_material.group, &[]);
-                        pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
-                    }
+            if !layer.draws.is_empty() {
+                // Engine face-group selection supplies source order. Preserve that
+                // membership, then apply the existing material queue policy.
+                let mut ordered = layer.draws.clone();
+                if number == 0 {
+                    let distance = |index: usize| match self.draws[index].policy {
+                        RenderMaterial::Original(m) => {
+                            Vec3::from_array(m.sort_center).length_squared()
+                        }
+                        RenderMaterial::Legacy => 0.,
+                        RenderMaterial::OriginalNull { sort_center, .. } => {
+                            Vec3::from_array(sort_center).length_squared()
+                        }
+                    };
+                    ordered.sort_by(|&a, &b| {
+                        distance(b)
+                            .total_cmp(&distance(a))
+                            .then_with(|| self.compare_draw_order(a, b, layer.view_projection))
+                    });
+                } else {
+                    ordered.sort_by(|&a, &b| self.compare_draw_order(a, b, layer.view_projection));
                 }
-                pass.set_bind_group(1, &draw.material.group, &[]);
-                pass.set_vertex_buffer(0, draw.vertex.slice(..));
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.count, 0, 0..1);
+                for index in ordered {
+                    let draw = &self.draws[index];
+                    match draw.policy {
+                        RenderMaterial::Legacy => pass.set_pipeline(if number == 0 {
+                            &self.backdrop_pipeline
+                        } else {
+                            &self.pipeline
+                        }),
+                        RenderMaterial::OriginalNull { visual_z_bias, .. } => {
+                            let key = PipelineKey {
+                                alpha: AlphaMode::Opaque,
+                                two_sided: current_cull.is_none(),
+                                front_face: current_cull.unwrap_or(FrontFace::CounterClockwise),
+                                visual_z_bias,
+                            };
+                            pass.set_pipeline(&self.original_pipelines[&(key, number != 0)]);
+                            pass.set_bind_group(2, &draw.parameters, &[]);
+                            pass.set_bind_group(3, &draw.lighting_material.group, &[]);
+                            pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                        }
+                        RenderMaterial::Original(m) => {
+                            current_cull = (!m.two_sided).then_some(m.front_face);
+                            pass.set_pipeline(&self.original_pipelines[&(m.into(), number != 0)]);
+                            pass.set_bind_group(2, &draw.parameters, &[]);
+                            pass.set_bind_group(3, &draw.lighting_material.group, &[]);
+                            pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
+                        }
+                    }
+                    pass.set_bind_group(1, &draw.material.group, &[]);
+                    pass.set_vertex_buffer(0, draw.vertex.slice(..));
+                    pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..draw.count, 0, 0..1);
+                }
+            }
+            if number == 1 {
+                self.world_fx.draw(&mut pass, &cameras[1]);
             }
         }
         self.render_lab_precipitation(&mut encoder, view, &cameras[1], frame.viewport);

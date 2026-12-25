@@ -459,6 +459,7 @@ fn archive_open<B: OpenEffects>(
                 prefix[0] = kind[0];
                 let r = effect!(s, Read, s.effects.read_file(file, &mut prefix[1..]));
                 if !r.success || r.bytes_read != 44 {
+                    effect!(s, FreeWav, s.effects.free_wav(wav));
                     return Ok(FAILURE);
                 }
                 if encrypted {
@@ -773,5 +774,21 @@ mod tests {
         assert!(!state.owners[0].registered);
         assert!(disk.lock().unwrap().calls.is_empty());
         assert_eq!(disk.lock().unwrap().files.len(), 1);
+    }
+    #[test]
+    fn truncated_wav_header_read_frees_wav_allocation() {
+        let mut truncated = wav_archive_fixture(false);
+        // Truncate right after the 1-byte block kind so the 44-byte WAV header read is short.
+        truncated.truncate(86 + 10);
+        let disk = Arc::new(Mutex::new(Disk::default()));
+        disk.lock()
+            .unwrap()
+            .names
+            .insert(b"pack".to_vec(), truncated);
+        let handles = Handles::new(Backend(disk.clone()));
+        let owner = handles.dta_create(b"pack").unwrap().unwrap();
+        assert!(handles.unlock_pack(owner, 0).unwrap());
+        assert_eq!(handles.dta_open(b"a", true).unwrap(), FAILURE);
+        assert_eq!(disk.lock().unwrap().calls, ["wav 2"]);
     }
 }

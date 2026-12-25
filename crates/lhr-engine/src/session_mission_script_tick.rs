@@ -39,7 +39,9 @@ use crate::game_housekeeping::GameInlineState;
 use crate::mission_content_loading::{MissionProgramDiagnostic, MissionProgramWorldContext};
 use crate::model_loading::ModelArena;
 use crate::native_precision::{self, Pc24PrecisionState};
-use crate::original_program::{CProgram, RuntimeBackend, RuntimeEffect, RuntimeStage, RuntimeView};
+use crate::original_program::{
+    CProgram, RuntimeBackend, RuntimeEffect, RuntimeStage, RuntimeView, ScriptLookTarget,
+};
 use crate::program_parameters::ScalarParameter;
 use crate::script_lookup::LookupError;
 use crate::script_scheduler::{ActorReferenceId, DispatchBudget, FrameReferenceId};
@@ -55,6 +57,17 @@ pub const PER_TICK_SCRIPT_DISPATCH_BUDGET: usize = 65_536;
 /// Per-actor VM instruction cap in a single gameplay frame so one runaway
 /// script cannot starve healthy sibling scripts.
 pub const PER_ACTOR_SCRIPT_DISPATCH_BUDGET: usize = 4_096;
+
+/// Maximum retained entries in persistent script telemetry/event collector
+/// vectors so long gameplay sessions never grow unboundedly.
+const MAX_SCRIPT_LOG_CAP: usize = 128;
+
+fn push_capped<T>(vec: &mut Vec<T>, item: T) {
+    if vec.len() >= MAX_SCRIPT_LOG_CAP {
+        vec.remove(0);
+    }
+    vec.push(item);
+}
 
 /// One actor's embedded script that reached an unimplemented VM opcode or
 /// execution frontier during live gameplay and was isolated so healthy sibling
@@ -95,6 +108,15 @@ pub struct DetectorWaitForUseEntry {
     pub in_sector: bool,
 }
 
+/// One sound volume fade recorded from `SOUNDFADE` (`36`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundFadeRecord {
+    pub frame: Option<FrameReferenceId>,
+    pub duration_ms: i32,
+    pub from_vol_bits: u32,
+    pub to_vol_bits: u32,
+}
+
 /// Persistent host tracking for live in-gameplay mission script execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MissionScriptTickState {
@@ -118,6 +140,50 @@ pub struct MissionScriptTickState {
     pub pending_detector_uses: Vec<ActorReferenceId>,
     /// Recorded `HUMAN_SET8SLOT` big-weapon overrides `(actor_identity, enabled)`.
     pub human_8slot_overrides: Vec<(u32, bool)>,
+    /// Latest `SETCITYTRAFFICVISIBLE` (`213`) latch.
+    pub city_traffic_visible: bool,
+    /// Recorded `SOUNDFADE` (`36`) requests.
+    pub sound_fades: Vec<SoundFadeRecord>,
+    /// Whether `ENDOFMISSION` (`37`) fired during live gameplay.
+    pub mission_ended: bool,
+    /// `(status, text_id)` recorded by `ENDOFMISSION` (`37`).
+    pub mission_end_status: Option<(i32, i32)>,
+    /// Pending mission transition requested by `CHANGE_MISSION` (`52`).
+    pub pending_next_mission: Option<String>,
+    /// Optional entry frame name requested by `CHANGE_MISSION` (`52`).
+    pub pending_next_mission_entry: Option<String>,
+    /// Difference file paths staged by `LOADDIFFERENCES` (`68`).
+    pub requested_diff_paths: Vec<String>,
+    /// Staged speech lines `(actor, speech_id)` emitted by `HUMAN_TALK` (`132`).
+    pub staged_speech_ids: Vec<(Option<ActorReferenceId>, u32)>,
+    /// Latest HUD compass target frame set by `SETCOMPASS` (`30`).
+    pub compass_target: Option<FrameReferenceId>,
+    /// Debug strings emitted by `DEBUG_TEXT` (`56`) and `[DEBUG_ME]` (`236`).
+    pub debug_messages: Vec<String>,
+    /// Console text IDs emitted by `CONSOLE_ADDTEXT` (`217`).
+    pub console_text_ids: Vec<u32>,
+    /// Model frames stopped via `MODEL_STOPANIM` (`125`).
+    pub stopped_model_anims: Vec<FrameReferenceId>,
+    /// Staged entity move targets `(actor, node_id, run)` from `ENEMY_MOVE` (`0x1000`).
+    pub entity_moves: Vec<(ActorReferenceId, i32, bool)>,
+    /// Staged entity animations `(actor, anim_name, simple)` from `ENEMY_PLAYANIM` (`0x1001`).
+    pub entity_anims: Vec<(ActorReferenceId, String, bool)>,
+    /// Staged entity AI lock states `(actor, state, substate, lock_mode)` from `ENEMY_LOCKSTATE` (`0x1026`).
+    pub entity_lock_states: Vec<(ActorReferenceId, u32, u32, u8)>,
+    /// Monotonic counter for `ENEMY_GROUP_NEW` (`0x102a`) AI group IDs.
+    pub next_ai_group_id: u32,
+    /// Allocated AI groups and memberships `(group_id, member_actor)` from `ENEMY_GROUP_NEW` (`0x102a`) and `ENEMY_GROUP_ADD` (`0x102b`).
+    pub ai_groups: Vec<(u32, ActorReferenceId)>,
+    /// Recorded look targets `(actor, target)` from `ENEMY_LOOKTO` (`0x1003`) and `HUMAN_LOOKTOACTOR` (`82`).
+    pub entity_look_targets: Vec<(ActorReferenceId, Option<ScriptLookTarget>)>,
+    /// Staged entity car-approach/seat intents `(actor, car, seat, run)` from `ENEMY_MOVE_TO_CAR` (`0x100b`).
+    pub entity_car_moves: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32, bool)>,
+    /// Latched mortality flags `(actor, can_die)` from `HUMAN_CANDIE` (`352`).
+    pub human_can_die: Vec<(Option<ActorReferenceId>, bool)>,
+    /// Recorded particle emission requests `(particle_id, target_frame, count)` from `EMITPARTICLE` (`113`).
+    pub emitted_particles: Vec<(i32, Option<FrameReferenceId>, i32)>,
+    /// Recorded forced car seatings `(human, car, seat)` from `HUMAN_FORCE_SETTOCAR` (`106`).
+    pub forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
 }
 
 impl MissionScriptTickState {
@@ -214,6 +280,105 @@ impl crate::game_housekeeping::HudBonusBackend for IndicatorsBonusSink<'_> {
     }
 }
 
+/// Scratch bundle borrowing live script effect outputs from
+/// [`MissionScriptTickState`] during one actor-script pass.
+#[derive(Default)]
+struct ScriptEffectCollectors {
+    waiting_for_use: Vec<DetectorWaitForUseEntry>,
+    pending_detector_uses: Vec<ActorReferenceId>,
+    human_8slot_overrides: Vec<(u32, bool)>,
+    pending_human_8slot_overrides: Vec<(u32, bool)>,
+    pending_frame_positions: Vec<(FrameReferenceId, [f32; 3])>,
+    city_traffic_visible: bool,
+    sound_fades: Vec<SoundFadeRecord>,
+    mission_ended: bool,
+    mission_end_status: Option<(i32, i32)>,
+    pending_next_mission: Option<String>,
+    pending_next_mission_entry: Option<String>,
+    requested_diff_paths: Vec<String>,
+    staged_speech_ids: Vec<(Option<ActorReferenceId>, u32)>,
+    compass_target: Option<FrameReferenceId>,
+    debug_messages: Vec<String>,
+    console_text_ids: Vec<u32>,
+    stopped_model_anims: Vec<FrameReferenceId>,
+    entity_moves: Vec<(ActorReferenceId, i32, bool)>,
+    entity_anims: Vec<(ActorReferenceId, String, bool)>,
+    entity_lock_states: Vec<(ActorReferenceId, u32, u32, u8)>,
+    pending_entity_locks: Vec<(ActorReferenceId, u32, u32, bool)>,
+    next_ai_group_id: u32,
+    ai_groups: Vec<(u32, ActorReferenceId)>,
+    entity_look_targets: Vec<(ActorReferenceId, Option<ScriptLookTarget>)>,
+    pending_look_orientations: Vec<(ActorReferenceId, ScriptLookTarget)>,
+    entity_car_moves: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32, bool)>,
+    human_can_die: Vec<(Option<ActorReferenceId>, bool)>,
+    emitted_particles: Vec<(i32, Option<FrameReferenceId>, i32)>,
+    forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
+}
+
+impl ScriptEffectCollectors {
+    fn take_from(state: &mut MissionScriptTickState) -> Self {
+        Self {
+            waiting_for_use: std::mem::take(&mut state.waiting_for_use),
+            pending_detector_uses: std::mem::take(&mut state.pending_detector_uses),
+            human_8slot_overrides: std::mem::take(&mut state.human_8slot_overrides),
+            pending_human_8slot_overrides: Vec::new(),
+            pending_frame_positions: Vec::new(),
+            city_traffic_visible: state.city_traffic_visible,
+            sound_fades: std::mem::take(&mut state.sound_fades),
+            mission_ended: state.mission_ended,
+            mission_end_status: state.mission_end_status,
+            pending_next_mission: state.pending_next_mission.take(),
+            pending_next_mission_entry: state.pending_next_mission_entry.take(),
+            requested_diff_paths: std::mem::take(&mut state.requested_diff_paths),
+            staged_speech_ids: std::mem::take(&mut state.staged_speech_ids),
+            compass_target: state.compass_target,
+            debug_messages: std::mem::take(&mut state.debug_messages),
+            console_text_ids: std::mem::take(&mut state.console_text_ids),
+            stopped_model_anims: std::mem::take(&mut state.stopped_model_anims),
+            entity_moves: std::mem::take(&mut state.entity_moves),
+            entity_anims: std::mem::take(&mut state.entity_anims),
+            entity_lock_states: std::mem::take(&mut state.entity_lock_states),
+            pending_entity_locks: Vec::new(),
+            next_ai_group_id: state.next_ai_group_id,
+            ai_groups: std::mem::take(&mut state.ai_groups),
+            entity_look_targets: std::mem::take(&mut state.entity_look_targets),
+            pending_look_orientations: Vec::new(),
+            entity_car_moves: std::mem::take(&mut state.entity_car_moves),
+            human_can_die: std::mem::take(&mut state.human_can_die),
+            emitted_particles: std::mem::take(&mut state.emitted_particles),
+            forced_car_seats: std::mem::take(&mut state.forced_car_seats),
+        }
+    }
+
+    fn restore_into(self, state: &mut MissionScriptTickState) {
+        state.waiting_for_use = self.waiting_for_use;
+        state.pending_detector_uses = self.pending_detector_uses;
+        state.human_8slot_overrides = self.human_8slot_overrides;
+        state.city_traffic_visible = self.city_traffic_visible;
+        state.sound_fades = self.sound_fades;
+        state.mission_ended = self.mission_ended;
+        state.mission_end_status = self.mission_end_status;
+        state.pending_next_mission = self.pending_next_mission;
+        state.pending_next_mission_entry = self.pending_next_mission_entry;
+        state.requested_diff_paths = self.requested_diff_paths;
+        state.staged_speech_ids = self.staged_speech_ids;
+        state.compass_target = self.compass_target;
+        state.debug_messages = self.debug_messages;
+        state.console_text_ids = self.console_text_ids;
+        state.stopped_model_anims = self.stopped_model_anims;
+        state.entity_moves = self.entity_moves;
+        state.entity_anims = self.entity_anims;
+        state.entity_lock_states = self.entity_lock_states;
+        state.next_ai_group_id = self.next_ai_group_id;
+        state.ai_groups = self.ai_groups;
+        state.entity_look_targets = self.entity_look_targets;
+        state.entity_car_moves = self.entity_car_moves;
+        state.human_can_die = self.human_can_die;
+        state.emitted_particles = self.emitted_particles;
+        state.forced_car_seats = self.forced_car_seats;
+    }
+}
+
 /// Live [`RuntimeBackend`] over `MissionLoadSession`'s actual owners, matching
 /// [`super::SessionProgramEffects`] exhaustively so every gameplay effect
 /// reaches its authoritative session owner.
@@ -222,11 +387,8 @@ struct LiveScriptProgramEffects<'a> {
     lights: crate::mission_effects::SessionLightGraph,
     police: &'a mut crate::police_state::PoliceGameInitState,
     indicators: Option<&'a mut crate::indicators::IndicatorsState>,
-    mission_number: i32,
-    waiting_for_use: &'a mut Vec<DetectorWaitForUseEntry>,
-    pending_detector_uses: &'a mut Vec<ActorReferenceId>,
-    human_8slot_overrides: &'a mut Vec<(u32, bool)>,
-    pending_frame_positions: &'a mut Vec<(FrameReferenceId, [f32; 3])>,
+    mission_counters: &'a mut crate::mission_actor_lists::MissionCounterState,
+    collectors: &'a mut ScriptEffectCollectors,
 }
 
 impl LiveScriptProgramEffects<'_> {
@@ -265,8 +427,8 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                 self.game.light_cache = Some(collected);
                 self.game.set_light_cache_time(-1);
             }
-            SetCityTrafficVisible(_) => {
-                return Err("session city-traffic visibility owner unavailable".into());
+            SetCityTrafficVisible(visible) => {
+                self.collectors.city_traffic_visible = visible;
             }
             TimerOn(hour, minute, second, interval) => {
                 self.game.timer_on(hour, minute, second, interval);
@@ -542,41 +704,64 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                 in_sector,
             } => {
                 if let Some(pos) = self
+                    .collectors
                     .pending_detector_uses
                     .iter()
                     .position(|&pending| pending == actor)
                 {
-                    self.pending_detector_uses.swap_remove(pos);
-                    self.waiting_for_use.retain(|entry| entry.actor != actor);
+                    self.collectors.pending_detector_uses.swap_remove(pos);
+                    self.collectors
+                        .waiting_for_use
+                        .retain(|entry| entry.actor != actor);
                     let next_pc = fields.program_counter().wrapping_add(1);
                     fields.set_program_counter(next_pc);
                 } else {
-                    self.waiting_for_use.retain(|entry| entry.actor != actor);
-                    self.waiting_for_use.push(DetectorWaitForUseEntry {
-                        actor,
-                        action,
-                        in_sector,
-                    });
+                    self.collectors
+                        .waiting_for_use
+                        .retain(|entry| entry.actor != actor);
+                    self.collectors
+                        .waiting_for_use
+                        .push(DetectorWaitForUseEntry {
+                            actor,
+                            action,
+                            in_sector,
+                        });
                 }
             }
             HumanSet8Slot { human, enabled } => {
                 if let Some(existing) = self
+                    .collectors
                     .human_8slot_overrides
                     .iter_mut()
                     .find(|(id, _)| *id == human)
                 {
                     existing.1 = enabled;
                 } else {
-                    self.human_8slot_overrides.push((human, enabled));
+                    push_capped(&mut self.collectors.human_8slot_overrides, (human, enabled));
+                }
+                if let Some(existing) = self
+                    .collectors
+                    .pending_human_8slot_overrides
+                    .iter_mut()
+                    .find(|(id, _)| *id == human)
+                {
+                    existing.1 = enabled;
+                } else {
+                    self.collectors
+                        .pending_human_8slot_overrides
+                        .push((human, enabled));
                 }
             }
             HumanHolster(_) | ModelPlayAnim { .. } | RacingMission6Init { .. } => {}
             GetMissionNumber(register) => {
                 if let Some(bank) = fields.floats.as_mut() {
                     if let Some(slot) = bank.get_mut(register) {
-                        *slot = self.mission_number as f32;
+                        *slot = self.mission_counters.get_mission_number() as f32;
                     }
                 }
+            }
+            SetMissionNumber(number) => {
+                self.mission_counters.set_mission_number(number);
             }
             FrameSetPos { frame, pos_bits } => {
                 let sanitize = |bits: u32| -> f32 {
@@ -587,7 +772,7 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                         v
                     }
                 };
-                self.pending_frame_positions.push((
+                self.collectors.pending_frame_positions.push((
                     frame,
                     [
                         sanitize(pos_bits[0]),
@@ -595,6 +780,256 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                         sanitize(pos_bits[2]),
                     ],
                 ));
+            }
+            SoundFade {
+                frame,
+                duration_ms,
+                from_bits,
+                to_bits,
+            } => {
+                push_capped(
+                    &mut self.collectors.sound_fades,
+                    SoundFadeRecord {
+                        frame,
+                        duration_ms,
+                        from_vol_bits: from_bits,
+                        to_vol_bits: to_bits,
+                    },
+                );
+            }
+            EndOfMission {
+                status, text_id, ..
+            } => {
+                self.collectors.mission_ended = true;
+                self.collectors.mission_end_status = Some((status, text_id));
+                if status != 0 {
+                    self.game.set_mission_end(1);
+                    self.game.set_mission_passed(true);
+                } else {
+                    self.game.set_mission_end(2);
+                }
+            }
+            ChangeMission {
+                names,
+                mission_len,
+                entry_len,
+                ..
+            } => {
+                let m_len = (mission_len as usize).min(names.len());
+                self.collectors.pending_next_mission =
+                    Some(String::from_utf8_lossy(&names[..m_len]).into_owned());
+                let e_end = (m_len + entry_len as usize).min(names.len());
+                self.collectors.pending_next_mission_entry = if e_end > m_len {
+                    Some(String::from_utf8_lossy(&names[m_len..e_end]).into_owned())
+                } else {
+                    None
+                };
+                self.game.set_mission_passed(true);
+                self.mission_counters.keep_mission_number();
+            }
+            LoadDifferences { path, path_len } => {
+                let len = (path_len as usize).min(path.len());
+                let diff = String::from_utf8_lossy(&path[..len]).into_owned();
+                if !self.collectors.requested_diff_paths.contains(&diff) {
+                    push_capped(&mut self.collectors.requested_diff_paths, diff);
+                }
+            }
+            HumanTalk {
+                actor, speech_id, ..
+            } => {
+                push_capped(&mut self.collectors.staged_speech_ids, (actor, speech_id));
+            }
+            SetCompass(target) => {
+                self.collectors.compass_target = target;
+                if let Some(hud) = self.indicators.as_deref_mut() {
+                    if target.is_some() {
+                        hud.set_compass_destination(true);
+                        hud.add_flags(crate::indicators::INDF_COMPASS);
+                    } else {
+                        hud.set_compass_destination(false);
+                        hud.remove_flags(crate::indicators::INDF_COMPASS);
+                    }
+                }
+            }
+            DebugText { text, len, .. } => {
+                let n = (len as usize).min(text.len());
+                push_capped(
+                    &mut self.collectors.debug_messages,
+                    String::from_utf8_lossy(&text[..n]).into_owned(),
+                );
+            }
+            ConsoleAddText(id) => {
+                push_capped(&mut self.collectors.console_text_ids, id);
+            }
+            ModelStopAnim(frame) => {
+                push_capped(&mut self.collectors.stopped_model_anims, frame);
+            }
+            EntityMove {
+                actor,
+                node_id,
+                run,
+            } => {
+                if let Some(existing) = self
+                    .collectors
+                    .entity_moves
+                    .iter_mut()
+                    .find(|(a, _, _)| *a == actor)
+                {
+                    existing.1 = node_id;
+                    existing.2 = run;
+                } else {
+                    push_capped(&mut self.collectors.entity_moves, (actor, node_id, run));
+                }
+            }
+            EntityPlayAnim {
+                actor,
+                name,
+                name_len,
+                simple,
+            } => {
+                let n = (name_len as usize).min(name.len());
+                let anim = String::from_utf8_lossy(&name[..n]).into_owned();
+                push_capped(&mut self.collectors.entity_anims, (actor, anim, simple));
+            }
+            EntityLockState {
+                actor,
+                state,
+                substate,
+                lock_mode,
+                ..
+            } => {
+                push_capped(
+                    &mut self.collectors.entity_lock_states,
+                    (actor, state, substate, lock_mode),
+                );
+                self.collectors
+                    .pending_entity_locks
+                    .push((actor, state, substate, lock_mode == 2));
+            }
+            EntityGroupNew {
+                actor,
+                float_register,
+            } => {
+                self.collectors.next_ai_group_id =
+                    self.collectors.next_ai_group_id.saturating_add(1).max(1);
+                let group_id = self.collectors.next_ai_group_id;
+                push_capped(&mut self.collectors.ai_groups, (group_id, actor));
+                if let Some(bank) = fields.floats.as_mut() {
+                    if let Some(slot) = bank.get_mut(float_register) {
+                        *slot = group_id as f32;
+                    }
+                }
+            }
+            EntityLookTo { actor, target } => {
+                if let Some(existing) = self
+                    .collectors
+                    .entity_look_targets
+                    .iter_mut()
+                    .find(|(a, _)| *a == actor)
+                {
+                    existing.1 = target;
+                } else {
+                    push_capped(&mut self.collectors.entity_look_targets, (actor, target));
+                }
+                if let Some(look_target) = target {
+                    self.collectors
+                        .pending_look_orientations
+                        .push((actor, look_target));
+                }
+            }
+            EntityGroupAdd {
+                group_id, member, ..
+            } => {
+                if let Some(member_actor) = member {
+                    if !self
+                        .collectors
+                        .ai_groups
+                        .contains(&(group_id, member_actor))
+                    {
+                        push_capped(&mut self.collectors.ai_groups, (group_id, member_actor));
+                    }
+                }
+            }
+            EntityMoveToCar {
+                actor,
+                car,
+                seat,
+                run,
+            } => {
+                if let Some(existing) = self
+                    .collectors
+                    .entity_car_moves
+                    .iter_mut()
+                    .find(|(a, _, _, _)| *a == actor)
+                {
+                    existing.1 = car;
+                    existing.2 = seat;
+                    existing.3 = run;
+                } else {
+                    push_capped(
+                        &mut self.collectors.entity_car_moves,
+                        (actor, car, seat, run),
+                    );
+                }
+            }
+            HumanCanDie { actor, can_die } => {
+                if let Some(existing) = self
+                    .collectors
+                    .human_can_die
+                    .iter_mut()
+                    .find(|(a, _)| *a == actor)
+                {
+                    existing.1 = can_die;
+                } else {
+                    push_capped(&mut self.collectors.human_can_die, (actor, can_die));
+                }
+            }
+            HumanLookToActor { actor, target } => {
+                let look_target = target.map(ScriptLookTarget::Actor);
+                if let Some(existing) = self
+                    .collectors
+                    .entity_look_targets
+                    .iter_mut()
+                    .find(|(a, _)| *a == actor)
+                {
+                    existing.1 = look_target;
+                } else {
+                    push_capped(
+                        &mut self.collectors.entity_look_targets,
+                        (actor, look_target),
+                    );
+                }
+                if let Some(t) = look_target {
+                    self.collectors.pending_look_orientations.push((actor, t));
+                }
+            }
+            EmitParticle {
+                particle_id,
+                target_frame,
+                count,
+            } => {
+                push_capped(
+                    &mut self.collectors.emitted_particles,
+                    (particle_id, target_frame, count),
+                );
+            }
+            HumanForceSetToCar { human, car, seat } => {
+                if let Some(human_actor) = human {
+                    if let Some(existing) = self
+                        .collectors
+                        .forced_car_seats
+                        .iter_mut()
+                        .find(|(h, _, _)| *h == human_actor)
+                    {
+                        existing.1 = car;
+                        existing.2 = seat;
+                    } else {
+                        push_capped(
+                            &mut self.collectors.forced_car_seats,
+                            (human_actor, car, seat),
+                        );
+                    }
+                }
             }
             // Exhaustive storage-only list matching `SessionProgramEffects`.
             AllocateWorkingSource(_)
@@ -855,11 +1290,7 @@ fn tick_actor_scripts_inner(
         }
     }
 
-    let mut waiting_for_use = std::mem::take(&mut state.waiting_for_use);
-    let mut pending_detector_uses = std::mem::take(&mut state.pending_detector_uses);
-    let mut human_8slot_overrides = std::mem::take(&mut state.human_8slot_overrides);
-    let mut pending_frame_positions = Vec::new();
-    let mission_number = session.mission_counters.get_mission_number();
+    let mut collectors = ScriptEffectCollectors::take_from(state);
 
     {
         let mut effects = LiveScriptProgramEffects {
@@ -867,11 +1298,8 @@ fn tick_actor_scripts_inner(
             lights,
             police: &mut session.police_init,
             indicators: session.indicators.as_mut(),
-            mission_number,
-            waiting_for_use: &mut waiting_for_use,
-            pending_detector_uses: &mut pending_detector_uses,
-            human_8slot_overrides: &mut human_8slot_overrides,
-            pending_frame_positions: &mut pending_frame_positions,
+            mission_counters: &mut session.mission_counters,
+            collectors: &mut collectors,
         };
         let mut context = MissionProgramWorldContext::new(
             &mut session.arena,
@@ -911,8 +1339,8 @@ fn tick_actor_scripts_inner(
         );
     }
 
-    // Apply any `HUMAN_SET8SLOT` big-weapon flags onto live humans.
-    for &(human_id, enabled) in &human_8slot_overrides {
+    // Apply any newly emitted `HUMAN_SET8SLOT` big-weapon flags onto live humans once.
+    for (human_id, enabled) in collectors.pending_human_8slot_overrides.drain(..) {
         let target = world
             .owned_actor_references()
             .find(|actor| actor.identity() == human_id);
@@ -923,8 +1351,13 @@ fn tick_actor_scripts_inner(
         }
     }
 
+    // Apply any `ENEMY_LOCKSTATE` AI state locks onto live entities.
+    for (actor, ai_state, substate, unlock) in collectors.pending_entity_locks.drain(..) {
+        let _ = world.set_entity_lock_state(actor, ai_state, substate, unlock);
+    }
+
     // Apply any `FRM_SETPOS` frame moves against the live arena.
-    for (frame_ref, pos) in pending_frame_positions {
+    for (frame_ref, pos) in collectors.pending_frame_positions.drain(..) {
         let key = crate::frame_transform::FrameKey(frame_ref.identity());
         if session.arena.lookup_reference(key) == frame_ref && session.arena.frame(key).is_ok() {
             let _ = session.arena.set_frame_position(key, pos);
@@ -932,9 +1365,56 @@ fn tick_actor_scripts_inner(
         }
     }
 
-    state.waiting_for_use = waiting_for_use;
-    state.pending_detector_uses = pending_detector_uses;
-    state.human_8slot_overrides = human_8slot_overrides;
+    // Apply any `ENEMY_LOOKTO` / `HUMAN_LOOKTOACTOR` frame orientations against
+    // the live arena when both world positions are finite and distinct.
+    for (actor, target) in collectors.pending_look_orientations.drain(..) {
+        let Some(actor_frame) = world.lookup_actor_frame(actor).ok().flatten() else {
+            continue;
+        };
+        let target_frame = match target {
+            ScriptLookTarget::Frame(frame) => Some(frame),
+            ScriptLookTarget::Actor(target_actor) => {
+                world.lookup_actor_frame(target_actor).ok().flatten()
+            }
+        };
+        let Some(target_frame) = target_frame else {
+            continue;
+        };
+        let actor_key = crate::frame_transform::FrameKey(actor_frame.identity());
+        let target_key = crate::frame_transform::FrameKey(target_frame.identity());
+        if session.arena.lookup_reference(actor_key) != actor_frame
+            || session.arena.lookup_reference(target_key) != target_frame
+            || session.arena.frame(actor_key).is_err()
+            || session.arena.frame(target_key).is_err()
+        {
+            continue;
+        }
+        let (Ok(actor_pos), Ok(target_pos)) = (
+            session.arena.frame_world_position(actor_key),
+            session.arena.frame_world_position(target_key),
+        ) else {
+            continue;
+        };
+        if !actor_pos.iter().all(|v| v.is_finite()) || !target_pos.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dx = target_pos[0] - actor_pos[0];
+        let dz = target_pos[2] - actor_pos[2];
+        let horiz_sq = dx * dx + dz * dz;
+        if dx.is_finite() && dz.is_finite() && horiz_sq.is_finite() && horiz_sq > 1e-8 {
+            let inv = 1.0 / horiz_sq.sqrt();
+            let dir = [dx * inv, 0.0, dz * inv];
+            if dir.iter().all(|v| v.is_finite()) {
+                let _ = session.arena.set_frame_direction(actor_key, dir, 0.0);
+                let _ = session.arena.update_frame(actor_key);
+                if let Ok(human) = world.human_mut(actor) {
+                    human.set_dir(dir);
+                }
+            }
+        }
+    }
+
+    collectors.restore_into(state);
 
     // Step 4: Synchronize `C_game::ChangeActState` if any script toggled an
     // actor's `ACTSTATE_*` word during this tick.
@@ -986,21 +1466,14 @@ fn bootstrap_actor_programs(
     let world = &mut loader.content.actors.world;
     let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
 
-    let mut scratch_waiting = Vec::new();
-    let mut scratch_pending = Vec::new();
-    let mut scratch_8slot = Vec::new();
-    let mut scratch_frame_pos = Vec::new();
-    let mission_number = session.mission_counters.get_mission_number();
+    let mut scratch_collectors = ScriptEffectCollectors::default();
     let mut effects = LiveScriptProgramEffects {
         game: &mut session.game_inline,
         lights,
         police: &mut session.police_init,
         indicators: session.indicators.as_mut(),
-        mission_number,
-        waiting_for_use: &mut scratch_waiting,
-        pending_detector_uses: &mut scratch_pending,
-        human_8slot_overrides: &mut scratch_8slot,
-        pending_frame_positions: &mut scratch_frame_pos,
+        mission_counters: &mut session.mission_counters,
+        collectors: &mut scratch_collectors,
     };
 
     for kind in [ActorProgramKind::Entity, ActorProgramKind::Detector] {
@@ -2372,6 +2845,660 @@ mod tests {
             assert_eq!(
                 session.owned_counts().unwrap(),
                 MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    fn dummy_frame_at(name: &[u8], pos: [f32; 3]) -> Vec<u8> {
+        let mut bytes = vec![6u8];
+        bytes.extend(0u16.to_le_bytes());
+        for value in [pos[0], pos[1], pos[2], 1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(0); // culling
+        bytes.push(u8::try_from(name.len()).unwrap());
+        bytes.extend(name);
+        bytes.push(0); // properties
+        bytes.extend([0u8; 24]);
+        bytes
+    }
+
+    #[test]
+    fn m39_end_to_end_new_base_and_entity_opcodes_mutate_live_world_with_zero_leaks() {
+        let fixture = ScriptTestFixture::new("m39-opcodes-e2e");
+        let mut body = Vec::new();
+
+        // Door actor (`kind = 6`): initially unlocked and usable (`flags = 0`).
+        let mut door_payload = vec![8u8, 0, 0, 0, 0, 1, 0];
+        door_payload.extend(1.57f32.to_le_bytes());
+        door_payload.extend([0u8, 0u8]); // open=0, locked=0
+        door_payload.extend(0.004f32.to_le_bytes());
+        door_payload.extend(0.004f32.to_le_bytes());
+        door_payload.extend([0u8; 48]);
+        door_payload.push(0);
+        body.extend(chunk(0xae20, &actor_record(b"door1", 6, &door_payload)));
+
+        // Entity actor (`guard1`) running all 5 newly wired entity opcodes:
+        // ENEMY_MOVE (0x1000), ENEMY_PLAYANIM (0x1001), ENEMY_LOCKSTATE (0x1026),
+        // ENEMY_GROUP_NEW (0x102a), ENEMY_PODVADIM_JAK (0x1034).
+        body.extend(entity_actor_chunks(
+            b"guard1",
+            b"guard1_prog",
+            b"commandblock 1\ndim_flt 2\nenemy_move 104, run\nenemy_playanim \"GestSklStativ.I3D\", 0, SIMPLE\nenemy_lockstate fight_guard, 10.0, NOW\nenemy_group_new 1\nenemy_podvadim_jak tretera\ncommandblock 0",
+        ));
+
+        // Detector running all newly wired M39 base opcodes end-to-end.
+        let det_script = concat!(
+            "commandblock 1\n",
+            "dim_act 2\n",
+            "dim_frm 2\n",
+            "dim_flt 5\n",
+            "findactor 0, \"door1\"\n",
+            "findactor 1, \"guard1\"\n",
+            "findframe 0, \"child_frm\"\n",
+            "findframe 1, \"place_target\"\n",
+            "setcitytrafficvisible 1\n",
+            "soundfade 0, 1200, 0.25, 0.85\n",
+            "door_lock 0, 1\n",
+            "door_enableus 0, 0\n",
+            "debug_text \"M39 checkpoint, ok\"\n",
+            "[debug_me]\n",
+            "console_addtext 980042\n",
+            "human_addweapon 1, 7, 6, 18\n",
+            "human_isweapon 1, 0, 7\n",
+            "human_isweapon 1, 1, 99\n",
+            "human_canaddweapon 1, 8, 2\n",
+            "setmissionnumber 14\n",
+            "actor_setplacement 1, 1\n",
+            "getenemyaistate 1, 3\n",
+            "setcompass 1\n",
+            "frm_linkto 0, 1\n",
+            "model_stopanim 0\n",
+            "loaddifferences \"mise06.dif\"\n",
+            "human_talk 1, 50123, 2\n",
+            "endofmission 1, 9900\n",
+            "change_mission \"mise07\", \"entry_a\", 12.5\n",
+            "getmissionnumber 4\n",
+            "commandblock 0",
+        );
+        body.extend(detector_actor_chunk(
+            b"det_m39",
+            b"det_m39_prog",
+            det_script.as_bytes(),
+        ));
+
+        fixture.write_mission(
+            "mise06",
+            &four_ds(&[
+                dummy_frame(b"door1"),
+                dummy_frame(b"det_m39"),
+                dummy_frame_at(b"child_frm", [1.0, 2.0, 3.0]),
+                dummy_frame_at(b"place_target", [15.0, 4.0, -9.0]),
+            ]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise06");
+        let mut script_state = MissionScriptTickState::new();
+        let report = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+
+        // Zero frontiers across both entity and detector programs.
+        assert_eq!(report.total_isolated_actors, 0);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "unexpected frontiers: {:?}",
+            script_state.frontiers
+        );
+        assert_eq!(report.entity_programs_ticked, 1);
+        assert_eq!(report.detector_programs_ticked, 1);
+
+        // 1. SetCityTrafficVisible recorded cleanly.
+        assert!(script_state.city_traffic_visible);
+
+        // 2. SOUNDFADE, ENDOFMISSION, CHANGE_MISSION, LOADDIFFERENCES, HUMAN_TALK.
+        assert_eq!(script_state.sound_fades.len(), 1);
+        assert_eq!(script_state.sound_fades[0].duration_ms, 1200);
+        assert_eq!(script_state.sound_fades[0].from_vol_bits, 0.25f32.to_bits());
+        assert_eq!(script_state.sound_fades[0].to_vol_bits, 0.85f32.to_bits());
+        assert!(script_state.mission_ended);
+        assert_eq!(script_state.mission_end_status, Some((1, 9900)));
+        assert!(session.game_state().mission_passed());
+        assert_eq!(script_state.pending_next_mission.as_deref(), Some("mise07"));
+        assert_eq!(
+            script_state.pending_next_mission_entry.as_deref(),
+            Some("entry_a")
+        );
+        assert_eq!(script_state.requested_diff_paths, vec!["mise06.dif"]);
+
+        // 3. SETCOMPASS + DEBUG_TEXT + [DEBUG_ME] + CONSOLE_ADDTEXT + MODEL_STOPANIM.
+        assert!(script_state.compass_target.is_some());
+        assert!(session
+            .indicators
+            .as_ref()
+            .unwrap()
+            .is_shown(crate::indicators::INDF_COMPASS));
+        assert_eq!(script_state.debug_messages, vec!["M39 checkpoint, ok", ""]);
+        assert_eq!(script_state.console_text_ids, vec![980_042]);
+        assert_eq!(script_state.stopped_model_anims.len(), 1);
+
+        // 4. Inspect real ActorWorld & ModelArena mutations.
+        let (door_actor, guard_actor, det_actor) = {
+            let world = &session.loader().unwrap().content.actors.world;
+            let door = world
+                .owned_actor_references()
+                .find(|&a| world.door(a).is_ok())
+                .unwrap();
+            let guard = world
+                .owned_actor_references()
+                .find(|&a| world.entity(a).is_ok())
+                .unwrap();
+            let det = world
+                .owned_actor_references()
+                .find(|&a| world.detector(a).is_ok())
+                .unwrap();
+            (door, guard, det)
+        };
+
+        assert_eq!(
+            script_state.staged_speech_ids,
+            vec![(Some(guard_actor), 50_123)]
+        );
+
+        // DOOR_LOCK & DOOR_ENABLEUS mutated real DoorState in ActorWorld.
+        {
+            let world = &session.loader().unwrap().content.actors.world;
+            let door = world.door(door_actor).unwrap();
+            assert!(door.is_locked(), "DOOR_LOCK 0,1 must lock DoorState");
+            assert_ne!(
+                door.door_flags() & crate::door_actor::DOORF_NO_USE,
+                0,
+                "DOOR_ENABLEUS 0,0 must set DOORF_NO_USE on DoorState"
+            );
+
+            // Entity opcodes mutated EntityState + EntityProcessState.
+            let guard = world.entity(guard_actor).unwrap();
+            let flags = guard.script_flags();
+            assert_ne!(flags & 0x2, 0, "ENEMY_PLAYANIM must set ESCRIPTF_ANIM");
+            assert_ne!(flags & 0x4, 0, "ENEMY_MOVE run must set ESCRIPTF_RUN");
+            assert_ne!(
+                flags & 0x4000,
+                0,
+                "ENEMY_PODVADIM_JAK tretera must set ESCRIPTF_PODVADIM_JAK"
+            );
+            assert_ne!(
+                flags & 0x100000,
+                0,
+                "ENEMY_LOCKSTATE fight_guard must set ESCRIPTF_IGNORE_CORPSE"
+            );
+            assert_eq!(guard.game_init_state().locked_state, 3);
+            assert_eq!(guard.game_init_state().locked_substate, 6);
+
+            let guard_floats = guard
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .floats
+                .as_deref()
+                .unwrap();
+            assert_eq!(guard_floats, &[0.0, 1.0]);
+
+            // Detector float results:
+            // flt[0] = HUMAN_ISWEAPON(7) = 1.0
+            // flt[1] = HUMAN_ISWEAPON(99) = 0.0
+            // flt[2] = HUMAN_CANADDWEAPON(8) = 1.0
+            // flt[3] = GETENEMYAISTATE(guard) = 0.0
+            // flt[4] = GETMISSIONNUMBER after SETMISSIONNUMBER 14 + CHANGE_MISSION = 14.0
+            let det_floats = world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .floats
+                .as_deref()
+                .unwrap();
+            assert_eq!(det_floats, &[1.0, 0.0, 1.0, 0.0, 14.0]);
+
+            // FRM_LINKTO reparented `child_frm` under `place_target` in ModelArena.
+            let det_frames = world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .frames
+                .as_deref()
+                .unwrap();
+            let child_ref = *det_frames[0].reference().unwrap().unwrap();
+            let target_ref = *det_frames[1].reference().unwrap().unwrap();
+            let child_key = crate::frame_transform::FrameKey(child_ref.identity());
+            let target_key = crate::frame_transform::FrameKey(target_ref.identity());
+            assert_eq!(
+                session.arena.links(child_key).unwrap().parent,
+                Some(target_key)
+            );
+            assert_eq!(script_state.compass_target, Some(target_ref));
+
+            // ACTOR_SETPLACEMENT moved `guard1`'s frame to `place_target` [15, 4, -9].
+            let guard_frame = world.lookup_actor_frame(guard_actor).unwrap().unwrap();
+            let guard_key = crate::frame_transform::FrameKey(guard_frame.identity());
+            let guard_pos = session.arena.frame_local_position(guard_key).unwrap();
+            assert_eq!(guard_pos, [15.0, 4.0, -9.0]);
+        }
+
+        // Entity telemetry recorded cleanly on MissionScriptTickState.
+        assert_eq!(script_state.entity_moves, vec![(guard_actor, 104, true)]);
+        assert_eq!(
+            script_state.entity_anims,
+            vec![(guard_actor, "GestSklStativ.I3D".to_string(), true)]
+        );
+        assert_eq!(
+            script_state.entity_lock_states,
+            vec![(guard_actor, 3, 6, 1)]
+        );
+        assert_eq!(script_state.ai_groups, vec![(1, guard_actor)]);
+
+        // Clean zero-leak teardown across all 44 MissionOwnedCounts fields.
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m40_end_to_end_remaining_high_leverage_opcodes_with_zero_leaks() {
+        assert!(
+            std::mem::size_of::<RuntimeEffect>() <= 80,
+            "RuntimeEffect must stay compact (<= 80 bytes), got {}",
+            std::mem::size_of::<RuntimeEffect>()
+        );
+
+        let fixture = ScriptTestFixture::new("m40-opcodes-e2e");
+        let mut body = Vec::new();
+
+        // Entity 1 (`guard1`): runs ENEMY_LOOKTO (0x1003), ENEMY_GROUP_NEW (0x102a),
+        // ENEMY_GROUP_ADD (0x102b), ENEMY_MOVE_TO_CAR (0x100b), and HUMAN_CANDIE (352).
+        let guard1_script = concat!(
+            "commandblock 1\n",
+            "dim_act 2\n",
+            "dim_frm 1\n",
+            "dim_flt 2\n",
+            "findframe 0, \"look_point\"\n",
+            "findactor 0, \"guard2\"\n",
+            "findactor 1, \"car_target\"\n",
+            "enemy_lookto 0\n",
+            "enemy_group_new 1\n",
+            "enemy_group_add 1, 0, 2\n",
+            "enemy_move_to_car 1, 1, run\n",
+            "human_candie 0\n",
+            "commandblock 0",
+        );
+        body.extend(entity_actor_chunks(
+            b"guard1",
+            b"guard1_prog",
+            guard1_script.as_bytes(),
+        ));
+
+        // Entity 2 (`guard2`): inert sibling placed at a distinct position so
+        // HUMAN_LOOKTOACTOR can orient `guard2` toward `guard1`.
+        body.extend(entity_actor_chunks(
+            b"guard2",
+            b"guard2_prog",
+            b"commandblock 1\ncommandblock 0",
+        ));
+
+        // Door actor (`car_target`): stand-in actor target for car register slots.
+        let mut car_standin_payload = vec![8u8, 0, 0, 0, 0, 1, 0];
+        car_standin_payload.extend(1.57f32.to_le_bytes());
+        car_standin_payload.extend([0u8, 0u8]);
+        car_standin_payload.extend(0.004f32.to_le_bytes());
+        car_standin_payload.extend(0.004f32.to_le_bytes());
+        car_standin_payload.extend([0u8; 48]);
+        car_standin_payload.push(0);
+        body.extend(chunk(
+            0xae20,
+            &actor_record(b"car_target", 6, &car_standin_payload),
+        ));
+
+        // Detector running base opcodes:
+        // HUMAN_LOOKTOACTOR (82), EMITPARTICLE (113, 2-arg and 3-arg),
+        // HUMAN_FORCE_SETTOCAR (106), and HUMAN_CANDIE (352).
+        let det_script = concat!(
+            "commandblock 1\n",
+            "dim_act 3\n",
+            "dim_frm 3\n",
+            "findactor 0, \"guard2\"\n",
+            "findactor 1, \"guard1\"\n",
+            "findactor 2, \"car_target\"\n",
+            "findframe 0, \"guard2_pos\"\n",
+            "findframe 1, \"particle_frm\"\n",
+            "findframe 2, \"guard1_pos\"\n",
+            "actor_setplacement 1, 2\n",
+            "actor_setplacement 0, 0\n",
+            "human_looktoactor 0, 1, 0\n",
+            "emitparticle 77, 1\n",
+            "emitparticle 88, 1, 12\n",
+            "human_force_settocar 0, 2, 0\n",
+            "human_candie 1\n",
+            "commandblock 0",
+        );
+        body.extend(detector_actor_chunk(
+            b"det_m40",
+            b"det_m40_prog",
+            det_script.as_bytes(),
+        ));
+
+        fixture.write_mission(
+            "mise07",
+            &four_ds(&[
+                dummy_frame(b"car_target"),
+                dummy_frame(b"det_m40"),
+                dummy_frame_at(b"look_point", [10.0, 0.0, 0.0]),
+                dummy_frame_at(b"guard1_pos", [0.0, 0.0, 0.0]),
+                dummy_frame_at(b"guard2_pos", [0.0, 0.0, -10.0]),
+                dummy_frame_at(b"particle_frm", [3.0, 1.5, -4.0]),
+            ]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise07");
+        let mut script_state = MissionScriptTickState::new();
+        let report = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+
+        // Zero frontiers across all actors.
+        assert_eq!(report.total_isolated_actors, 0);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "unexpected frontiers: {:?}",
+            script_state.frontiers
+        );
+        assert_eq!(report.entity_programs_ticked, 2);
+        assert_eq!(report.detector_programs_ticked, 1);
+
+        let (guard1, guard2, car_actor, det_actor) = {
+            let world = &session.loader().unwrap().content.actors.world;
+            let mut entities = world
+                .owned_actor_references()
+                .filter(|&a| world.entity(a).is_ok());
+            let g1 = entities.next().unwrap();
+            let g2 = entities.next().unwrap();
+            let car = world
+                .owned_actor_references()
+                .find(|&a| world.door(a).is_ok())
+                .unwrap();
+            let det = world
+                .owned_actor_references()
+                .find(|&a| world.detector(a).is_ok())
+                .unwrap();
+            (g1, g2, car, det)
+        };
+
+        // 1. ENEMY_GROUP_NEW + ENEMY_GROUP_ADD recorded both group creator and added member.
+        assert_eq!(script_state.ai_groups, vec![(1, guard1), (1, guard2)]);
+
+        // 2. ENEMY_MOVE_TO_CAR recorded car approach, seat, and run flag (+ ESCRIPTF_RUN).
+        assert_eq!(
+            script_state.entity_car_moves,
+            vec![(guard1, Some(car_actor), 1, true)]
+        );
+        {
+            let world = &session.loader().unwrap().content.actors.world;
+            assert_ne!(
+                world.entity(guard1).unwrap().script_flags() & 0x4,
+                0,
+                "ENEMY_MOVE_TO_CAR with run must set ESCRIPTF_RUN"
+            );
+        }
+
+        // 3. HUMAN_CANDIE latched per owner actor.
+        assert_eq!(
+            script_state.human_can_die,
+            vec![(Some(guard1), false), (Some(det_actor), true)]
+        );
+
+        // 4. ENEMY_LOOKTO + HUMAN_LOOKTOACTOR recorded look targets and oriented frames in ModelArena.
+        let (look_point_ref, particle_frm_ref) = {
+            let world = &session.loader().unwrap().content.actors.world;
+            let g1_frames = world
+                .entity(guard1)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .frames
+                .as_deref()
+                .unwrap();
+            let det_frames = world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .frames
+                .as_deref()
+                .unwrap();
+            (
+                *g1_frames[0].reference().unwrap().unwrap(),
+                *det_frames[1].reference().unwrap().unwrap(),
+            )
+        };
+        assert_eq!(
+            script_state.entity_look_targets,
+            vec![
+                (guard1, Some(ScriptLookTarget::Frame(look_point_ref))),
+                (guard2, Some(ScriptLookTarget::Actor(guard1))),
+            ]
+        );
+        {
+            let world = &session.loader().unwrap().content.actors.world;
+            let g1_frame = world.lookup_actor_frame(guard1).unwrap().unwrap();
+            let g2_frame = world.lookup_actor_frame(guard2).unwrap().unwrap();
+            let g1_key = crate::frame_transform::FrameKey(g1_frame.identity());
+            let g2_key = crate::frame_transform::FrameKey(g2_frame.identity());
+            let g1_dir = session.arena.frame_world_direction(g1_key).unwrap();
+            let g2_dir = session.arena.frame_world_direction(g2_key).unwrap();
+            assert!(g1_dir.iter().all(|v| v.is_finite()));
+            assert!(g2_dir.iter().all(|v| v.is_finite()));
+            // guard1 at (0,0,0) looks toward look_point at (+10,0,0) -> +X.
+            assert!(
+                g1_dir[0] > 0.9 && g1_dir[2].abs() < 0.1,
+                "guard1 expected +X facing toward look_point, got {g1_dir:?}"
+            );
+            // guard2 at (0,0,-10) looks toward guard1 at (0,0,0) -> +Z.
+            assert!(
+                g2_dir[2] > 0.9 && g2_dir[0].abs() < 0.1,
+                "guard2 expected +Z facing toward guard1, got {g2_dir:?}"
+            );
+        }
+
+        // 5. EMITPARTICLE recorded both 2-arg (default count -1) and 3-arg forms.
+        assert_eq!(
+            script_state.emitted_particles,
+            vec![
+                (77, Some(particle_frm_ref), -1),
+                (88, Some(particle_frm_ref), 12),
+            ]
+        );
+
+        // 6. HUMAN_FORCE_SETTOCAR recorded forced car seating.
+        assert_eq!(
+            script_state.forced_car_seats,
+            vec![(guard2, Some(car_actor), 0)]
+        );
+
+        // 7. Zero-leak teardown across all 44 MissionOwnedCounts fields.
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_m39_frontier_audit_across_8_missions() {
+        use crate::game_init_order::{InitStep, PresentedFrame};
+        use crate::game_loadsave_controls::profile_bindings_after_load_save_init;
+        use crate::game_loadsave_lifecycle::ProfileFileIntake;
+        use crate::host_message_pump::HostMessagePumpMode;
+        use crate::mission_new_game_order::{
+            NewMissionAttempt, NewMissionRequest, NewMissionResult,
+        };
+        use crate::scene_render::SceneSnapshotSequence;
+        use crate::session_input::KeyboardMouseInput;
+        use std::collections::BTreeMap;
+
+        struct RealOpenDevice;
+        impl LoadingScreenDevice for RealOpenDevice {
+            fn set_alpha_blend_state(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn present_loading_screen(&mut self, _: LoadingScreenFrame<'_>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        impl SceneRenderBackend for RealOpenDevice {
+            fn render_scene(
+                &mut self,
+                arena: &ModelArena,
+                scene: SceneKey,
+            ) -> Result<u32, ModelError> {
+                match arena.scene_active_camera(scene)? {
+                    None => Ok(0x8000_0005),
+                    Some(_) => Err(ModelError::Asset("unexpected camera".into())),
+                }
+            }
+        }
+
+        let Some(root_os) = std::env::var_os("LHR_GAME_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root_os);
+        if !root.exists() {
+            return;
+        }
+
+        let missions = [
+            "MISE01",
+            "TUTORIAL",
+            "mise02a-taxi",
+            "mise03-morello",
+            "mise06-autodrom",
+            "mise14-parnik",
+            "MISE20-GALERY",
+        ];
+        for mission in missions {
+            let installation = lhr_assets::Installation::open(&root).unwrap();
+            let mut session =
+                MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+            session.set_permissive_original_data(true);
+            session
+                .select_host_message_pump(HostMessagePumpMode::NoWindow)
+                .unwrap();
+            session
+                .install_indicators(IndicatorsState::constructed(TimerClock {
+                    hour: 12,
+                    minute: 0,
+                    second: 0,
+                }))
+                .unwrap();
+            session.run_startup_prefix().unwrap();
+            session
+                .adopt_load_save_profile(ProfileFileIntake::NoProfileFile)
+                .unwrap();
+            let bindings =
+                profile_bindings_after_load_save_init(ProfileFileIntake::NoProfileFile).unwrap();
+            let input = KeyboardMouseInput::from_profile(bindings).unwrap();
+            session.adopt_keyboard_mouse_input(input).unwrap();
+
+            let mut screen = InspectionScreen {
+                size: [800, 600],
+                viewport: [0, 0, 800, 600],
+            };
+            let mut open_device = RealOpenDevice;
+            let mut seq = SceneSnapshotSequence::default();
+            let dirs: &[&[u8]] = &[b"Models"];
+            let proj = GameCameraProjection {
+                global_mode: 0,
+                screen_flag_46f4: false,
+            };
+            let mut attempt = NewMissionAttempt::default();
+            let req = NewMissionRequest {
+                mission,
+                model_directories: dirs,
+                projection: proj,
+            };
+            let res = session
+                .start_new_game_mission_presented(
+                    &mut attempt,
+                    req,
+                    &mut screen,
+                    &mut open_device,
+                    [800, 600],
+                    &mut seq,
+                    |_: PresentedFrame<'_>| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(res, NewMissionResult::InitReturned, "{mission}");
+            assert_eq!(attempt.init().last(), Some(InitStep::MarkInitialized));
+
+            let mut script_state = MissionScriptTickState::new();
+            let mut last_report = MissionScriptTickReport::default();
+            for _ in 0..30 {
+                last_report =
+                    tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+            }
+            let mut opcode_counts: BTreeMap<Option<u32>, usize> = BTreeMap::new();
+            for f in &script_state.frontiers {
+                *opcode_counts.entry(f.opcode).or_default() += 1;
+            }
+            eprintln!(
+                "M39_AUDIT {mission}: frontiers={} ticked_ent={} ticked_det={} global_init={:?} opcodes={opcode_counts:?}",
+                script_state.frontiers.len(),
+                last_report.entity_programs_ticked,
+                last_report.detector_programs_ticked,
+                script_state.global_init_frontier,
+            );
+            let m39_opcodes: &[u32] = &[
+                17, 30, 36, 37, 39, 41, 52, 56, 60, 62, 68, 85, 110, 125, 132, 174, 213, 217, 236,
+                0x1000, 0x1001, 0x1026, 0x102a, 0x1034,
+            ];
+            for f in &script_state.frontiers {
+                if let Some(op) = f.opcode {
+                    assert!(
+                        !m39_opcodes.contains(&op),
+                        "{mission} still hit M39 opcode {op} ({f:?})"
+                    );
+                }
+            }
+            if mission == "MISE01" {
+                assert!(
+                    script_state.frontiers.is_empty(),
+                    "{mission} expected 0 frontiers, got: {:?}",
+                    script_state.frontiers
+                );
+            }
+            release_mission_script_tick_state(&mut session, &mut script_state);
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default(),
+                "{mission} leaked"
             );
         }
     }

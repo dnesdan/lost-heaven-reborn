@@ -118,7 +118,7 @@ run_from_wsl_snapshot() {
     while IFS= read -r -d '' name; do
         if [[ -e "$ROOT/$name" || -L "$ROOT/$name" ]]; then printf '%s\0' "$name"; fi
     done <"$list.all" >"$list"
-    tar -C "$ROOT" --null -T "$list" -cf - | tar -C "$private/tree" -xf -
+    tar -C "$ROOT" --null --verbatim-files-from -T "$list" -cf - | tar -C "$private/tree" -xf -
     require_lf_scripts "$private/tree"
     # Test temporaries stay private; temporary repositories must not inherit a
     # user-level autocrlf, so committed fixture bytes and hashes stay exact.
@@ -134,7 +134,11 @@ case "${1-}" in
     *) usage ;;
 esac
 
-if is_windows_host; then wsl_preflight; fi
+if is_windows_host; then
+    wsl_preflight
+else
+    require_lf_scripts "$ROOT"
+fi
 require_rust
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked

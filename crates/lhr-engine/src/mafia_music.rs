@@ -2,7 +2,7 @@
 //! 16-bit stereo WAV export for live playback and MP4 audio muxing.
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -26,12 +26,66 @@ pub const MISE01_VOICE_TRACKS: [&str; 3] = [
     "sounds/00010030.wav",
 ];
 
-/// Resolve the Mafia 1 `SOUNDS\MUSIC\*.ogg` soundtrack path for a mission and
-/// optional `MISE01` phase.
+/// Maximum number of Czech voice-over dialogue WAV tracks discovered per chapter.
+pub const MAX_CHAPTER_VOICE_TRACKS: usize = 6;
+
+/// Complete verified catalog of all 37 retail `AB.dta` `sounds/music/*.ogg` tracks.
+pub const ALL_RETAIL_MUSIC_TRACKS: [&str; 37] = [
+    "sounds/music/01 - main theme.ogg",
+    "sounds/music/02 - main theme (short version).ogg",
+    "sounds/music/03 - fate.ogg",
+    "sounds/music/04 - sorrow and church.ogg",
+    "sounds/music/05 - calm.ogg",
+    "sounds/music/06 - briefing - bad.ogg",
+    "sounds/music/07 - briefing - conspiracy.ogg",
+    "sounds/music/08 - briefing - good.ogg",
+    "sounds/music/09 - fighting theme 1.ogg",
+    "sounds/music/10 - fighting theme 2.ogg",
+    "sounds/music/11 - night psycho.ogg",
+    "sounds/music/12 - quiet before storm.ogg",
+    "sounds/music/12_scene music.ogg",
+    "sounds/music/13 - game over.ogg",
+    "sounds/music/14 - success.ogg",
+    "sounds/music/15 - surprise 1.ogg",
+    "sounds/music/16 - surprise 2.ogg",
+    "sounds/music/17 - saras theme.ogg",
+    "sounds/music/18 - escalation.ogg",
+    "sounds/music/19 - carchase 1.ogg",
+    "sounds/music/20 - carchase 2.ogg",
+    "sounds/music/city_music_01.ogg",
+    "sounds/music/city_music_02.ogg",
+    "sounds/music/city_music_03.ogg",
+    "sounds/music/city_music_04.ogg",
+    "sounds/music/city_music_05.ogg",
+    "sounds/music/city_music_06.ogg",
+    "sounds/music/city_music_07.ogg",
+    "sounds/music/city_music_08.ogg",
+    "sounds/music/city_music_09.ogg",
+    "sounds/music/city_music_10.ogg",
+    "sounds/music/city_music_11.ogg",
+    "sounds/music/city_music_12.ogg",
+    "sounds/music/city_music_13.ogg",
+    "sounds/music/city_music_15.ogg",
+    "sounds/music/lake of fire.ogg",
+    "sounds/music/mise02-ulicka.ogg",
+];
+
+/// Resolve the authentic Mafia 1 `SOUNDS\MUSIC\*.ogg` soundtrack path (from `AB.dta`)
+/// for any campaign chapter, Salieri briefing, intermezzo, cutscene, showroom,
+/// Freeride Extreme, or Freeride district scene.
 pub fn music_track_for_mission(mission: &str, mise01_phase: Option<Mise01Phase>) -> &'static str {
     let normalized = mission.trim().to_ascii_lowercase();
     match normalized.as_str() {
+        // Menus, intro, ending FMV, showroom & intermezzos
         "00menu" | "intro" | "fmv konec" => "sounds/music/01 - main theme.ogg",
+        "autosalon" | "intermezzo1" => "sounds/music/02 - main theme (short version).ogg",
+        "intermezzo2" | "intermezzo3" => "sounds/music/03 - fate.ogg",
+        "intermezzo4" => "sounds/music/04 - sorrow and church.ogg",
+
+        // Tutorial
+        "tutorial" => "sounds/music/05 - calm.ogg",
+
+        // Chapter 1: An Offer You Can't Refuse
         "mise01" => match mise01_phase {
             Some(Mise01Phase::BoardTaxi) | None => "sounds/music/11 - night psycho.ogg",
             Some(Mise01Phase::EscapeMorello | Mise01Phase::ReachSalieriBar) => {
@@ -39,11 +93,250 @@ pub fn music_track_for_mission(mission: &str, mise01_phase: Option<Mise01Phase>)
             }
             Some(Mise01Phase::MissionComplete) => "sounds/music/14 - success.ogg",
         },
+
+        // Chapter 2: Running Man
+        "mise02" | "mise02a-taxi" => "sounds/music/city_music_02.ogg",
+        "mise02-ulicka" => "sounds/music/mise02-ulicka.ogg",
+        "mise02-saliery" => "sounds/music/08 - briefing - good.ogg",
+
+        // Chapter 3: Molotov Party
+        "mise03-saliery" | "mise03-salierykonec" => "sounds/music/08 - briefing - good.ogg",
+        "mise03-morello" => "sounds/music/11 - night psycho.ogg",
+
+        // Chapter 4: Ordinary Routine
+        "mise04-saliery" => "sounds/music/08 - briefing - good.ogg",
+        "mise04-mesto" => "sounds/music/city_music_03.ogg",
+        "mise04-krajina" => "sounds/music/05 - calm.ogg",
+        "mise04-motorest" => "sounds/music/09 - fighting theme 1.ogg",
+
+        // Chapter 5: Fairplay — Sabotage
+        "mise05-saliery" => "sounds/music/07 - briefing - conspiracy.ogg",
+        "mise05-mesto" => "sounds/music/20 - carchase 2.ogg",
+
+        // Chapter 6: Fairplay — Race
+        "mise06-saliery" => "sounds/music/08 - briefing - good.ogg",
+        "mise06-mesto" => "sounds/music/20 - carchase 2.ogg",
+        "mise06-autodrom" => "sounds/music/19 - carchase 1.ogg",
+        "mise06-oslava" => "sounds/music/05 - calm.ogg",
+
+        // Chapter 7: Sarah & Better Get Used to It
+        "mise07-saliery" => "sounds/music/08 - briefing - good.ogg",
+        "mise07-sara" => "sounds/music/17 - saras theme.ogg",
+        "mise07b-saliery" => "sounds/music/06 - briefing - bad.ogg",
+        "mise07b-chuligani" => "sounds/music/09 - fighting theme 1.ogg",
+
+        // Chapter 8: The Whore / The Priest
+        "mise08-mesto" => "sounds/music/city_music_04.ogg",
+        "mise08-hotel" => "sounds/music/12 - quiet before storm.ogg",
+        "mise08-kostel" => "sounds/music/04 - sorrow and church.ogg",
+
+        // Chapter 9: A Trip to the Country
+        "mise09-saliery" => "sounds/music/08 - briefing - good.ogg",
+        "mise09-mesto" => "sounds/music/city_music_06.ogg",
+        "mise09-krajina" => "sounds/music/11 - night psycho.ogg",
+        "mise09-prejimka" => "sounds/music/12_scene music.ogg",
+
+        // Chapter 10: Omerta
+        "mise10-saliery" => "sounds/music/03 - fate.ogg",
+        "mise10-mesto" => "sounds/music/city_music_07.ogg",
+        "mise10-letiste" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Chapter 11: Visiting Rich People
+        "mise11-saliery" => "sounds/music/06 - briefing - bad.ogg",
+        "mise11-mesto" => "sounds/music/city_music_08.ogg",
+        "mise11-vila" => "sounds/music/11 - night psycho.ogg",
+
+        // Chapter 12: A Great Deal
+        "mise12-saliery" => "sounds/music/07 - briefing - conspiracy.ogg",
+        "mise12-mesto" => "sounds/music/city_music_09.ogg",
+        "mise12-garage" => "sounds/music/09 - fighting theme 1.ogg",
+
+        // Chapter 13: Bon Appétit
+        "mise13-mesto" => "sounds/music/city_music_10.ogg",
+        "mise13-restaurace" => "sounds/music/15 - surprise 1.ogg",
+        "mise13-mesto2" => "sounds/music/16 - surprise 2.ogg",
+        "mise13-zradce" => "sounds/music/09 - fighting theme 1.ogg",
+
+        // Chapter 14: Happy Birthday
+        "mise14-saliery" => "sounds/music/07 - briefing - conspiracy.ogg",
+        "mise14-mesto" => "sounds/music/city_music_11.ogg",
+        "mise14-parnik" => "sounds/music/12 - quiet before storm.ogg",
+
+        // Chapter 15: You Lucky Bastard
+        "mise15-saliery" => "sounds/music/06 - briefing - bad.ogg",
+        "mise15-mesto" => "sounds/music/19 - carchase 1.ogg",
+        "mise15-pristav" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Chapter 16: Crème de la Crème
+        "mise16-saliery" => "sounds/music/06 - briefing - bad.ogg",
+        "mise16-mesto" => "sounds/music/20 - carchase 2.ogg",
+        "mise16-krajina" => "sounds/music/18 - escalation.ogg",
+        "mise16-letiste" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Chapter 17: Election Campaign
+        "mise17-saliery" => "sounds/music/06 - briefing - bad.ogg",
+        "mise17-mesto" => "sounds/music/city_music_12.ogg",
+        "mise17-vezeni" => "sounds/music/11 - night psycho.ogg",
+
+        // Chapter 18: Just for Relaxation
+        "mise18-saliery" => "sounds/music/07 - briefing - conspiracy.ogg",
+        "mise18-mesto" => "sounds/music/city_music_13.ogg",
+        "mise18-pristav" | "mise18-banka" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Chapter 19: Moonlighting
+        "mise19-pauli" => "sounds/music/07 - briefing - conspiracy.ogg",
+        "mise19-mesto" => "sounds/music/city_music_15.ogg",
+        "mise19-banka" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Chapter 20: The Death of Art
+        "mise20-pauli" => "sounds/music/03 - fate.ogg",
+        "mise20-mesto" => "sounds/music/12 - quiet before storm.ogg",
+        "mise20-galery" => "sounds/music/10 - fighting theme 2.ogg",
+
+        // Freeride Extreme
+        "extreme" | "freeride_extreme" | "freextreme" => "sounds/music/lake of fire.ogg",
+
+        // Freeride day, night, countryside & districts
         "freeride" | "freeitaly" => "sounds/music/city_music_01.ogg",
         "freeridenoc" => "sounds/music/city_music_05.ogg",
         "freekrajina" | "freekrajinanoc" => "sounds/music/05 - calm.ogg",
-        _ => "sounds/music/city_music_02.ogg",
+        "freechina" => "sounds/music/city_music_06.ogg",
+        "freeworks" => "sounds/music/city_music_07.ogg",
+        "freeoakwood" => "sounds/music/city_music_08.ogg",
+        "freenewark" => "sounds/music/city_music_09.ogg",
+        "freecentral" => "sounds/music/city_music_10.ogg",
+        "freehoboken" => "sounds/music/city_music_11.ogg",
+
+        other => {
+            if other.starts_with("intermezzo") {
+                "sounds/music/02 - main theme (short version).ogg"
+            } else if other.starts_with("fmv") {
+                "sounds/music/01 - main theme.ogg"
+            } else if other.contains("saliery") {
+                "sounds/music/08 - briefing - good.ogg"
+            } else if other.contains("extreme") {
+                "sounds/music/lake of fire.ogg"
+            } else if other.starts_with("freeride") || other.starts_with("free") {
+                if other.contains("krajina") {
+                    "sounds/music/05 - calm.ogg"
+                } else if other.contains("noc") {
+                    "sounds/music/city_music_05.ogg"
+                } else {
+                    "sounds/music/city_music_01.ogg"
+                }
+            } else {
+                "sounds/music/city_music_02.ogg"
+            }
+        }
     }
+}
+
+/// Returns `Some(stem)` if `path` is a canonical 8-digit voice-over WAV under
+/// `sounds/` (e.g. `"sounds/02010010.wav"` -> `Some("02010010")`).
+fn voice_wav_eight_digit_stem(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("sounds/")?;
+    if rest.contains('/') {
+        return None;
+    }
+    let stem = rest.strip_suffix(".wav")?;
+    if stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_digit()) {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
+/// Extract a chapter number `2..=20` from normalized mission names like
+/// `"mise02a-taxi"`, `"mise06-autodrom"`, `"mise20-galery"`, etc.
+fn parse_campaign_chapter_number(normalized: &str) -> Option<u8> {
+    let rest = normalized.strip_prefix("mise")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        return None;
+    }
+    let tens = bytes[0] - b'0';
+    let ones = bytes[1] - b'0';
+    let num = tens * 10 + ones;
+    if (2..=20).contains(&num) {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+/// Discover deterministic, alphabetically sorted Czech voice-over dialogue WAV
+/// paths (`A0.dta`) for `mission` from `installation`:
+/// - `MISE01`: returns the 3 iconic [`MISE01_VOICE_TRACKS`] (`00010010`,
+///   `00010020`, `00010030`) first when present, followed by additional sorted
+///   `sounds/0001xxxx.wav` entries (up to [`MAX_CHAPTER_VOICE_TRACKS`]).
+/// - Chapters 2..=20 (`mise02*`..`mise20*`): derives 2-digit prefix `MM` and
+///   collects up to 6 sorted `sounds/{MM}01xxxx.wav` / `sounds/{MM}99xxxx.wav`
+///   entries present in `installation`.
+/// - `TUTORIAL`: discovers `sounds/0000xxxx.wav` or `sounds/0101xxxx.wav`.
+/// - `EXTREME`: discovers `sounds/21xxxxxx.wav` or `sounds/25xxxxxx.wav`.
+/// - Returns an empty `Vec` gracefully on synthetic installations without `A0.dta`.
+pub fn chapter_voice_tracks_for_mission(
+    mission: &str,
+    installation: &lhr_assets::Installation,
+) -> Vec<String> {
+    let Ok(all_sounds) = installation.asset_paths("sounds") else {
+        return Vec::new();
+    };
+    if all_sounds.is_empty() {
+        return Vec::new();
+    }
+
+    let normalized = mission.trim().to_ascii_lowercase();
+    let mut voice_wavs: Vec<&String> = all_sounds
+        .iter()
+        .filter(|path| voice_wav_eight_digit_stem(path).is_some())
+        .collect();
+    voice_wavs.sort_unstable();
+
+    let mut result = Vec::new();
+    let push_matching = |prefix: &str, out: &mut Vec<String>| {
+        for path in &voice_wavs {
+            if out.len() >= MAX_CHAPTER_VOICE_TRACKS {
+                break;
+            }
+            if let Some(stem) = voice_wav_eight_digit_stem(path) {
+                if stem.starts_with(prefix) && !out.iter().any(|existing| existing == *path) {
+                    out.push((*path).clone());
+                }
+            }
+        }
+    };
+
+    if normalized == "mise01"
+        || (normalized.starts_with("mise01")
+            && !normalized.as_bytes().get(6).is_some_and(u8::is_ascii_digit))
+    {
+        for &iconic in &MISE01_VOICE_TRACKS {
+            if voice_wavs.iter().any(|p| p.as_str() == iconic) {
+                result.push(iconic.to_string());
+            }
+        }
+        push_matching("0001", &mut result);
+    } else if normalized == "tutorial" {
+        push_matching("0000", &mut result);
+        if result.len() < MAX_CHAPTER_VOICE_TRACKS {
+            push_matching("0101", &mut result);
+        }
+    } else if normalized == "extreme" || normalized.contains("extreme") {
+        push_matching("21", &mut result);
+        if result.is_empty() {
+            push_matching("25", &mut result);
+        }
+    } else if let Some(chapter) = parse_campaign_chapter_number(&normalized) {
+        let primary_prefix = format!("{chapter:02}01");
+        let secondary_prefix = format!("{chapter:02}99");
+        push_matching(&primary_prefix, &mut result);
+        if result.len() < MAX_CHAPTER_VOICE_TRACKS {
+            push_matching(&secondary_prefix, &mut result);
+        }
+    }
+
+    result
 }
 
 /// Clamp `max_seconds` to the bounded `0.1..=MAX_MUSIC_SECONDS` window.
@@ -114,11 +407,20 @@ pub fn decode_audio_bytes_to_stereo_f32(
         .stdin
         .take()
         .ok_or_else(|| "ffmpeg child stdin pipe unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg child stdout pipe unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg child stderr pipe unavailable".to_string())?;
+
     let input_owned = audio_bytes.to_vec();
     let writer_label = format_label.clone();
     let writer = std::thread::spawn(move || -> Result<(), String> {
-        // Ignore BrokenPipe: `-t <duration>` may cause ffmpeg to close stdin
-        // early once enough audio packets have been decoded.
+        // Ignore BrokenPipe: `-t <duration>` or stdout cap kill may cause
+        // ffmpeg to close stdin early once enough audio packets are decoded.
         if let Err(error) = stdin.write_all(&input_owned) {
             if error.kind() != std::io::ErrorKind::BrokenPipe {
                 return Err(format!(
@@ -130,29 +432,47 @@ pub fn decode_audio_bytes_to_stereo_f32(
         Ok(())
     });
 
-    let output = child
-        .wait_with_output()
+    let stderr_reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let max_samples =
+        ((clamped_seconds * MUSIC_SAMPLE_RATE as f32).ceil() as usize).saturating_mul(2);
+    let max_bytes = (max_samples.saturating_mul(4)) as u64;
+    let mut raw_stdout = Vec::new();
+    let mut limited_stdout = stdout.take(max_bytes);
+    limited_stdout
+        .read_to_end(&mut raw_stdout)
+        .map_err(|error| format!("reading ffmpeg {format_label} stdout: {error}"))?;
+    let hit_cap = (raw_stdout.len() as u64) >= max_bytes;
+    drop(limited_stdout);
+    if hit_cap {
+        let _ = child.kill();
+    }
+
+    let status = child
+        .wait()
         .map_err(|error| format!("waiting for ffmpeg {format_label} decode: {error}"))?;
     let writer_result = writer
         .join()
         .map_err(|_| "ffmpeg stdin writer thread panicked".to_string())?;
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !hit_cap && !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!(
-                "ffmpeg {format_label} decode failed with status {}",
-                output.status
-            )
+            format!("ffmpeg {format_label} decode failed with status {}", status)
         } else {
             format!("ffmpeg {format_label} decode failed: {stderr}")
         });
     }
-    writer_result?;
+    if !hit_cap {
+        writer_result?;
+    }
 
-    let max_samples =
-        ((clamped_seconds * MUSIC_SAMPLE_RATE as f32).ceil() as usize).saturating_mul(2);
-    let raw_sample_count = (output.stdout.len() / 4) & !1;
+    let raw_sample_count = (raw_stdout.len() / 4) & !1;
     let sample_count = raw_sample_count.min(max_samples);
     if sample_count == 0 {
         return Err(format!(
@@ -161,7 +481,7 @@ pub fn decode_audio_bytes_to_stereo_f32(
     }
 
     let mut pcm = Vec::with_capacity(sample_count);
-    for &chunk in output.stdout[..sample_count * 4].as_chunks::<4>().0 {
+    for &chunk in raw_stdout[..sample_count * 4].as_chunks::<4>().0 {
         let sample = f32::from_le_bytes(chunk);
         pcm.push(if sample.is_finite() {
             sample.clamp(-1.0, 1.0)
@@ -491,5 +811,176 @@ mod tests {
 
         overlay_stereo_pcm(&mut dst2, &[1.0, 1.0], 5, 1.0, 0.0);
         assert!((dst2[0] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn music_track_routing_covers_all_20_chapters_briefings_and_modes() {
+        assert_eq!(ALL_RETAIL_MUSIC_TRACKS.len(), 37);
+
+        let expected_cases = [
+            ("TUTORIAL", "sounds/music/05 - calm.ogg"),
+            ("mise02a-taxi", "sounds/music/city_music_02.ogg"),
+            ("mise02-ulicka", "sounds/music/mise02-ulicka.ogg"),
+            ("MISE02-SALIERY", "sounds/music/08 - briefing - good.ogg"),
+            ("mise03-morello", "sounds/music/11 - night psycho.ogg"),
+            ("MISE04-MOTOREST", "sounds/music/09 - fighting theme 1.ogg"),
+            (
+                "mise05-saliery",
+                "sounds/music/07 - briefing - conspiracy.ogg",
+            ),
+            ("mise06-autodrom", "sounds/music/19 - carchase 1.ogg"),
+            ("MISE07-SARA", "sounds/music/17 - saras theme.ogg"),
+            ("mise08-hotel", "sounds/music/12 - quiet before storm.ogg"),
+            ("mise08-kostel", "sounds/music/04 - sorrow and church.ogg"),
+            ("mise09-krajina", "sounds/music/11 - night psycho.ogg"),
+            ("mise09-prejimka", "sounds/music/12_scene music.ogg"),
+            ("mise10-letiste", "sounds/music/10 - fighting theme 2.ogg"),
+            ("MISE11-VILA", "sounds/music/11 - night psycho.ogg"),
+            ("mise12-garage", "sounds/music/09 - fighting theme 1.ogg"),
+            ("mise13-restaurace", "sounds/music/15 - surprise 1.ogg"),
+            ("mise14-parnik", "sounds/music/12 - quiet before storm.ogg"),
+            ("MISE15-PRISTAV", "sounds/music/10 - fighting theme 2.ogg"),
+            ("MISE16-LETISTE", "sounds/music/10 - fighting theme 2.ogg"),
+            ("mise17-vezeni", "sounds/music/11 - night psycho.ogg"),
+            ("mise18-banka", "sounds/music/10 - fighting theme 2.ogg"),
+            ("mise19-banka", "sounds/music/10 - fighting theme 2.ogg"),
+            ("MISE20-GALERY", "sounds/music/10 - fighting theme 2.ogg"),
+            ("EXTREME", "sounds/music/lake of fire.ogg"),
+            (
+                "autosalon",
+                "sounds/music/02 - main theme (short version).ogg",
+            ),
+            (
+                "intermezzo1",
+                "sounds/music/02 - main theme (short version).ogg",
+            ),
+            ("intermezzo2", "sounds/music/03 - fate.ogg"),
+            ("intermezzo4", "sounds/music/04 - sorrow and church.ogg"),
+            ("fmv konec", "sounds/music/01 - main theme.ogg"),
+            ("freeride", "sounds/music/city_music_01.ogg"),
+            ("freeridenoc", "sounds/music/city_music_05.ogg"),
+        ];
+
+        for (mission, expected) in expected_cases {
+            let track = music_track_for_mission(mission, None);
+            assert_eq!(track, expected, "unexpected music track for {mission}");
+            assert!(
+                ALL_RETAIL_MUSIC_TRACKS.contains(&track),
+                "track {track} for {mission} is not in ALL_RETAIL_MUSIC_TRACKS"
+            );
+        }
+
+        // Every single campaign chapter descriptor must route to a verified retail AB.dta track.
+        for desc in crate::campaign_missions::CAMPAIGN_CHAPTERS {
+            let track = music_track_for_mission(desc.scene_id, None);
+            assert!(
+                ALL_RETAIL_MUSIC_TRACKS.contains(&track),
+                "campaign scene {} routed to unverified track {track}",
+                desc.scene_id
+            );
+        }
+    }
+
+    #[test]
+    fn chapter_voice_tracks_discovery_is_deterministic_and_handles_empty_installations() {
+        let base =
+            std::env::temp_dir().join(format!("lhr-mafia-music-voice-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let empty_root = base.join("empty");
+        let full_root = base.join("full");
+        let extreme25_root = base.join("extreme25");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        std::fs::create_dir_all(full_root.join("Sounds")).unwrap();
+        std::fs::create_dir_all(extreme25_root.join("Sounds")).unwrap();
+
+        let write_dummy = |root: &Path, name: &str| {
+            std::fs::write(root.join("Sounds").join(name), b"RIFF").unwrap();
+        };
+
+        // MISE01: 3 iconic tracks + 4 extra 0001xxxx tracks (must keep iconic 3 first, cap at 6).
+        for f in [
+            "00010005.wav",
+            "00010010.wav",
+            "00010020.wav",
+            "00010030.wav",
+            "00010040.wav",
+            "00010050.wav",
+            "00010060.wav",
+        ] {
+            write_dummy(&full_root, f);
+        }
+        // TUTORIAL: both 0000xxxx and 0101xxxx.
+        write_dummy(&full_root, "00000010.wav");
+        write_dummy(&full_root, "01010010.wav");
+        write_dummy(&full_root, "01010020.wav");
+        // Chapter 2: 0201xxxx (2) + 0299xxxx (2) -> sorted 0201 first, then 0299.
+        write_dummy(&full_root, "02010020.wav");
+        write_dummy(&full_root, "02010010.wav");
+        write_dummy(&full_root, "02990021.wav");
+        write_dummy(&full_root, "02990011.wav");
+        // Chapter 20: 8 tracks -> capped at 6 sorted.
+        for i in 1..=8 {
+            write_dummy(&full_root, &format!("200100{i}0.wav"));
+        }
+        // EXTREME: 21xxxxxx on full_root, 25xxxxxx on extreme25_root.
+        write_dummy(&full_root, "21990002.wav");
+        write_dummy(&full_root, "21990001.wav");
+        write_dummy(&extreme25_root, "25940016.wav");
+        write_dummy(&extreme25_root, "25940017.wav");
+        // Non-voice SFX that must be ignored.
+        write_dummy(&full_root, "fordt_0.wav");
+
+        let empty_inst = lhr_assets::Installation::open(&empty_root).unwrap();
+        assert!(chapter_voice_tracks_for_mission("MISE01", &empty_inst).is_empty());
+        assert!(chapter_voice_tracks_for_mission("mise06-autodrom", &empty_inst).is_empty());
+        assert!(chapter_voice_tracks_for_mission("TUTORIAL", &empty_inst).is_empty());
+        assert!(chapter_voice_tracks_for_mission("EXTREME", &empty_inst).is_empty());
+
+        let full_inst = lhr_assets::Installation::open(&full_root).unwrap();
+        assert_eq!(
+            chapter_voice_tracks_for_mission("MISE01", &full_inst),
+            vec![
+                "sounds/00010010.wav",
+                "sounds/00010020.wav",
+                "sounds/00010030.wav",
+                "sounds/00010005.wav",
+                "sounds/00010040.wav",
+                "sounds/00010050.wav",
+            ]
+        );
+        assert_eq!(
+            chapter_voice_tracks_for_mission("TUTORIAL", &full_inst),
+            vec![
+                "sounds/00000010.wav",
+                "sounds/01010010.wav",
+                "sounds/01010020.wav",
+            ]
+        );
+        assert_eq!(
+            chapter_voice_tracks_for_mission("mise02a-taxi", &full_inst),
+            vec![
+                "sounds/02010010.wav",
+                "sounds/02010020.wav",
+                "sounds/02990011.wav",
+                "sounds/02990021.wav",
+            ]
+        );
+        let ch20 = chapter_voice_tracks_for_mission("MISE20-GALERY", &full_inst);
+        assert_eq!(ch20.len(), MAX_CHAPTER_VOICE_TRACKS);
+        assert_eq!(ch20[0], "sounds/20010010.wav");
+        assert_eq!(ch20[5], "sounds/20010060.wav");
+
+        assert_eq!(
+            chapter_voice_tracks_for_mission("EXTREME", &full_inst),
+            vec!["sounds/21990001.wav", "sounds/21990002.wav"]
+        );
+
+        let extreme25_inst = lhr_assets::Installation::open(&extreme25_root).unwrap();
+        assert_eq!(
+            chapter_voice_tracks_for_mission("EXTREME", &extreme25_inst),
+            vec!["sounds/25940016.wav", "sounds/25940017.wav"]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

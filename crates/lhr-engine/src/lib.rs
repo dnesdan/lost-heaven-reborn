@@ -269,6 +269,7 @@ pub mod session_effects;
 pub mod session_hud_overlay;
 pub mod session_input;
 pub mod session_vehicle_audio_bridge;
+pub mod session_world_fx;
 pub mod shadow_def_store;
 pub mod shadow_pass;
 pub mod singlemesh_binding;

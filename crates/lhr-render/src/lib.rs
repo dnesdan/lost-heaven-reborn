@@ -14,12 +14,17 @@ mod lighting;
 mod material;
 mod ordered_screen;
 mod scene_frame;
+mod world_fx;
 pub use lab_environment::{DebugView, LabEnvironment, Weather};
 pub use lighting::{LightingMode, LightingUploadStatistics, MeshLighting};
 use material::PipelineKey;
 pub use material::{AlphaMode, FrontFace, MaterialQueue, OriginalMaterial, RenderMaterial};
 pub use ordered_screen::OrderedScreenBatch;
 pub use scene_frame::{SceneRenderFrame, SceneRenderPass};
+pub use world_fx::{
+    DynamicLight, WorldFxBatch, WorldFxBlend, WorldFxKind, WorldFxQuad, MAX_DYNAMIC_LIGHTS,
+    MAX_WORLD_FX_QUADS,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -190,6 +195,9 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
     lab_buffer: wgpu::Buffer,
+    dynamic_lights_buffer: wgpu::Buffer,
+    zero_dynamic_lights_buffer: wgpu::Buffer,
+    world_fx: world_fx::WorldFxGpu,
     lab_weather_pipeline: wgpu::RenderPipeline,
     lab_environment: LabEnvironment,
     lab_eye: [f32; 3],
@@ -270,6 +278,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -283,6 +301,18 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let zero_lights = world_fx::DynamicLightsUniform::default();
+        let dynamic_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Dynamic world lights"),
+            contents: bytemuck::bytes_of(&zero_lights),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let zero_dynamic_lights_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Zero dynamic lights"),
+                contents: bytemuck::bytes_of(&zero_lights),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
         let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &camera_layout,
@@ -294,6 +324,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: lab_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dynamic_lights_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -530,8 +564,13 @@ impl Renderer {
                     binding: 1,
                     resource: lab_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: zero_dynamic_lights_buffer.as_entire_binding(),
+                },
             ],
         });
+        let world_fx = world_fx::WorldFxGpu::new(&device, &shader, &camera_layout, format);
         let weather_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Engine Lab precipitation layout"),
             bind_group_layouts: &[&camera_layout],
@@ -588,6 +627,9 @@ impl Renderer {
             camera_buffer,
             camera_group,
             lab_buffer,
+            dynamic_lights_buffer,
+            zero_dynamic_lights_buffer,
+            world_fx,
             lab_weather_pipeline,
             lab_environment: LabEnvironment::default(),
             lab_eye: [0.; 3],
@@ -642,11 +684,17 @@ impl Renderer {
         height: u32,
         camera: &Camera,
     ) -> wgpu::CommandEncoder {
-        self.render_matrix(
+        if width == 0 || height == 0 {
+            return self.device.create_command_encoder(&Default::default());
+        }
+        self.render_layers_preview(
             view,
             width,
             height,
             camera.matrix(width as f32 / height as f32),
+            None,
+            true,
+            Some(camera.eye.to_array()),
         )
     }
     /// Draw screen-space pixels on a fixed design canvas, preserving its aspect ratio.
@@ -657,6 +705,9 @@ impl Renderer {
         height: u32,
         design: [f32; 2],
     ) -> wgpu::CommandEncoder {
+        if width == 0 || height == 0 {
+            return self.device.create_command_encoder(&Default::default());
+        }
         self.render_layers_preview(
             view,
             width,
@@ -664,6 +715,7 @@ impl Renderer {
             screen_matrix(width, height, design),
             None,
             false,
+            None,
         )
     }
     /// Replace pixels of an existing material without recreating the device or geometry.
@@ -766,15 +818,6 @@ impl Renderer {
         });
         view
     }
-    fn render_matrix(
-        &self,
-        view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        matrix: Mat4,
-    ) -> wgpu::CommandEncoder {
-        self.render_layers(view, width, height, matrix, None)
-    }
     /// Render a scene followed by the final mesh as an alpha-composited design-canvas overlay.
     pub fn render_with_overlay(
         &self,
@@ -784,24 +827,20 @@ impl Renderer {
         camera: &Camera,
         design: [f32; 2],
     ) -> wgpu::CommandEncoder {
-        self.render_layers(
+        if width == 0 || height == 0 {
+            return self.device.create_command_encoder(&Default::default());
+        }
+        self.render_layers_preview(
             view,
             width,
             height,
             camera.matrix(width as f32 / height as f32),
             Some(design),
+            true,
+            Some(camera.eye.to_array()),
         )
     }
-    fn render_layers(
-        &self,
-        view: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        matrix: Mat4,
-        overlay: Option<[f32; 2]>,
-    ) -> wgpu::CommandEncoder {
-        self.render_layers_preview(view, width, height, matrix, overlay, true)
-    }
+    #[allow(clippy::too_many_arguments)]
     fn render_layers_preview(
         &self,
         view: &wgpu::TextureView,
@@ -810,7 +849,11 @@ impl Renderer {
         matrix: Mat4,
         overlay: Option<[f32; 2]>,
         preview: bool,
+        eye: Option<[f32; 3]>,
     ) -> wgpu::CommandEncoder {
+        if width == 0 || height == 0 {
+            return self.device.create_command_encoder(&Default::default());
+        }
         self.queue.write_buffer(
             &self.camera_buffer,
             0,
@@ -819,7 +862,7 @@ impl Renderer {
         self.queue.write_buffer(
             &self.lab_buffer,
             0,
-            bytemuck::bytes_of(&self.lab_uniform(width, height, preview, preview)),
+            bytemuck::bytes_of(&self.lab_uniform(width, height, preview, preview, eye)),
         );
         let depth_view = self.depth_view(width, height);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -897,6 +940,9 @@ impl Renderer {
                 pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..draw.count, 0, 0..1);
             }
+            if preview {
+                self.world_fx.draw(&mut pass, &self.camera_group);
+            }
         }
         if preview {
             self.render_lab_precipitation(
@@ -953,7 +999,7 @@ impl Renderer {
     /// precedes nonzero texture keys. Render builds sort entries in reverse
     /// face-group order; stable radix passes preserve that order for key0 ties.
     /// Concrete texture UID batching and quantized depth keys remain separate.
-    fn draw_order(&self, count: usize, matrix: Mat4) -> Vec<usize> {
+    fn compare_draw_order(&self, a: usize, b: usize, matrix: Mat4) -> std::cmp::Ordering {
         let queue = |index: usize| match self.draws[index].policy {
             RenderMaterial::Legacy => MaterialQueue::Opaque,
             RenderMaterial::Original(m) => m.queue,
@@ -966,32 +1012,33 @@ impl Renderer {
             }
             RenderMaterial::Original(m) => (matrix * Vec3::from_array(m.sort_center).extend(1.)).z,
         };
-        let mut order: Vec<_> = (0..count).collect();
-        order.sort_by(|&a, &b| {
-            queue(a).cmp(&queue(b)).then_with(|| {
-                if queue(a) == MaterialQueue::Transparent {
-                    depth(b).total_cmp(&depth(a)).then_with(|| b.cmp(&a))
+        queue(a).cmp(&queue(b)).then_with(|| {
+            if queue(a) == MaterialQueue::Transparent {
+                depth(b).total_cmp(&depth(a)).then_with(|| b.cmp(&a))
+            } else {
+                let zero_order = if queue(a) == MaterialQueue::Opaque {
+                    self.draws[b]
+                        .policy
+                        .opaque_sort_zero()
+                        .cmp(&self.draws[a].policy.opaque_sort_zero())
                 } else {
-                    let zero_order = if queue(a) == MaterialQueue::Opaque {
-                        self.draws[b]
-                            .policy
-                            .opaque_sort_zero()
-                            .cmp(&self.draws[a].policy.opaque_sort_zero())
+                    std::cmp::Ordering::Equal
+                };
+                zero_order.then_with(|| {
+                    if self.draws[a].policy.opaque_sort_zero()
+                        && self.draws[b].policy.opaque_sort_zero()
+                    {
+                        b.cmp(&a)
                     } else {
-                        std::cmp::Ordering::Equal
-                    };
-                    zero_order.then_with(|| {
-                        if self.draws[a].policy.opaque_sort_zero()
-                            && self.draws[b].policy.opaque_sort_zero()
-                        {
-                            b.cmp(&a)
-                        } else {
-                            a.cmp(&b)
-                        }
-                    })
-                }
-            })
-        });
+                        a.cmp(&b)
+                    }
+                })
+            }
+        })
+    }
+    fn draw_order(&self, count: usize, matrix: Mat4) -> Vec<usize> {
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_by(|&a, &b| self.compare_draw_order(a, b, matrix));
         order
     }
     pub fn capture(
@@ -1001,13 +1048,8 @@ impl Renderer {
         camera: &Camera,
         path: &Path,
     ) -> Result<(), String> {
-        self.capture_matrix(
-            width,
-            height,
-            camera.matrix(width as f32 / height as f32),
-            None,
-            path,
-        )
+        let rgba = self.readback(width, height, camera)?;
+        write_capture(width, height, &rgba, path)
     }
     pub fn capture_screen(
         &self,
@@ -1027,14 +1069,12 @@ impl Renderer {
         design: [f32; 2],
         path: &Path,
     ) -> Result<(), String> {
-        self.capture_matrix(
-            width,
-            height,
-            camera.matrix(width as f32 / height as f32),
-            Some(design),
-            path,
-        )
+        let rgba = self.readback_using(width, height, |view| {
+            Ok(self.render_with_overlay(view, width, height, camera, design))
+        })?;
+        write_capture(width, height, &rgba, path)
     }
+    #[cfg(test)]
     fn readback_matrix(
         &self,
         width: u32,
@@ -1043,7 +1083,7 @@ impl Renderer {
         overlay: Option<[f32; 2]>,
     ) -> Result<Vec<u8>, String> {
         self.readback_using(width, height, |view| {
-            Ok(self.render_layers(view, width, height, matrix, overlay))
+            Ok(self.render_layers_preview(view, width, height, matrix, overlay, true, None))
         })
     }
     fn readback_using(
@@ -1133,12 +1173,9 @@ impl Renderer {
     }
     /// Offscreen RGBA8 readback of the same scene/pipeline used for presentation.
     pub fn readback(&self, width: u32, height: u32, camera: &Camera) -> Result<Vec<u8>, String> {
-        self.readback_matrix(
-            width,
-            height,
-            camera.matrix(width as f32 / height as f32),
-            None,
-        )
+        self.readback_using(width, height, |view| {
+            Ok(self.render(view, width, height, camera))
+        })
     }
     pub fn readback_screen(
         &self,
@@ -1149,17 +1186,6 @@ impl Renderer {
         self.readback_using(width, height, |view| {
             Ok(self.render_screen(view, width, height, design))
         })
-    }
-    fn capture_matrix(
-        &self,
-        width: u32,
-        height: u32,
-        matrix: Mat4,
-        overlay: Option<[f32; 2]>,
-        path: &Path,
-    ) -> Result<(), String> {
-        let rgba = self.readback_matrix(width, height, matrix, overlay)?;
-        write_capture(width, height, &rgba, path)
     }
 }
 fn write_capture(width: u32, height: u32, rgba: &[u8], path: &Path) -> Result<(), String> {
@@ -1384,11 +1410,25 @@ fn validate_vertex_replacement(expected: usize, vertices: &[Vertex]) -> Result<(
     Ok(())
 }
 fn screen_matrix(width: u32, height: u32, design: [f32; 2]) -> Mat4 {
+    if width == 0
+        || height == 0
+        || !design[0].is_finite()
+        || !design[1].is_finite()
+        || design[0] <= 0.0
+        || design[1] <= 0.0
+    {
+        return Mat4::IDENTITY;
+    }
     let scale = (width as f32 / design[0]).min(height as f32 / design[1]);
     let x = design[0] * scale / width as f32;
     let y = design[1] * scale / height as f32;
-    Mat4::from_scale(Vec3::new(x, y, 1.0))
-        * Mat4::orthographic_rh(0.0, design[0], design[1], 0.0, -1.0, 1.0)
+    let matrix = Mat4::from_scale(Vec3::new(x, y, 1.0))
+        * Mat4::orthographic_rh(0.0, design[0], design[1], 0.0, -1.0, 1.0);
+    if matrix.is_finite() {
+        matrix
+    } else {
+        Mat4::IDENTITY
+    }
 }
 pub fn instance() -> wgpu::Instance {
     #[cfg(windows)]
@@ -1642,6 +1682,26 @@ mod tests {
             }],
         };
         assert!(Camera::fit(&invalid).is_err());
+    }
+
+    #[test]
+    fn screen_matrix_guards_zero_viewport_and_nonpositive_or_nonfinite_design() {
+        for (w, h, design) in [
+            (0, 600, [800.0, 600.0]),
+            (800, 0, [800.0, 600.0]),
+            (800, 600, [0.0, 600.0]),
+            (800, 600, [800.0, -1.0]),
+            (800, 600, [f32::NAN, 600.0]),
+            (800, 600, [800.0, f32::INFINITY]),
+            (800, 600, [f32::MIN_POSITIVE, 600.0]),
+        ] {
+            let m = screen_matrix(w, h, design);
+            assert!(
+                m.is_finite(),
+                "nonfinite matrix for ({w}, {h}, {design:?}): {m:?}"
+            );
+        }
+        assert!(screen_matrix(800, 600, [800.0, 600.0]).is_finite());
     }
 }
 

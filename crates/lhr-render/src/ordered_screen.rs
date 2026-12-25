@@ -291,6 +291,10 @@ impl Renderer {
                     binding: 1,
                     resource: self.lab_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.zero_dynamic_lights_buffer.as_entire_binding(),
+                },
             ],
         });
         let mut encoder = self

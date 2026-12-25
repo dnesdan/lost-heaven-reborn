@@ -12,6 +12,17 @@ struct LabEnvironment {
  viewport_wind: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> lab: LabEnvironment;
+struct DynamicLight {
+ pos_radius: vec4<f32>,
+ color_intensity: vec4<f32>,
+ dir_outer: vec4<f32>,
+ inner_pad: vec4<f32>,
+};
+struct DynamicLightsUniform {
+ count: vec4<u32>,
+ lights: array<DynamicLight, 8>,
+};
+@group(0) @binding(2) var<uniform> dynamic_lights: DynamicLightsUniform;
 @group(1) @binding(0) var color_texture: texture_2d<f32>;
 @group(1) @binding(1) var color_sampler: sampler;
 struct Output { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) uv2: vec2<f32>, @location(2) diffuse: vec4<f32>, @location(3) world: vec3<f32> };
@@ -72,16 +83,46 @@ fn lab_color(input: Output, source: vec4<f32>, normal: vec3<f32>) -> vec4<f32> {
  }
  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), source.a);
 }
+fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+ let count = min(dynamic_lights.count.x, 8u);
+ if count == 0u { return base_rgb; }
+ var accum = vec3<f32>(0.0);
+ for (var i = 0u; i < count; i += 1u) {
+   let light = dynamic_lights.lights[i];
+   let radius = light.pos_radius.w;
+   if radius <= 0.0 { continue; }
+   let to_light = light.pos_radius.xyz - world;
+   let dist = length(to_light);
+   if dist >= radius { continue; }
+   let t = clamp(1.0 - dist / radius, 0.0, 1.0);
+   let atten = t * t;
+   let ldir = to_light / max(dist, 0.0001);
+   var spot = 1.0;
+   if light.dir_outer.w > -1.0 {
+     let sdir = light.dir_outer.xyz / max(length(light.dir_outer.xyz), 0.0001);
+     let cos_theta = select(dot(-ldir, sdir), 1.0, dist < 0.0001);
+     let outer = light.dir_outer.w;
+     let inner = light.inner_pad.x;
+     let t = clamp((cos_theta - outer) / max(inner - outer, 1e-6), 0.0, 1.0);
+     spot = t * t * (3.0 - 2.0 * t);
+   }
+   let ndotl = 0.35 + 0.65 * max(dot(normal, ldir), 0.0);
+   accum += (base_rgb * 0.85 + vec3<f32>(0.15)) * light.color_intensity.rgb * (light.color_intensity.w * atten * spot * ndotl);
+ }
+ return clamp(base_rgb + accum, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 @fragment fn fragment_lab(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
- return lab_color(input, textureSample(color_texture, color_sampler, input.uv), normal);
+ let color = lab_color(input, textureSample(color_texture, color_sampler, input.uv), normal);
+ return vec4<f32>(apply_dynamic_lights(input.world, normal, color.rgb), color.a);
 }
 // Host inspection cutoff, not reconstructed original alpha-test behavior.
 @fragment fn fragment_inspection_cutout(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
  let color = textureSample(color_texture, color_sampler, input.uv);
  if color.a < 0.5 { discard; }
- return lab_color(input, color, normal);
+ let lit = lab_color(input, color, normal);
+ return vec4<f32>(apply_dynamic_lights(input.world, normal, lit.rgb), lit.a);
 }
 
 struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32> };
@@ -107,14 +148,16 @@ fn original_color(input: Output) -> vec4<f32> {
 
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
- return lab_color(input, original_color(input), normal);
+ let color = lab_color(input, original_color(input), normal);
+ return vec4<f32>(apply_dynamic_lights(input.world, normal, color.rgb), color.a);
 }
 
 // An sRGB attachment encodes shader RGB on write. Decode the original code
 // values here so opaque Original draws retain their source color bytes.
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
- let color = lab_color(input, original_color(input), normal);
+ let lit = lab_color(input, original_color(input), normal);
+ let color = vec4<f32>(apply_dynamic_lights(input.world, normal, lit.rgb), lit.a);
  let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
  return vec4<f32>(rgb, color.a);
 }
@@ -172,4 +215,105 @@ fn weather_hash(cell: vec2<f32>) -> f32 {
    color = select(color / 12.92, pow((color + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color > vec3<f32>(0.04045));
  }
  return vec4<f32>(color, alpha);
+}
+
+// Z-buffered 3D world FX quads (fireballs, flames, smoke, muzzle stars, tracers, tumbling solids).
+struct WorldFxOutput {
+ @builtin(position) position: vec4<f32>,
+ @location(0) uv: vec2<f32>,
+ @location(1) color: vec4<f32>,
+ @location(2) kind_phase: vec2<f32>,
+};
+@vertex fn vertex_world_fx(
+ @location(0) position: vec3<f32>,
+ @location(1) uv: vec2<f32>,
+ @location(2) color: vec4<f32>,
+ @location(3) kind_phase: vec2<f32>,
+) -> WorldFxOutput {
+ var result: WorldFxOutput;
+ result.position = camera.view_projection * vec4<f32>(position, 1.0);
+ result.uv = uv;
+ result.color = color;
+ result.kind_phase = kind_phase;
+ return result;
+}
+@fragment fn fragment_world_fx(input: WorldFxOutput) -> @location(0) vec4<f32> {
+ let kind = u32(round(max(input.kind_phase.x, 0.0)));
+ let phase = input.kind_phase.y;
+ let p = input.uv * 2.0 - vec2<f32>(1.0);
+ var rgb = input.color.rgb;
+ var alpha = 0.0;
+ if kind == 0u {
+   // Glow: hot radial core + softer outer halo.
+   let r = length(p);
+   let core = exp(-r * r * 3.5);
+   let halo = exp(-r * r * 1.4) * smoothstep(1.0, 0.15, r);
+   let mask = clamp(core * 0.85 + halo * 0.55, 0.0, 1.0) * smoothstep(1.0, 0.85, r);
+   rgb = mix(input.color.rgb, max(input.color.rgb, vec3<f32>(1.0, 0.96, 0.85)), core * 0.7);
+   alpha = input.color.a * mask;
+ } else if kind == 1u {
+   // Flame: flickering multi-tongue teardrop with hot yellow-white core.
+   let y = input.uv.y;
+   let sway = sin(phase * 3.0 + y * 5.5) * 0.14 * y + sin(phase * 5.2 - y * 8.0) * 0.06 * y;
+   let x = (input.uv.x - 0.5) * 2.0 - sway;
+   let base_round = smoothstep(0.0, 0.18, y);
+   let tip_taper = pow(max(1.0 - y, 0.0), 0.72);
+   let tongues = 0.82 + 0.18 * sin(input.uv.x * 12.566 + phase * 4.0 + y * 3.0) * y;
+   let width = max(0.05, 0.88 * base_round * tip_taper * tongues);
+   let d = abs(x) / width;
+   let shape = smoothstep(1.0, 0.15, d) * smoothstep(1.0, 0.78, y) * smoothstep(0.0, 0.12, y);
+   let core_dist = length(vec2<f32>(x * 1.35, (y - 0.30) * 1.7));
+   let core = exp(-core_dist * core_dist * 4.5);
+   let edge_rgb = input.color.rgb * vec3<f32>(1.0, 0.45, 0.15);
+   let mid_rgb = mix(edge_rgb, input.color.rgb, smoothstep(1.0, 0.25, d) * (1.0 - y * 0.4));
+   rgb = mix(mid_rgb, vec3<f32>(1.0, 0.98, 0.82), clamp(core * 0.85, 0.0, 1.0));
+   alpha = input.color.a * shape;
+ } else if kind == 2u {
+   // Smoke: soft multi-lobe billowing cloud puff.
+   let d0 = length(p) / 0.72;
+   let d1 = length(p - vec2<f32>(0.26 * cos(phase), 0.22 * sin(phase))) / 0.56;
+   let d2 = length(p - vec2<f32>(-0.28 * cos(phase + 2.1), 0.24 * sin(phase + 2.1))) / 0.54;
+   let d3 = length(p - vec2<f32>(0.20 * cos(phase + 4.2), -0.24 * sin(phase + 4.2))) / 0.52;
+   let d = min(min(d0, d1), min(d2, d3));
+   let puff = smoothstep(1.0, 0.18, d) * smoothstep(1.0, 0.75, length(p));
+   let shade = 0.85 + 0.15 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
+   rgb = input.color.rgb * shade;
+   alpha = input.color.a * puff;
+ } else if kind == 3u {
+   // MuzzleStar: crisp 8-point fiery gun barrel flash star + hot center.
+   let r = length(p);
+   let angle = select(atan2(p.y, p.x), 0.0, r < 0.0001) + phase;
+   let primary = pow(abs(cos(angle * 2.0)), 6.0);
+   let secondary = pow(abs(cos(angle * 2.0 + 0.785398)), 8.0) * 0.65;
+   let star_radius = 0.28 + 0.70 * max(primary, secondary);
+   let star = smoothstep(star_radius, star_radius * 0.25, r);
+   let core = exp(-r * r * 14.0);
+   let mask = clamp(max(star * 0.9, core), 0.0, 1.0) * smoothstep(1.0, 0.85, r);
+   rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.98, 0.90), clamp(core * 0.9, 0.0, 1.0));
+   alpha = input.color.a * mask;
+ } else if kind == 4u {
+   // Tracer: bright thin streak along UV.x with tapered ends and hot center core along UV.y.
+   let along = input.uv.x;
+   let across = abs(input.uv.y - 0.5) * 2.0;
+   let ends = smoothstep(0.0, 0.12, along) * smoothstep(1.0, 0.82, along);
+   let core = exp(-across * across * 9.0);
+   let halo = smoothstep(1.0, 0.0, across);
+   let mask = clamp((core * 0.85 + halo * 0.35) * ends, 0.0, 1.0);
+   rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.98, 0.92), core * 0.75);
+   alpha = input.color.a * mask;
+ } else {
+   // Solid: crisp rounded capsule/silhouette for 3D tumbling casings, bottles, grenades.
+   let q = abs(p) - vec2<f32>(0.55, 0.55);
+   let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.35;
+   let mask = 1.0 - smoothstep(-0.08, 0.04, sdf);
+   let hl = exp(-length(p - vec2<f32>(-0.22, 0.28)) * 4.0) * 0.35;
+   rgb = clamp(input.color.rgb * (0.85 + 0.15 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0)) + vec3<f32>(hl), vec3<f32>(0.0), vec3<f32>(1.0));
+   alpha = input.color.a * mask;
+ }
+ if alpha < 0.002 { discard; }
+ var out_rgb = max(rgb, vec3<f32>(0.0));
+ if lab.viewport_wind.w != 0.0 {
+   out_rgb = select(out_rgb / 12.92, pow((out_rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), out_rgb > vec3<f32>(0.04045));
+ }
+ return vec4<f32>(out_rgb, clamp(alpha, 0.0, 1.0));
 }

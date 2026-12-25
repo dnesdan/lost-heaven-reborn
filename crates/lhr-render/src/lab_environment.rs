@@ -156,8 +156,10 @@ impl Renderer {
         height: u32,
         active: bool,
         transform: bool,
+        eye_override: Option<[f32; 3]>,
     ) -> LabUniform {
         let e = self.lab_environment;
+        let eye = eye_override.unwrap_or(self.lab_eye);
         let azimuth = e.sun_azimuth_degrees.to_radians();
         let elevation = e.sun_elevation_degrees.to_radians();
         LabUniform {
@@ -167,12 +169,7 @@ impl Renderer {
                 Mat4::IDENTITY
             }
             .to_cols_array(),
-            eye_time: [
-                self.lab_eye[0],
-                self.lab_eye[1],
-                self.lab_eye[2],
-                self.lab_seconds % 4096.,
-            ],
+            eye_time: [eye[0], eye[1], eye[2], self.lab_seconds % 4096.],
             sun_direction_ambient: [
                 elevation.cos() * azimuth.sin(),
                 elevation.sin(),
@@ -222,10 +219,22 @@ impl Renderer {
         } else {
             LabEnvironment::default().background
         };
+        let to_target = |c: f32| -> f64 {
+            let c = c as f64;
+            if self.format.is_srgb() {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            } else {
+                c
+            }
+        };
         wgpu::Color {
-            r: rgb[0] as f64,
-            g: rgb[1] as f64,
-            b: rgb[2] as f64,
+            r: to_target(rgb[0]),
+            g: to_target(rgb[1]),
+            b: to_target(rgb[2]),
             a: 1.,
         }
     }
@@ -652,5 +661,34 @@ mod gpu_tests {
         close(pixel(16, 32), [0, 0, 255, 255]);
         close(pixel(44, 32), [255, 255, 0, 255]);
         close(pixel(2, 32), [51, 77, 102, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn srgb_and_unorm_clear_colors_match_for_default_and_custom_backgrounds() {
+        let empty = Scene { meshes: vec![] };
+        let view = camera();
+        let mut unorm = renderer(&empty, wgpu::TextureFormat::Rgba8Unorm);
+        let mut srgb = renderer(&empty, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+        let default_unorm = unorm.readback(64, 64, &view).unwrap();
+        let default_srgb = srgb.readback(64, 64, &view).unwrap();
+        let expected_default: [u8; 4] = center(&default_unorm).try_into().unwrap();
+        close(center(&default_srgb), expected_default);
+
+        let custom = LabEnvironment {
+            enabled: true,
+            background: [0.2, 0.4, 0.6],
+            ..Default::default()
+        };
+        unorm
+            .set_lab_environment(custom, view.eye.to_array(), 0.)
+            .unwrap();
+        srgb.set_lab_environment(custom, view.eye.to_array(), 0.)
+            .unwrap();
+        let custom_unorm = unorm.readback(64, 64, &view).unwrap();
+        let custom_srgb = srgb.readback(64, 64, &view).unwrap();
+        close(center(&custom_unorm), [51, 102, 153, 255]);
+        close(center(&custom_srgb), [51, 102, 153, 255]);
     }
 }

@@ -2002,6 +2002,206 @@ fn project_local_xz(origin_xz: [f32; 2], yaw_rad: f32, local_xz: [f32; 2]) -> [f
     ]
 }
 
+/// Total number of Freeride Extreme (`EXTREME`) sub-mission challenges in the rotation.
+pub const EXTREME_CHALLENGE_COUNT: usize = 5;
+/// Banner display duration (milliseconds) for Freeride Extreme challenge announcements and unlocks.
+const EXTREME_BANNER_DURATION_MS: u32 = 4000;
+
+/// The 5 authentic Lost Heaven Freeride Extreme (`EXTREME`) sub-mission challenges.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExtremeChallengeKind {
+    #[default]
+    HarborAmbush,
+    UfoChase,
+    SpeedBomb,
+    DemonVan,
+    OakwoodSnipers,
+}
+
+/// Static specification for one Freeride Extreme (`EXTREME`) waving-man sub-mission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtremeChallengeSpec {
+    pub kind: ExtremeChallengeKind,
+    pub index: usize,
+    pub czech_name: &'static str,
+    pub czech_objective: &'static str,
+    pub czech_banner: &'static str,
+    pub czech_waving_man_subtitle: &'static str,
+    pub czech_active_subtitle: &'static str,
+    pub czech_complete_subtitle: &'static str,
+    pub prototype_car: &'static str,
+    pub unlock_notice: &'static str,
+    /// Waving-man radar beacon offset `[right_m, forward_m]` relative to spawn.
+    pub beacon_offset_xz: [f32; 2],
+    /// Combat/target zone offset `[right_m, forward_m]` relative to the waving-man beacon.
+    pub target_offset_xz: [f32; 2],
+    /// Number of hostile wave enemies/targets spawned for this challenge (`1..=8`).
+    pub enemy_count: u8,
+}
+
+/// Ordered 5-challenge Lost Heaven Freeride Extreme (`EXTREME`) sub-mission rotation.
+pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = [
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::HarborAmbush,
+        index: 0,
+        czech_name: "Přepadení u přístavu",
+        czech_objective:
+            "Zlikviduj gangstery přepadávající skladiště u přístavu a vrať se k Lucasovi",
+        czech_banner: "EXTRÉMNÍ VÝZVA 1/5: PŘEPADENÍ U PŘÍSTAVU",
+        czech_waving_man_subtitle:
+            "Mávající muž: Hej, Tommy! U přístavního mola chystají gangsteři přepadení — zastav je!",
+        czech_active_subtitle:
+            "Tommy: Přístavní banda je tady! Vyřadím je do jednoho a ukořistím prototyp!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Parádní práce u přístavu! V garáži na tebe čeká Crazy Horse!",
+        prototype_car: "Crazy Horse",
+        unlock_notice: "ODEMČEN PROTOTYP: Crazy Horse!",
+        beacon_offset_xz: [4.0, 14.0],
+        target_offset_xz: [2.0, 18.0],
+        enemy_count: 3,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::UfoChase,
+        index: 1,
+        czech_name: "Sledování UFO",
+        czech_objective: "Sleduj létající talíř k majáku, zneškodni tajemnou ochranku a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 2/5: SLEDOVÁNÍ UFO",
+        czech_waving_man_subtitle:
+            "Mávající muž: Nad Lost Heaven letí UFO! Sleduj světelný paprsek až k majáku!",
+        czech_active_subtitle:
+            "Tommy: Nevěřím vlastním očím — nad střechami fakt letí talíř a dole číhají agenti!",
+        czech_complete_subtitle:
+            "Lucas Bertone: UFO zmizelo v mracích! Za odvahu máš v garáži Black Dragon 4WD!",
+        prototype_car: "Black Dragon 4WD",
+        unlock_notice: "ODEMČEN PROTOTYP: Black Dragon 4WD!",
+        beacon_offset_xz: [-12.0, 16.0],
+        target_offset_xz: [-6.0, 20.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::SpeedBomb,
+        index: 2,
+        czech_name: "Rychlostní bomba",
+        czech_objective: "Projeď trasou s bombou v motoru, vyřaď blokádu a dovez vůz do cíle",
+        czech_banner: "EXTRÉMNÍ VÝZVA 3/5: RYCHLOSTNÍ BOMBA",
+        czech_waving_man_subtitle:
+            "Mávající muž: V tom autě je bomba — jak zpomalíš, vyletíš do povětří! Šlápni na plyn!",
+        czech_active_subtitle:
+            "Tommy: Držím plyn na podlaze! Musím prorazit zátaras a zneškodnit bombovou četu!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Bomba zneškodněna na poslední vteřinu! Manta Prototype je tvůj!",
+        prototype_car: "Manta Prototype",
+        unlock_notice: "ODEMČEN PROTOTYP: Manta Prototype!",
+        beacon_offset_xz: [14.0, 12.0],
+        target_offset_xz: [8.0, 22.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::DemonVan,
+        index: 3,
+        czech_name: "Démonická dodávka",
+        czech_objective: "Zastav šílenou dodávku na nábřeží, vyřaď posádku a unikni zpět",
+        czech_banner: "EXTRÉMNÍ VÝZVA 4/5: DÉMONICKÁ DODÁVKA",
+        czech_waving_man_subtitle:
+            "Mávající muž: Démonická dodávka řádí na nábřeží! Zastav ji, než smete celé město!",
+        czech_active_subtitle:
+            "Tommy: Tahle dodávka má za volantem šílence — prostřílím jí chladič i posádku!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Démonická dodávka je vyřízená! Odemkl se ti speciál Flower Power!",
+        prototype_car: "Flower Power",
+        unlock_notice: "ODEMČEN PROTOTYP: Flower Power!",
+        beacon_offset_xz: [-14.0, -10.0],
+        target_offset_xz: [-6.0, 20.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::OakwoodSnipers,
+        index: 4,
+        czech_name: "Odstřelovači z Oakwoodu",
+        czech_objective:
+            "Vyčisti ulice Oakwoodu od všech odstřelovačů na střechách a vrať se vítězně",
+        czech_banner: "EXTRÉMNÍ VÝZVA 5/5: ODSTŘELOVAČI Z OAKWOODU",
+        czech_waving_man_subtitle:
+            "Mávající muž: V Oakwoodu se zabarikádovali odstřelovači! Sejmi je všechny, Tommy!",
+        czech_active_subtitle:
+            "Tommy: Střílejí z oken i ze střech — jdu po jednom, žádné slitování!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Všech pět extrémních výzev splněno! Poslední skvost HotRod je tvůj!",
+        prototype_car: "HotRod",
+        unlock_notice: "ODEMČEN PROTOTYP: HotRod!",
+        beacon_offset_xz: [10.0, -12.0],
+        target_offset_xz: [4.0, 22.0],
+        enemy_count: 6,
+    },
+];
+
+/// Zero-allocation runtime state for the 5-challenge Freeride Extreme (`EXTREME`) rotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExtremeRotationState {
+    pub active: bool,
+    pub current_index: usize,
+    pub completed_mask: u8,
+    pub unlocked_count: u8,
+    pub start_yaw: f32,
+    pub waving_man_beacon_xz: [f32; 2],
+    pub challenge_accepted: bool,
+    pub banner_timer_ms: u32,
+    pub active_banner: Option<&'static str>,
+    pub last_unlocked_car: Option<&'static str>,
+}
+
+impl ExtremeRotationState {
+    /// Active challenge specification, when Extreme rotation is active.
+    pub fn current_spec(&self) -> Option<&'static ExtremeChallengeSpec> {
+        self.active
+            .then(|| EXTREME_CHALLENGES.get(self.current_index.min(EXTREME_CHALLENGE_COUNT - 1)))
+            .flatten()
+    }
+
+    /// Active challenge kind, when Extreme rotation is active.
+    pub fn current_kind(&self) -> Option<ExtremeChallengeKind> {
+        self.current_spec().map(|s| s.kind)
+    }
+
+    /// Number of completed Extreme sub-missions (`0..=5`).
+    pub fn completed_count(&self) -> usize {
+        (self.completed_mask & 0x1f).count_ones() as usize
+    }
+
+    /// Whether challenge `index` (`0..5`) has been completed.
+    pub fn is_completed(&self, index: usize) -> bool {
+        index < EXTREME_CHALLENGE_COUNT && (self.completed_mask & (1u8 << index)) != 0
+    }
+
+    /// Whether all 5 Freeride Extreme challenges have been completed.
+    pub fn all_completed(&self) -> bool {
+        self.completed_count() >= EXTREME_CHALLENGE_COUNT
+    }
+
+    /// Prototype bonus cars unlocked so far in order.
+    pub fn unlocked_cars(&self) -> Vec<&'static str> {
+        EXTREME_CHALLENGES
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.is_completed(*idx))
+            .map(|(_, spec)| spec.prototype_car)
+            .collect()
+    }
+
+    /// World-space `[x, z]` coordinates of the active waving-man radar beacon while awaiting acceptance.
+    pub fn waving_man_beacon_xz(&self) -> Option<[f32; 2]> {
+        (self.active && !self.challenge_accepted && !self.all_completed())
+            .then_some(self.waving_man_beacon_xz)
+    }
+
+    /// Currently active Czech Extreme challenge or prototype unlock banner, if timer > 0.
+    pub fn active_banner(&self) -> Option<&'static str> {
+        (self.active && self.banner_timer_ms > 0)
+            .then_some(self.active_banner)
+            .flatten()
+    }
+}
+
 /// Active phase of a universal playable chapter ([`CampaignChapterState`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ChapterPhase {
@@ -2042,6 +2242,41 @@ pub struct CampaignChapterState {
     pub distance_to_target_m: f32,
     pub elapsed_ms: u32,
     pub toast: Option<(&'static str, u32)>,
+    pub extreme: ExtremeRotationState,
+}
+
+fn populate_chapter_enemies(
+    origin_xz: [f32; 2],
+    yaw: f32,
+    target_offset_xz: [f32; 2],
+    requested_count: u8,
+) -> ([ChapterEnemy; CAMPAIGN_MAX_ENEMIES], usize) {
+    let enemy_count = (requested_count as usize).min(CAMPAIGN_MAX_ENEMIES);
+    let mut enemies = [ChapterEnemy::default(); CAMPAIGN_MAX_ENEMIES];
+    for (i, slot) in enemies.iter_mut().take(enemy_count).enumerate() {
+        let spread = if enemy_count <= 1 {
+            0.0
+        } else {
+            let frac = (i as f32) / ((enemy_count - 1) as f32);
+            (frac - 0.5) * 2.2
+        };
+        let radius = 2.5 + ((i % 2) as f32) * 1.5;
+        let (s, c) = spread.sin_cos();
+        let local_offset = [
+            target_offset_xz[0] + s * radius,
+            target_offset_xz[1] + c * radius,
+        ];
+        let anchor_xz = project_local_xz(origin_xz, yaw, local_offset);
+        *slot = ChapterEnemy {
+            anchor_xz,
+            pos_xz: anchor_xz,
+            hp: CHAPTER_ENEMY_BASE_HP,
+            max_hp: CHAPTER_ENEMY_BASE_HP,
+            alive: true,
+            patrol_phase: (i as f32) * 1.3,
+        };
+    }
+    (enemies, enemy_count)
 }
 
 impl CampaignChapterState {
@@ -2059,11 +2294,54 @@ impl CampaignChapterState {
 
         let spawn_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
         let yaw = finite_or_zero(start_yaw);
-        let target_xz = project_local_xz(spawn_xz, yaw, desc.target_offset_xz);
         // Anchoring exit at the player's validated spawn ensures extraction is always reachable
         // inside any interior or courtyard without clipping through walls.
         let exit_xz = spawn_xz;
 
+        if desc.scene_id.eq_ignore_ascii_case("EXTREME") {
+            let spec = &EXTREME_CHALLENGES[0];
+            let beacon_xz = project_local_xz(spawn_xz, yaw, spec.beacon_offset_xz);
+            let (enemies, enemy_count) =
+                populate_chapter_enemies(beacon_xz, yaw, spec.target_offset_xz, spec.enemy_count);
+            let medkit_xz = Some(project_local_xz(
+                spawn_xz,
+                yaw,
+                [
+                    spec.beacon_offset_xz[0] * 0.5 + 2.5,
+                    spec.beacon_offset_xz[1] * 0.5,
+                ],
+            ));
+            let distance_to_target_m = dist_xz(spawn_xz, beacon_xz);
+            return Self {
+                active: true,
+                descriptor: Some(desc),
+                phase: ChapterPhase::ActiveObjective,
+                spawn_xz,
+                target_xz: beacon_xz,
+                exit_xz,
+                enemies,
+                enemy_count,
+                medkit_xz,
+                medkit_used: false,
+                distance_to_target_m,
+                elapsed_ms: 0,
+                toast: Some((spec.czech_banner, CHAPTER_TOAST_DURATION_MS)),
+                extreme: ExtremeRotationState {
+                    active: true,
+                    current_index: 0,
+                    completed_mask: 0,
+                    unlocked_count: 0,
+                    start_yaw: yaw,
+                    waving_man_beacon_xz: beacon_xz,
+                    challenge_accepted: false,
+                    banner_timer_ms: EXTREME_BANNER_DURATION_MS,
+                    active_banner: Some(spec.czech_banner),
+                    last_unlocked_car: None,
+                },
+            };
+        }
+
+        let target_xz = project_local_xz(spawn_xz, yaw, desc.target_offset_xz);
         let medkit_xz = desc.has_medkit.then(|| {
             let local_medkit = [
                 desc.target_offset_xz[0] * 0.45 + 2.5,
@@ -2072,31 +2350,8 @@ impl CampaignChapterState {
             project_local_xz(spawn_xz, yaw, local_medkit)
         });
 
-        let enemy_count = (desc.enemy_count as usize).min(CAMPAIGN_MAX_ENEMIES);
-        let mut enemies = [ChapterEnemy::default(); CAMPAIGN_MAX_ENEMIES];
-        for (i, slot) in enemies.iter_mut().take(enemy_count).enumerate() {
-            let spread = if enemy_count <= 1 {
-                0.0
-            } else {
-                let frac = (i as f32) / ((enemy_count - 1) as f32);
-                (frac - 0.5) * 2.2
-            };
-            let radius = 2.5 + ((i % 2) as f32) * 1.5;
-            let (s, c) = spread.sin_cos();
-            let local_offset = [
-                desc.target_offset_xz[0] + s * radius,
-                desc.target_offset_xz[1] + c * radius,
-            ];
-            let anchor_xz = project_local_xz(spawn_xz, yaw, local_offset);
-            *slot = ChapterEnemy {
-                anchor_xz,
-                pos_xz: anchor_xz,
-                hp: CHAPTER_ENEMY_BASE_HP,
-                max_hp: CHAPTER_ENEMY_BASE_HP,
-                alive: true,
-                patrol_phase: (i as f32) * 1.3,
-            };
-        }
+        let (enemies, enemy_count) =
+            populate_chapter_enemies(spawn_xz, yaw, desc.target_offset_xz, desc.enemy_count);
 
         let distance_to_target_m = dist_xz(spawn_xz, target_xz);
 
@@ -2114,7 +2369,34 @@ impl CampaignChapterState {
             distance_to_target_m,
             elapsed_ms: 0,
             toast: None,
+            extreme: ExtremeRotationState::default(),
         }
+    }
+
+    fn setup_extreme_challenge(&mut self, index: usize, player_xz: [f32; 2]) {
+        let clamped = index.min(EXTREME_CHALLENGE_COUNT - 1);
+        let spec = &EXTREME_CHALLENGES[clamped];
+        let yaw = self.extreme.start_yaw;
+        let beacon_xz = project_local_xz(self.spawn_xz, yaw, spec.beacon_offset_xz);
+        let (enemies, enemy_count) =
+            populate_chapter_enemies(beacon_xz, yaw, spec.target_offset_xz, spec.enemy_count);
+        self.extreme.current_index = clamped;
+        self.extreme.waving_man_beacon_xz = beacon_xz;
+        self.extreme.challenge_accepted = false;
+        self.phase = ChapterPhase::ActiveObjective;
+        self.target_xz = beacon_xz;
+        self.enemies = enemies;
+        self.enemy_count = enemy_count;
+        self.medkit_used = false;
+        self.medkit_xz = Some(project_local_xz(
+            self.spawn_xz,
+            yaw,
+            [
+                spec.beacon_offset_xz[0] * 0.5 + 2.5,
+                spec.beacon_offset_xz[1] * 0.5,
+            ],
+        ));
+        self.distance_to_target_m = dist_xz(player_xz, beacon_xz);
     }
 
     /// Advance the universal playable chapter by `dt_ms`.
@@ -2130,6 +2412,9 @@ impl CampaignChapterState {
             if *remaining == 0 {
                 self.toast = None;
             }
+        }
+        if self.extreme.active {
+            self.extreme.banner_timer_ms = self.extreme.banner_timer_ms.saturating_sub(dt_ms);
         }
 
         self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms);
@@ -2157,6 +2442,28 @@ impl CampaignChapterState {
 
         match self.phase {
             ChapterPhase::ActiveObjective => {
+                if self.extreme.active && !self.extreme.challenge_accepted {
+                    self.distance_to_target_m =
+                        dist_xz(player_xz, self.extreme.waving_man_beacon_xz);
+                    if self.distance_to_target_m <= CHAPTER_OBJECTIVE_RADIUS_M {
+                        let spec = &EXTREME_CHALLENGES
+                            [self.extreme.current_index.min(EXTREME_CHALLENGE_COUNT - 1)];
+                        self.extreme.challenge_accepted = true;
+                        self.extreme.active_banner = Some(spec.czech_banner);
+                        self.extreme.banner_timer_ms = EXTREME_BANNER_DURATION_MS;
+                        self.target_xz = project_local_xz(
+                            self.extreme.waving_man_beacon_xz,
+                            self.extreme.start_yaw,
+                            spec.target_offset_xz,
+                        );
+                        self.distance_to_target_m = dist_xz(player_xz, self.target_xz);
+                        self.toast = Some((
+                            "Mávající muž: Výzva přijata! Do akce!",
+                            CHAPTER_TOAST_DURATION_MS,
+                        ));
+                    }
+                    return;
+                }
                 self.distance_to_target_m = dist_xz(player_xz, self.target_xz);
                 if self.distance_to_target_m <= CHAPTER_OBJECTIVE_RADIUS_M {
                     if self.alive_enemy_count() > 0 {
@@ -2191,9 +2498,32 @@ impl CampaignChapterState {
             ChapterPhase::ReachExit => {
                 self.distance_to_target_m = dist_xz(player_xz, self.exit_xz);
                 if self.distance_to_target_m <= CHAPTER_EXIT_RADIUS_M {
-                    self.phase = ChapterPhase::Complete;
-                    self.distance_to_target_m = 0.0;
-                    self.toast = Some(("Kapitola dokončena! Postup do další mise.", 3500));
+                    if self.extreme.active {
+                        let idx = self.extreme.current_index.min(EXTREME_CHALLENGE_COUNT - 1);
+                        let spec = &EXTREME_CHALLENGES[idx];
+                        let bit = 1u8 << idx;
+                        if (self.extreme.completed_mask & bit) == 0 {
+                            self.extreme.completed_mask |= bit;
+                            self.extreme.unlocked_count = self.extreme.completed_count() as u8;
+                        }
+                        self.extreme.last_unlocked_car = Some(spec.prototype_car);
+                        self.extreme.active_banner = Some(spec.unlock_notice);
+                        self.extreme.banner_timer_ms = EXTREME_BANNER_DURATION_MS;
+                        self.toast = Some((spec.unlock_notice, 3500));
+
+                        if idx + 1 < EXTREME_CHALLENGE_COUNT {
+                            self.setup_extreme_challenge(idx + 1, player_xz);
+                        } else {
+                            self.phase = ChapterPhase::Complete;
+                            self.distance_to_target_m = 0.0;
+                            self.extreme.active_banner = Some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
+                            self.extreme.banner_timer_ms = EXTREME_BANNER_DURATION_MS;
+                        }
+                    } else {
+                        self.phase = ChapterPhase::Complete;
+                        self.distance_to_target_m = 0.0;
+                        self.toast = Some(("Kapitola dokončena! Postup do další mise.", 3500));
+                    }
                 }
             }
             ChapterPhase::Complete => {}
@@ -2215,6 +2545,112 @@ impl CampaignChapterState {
             best
         } else {
             0.0
+        }
+    }
+
+    /// Find the nearest alive hostile within `range_m` and within `max_cone_rad`
+    /// of `aim_yaw` (allowing close-quarters targets within `2.5m` regardless of
+    /// aim cone or occlusion) that passes `line_of_sight(enemy_pos_xz, dist_m)`.
+    ///
+    /// Returns `Some((enemy_index, enemy_pos_xz, distance_m))`.
+    pub fn find_aimed_enemy<F>(
+        &self,
+        attacker_pos: [f32; 3],
+        aim_yaw: f32,
+        max_cone_rad: f32,
+        range_m: f32,
+        mut line_of_sight: F,
+    ) -> Option<(usize, [f32; 2], f32)>
+    where
+        F: FnMut([f32; 2], f32) -> bool,
+    {
+        const CLOSE_QUARTERS_M: f32 = 2.5;
+        if !self.active || self.phase == ChapterPhase::Complete {
+            return None;
+        }
+        if !attacker_pos[0].is_finite()
+            || !attacker_pos[2].is_finite()
+            || !aim_yaw.is_finite()
+            || !max_cone_rad.is_finite()
+            || !range_m.is_finite()
+            || range_m <= 0.0
+        {
+            return None;
+        }
+
+        let attacker_xz = [attacker_pos[0], attacker_pos[2]];
+        let (sin_y, cos_y) = aim_yaw.sin_cos();
+        let cos_limit = max_cone_rad.clamp(0.0, std::f32::consts::PI).cos();
+
+        let mut best: Option<(usize, [f32; 2], f32)> = None;
+        for (idx, enemy) in self.enemies.iter().take(self.enemy_count).enumerate() {
+            if !enemy.alive {
+                continue;
+            }
+            let dx = enemy.pos_xz[0] - attacker_xz[0];
+            let dz = enemy.pos_xz[1] - attacker_xz[1];
+            let d = dx.hypot(dz);
+            if !d.is_finite() || d > range_m {
+                continue;
+            }
+            if d > CLOSE_QUARTERS_M {
+                let dot = (dx * sin_y + dz * cos_y) / d.max(1e-5);
+                if !dot.is_finite() || dot < cos_limit {
+                    continue;
+                }
+                if !line_of_sight(enemy.pos_xz, d) {
+                    continue;
+                }
+            }
+            if best.is_none_or(|(_, _, best_d)| d < best_d) {
+                best = Some((idx, enemy.pos_xz, d));
+            }
+        }
+        best
+    }
+
+    /// Apply `damage` to a specific alive hostile `enemy_idx` (chosen after
+    /// aim-cone and static wall-occlusion checks), advancing
+    /// `EliminateHostiles -> ReachExit` if the final hostile falls.
+    /// Returns `1` if the enemy was defeated, `0` otherwise.
+    pub fn apply_player_attack_to_enemy(
+        &mut self,
+        enemy_idx: usize,
+        attacker_pos: [f32; 3],
+        damage: f32,
+    ) -> usize {
+        if !self.active
+            || self.phase == ChapterPhase::Complete
+            || enemy_idx >= self.enemy_count
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return 0;
+        }
+        let enemy = &mut self.enemies[enemy_idx];
+        if !enemy.alive {
+            return 0;
+        }
+        enemy.hp = (enemy.hp - damage).max(0.0);
+        if enemy.hp <= 0.0 {
+            enemy.alive = false;
+            if self.phase == ChapterPhase::EliminateHostiles && self.alive_enemy_count() == 0 {
+                let attacker_xz = [
+                    finite_or_zero(attacker_pos[0]),
+                    finite_or_zero(attacker_pos[2]),
+                ];
+                self.phase = ChapterPhase::ReachExit;
+                self.distance_to_target_m = dist_xz(attacker_xz, self.exit_xz);
+                self.toast = Some((
+                    "Všichni nepřátelé vyřazeni! Přesuň se k bodu úniku!",
+                    CHAPTER_TOAST_DURATION_MS,
+                ));
+            } else {
+                self.toast = Some(("Nepřítel vyřazen!", 2200));
+            }
+            1
+        } else {
+            0
         }
     }
 
@@ -2258,24 +2694,7 @@ impl CampaignChapterState {
             return 0;
         };
 
-        let enemy = &mut self.enemies[idx];
-        enemy.hp = (enemy.hp - damage).max(0.0);
-        if enemy.hp <= 0.0 {
-            enemy.alive = false;
-            if self.phase == ChapterPhase::EliminateHostiles && self.alive_enemy_count() == 0 {
-                self.phase = ChapterPhase::ReachExit;
-                self.distance_to_target_m = dist_xz(attacker_xz, self.exit_xz);
-                self.toast = Some((
-                    "Všichni nepřátelé vyřazeni! Přesuň se k bodu úniku!",
-                    CHAPTER_TOAST_DURATION_MS,
-                ));
-            } else {
-                self.toast = Some(("Nepřítel vyřazen!", 2200));
-            }
-            1
-        } else {
-            0
-        }
+        self.apply_player_attack_to_enemy(idx, attacker_pos, damage)
     }
 
     /// Apply area-of-effect explosion or Molotov fire damage at `pos` with `radius` and `power`.
@@ -2416,9 +2835,50 @@ impl CampaignChapterState {
         self.descriptor().and_then(|d| d.next_scene_id)
     }
 
+    /// Active Freeride Extreme 5-challenge rotation state when playing `EXTREME`.
+    pub fn extreme_state(&self) -> Option<&ExtremeRotationState> {
+        (self.active && self.extreme.active).then_some(&self.extreme)
+    }
+
     /// Czech HUD objective text for the active chapter phase.
     pub fn objective_text(&self) -> Option<String> {
         let desc = self.descriptor()?;
+        if self.extreme.active {
+            if self.phase == ChapterPhase::Complete {
+                return Some(format!(
+                    "Extrémní jízda ({}/{}) — Všechny prototypy odemčeny!",
+                    self.extreme.completed_count(),
+                    EXTREME_CHALLENGE_COUNT
+                ));
+            }
+            if let Some(spec) = self.extreme.current_spec() {
+                let num = spec.index + 1;
+                return Some(match self.phase {
+                    ChapterPhase::ActiveObjective if !self.extreme.challenge_accepted => format!(
+                        "Extrémní ({num}/{EXTREME_CHALLENGE_COUNT}) {}: Dojdi k mávajícímu muži",
+                        spec.czech_name
+                    ),
+                    ChapterPhase::ActiveObjective => format!(
+                        "Extrémní ({num}/{EXTREME_CHALLENGE_COUNT}) {}: {}",
+                        spec.czech_name, spec.czech_objective
+                    ),
+                    ChapterPhase::EliminateHostiles => format!(
+                        "Extrémní ({num}/{EXTREME_CHALLENGE_COUNT}) {}: Vyřaď cíle ({} zbývá)",
+                        spec.czech_name,
+                        self.alive_enemy_count()
+                    ),
+                    ChapterPhase::ReachExit => format!(
+                        "Extrémní ({num}/{EXTREME_CHALLENGE_COUNT}) {}: Vrať se pro prototyp {}",
+                        spec.czech_name, spec.prototype_car
+                    ),
+                    ChapterPhase::Complete => format!(
+                        "Extrémní jízda ({}/{}) — Všechny prototypy odemčeny!",
+                        self.extreme.completed_count(),
+                        EXTREME_CHALLENGE_COUNT
+                    ),
+                });
+            }
+        }
         Some(match self.phase {
             ChapterPhase::ActiveObjective => {
                 format!("{}: {}", desc.czech_title, desc.czech_objective)
@@ -2440,6 +2900,26 @@ impl CampaignChapterState {
     /// Authentic Czech dialogue subtitle for the current chapter phase.
     pub fn subtitle_text(&self) -> Option<&'static str> {
         let desc = self.descriptor()?;
+        if self.extreme.active {
+            if self.phase == ChapterPhase::Complete {
+                return Some(
+                    EXTREME_CHALLENGES[EXTREME_CHALLENGE_COUNT - 1].czech_complete_subtitle,
+                );
+            }
+            if let Some(spec) = self.extreme.current_spec() {
+                return Some(match self.phase {
+                    ChapterPhase::ActiveObjective if !self.extreme.challenge_accepted => {
+                        spec.czech_waving_man_subtitle
+                    }
+                    ChapterPhase::ActiveObjective | ChapterPhase::EliminateHostiles => {
+                        spec.czech_active_subtitle
+                    }
+                    ChapterPhase::ReachExit | ChapterPhase::Complete => {
+                        spec.czech_complete_subtitle
+                    }
+                });
+            }
+        }
         Some(match self.phase {
             ChapterPhase::ActiveObjective => desc.czech_intro_subtitle,
             ChapterPhase::EliminateHostiles => {
@@ -2452,9 +2932,19 @@ impl CampaignChapterState {
         })
     }
 
-    /// Center-screen Czech completion banner when the chapter finishes.
+    /// Center-screen Czech completion banner when the chapter finishes (or active Extreme challenge/unlock banner).
     pub fn mission_banner(&self) -> Option<&'static str> {
-        (self.active && self.phase == ChapterPhase::Complete).then_some("KAPITOLA DOKONČENA!")
+        if !self.active {
+            return None;
+        }
+        if self.extreme.active {
+            if let Some(banner) = self.extreme.active_banner() {
+                return Some(banner);
+            }
+            return (self.phase == ChapterPhase::Complete)
+                .then_some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
+        }
+        (self.phase == ChapterPhase::Complete).then_some("KAPITOLA DOKONČENA!")
     }
 
     /// Active Czech toast notification while its timer is non-zero.
@@ -3314,5 +3804,126 @@ mod tests {
             .enemy_blips()
             .iter()
             .all(|p| p[0].is_finite() && p[1].is_finite()));
+    }
+
+    #[test]
+    fn extreme_five_challenge_rotation_and_prototype_car_unlocks() {
+        let mut ch = CampaignChapterState::for_mission("EXTREME", [10.0, 0.0, 20.0], 0.0);
+        assert!(ch.active);
+        let ext = ch.extreme_state().expect("EXTREME rotation must be active");
+        assert_eq!(ext.current_index, 0);
+        assert_eq!(ext.current_kind(), Some(ExtremeChallengeKind::HarborAmbush));
+        assert!(!ext.challenge_accepted);
+        assert_eq!(ext.completed_count(), 0);
+        assert!(ext.unlocked_cars().is_empty());
+        assert!(ext.waving_man_beacon_xz().is_some());
+        assert_eq!(
+            ch.mission_banner(),
+            Some("EXTRÉMNÍ VÝZVA 1/5: PŘEPADENÍ U PŘÍSTAVU")
+        );
+        assert!(ch
+            .objective_text()
+            .unwrap()
+            .contains("Přepadení u přístavu"));
+        assert!(ch.subtitle_text().unwrap().contains("Mávající muž"));
+
+        let expected_challenges = [
+            (
+                ExtremeChallengeKind::HarborAmbush,
+                "Přepadení u přístavu",
+                "Crazy Horse",
+                "ODEMČEN PROTOTYP: Crazy Horse!",
+            ),
+            (
+                ExtremeChallengeKind::UfoChase,
+                "Sledování UFO",
+                "Black Dragon 4WD",
+                "ODEMČEN PROTOTYP: Black Dragon 4WD!",
+            ),
+            (
+                ExtremeChallengeKind::SpeedBomb,
+                "Rychlostní bomba",
+                "Manta Prototype",
+                "ODEMČEN PROTOTYP: Manta Prototype!",
+            ),
+            (
+                ExtremeChallengeKind::DemonVan,
+                "Démonická dodávka",
+                "Flower Power",
+                "ODEMČEN PROTOTYP: Flower Power!",
+            ),
+            (
+                ExtremeChallengeKind::OakwoodSnipers,
+                "Odstřelovači z Oakwoodu",
+                "HotRod",
+                "ODEMČEN PROTOTYP: HotRod!",
+            ),
+        ];
+
+        for (idx, &(kind, czech_name, car, unlock_notice)) in expected_challenges.iter().enumerate()
+        {
+            assert_eq!(ch.extreme.current_index, idx);
+            assert_eq!(ch.extreme.current_kind(), Some(kind));
+            assert!(!ch.extreme.challenge_accepted);
+            assert!(ch.objective_text().unwrap().contains(czech_name));
+
+            // 1. Approach waving-man beacon to accept the Extreme sub-mission.
+            let beacon = ch
+                .extreme
+                .waving_man_beacon_xz()
+                .expect("waving-man beacon must exist before acceptance");
+            assert_eq!(ch.target_blip(), Some(beacon));
+            ch.tick(100, [beacon[0], 0.0, beacon[1]]);
+            assert!(ch.extreme.challenge_accepted);
+            assert_eq!(ch.extreme.waving_man_beacon_xz(), None);
+            assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
+
+            // 2. Reach combat/target zone to engage wave enemies.
+            let target = ch.target_xz;
+            ch.tick(100, [target[0], 0.0, target[1]]);
+            assert_eq!(ch.phase, ChapterPhase::EliminateHostiles);
+            let alive = ch.alive_enemy_count();
+            assert!(alive >= 3, "challenge {idx} must spawn wave enemies");
+
+            // 3. Eliminate all wave enemies -> ReachExit.
+            let kills = ch.apply_explosion_damage([target[0], 0.0, target[1]], 20.0, 250.0);
+            assert_eq!(kills, alive);
+            assert_eq!(ch.alive_enemy_count(), 0);
+            assert_eq!(ch.phase, ChapterPhase::ReachExit);
+            assert!(ch.objective_text().unwrap().contains(car));
+
+            // 4. Return to exit/garage point -> unlocks prototype bonus car and advances rotation.
+            let exit = ch.exit_xz;
+            ch.tick(100, [exit[0], 0.0, exit[1]]);
+            assert!(ch.extreme.is_completed(idx));
+            assert_eq!(ch.extreme.completed_count(), idx + 1);
+            assert_eq!(ch.extreme.last_unlocked_car, Some(car));
+            assert_eq!(ch.active_toast(), Some(unlock_notice));
+
+            if idx + 1 < EXTREME_CHALLENGE_COUNT {
+                assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
+                assert_eq!(ch.extreme.current_index, idx + 1);
+                assert!(!ch.extreme.challenge_accepted);
+                assert_eq!(ch.mission_banner(), Some(unlock_notice));
+            } else {
+                assert_eq!(ch.phase, ChapterPhase::Complete);
+                assert!(ch.extreme.all_completed());
+                assert_eq!(
+                    ch.mission_banner(),
+                    Some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!")
+                );
+            }
+        }
+
+        assert_eq!(
+            ch.extreme.unlocked_cars(),
+            vec![
+                "Crazy Horse",
+                "Black Dragon 4WD",
+                "Manta Prototype",
+                "Flower Power",
+                "HotRod",
+            ]
+        );
     }
 }

@@ -1164,6 +1164,9 @@ fn archive_read<B: ReadEffects>(
                 }
             }};
         }
+        if len == 0 && fp == record.cursor.size {
+            return Ok(0);
+        }
         let target = fp >> 15;
         if target != local.current_block {
             if target < local.current_block && target < local.current_block >> 1 {
@@ -1235,49 +1238,58 @@ fn archive_read<B: ReadEffects>(
             bp = 0;
             let mut written = remaining;
             let rest = len - remaining;
-            local.block_start_file_pointer = local
+            let mut next_block_fp = local
                 .block_start_file_pointer
                 .wrapping_add(local.compressed_block_size + 4);
-            seek!(
-                local
-                    .data_offset
-                    .wrapping_add(local.block_start_file_pointer)
-            );
+            seek!(local.data_offset.wrapping_add(next_block_fp));
             for _ in 0..rest / 32768 {
-                header!(true, false);
+                local.block_start_file_pointer = next_block_fp;
+                header!(true, true);
                 local.current_block = local.current_block.wrapping_add(1);
-                local.block_size = decode!(
-                    output
-                        .get_mut(written..)
-                        .ok_or(OperationError::UnsafeReadState)?,
-                    true
-                );
+                let block_end = written
+                    .checked_add(32768)
+                    .filter(|&end| end <= output.len())
+                    .ok_or(OperationError::UnsafeReadState)?;
+                local.block_size = decode!(&mut output[written..block_end], true);
+                if local.block_size > 32768 {
+                    return Err(OperationError::UnsafeReadState);
+                }
                 written = written
                     .checked_add(local.block_size as usize)
                     .ok_or(OperationError::UnsafeReadState)?;
                 fp = fp.wrapping_add(local.block_size);
-                local.block_start_file_pointer = local
+                next_block_fp = local
                     .block_start_file_pointer
                     .wrapping_add(local.compressed_block_size + 4);
             }
-            header!(true, true);
-            local.current_block = local.current_block.wrapping_add(1);
             let tail = rest % 32768;
-            if tail > 0 {
-                local.block_size = decode!(&mut cache.bytes, true);
-                if tail > cache.bytes.len()
-                    || written
-                        .checked_add(tail)
-                        .filter(|&end| end <= output.len())
-                        .is_none()
-                {
-                    return Err(OperationError::UnsafeReadState);
+            if tail > 0 || local.current_block.wrapping_add(1) < local.block_count {
+                local.block_start_file_pointer = next_block_fp;
+                header!(true, true);
+                local.current_block = local.current_block.wrapping_add(1);
+                if tail > 0 {
+                    record.cache_valid = false;
+                    local.block_size = decode!(&mut cache.bytes, true);
+                    if local.block_size > 32768
+                        || tail > local.block_size as usize
+                        || tail > cache.bytes.len()
+                        || written
+                            .checked_add(tail)
+                            .filter(|&end| end <= output.len())
+                            .is_none()
+                    {
+                        return Err(OperationError::UnsafeReadState);
+                    }
+                    record.cache_valid = true;
+                    output[written..written + tail].copy_from_slice(&cache.bytes[..tail]);
+                    fp = fp.wrapping_add(tail as u32);
+                    bp = tail as u32;
+                    written += tail;
+                } else {
+                    record.cache_valid = false;
                 }
-                output[written..written + tail].copy_from_slice(&cache.bytes[..tail]);
-                fp = fp.wrapping_add(tail as u32);
-                bp = tail as u32;
-                written += tail;
             } else {
+                bp = local.block_size;
                 record.cache_valid = false;
             }
             result = written;
@@ -1982,6 +1994,83 @@ mod tests {
         assert_eq!(out, [5]);
         assert_eq!(handles.inspect(0).unwrap().unwrap().cursor, prior.cursor);
         assert!(handles.inspect(0).unwrap().unwrap().cache_valid);
+    }
+    #[test]
+    fn archive_exact_two_block_single_read_avoids_eof_prefetch_and_keeps_metadata_consistent() {
+        let raw = |v| {
+            let mut b = vec![v; 32769];
+            b[0] = 0;
+            b
+        };
+        // Use a small LZ block (35 bytes) followed by a raw block (32769 bytes)
+        // so block 0 and block 1 have distinct compressed sizes.
+        let mut lz = vec![1, 0xff, 0];
+        for _ in 0..8 {
+            lz.extend_from_slice(&[0, 0x0f, 0xf0, 0x2a]);
+        }
+        let lz_len = lz.len() as u32;
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let handles = archive(trace, &[lz.clone(), raw(0x5b)]);
+        let mut out = vec![0; 65536];
+        assert_eq!(handles.dta_read(0, Some(&mut out)).unwrap(), 65536);
+        assert!(out[..32768].iter().all(|&v| v == 0x2a));
+        assert!(out[32768..].iter().all(|&v| v == 0x5b));
+
+        let record = handles.inspect(0).unwrap().unwrap();
+        assert_eq!(record.cursor.position(), 65536);
+        assert_eq!(record.cursor.block_file_pointer(), 32768);
+        assert!(!record.cache_valid);
+        let cache = handles.inspect_archive_cache(0).unwrap().unwrap();
+        assert_eq!(cache.current_block, 1);
+        assert_eq!(cache.block_start_file_pointer, lz_len + 4);
+        assert_eq!(cache.compressed_block_size, 32769);
+        assert_eq!(cache.previous_compressed_block_size, lz_len);
+
+        // Seeking back into block 1 and then block 0 must reuse consistent
+        // block_start_file_pointer and previous_compressed_block_size.
+        assert_eq!(handles.dta_seek(0, 32768, 0).unwrap(), 32768);
+        let mut one = [0; 1];
+        assert_eq!(handles.dta_read(0, Some(&mut one)).unwrap(), 1);
+        assert_eq!(one, [0x5b]);
+        assert_eq!(handles.dta_seek(0, 0, 0).unwrap(), 0);
+        assert_eq!(handles.dta_read(0, Some(&mut one)).unwrap(), 1);
+        assert_eq!(one, [0x2a]);
+
+        // When a third block exists, an exact 65,536-byte read still prefetches block 2.
+        let trace3 = Arc::new(Mutex::new(Trace::default()));
+        let handles3 = archive(trace3, &[lz, raw(0x5b), raw(0x7c)]);
+        let mut out2 = vec![0; 65536];
+        assert_eq!(handles3.dta_read(0, Some(&mut out2)).unwrap(), 65536);
+        let cache3 = handles3.inspect_archive_cache(0).unwrap().unwrap();
+        assert_eq!(cache3.current_block, 2);
+        assert_eq!(cache3.previous_compressed_block_size, 32769);
+        assert!(!handles3.inspect(0).unwrap().unwrap().cache_valid);
+        assert_eq!(handles3.dta_read(0, Some(&mut one)).unwrap(), 1);
+        assert_eq!(one, [0x7c]);
+    }
+    #[test]
+    fn archive_subsequent_read_at_two_block_eof_returns_zero() {
+        let raw = |v| {
+            let mut b = vec![v; 32769];
+            b[0] = 0;
+            b
+        };
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let handles = archive(trace, &[raw(0x11), raw(0x22)]);
+        let mut all = vec![0; 65536];
+        assert_eq!(handles.dta_read(0, Some(&mut all)), Ok(65536));
+        assert!(all[..32768].iter().all(|&v| v == 0x11));
+        assert!(all[32768..].iter().all(|&v| v == 0x22));
+
+        // A subsequent read at exact 2-block EOF must return Ok(0) cleanly,
+        // never FAILURE or UnsafeReadState.
+        let mut trailing = [0xaa; 16];
+        assert_eq!(handles.dta_read(0, Some(&mut trailing)), Ok(0));
+        assert_eq!(trailing, [0xaa; 16]);
+        assert_eq!(handles.dta_read(0, Some(&mut [])), Ok(0));
+        let record = handles.inspect(0).unwrap().unwrap();
+        assert_eq!(record.cursor.position(), 65536);
+        assert_eq!(record.cursor.size(), 65536);
     }
     #[test]
     fn archive_decoder_overlapping_backreference_and_host_bounds() {

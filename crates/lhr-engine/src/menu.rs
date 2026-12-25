@@ -129,6 +129,7 @@ pub struct MenuUi {
     header: Image,
     paper: Image,
     selected: usize,
+    extreme_enabled: bool,
 }
 impl MenuUi {
     pub fn load(installation: &Installation) -> Result<Self, String> {
@@ -190,13 +191,21 @@ impl MenuUi {
             .items
             .iter()
             .filter(|item| item.kind == *b"ttub")
-            .position(|item| enabled(item.id))
+            .position(|item| item.id == main_menu::MAINMENU_ITEM_NEW_GAME)
+            .or_else(|| {
+                definition
+                    .items
+                    .iter()
+                    .filter(|item| item.kind == *b"ttub")
+                    .position(|item| enabled(item.id))
+            })
             .unwrap_or(0);
         let ui = Self {
             definition,
             labels,
             language,
             selected,
+            extreme_enabled: false,
             font: lhr_assets::parse_font_metrics(&read(&format!("tables/font1{suffix}.gmf"))?)
                 .map_err(|e| e.to_string())?,
             title_font: lhr_assets::parse_font_metrics(&read(&format!(
@@ -225,12 +234,29 @@ impl MenuUi {
             }
         }
         for image in [&ui.atlas, &ui.title_atlas, &ui.header, &ui.paper] {
-            if image.width > 2048 || image.height > 2048 {
+            if image.width == 0
+                || image.height == 0
+                || image.width > 2048
+                || image.height > 2048
+                || image.rgba.len()
+                    < (image.width as usize)
+                        .saturating_mul(image.height as usize)
+                        .saturating_mul(4)
+            {
                 return Err("Menu artwork exceeds supported quota".into());
             }
         }
         Ok(ui)
     }
+    /// Unlock or lock Free Ride Extreme (`990106`) in the interactive host menu.
+    pub fn set_extreme_enabled(&mut self, enabled: bool) {
+        self.extreme_enabled = enabled;
+    }
+
+    fn is_item_enabled(&self, id: u32) -> bool {
+        enabled(id) || (self.extreme_enabled && id == main_menu::MAINMENU_ITEM_FREE_RIDE_EXTREME)
+    }
+
     fn rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.definition
             .items
@@ -256,7 +282,7 @@ impl MenuUi {
                     .rows()
                     .enumerate()
                     .map(|(selection, index)| (selection, self.definition.items[index].id))
-                    .filter(|(_, id)| enabled(*id))
+                    .filter(|(_, id)| self.is_item_enabled(*id))
                     .collect();
                 let selected = if navigation == Navigation::NextId {
                     rows.iter()
@@ -287,7 +313,7 @@ impl MenuUi {
         for _ in 0..rows.len() {
             self.selected =
                 (self.selected as i32 + direction).rem_euclid(rows.len() as i32) as usize;
-            if enabled(self.definition.items[rows[self.selected]].id) {
+            if self.is_item_enabled(self.definition.items[rows[self.selected]].id) {
                 break;
             }
         }
@@ -298,7 +324,7 @@ impl MenuUi {
         for (selection, index) in rows.into_iter().enumerate() {
             let item = &self.definition.items[index];
             let [x, y, w, h] = item.rect;
-            if enabled(item.id)
+            if self.is_item_enabled(item.id)
                 && position[0] >= root[0] + x
                 && position[0] < root[0] + x + w
                 && position[1] >= root[1] + 40.0 + y
@@ -316,7 +342,7 @@ impl MenuUi {
         self.rows().any(|index| {
             let item = &self.definition.items[index];
             let [x, y, w, h] = item.rect;
-            enabled(item.id)
+            self.is_item_enabled(item.id)
                 && position[0] >= root[0] + x
                 && position[0] < root[0] + x + w
                 && position[1] >= root[1] + 40.0 + y
@@ -360,7 +386,11 @@ impl MenuUi {
                 &self.labels[index],
                 rect,
                 false,
-                if !enabled(item.id) { [127; 3] } else { [0; 3] },
+                if !self.is_item_enabled(item.id) {
+                    [127; 3]
+                } else {
+                    [0; 3]
+                },
             );
             if index == self.selected_index() {
                 canvas.rectangle(
@@ -443,13 +473,24 @@ impl MenuUi {
         width
     }
 }
-/// Host admission subset for pointer/keyboard focus: the Lab-hosted original
-/// menu admits New Game and Exit only. The full 13-branch OnClick dispatch
-/// (`action_for_id`, `click_effect`, `main_menu::main_menu_onclick`) is
-/// independent of this gate: it routes every native id, including ones the
-/// host never focuses.
+/// Host admission subset for pointer/keyboard focus: admits all playable
+/// Main Menu items (`Tutorial`, `NewGame`, `LoadGame`, `FreeRide`,
+/// `Carcyclopedia`, `Options`, `Credits`, `Profile`, `Quit`); Free Ride Extreme
+/// (`990106`) stays gated until unlocked via [`MenuUi::set_extreme_enabled`],
+/// matching native `GM_MainMenu::OnCreate` gating.
 fn enabled(id: u32) -> bool {
-    matches!(id, 990103 | 990113)
+    matches!(
+        id,
+        main_menu::MAINMENU_ITEM_TUTORIAL
+            | main_menu::MAINMENU_ITEM_NEW_GAME
+            | main_menu::MAINMENU_ITEM_LOAD_GAME
+            | main_menu::MAINMENU_ITEM_FREE_RIDE
+            | main_menu::MAINMENU_ITEM_CARCYCLOPEDIA
+            | main_menu::MAINMENU_ITEM_OPTIONS
+            | main_menu::MAINMENU_ITEM_CREDITS
+            | main_menu::MAINMENU_ITEM_CHANGE_PROFILE
+            | main_menu::MAINMENU_ITEM_QUIT
+    )
 }
 
 /// Host-decoded Tick navigation keys (Game.exe RVA 0x1ea8c0; sibling
@@ -1499,6 +1540,19 @@ impl Canvas {
         }
     }
     fn image(&mut self, image: &Image, rect: [f32; 4], uv: [f32; 4], tint: Option<[u8; 3]>) {
+        if image.width == 0
+            || image.height == 0
+            || !rect[2].is_finite()
+            || !rect[3].is_finite()
+            || rect[2] <= 0.0
+            || rect[3] <= 0.0
+            || image.rgba.len()
+                < (image.width as usize)
+                    .saturating_mul(image.height as usize)
+                    .saturating_mul(4)
+        {
+            return;
+        }
         for y in (rect[1].max(0.0) as usize)..((rect[1] + rect[3]).ceil().min(600.0) as usize) {
             let sy = ((uv[1] + (y as f32 - rect[1]) / rect[3] * (uv[3] - uv[1]))
                 * image.height as f32)
@@ -1558,6 +1612,7 @@ mod tests {
             header: image(),
             paper: image(),
             selected: 1,
+            extreme_enabled: false,
         }
     }
     #[test]
@@ -2595,5 +2650,30 @@ mod tests {
         assert_eq!(count.count(), 0);
         assert!(count.release());
         assert_eq!(count.count(), 0);
+    }
+
+    #[test]
+    fn enabled_admits_playable_main_menu_actions_and_extreme_unlock() {
+        for id in [
+            main_menu::MAINMENU_ITEM_TUTORIAL,
+            main_menu::MAINMENU_ITEM_NEW_GAME,
+            main_menu::MAINMENU_ITEM_LOAD_GAME,
+            main_menu::MAINMENU_ITEM_FREE_RIDE,
+            main_menu::MAINMENU_ITEM_CARCYCLOPEDIA,
+            main_menu::MAINMENU_ITEM_OPTIONS,
+            main_menu::MAINMENU_ITEM_CREDITS,
+            main_menu::MAINMENU_ITEM_CHANGE_PROFILE,
+            main_menu::MAINMENU_ITEM_QUIT,
+        ] {
+            assert!(enabled(id), "expected main menu item {id} to be enabled");
+        }
+        assert!(!enabled(main_menu::MAINMENU_ITEM_FREE_RIDE_EXTREME));
+
+        let mut ui = fixture();
+        ui.set_extreme_enabled(true);
+        ui.move_selection(1);
+        assert_eq!(ui.activate(), Action::Extreme);
+        ui.move_selection(1);
+        assert_eq!(ui.activate(), Action::Quit);
     }
 }

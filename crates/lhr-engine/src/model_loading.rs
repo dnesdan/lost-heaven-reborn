@@ -1068,14 +1068,21 @@ impl ModelArena {
         if source.kind == 2 {
             // PC RVA 0x21530 order: frame intake before the 0x28 dtaRead;
             // intake failure carries the Light LoadImage fault marker.
+            let light = source
+                .light
+                .as_ref()
+                .ok_or(ModelError::MissingLightRecord(index))?;
             self.graph
-                .apply_light_load_image_checked(key, source.light.as_ref().unwrap(), intake)
+                .apply_light_load_image_checked(key, light, intake)
                 .map_err(ModelError::from)?;
         } else {
             intake.map_err(ModelError::from)?;
         }
         if source.kind == 10 {
-            let joint = source.joint.as_ref().unwrap();
+            let joint = source
+                .joint
+                .as_ref()
+                .ok_or(ModelError::MissingJointRecord(index))?;
             self.graph.apply_joint_load_image_fields(
                 key,
                 SMatrix {
@@ -1085,15 +1092,19 @@ impl ModelArena {
             )?;
         }
         if source.kind == 5 {
-            if let Some(error) = self.load_sector_record(
-                crate::scene_ownership::SectorKey(key),
-                source.sector.as_ref().unwrap(),
-            )? {
+            let sector = source.sector.as_ref().ok_or(ModelError::Sector(
+                crate::frame_sector::SectorError::MissingRecord,
+            ))?;
+            if let Some(error) =
+                self.load_sector_record(crate::scene_ownership::SectorKey(key), sector)?
+            {
                 return Err(ModelError::NativeModelOpenResult(error));
             }
         }
         if source.kind == 12 {
-            let record = source.occluder.as_ref().unwrap();
+            let record = source.occluder.as_ref().ok_or(ModelError::Occluder(
+                crate::frame_occluder::OccluderError::GeometryUnavailable,
+            ))?;
             let key = self.occluder_key(key)?;
             let mut image_error = 0;
             self.occluder_load_geometry(key, &record.vertices, &record.faces, &mut image_error)?;
@@ -2547,7 +2558,11 @@ impl ModelArena {
                     .loaded_visual_resources
                     .as_ref()
                     .ok_or(ModelError::VisualBoundsUnavailable(key))?;
-                let source = self.frame(key)?.source.as_ref().unwrap();
+                let source = self
+                    .frame(key)?
+                    .source
+                    .as_ref()
+                    .ok_or(ModelError::VisualBoundsUnavailable(key))?;
                 for (glow, &material) in record
                     .glows
                     .iter()
@@ -3300,6 +3315,52 @@ impl ModelArena {
     pub fn links(&self, key: FrameKey) -> Result<crate::frame_transform::FrameLinks, ModelError> {
         self.frame_index(key)?;
         Ok(self.graph.links(key)?)
+    }
+    /// Safe script `FRM_LINKTO` reparenting (`I3D_frame::LinkTo` with
+    /// `I3DLINK_UPDMATRIX`): guards against self/ancestor cycles before linking,
+    /// falls back to plain `link_to` if `I3DLINK_UPDMATRIX` hits a degenerate
+    /// matrix, and updates the frame transform. Returns `Ok(true)` when linked
+    /// and `Ok(false)` when skipped by the cycle guard.
+    pub fn link_frame_to_safe(
+        &mut self,
+        child: FrameKey,
+        parent: Option<FrameKey>,
+    ) -> Result<bool, ModelError> {
+        self.frame_index(child)?;
+        if let Some(mut ancestor) = parent {
+            self.frame_index(ancestor)?;
+            let mut reached_root = false;
+            for _ in 0..4096 {
+                if ancestor == child {
+                    return Ok(false);
+                }
+                match self.graph.links(ancestor)?.parent {
+                    Some(next) => ancestor = next,
+                    None => {
+                        reached_root = true;
+                        break;
+                    }
+                }
+            }
+            if !reached_root {
+                return Ok(false);
+            }
+        }
+        match self.link_frame(child, parent, crate::frame_transform::I3DLINK_UPDMATRIX) {
+            Ok(_) => {}
+            Err(ModelError::Frame(
+                FrameError::NumericDomain(_)
+                | FrameError::QuaternionFromMatrixUnavailable
+                | FrameError::DirectionFromVectorsUnavailable,
+            )) => {
+                if self.link_frame(child, parent, 0).is_err() {
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+        let _ = self.update_frame(child);
+        Ok(true)
     }
     /// `I3D_frame::GetChild(index)` over the live hierarchy links (the
     /// frame graph's `child_at` projection); `None` is the NULL return.

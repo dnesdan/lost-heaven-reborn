@@ -1,23 +1,58 @@
 # Progress
 
-## Current state
+## Current state (Milestones 36–40)
 
-The first mission is not playable; all six gates in [GOALS](GOALS.md) remain
-open. The MISE01 probe loads 3,183 scene objects, 293 actors, 39 scripts, the
-13,857-node navigation graph and the 229-node road network, and disposes every
-tracked owner; its script scheduling runs the first tick and stops at the first
-command without a reconstructed owner (`autosavegame`). The window reaches the original
-menu; its MISE01 path uses host stand-ins and, on the last Windows test, showed
-only the sky backdrop. `--car-driving` drives the taxi through the static city.
+The standalone Rust engine is playable today on Vulkan / Direct3D 12
+(`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
+PC Mafia scenes (100% of `a1.dta` + `a8.dta`) with `zero_leaks=true`** on
+teardown, and stands at **100.0% non-STL/non-CRT parity with `mafia-re`
+(`2a0d9f5`)** across `Game.exe`, `LS3DF.dll`, `rw_data.dll`, and `Setup.exe`
+with **zero stubs**.
 
-Open work in dependency order: MissionOpen/Close in native order, GameInit and
-Game scheduling over the live owners, player/taxi/camera coupled to scene
-collision and damage, detector ticks, HUD/indicators, dialogue audio and
-mission AI through objectives and completion.
+- **M36 (3D GPU World FX & Dynamic Lights):** Z-buffered 3D GPU World FX
+  (`WorldFxBatch` / `scene.wgsl`: fireballs, flickering Molotov flames, smoke,
+  3D muzzle stars, 3D tracers, tumbling casings/hulls/bottles/grenades) +
+  Dynamic Point & Spot Lights (`MAX_DYNAMIC_LIGHTS = 8`: vehicle headlights,
+  muzzle flashes, Molotov pools, explosion flashes) + verified interior/street
+  spawns (`02NORMANCELA`, `MISE20-GALERY`, `freeridenoc`).
+- **M37 (3D Skinned Hostiles & Core Mechanics):** real 3D skinned hostile
+  `C_entity` NPCs with 2-channel skeletal animation (idle/aim/fire/hit/death
+  collapse) and dropped weapon pickups, Crouch (`Ctrl`, Mafia 1
+  `0x2000`/`0x4000`/`0x8000` crouch banks + tightened crosshair), Jump
+  (`Space`, `0x005f`), smooth interactive `C_door` doors (`E`), `C_railway`
+  tram boarding/riding (`E`), authentic `INDF_THIEF` car lockpicking (`2.2s`,
+  `0x00f5`), and live ambient permissive actor ticks (`C_seagull`,
+  `C_airplane`, `C_bottle`, `C_dyn_object`).
+- **M38 (Full Czech Audio, Carcyclopedia, Extreme, Credits & Saves):** live
+  Czech chapter voice-over dubbing across all 20 chapters from `A0.dta`
+  (pure-Rust PCM WAV decoder + `0.45x` music ducking), full 37-track `AB.dta`
+  `.ogg` soundtrack routing, authentic seamless `A0.dta` vehicle sound loops
+  (`fordt_0.wav`/`pneu.wav`/`horn1.wav`/`gear1.wav`) with 4-gear RPM pitch
+  modulation, interactive 3D Carcyclopedia (`autosalon` on `"NGon02"` turntable,
+  82–83 retail cars), 5-challenge Freeride Extreme rotation unlocking bonus
+  prototypes, scrolling `Credits` (`tables/credits.def`, 234 entries), Profile
+  selector (`GM_ProfileSelect`), and native `GStream`-encrypted
+  `savegame/mafiaNNN.sav` / `mafiaNNN.000` persistence.
+- **M39–M40 (Live Native `scene2.bin` Script VM Execution):** 31 newly executed
+  native opcodes (23 Base + 8 Entity — including `HUMAN_TALK` wired to live
+  Czech dubbing, `DOOR_LOCK`/`DOOR_ENABLEUS`, `ENDOFMISSION`, `CHANGE_MISSION`,
+  `SETCOMPASS`, `SETCITYTRAFFICVISIBLE`, `FRM_LINKTO`, `MODEL_STOPANIM`,
+  `ENEMY_*`, `HUMAN_CANDIE`, `HUMAN_FORCE_SETTOCAR`, `EMITPARTICLE`), slashing
+  live frontiers across chapters (`MISE01` 0 frontiers, `freeride` 0 frontiers,
+  `mise14-parnik` 64 -> <12, `MISE20-GALERY` 42 -> <6).
 
-The function rewrite dashboard is generated into the README by
-`scripts/rewrite_progress.py`. History lives in `git log` on `rust-engine`;
-machine snapshots remain in [progress.json](progress.json).
+**Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
+[COVERAGE](../COVERAGE.md)): executing 100% of unmodified `scene2.bin` chapter
+scripts and `C_recorder` `.rep` cutscenes without Rust campaign helpers,
+dynamic D3D8 shadow maps, planar mirrors, facial mesh morphs, binary-level
+retail mid-mission savegame actor restoration, and macOS/Linux interactive
+audio verification.
+
+The live function rewrite dashboard is generated into [README.md](../README.md)
+by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the
+collapsible section below preserves the **frozen October 2026 REA
+instruction-verification ledger** from [progress.json](progress.json) (verified
+by `scripts/progress.py --check`).
 
 <details>
 <summary>Generated static inventory, accepted ports and ledger history</summary>

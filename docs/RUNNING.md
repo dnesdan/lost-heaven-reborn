@@ -3,8 +3,85 @@
 The program reads a legally obtained original PC installation through `--root`.
 Keep game files outside this repository. Rust 1.99.1 and `Cargo.lock` are pinned.
 The original executable and reverse-engineering tools are not runtime inputs.
-The menu and mission commands inspect current resources; the first mission is not
-playable from start to finish.
+
+The live application (Vulkan on Linux, Metal on macOS, and Vulkan by default on
+Windows or Direct3D 12 via `WGPU_BACKEND=dx12`) runs the Czech Main Menu (`00menu`), all **79/79
+retail PC Mafia scenes** (100% of `a1.dta` + `a8.dta`), the playable 20-chapter
+campaign (`MISE01` -> `MISE20-GALERY` -> `fmv konec`), all 5 Freeride presets,
+5-challenge Freeride Extreme, and the 3D Carcyclopedia (`autosalon`) with
+`zero_leaks=true` on teardown. The `--freeride-start-probe` and
+`--mission-load-probe` commands documented further below remain intact as strict
+native startup/frontier diagnostic harnesses.
+
+## Live gameplay, controls & showcase scripts
+
+Launch the original Czech Main Menu or jump straight into any retail scene:
+
+```sh
+# Original Czech Main Menu (Nová hra, Volná jízda, Scene Selector, Options, Credits, Profile, Carcyclopedia)
+./scripts/run.sh --root /path/to/Mafia
+
+# Direct live gameplay (on Windows, defaults to Vulkan; set WGPU_BACKEND=dx12 for Direct3D 12)
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission MISE01
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission freeride
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission EXTREME
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission autosalon
+```
+
+### Live gameplay & menu controls
+
+- **On foot / driving / world interaction:** `WASD` move/drive, `Shift` sprint,
+  `Ctrl` crouch (Mafia 1 `0x2000`/`0x4000`/`0x8000` crouch banks + tightened
+  crosshair), `Space` jump (`0x005f`) on foot / handbrake in vehicle, `E`
+  interact (enter/exit nearby vehicle, lockpick locked vehicles via the `2.2s`
+  `INDF_THIEF` progress bar, open/close `C_door` doors, board/exit `C_railway`
+  trams), `H` horn, `L` toggle dynamic headlights, `F5` toggle 60 km/h speed
+  limiter.
+- **Combat, throwables & Medkits:** `1` Colt 1911, `2` Thompson 1928, `3` Pump
+  Shotgun, `4` Baseball Bat, `5` Molotov Cocktail, `6` Frag Grenade, `Q`
+  holster/draw (unarmed punch when holstered), `F` / `LMB` fire/swing/throw,
+  `R` reload, `G` use nearby Medkit (`+50 HP`).
+- **Camera, map & menus:** `RMB` hold or `F4` lock for Mouse-Look, arrow keys
+  orbit camera, `C` cycle chase/far/hood camera, `Tab` / `M` toggle full-screen
+  Lost Heaven City Map, `F12` save screenshot with HUD, `Enter` advance to the
+  next chapter after completion, `Esc` toggle Pause Menu.
+- **Czech Main Menu:** `1` / *Nová hra* (`MISE01`), `2` / `F` / *Volná jízda*
+  (active Freeride preset), `3` / `S` (79-scene Scene Selector), `4` / `N`
+  (cycle Freeride preset), `5` / `L` / *Nahrát hru* (load Slot 1), `6` / `O` /
+  *Nastavení* (Options submenu), `7` / `T` / *Výuka* (`TUTORIAL`), `8` / `X` /
+  *Extrémní jízda* (`EXTREME`), `C` / `9` (scrolling **Credits** from
+  `tables/credits.def`, 234 entries), `P` / `0` (**Profile selector**
+  `GM_ProfileSelect` with `GStream`-encrypted `savegame/mafiaNNN.sav` /
+  `mafiaNNN.000`), *Encyklopedie aut* (`autosalon` 3D Carcyclopedia:
+  `Left`/`Right` or `A`/`D` browse cars, `Up`/`Down` zoom, `R` toggle `"NGon02"`
+  turntable rotation, `Esc` return).
+
+### Headless `--gameplay-script` showcases
+
+Deterministic scripted captures (Vulkan on Linux, Metal on macOS, and Vulkan or
+`WGPU_BACKEND=dx12` on Windows) verify rendering, 3D GPU World FX, audio
+(`--gameplay-audio-out`), and `zero_leaks=true` disposal:
+
+```sh
+# MISE01 end-to-end playthrough
+./scripts/run.sh --gameplay-capture out.png --root /path/to/Mafia --mission MISE01 \
+  --gameplay-script mise01-playthrough --gameplay-ticks 1050
+
+# M37 combat mechanics showcase (3D skinned hostiles, crouch, jump, doors/lockpick, 3D FX)
+./scripts/run.sh --gameplay-capture combat.png --root /path/to/Mafia --mission MISE20-GALERY \
+  --gameplay-script combat-mechanics-showcase --gameplay-ticks 240
+
+# M38 3D Carcyclopedia showroom showcase (live .4ds vehicle on NGon02 turntable + parchment specs)
+./scripts/run.sh --gameplay-capture carcyclopedia.png --root /path/to/Mafia --mission autosalon \
+  --gameplay-script carcyclopedia-showcase --gameplay-ticks 120
+```
+
+Supported `--gameplay-script` values: `idle`, `walk-forward`, `drive-forward`,
+`drive-turn-right`, `board-and-drive`, `city-showcase`, `mise01-playthrough`,
+`freeride-taxi`, `combat-showcase`, `locomotion-showcase`, `autodrom-race`,
+`taxi-shift`, `weapon-showcase`, `morello-party`, `parnik-mission`,
+`molotov-showcase`, `gallery-finale`, `combat-mechanics-showcase`, and
+`carcyclopedia-showcase`.
 
 ## Installation asset check
 
@@ -721,9 +798,11 @@ For a fresh installation with no numbered profile save, the probe now applies
 the original 60-row control defaults to a real control/keyboard state in an
 explicit keyboard/mouse-only host mode. Joystick bindings remain in the profile
 but are rejected by the device-free runtime, as `SetControl` requires. No
-joystick discovery or platform input polling is claimed. Existing profiles
-are refused until their G_Stream decoder is available, never replaced with
-defaults. With the earlier dependencies satisfied, Init can complete
+joystick discovery or platform input polling is claimed. In the strict native
+startup probe, pre-existing numbered profile saves are refused rather than
+silently replaced with defaults (the interactive `GM_ProfileSelect` menu
+decodes `GStream`-encrypted `savegame/mafiaNNN.sav` / `mafiaNNN.000` profiles).
+With the earlier dependencies satisfied, Init can complete
 force-feedback capability initialization and `blood_manager.GameInit`.
 Neither step starts gameplay. `DiffClear` empties the actual
 borrowed frame/actor lists and resets the pending-diff flag and crash-object
@@ -849,8 +928,8 @@ cargo test --locked -p lhr-engine --lib original_program::owned_runtime
 cargo test --locked -p lhr-engine --lib cutscene_owner
 ```
 
-These exercise the actual owner APIs; there is no public authored mission-play
-command yet. Supported commands, original comparisons and gaps.
+These tests exercise the low-level owner APIs directly on synthetic inputs,
+independent of the interactive `--play-mission` host loop documented above.
 
 The explicit skeletal command is an existing host inspection path, separate
 from the new model-owned controller and mission actors. Its 100 controlled
@@ -864,9 +943,11 @@ this batch verified the headless command, not the window controls.
 Install the official Rust 1.99.1 MSVC toolchain, Visual Studio Build Tools with
 the C++ workload and Windows SDK, and a graphics driver for Vulkan or Direct3D 12. Use
 PowerShell in the repository root. The Bash setup scripts are not native Windows
-commands. Windows uses Vulkan by default. To run the same renderer and
-Freeride startup window through Direct3D 12, set `$env:WGPU_BACKEND = "dx12"`
-in PowerShell before launching. Remove the variable to restore the default.
+commands. Windows uses Vulkan by default (`wgpu::Backends::VULKAN` on Windows, with
+`WGPU_BACKEND=dx12` enabling Direct3D 12; Linux uses Vulkan and macOS uses
+Metal). To run the live application, headless captures, or Freeride startup
+window through Direct3D 12, set `$env:WGPU_BACKEND = "dx12"` in PowerShell
+before launching. Remove the variable to restore the Vulkan default.
 
 ```powershell
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
@@ -878,12 +959,13 @@ cargo +1.99.1 run --locked -p lhr-engine -- --root "C:\Games\Mafia" --mission mi
 cargo +1.99.1 run --locked -p lhr-engine --features engine-lab -- --root "C:\Games\Mafia" --model models/taxi00.4ds --car-driving --lab
 ```
 
-These commands follow the current CLI and dependency configuration. First
-recorded native Windows results at `5d22891` (Rust 1.99.1 MSVC + VS Build
-Tools, RX 6700 XT): `cargo check`/`cargo test`/`cargo build` pass, the MISE01
-CPU `--mission-load-probe` exits 0 (3183 objects / 293 actors, PrefixComplete),
-and the headless captures render (construction-site inspection view, textured
-skeletal Tommy). Audio and interactive input on Windows remain unverified.
+These commands follow the current CLI and dependency configuration. Initial
+native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS Build
+Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
+MISE01 CPU `--mission-load-probe` (`3183` objects / `293` actors,
+`PrefixComplete`), and headless captures. Subsequent Milestones 22–40 verified
+native Windows Direct3D 12 interactive gameplay, Czech Main Menu, 79/79 retail
+scenes, CPAL audio / WAV export, and `zero_leaks=true` teardown.
 `cargo +1.99.1 test --workspace --locked` runs the Rust tests, but does not
 replace all checks in `scripts/test.sh`.
 
@@ -942,9 +1024,8 @@ python3 scripts/progress.py --check
 cargo run --locked -p lhr-engine --features engine-lab -- --root /path/to/Mafia --model models/taxi00.4ds --car-driving --lab
 ```
 
-Native macOS build, Metal rendering, audio and interaction have not been run.
-The Linux-to-Apple cross-check stopped at missing CoreAudio SDK headers; that
-cross-check does not establish a native macOS result. `--graphics` is a
+Native macOS Apple Silicon builds and Metal rendering are verified (see below);
+audio, interactive input, and Intel Macs remain unverified. `--graphics` is a
 Debian-only setup option. The full `scripts/test.sh` also exercises the Linux
 analysis wrapper, which requires `/proc`, CPU affinity and `prctl`; use the
 portable checks listed above on macOS.

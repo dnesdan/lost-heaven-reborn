@@ -652,6 +652,127 @@ impl<D> LookupWorldBackend for MissionLookupWorld<'_, D> {
             .set_player_controls_locked(locked)
             .map_err(|error| LookupError::Backend(format!("{error:?}")))
     }
+    fn set_door_locked(
+        &mut self,
+        actor: ActorReferenceId,
+        locked: bool,
+    ) -> Result<(), LookupError> {
+        match self.world.set_door_locked(actor, locked) {
+            Ok(()) | Err(crate::actor_world::ActorWorldError::NotDoor) => Ok(()),
+            Err(error) => Err(LookupError::Backend(format!("{error:?}"))),
+        }
+    }
+    fn set_door_enable_using(
+        &mut self,
+        actor: ActorReferenceId,
+        enabled: bool,
+    ) -> Result<(), LookupError> {
+        match self.world.set_door_enable_using(actor, enabled) {
+            Ok(()) | Err(crate::actor_world::ActorWorldError::NotDoor) => Ok(()),
+            Err(error) => Err(LookupError::Backend(format!("{error:?}"))),
+        }
+    }
+    fn human_is_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, LookupError> {
+        self.world
+            .human_is_weapon(actor, weapon_id)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
+    fn human_can_add_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, LookupError> {
+        self.world
+            .human_can_add_weapon(actor, weapon_id)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
+    fn set_actor_placement(
+        &mut self,
+        actor: ActorReferenceId,
+        target_frame: FrameReferenceId,
+    ) -> Result<(), LookupError> {
+        let Some(actor_frame) = self.world.lookup_actor_frame(actor)? else {
+            return Ok(());
+        };
+        let target_key = FrameKey(target_frame.identity());
+        let actor_key = FrameKey(actor_frame.identity());
+        if self.arena.lookup_reference(target_key) != target_frame
+            || self.arena.lookup_reference(actor_key) != actor_frame
+        {
+            return Ok(());
+        }
+        if let Ok(pos) = self.arena.frame_world_position(target_key) {
+            if pos.iter().all(|v| v.is_finite()) {
+                let _ = self.arena.set_frame_position(actor_key, pos);
+            }
+        }
+        if let Ok(dir) = self.arena.frame_world_direction(target_key) {
+            let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            if dir.iter().all(|v| v.is_finite()) && len_sq > 1e-10 {
+                let _ = self.arena.set_frame_direction(actor_key, dir, 0.0);
+                if let Ok(human) = self.world.human_mut(actor) {
+                    human.set_dir(dir);
+                }
+            }
+        }
+        let _ = self.arena.update_frame(actor_key);
+        Ok(())
+    }
+    fn entity_ai_state(&self, actor: ActorReferenceId) -> Result<Option<u32>, LookupError> {
+        self.world
+            .entity_ai_state(actor)
+            .map_err(|error| LookupError::Backend(format!("{error:?}")))
+    }
+    fn link_frame_to(
+        &mut self,
+        child: FrameReferenceId,
+        parent: Option<FrameReferenceId>,
+    ) -> Result<(), LookupError> {
+        let child_key = FrameKey(child.identity());
+        if self.arena.lookup_reference(child_key) != child {
+            return Ok(());
+        }
+        let parent_key = match parent {
+            Some(p) => {
+                let key = FrameKey(p.identity());
+                if self.arena.lookup_reference(key) != p {
+                    return Ok(());
+                }
+                Some(key)
+            }
+            None => {
+                let Ok(scene) = self.active_scene() else {
+                    return Ok(());
+                };
+                let Some(primary_sector) = scene.sectors.first() else {
+                    return Ok(());
+                };
+                Some(primary_sector.frame())
+            }
+        };
+        let _ = self.arena.link_frame_to_safe(child_key, parent_key);
+        Ok(())
+    }
+    fn stop_model_anim(&mut self, frame: FrameReferenceId) -> Result<(), LookupError> {
+        let key = FrameKey(frame.identity());
+        if self.arena.lookup_reference(key) != frame {
+            return Ok(());
+        }
+        if self
+            .arena
+            .state(key)
+            .is_ok_and(|state| state.kind == crate::frame_transform::FrameKind::Model)
+        {
+            let _ = self
+                .arena
+                .stop_original_model_animation(crate::model_loading::ModelKey(key), 0);
+        }
+        Ok(())
+    }
 }
 impl<D: MissionProgramDiagnostic> RuntimeLookupWorld for MissionLookupWorld<'_, D> {
     fn freeride_traffic_setup(&mut self) -> Result<(), RuntimeError> {

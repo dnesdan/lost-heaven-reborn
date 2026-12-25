@@ -209,6 +209,44 @@ pub struct SceneSelectorOverlay {
     pub footer_hint: String,
 }
 
+/// 1930s parchment Carcyclopedia info plate displayed during `autosalon`
+/// (`GM_Carcyclopedia`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarcyclopediaHudCard {
+    pub car_name: String,
+    pub manufacturer_class: String,
+    pub index_label: String,
+    pub color_count: u32,
+    pub description_lines: Vec<String>,
+    pub auto_rotate: bool,
+    pub footer_hint: String,
+}
+
+impl CarcyclopediaHudCard {
+    /// Canonical Czech showroom control hint for the Carcyclopedia plate.
+    pub const DEFAULT_FOOTER_HINT: &'static str = "[<- / ->] Další vůz   [R] Otáčení   [Esc] Zpět";
+}
+
+/// Single formatted entry in the 1930s Mafia Credits screen (`tables/credits.def`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreditsOverlayLine {
+    pub credit_type: u32,
+    pub y: f32,
+    pub title: String,
+    pub text: String,
+    pub text2: String,
+}
+
+/// Full-screen 1930s Mafia parchment/noir Credits screen overlay (`tables/credits.def`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreditsOverlay {
+    pub header: String,
+    pub lines: Vec<CreditsOverlayLine>,
+    pub scroll_y: f32,
+    pub total_height: f32,
+    pub footer_hint: String,
+}
+
 /// Screen-projected thrown Molotov cocktail or Frag Grenade projectile for HUD FX rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ThrownProjectileHudFx {
@@ -372,9 +410,25 @@ pub struct LiveHudTelemetry {
     /// Optional contextual interaction prompt pill rendered cleanly above the subtitle bar
     /// (e.g. `"[G] Lékárnička (+50 HP)"` or `"[Enter] Další kapitola -> ..."`).
     pub interaction_prompt: Option<String>,
+    /// Authentic Mafia 1 `INDF_THIEF` lockpick progress (`Some(0.0..=1.0)`) while
+    /// picking a locked vehicle door.
+    pub lockpick_progress: Option<f32>,
+    /// `true` while Tommy is crouching (tightens dynamic crosshair & shows `"KRČENÍ"` badge).
+    pub crouching: bool,
+    /// `true` while Tommy is riding a Lost Heaven streetcar / tram (shows `"TRAMVAJ  [E] Vystoupit"`).
+    pub in_tram: bool,
     /// Optional 1930s Mafia chapter title or chapter-complete banner
     /// (e.g. `"KAPITOLA 8 — KNĚZ (HOTEL CORLEONE)"`).
     pub chapter_banner: Option<String>,
+    /// When `true`, suppresses the 5 legacy 2D software world-FX draw calls
+    /// (`draw_exhaust_smoke`, `draw_engine_damage_smoke`, `draw_muzzle_flash`,
+    /// `draw_ballistics_fx`, `draw_explosions_and_fire_fx`) so Z-buffered 3D
+    /// GPU world FX render without flat 2D double-draw overlap.
+    pub suppress_2d_world_fx: bool,
+    /// Optional 1930s parchment Carcyclopedia info plate (`autosalon` / `GM_Carcyclopedia`).
+    pub carcyclopedia: Option<CarcyclopediaHudCard>,
+    /// Optional 1930s Mafia parchment/noir Credits screen (`tables/credits.def`).
+    pub credits_screen: Option<CreditsOverlay>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -433,7 +487,13 @@ impl Default for LiveHudTelemetry {
             hostile_blips: Vec::new(),
             medkit_blip: None,
             interaction_prompt: None,
+            lockpick_progress: None,
+            crouching: false,
+            in_tram: false,
             chapter_banner: None,
+            suppress_2d_world_fx: false,
+            carcyclopedia: None,
+            credits_screen: None,
         }
     }
 }
@@ -1164,7 +1224,7 @@ pub fn telemetry_from_session_with_text(
             mission_label
         };
         crate::campaign_missions::chapter_descriptor_for_mission(lookup_name).map(|desc| {
-            if desc.chapter_number > 0 {
+            if (1..=20).contains(&desc.chapter_number) {
                 format!("KAPITOLA {} — {}", desc.chapter_number, desc.czech_title)
             } else {
                 desc.czech_title.to_string()
@@ -1173,6 +1233,19 @@ pub fn telemetry_from_session_with_text(
     } else {
         None
     };
+
+    let lockpick_progress = tick_state
+        .lockpick_progress()
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 1.0));
+    let crouching = tick_state.is_crouching();
+    let in_tram = tick_state.is_in_tram();
+
+    let session_prompt = tick_state
+        .interaction_prompt()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let interaction_prompt = if let Some(next_scene) = next_transition_target {
         Some(format!("[Enter] Další kapitola -> {next_scene}"))
@@ -1184,10 +1257,10 @@ pub fn telemetry_from_session_with_text(
         {
             Some("[G] Lékárnička (+50 HP)".to_string())
         } else {
-            None
+            session_prompt
         }
     } else {
-        None
+        session_prompt
     };
 
     let weapon_label = Some(
@@ -1256,7 +1329,13 @@ pub fn telemetry_from_session_with_text(
         hostile_blips,
         medkit_blip,
         interaction_prompt,
+        lockpick_progress,
+        crouching,
+        in_tram,
         chapter_banner,
+        suppress_2d_world_fx: false,
+        carcyclopedia: None,
+        credits_screen: None,
     };
 
     if !tick_state.grenade_explosions.projectiles.is_empty()
@@ -1330,6 +1409,71 @@ pub fn build_hud_overlay_vertices(
     let w = viewport[0] as f32;
     let h = viewport[1] as f32;
     let mut quads = Vec::with_capacity(96);
+
+    if telemetry.credits_screen.is_some() {
+        let pad_x = (w * 0.06).clamp(4.0, 64.0);
+        let pad_y = (h * 0.05).clamp(4.0, 48.0);
+        let cw = (w - 2.0 * pad_x).max(1.0);
+        let ch = (h - 2.0 * pad_y).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            0.0,
+            0.0,
+            w,
+            h,
+            rgba_u8_to_f32(COL_MODAL_SCRIM),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            pad_x,
+            pad_y,
+            cw,
+            ch,
+            rgba_u8_to_f32(COL_BRASS_HIGHLIGHT),
+        );
+        let bw = (2.0 * layout.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            pad_x + bw,
+            pad_y + bw,
+            (cw - 2.0 * bw).max(1.0),
+            (ch - 2.0 * bw).max(1.0),
+            rgba_u8_to_f32(COL_MODAL_BG),
+        );
+        return quads;
+    }
+
+    if telemetry.carcyclopedia.is_some() {
+        let geom = carcyclopedia_plate_geometry(viewport[0], viewport[1]);
+        let bw = (2.0 * geom.scale).max(1.0);
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            geom.x,
+            geom.y,
+            geom.w,
+            geom.h,
+            rgba_u8_to_f32(COL_BRASS_OUTER),
+        );
+        push_rect_quad(
+            &mut quads,
+            w,
+            h,
+            geom.x + bw,
+            geom.y + bw,
+            (geom.w - 2.0 * bw).max(1.0),
+            (geom.h - 2.0 * bw).max(1.0),
+            rgba_u8_to_f32(COL_PARCHMENT_BG),
+        );
+        return quads;
+    }
 
     // 1. Top-left circular brass-rimmed mini-radar.
     push_polygon_disc_quads(
@@ -2232,6 +2376,23 @@ pub fn composite_hud_rgba8_with_assets(
         height: height as i32,
     };
 
+    if let Some(ref credits) = telemetry.credits_screen {
+        draw_credits_screen_overlay(&mut canvas, credits, assets);
+        return;
+    }
+
+    if let Some(ref card) = telemetry.carcyclopedia {
+        draw_carcyclopedia_info_plate(&mut canvas, card, assets);
+        if let Some(ref selector) = telemetry.scene_selector {
+            draw_scene_selector_overlay(&mut canvas, selector, assets);
+        } else if let Some(ref options) = telemetry.options_menu {
+            draw_pause_menu_overlay(&mut canvas, options, assets);
+        } else if let Some(ref pause) = telemetry.pause_menu {
+            draw_pause_menu_overlay(&mut canvas, pause, assets);
+        }
+        return;
+    }
+
     if telemetry.cutscene_letterbox {
         draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
         if let Some(ref selector) = telemetry.scene_selector {
@@ -2245,17 +2406,20 @@ pub fn composite_hud_rgba8_with_assets(
     }
 
     draw_rain_streaks(&mut canvas, telemetry);
-    draw_exhaust_smoke(&mut canvas, telemetry);
-    draw_engine_damage_smoke(&mut canvas, telemetry);
-    draw_muzzle_flash(&mut canvas, telemetry);
-    draw_ballistics_fx(&mut canvas, &layout, telemetry);
-    draw_explosions_and_fire_fx(&mut canvas, &layout, telemetry);
+    if !telemetry.suppress_2d_world_fx {
+        draw_exhaust_smoke(&mut canvas, telemetry);
+        draw_engine_damage_smoke(&mut canvas, telemetry);
+        draw_muzzle_flash(&mut canvas, telemetry);
+        draw_ballistics_fx(&mut canvas, &layout, telemetry);
+        draw_explosions_and_fire_fx(&mut canvas, &layout, telemetry);
+    }
     draw_damage_flash(&mut canvas, telemetry);
     draw_blood_splash(&mut canvas, &layout, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
     draw_cash_badge(&mut canvas, &layout, telemetry, assets);
     draw_health_card(&mut canvas, &layout, telemetry, assets);
     draw_weapon_card(&mut canvas, &layout, telemetry, assets);
+    draw_crouch_stance_badge(&mut canvas, &layout, telemetry, assets);
     draw_aim_crosshair(&mut canvas, &layout, telemetry);
     if telemetry.in_car {
         draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
@@ -2266,9 +2430,40 @@ pub fn composite_hud_rgba8_with_assets(
         }
     }
     draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
-    draw_mission_banner(&mut canvas, &layout, telemetry, assets);
-    draw_chapter_banner(&mut canvas, &layout, telemetry, assets);
-    draw_status_toast(&mut canvas, &layout, telemetry, assets);
+    let active_mission_banner = telemetry
+        .mission_banner
+        .as_deref()
+        .map(clean_hud_localized_text)
+        .filter(|s| !s.is_empty());
+    let active_chapter_banner = telemetry
+        .chapter_banner
+        .as_deref()
+        .map(clean_hud_localized_text)
+        .filter(|s| !s.is_empty());
+    if active_mission_banner.is_some() {
+        draw_mission_banner(&mut canvas, &layout, telemetry, assets);
+    } else if active_chapter_banner.is_some() {
+        draw_chapter_banner(&mut canvas, &layout, telemetry, assets);
+    }
+    let toast_duplicates_banner = telemetry
+        .status_toast
+        .as_deref()
+        .map(clean_hud_localized_text)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|toast| {
+            let toast_lower = toast.to_lowercase();
+            active_mission_banner
+                .as_deref()
+                .is_some_and(|b| b.to_lowercase() == toast_lower)
+                || active_chapter_banner
+                    .as_deref()
+                    .is_some_and(|b| b.to_lowercase() == toast_lower)
+        });
+    if !toast_duplicates_banner {
+        draw_status_toast(&mut canvas, &layout, telemetry, assets);
+    }
+    draw_tram_riding_badge(&mut canvas, &layout, telemetry, assets);
+    draw_lockpick_progress_bar(&mut canvas, &layout, telemetry, assets);
     draw_interaction_prompt(&mut canvas, &layout, telemetry, assets);
     draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
     draw_objective_card(&mut canvas, &layout, telemetry, assets);
@@ -2360,6 +2555,12 @@ const COL_MODAL_SCRIM: [u8; 4] = [8, 7, 6, 178];
 const COL_MODAL_BG: [u8; 4] = [18, 15, 13, 242];
 const COL_MODAL_HEADER_BG: [u8; 4] = [44, 14, 14, 244];
 const COL_MODAL_ACTIVE_ROW: [u8; 4] = [138, 24, 20, 234];
+const COL_PARCHMENT_BG: [u8; 4] = [226, 208, 174, 240];
+const COL_PARCHMENT_HEADER_BG: [u8; 4] = [88, 22, 18, 238];
+const COL_PARCHMENT_INK: [u8; 4] = [34, 22, 14, 255];
+const COL_PARCHMENT_MUTED_INK: [u8; 4] = [78, 54, 34, 255];
+const COL_PARCHMENT_BORDER_OUTER: [u8; 4] = [96, 66, 36, 248];
+const COL_PARCHMENT_BORDER_INNER: [u8; 4] = [148, 108, 58, 232];
 const COL_MODAL_ROW_ALT: [u8; 4] = [28, 24, 20, 110];
 const COL_POLICE_NAVY_BG: [u8; 4] = [14, 24, 48, 232];
 const COL_POLICE_NAVY_WANTED_BG: [u8; 4] = [20, 18, 42, 238];
@@ -4264,9 +4465,14 @@ struct ObjectiveCardGeometry {
 }
 
 fn clean_hud_localized_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let normalized = if raw.contains('~') {
+        std::borrow::Cow::Owned(raw.replace("~~", "\n").replace('~', " "))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let mut out = String::with_capacity(normalized.len());
     let mut pending_space = false;
-    for ch in raw.chars() {
+    for ch in normalized.chars() {
         if ch == '\n' || ch == '\r' || ch == '$' {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -5827,8 +6033,7 @@ fn draw_status_toast(
         if below_banner > y {
             y = below_banner.clamp(0.0, (h - pill_h).max(0.0));
         }
-    }
-    if let Some(chapter) =
+    } else if let Some(chapter) =
         chapter_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     {
         let below_chapter = chapter.y + chapter.h + (6.0 * sc).max(2.0);
@@ -6066,7 +6271,12 @@ fn draw_aim_crosshair(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &L
     let spread = sanitize_unit(telemetry.crosshair_spread);
     let hit_flash = sanitize_unit(telemetry.crosshair_hit_flash);
 
-    let gap = (4.0 + spread * 14.0) * sc;
+    let base_gap = (4.0 + spread * 14.0) * sc;
+    let gap = if telemetry.crouching {
+        base_gap * 0.65
+    } else {
+        base_gap
+    };
     let tick_len = (7.5 * sc).max(1.0);
     let tick_thick = (2.0 * sc).max(1.0);
     let outline_pad = 1.0;
@@ -7549,6 +7759,457 @@ struct InteractionPromptGeometry {
     display: String,
 }
 
+fn is_modal_or_map_open(telemetry: &LiveHudTelemetry) -> bool {
+    telemetry.pause_menu.is_some()
+        || telemetry.options_menu.is_some()
+        || telemetry.scene_selector.is_some()
+        || telemetry.full_map_open
+}
+
+#[derive(Clone, Debug)]
+struct LockpickBarGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    track_x: f32,
+    track_y: f32,
+    track_w: f32,
+    track_h: f32,
+    progress: f32,
+}
+
+fn lockpick_bar_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<LockpickBarGeometry> {
+    let raw_progress = telemetry.lockpick_progress?;
+    if width == 0
+        || height == 0
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || is_modal_or_map_open(telemetry)
+    {
+        return None;
+    }
+
+    let progress = sanitize_unit(raw_progress);
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (12.0 * sc).max(2.0);
+    let avail_w = (w - 2.0 * margin).max(8.0);
+    let panel_w = (w * 0.32)
+        .clamp((110.0 * sc).min(avail_w), avail_w)
+        .max(8.0);
+    let panel_h = (42.0 * sc).min((h * 0.18).max(8.0)).max(8.0);
+    let x = ((w - panel_w) * 0.5).clamp(0.0, (w - panel_w).max(0.0));
+
+    let gap = (8.0 * sc).max(2.0);
+    let mut y = (h * 0.78 - panel_h * 0.5).clamp(0.0, (h - panel_h).max(0.0));
+    if let Some(sub) = subtitle_bar_geometry(width, height, layout, telemetry) {
+        let max_y = (sub.y - gap - panel_h).max(0.0);
+        if y > max_y {
+            y = max_y;
+        }
+    }
+
+    let pad_x = (12.0 * sc).max(2.0).min(panel_w * 0.25);
+    let track_x = x + pad_x;
+    let track_w = (panel_w - 2.0 * pad_x).max(4.0);
+    let track_h = (11.0 * sc).min(panel_h * 0.34).max(2.5);
+    let track_y = (y + panel_h - (7.0 * sc).max(2.0) - track_h)
+        .clamp(y + 1.0, (y + panel_h - track_h).max(y));
+
+    Some(LockpickBarGeometry {
+        x,
+        y,
+        w: panel_w,
+        h: panel_h,
+        track_x,
+        track_y,
+        track_w,
+        track_h,
+        progress,
+    })
+}
+
+/// Authentic Mafia 1 `INDF_THIEF` lockpick progress bar centered above the
+/// subtitle bar (`y ≈ 78%`, width `32%`) with dark 1930s parchment/charcoal
+/// backing, double gold-brass border, smooth crimson-to-amber fill bar, and
+/// Czech label `"PÁČENÍ ZÁMKU..."`.
+fn draw_lockpick_progress_bar(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) =
+        lockpick_bar_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    // Soft drop shadow + dark 1930s parchment/charcoal backing.
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 148],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, [26, 20, 15, 234]);
+
+    // Double gold-brass Art-Deco border.
+    let outer_t = (1.8 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_HIGHLIGHT);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = outer_t + (1.2 * sc).max(0.8);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.9 * sc).max(0.6),
+            COL_BRASS_OUTER,
+        );
+    }
+
+    // Czech label `"PÁČENÍ ZÁMKU..."` centered above the progress bar track.
+    if sc >= 0.45 && geom.h >= 18.0 {
+        let label = "PÁČENÍ ZÁMKU...";
+        let font = hud_font(assets);
+        let line_h = (12.5 * sc).clamp(8.5, 14.5);
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = (geom.x + (geom.w - tw) * 0.5)
+            .clamp(geom.x + 2.0, (geom.x + geom.w - 2.0).max(geom.x + 2.0));
+        let top_space = (geom.track_y - geom.y).max(line_h);
+        let ty = if font.is_some() {
+            geom.y + ((top_space - line_h) * 0.5).max(2.0 * sc)
+        } else {
+            geom.y + ((top_space - 7.0) * 0.5).max(2.0 * sc)
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_IVORY_BRIGHT, true);
+    }
+
+    // Recessed progress bar track + crimson-to-amber gradient fill.
+    canvas.fill_rect(
+        geom.track_x,
+        geom.track_y,
+        geom.track_w,
+        geom.track_h,
+        COL_PANEL_RECESS,
+    );
+    canvas.stroke_rect(
+        geom.track_x - 1.0,
+        geom.track_y - 1.0,
+        geom.track_w + 2.0,
+        geom.track_h + 2.0,
+        (1.0 * sc).max(0.8),
+        COL_BRASS_SHADOW,
+    );
+
+    if geom.progress > 0.001 {
+        let fill_w = (geom.track_w * geom.progress).clamp(1.0, geom.track_w);
+        let cols = (fill_w.ceil() as i32).max(1);
+        let inv_track = geom.track_w.max(1.0).recip();
+        for c in 0..cols {
+            let cx = geom.track_x + c as f32;
+            let sw = ((geom.track_x + fill_w) - cx).clamp(0.0, 1.0);
+            if sw <= 0.0 {
+                break;
+            }
+            let t = ((c as f32 + 0.5) * inv_track).clamp(0.0, 1.0);
+            let col = [
+                lerp_u8(186, 238, t),
+                lerp_u8(28, 174, t),
+                lerp_u8(22, 48, t),
+                248,
+            ];
+            canvas.fill_rect(cx, geom.track_y, sw, geom.track_h, col);
+        }
+        // Subtle specular amber highlight along the top edge of the fill.
+        let hi_h = (2.0 * sc).max(1.0).min(geom.track_h * 0.35);
+        canvas.fill_rect(
+            geom.track_x,
+            geom.track_y,
+            fill_w,
+            hi_h,
+            [255, 224, 152, 92],
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CrouchBadgeGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn crouch_badge_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) -> Option<CrouchBadgeGeometry> {
+    if !telemetry.crouching
+        || telemetry.in_car
+        || width == 0
+        || height == 0
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || is_modal_or_map_open(telemetry)
+    {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let gap = (8.0 * sc).max(2.0);
+    let font = hud_font(assets);
+    let line_h = (11.5 * sc).clamp(8.5, 13.5);
+    let tw = measure_hud_text("KRČENÍ", font, line_h, 1);
+    let pad_x = (10.0 * sc).max(2.0);
+    let badge_w = (tw + 2.0 * pad_x)
+        .max(66.0 * sc)
+        .min((w * 0.28).max(12.0))
+        .max(8.0);
+    let badge_h = (24.0 * sc).min((h * 0.14).max(6.0)).max(6.0);
+
+    let health_right = if assets.and_then(|a| a.int_hud.as_ref()).is_some() {
+        let plate_w = (204.0 * sc).min((w * 0.46).max(12.0));
+        layout.card_x.clamp(0.0, (w - plate_w).max(0.0)) + plate_w
+    } else {
+        layout.card_x + layout.card_w
+    };
+    let x = (health_right + gap).clamp(0.0, (w - badge_w).max(0.0));
+    let y = (h - margin - badge_h).clamp(0.0, (h - badge_h).max(0.0));
+
+    Some(CrouchBadgeGeometry {
+        x,
+        y,
+        w: badge_w,
+        h: badge_h,
+    })
+}
+
+/// Clean 1930s `"KRČENÍ"` stance badge rendered next to Tommy's bottom-left
+/// health/weapon plate while crouching on foot.
+fn draw_crouch_stance_badge(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) = crouch_badge_geometry(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        assets,
+    ) else {
+        return;
+    };
+    let sc = layout.scale;
+
+    canvas.fill_rect(
+        geom.x + 1.5 * sc,
+        geom.y + 1.5 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 128],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PANEL_BG);
+
+    let border_t = (1.4 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, border_t, COL_BRASS_OUTER);
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if sc >= 0.50 {
+        let label = "KRČENÍ";
+        let font = hud_font(assets);
+        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let ty = if font.is_some() {
+            geom.y + (geom.h - line_h) * 0.5
+        } else {
+            geom.y + (geom.h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_BRASS_HIGHLIGHT, true);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TramBadgeGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn tram_badge_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) -> Option<TramBadgeGeometry> {
+    if !telemetry.in_tram
+        || width == 0
+        || height == 0
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || is_modal_or_map_open(telemetry)
+    {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (14.0 * sc).max(3.0);
+    let badge_h = (26.0 * sc).min((h * 0.14).max(6.0)).max(6.0);
+
+    let label = "TRAMVAJ  [E] Vystoupit";
+    let font = hud_font(assets);
+    let line_h = (12.5 * sc).clamp(8.5, 14.5);
+    let tw = measure_hud_text(label, font, line_h, 1);
+    let max_w = (w - 2.0 * margin).max(12.0);
+    let badge_w = (tw + 2.0 * pad_x + (10.0 * sc).max(2.0))
+        .max((150.0 * sc).min(max_w))
+        .min(max_w)
+        .max(8.0);
+    let x = ((w - badge_w) * 0.5).clamp(0.0, (w - badge_w).max(0.0));
+
+    let mut y = (18.0 * sc).clamp(0.0, (h - badge_h).max(0.0));
+    if let Some(police) = police_alert_geometry(width, height, layout, telemetry) {
+        let below = police.y + police.h + (6.0 * sc).max(2.0);
+        if below > y {
+            y = below.clamp(0.0, (h - badge_h).max(0.0));
+        }
+    }
+    if let Some(banner) = mission_banner_geometry(width, height, layout, telemetry) {
+        let below = banner.y + banner.h + (6.0 * sc).max(2.0);
+        if below > y {
+            y = below.clamp(0.0, (h - badge_h).max(0.0));
+        }
+    }
+    if let Some(chapter) = chapter_banner_geometry(width, height, layout, telemetry) {
+        let below = chapter.y + chapter.h + (6.0 * sc).max(2.0);
+        if below > y {
+            y = below.clamp(0.0, (h - badge_h).max(0.0));
+        }
+    }
+
+    Some(TramBadgeGeometry {
+        x,
+        y,
+        w: badge_w,
+        h: badge_h,
+    })
+}
+
+/// Clean top-center `"TRAMVAJ  [E] Vystoupit"` indicator displayed while
+/// riding a Lost Heaven streetcar.
+fn draw_tram_riding_badge(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) = tram_badge_geometry(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        assets,
+    ) else {
+        return;
+    };
+    let sc = layout.scale;
+
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 136],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, [16, 22, 28, 232]);
+
+    let border_t = (1.5 * sc).max(1.0);
+    canvas.stroke_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        border_t,
+        COL_BRASS_HIGHLIGHT,
+    );
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if geom.w >= 54.0 * sc && geom.h >= 12.0 * sc {
+        let pip_r = (2.2 * sc).max(0.9);
+        let cy = geom.y + geom.h * 0.5;
+        canvas.fill_circle_aa(
+            geom.x + (7.5 * sc).max(3.0),
+            cy,
+            pip_r,
+            COL_RADAR_TRAM_STEEL_BLUE,
+        );
+        canvas.fill_circle_aa(
+            geom.x + geom.w - (7.5 * sc).max(3.0),
+            cy,
+            pip_r,
+            COL_RADAR_TRAM_STEEL_BLUE,
+        );
+    }
+
+    if sc >= 0.50 {
+        let label = "TRAMVAJ  [E] Vystoupit";
+        let font = hud_font(assets);
+        let line_h = (12.5 * sc).clamp(8.5, 14.5);
+        let tw = measure_hud_text(label, font, line_h, 1);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let ty = if font.is_some() {
+            geom.y + (geom.h - line_h) * 0.5
+        } else {
+            geom.y + (geom.h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_IVORY_BRIGHT, true);
+    }
+}
+
 fn interaction_prompt_geometry(
     width: u32,
     height: u32,
@@ -7556,6 +8217,13 @@ fn interaction_prompt_geometry(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) -> Option<InteractionPromptGeometry> {
+    if telemetry.lockpick_progress.is_some()
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || is_modal_or_map_open(telemetry)
+    {
+        return None;
+    }
     let raw = telemetry.interaction_prompt.as_deref()?;
     let cleaned = clean_hud_localized_text(raw);
     if cleaned.is_empty() || width == 0 || height == 0 {
@@ -7587,7 +8255,8 @@ fn interaction_prompt_geometry(
         .max(8.0);
     let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
 
-    // Anchor cleanly above the subtitle bar (whether present or absent).
+    // Anchor cleanly around y ≈ 83% above the subtitle bar (whether present or absent).
+    let target_y = (h * 0.83 - pill_h * 0.5).clamp(0.0, (h - pill_h).max(0.0));
     let y = if let Some(sub) = subtitle_bar_geometry(width, height, layout, telemetry) {
         let mut sub_top = sub.y;
         if font.is_some() {
@@ -7598,9 +8267,11 @@ fn interaction_prompt_geometry(
             let font_top = (h - (20.0 * sc).max(4.0) - total_h).max(0.0);
             sub_top = sub_top.min(font_top);
         }
-        (sub_top - gap - pill_h).clamp(0.0, (h - pill_h).max(0.0))
+        (sub_top - gap - pill_h)
+            .min(target_y)
+            .clamp(0.0, (h - pill_h).max(0.0))
     } else {
-        (h - (68.0 * sc).max(10.0) - pill_h).clamp(0.0, (h - pill_h).max(0.0))
+        target_y
     };
 
     Some(InteractionPromptGeometry {
@@ -8182,6 +8853,683 @@ fn draw_scene_selector_overlay(
         &selector.footer_hint,
         assets,
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CarcyclopediaPlateGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    header_h: f32,
+    footer_h: f32,
+    pad_x: f32,
+    scale: f32,
+}
+
+fn carcyclopedia_plate_geometry(width: u32, height: u32) -> CarcyclopediaPlateGeometry {
+    let wf = width.max(1) as f32;
+    let hf = height.max(1) as f32;
+    let scale = (wf / 1280.0).min(hf / 720.0).clamp(0.2, 1.8);
+    let margin_x = (24.0 * scale).min(wf * 0.08).max(0.0);
+    let margin_y = (28.0 * scale).min(hf * 0.08).max(0.0);
+    let max_w = (wf - 2.0 * margin_x).max(1.0);
+    let w = (wf * 0.36).clamp(48.0_f32.min(max_w), max_w);
+    let h = (hf - 2.0 * margin_y).clamp(40.0_f32.min(hf), hf);
+    let x = (wf - margin_x - w).max(0.0);
+    let y = ((hf - h) * 0.5).max(0.0);
+    let header_h = (46.0 * scale).min(h * 0.25).max(1.0);
+    let footer_h = (36.0 * scale).min(h * 0.20).max(1.0);
+    let pad_x = (16.0 * scale).min(w * 0.12).max(1.0);
+    CarcyclopediaPlateGeometry {
+        x,
+        y,
+        w,
+        h,
+        header_h,
+        footer_h,
+        pad_x,
+        scale,
+    }
+}
+
+/// Render the 1930s parchment Carcyclopedia Info Plate (`autosalon` / `GM_Carcyclopedia`).
+fn draw_carcyclopedia_info_plate(
+    canvas: &mut Canvas<'_>,
+    card: &CarcyclopediaHudCard,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as u32;
+    let h = canvas.height as u32;
+    let geom = carcyclopedia_plate_geometry(w, h);
+    let sc = geom.scale;
+    let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
+
+    // 1. Subtle bottom-right drop shadow + 1930s parchment sheet (`papir3.tga` when loaded).
+    canvas.fill_rect(
+        geom.x + (5.0 * sc).max(1.0),
+        geom.y + (6.0 * sc).max(1.0),
+        geom.w,
+        geom.h,
+        [0, 0, 0, 155],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PARCHMENT_BG);
+    if let Some(paper) = paper_tex {
+        blit_texture_region(
+            canvas.rgba,
+            w,
+            h,
+            paper,
+            [0, 0, paper.width, paper.height],
+            [
+                geom.x.round() as i32,
+                geom.y.round() as i32,
+                geom.w.round().max(1.0) as i32,
+                geom.h.round().max(1.0) as i32,
+            ],
+            false,
+            0.94,
+        );
+    }
+
+    // 2. Crimson/sepia header band ("ENCYKLOPEDIE AUT").
+    canvas.fill_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.header_h,
+        COL_PARCHMENT_HEADER_BG,
+    );
+
+    // 3. Double 1930s Art Deco border + corner accents.
+    let outer_t = (2.2 * sc.clamp(0.6, 1.3)).max(1.0);
+    canvas.stroke_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        outer_t,
+        COL_PARCHMENT_BORDER_OUTER,
+    );
+    if geom.w > 18.0 && geom.h > 18.0 {
+        let inset = outer_t + (3.0 * sc.clamp(0.6, 1.2)).max(1.5);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (1.1 * sc.clamp(0.6, 1.2)).max(0.8),
+            COL_PARCHMENT_BORDER_INNER,
+        );
+        let cs = (4.5 * sc.clamp(0.6, 1.2)).max(2.0);
+        canvas.fill_rect(geom.x + inset, geom.y + inset, cs, cs, COL_BRASS_HIGHLIGHT);
+        canvas.fill_rect(
+            geom.x + geom.w - inset - cs,
+            geom.y + inset,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            geom.x + inset,
+            geom.y + geom.h - inset - cs,
+            cs,
+            cs,
+            COL_PARCHMENT_BORDER_OUTER,
+        );
+        canvas.fill_rect(
+            geom.x + geom.w - inset - cs,
+            geom.y + geom.h - inset - cs,
+            cs,
+            cs,
+            COL_PARCHMENT_BORDER_OUTER,
+        );
+    }
+
+    // Horizontal divider rules.
+    let header_rule_y = geom.y + geom.header_h;
+    canvas.fill_rect(
+        geom.x + outer_t,
+        header_rule_y,
+        (geom.w - 2.0 * outer_t).max(1.0),
+        (1.6 * sc.clamp(0.6, 1.2)).max(1.0),
+        COL_BRASS_HIGHLIGHT,
+    );
+    let footer_y = geom.y + geom.h - geom.footer_h;
+    canvas.fill_rect(
+        geom.x + geom.pad_x,
+        footer_y,
+        (geom.w - 2.0 * geom.pad_x).max(1.0),
+        (1.0 * sc.clamp(0.6, 1.2)).max(0.8),
+        COL_PARCHMENT_BORDER_INNER,
+    );
+
+    if sc < 0.35 || geom.w < 96.0 || geom.h < 80.0 {
+        return;
+    }
+
+    let t_font = title_font(assets);
+    let m_font = menu_font(assets);
+    let header_scale: i32 = if sc >= 0.85 { 2 } else { 1 };
+    let header_px = (20.0 * sc.clamp(0.7, 1.2)).clamp(12.0, 26.0);
+    let name_scale: i32 = if sc >= 0.75 { 2 } else { 1 };
+    let name_px = (21.0 * sc.clamp(0.7, 1.2)).clamp(13.0, 26.0);
+    let body_px = (14.0 * sc.clamp(0.7, 1.15)).clamp(10.0, 18.0);
+    let footer_px = (11.5 * sc.clamp(0.7, 1.15)).clamp(9.0, 14.0);
+    let inner_w = (geom.w - 2.0 * geom.pad_x).max(16.0);
+    let content_x = geom.x + geom.pad_x;
+
+    // 4. Header text: "ENCYKLOPEDIE AUT" + right-aligned index ("1 / 83").
+    let header_title = "ENCYKLOPEDIE AUT";
+    let hdr_h = if t_font.is_some() {
+        header_px
+    } else {
+        (7 * header_scale) as f32
+    };
+    let hdr_y = geom.y + (geom.header_h - hdr_h) * 0.5;
+    canvas.draw_hud_text(
+        content_x,
+        hdr_y,
+        header_title,
+        t_font,
+        header_px,
+        header_scale,
+        COL_BRASS_HIGHLIGHT,
+        true,
+    );
+
+    let index_clean = clean_hud_localized_text(&card.index_label);
+    if !index_clean.is_empty() {
+        let idx_w = measure_hud_text(&index_clean, m_font, body_px, 1);
+        let idx_x = (geom.x + geom.w - geom.pad_x - idx_w).max(content_x);
+        let idx_h = if m_font.is_some() { body_px } else { 7.0 };
+        let idx_y = geom.y + (geom.header_h - idx_h) * 0.5;
+        canvas.draw_hud_text(
+            idx_x,
+            idx_y,
+            &index_clean,
+            m_font,
+            body_px,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
+    }
+
+    // 5. Car Name (prominent crimson ink) + Manufacturer/Class + Color count & Turntable pill.
+    let mut cursor_y = header_rule_y + (14.0 * sc).max(6.0);
+    let max_name_chars = ((inner_w / (6 * name_scale) as f32).floor() as usize).max(8);
+    let car_name_fit = truncate_hud_text(&clean_hud_localized_text(&card.car_name), max_name_chars);
+    let name_h = if t_font.is_some() {
+        name_px
+    } else {
+        (7 * name_scale) as f32
+    };
+    canvas.draw_hud_text(
+        content_x,
+        cursor_y,
+        &car_name_fit,
+        t_font,
+        name_px,
+        name_scale,
+        [136, 20, 16, 255],
+        false,
+    );
+    cursor_y += name_h + (8.0 * sc).max(4.0);
+
+    let max_body_chars = ((inner_w
+        / (if m_font.is_some() {
+            body_px * 0.52
+        } else {
+            6.0
+        }))
+    .floor() as usize)
+        .max(12);
+    let mfg_clean = clean_hud_localized_text(&card.manufacturer_class);
+    if !mfg_clean.is_empty() {
+        let mfg_fit = truncate_hud_text(&mfg_clean, max_body_chars);
+        let mfg_h = if m_font.is_some() { body_px } else { 7.0 };
+        canvas.draw_hud_text(
+            content_x,
+            cursor_y,
+            &mfg_fit,
+            m_font,
+            body_px,
+            1,
+            COL_PARCHMENT_MUTED_INK,
+            false,
+        );
+        cursor_y += mfg_h + (6.0 * sc).max(3.0);
+    }
+
+    let meta_line = format!(
+        "Barvy: {}   |   Otáčení: {}",
+        card.color_count.max(1),
+        if card.auto_rotate { "ZAP" } else { "VYP" }
+    );
+    let meta_fit = truncate_hud_text(&meta_line, max_body_chars);
+    let meta_h = if m_font.is_some() { body_px } else { 7.0 };
+    canvas.draw_hud_text(
+        content_x,
+        cursor_y,
+        &meta_fit,
+        m_font,
+        body_px,
+        1,
+        COL_PARCHMENT_INK,
+        false,
+    );
+    cursor_y += meta_h + (10.0 * sc).max(5.0);
+
+    // Thin decorative rule above Czech description block.
+    canvas.fill_rect(
+        content_x,
+        cursor_y,
+        inner_w,
+        (1.0 * sc).max(1.0),
+        COL_PARCHMENT_BORDER_INNER,
+    );
+    cursor_y += (10.0 * sc).max(5.0);
+
+    // 6. Cleanly wrapped Czech description lines.
+    let line_step =
+        ((if m_font.is_some() { body_px } else { 7.0 }) + (6.0 * sc).max(3.0)).max(10.0);
+    let available_h = (footer_y - (8.0 * sc).max(4.0) - cursor_y).max(0.0);
+    let max_lines = (available_h / line_step).floor().max(0.0) as usize;
+    if max_lines > 0 {
+        let combined_desc = card
+            .description_lines
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let wrapped = wrap_hud_lines(&combined_desc, max_body_chars, max_lines);
+        for line in wrapped {
+            if cursor_y + line_step * 0.6 > footer_y {
+                break;
+            }
+            canvas.draw_hud_text(
+                content_x,
+                cursor_y,
+                &line,
+                m_font,
+                body_px,
+                1,
+                COL_PARCHMENT_INK,
+                false,
+            );
+            cursor_y += line_step;
+        }
+    }
+
+    // 7. Bottom control hint bar.
+    let hint_src = if card.footer_hint.trim().is_empty() {
+        CarcyclopediaHudCard::DEFAULT_FOOTER_HINT
+    } else {
+        card.footer_hint.as_str()
+    };
+    let hint_clean = clean_hud_localized_text(hint_src);
+    let max_hint_chars = ((inner_w
+        / (if m_font.is_some() {
+            footer_px * 0.52
+        } else {
+            6.0
+        }))
+    .floor() as usize)
+        .max(10);
+    let hint_fit = truncate_hud_text(&hint_clean, max_hint_chars);
+    let hint_w = measure_hud_text(&hint_fit, m_font, footer_px, 1);
+    let hint_x = geom.x + (geom.w - hint_w) * 0.5;
+    let hint_h = if m_font.is_some() { footer_px } else { 7.0 };
+    let hint_y = footer_y + (geom.footer_h - hint_h) * 0.5;
+    canvas.draw_hud_text(
+        hint_x,
+        hint_y,
+        &hint_fit,
+        m_font,
+        footer_px,
+        1,
+        COL_PARCHMENT_MUTED_INK,
+        false,
+    );
+}
+
+/// Render the full-screen 1930s Mafia parchment/noir Credits screen (`tables/credits.def`).
+fn draw_credits_screen_overlay(
+    canvas: &mut Canvas<'_>,
+    credits: &CreditsOverlay,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as u32;
+    let h = canvas.height as u32;
+    let wf = w as f32;
+    let hf = h as f32;
+    let sc = (wf / 800.0).min(hf / 600.0).clamp(0.2, 2.0);
+    let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
+
+    // 1. Noir fullscreen scrim + centered 1930s parchment/noir frame.
+    canvas.fill_rect(0.0, 0.0, wf, hf, [8, 7, 6, 224]);
+    let pad_x = (wf * 0.07).clamp(0.0, 68.0);
+    let pad_y = (hf * 0.05).clamp(0.0, 44.0);
+    let px = pad_x;
+    let py = pad_y;
+    let pw = (wf - 2.0 * pad_x).max(1.0);
+    let ph = (hf - 2.0 * pad_y).max(1.0);
+    let header_h = (44.0 * sc).min(ph * 0.22).max(1.0);
+    let footer_h = (32.0 * sc).min(ph * 0.18).max(1.0);
+
+    canvas.fill_rect(px, py, pw, ph, [22, 17, 14, 244]);
+    if let Some(paper) = paper_tex {
+        blit_texture_region(
+            canvas.rgba,
+            w,
+            h,
+            paper,
+            [0, 0, paper.width, paper.height],
+            [
+                px.round() as i32,
+                py.round() as i32,
+                pw.round().max(1.0) as i32,
+                ph.round().max(1.0) as i32,
+            ],
+            false,
+            0.22,
+        );
+    }
+    canvas.fill_rect(px, py, pw, header_h, COL_MODAL_HEADER_BG);
+
+    let outer_t = (2.0 * sc.clamp(0.6, 1.3)).max(1.0);
+    canvas.stroke_rect(px, py, pw, ph, outer_t, COL_BRASS_HIGHLIGHT);
+    if pw > 16.0 && ph > 16.0 {
+        let inset = outer_t + (3.0 * sc.clamp(0.6, 1.2)).max(1.5);
+        canvas.stroke_rect(
+            px + inset,
+            py + inset,
+            (pw - 2.0 * inset).max(1.0),
+            (ph - 2.0 * inset).max(1.0),
+            (1.0 * sc.clamp(0.6, 1.2)).max(0.8),
+            COL_BRASS_OUTER,
+        );
+    }
+
+    let body_top = py + header_h + (4.0 * sc).max(2.0);
+    let footer_y = py + ph - footer_h;
+    let body_bottom = (footer_y - (4.0 * sc).max(2.0)).max(body_top);
+    canvas.fill_rect(
+        px + outer_t,
+        py + header_h,
+        (pw - 2.0 * outer_t).max(1.0),
+        (1.4 * sc).max(1.0),
+        COL_BRASS_OUTER,
+    );
+    canvas.fill_rect(
+        px + outer_t,
+        footer_y,
+        (pw - 2.0 * outer_t).max(1.0),
+        (1.0 * sc).max(1.0),
+        COL_BRASS_SHADOW,
+    );
+
+    if sc < 0.35 || pw < 80.0 || ph < 64.0 {
+        return;
+    }
+
+    let t_font = title_font(assets);
+    let m_font = menu_font(assets);
+    let header_scale: i32 = if sc >= 0.85 { 2 } else { 1 };
+    let header_px = (20.0 * sc.clamp(0.7, 1.2)).clamp(12.0, 26.0);
+    let heading_px = (18.0 * sc.clamp(0.7, 1.2)).clamp(11.0, 22.0);
+    let body_px = (14.0 * sc.clamp(0.7, 1.15)).clamp(9.5, 17.0);
+    let footer_px = (11.5 * sc.clamp(0.7, 1.15)).clamp(8.5, 14.0);
+
+    // 2. Header title.
+    let header_clean = clean_hud_localized_text(&credits.header);
+    let hw = measure_hud_text(&header_clean, t_font, header_px, header_scale);
+    let hh = if t_font.is_some() {
+        header_px
+    } else {
+        (7 * header_scale) as f32
+    };
+    canvas.draw_hud_text(
+        px + (pw - hw) * 0.5,
+        py + (header_h - hh) * 0.5,
+        &header_clean,
+        t_font,
+        header_px,
+        header_scale,
+        COL_BRASS_HIGHLIGHT,
+        true,
+    );
+
+    // 3. Scrolling authentic `tables/credits.def` entries clipped strictly inside body_top..body_bottom.
+    let scroll_y = sanitize_finite(credits.scroll_y).max(0.0);
+    let body_h = (body_bottom - body_top).max(1.0);
+    let y_scale = body_h / 600.0;
+    let center_x = px + pw * 0.5;
+    let max_full_chars = ((pw - 24.0 * sc) / (if m_font.is_some() { body_px * 0.5 } else { 6.0 }))
+        .floor()
+        .max(8.0) as usize;
+    let max_half_chars = (max_full_chars / 2).max(6);
+
+    for line in &credits.lines {
+        if !line.y.is_finite() {
+            continue;
+        }
+        let rel_design_y = line.y - scroll_y;
+        let screen_y = body_top + rel_design_y * y_scale;
+        if screen_y < body_top - 4.0 || screen_y > body_bottom - body_px * 0.9 {
+            continue;
+        }
+        match line.credit_type {
+            crate::load_save_ui::CREDIT_HEADING | crate::load_save_ui::CREDIT_HEADING_LINE => {
+                let text = if !line.title.trim().is_empty() {
+                    clean_hud_localized_text(&line.title)
+                } else {
+                    clean_hud_localized_text(&line.text)
+                };
+                if !text.is_empty() {
+                    let fit = truncate_hud_text(&text, max_full_chars);
+                    let tw = measure_hud_text(&fit, t_font, heading_px, 1);
+                    canvas.draw_hud_text(
+                        center_x - tw * 0.5,
+                        screen_y,
+                        &fit,
+                        t_font,
+                        heading_px,
+                        1,
+                        COL_BRASS_HIGHLIGHT,
+                        true,
+                    );
+                }
+            }
+            crate::load_save_ui::CREDIT_TITLE_NAME => {
+                let title = clean_hud_localized_text(&line.title);
+                let name = clean_hud_localized_text(&line.text);
+                if !title.is_empty() {
+                    let fit = truncate_hud_text(&title, max_full_chars);
+                    let tw = measure_hud_text(&fit, t_font, heading_px, 1);
+                    canvas.draw_hud_text(
+                        center_x - tw * 0.5,
+                        screen_y,
+                        &fit,
+                        t_font,
+                        heading_px,
+                        1,
+                        COL_BRASS_HIGHLIGHT,
+                        true,
+                    );
+                }
+                let name_y = screen_y + (24.0 * y_scale).max(body_px * 0.9);
+                if !name.is_empty() && name_y <= body_bottom - body_px * 0.9 {
+                    let fit = truncate_hud_text(&name, max_full_chars);
+                    let tw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        center_x - tw * 0.5,
+                        name_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY_BRIGHT,
+                        true,
+                    );
+                }
+            }
+            crate::load_save_ui::CREDIT_TITLE_BESIDE => {
+                let left = clean_hud_localized_text(&line.title);
+                let right = clean_hud_localized_text(&line.text);
+                if !left.is_empty() {
+                    let fit = truncate_hud_text(&left, max_half_chars);
+                    let lw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        (center_x - 10.0 * sc - lw).max(px + 8.0 * sc),
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_BRASS_OUTER,
+                        true,
+                    );
+                }
+                if !right.is_empty() {
+                    let fit = truncate_hud_text(&right, max_half_chars);
+                    canvas.draw_hud_text(
+                        center_x + 10.0 * sc,
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY,
+                        true,
+                    );
+                }
+            }
+            crate::load_save_ui::CREDIT_TWO_NAMES => {
+                let left = clean_hud_localized_text(&line.text);
+                let right = clean_hud_localized_text(&line.text2);
+                if !left.is_empty() {
+                    let fit = truncate_hud_text(&left, max_half_chars);
+                    let lw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        px + pw * 0.25 - lw * 0.5,
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY,
+                        true,
+                    );
+                }
+                if !right.is_empty() {
+                    let fit = truncate_hud_text(&right, max_half_chars);
+                    let rw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        px + pw * 0.75 - rw * 0.5,
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY,
+                        true,
+                    );
+                }
+            }
+            crate::load_save_ui::CREDIT_TITLE => {
+                let title = clean_hud_localized_text(&line.title);
+                if !title.is_empty() {
+                    let fit = truncate_hud_text(&title, max_full_chars);
+                    let tw = measure_hud_text(&fit, t_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        center_x - tw * 0.5,
+                        screen_y,
+                        &fit,
+                        t_font,
+                        body_px,
+                        1,
+                        COL_BRASS_HIGHLIGHT,
+                        true,
+                    );
+                }
+            }
+            crate::load_save_ui::CREDIT_NAME => {
+                let name = clean_hud_localized_text(&line.text);
+                if !name.is_empty() {
+                    let fit = truncate_hud_text(&name, max_full_chars);
+                    let tw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        center_x - tw * 0.5,
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY,
+                        true,
+                    );
+                }
+            }
+            _ => {
+                let left = clean_hud_localized_text(&line.text);
+                let right = clean_hud_localized_text(&line.text2);
+                if !left.is_empty() {
+                    let fit = truncate_hud_text(&left, max_half_chars);
+                    let lw = measure_hud_text(&fit, m_font, body_px, 1);
+                    canvas.draw_hud_text(
+                        (center_x - 10.0 * sc - lw).max(px + 8.0 * sc),
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_CREAM_MUTED,
+                        true,
+                    );
+                }
+                if !right.is_empty() {
+                    let fit = truncate_hud_text(&right, max_half_chars);
+                    canvas.draw_hud_text(
+                        center_x + 10.0 * sc,
+                        screen_y,
+                        &fit,
+                        m_font,
+                        body_px,
+                        1,
+                        COL_IVORY,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Footer hint bar.
+    let footer_clean = clean_hud_localized_text(&credits.footer_hint);
+    if !footer_clean.is_empty() {
+        let fit = truncate_hud_text(&footer_clean, max_full_chars);
+        let fw = measure_hud_text(&fit, m_font, footer_px, 1);
+        let fh = if m_font.is_some() { footer_px } else { 7.0 };
+        canvas.draw_hud_text(
+            px + (pw - fw) * 0.5,
+            footer_y + (footer_h - fh) * 0.5,
+            &fit,
+            m_font,
+            footer_px,
+            1,
+            COL_CREAM_MUTED,
+            true,
+        );
+    }
 }
 
 /// Mafia 1's iconic full-screen Lost Heaven city map overlay (`M` / `Tab`),
@@ -9417,7 +10765,13 @@ mod tests {
             hostile_blips: Vec::new(),
             medkit_blip: None,
             interaction_prompt: None,
+            lockpick_progress: None,
+            crouching: false,
+            in_tram: false,
             chapter_banner: None,
+            suppress_2d_world_fx: false,
+            carcyclopedia: None,
+            credits_screen: None,
         }
     }
 
@@ -11919,6 +13273,8 @@ mod tests {
                 age_ms: 0,
                 life_ms: 500,
                 is_shotgun_hull: true,
+                world_pos: None,
+                world_vel: None,
             });
         nan_tel
             .ballistics_fx
@@ -11932,6 +13288,8 @@ mod tests {
                 life_ms: 80,
                 is_pellet: false,
                 is_enemy: false,
+                world_start: None,
+                world_end: None,
             });
         nan_tel
             .ballistics_fx
@@ -11943,6 +13301,8 @@ mod tests {
                 vy_norm: -0.2,
                 age_ms: 0,
                 life_ms: 200,
+                world_pos: None,
+                world_vel: None,
             });
 
         let mut active_all = sg_tel.clone();
@@ -12473,5 +13833,367 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn milestone37_lockpick_bar_crouch_crosshair_tram_badge_and_safety() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        // 1. Lockpick progress bar renders visibly at progress = 0.5 even with suppress_2d_world_fx = true,
+        //    and suppresses the overlapping [E] interaction prompt while active.
+        let mut lockpick_tel = sample_telemetry(false);
+        lockpick_tel.suppress_2d_world_fx = true;
+        lockpick_tel.lockpick_progress = Some(0.5);
+        lockpick_tel.interaction_prompt = Some("[E] Nastoupit do auta".into());
+        assert!(
+            interaction_prompt_geometry(w, h, &layout, &lockpick_tel, None).is_none(),
+            "interaction prompt must be suppressed while lockpicking"
+        );
+        let lp_geom = lockpick_bar_geometry(w, h, &layout, &lockpick_tel)
+            .expect("lockpick bar geometry must exist at progress = 0.5");
+        assert!((lp_geom.w - (w as f32 * 0.32)).abs() < 2.0);
+        assert!(((lp_geom.y + lp_geom.h * 0.5) - (h as f32 * 0.78)).abs() < 2.0);
+
+        let mut lp_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut lp_rgba, w, h, &lockpick_tel, None);
+        let lp_pixels = count_nonzero_alpha(
+            &lp_rgba,
+            w,
+            lp_geom.x.floor() as u32,
+            lp_geom.y.floor() as u32,
+            (lp_geom.x + lp_geom.w).ceil() as u32,
+            (lp_geom.y + lp_geom.h).ceil() as u32,
+        );
+        assert!(
+            lp_pixels > 4_000,
+            "lockpick progress bar must render visibly at 0.5, got {lp_pixels} px"
+        );
+        // Filled left quarter of the track must show crimson/amber fill vs dark recessed right quarter.
+        let fill_x = (lp_geom.track_x + lp_geom.track_w * 0.25).round() as u32;
+        let empty_x = (lp_geom.track_x + lp_geom.track_w * 0.75).round() as u32;
+        let track_mid_y = (lp_geom.track_y + lp_geom.track_h * 0.5).round() as u32;
+        let fill_idx = ((track_mid_y as usize) * (w as usize) + (fill_x as usize)) * 4;
+        let empty_idx = ((track_mid_y as usize) * (w as usize) + (empty_x as usize)) * 4;
+        assert!(
+            lp_rgba[fill_idx] >= 150
+                && lp_rgba[fill_idx] > lp_rgba[fill_idx + 2].saturating_mul(3)
+                && lp_rgba[fill_idx + 3] >= 220,
+            "expected crimson-amber fill at 25% of 0.5 lockpick bar, got {:?}",
+            &lp_rgba[fill_idx..fill_idx + 4]
+        );
+        assert!(
+            lp_rgba[empty_idx] <= 40,
+            "expected dark recessed empty track at 75% of 0.5 lockpick bar, got {:?}",
+            &lp_rgba[empty_idx..empty_idx + 4]
+        );
+
+        // 2. Crouch tightens the dynamic crosshair gap (~35%) and draws the KRČENÍ badge.
+        let cx = w / 2;
+        let cy = h / 2;
+        let mut standing = sample_telemetry(false);
+        standing.suppress_2d_world_fx = true;
+        standing.weapon_holstered = false;
+        standing.crosshair_spread = 0.5; // standing gap = 11.0 px; crouching gap = 7.15 px
+        let mut crouching = standing.clone();
+        crouching.crouching = true;
+
+        let mut stand_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut crouch_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut stand_rgba, w, h, &standing, None);
+        composite_hud_rgba8_with_assets(&mut crouch_rgba, w, h, &crouching, None);
+
+        // At x = cx + 8: standing (gap=11) is empty, crouching (gap=7.15..14.65) draws the ivory tick!
+        let tightened_idx = ((cy as usize) * (w as usize) + (cx as usize + 8)) * 4;
+        assert_eq!(
+            stand_rgba[tightened_idx + 3],
+            0,
+            "standing crosshair at spread=0.5 must be empty at cx+8"
+        );
+        assert!(
+            crouch_rgba[tightened_idx] >= 200 && crouch_rgba[tightened_idx + 3] >= 200,
+            "crouching crosshair must tighten inward to cx+8, got {:?}",
+            &crouch_rgba[tightened_idx..tightened_idx + 4]
+        );
+
+        let badge_g = crouch_badge_geometry(w, h, &layout, &crouching, None)
+            .expect("crouch stance badge geometry must exist when crouching on foot");
+        let badge_px = count_nonzero_alpha(
+            &crouch_rgba,
+            w,
+            badge_g.x.floor() as u32,
+            badge_g.y.floor() as u32,
+            (badge_g.x + badge_g.w).ceil() as u32,
+            (badge_g.y + badge_g.h).ceil() as u32,
+        );
+        assert!(
+            badge_px > 500,
+            "KRČENÍ badge must render visibly next to health plate, got {badge_px} px"
+        );
+
+        // 3. Tram riding badge & contextual [E] prompt render when active and suppress under pause/options/map.
+        let mut tram_tel = sample_telemetry(false);
+        tram_tel.suppress_2d_world_fx = true;
+        tram_tel.in_tram = true;
+        tram_tel.interaction_prompt = Some("[E] Nastoupit do tramvaje".into());
+        let tram_g = tram_badge_geometry(w, h, &layout, &tram_tel, None)
+            .expect("tram badge geometry must exist when in_tram");
+        let prompt_g = interaction_prompt_geometry(w, h, &layout, &tram_tel, None)
+            .expect("contextual prompt must render when not lockpicking");
+        let mut tram_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut tram_rgba, w, h, &tram_tel, None);
+        assert!(
+            count_nonzero_alpha(
+                &tram_rgba,
+                w,
+                tram_g.x.floor() as u32,
+                tram_g.y.floor() as u32,
+                (tram_g.x + tram_g.w).ceil() as u32,
+                (tram_g.y + tram_g.h).ceil() as u32,
+            ) > 1_000,
+            "TRAMVAJ badge must render visibly"
+        );
+        assert!(
+            count_nonzero_alpha(
+                &tram_rgba,
+                w,
+                prompt_g.x.floor() as u32,
+                prompt_g.y.floor() as u32,
+                (prompt_g.x + prompt_g.w).ceil() as u32,
+                (prompt_g.y + prompt_g.h).ceil() as u32,
+            ) > 1_000,
+            "contextual [E] prompt must render visibly"
+        );
+
+        // Suppressed when pause_menu, options_menu, or full_map_open is active.
+        for mode in 0..3 {
+            let mut suppressed = lockpick_tel.clone();
+            suppressed.crouching = true;
+            suppressed.in_tram = true;
+            match mode {
+                0 => suppressed.pause_menu = Some(PauseMenuOverlay::czech_default(0)),
+                1 => suppressed.options_menu = Some(PauseMenuOverlay::czech_default(0)),
+                _ => suppressed.full_map_open = true,
+            }
+            assert!(lockpick_bar_geometry(w, h, &layout, &suppressed).is_none());
+            assert!(crouch_badge_geometry(w, h, &layout, &suppressed, None).is_none());
+            assert!(tram_badge_geometry(w, h, &layout, &suppressed, None).is_none());
+            assert!(interaction_prompt_geometry(w, h, &layout, &suppressed, None).is_none());
+        }
+
+        // 4. Non-finite lockpick_progress values & tiny/degenerate viewports must never panic.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 99.0] {
+            let mut stress = crouching.clone();
+            stress.lockpick_progress = Some(bad_val);
+            stress.in_tram = true;
+            stress.interaction_prompt = Some("[E] Sebrat Thompson".into());
+            for (vw, vh) in [(0u32, 0u32), (1, 1), (8, 8), (32, 24), (64, 64), (320, 200)] {
+                let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+                composite_hud_rgba8_with_assets(&mut buf, vw, vh, &stress, None);
+            }
+        }
+    }
+
+    #[test]
+    fn carcyclopedia_info_plate_and_credits_screen_render_cleanly_and_survive_tiny_viewports() {
+        let card = CarcyclopediaHudCard {
+            car_name: "Bolt Ace Tudor".to_string(),
+            manufacturer_class: "Bolt  |  Klasický sedan".to_string(),
+            index_label: "1 / 83".to_string(),
+            color_count: 5,
+            description_lines: vec![
+                "Spolehlivý lidový automobil z konce dvacátých let, ideální pro každodenní jízdu ulicemi Lost Heaven.".to_string(),
+                "Vyniká jednoduchou údržbou a kultovním čtyřválcovým motorem.".to_string(),
+            ],
+            auto_rotate: true,
+            footer_hint: CarcyclopediaHudCard::DEFAULT_FOOTER_HINT.to_string(),
+        };
+
+        let mut tel = LiveHudTelemetry {
+            carcyclopedia: Some(card.clone()),
+            ..LiveHudTelemetry::default()
+        };
+
+        let (w, h) = (1280u32, 720u32);
+        let geom = carcyclopedia_plate_geometry(w, h);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba, w, h, &tel);
+
+        // Info plate must draw solid parchment & typography on the right side while leaving
+        // the left showroom car display area transparent.
+        let plate_px = count_nonzero_alpha(
+            &rgba,
+            w,
+            geom.x.floor() as u32,
+            geom.y.floor() as u32,
+            (geom.x + geom.w).ceil().min(w as f32) as u32,
+            (geom.y + geom.h).ceil().min(h as f32) as u32,
+        );
+        assert!(
+            plate_px > 50_000,
+            "Carcyclopedia plate must render visibly on right panel, got {plate_px} px"
+        );
+        let left_showroom_px =
+            count_nonzero_alpha(&rgba, w, 0, 0, (geom.x.floor() as u32).min(w), h);
+        assert_eq!(
+            left_showroom_px, 0,
+            "Showroom viewport outside Carcyclopedia plate must remain unobstructed"
+        );
+
+        // GPU overlay quads are finite and non-empty.
+        let quads = build_hud_overlay_vertices(&tel, [w, h]);
+        assert!(!quads.is_empty());
+        for q in &quads {
+            for p in q.ndc_positions {
+                assert!(p[0].is_finite() && p[1].is_finite());
+            }
+        }
+
+        // Also test with synthetic MafiaHudAssets and tiny/degenerate viewports (0x0 .. 320x200).
+        let assets = synthetic_hud_assets();
+        for (vw, vh) in [
+            (0u32, 0u32),
+            (1, 1),
+            (8, 8),
+            (32, 24),
+            (64, 64),
+            (320, 200),
+            (800, 600),
+        ] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut buf, vw, vh, &tel, Some(&assets));
+            composite_hud_rgba8(&mut buf, vw, vh, &tel);
+        }
+
+        // Credits screen rendering and NaN/Inf scroll safety across viewports.
+        tel.carcyclopedia = None;
+        tel.credits_screen = Some(CreditsOverlay {
+            header: "AUTOŘI — MAFIA".to_string(),
+            lines: vec![
+                CreditsOverlayLine {
+                    credit_type: crate::load_save_ui::CREDIT_HEADING,
+                    y: 40.0,
+                    title: "ILLUSION SOFTWORKS".to_string(),
+                    text: String::new(),
+                    text2: String::new(),
+                },
+                CreditsOverlayLine {
+                    credit_type: crate::load_save_ui::CREDIT_TITLE_BESIDE,
+                    y: 120.0,
+                    title: "SCÉNÁŘ A REŽIE".to_string(),
+                    text: "Daniel Vávra".to_string(),
+                    text2: String::new(),
+                },
+                CreditsOverlayLine {
+                    credit_type: crate::load_save_ui::CREDIT_TWO_NAMES,
+                    y: 170.0,
+                    title: String::new(),
+                    text: "Petr Vochozka".to_string(),
+                    text2: "Vladimír Šimůnek".to_string(),
+                },
+            ],
+            scroll_y: 0.0,
+            total_height: 400.0,
+            footer_hint: "[Šipky] Posun   [Esc / Enter] Zpět".to_string(),
+        });
+        let mut cred_rgba = vec![0u8; 800 * 600 * 4];
+        composite_hud_rgba8_with_assets(&mut cred_rgba, 800, 600, &tel, Some(&assets));
+        assert!(count_nonzero_alpha(&cred_rgba, 800, 0, 0, 800, 600) > 100_000);
+
+        if let Some(ref mut cr) = tel.credits_screen {
+            cr.scroll_y = f32::NAN;
+        }
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (32, 24), (64, 64), (320, 200)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8_with_assets(&mut buf, vw, vh, &tel, Some(&assets));
+        }
+    }
+
+    #[test]
+    fn milestone40_tilde_linebreaks_and_extreme_single_banner_dedup() {
+        use crate::native_precision::Pc24PrecisionState;
+
+        // 1. Verify "~~" line-breaks and stray single "~" normalization in clean_hud_localized_text.
+        let raw_car_specs = "Hmotnost: 800kg~~Výkon: 22 HP~~Max. rychlost: 45 mph~~Klasický~vůz";
+        let cleaned = clean_hud_localized_text(raw_car_specs);
+        assert!(
+            !cleaned.contains('~'),
+            "normalized text must contain zero raw '~': {cleaned:?}"
+        );
+        assert_eq!(
+            cleaned,
+            "Hmotnost: 800kg\nVýkon: 22 HP\nMax. rychlost: 45 mph\nKlasický vůz"
+        );
+
+        // 2. Verify EXTREME (chapter_number == 99) does NOT receive "KAPITOLA 99 — " prefix.
+        let root =
+            std::env::temp_dir().join(format!("lhr-hud-m40-extreme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.enable_mise01_mission("EXTREME", [0.0, 0.0, 0.0], 0.0);
+            gs.elapsed_ms = 500;
+        }
+        let extreme_tel = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            "EXTREME",
+            "FOLLOW",
+            10,
+        );
+        let extreme_banner = extreme_tel
+            .chapter_banner
+            .as_deref()
+            .expect("EXTREME opening <4s should emit chapter_banner");
+        assert!(
+            !extreme_banner.contains("KAPITOLA 99"),
+            "EXTREME chapter_banner must omit 'KAPITOLA 99 — ': {extreme_banner:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 3. Verify single top banner & case-insensitive duplicate status_toast suppression.
+        let (w, h) = (1280u32, 720u32);
+        let mission_only = LiveHudTelemetry {
+            mission_banner: Some("ODEMČEN PROTOTYP: Crazy Horse!".into()),
+            ..LiveHudTelemetry::default()
+        };
+        let mut stacked_dup = mission_only.clone();
+        stacked_dup.chapter_banner = Some("Extrémní jízda".into());
+        stacked_dup.status_toast = Some("odemčen prototyp: crazy horse!".into());
+
+        let mut rgba_mission_only = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_stacked_dup = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_mission_only, w, h, &mission_only);
+        composite_hud_rgba8(&mut rgba_stacked_dup, w, h, &stacked_dup);
+        assert_eq!(
+            rgba_mission_only, rgba_stacked_dup,
+            "chapter_banner and duplicate status_toast must be suppressed when mission_banner is active"
+        );
+
+        // Also verify duplicate toast matching chapter_banner (when mission_banner is None) is suppressed.
+        let chapter_only = LiveHudTelemetry {
+            chapter_banner: Some("Extrémní jízda".into()),
+            ..LiveHudTelemetry::default()
+        };
+        let mut chapter_dup_toast = chapter_only.clone();
+        chapter_dup_toast.status_toast = Some("EXTRÉMNÍ JÍZDA".into());
+        let mut rgba_chapter_only = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_chapter_dup = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_chapter_only, w, h, &chapter_only);
+        composite_hud_rgba8(&mut rgba_chapter_dup, w, h, &chapter_dup_toast);
+        assert_eq!(
+            rgba_chapter_only, rgba_chapter_dup,
+            "status_toast duplicating chapter_banner (case-insensitive) must be suppressed"
+        );
     }
 }

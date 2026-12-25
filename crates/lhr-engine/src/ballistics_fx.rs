@@ -37,7 +37,49 @@ const IMPACT_SPARK_COUNT: usize = 5;
 const CASING_GRAVITY_NORM: f32 = 1.9;
 const SPARK_GRAVITY_NORM: f32 = 0.9;
 
+const CASING_WORLD_GRAVITY_MPS2: f32 = -9.81;
+const SPARK_WORLD_GRAVITY_MPS2: f32 = -4.5;
+const DEFAULT_TRACER_WORLD_RANGE_M: f32 = 35.0;
+
 const DEFAULT_PRNG_SEED: u32 = 0x5A17_1930;
+
+fn is_finite_vec3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// Builds a left-handed Mafia orthonormal basis `(fwd, right, up)` from `raw_dir`.
+fn orthonormal_basis_from_dir(raw_dir: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let len_sq = raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2];
+    let fwd = if is_finite_vec3(raw_dir) && len_sq.is_finite() && len_sq > 1e-10 {
+        let inv = 1.0 / len_sq.sqrt();
+        [raw_dir[0] * inv, raw_dir[1] * inv, raw_dir[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+
+    let rx = fwd[2];
+    let rz = -fwd[0];
+    let r_len_sq = rx * rx + rz * rz;
+    let right = if r_len_sq.is_finite() && r_len_sq > 1e-8 {
+        let inv = 1.0 / r_len_sq.sqrt();
+        [rx * inv, 0.0, rz * inv]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+
+    let ux = fwd[1] * right[2] - fwd[2] * right[1];
+    let uy = fwd[2] * right[0] - fwd[0] * right[2];
+    let uz = fwd[0] * right[1] - fwd[1] * right[0];
+    let u_len_sq = ux * ux + uy * uy + uz * uz;
+    let up = if u_len_sq.is_finite() && u_len_sq > 1e-8 {
+        let inv = 1.0 / u_len_sq.sqrt();
+        [ux * inv, uy * inv, uz * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+
+    (fwd, right, up)
+}
 
 /// Ejected cartridge casing or 12-gauge shotgun hull arcing across the viewport.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +91,8 @@ pub struct ShellCasing {
     pub age_ms: u32,
     pub life_ms: u32,
     pub is_shotgun_hull: bool,
+    pub world_pos: Option<[f32; 3]>,
+    pub world_vel: Option<[f32; 3]>,
 }
 
 impl ShellCasing {
@@ -79,6 +123,8 @@ pub struct BulletTracer {
     pub life_ms: u32,
     pub is_pellet: bool,
     pub is_enemy: bool,
+    pub world_start: Option<[f32; 3]>,
+    pub world_end: Option<[f32; 3]>,
 }
 
 impl BulletTracer {
@@ -100,6 +146,8 @@ pub struct ImpactSpark {
     pub vy_norm: f32,
     pub age_ms: u32,
     pub life_ms: u32,
+    pub world_pos: Option<[f32; 3]>,
+    pub world_vel: Option<[f32; 3]>,
 }
 
 impl ImpactSpark {
@@ -174,6 +222,21 @@ impl BallisticsFxState {
     /// Spawns muzzle star flash, ejected shell casing, bullet/buckshot tracers,
     /// and (when `hit_landed` is `true`) an outward burst of impact sparks.
     pub fn spawn_gunshot(&mut self, weapon_slot: usize, hit_landed: bool) {
+        self.spawn_gunshot_world(weapon_slot, hit_landed, None, None, None);
+    }
+
+    /// Spawns muzzle star flash, ejected shell casing, bullet/buckshot tracers,
+    /// and (when `hit_landed` is `true`) an outward burst of impact sparks,
+    /// populating optional 3D world-space endpoints/trajectories alongside the
+    /// 2D screen-normalized coordinates.
+    pub fn spawn_gunshot_world(
+        &mut self,
+        weapon_slot: usize,
+        hit_landed: bool,
+        muzzle_pos: Option<[f32; 3]>,
+        aim_dir: Option<[f32; 3]>,
+        impact_pos: Option<[f32; 3]>,
+    ) {
         self.muzzle_star_ms = MUZZLE_STAR_DURATION_MS;
         self.muzzle_star_scale = match weapon_slot {
             SLOT_COLT_1911 => COLT_MUZZLE_STAR_SCALE,
@@ -181,6 +244,15 @@ impl BallisticsFxState {
             SLOT_PUMP_SHOTGUN => SHOTGUN_MUZZLE_STAR_SCALE,
             _ => COLT_MUZZLE_STAR_SCALE,
         };
+
+        let muzzle_pos = muzzle_pos.filter(|&p| is_finite_vec3(p));
+        let aim_dir = aim_dir.filter(|&d| is_finite_vec3(d));
+        let impact_pos = impact_pos.filter(|&p| is_finite_vec3(p));
+        let resolved_dir = aim_dir.or_else(|| match (muzzle_pos, impact_pos) {
+            (Some(m), Some(imp)) => Some([imp[0] - m[0], imp[1] - m[1], imp[2] - m[2]]),
+            _ => None,
+        });
+        let basis = resolved_dir.map(orthonormal_basis_from_dir);
 
         let is_shotgun = weapon_slot == SLOT_PUMP_SHOTGUN;
 
@@ -196,6 +268,30 @@ impl BallisticsFxState {
             -(0.44 + self.next_unit_f32() * 0.18)
         };
         let casing_life_ms = 680 + (self.next_u32() % 181);
+        let (casing_world_pos, casing_world_vel) =
+            if let (Some(muzzle), Some((fwd, right, up))) = (muzzle_pos, basis) {
+                let wpos = [
+                    muzzle[0] - fwd[0] * 0.12 + right[0] * 0.04,
+                    muzzle[1] - fwd[1] * 0.12 + right[1] * 0.04,
+                    muzzle[2] - fwd[2] * 0.12 + right[2] * 0.04,
+                ];
+                let right_mps = casing_vx * 6.5;
+                let up_mps = (-casing_vy) * 4.2;
+                let back_mps = -0.35_f32;
+                let wvel = [
+                    right[0] * right_mps + up[0] * up_mps + fwd[0] * back_mps,
+                    right[1] * right_mps + up[1] * up_mps + fwd[1] * back_mps,
+                    right[2] * right_mps + up[2] * up_mps + fwd[2] * back_mps,
+                ];
+                if is_finite_vec3(wpos) && is_finite_vec3(wvel) {
+                    (Some(wpos), Some(wvel))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
         push_capped(
             &mut self.casings,
             ShellCasing {
@@ -206,6 +302,8 @@ impl BallisticsFxState {
                 age_ms: 0,
                 life_ms: casing_life_ms,
                 is_shotgun_hull: is_shotgun,
+                world_pos: casing_world_pos,
+                world_vel: casing_world_vel,
             },
             MAX_SHELL_CASINGS,
         );
@@ -219,10 +317,50 @@ impl BallisticsFxState {
             (1, 0.008_f32, 80_u32)
         };
 
+        let base_world_target = match (muzzle_pos, impact_pos, basis) {
+            (Some(muzzle), Some(imp), _) => {
+                let dx = imp[0] - muzzle[0];
+                let dy = imp[1] - muzzle[1];
+                let dz = imp[2] - muzzle[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+                Some((muzzle, imp, dist))
+            }
+            (Some(muzzle), None, Some((fwd, _, _))) => {
+                let imp = [
+                    muzzle[0] + fwd[0] * DEFAULT_TRACER_WORLD_RANGE_M,
+                    muzzle[1] + fwd[1] * DEFAULT_TRACER_WORLD_RANGE_M,
+                    muzzle[2] + fwd[2] * DEFAULT_TRACER_WORLD_RANGE_M,
+                ];
+                is_finite_vec3(imp).then_some((muzzle, imp, DEFAULT_TRACER_WORLD_RANGE_M))
+            }
+            _ => None,
+        };
+
         for _ in 0..tracer_count {
             let spread_x = self.next_signed_f32() * spread_radius;
             let spread_y = self.next_signed_f32() * spread_radius;
             let life_ms = base_life_ms + (self.next_u32() % 21);
+            let (world_start, world_end) = if let Some((muzzle, base_end, dist)) = base_world_target
+            {
+                let spread_scale = if is_shotgun { dist * 1.1 } else { dist * 0.15 };
+                let wend = if let Some((_, right, up)) = basis {
+                    [
+                        base_end[0] + (right[0] * spread_x - up[0] * spread_y) * spread_scale,
+                        base_end[1] + (right[1] * spread_x - up[1] * spread_y) * spread_scale,
+                        base_end[2] + (right[2] * spread_x - up[2] * spread_y) * spread_scale,
+                    ]
+                } else {
+                    base_end
+                };
+                if is_finite_vec3(wend) {
+                    (Some(muzzle), Some(wend))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
             push_capped(
                 &mut self.tracers,
                 BulletTracer {
@@ -234,6 +372,8 @@ impl BallisticsFxState {
                     life_ms,
                     is_pellet: is_shotgun,
                     is_enemy: false,
+                    world_start,
+                    world_end,
                 },
                 MAX_BULLET_TRACERS,
             );
@@ -242,6 +382,8 @@ impl BallisticsFxState {
         // Spawn 5 outward impact sparks when the shot connects.
         if hit_landed {
             let angle_offset = self.next_unit_f32() * TAU;
+            let (spark_fwd, spark_right, spark_up) =
+                basis.unwrap_or(([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
             for i in 0..IMPACT_SPARK_COUNT {
                 let sector = (i as f32) * (TAU / IMPACT_SPARK_COUNT as f32);
                 let jitter = self.next_signed_f32() * 0.25;
@@ -250,6 +392,24 @@ impl BallisticsFxState {
                 let vx_norm = angle.cos() * speed;
                 let vy_norm = angle.sin() * speed - 0.06;
                 let life_ms = 220 + (self.next_u32() % 121);
+                let (spark_world_pos, spark_world_vel) = if let Some(imp) = impact_pos {
+                    let speed_3d = speed * 7.5;
+                    let r_comp = angle.cos() * speed_3d;
+                    let u_comp = angle.sin() * speed_3d + 0.6;
+                    let b_comp = -(0.8 + speed_3d * 0.5);
+                    let wvel = [
+                        spark_right[0] * r_comp + spark_up[0] * u_comp + spark_fwd[0] * b_comp,
+                        spark_right[1] * r_comp + spark_up[1] * u_comp + spark_fwd[1] * b_comp,
+                        spark_right[2] * r_comp + spark_up[2] * u_comp + spark_fwd[2] * b_comp,
+                    ];
+                    if is_finite_vec3(wvel) {
+                        (Some(imp), Some(wvel))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 push_capped(
                     &mut self.sparks,
                     ImpactSpark {
@@ -259,6 +419,8 @@ impl BallisticsFxState {
                         vy_norm,
                         age_ms: 0,
                         life_ms,
+                        world_pos: spark_world_pos,
+                        world_vel: spark_world_vel,
                     },
                     MAX_IMPACT_SPARKS,
                 );
@@ -272,8 +434,8 @@ impl BallisticsFxState {
     /// Accepts either pre-projected 2D screen-normalized coordinates
     /// (`origin[2] == 0.0 && target[2] == 0.0` with `x, y` in `[-0.25, 1.25]`)
     /// or 3D world-space `[x, y, z]` shooter and target positions (mapped
-    /// deterministically into an incoming viewport streak). Non-finite inputs
-    /// are ignored safely.
+    /// deterministically into an incoming viewport streak while preserving
+    /// `world_start` and `world_end`). Non-finite inputs are ignored safely.
     pub fn spawn_enemy_tracer(&mut self, origin: [f32; 3], target: [f32; 3]) {
         if !origin.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
             return;
@@ -287,8 +449,8 @@ impl BallisticsFxState {
             && (-0.25..=1.25).contains(&target[1])
             && (origin[0] - target[0]).hypot(origin[1] - target[1]) > 0.01;
 
-        let (start_x, start_y, end_x, end_y) = if is_screen_projected {
-            (origin[0], origin[1], target[0], target[1])
+        let (start_x, start_y, end_x, end_y, world_start, world_end) = if is_screen_projected {
+            (origin[0], origin[1], target[0], target[1], None, None)
         } else {
             let dx = origin[0] - target[0];
             let dy = origin[1] - target[1];
@@ -301,7 +463,7 @@ impl BallisticsFxState {
             let sy = (0.44 - elev * 0.24 + self.next_signed_f32() * 0.03).clamp(0.10, 0.72);
             let ex = (0.50 + self.next_signed_f32() * 0.08).clamp(0.32, 0.68);
             let ey = (0.62 + self.next_signed_f32() * 0.06).clamp(0.48, 0.78);
-            (sx, sy, ex, ey)
+            (sx, sy, ex, ey, Some(origin), Some(target))
         };
 
         let life_ms = 110 + (self.next_u32() % 31);
@@ -316,6 +478,8 @@ impl BallisticsFxState {
                 life_ms,
                 is_pellet: false,
                 is_enemy: true,
+                world_start,
+                world_end,
             },
             MAX_BULLET_TRACERS,
         );
@@ -346,6 +510,22 @@ impl BallisticsFxState {
             casing.x_norm += casing.vx_norm * dt;
             casing.y_norm += casing.vy_norm * dt;
             casing.vy_norm += CASING_GRAVITY_NORM * dt;
+            if let (Some(pos), Some(vel)) = (&mut casing.world_pos, &mut casing.world_vel) {
+                if !is_finite_vec3(*pos) || !is_finite_vec3(*vel) {
+                    return false;
+                }
+                pos[0] += vel[0] * dt;
+                pos[1] += vel[1] * dt;
+                pos[2] += vel[2] * dt;
+                vel[1] += CASING_WORLD_GRAVITY_MPS2 * dt;
+                if !is_finite_vec3(*pos) || !is_finite_vec3(*vel) {
+                    return false;
+                }
+            } else if casing.world_pos.is_some_and(|p| !is_finite_vec3(p))
+                || casing.world_vel.is_some_and(|v| !is_finite_vec3(v))
+            {
+                return false;
+            }
             casing.x_norm.is_finite()
                 && casing.y_norm.is_finite()
                 && casing.vx_norm.is_finite()
@@ -361,6 +541,8 @@ impl BallisticsFxState {
                 && tracer.start_y.is_finite()
                 && tracer.end_x.is_finite()
                 && tracer.end_y.is_finite()
+                && tracer.world_start.is_none_or(is_finite_vec3)
+                && tracer.world_end.is_none_or(is_finite_vec3)
         });
 
         self.sparks.retain_mut(|spark| {
@@ -378,6 +560,22 @@ impl BallisticsFxState {
             spark.x_norm += spark.vx_norm * dt;
             spark.y_norm += spark.vy_norm * dt;
             spark.vy_norm += SPARK_GRAVITY_NORM * dt;
+            if let (Some(pos), Some(vel)) = (&mut spark.world_pos, &mut spark.world_vel) {
+                if !is_finite_vec3(*pos) || !is_finite_vec3(*vel) {
+                    return false;
+                }
+                pos[0] += vel[0] * dt;
+                pos[1] += vel[1] * dt;
+                pos[2] += vel[2] * dt;
+                vel[1] += SPARK_WORLD_GRAVITY_MPS2 * dt;
+                if !is_finite_vec3(*pos) || !is_finite_vec3(*vel) {
+                    return false;
+                }
+            } else if spark.world_pos.is_some_and(|p| !is_finite_vec3(p))
+                || spark.world_vel.is_some_and(|v| !is_finite_vec3(v))
+            {
+                return false;
+            }
             spark.x_norm.is_finite()
                 && spark.y_norm.is_finite()
                 && spark.vx_norm.is_finite()
@@ -555,6 +753,8 @@ mod tests {
             age_ms: 0,
             life_ms: 1000,
             is_shotgun_hull: false,
+            world_pos: None,
+            world_vel: None,
         };
         assert_eq!(casing.alpha(), 1.0);
         casing.age_ms = 700;
@@ -573,6 +773,8 @@ mod tests {
             life_ms: 80,
             is_pellet: false,
             is_enemy: false,
+            world_start: None,
+            world_end: None,
         };
         assert!((tracer.alpha() - 0.5).abs() < 1e-5);
 
@@ -583,6 +785,8 @@ mod tests {
             vy_norm: -0.1,
             age_ms: 75,
             life_ms: 300,
+            world_pos: None,
+            world_vel: None,
         };
         assert!((spark.alpha() - 0.75).abs() < 1e-5);
     }
@@ -617,6 +821,8 @@ mod tests {
             age_ms: 0,
             life_ms: 500,
             is_shotgun_hull: false,
+            world_pos: None,
+            world_vel: None,
         });
         fx.tracers.push(BulletTracer {
             start_x: 0.54,
@@ -627,6 +833,8 @@ mod tests {
             life_ms: 100,
             is_pellet: false,
             is_enemy: false,
+            world_start: None,
+            world_end: None,
         });
         fx.sparks.push(ImpactSpark {
             x_norm: 0.5,
@@ -635,6 +843,41 @@ mod tests {
             vy_norm: 0.0,
             age_ms: 0,
             life_ms: 200,
+            world_pos: None,
+            world_vel: None,
+        });
+        fx.casings.push(ShellCasing {
+            x_norm: 0.5,
+            y_norm: 0.5,
+            vx_norm: 0.1,
+            vy_norm: -0.1,
+            age_ms: 0,
+            life_ms: 500,
+            is_shotgun_hull: false,
+            world_pos: Some([f32::NAN, 1.0, 2.0]),
+            world_vel: Some([1.0, 1.0, 0.0]),
+        });
+        fx.tracers.push(BulletTracer {
+            start_x: 0.54,
+            start_y: 0.55,
+            end_x: 0.50,
+            end_y: 0.50,
+            age_ms: 0,
+            life_ms: 100,
+            is_pellet: false,
+            is_enemy: false,
+            world_start: Some([0.0, 1.0, 0.0]),
+            world_end: Some([0.0, f32::INFINITY, 10.0]),
+        });
+        fx.sparks.push(ImpactSpark {
+            x_norm: 0.5,
+            y_norm: 0.5,
+            vx_norm: 0.1,
+            vy_norm: 0.1,
+            age_ms: 0,
+            life_ms: 200,
+            world_pos: Some([0.0, 1.0, 5.0]),
+            world_vel: Some([0.0, f32::NAN, 0.0]),
         });
         fx.muzzle_star_scale = f32::NAN;
 
@@ -731,5 +974,80 @@ mod tests {
         // Enemy tracers expire cleanly on tick.
         fx.tick(200);
         assert!(fx.tracers.is_empty());
+    }
+
+    #[test]
+    fn spawn_gunshot_world_and_enemy_tracer_populate_and_tick_3d_physics() {
+        let mut fx = BallisticsFxState::default();
+        let initial_caps = (
+            fx.casings.capacity(),
+            fx.tracers.capacity(),
+            fx.sparks.capacity(),
+        );
+
+        let muzzle = [10.0, 1.5, 20.0];
+        let aim_dir = [0.0, 0.0, 1.0];
+        let impact = [10.0, 1.5, 45.0];
+        fx.spawn_gunshot_world(0, true, Some(muzzle), Some(aim_dir), Some(impact));
+
+        assert_eq!(fx.casings.len(), 1);
+        assert_eq!(fx.tracers.len(), 1);
+        assert_eq!(fx.sparks.len(), 5);
+
+        let tracer = fx.tracers[0];
+        assert_eq!(tracer.world_start, Some(muzzle));
+        let w_end = tracer.world_end.expect("tracer has 3D world_end");
+        assert!((w_end[2] - impact[2]).abs() < 1e-4);
+
+        let casing0 = fx.casings[0];
+        let c_pos0 = casing0.world_pos.expect("casing has 3D world_pos");
+        let c_vel0 = casing0.world_vel.expect("casing has 3D world_vel");
+        assert!(c_vel0[0] > 0.0, "casing ejects to the right (+X)");
+        assert!(c_vel0[1] > 0.0, "casing ejects upward (+Y)");
+
+        let spark0 = fx.sparks[0];
+        let s_pos0 = spark0.world_pos.expect("spark has 3D world_pos");
+        let s_vel0 = spark0.world_vel.expect("spark has 3D world_vel");
+        assert_eq!(s_pos0, impact);
+
+        // Advance 50 ms (dt = 0.05 s) and verify exact 3D Euler step + gravity.
+        fx.tick(50);
+        let c_pos1 = fx.casings[0].world_pos.unwrap();
+        let c_vel1 = fx.casings[0].world_vel.unwrap();
+        for axis in 0..3 {
+            assert!((c_pos1[axis] - (c_pos0[axis] + c_vel0[axis] * 0.05)).abs() < 1e-5);
+        }
+        assert!((c_vel1[1] - (c_vel0[1] - 9.81 * 0.05)).abs() < 1e-5);
+
+        let s_pos1 = fx.sparks[0].world_pos.unwrap();
+        let s_vel1 = fx.sparks[0].world_vel.unwrap();
+        for axis in 0..3 {
+            assert!((s_pos1[axis] - (s_pos0[axis] + s_vel0[axis] * 0.05)).abs() < 1e-5);
+        }
+        assert!((s_vel1[1] - (s_vel0[1] - 4.5 * 0.05)).abs() < 1e-5);
+
+        // 3D enemy tracer preserves exact world endpoints; screen-projected keeps None.
+        let enemy_start = [18.0, 2.2, 24.0];
+        let enemy_end = [0.0, 1.5, 0.0];
+        fx.spawn_enemy_tracer(enemy_start, enemy_end);
+        let enemy_tracer = *fx.tracers.last().unwrap();
+        assert!(enemy_tracer.is_enemy);
+        assert_eq!(enemy_tracer.world_start, Some(enemy_start));
+        assert_eq!(enemy_tracer.world_end, Some(enemy_end));
+
+        fx.spawn_enemy_tracer([0.22, 0.34, 0.0], [0.51, 0.58, 0.0]);
+        let screen_enemy = *fx.tracers.last().unwrap();
+        assert!(screen_enemy.is_enemy);
+        assert_eq!(screen_enemy.world_start, None);
+        assert_eq!(screen_enemy.world_end, None);
+
+        assert_eq!(
+            (
+                fx.casings.capacity(),
+                fx.tracers.capacity(),
+                fx.sparks.capacity(),
+            ),
+            initial_caps
+        );
     }
 }

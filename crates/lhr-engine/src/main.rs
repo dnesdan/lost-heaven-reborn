@@ -2887,6 +2887,8 @@ impl MenuGameplayLaunch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum MenuShellPhase {
     MainMenu,
+    Credits,
+    ProfileSelect,
     LiveGameplay { mission: String },
 }
 
@@ -2897,6 +2899,8 @@ enum MenuShellInput {
     ClickFreeRideButton,
     ClickLoadGameButton,
     ClickOptionsButton,
+    ClickCreditsButton,
+    ClickProfileButton,
     ShortcutKey(KeyCode),
     GameplayEscape,
 }
@@ -2909,6 +2913,8 @@ enum MenuShellTransition {
     EnterLiveGameplay(MenuGameplayLaunch),
     LoadSavedGame,
     OpenOptions,
+    OpenCredits,
+    OpenProfileSelect,
     ReturnToMainMenu,
 }
 
@@ -2963,11 +2969,28 @@ fn resolve_menu_shell_transition(
             MenuShellPhase::MainMenu,
             MenuShellInput::ShortcutKey(KeyCode::KeyO | KeyCode::Digit6),
         ) => MenuShellTransition::OpenOptions,
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Credits))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ClickCreditsButton)
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyC | KeyCode::Digit9),
+        ) => MenuShellTransition::OpenCredits,
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Profile))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ClickProfileButton)
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyP | KeyCode::Digit0),
+        ) => MenuShellTransition::OpenProfileSelect,
         (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Quit))
         | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::Escape)) => {
             MenuShellTransition::ExitApp
         }
-        (MenuShellPhase::LiveGameplay { .. }, MenuShellInput::GameplayEscape) => {
+        (
+            MenuShellPhase::Credits,
+            MenuShellInput::ShortcutKey(KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter),
+        )
+        | (MenuShellPhase::ProfileSelect, MenuShellInput::ShortcutKey(KeyCode::Escape))
+        | (MenuShellPhase::LiveGameplay { .. }, MenuShellInput::GameplayEscape) => {
             MenuShellTransition::ReturnToMainMenu
         }
         _ => MenuShellTransition::NoOp,
@@ -3092,23 +3115,6 @@ fn hit_menu_design_rect(
         && design[0] < rect[0] + rect[2]
         && design[1] >= rect[1]
         && design[1] < rect[1] + rect[3]
-}
-
-fn draw_menu_hover_underline(texture: &mut Texture, rect: [f32; 4]) {
-    let width = texture.width as i32;
-    let height = texture.height as i32;
-    let x0 = ((rect[0] + rect[2] * 0.22).floor() as i32).clamp(0, width);
-    let x1 = ((rect[0] + rect[2] * 0.78).ceil() as i32).clamp(0, width);
-    let y0 = ((rect[1] + rect[3] - 3.0).floor() as i32).clamp(0, height);
-    let y1 = ((rect[1] + rect[3] - 1.0).ceil() as i32).clamp(0, height);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let offset = ((y as usize) * (texture.width as usize) + (x as usize)) * 4;
-            if offset + 4 <= texture.rgba.len() {
-                texture.rgba[offset..offset + 4].copy_from_slice(&[160, 0, 0, 255]);
-            }
-        }
-    }
 }
 
 fn build_scene_selector_overlay(
@@ -3247,6 +3253,754 @@ fn handle_options_menu_key(
     }
 }
 
+/// Safe filesystem + localized text database adapter implementing
+/// [`lhr_engine::load_save_ui::LoadSaveHost`] for `parse_credits` and native
+/// encrypted binary `savegame/mafiaNNN.sav` `GStream` I/O.
+struct DiskLoadSaveHost<'a> {
+    base_dir: &'a std::path::Path,
+    text_db: Option<&'a lhr_assets::TextDb>,
+}
+
+impl<'a> DiskLoadSaveHost<'a> {
+    fn resolve(&self, rel: &str) -> PathBuf {
+        self.base_dir.join(rel.replace('\\', "/"))
+    }
+}
+
+impl lhr_engine::load_save_ui::LoadSaveHost for DiskLoadSaveHost<'_> {
+    fn ensure_dir(&mut self, dir: &str) {
+        let _ = std::fs::create_dir_all(self.resolve(dir));
+    }
+
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.resolve(path)).ok()
+    }
+
+    fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
+        let full = self.resolve(path);
+        if let Some(parent) = full.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(full, data).is_ok()
+    }
+
+    fn remove_file(&mut self, path: &str) -> bool {
+        std::fs::remove_file(self.resolve(path)).is_ok()
+    }
+
+    fn dta_read_file(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn text_db_get_or_none(&self, id: u32) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        self.text_db.and_then(|db| db.get(id)).map(str::to_string)
+    }
+
+    fn text_db_load(&mut self, _path: &str) {}
+    fn text_db_unload(&mut self) {}
+    fn indicators_destroy(&mut self) {}
+    fn indicators_language_select(&mut self, _language: u32) {}
+    fn indicators_play_time(&self) -> u32 {
+        0
+    }
+    fn indicators_radar_add_car(
+        &mut self,
+        _actor_id: lhr_engine::load_save_ui::ActorId,
+        _color: u32,
+    ) {
+    }
+    fn indicators_radar_remove_car(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn indicators_fade_in_out(&mut self, _fade_in: bool, _duration_ms: u32, _color: u32) {}
+    fn indicators_load_font(&mut self, _credits: bool, _mode: u32) {}
+    fn indicators_out_text(&mut self, _params: &lhr_engine::load_save_ui::TextDrawParams) {}
+    fn indicators_out_text_scaled(&mut self, _params: &lhr_engine::load_save_ui::TextDrawParams) {}
+    fn indicators_screen_scale(&self) -> lhr_engine::load_save_ui::Vec2 {
+        [1.0, 1.0]
+    }
+    fn indicators_left_margin(&self) -> lhr_engine::load_save_ui::Vec2 {
+        [0.0, 0.0]
+    }
+    fn unload_materials(&mut self) {}
+    fn controls_clear(&mut self) {}
+    fn controls_set(&mut self, _index: usize, _binding: &lhr_engine::load_save_ui::ControlBinding) {
+    }
+    fn controls_set_mouse_scale(&mut self, _x: i32, _y: i32, _z: i32) {}
+    fn sound_available(&self) -> bool {
+        false
+    }
+    fn sound_set_volume(&mut self, _volume: f32) {}
+    fn music_set_volume(&mut self) {}
+    fn vehicle_set_sound_volume(&mut self, _volume: f32) {}
+    fn car_set_force_feedback(&mut self, _params: &lhr_engine::load_save_ui::ForceFeedbackParams) {}
+    fn igraph_set_gamma_ramp(&mut self, _ramp: &lhr_engine::load_save_ui::GammaRamp, _flags: u32) {}
+    fn igraph_process_win_messages(&mut self) {}
+    fn igraph_update_mouse_data(&mut self) {}
+    fn igraph_update_keyboard_data(&mut self) {}
+    fn igraph_read_key(&mut self) -> u32 {
+        0
+    }
+    fn igraph_get_timer(&mut self, _min_ms: i32, _max_ms: i32) -> i32 {
+        16
+    }
+    fn igraph_begin_frame_clear_blend(&mut self) {}
+    fn igraph_end_and_present(&mut self) {}
+    fn car_db_init(&mut self) {}
+    fn car_db_close(&mut self) {}
+    fn car_db_load_details(&mut self) {}
+    fn car_db_unload_details(&mut self) {}
+    fn car_db_repair_index(&self, _car: &mut u32) {}
+    fn car_db_get_car_params(&self, _car: u32) -> (bool, u32, u32, u32) {
+        (false, 0, 0, 0)
+    }
+    fn car_db_get_car_model(&self, _car: u32, _second: bool) -> Option<String> {
+        None
+    }
+    fn car_db_get_idx_by_model(&self, _model: &str) -> u32 {
+        0
+    }
+    fn car_db_get_id_by_actor(&self, _actor_id: lhr_engine::load_save_ui::ActorId) -> u32 {
+        0
+    }
+    fn car_db_get_race_cars(&self, _car: u32) -> u32 {
+        0
+    }
+    fn car_db_get_steal_mask(&self, _car: u32) -> u32 {
+        0
+    }
+    fn racing_load_replay(&mut self, _data: &[u8]) {}
+    fn local_system_time(&self) -> lhr_engine::load_save_ui::LocalDateTime {
+        lhr_engine::load_save_ui::LocalDateTime::default()
+    }
+    fn execute_profile_select_menu(
+        &mut self,
+        _profiles: &[lhr_engine::load_save_ui::ProfileFileHead],
+    ) -> lhr_engine::load_save_ui::ProfileMenuResult {
+        lhr_engine::load_save_ui::ProfileMenuResult {
+            choice: lhr_engine::load_save_ui::PROFILESELECT_QUIT,
+            selected_index: None,
+        }
+    }
+    fn execute_garage_end_of_mission_menu(
+        &mut self,
+        _items: &[lhr_engine::load_save_ui::GarageItem],
+        _discard: &mut Vec<usize>,
+        _mission_cars: Option<&[lhr_engine::load_save_ui::ActorId]>,
+    ) {
+    }
+    fn execute_garage_manager_menu(
+        &mut self,
+        _items: &[lhr_engine::load_save_ui::GarageItem],
+        _destroy: &mut Vec<usize>,
+        _active: &mut u32,
+        _cant_get_out: Option<lhr_engine::load_save_ui::ActorId>,
+    ) -> i32 {
+        lhr_engine::load_save_ui::GARAGEMANAGER_DONE
+    }
+    fn execute_garage_summary_menu(&mut self, _added: &[u32], _removed: &[u32]) {}
+    fn mission_name(&self) -> String {
+        String::new()
+    }
+    fn mission_is_game_initialized(&self) -> bool {
+        false
+    }
+    fn mission_is_passed(&self) -> bool {
+        false
+    }
+    fn mission_game_done(&mut self) {}
+    fn mission_game_init(&mut self) {}
+    fn mission_game_change_act_state(&mut self) {}
+    fn mission_close(&mut self) {}
+    fn mission_open(&mut self, _name: &str, _flag1: bool, _param: u32, _flag2: bool) {}
+    fn mission_load_collision(&mut self, _klz_path: &str, _flag: bool) {}
+    fn mission_global_program_run(&mut self, _name: &str) {}
+    fn mission_game_save_get_size(&self, _full: bool) -> u32 {
+        0
+    }
+    fn mission_game_save(&self, _full: bool) -> Vec<u8> {
+        Vec::new()
+    }
+    fn mission_game_load_before(&mut self, _data: &[u8]) {}
+    fn mission_game_load(&mut self, _data: &[u8]) {}
+    fn mission_player_energy(&self) -> Option<(f32, f32, bool)> {
+        None
+    }
+    fn mission_has_player(&self) -> bool {
+        false
+    }
+    fn mission_set_player(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn ai_groups_size(&self) -> u32 {
+        0
+    }
+    fn ai_groups_save(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn ai_groups_load(&mut self, _data: &[u8]) {}
+    fn ai_follow_size(&self) -> u32 {
+        0
+    }
+    fn ai_follow_save(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn ai_follow_load(&mut self, _data: &[u8]) {}
+    fn scene_find_frame(&self, _name: &str) -> Option<lhr_engine::load_save_ui::SceneFrameInfo> {
+        None
+    }
+    fn scene_find_child_frame(
+        &self,
+        _name: &str,
+    ) -> Option<lhr_engine::load_save_ui::SceneFrameInfo> {
+        None
+    }
+    fn mission_actors(&self) -> Vec<lhr_engine::load_save_ui::ActorInfo> {
+        Vec::new()
+    }
+    fn mission_global_actors(&self) -> Vec<lhr_engine::load_save_ui::ActorId> {
+        Vec::new()
+    }
+    fn mission_carried_actors(&self) -> Vec<lhr_engine::load_save_ui::ActorId> {
+        Vec::new()
+    }
+    fn mission_active_actors(&self) -> Vec<lhr_engine::load_save_ui::ActorId> {
+        Vec::new()
+    }
+    fn mission_inactive_actors(&self) -> Vec<lhr_engine::load_save_ui::ActorId> {
+        Vec::new()
+    }
+    fn mission_remove_active_actor(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn mission_remove_inactive_actor(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn mission_push_inactive_actor(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn mission_invalidate_actor(
+        &mut self,
+        _actor_id: lhr_engine::load_save_ui::ActorId,
+        _flag: bool,
+    ) {
+    }
+    fn mission_is_own_actor(&self, _actor_id: lhr_engine::load_save_ui::ActorId) -> bool {
+        false
+    }
+    fn mission_unload_actor(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId) {}
+    fn mission_frm_act_buff_get_actor(
+        &mut self,
+        _model_name: &str,
+        _actor_type: i32,
+    ) -> Option<lhr_engine::load_save_ui::ActorId> {
+        None
+    }
+    fn mission_frm_act_buff_store_actor(
+        &mut self,
+        _actor_id: lhr_engine::load_save_ui::ActorId,
+        _flag: bool,
+    ) {
+    }
+    fn mission_create_and_init_actor(
+        &mut self,
+        _actor_type: i32,
+        _frame_name: &str,
+        _model_name: &str,
+        _add_to_garage: bool,
+    ) -> Option<lhr_engine::load_save_ui::ActorId> {
+        None
+    }
+    fn mission_spawn_garage_car(
+        &mut self,
+        _slot: usize,
+        _model_name: &str,
+        _level: u32,
+        _park_frame: &lhr_engine::load_save_ui::SceneFrameInfo,
+    ) -> Option<lhr_engine::load_save_ui::ActorId> {
+        None
+    }
+    fn mission_reuse_garage_car(
+        &mut self,
+        _actor_id: lhr_engine::load_save_ui::ActorId,
+        _slot: usize,
+        _park_frame: &lhr_engine::load_save_ui::SceneFrameInfo,
+    ) {
+    }
+    fn mission_spawn_freeride_actors(
+        &mut self,
+        _car_model: &str,
+        _start_frame: Option<lhr_engine::load_save_ui::SceneFrameInfo>,
+        _roof_off: bool,
+    ) {
+    }
+    fn actor_info(
+        &self,
+        _actor_id: lhr_engine::load_save_ui::ActorId,
+    ) -> Option<lhr_engine::load_save_ui::ActorInfo> {
+        None
+    }
+    fn actor_save_get_size(&self, _actor_id: lhr_engine::load_save_ui::ActorId) -> u32 {
+        0
+    }
+    fn actor_save(&self, _actor_id: lhr_engine::load_save_ui::ActorId) -> Vec<u8> {
+        Vec::new()
+    }
+    fn actor_load_guid(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId, _data: &[u8]) {}
+    fn actor_load(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId, _data: &[u8]) {}
+    fn actor_set_temporary(&mut self, _actor_id: lhr_engine::load_save_ui::ActorId, _temp: bool) {}
+    fn actor_human_from_car(
+        &mut self,
+        _human_id: lhr_engine::load_save_ui::ActorId,
+        _car_id: lhr_engine::load_save_ui::ActorId,
+    ) {
+    }
+    fn actor_deactivate_and_hide_car(&mut self, _car_id: lhr_engine::load_save_ui::ActorId) {}
+    fn actor_game_done_and_release(&mut self, _car_id: lhr_engine::load_save_ui::ActorId) {}
+}
+
+/// Write an authentic encrypted Mafia 1 `savegame/mafiaNNN.sav` binary profile
+/// header via [`lhr_engine::load_save_ui::GStream`] (`STREAM_KEY1`/`STREAM_KEY2`).
+fn write_native_profile_sav(
+    base_dir: &std::path::Path,
+    profile_number: u32,
+    profile_name: &str,
+) -> Result<PathBuf, String> {
+    use lhr_engine::load_save_ui::{
+        GStream, ProfileFileHead, FREERIDE_EXTREME, PROFILE_MAGIC, PROFILE_NAME_LENGTH,
+        PROFILE_VERSION,
+    };
+
+    let trimmed = profile_name.trim();
+    if trimmed.is_empty() {
+        return Err("Profile name must not be empty".into());
+    }
+    let mut head = ProfileFileHead {
+        magic: PROFILE_MAGIC,
+        version: PROFILE_VERSION,
+        number: profile_number,
+        unknown_c: 0,
+        name: [0u8; 0x34],
+        freeride_enabled: FREERIDE_EXTREME,
+        freeride_cars: 0xffff_ffff,
+        unknown_4c: 0,
+        race_cars: 0xffff_ffff,
+    };
+    let raw = trimmed.as_bytes();
+    let copy_len = raw.len().min(PROFILE_NAME_LENGTH);
+    head.name[..copy_len].copy_from_slice(&raw[..copy_len]);
+    head.name[copy_len] = 0;
+
+    let rel_path = format!("savegame/mafia{profile_number:03}.sav");
+    let mut host = DiskLoadSaveHost {
+        base_dir,
+        text_db: None,
+    };
+    let mut stream = GStream::new();
+    stream.set_params(PROFILE_MAGIC, true, false);
+    if !stream.open_write() {
+        return Err("Failed to initialize encrypted GStream for profile save".into());
+    }
+    stream.write_adr(&head.to_bytes());
+    stream.close_write(&mut host, &rel_path);
+    let full = base_dir.join(&rel_path);
+    if !full.exists() {
+        return Err(format!(
+            "Failed to persist native profile {}",
+            full.display()
+        ));
+    }
+    Ok(full)
+}
+
+/// Read and decrypt an authentic Mafia 1 `savegame/mafiaNNN.sav` binary profile
+/// header via [`lhr_engine::load_save_ui::GStream`].
+fn read_native_profile_sav(
+    base_dir: &std::path::Path,
+    profile_number: u32,
+) -> Option<lhr_engine::load_save_ui::ProfileFileHead> {
+    use lhr_engine::load_save_ui::{
+        GStream, ProfileFileHead, PROFILE_HEAD_BYTES, PROFILE_MAGIC, PROFILE_VERSION,
+    };
+
+    let rel_path = format!("savegame/mafia{profile_number:03}.sav");
+    let host = DiskLoadSaveHost {
+        base_dir,
+        text_db: None,
+    };
+    let mut stream = GStream::new();
+    stream.set_params(PROFILE_MAGIC, true, false);
+    if !stream.open_read(&host, &rel_path) {
+        return None;
+    }
+    let mut buf = [0u8; PROFILE_HEAD_BYTES];
+    let read_len = stream.read_adr(&mut buf);
+    stream.close();
+    if read_len != PROFILE_HEAD_BYTES {
+        return None;
+    }
+    let mut head = ProfileFileHead::from_bytes(&buf)?;
+    if head.magic != PROFILE_MAGIC || head.version != PROFILE_VERSION {
+        return None;
+    }
+    head.number = profile_number;
+    Some(head)
+}
+
+/// Discover all valid encrypted `savegame/mafiaNNN.sav` profiles in `base_dir`.
+fn discover_native_profiles(
+    base_dir: &std::path::Path,
+) -> Vec<lhr_engine::load_save_ui::ProfileFileHead> {
+    let mut found = Vec::new();
+    for number in 0..lhr_engine::load_save_ui::MAX_PROFILES as u32 {
+        if let Some(head) = read_native_profile_sav(base_dir, number) {
+            found.push(head);
+        }
+    }
+    found
+}
+
+/// Live auto-scrolling 1930s Credits state parsed from `tables/credits.def` via
+/// [`lhr_engine::load_save_ui::parse_credits`].
+#[derive(Clone, Debug)]
+struct CreditsScreenState {
+    lines: Vec<lhr_engine::session_hud_overlay::CreditsOverlayLine>,
+    scroll_y: f32,
+    total_height: f32,
+    last_tick: Option<std::time::Instant>,
+}
+
+impl CreditsScreenState {
+    fn from_raw_bytes(raw: &[u8], text_db: Option<&lhr_assets::TextDb>) -> Self {
+        use lhr_engine::load_save_ui::{parse_credits, CreditEntry, CREDIT_ENTRY_BYTES};
+        let count = raw.len() / CREDIT_ENTRY_BYTES;
+        let mut parsed = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * CREDIT_ENTRY_BYTES;
+            if let Some(entry) = CreditEntry::from_bytes(&raw[off..off + CREDIT_ENTRY_BYTES]) {
+                parsed.push(entry);
+            }
+        }
+        let host = DiskLoadSaveHost {
+            base_dir: std::path::Path::new("."),
+            text_db,
+        };
+        parse_credits(&mut parsed, &host);
+
+        let lines: Vec<lhr_engine::session_hud_overlay::CreditsOverlayLine> = parsed
+            .into_iter()
+            .map(
+                |entry| lhr_engine::session_hud_overlay::CreditsOverlayLine {
+                    credit_type: entry.credit_type,
+                    y: entry.y,
+                    title: entry.title.unwrap_or_default(),
+                    text: entry.text,
+                    text2: entry.text2,
+                },
+            )
+            .collect();
+
+        if lines.is_empty() {
+            return Self::fallback();
+        }
+        let total_height = lines
+            .last()
+            .map(|l| l.y + 120.0)
+            .filter(|v| v.is_finite())
+            .unwrap_or(720.0);
+        Self {
+            lines,
+            scroll_y: 480.0,
+            total_height,
+            last_tick: Some(std::time::Instant::now()),
+        }
+    }
+
+    fn fallback() -> Self {
+        use lhr_engine::load_save_ui::{CREDIT_HEADING, CREDIT_TITLE_BESIDE};
+        let lines = vec![
+            lhr_engine::session_hud_overlay::CreditsOverlayLine {
+                credit_type: CREDIT_HEADING,
+                y: 600.0,
+                title: "MAFIA — THE CITY OF LOST HEAVEN".to_string(),
+                text: String::new(),
+                text2: String::new(),
+            },
+            lhr_engine::session_hud_overlay::CreditsOverlayLine {
+                credit_type: CREDIT_TITLE_BESIDE,
+                y: 670.0,
+                title: "ILLUSION SOFTWORKS".to_string(),
+                text: "Lost Heaven Reborn".to_string(),
+                text2: String::new(),
+            },
+        ];
+        Self {
+            lines,
+            scroll_y: 480.0,
+            total_height: 820.0,
+            last_tick: Some(std::time::Instant::now()),
+        }
+    }
+
+    fn load_for_root(root: Option<&std::path::Path>) -> Self {
+        let Some(root_path) = root else {
+            return Self::fallback();
+        };
+        let Ok(installation) = lhr_assets::Installation::open(root_path) else {
+            return Self::fallback();
+        };
+        let text_db = lhr_engine::session_hud_overlay::load_localized_text_db(&installation);
+        match installation.read_optional("tables/credits.def") {
+            Ok(Some(bytes)) if !bytes.is_empty() => Self::from_raw_bytes(&bytes, text_db.as_ref()),
+            _ => Self::fallback(),
+        }
+    }
+
+    fn advance(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        self.scroll_y += dt_s.min(0.25) * 42.0;
+        if self.scroll_y > self.total_height {
+            self.scroll_y = 0.0;
+        }
+    }
+
+    fn scroll_manual(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.scroll_y = (self.scroll_y + delta).clamp(0.0, self.total_height.max(600.0));
+    }
+
+    fn to_overlay(&self) -> lhr_engine::session_hud_overlay::CreditsOverlay {
+        lhr_engine::session_hud_overlay::CreditsOverlay {
+            header: "AUTOŘI — MAFIA".to_string(),
+            lines: self.lines.clone(),
+            scroll_y: self.scroll_y,
+            total_height: self.total_height,
+            footer_hint: "[Šipky] Posun   [Esc / Enter] Zpět".to_string(),
+        }
+    }
+}
+
+/// Outcome of feeding a key into the Credits screen (`MenuShellPhase::Credits`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreditsKeyOutcome {
+    Stay,
+    CloseToMainMenu,
+}
+
+fn handle_credits_key(credits: &mut CreditsScreenState, code: KeyCode) -> CreditsKeyOutcome {
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            credits.scroll_manual(-48.0);
+            CreditsKeyOutcome::Stay
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            credits.scroll_manual(48.0);
+            CreditsKeyOutcome::Stay
+        }
+        KeyCode::PageUp => {
+            credits.scroll_manual(-160.0);
+            CreditsKeyOutcome::Stay
+        }
+        KeyCode::PageDown => {
+            credits.scroll_manual(160.0);
+            CreditsKeyOutcome::Stay
+        }
+        KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+            CreditsKeyOutcome::CloseToMainMenu
+        }
+        _ => CreditsKeyOutcome::Stay,
+    }
+}
+
+/// Interactive Main Menu Profile Selector (`GM_ProfileSelect`) backed by native
+/// encrypted `savegame/mafiaNNN.sav` binary files.
+#[derive(Clone, Debug)]
+struct ProfileSelectState {
+    profiles: Vec<(u32, String)>,
+    selected_index: usize,
+    active_profile_number: u32,
+    active_profile_name: String,
+}
+
+impl ProfileSelectState {
+    const DEFAULT_NAMES: [&'static str; 3] = ["Tommy", "Salieri", "Paulie"];
+
+    fn open(save_dir: &std::path::Path, game_root: Option<&std::path::Path>) -> Self {
+        let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES;
+        let mut profiles: Vec<(u32, String)> = Vec::new();
+        for head in discover_native_profiles(save_dir) {
+            let name = head.name_str();
+            if !name.trim().is_empty() && profiles.len() < max_profiles {
+                profiles.push((head.number, name));
+            }
+        }
+        if let Some(root) = game_root {
+            for head in discover_native_profiles(root) {
+                let name = head.name_str();
+                if !name.trim().is_empty()
+                    && profiles.len() < max_profiles
+                    && !profiles
+                        .iter()
+                        .any(|(_, existing)| existing.eq_ignore_ascii_case(&name))
+                {
+                    let next_num = Self::next_free_number(&profiles);
+                    if (next_num as usize) < max_profiles {
+                        profiles.push((next_num, name));
+                    }
+                }
+            }
+        }
+        for preset in Self::DEFAULT_NAMES {
+            if profiles.len() < max_profiles
+                && !profiles
+                    .iter()
+                    .any(|(_, existing)| existing.eq_ignore_ascii_case(preset))
+            {
+                let next_num = Self::next_free_number(&profiles);
+                if (next_num as usize) < max_profiles {
+                    profiles.push((next_num, preset.to_string()));
+                }
+            }
+        }
+        profiles.sort_by_key(|(num, _)| *num);
+        let persisted = live_gameplay_host::load_active_profile(save_dir);
+        let selected_index = persisted
+            .as_ref()
+            .and_then(|(num, name)| {
+                profiles
+                    .iter()
+                    .position(|(n, nm)| *n == *num && nm.eq_ignore_ascii_case(name))
+                    .or_else(|| profiles.iter().position(|(n, _)| *n == *num))
+                    .or_else(|| {
+                        profiles
+                            .iter()
+                            .position(|(_, nm)| nm.eq_ignore_ascii_case(name))
+                    })
+            })
+            .unwrap_or(0);
+        let (active_profile_number, active_profile_name) = profiles
+            .get(selected_index)
+            .cloned()
+            .or_else(|| profiles.first().cloned())
+            .unwrap_or_else(|| (0, "Tommy".to_string()));
+        Self {
+            profiles,
+            selected_index,
+            active_profile_number,
+            active_profile_name,
+        }
+    }
+
+    fn next_free_number(profiles: &[(u32, String)]) -> u32 {
+        let mut n = 0u32;
+        while profiles.iter().any(|(num, _)| *num == n) {
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
+    fn row_count(&self) -> usize {
+        self.profiles.len() + 1 // +1 for "+ Nový profil"
+    }
+
+    fn create_new_profile(&mut self, save_dir: &std::path::Path) -> Result<(u32, String), String> {
+        let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES;
+        if self.profiles.len() >= max_profiles {
+            return Err(format!("Maximální počet profilů ({max_profiles}) dosažen"));
+        }
+        let number = Self::next_free_number(&self.profiles);
+        if number as usize >= max_profiles {
+            return Err(format!("Maximální počet profilů ({max_profiles}) dosažen"));
+        }
+        let name = format!("Mafián {}", number + 1);
+        let _ = write_native_profile_sav(save_dir, number, &name)?;
+        let _ = live_gameplay_host::save_active_profile(save_dir, number, &name);
+        self.profiles.push((number, name.clone()));
+        self.selected_index = self.profiles.len().saturating_sub(1);
+        self.active_profile_number = number;
+        self.active_profile_name = name.clone();
+        Ok((number, name))
+    }
+
+    fn select_current(&mut self, save_dir: &std::path::Path) -> Result<(u32, String), String> {
+        if self.selected_index >= self.profiles.len() {
+            return self.create_new_profile(save_dir);
+        }
+        let (number, name) = self.profiles[self.selected_index].clone();
+        let _ = write_native_profile_sav(save_dir, number, &name)?;
+        let _ = live_gameplay_host::save_active_profile(save_dir, number, &name);
+        self.active_profile_number = number;
+        self.active_profile_name = name.clone();
+        Ok((number, name))
+    }
+
+    fn to_overlay(&self) -> lhr_engine::session_hud_overlay::PauseMenuOverlay {
+        let mut items: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|(num, name)| {
+                if *num == self.active_profile_number {
+                    format!("{name} [AKTIVNÍ] (mafia{num:03}.sav)")
+                } else {
+                    format!("{name} (mafia{num:03}.sav)")
+                }
+            })
+            .collect();
+        items.push("+ Vytvořit nový profil".to_string());
+        lhr_engine::session_hud_overlay::PauseMenuOverlay {
+            title: "VÝBĚR PROFILU".to_string(),
+            selected_index: self.selected_index.min(items.len().saturating_sub(1)),
+            items,
+            footer_hint: "Šipky: Výběr  |  Enter: Aktivovat / Vytvořit  |  Esc: Zpět".to_string(),
+        }
+    }
+}
+
+/// Outcome of feeding a key into the Profile Selector (`MenuShellPhase::ProfileSelect`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProfileSelectKeyOutcome {
+    RefreshOverlay,
+    Selected { number: u32, name: String },
+    CloseToMainMenu,
+}
+
+fn handle_profile_select_key(
+    profile_state: &mut ProfileSelectState,
+    save_dir: &std::path::Path,
+    code: KeyCode,
+) -> ProfileSelectKeyOutcome {
+    let count = profile_state.row_count().max(1);
+    match code {
+        KeyCode::ArrowUp | KeyCode::KeyW => {
+            profile_state.selected_index = (profile_state.selected_index + count - 1) % count;
+            ProfileSelectKeyOutcome::RefreshOverlay
+        }
+        KeyCode::ArrowDown | KeyCode::KeyS => {
+            profile_state.selected_index = (profile_state.selected_index + 1) % count;
+            ProfileSelectKeyOutcome::RefreshOverlay
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter => {
+            let is_create_row = profile_state.selected_index >= profile_state.profiles.len();
+            match profile_state.select_current(save_dir) {
+                Ok((number, name)) => {
+                    if is_create_row {
+                        ProfileSelectKeyOutcome::RefreshOverlay
+                    } else {
+                        ProfileSelectKeyOutcome::Selected { number, name }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Nepodařilo se uložit profil: {error}");
+                    ProfileSelectKeyOutcome::RefreshOverlay
+                }
+            }
+        }
+        KeyCode::Escape | KeyCode::KeyP | KeyCode::Digit0 => {
+            ProfileSelectKeyOutcome::CloseToMainMenu
+        }
+        _ => ProfileSelectKeyOutcome::RefreshOverlay,
+    }
+}
+
 const MENU_MUSIC_SAMPLE_RATE: u32 =
     lhr_engine::session_vehicle_audio_bridge::mafia_music::MUSIC_SAMPLE_RATE;
 const MENU_MUSIC_TARGET_QUEUED_FRAMES: usize = (MENU_MUSIC_SAMPLE_RATE as usize) / 4;
@@ -3336,31 +4090,48 @@ struct MainShellApp {
     menu_freeride_rect: Option<[f32; 4]>,
     menu_loadgame_rect: Option<[f32; 4]>,
     menu_options_rect: Option<[f32; 4]>,
+    menu_credits_rect: Option<[f32; 4]>,
+    menu_profile_rect: Option<[f32; 4]>,
     hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     menu_music: Option<MenuMusicPlayer>,
     menu_pointer_physical: Option<[f32; 2]>,
-    menu_freeride_hovered: bool,
     scene_selector_open: bool,
     scene_selector_index: usize,
     options: lhr_engine::game_options::GameOptions,
     options_open: bool,
     options_selected_index: usize,
+    credits_screen: Option<CreditsScreenState>,
+    profile_select: Option<ProfileSelectState>,
+    active_profile_number: u32,
+    active_profile_name: String,
     freeride_preset_index: usize,
     active_launch: Option<MenuGameplayLaunch>,
     gameplay_window_focused: bool,
 }
 
 impl MainShellApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         app: App,
         menu_freeride_rect: Option<[f32; 4]>,
         menu_loadgame_rect: Option<[f32; 4]>,
         menu_options_rect: Option<[f32; 4]>,
+        menu_credits_rect: Option<[f32; 4]>,
+        menu_profile_rect: Option<[f32; 4]>,
         hud_assets: Option<lhr_engine::mafia_hud_assets::MafiaHudAssets>,
     ) -> Self {
-        let options = lhr_engine::game_options::GameOptions::load_from_dir(
-            &lhr_engine::save_profile::default_save_dir(),
-        );
+        let save_dir = lhr_engine::save_profile::default_save_dir();
+        let options = lhr_engine::game_options::GameOptions::load_from_dir(&save_dir);
+        let initial_profiles = discover_native_profiles(&save_dir);
+        let (active_profile_number, active_profile_name) =
+            live_gameplay_host::load_active_profile(&save_dir)
+                .or_else(|| {
+                    initial_profiles.first().and_then(|p| {
+                        let name = p.name_str();
+                        (!name.trim().is_empty()).then_some((p.number, name))
+                    })
+                })
+                .unwrap_or_else(|| (0, "Tommy".to_string()));
         let mut menu_music = if app.mode == AppMode::Menu
             && !app.options.headless
             && app.options.frames == 0
@@ -3386,32 +4157,78 @@ impl MainShellApp {
             menu_freeride_rect,
             menu_loadgame_rect,
             menu_options_rect,
+            menu_credits_rect,
+            menu_profile_rect,
             hud_assets,
             menu_music,
             menu_pointer_physical: None,
-            menu_freeride_hovered: false,
             scene_selector_open: false,
             scene_selector_index: 0,
             options,
             options_open: false,
             options_selected_index: 0,
+            credits_screen: None,
+            profile_select: None,
+            active_profile_number,
+            active_profile_name,
             freeride_preset_index,
             active_launch: None,
             gameplay_window_focused: true,
         }
     }
 
+    fn current_shell_phase(&self) -> MenuShellPhase {
+        if let Some(mission_phase) = match self.state.phase() {
+            MenuShellPhase::LiveGameplay { mission } => {
+                Some(MenuShellPhase::LiveGameplay { mission })
+            }
+            _ => None,
+        } {
+            return mission_phase;
+        }
+        if self.credits_screen.is_some() {
+            MenuShellPhase::Credits
+        } else if self.profile_select.is_some() {
+            MenuShellPhase::ProfileSelect
+        } else {
+            MenuShellPhase::MainMenu
+        }
+    }
+
     fn refresh_menu_overlay(&self) -> Result<(), String> {
-        if !self.scene_selector_open && !self.options_open {
+        if !self.scene_selector_open
+            && !self.options_open
+            && self.credits_screen.is_none()
+            && self.profile_select.is_none()
+        {
             return self.app.refresh_menu();
         }
         if let (Some(ui), Some(renderer)) = (&self.app.ui, &self.app.renderer) {
             let mut pixels = ui.pixels();
             let telemetry = lhr_engine::session_hud_overlay::LiveHudTelemetry {
-                options_menu: self.options_open.then(|| {
-                    build_options_menu_overlay(&self.options, self.options_selected_index)
-                }),
-                scene_selector: (!self.options_open && self.scene_selector_open)
+                credits_screen: self
+                    .credits_screen
+                    .as_ref()
+                    .map(CreditsScreenState::to_overlay),
+                options_menu: if self.credits_screen.is_none() {
+                    self.profile_select
+                        .as_ref()
+                        .map(ProfileSelectState::to_overlay)
+                        .or_else(|| {
+                            self.options_open.then(|| {
+                                build_options_menu_overlay(
+                                    &self.options,
+                                    self.options_selected_index,
+                                )
+                            })
+                        })
+                } else {
+                    None
+                },
+                scene_selector: (self.credits_screen.is_none()
+                    && self.profile_select.is_none()
+                    && !self.options_open
+                    && self.scene_selector_open)
                     .then(|| build_scene_selector_overlay(self.scene_selector_index)),
                 ..lhr_engine::session_hud_overlay::LiveHudTelemetry::default()
             };
@@ -3455,37 +4272,6 @@ impl MainShellApp {
         swapchain.configure_for_device(&renderer.device, config)
     }
 
-    fn update_freeride_hover(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(window) = self.app.window.as_ref() else {
-            return;
-        };
-        let size = window.inner_size();
-        let hovered = hit_menu_design_rect(
-            self.menu_freeride_rect,
-            self.menu_pointer_physical,
-            [size.width, size.height],
-        );
-        if hovered == self.menu_freeride_hovered {
-            return;
-        }
-        self.menu_freeride_hovered = hovered;
-        if hovered {
-            if let (Some(ui), Some(renderer), Some(rect)) =
-                (&self.app.ui, &self.app.renderer, self.menu_freeride_rect)
-            {
-                let mut pixels = ui.pixels();
-                draw_menu_hover_underline(&mut pixels, rect);
-                if let Some(last_mesh) = self.app.scene.meshes.len().checked_sub(1) {
-                    if let Err(error) = renderer.update_texture(last_mesh, &pixels) {
-                        self.app.fail(event_loop, &error);
-                    }
-                }
-            }
-        } else if let Err(error) = self.app.refresh_menu() {
-            self.app.fail(event_loop, &error);
-        }
-    }
-
     fn dispatch_menu_transition(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -3502,6 +4288,8 @@ impl MainShellApp {
             }
             MenuShellTransition::OpenOptions => {
                 self.scene_selector_open = false;
+                self.credits_screen = None;
+                self.profile_select = None;
                 self.options_open = true;
                 self.options_selected_index = 0;
                 if let Err(error) = self.refresh_menu_overlay() {
@@ -3511,8 +4299,75 @@ impl MainShellApp {
                     window.request_redraw();
                 }
             }
+            MenuShellTransition::OpenCredits => {
+                self.scene_selector_open = false;
+                self.options_open = false;
+                self.profile_select = None;
+                let credits = CreditsScreenState::load_for_root(self.app.options.root.as_deref());
+                println!(
+                    "Opening Credits screen ({} authentic entries from tables/credits.def)",
+                    credits.lines.len()
+                );
+                self.credits_screen = Some(credits);
+                if let Err(error) = self.refresh_menu_overlay() {
+                    self.app.fail(event_loop, &error);
+                }
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+            MenuShellTransition::OpenProfileSelect => {
+                self.scene_selector_open = false;
+                self.options_open = false;
+                self.credits_screen = None;
+                let save_dir = lhr_engine::save_profile::default_save_dir();
+                let mut selector =
+                    ProfileSelectState::open(&save_dir, self.app.options.root.as_deref());
+                if let Some(idx) = selector
+                    .profiles
+                    .iter()
+                    .position(|(num, name)| {
+                        *num == self.active_profile_number
+                            && name.eq_ignore_ascii_case(&self.active_profile_name)
+                    })
+                    .or_else(|| {
+                        selector.profiles.iter().position(|(_, name)| {
+                            name.eq_ignore_ascii_case(&self.active_profile_name)
+                        })
+                    })
+                {
+                    selector.selected_index = idx;
+                    selector.active_profile_number = selector.profiles[idx].0;
+                    selector.active_profile_name = selector.profiles[idx].1.clone();
+                }
+                println!(
+                    "Opening Profile Selector (active='{}', {} profiles)",
+                    selector.active_profile_name,
+                    selector.profiles.len()
+                );
+                self.profile_select = Some(selector);
+                if let Err(error) = self.refresh_menu_overlay() {
+                    self.app.fail(event_loop, &error);
+                }
+                if let Some(window) = self.app.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
             MenuShellTransition::ReturnToMainMenu => {
-                self.return_to_main_menu(event_loop);
+                if self.state.active().is_some() {
+                    self.return_to_main_menu(event_loop);
+                } else {
+                    self.credits_screen = None;
+                    self.profile_select = None;
+                    self.options_open = false;
+                    self.scene_selector_open = false;
+                    if let Err(error) = self.refresh_menu_overlay() {
+                        self.app.fail(event_loop, &error);
+                    }
+                    if let Some(window) = self.app.window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
             }
         }
     }
@@ -3578,7 +4433,10 @@ impl MainShellApp {
         };
         surface_config.width = width;
         surface_config.height = height;
-        let gameplay_config = launch.build_config(root, [width, height], self.app.options.linear);
+        let mut gameplay_config =
+            launch.build_config(root, [width, height], self.app.options.linear);
+        gameplay_config.active_profile_number = self.active_profile_number;
+        gameplay_config.active_profile_name = self.active_profile_name.clone();
         let Some(adapter) = self.app.adapter.as_ref() else {
             self.app.fail(event_loop, "Graphics adapter unavailable");
             return;
@@ -3611,7 +4469,6 @@ impl MainShellApp {
                 self.app.menu_shift = false;
                 self.app.pointer.leave();
                 self.menu_pointer_physical = None;
-                self.menu_freeride_hovered = false;
                 if let (Some(window), Some(controller)) =
                     (self.app.window.as_ref(), self.state.active())
                 {
@@ -3723,7 +4580,6 @@ impl MainShellApp {
         self.app.menu_shift = false;
         self.app.pointer.leave();
         self.menu_pointer_physical = None;
-        self.menu_freeride_hovered = false;
         self.app
             .runtime_engine
             .reset_clock(&mut self.app.clock_backend);
@@ -3905,9 +4761,9 @@ impl ApplicationHandler for MainShellApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.menu_pointer_physical = None;
-                if self.menu_freeride_hovered {
-                    self.menu_freeride_hovered = false;
-                    if let Err(error) = self.app.refresh_menu() {
+                self.app.pointer.leave();
+                if self.interactive_menu_active() {
+                    if let Err(error) = self.refresh_menu_overlay() {
                         self.app.fail(event_loop, &error);
                         return;
                     }
@@ -3917,6 +4773,116 @@ impl ApplicationHandler for MainShellApp {
         }
 
         if self.interactive_menu_active() {
+            if let Some(credits) = self.credits_screen.as_mut() {
+                if let WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } = &event
+                {
+                    if key_event.state == ElementState::Pressed && !*is_synthetic {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let allow_repeat = matches!(
+                                code,
+                                KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::KeyW
+                                    | KeyCode::KeyS
+                                    | KeyCode::PageUp
+                                    | KeyCode::PageDown
+                            );
+                            if !key_event.repeat || allow_repeat {
+                                match handle_credits_key(credits, code) {
+                                    CreditsKeyOutcome::Stay => {
+                                        if let Err(error) = self.refresh_menu_overlay() {
+                                            self.app.fail(event_loop, &error);
+                                        }
+                                        if let Some(window) = self.app.window.as_ref() {
+                                            window.request_redraw();
+                                        }
+                                    }
+                                    CreditsKeyOutcome::CloseToMainMenu => {
+                                        self.dispatch_menu_transition(
+                                            event_loop,
+                                            MenuShellTransition::ReturnToMainMenu,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                ) {
+                    self.dispatch_menu_transition(
+                        event_loop,
+                        MenuShellTransition::ReturnToMainMenu,
+                    );
+                    return;
+                }
+            }
+            if let Some(profile_state) = self.profile_select.as_mut() {
+                if let WindowEvent::KeyboardInput {
+                    event: key_event,
+                    is_synthetic,
+                    ..
+                } = &event
+                {
+                    if key_event.state == ElementState::Pressed && !*is_synthetic {
+                        if let PhysicalKey::Code(code) = key_event.physical_key {
+                            let allow_repeat = matches!(
+                                code,
+                                KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::KeyW
+                                    | KeyCode::KeyS
+                            );
+                            if !key_event.repeat || allow_repeat {
+                                let save_dir = lhr_engine::save_profile::default_save_dir();
+                                match handle_profile_select_key(profile_state, &save_dir, code) {
+                                    ProfileSelectKeyOutcome::RefreshOverlay => {
+                                        self.active_profile_number =
+                                            profile_state.active_profile_number;
+                                        self.active_profile_name =
+                                            profile_state.active_profile_name.clone();
+                                        if let Err(error) = self.refresh_menu_overlay() {
+                                            self.app.fail(event_loop, &error);
+                                        }
+                                        if let Some(window) = self.app.window.as_ref() {
+                                            window.request_redraw();
+                                        }
+                                    }
+                                    ProfileSelectKeyOutcome::Selected { number, name } => {
+                                        println!(
+                                            "Active profile selected: '{}' (savegame/mafia{:03}.sav)",
+                                            name, number
+                                        );
+                                        self.active_profile_number = number;
+                                        self.active_profile_name = name;
+                                        self.dispatch_menu_transition(
+                                            event_loop,
+                                            MenuShellTransition::ReturnToMainMenu,
+                                        );
+                                    }
+                                    ProfileSelectKeyOutcome::CloseToMainMenu => {
+                                        self.dispatch_menu_transition(
+                                            event_loop,
+                                            MenuShellTransition::ReturnToMainMenu,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             if self.options_open {
                 if let WindowEvent::KeyboardInput {
                     event: key_event,
@@ -4101,19 +5067,19 @@ impl ApplicationHandler for MainShellApp {
                             | KeyCode::Digit7
                             | KeyCode::KeyX
                             | KeyCode::Digit8
+                            | KeyCode::KeyC
+                            | KeyCode::Digit9
+                            | KeyCode::KeyP
+                            | KeyCode::Digit0
                             | KeyCode::Escape => {
                                 let transition = resolve_menu_shell_transition(
-                                    &self.state.phase(),
+                                    &self.current_shell_phase(),
                                     MenuShellInput::ShortcutKey(code),
                                 );
                                 self.dispatch_menu_transition(event_loop, transition);
                                 return;
                             }
-                            _ => {
-                                if menu_navigation(code, self.app.menu_shift).is_some() {
-                                    self.menu_freeride_hovered = false;
-                                }
-                            }
+                            _ => {}
                         }
                     }
                 }
@@ -4122,7 +5088,11 @@ impl ApplicationHandler for MainShellApp {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if self.scene_selector_open || self.options_open {
+                    if self.scene_selector_open
+                        || self.options_open
+                        || self.credits_screen.is_some()
+                        || self.profile_select.is_some()
+                    {
                         return;
                     }
                     let size = self.app.window.as_ref().unwrap().inner_size();
@@ -4135,7 +5105,7 @@ impl ApplicationHandler for MainShellApp {
                         let action = self.app.ui.as_ref().unwrap().activate();
                         println!("Menu activate: {action:?}");
                         let transition = resolve_menu_shell_transition(
-                            &self.state.phase(),
+                            &self.current_shell_phase(),
                             MenuShellInput::ActivateAction(action),
                         );
                         if transition == MenuShellTransition::NoOp {
@@ -4152,7 +5122,7 @@ impl ApplicationHandler for MainShellApp {
                     ) {
                         println!("Menu activate: FreeRide (Volná jízda)");
                         let transition = resolve_menu_shell_transition(
-                            &self.state.phase(),
+                            &self.current_shell_phase(),
                             MenuShellInput::ClickFreeRideButton,
                         );
                         self.dispatch_menu_transition(event_loop, transition);
@@ -4163,7 +5133,7 @@ impl ApplicationHandler for MainShellApp {
                     ) {
                         println!("Menu activate: LoadGame (Nahrát hru)");
                         let transition = resolve_menu_shell_transition(
-                            &self.state.phase(),
+                            &self.current_shell_phase(),
                             MenuShellInput::ClickLoadGameButton,
                         );
                         self.dispatch_menu_transition(event_loop, transition);
@@ -4174,19 +5144,44 @@ impl ApplicationHandler for MainShellApp {
                     ) {
                         println!("Menu activate: Options (Nastavení)");
                         let transition = resolve_menu_shell_transition(
-                            &self.state.phase(),
+                            &self.current_shell_phase(),
                             MenuShellInput::ClickOptionsButton,
+                        );
+                        self.dispatch_menu_transition(event_loop, transition);
+                    } else if hit_menu_design_rect(
+                        self.menu_credits_rect,
+                        self.menu_pointer_physical,
+                        viewport,
+                    ) {
+                        println!("Menu activate: Credits (Autoři)");
+                        let transition = resolve_menu_shell_transition(
+                            &self.current_shell_phase(),
+                            MenuShellInput::ClickCreditsButton,
+                        );
+                        self.dispatch_menu_transition(event_loop, transition);
+                    } else if hit_menu_design_rect(
+                        self.menu_profile_rect,
+                        self.menu_pointer_physical,
+                        viewport,
+                    ) {
+                        println!("Menu activate: Profile (Změna profilu)");
+                        let transition = resolve_menu_shell_transition(
+                            &self.current_shell_phase(),
+                            MenuShellInput::ClickProfileButton,
                         );
                         self.dispatch_menu_transition(event_loop, transition);
                     }
                     return;
                 }
                 WindowEvent::CursorMoved { .. } => {
-                    if self.scene_selector_open || self.options_open {
+                    if self.scene_selector_open
+                        || self.options_open
+                        || self.credits_screen.is_some()
+                        || self.profile_select.is_some()
+                    {
                         return;
                     }
                     self.app.window_event(event_loop, window_id, event);
-                    self.update_freeride_hover(event_loop);
                     return;
                 }
                 _ => {}
@@ -4227,6 +5222,23 @@ impl ApplicationHandler for MainShellApp {
         if self.interactive_menu_active() {
             if let Some(music) = self.menu_music.as_mut() {
                 music.pump();
+            }
+            if let Some(credits) = self.credits_screen.as_mut() {
+                let now = std::time::Instant::now();
+                let dt_s = credits
+                    .last_tick
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(0.0);
+                if dt_s >= 0.016 {
+                    credits.last_tick = Some(now);
+                    credits.advance(dt_s);
+                    if let Err(error) = self.refresh_menu_overlay() {
+                        self.app.fail(event_loop, &error);
+                    }
+                    if let Some(window) = self.app.window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
             }
         }
         self.app.about_to_wait(event_loop);
@@ -5103,37 +6115,50 @@ fn run() -> Result<(), String> {
             scene_frame = Some(snapshot.frame);
         }
     }
-    let (ui, menu_freeride_rect, menu_loadgame_rect, menu_options_rect, menu_hud_assets) =
-        match &options.root {
-            Some(root)
-                if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
-            {
-                let installation =
-                    lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
-                let ui = menu::MenuUi::load(&installation)?;
-                let freeride_rect = load_menu_item_rect(
-                    &installation,
-                    lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
-                );
-                let loadgame_rect = load_menu_item_rect(
-                    &installation,
-                    lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
-                );
-                let options_rect = load_menu_item_rect(
-                    &installation,
-                    lhr_engine::main_menu::MAINMENU_ITEM_OPTIONS,
-                );
-                let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
-                (
-                    Some(ui),
-                    freeride_rect,
-                    loadgame_rect,
-                    options_rect,
-                    Some(hud_assets),
-                )
-            }
-            _ => (None, None, None, None, None),
-        };
+    let (
+        ui,
+        menu_freeride_rect,
+        menu_loadgame_rect,
+        menu_options_rect,
+        menu_credits_rect,
+        menu_profile_rect,
+        menu_hud_assets,
+    ) = match &options.root {
+        Some(root)
+            if !options.synthetic && options.model.is_none() && options.mission.is_none() =>
+        {
+            let installation = lhr_assets::Installation::open(root).map_err(|e| e.to_string())?;
+            let mut ui = menu::MenuUi::load(&installation)?;
+            ui.set_extreme_enabled(true);
+            let freeride_rect = load_menu_item_rect(
+                &installation,
+                lhr_engine::main_menu::MAINMENU_ITEM_FREE_RIDE,
+            );
+            let loadgame_rect = load_menu_item_rect(
+                &installation,
+                lhr_engine::main_menu::MAINMENU_ITEM_LOAD_GAME,
+            );
+            let options_rect =
+                load_menu_item_rect(&installation, lhr_engine::main_menu::MAINMENU_ITEM_OPTIONS);
+            let credits_rect =
+                load_menu_item_rect(&installation, lhr_engine::main_menu::MAINMENU_ITEM_CREDITS);
+            let profile_rect = load_menu_item_rect(
+                &installation,
+                lhr_engine::main_menu::MAINMENU_ITEM_CHANGE_PROFILE,
+            );
+            let hud_assets = lhr_engine::mafia_hud_assets::MafiaHudAssets::load(&installation);
+            (
+                Some(ui),
+                freeride_rect,
+                loadgame_rect,
+                options_rect,
+                credits_rect,
+                profile_rect,
+                Some(hud_assets),
+            )
+        }
+        _ => (None, None, None, None, None, None, None),
+    };
     let mode = if ui.is_some() {
         AppMode::Menu
     } else {
@@ -5145,7 +6170,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (79/79 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, 7/T = Výuka (Tutorial), 8/X = Extrémní jízda, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (79/79 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, 7/T = Výuka (Tutorial), 8/X = Extrémní jízda, 9/C = Autoři (Credits), 0/P = Výběr profilu, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -5528,6 +6553,8 @@ fn run() -> Result<(), String> {
         menu_freeride_rect,
         menu_loadgame_rect,
         menu_options_rect,
+        menu_credits_rect,
+        menu_profile_rect,
         menu_hud_assets,
     );
     let event_result = event_loop
@@ -6974,5 +8001,182 @@ mod menu_live_gameplay_state_machine_tests {
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }
         );
         assert!(!open);
+    }
+
+    #[test]
+    fn credits_loading_scrolling_profile_selector_and_native_sav_roundtrip() {
+        use lhr_engine::load_save_ui::{
+            CREDIT_ENTRY_BYTES, CREDIT_HEADING, CREDIT_TITLE_BESIDE, PROFILE_MAGIC, PROFILE_VERSION,
+        };
+
+        // 1. Main Menu transitions for Credits (Action::Credits / Click / C / 9) and Profile (Action::Profile / Click / P / 0).
+        for trigger in [
+            MenuShellInput::ActivateAction(menu::Action::Credits),
+            MenuShellInput::ClickCreditsButton,
+            MenuShellInput::ShortcutKey(KeyCode::KeyC),
+            MenuShellInput::ShortcutKey(KeyCode::Digit9),
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&MenuShellPhase::MainMenu, trigger),
+                MenuShellTransition::OpenCredits
+            );
+        }
+        for trigger in [
+            MenuShellInput::ActivateAction(menu::Action::Profile),
+            MenuShellInput::ClickProfileButton,
+            MenuShellInput::ShortcutKey(KeyCode::KeyP),
+            MenuShellInput::ShortcutKey(KeyCode::Digit0),
+        ] {
+            assert_eq!(
+                resolve_menu_shell_transition(&MenuShellPhase::MainMenu, trigger),
+                MenuShellTransition::OpenProfileSelect
+            );
+        }
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::Credits,
+                MenuShellInput::ShortcutKey(KeyCode::Escape)
+            ),
+            MenuShellTransition::ReturnToMainMenu
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::Credits,
+                MenuShellInput::ShortcutKey(KeyCode::Enter)
+            ),
+            MenuShellTransition::ReturnToMainMenu
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::ProfileSelect,
+                MenuShellInput::ShortcutKey(KeyCode::Escape)
+            ),
+            MenuShellTransition::ReturnToMainMenu
+        );
+
+        // 2. Credits binary table parsing via `parse_credits` + auto/manual scrolling.
+        let mut raw_credits = vec![0u8; CREDIT_ENTRY_BYTES * 3];
+        let write_entry = |buf: &mut [u8], idx: usize, kind: u32, text: &[u8], text2: &[u8]| {
+            let base = idx * CREDIT_ENTRY_BYTES;
+            buf[base..base + 4].copy_from_slice(&kind.to_le_bytes());
+            buf[base + 0x0c..base + 0x0c + text.len()].copy_from_slice(text);
+            buf[base + 0x4c..base + 0x4c + text2.len()].copy_from_slice(text2);
+        };
+        write_entry(
+            &mut raw_credits,
+            0,
+            CREDIT_HEADING,
+            b"ILLUSION SOFTWORKS",
+            b"",
+        );
+        write_entry(
+            &mut raw_credits,
+            1,
+            CREDIT_TITLE_BESIDE,
+            b"Daniel Vavra",
+            b"",
+        );
+        write_entry(
+            &mut raw_credits,
+            2,
+            CREDIT_TITLE_BESIDE,
+            b"Petr Vochozka",
+            b"",
+        );
+
+        let mut credits = CreditsScreenState::from_raw_bytes(&raw_credits, None);
+        assert_eq!(credits.lines.len(), 3);
+        assert_eq!(credits.lines[0].y, 600.0);
+        assert_eq!(credits.lines[1].y, 660.0);
+        assert_eq!(credits.lines[2].y, 685.0);
+
+        let initial_scroll = credits.scroll_y;
+        credits.advance(1.0);
+        assert!(credits.scroll_y > initial_scroll);
+        assert_eq!(
+            handle_credits_key(&mut credits, KeyCode::ArrowDown),
+            CreditsKeyOutcome::Stay
+        );
+        let after_down = credits.scroll_y;
+        assert_eq!(
+            handle_credits_key(&mut credits, KeyCode::ArrowUp),
+            CreditsKeyOutcome::Stay
+        );
+        assert!(credits.scroll_y < after_down);
+        assert_eq!(
+            handle_credits_key(&mut credits, KeyCode::Escape),
+            CreditsKeyOutcome::CloseToMainMenu
+        );
+        let overlay = credits.to_overlay();
+        assert_eq!(overlay.header, "AUTOŘI — MAFIA");
+        assert_eq!(overlay.lines.len(), 3);
+
+        // 3. Native encrypted `savegame/mafiaNNN.sav` binary round-trip + ProfileSelectState.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lhr-native-profile-sav-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let sav_path = write_native_profile_sav(&tmp_dir, 0, "Tommy").unwrap();
+        assert!(sav_path.exists());
+        let raw_bytes = std::fs::read(&sav_path).unwrap();
+        // Verify payload is actually encrypted (plain "Tommy" must not appear verbatim).
+        assert!(!raw_bytes.windows(5).any(|w| w == b"Tommy"));
+
+        let decoded = read_native_profile_sav(&tmp_dir, 0).expect("decrypt mafia000.sav");
+        assert_eq!(decoded.magic, PROFILE_MAGIC);
+        assert_eq!(decoded.version, PROFILE_VERSION);
+        assert_eq!(decoded.number, 0);
+        assert_eq!(decoded.name_str(), "Tommy");
+
+        let mut selector = ProfileSelectState::open(&tmp_dir, None);
+        assert!(selector.profiles.iter().any(|(_, n)| n == "Tommy"));
+        assert!(selector.profiles.iter().any(|(_, n)| n == "Salieri"));
+        assert!(selector.profiles.iter().any(|(_, n)| n == "Paulie"));
+
+        // Move down to Salieri and press Enter -> persists `mafia001.sav` and returns Selected.
+        assert_eq!(
+            handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::ArrowDown),
+            ProfileSelectKeyOutcome::RefreshOverlay
+        );
+        match handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter) {
+            ProfileSelectKeyOutcome::Selected { number, name } => {
+                assert_eq!(name, "Salieri");
+                let persisted = read_native_profile_sav(&tmp_dir, number)
+                    .expect("Salieri mafiaNNN.sav must round-trip");
+                assert_eq!(persisted.name_str(), "Salieri");
+            }
+            other => panic!("expected Selected for Salieri, got {other:?}"),
+        }
+
+        // Select the "+ Vytvořit nový profil" row and create a 4th binary profile.
+        selector.selected_index = selector.profiles.len();
+        assert_eq!(
+            handle_profile_select_key(&mut selector, &tmp_dir, KeyCode::Enter),
+            ProfileSelectKeyOutcome::RefreshOverlay
+        );
+        assert_eq!(selector.profiles.len(), 4);
+        assert!(discover_native_profiles(&tmp_dir).len() >= 3);
+        assert_eq!(
+            live_gameplay_host::load_active_profile(&tmp_dir),
+            Some((
+                selector.active_profile_number,
+                selector.active_profile_name.clone()
+            ))
+        );
+
+        // Creating profiles past MAX_PROFILES (32) must be cleanly rejected.
+        while selector.profiles.len() < lhr_engine::load_save_ui::MAX_PROFILES {
+            selector.create_new_profile(&tmp_dir).unwrap();
+        }
+        assert_eq!(
+            selector.profiles.len(),
+            lhr_engine::load_save_ui::MAX_PROFILES
+        );
+        assert!(selector.create_new_profile(&tmp_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

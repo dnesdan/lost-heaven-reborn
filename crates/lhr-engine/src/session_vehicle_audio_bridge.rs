@@ -43,6 +43,14 @@ pub const SFX_CAR_DOOR_PATH: &str = "sounds/t-door.wav";
 /// Default Mafia 1 police siren WAV asset path (`Sounds/sirene1.wav`).
 pub const SFX_SIREN_PATH: &str = "sounds/sirene1.wav";
 
+/// Authentic 1930s 4-speed automatic gear upshift thresholds (`km/h`) used for
+/// `C_Vehicle_sounds` engine RPM pitch modulation (`1->2`, `2->3`, `3->4`).
+pub const VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH: [f32; 3] = [22.0, 48.0, 78.0];
+/// Minimum smooth engine playback pitch ratio at idle (`C_Vehicle_sounds`).
+pub const ENGINE_RPM_PITCH_MIN: f32 = 0.72;
+/// Maximum smooth engine playback pitch ratio at redline (`C_Vehicle_sounds`).
+pub const ENGINE_RPM_PITCH_MAX: f32 = 1.85;
+
 /// Maximum forward gear count supported by `C_Vehicle::gear_ratios[11]` (`1..=10`).
 pub const MAX_FORWARD_GEARS: usize = 10;
 
@@ -713,10 +721,24 @@ impl VehicleDriveParams {
     /// (`C_Vehicle_kernel.cpp:737-766`), returning net engine torque in N·m.
     pub fn compute_engine_torque_nm(&self, rpm: f32, throttle: f32) -> f32 {
         let t = clamp01(throttle);
-        let r = rpm.clamp(self.idle_rpm, self.redline_rpm);
+        let min_rpm = if self.idle_rpm.is_finite() {
+            self.idle_rpm.max(0.0)
+        } else {
+            800.0
+        };
+        let max_rpm = if self.redline_rpm.is_finite() {
+            self.redline_rpm.max(min_rpm)
+        } else {
+            min_rpm.max(5000.0)
+        };
+        let r = if rpm.is_finite() {
+            rpm.clamp(min_rpm, max_rpm)
+        } else {
+            min_rpm
+        };
         let curve = if r <= self.peak_start_rpm {
-            let span = (self.peak_start_rpm - self.idle_rpm).max(1.0);
-            let frac = ((r - self.idle_rpm) / span).clamp(0.0, 1.0);
+            let span = (self.peak_start_rpm - min_rpm).max(1.0);
+            let frac = ((r - min_rpm) / span).clamp(0.0, 1.0);
             self.torque_idle_nm + (self.torque_peak_nm - self.torque_idle_nm) * frac
         } else if r <= self.peak_end_rpm {
             self.torque_peak_nm
@@ -725,13 +747,18 @@ impl VehicleDriveParams {
             let frac = ((r - self.peak_end_rpm) / span).clamp(0.0, 1.0);
             self.torque_peak_nm + (self.torque_power_nm - self.torque_peak_nm) * frac
         } else {
-            let span = (self.redline_rpm - self.power_rpm).max(1.0);
+            let span = (max_rpm - self.power_rpm).max(1.0);
             let frac = ((r - self.power_rpm) / span).clamp(0.0, 1.0);
             self.torque_power_nm + (self.torque_redline_nm - self.torque_power_nm) * frac
         };
 
-        let engine_drag = (r / self.redline_rpm.max(1.0)) * self.engine_braking_nm;
-        (curve + engine_drag) * t - engine_drag
+        let engine_drag = (r / max_rpm.max(1.0)) * self.engine_braking_nm;
+        let torque = (curve + engine_drag) * t - engine_drag;
+        if torque.is_finite() {
+            torque
+        } else {
+            0.0
+        }
     }
 }
 
@@ -792,7 +819,11 @@ impl VehicleDriveState {
             speed_mps: 0.0,
             gear: 0,
             target_gear: 0,
-            rpm: params.idle_rpm,
+            rpm: if params.idle_rpm.is_finite() {
+                params.idle_rpm.max(300.0)
+            } else {
+                DEFAULT_IDLE_RPM
+            },
             engine_load: 0.0,
             clutch_engagement: 1.0,
             shift_timer_s: 0.0,
@@ -869,16 +900,28 @@ pub fn step_vehicle_drive(
         0.0
     };
 
-    let idle_rpm = params.idle_rpm.max(300.0);
-    let redline_rpm = params.redline_rpm.max(idle_rpm + 600.0);
+    let idle_rpm = if params.idle_rpm.is_finite() {
+        params.idle_rpm.max(300.0)
+    } else {
+        800.0
+    };
+    let redline_rpm = if params.redline_rpm.is_finite() {
+        params.redline_rpm.max(idle_rpm + 600.0)
+    } else {
+        idle_rpm + 4200.0
+    };
     let max_gear = params.max_gear.clamp(1, MAX_FORWARD_GEARS as i32);
     let mass = params.mass_kg.max(300.0);
     let wheel_radius = params.wheel_radius_m.max(0.15);
     let circumference = TAU * wheel_radius;
     let wheelbase = params.wheelbase_m.max(1.2);
 
+    if !state.rpm.is_finite() {
+        state.rpm = idle_rpm;
+    }
+
     if dt <= 0.0 {
-        let rpm_norm = ((state.rpm - idle_rpm) / (redline_rpm - idle_rpm)).clamp(0.0, 1.0);
+        let rpm_norm = clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm));
         return VehicleDriveStepOutput {
             speed_mps: flush_normal(state.speed_mps),
             speed_kmh: flush_normal(state.speed_mps.abs() * 3.6),
@@ -1135,8 +1178,21 @@ pub fn step_vehicle_drive(
         next_speed = 0.0;
     }
 
-    next_speed =
-        flush_normal(next_speed.clamp(-params.max_reverse_speed_mps, params.max_forward_speed_mps));
+    let max_reverse = if params.max_reverse_speed_mps.is_finite() {
+        params.max_reverse_speed_mps.max(0.0)
+    } else {
+        0.0
+    };
+    let max_forward = if params.max_forward_speed_mps.is_finite() {
+        params.max_forward_speed_mps.max(0.0)
+    } else {
+        0.0
+    };
+    next_speed = if next_speed.is_finite() {
+        flush_normal(next_speed.clamp(-max_reverse, max_forward))
+    } else {
+        0.0
+    };
     state.speed_mps = next_speed;
 
     let long_accel_mps2 = ((next_speed - prev_speed) / dt).clamp(-28.0, 20.0);
@@ -1246,7 +1302,7 @@ pub fn step_vehicle_drive(
         .max(state.drift_slip * 0.9)
         .clamp(0.0, 1.0);
 
-    let rpm_norm = ((state.rpm - idle_rpm) / (redline_rpm - idle_rpm)).clamp(0.0, 1.0);
+    let rpm_norm = clamp01((state.rpm - idle_rpm) / (redline_rpm - idle_rpm));
 
     VehicleDriveStepOutput {
         speed_mps: state.speed_mps,
@@ -1416,6 +1472,312 @@ pub fn wheel_local_rotation_quat(steer_rad: f32, spin_rad: f32) -> SQuat {
 // ============================================================================
 // Part 3: Live Gameplay Audio Bridge (`GameplayAudioBridge`)
 // ============================================================================
+
+/// Authentic retail Mafia 1 WAV paths resolved for each [`GameplayAudioSlot`],
+/// preferring seamless `A0.dta` vehicle, weapon, and footstep loops over
+/// cutscene foley WAVs (`01b_motoron.wav`, `014a_kroky1a.wav`, etc.).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameplaySoundPaths {
+    pub engine: Option<String>,
+    pub skid: Option<String>,
+    pub horn: Option<String>,
+    pub gear_shift: Option<String>,
+    pub footstep: Option<String>,
+    pub gunshot: Option<String>,
+    pub car_door: Option<String>,
+    pub siren: Option<String>,
+}
+
+impl GameplaySoundPaths {
+    /// Return the selected WAV path for `slot`, if discovered.
+    pub fn path_for(&self, slot: GameplayAudioSlot) -> Option<&str> {
+        match slot {
+            GameplayAudioSlot::Engine => self.engine.as_deref(),
+            GameplayAudioSlot::Skid => self.skid.as_deref(),
+            GameplayAudioSlot::Horn => self.horn.as_deref(),
+            GameplayAudioSlot::GearShift => self.gear_shift.as_deref(),
+            GameplayAudioSlot::Footstep => self.footstep.as_deref(),
+            GameplayAudioSlot::Gunshot => self.gunshot.as_deref(),
+            GameplayAudioSlot::CarDoor => self.car_door.as_deref(),
+            GameplayAudioSlot::Siren => self.siren.as_deref(),
+        }
+    }
+
+    /// Iterate all 8 gameplay audio slots with their selected optional WAV paths.
+    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 8] {
+        [
+            (GameplayAudioSlot::Engine, self.engine.as_deref()),
+            (GameplayAudioSlot::Skid, self.skid.as_deref()),
+            (GameplayAudioSlot::Horn, self.horn.as_deref()),
+            (GameplayAudioSlot::GearShift, self.gear_shift.as_deref()),
+            (GameplayAudioSlot::Footstep, self.footstep.as_deref()),
+            (GameplayAudioSlot::Gunshot, self.gunshot.as_deref()),
+            (GameplayAudioSlot::CarDoor, self.car_door.as_deref()),
+            (GameplayAudioSlot::Siren, self.siren.as_deref()),
+        ]
+    }
+}
+
+fn is_cutscene_foley_basename(base: &str) -> bool {
+    base.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || base.starts_with("copy of ")
+        || base.starts_with("intro")
+}
+
+/// Select preferred seamless `A0.dta` gameplay WAV paths from a catalog of
+/// `sounds/*.wav` asset paths, avoiding cutscene foley (`01b_motoron.wav`,
+/// `014a_kroky1a.wav`, etc.) whenever clean loop/SFX candidates exist.
+pub fn select_authentic_gameplay_sound_paths_from_catalog(
+    asset_paths: &[String],
+) -> GameplaySoundPaths {
+    let mut wavs: Vec<(String, String)> = asset_paths
+        .iter()
+        .filter_map(|raw| {
+            let norm = raw.replace('\\', "/");
+            let lower = norm.to_ascii_lowercase();
+            if lower.ends_with(".wav") {
+                Some((lower, norm))
+            } else {
+                None
+            }
+        })
+        .collect();
+    wavs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let find_preferred = |preferred: &[&str]| -> Option<String> {
+        for &target in preferred {
+            let target_base = target.rsplit('/').next().unwrap_or(target);
+            if let Some((_, orig)) = wavs
+                .iter()
+                .find(|(lower, _)| lower == target || lower.rsplit('/').next() == Some(target_base))
+            {
+                return Some(orig.clone());
+            }
+        }
+        None
+    };
+
+    let find_matching = |predicate: &dyn Fn(&str) -> bool| -> Option<String> {
+        wavs.iter()
+            .find(|(lower, _)| {
+                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                predicate(base)
+            })
+            .map(|(_, orig)| orig.clone())
+    };
+
+    let engine = find_preferred(&[
+        "sounds/fordt_0.wav",
+        "sounds/forda_0.wav",
+        "sounds/fordv8_0.wav",
+        "sounds/chev6_0.wav",
+        "sounds/engine1.wav",
+    ])
+    .or_else(|| {
+        find_matching(&|base| {
+            !is_cutscene_foley_basename(base)
+                && ((base.contains("ford") && base.ends_with("_0.wav"))
+                    || (base.contains("chev") && base.ends_with("_0.wav"))
+                    || base.contains("engine")
+                    || base.contains("motor")
+                    || base.contains("mot_")
+                    || base.contains("idle"))
+        })
+    })
+    .or_else(|| {
+        find_matching(&|base| {
+            base.contains("engine")
+                || base.contains("motor")
+                || base.contains("mot_")
+                || base.contains("idle")
+        })
+    });
+
+    let skid = find_preferred(&["sounds/pneu.wav", "sounds/pneu1.wav", "sounds/slip1.wav"])
+        .or_else(|| {
+            find_matching(&|base| {
+                !is_cutscene_foley_basename(base)
+                    && !base.contains("punc")
+                    && (base.contains("pneu")
+                        || base.contains("slip")
+                        || base.contains("skid")
+                        || base.contains("smyk")
+                        || base.contains("brzd"))
+            })
+        })
+        .or_else(|| {
+            find_matching(&|base| {
+                base.contains("pneu")
+                    || base.contains("slip")
+                    || base.contains("skid")
+                    || base.contains("smyk")
+                    || base.contains("brzd")
+            })
+        });
+
+    let horn = find_preferred(&["sounds/horn1.wav", "sounds/horn2.wav"])
+        .or_else(|| {
+            find_matching(&|base| {
+                !is_cutscene_foley_basename(base)
+                    && !base.contains("boat")
+                    && (base.contains("horn") || base.contains("klakson"))
+            })
+        })
+        .or_else(|| find_matching(&|base| base.contains("horn") || base.contains("klakson")));
+
+    let gear_shift = find_preferred(&["sounds/gear1.wav", "sounds/gear2.wav"])
+        .or_else(|| {
+            find_matching(&|base| {
+                !is_cutscene_foley_basename(base)
+                    && (base.contains("gear") || base.contains("razen") || base.contains("shift"))
+            })
+        })
+        .or_else(|| {
+            find_matching(&|base| {
+                base.contains("gear") || base.contains("razen") || base.contains("shift")
+            })
+        });
+
+    let car_door = find_preferred(&["sounds/t-door.wav", "sounds/door01op.wav"])
+        .or_else(|| {
+            find_matching(&|base| {
+                !is_cutscene_foley_basename(base)
+                    && (base.contains("t-door")
+                        || base.contains("cardoor")
+                        || base.contains("door"))
+            })
+        })
+        .or_else(|| {
+            find_matching(&|base| {
+                base.contains("t-door") || base.contains("cardoor") || base.contains("door")
+            })
+        });
+
+    let siren = find_preferred(&["sounds/sirene1.wav", "sounds/sirene2.wav"])
+        .or_else(|| {
+            find_matching(&|base| !is_cutscene_foley_basename(base) && base.contains("siren"))
+        })
+        .or_else(|| find_matching(&|base| base.contains("siren")));
+
+    let gunshot = find_preferred(&["sounds/colt_l.wav", "sounds/revolver_l.wav"])
+        .or_else(|| {
+            find_matching(&|base| {
+                !is_cutscene_foley_basename(base)
+                    && (base.contains("colt")
+                        || base.contains("revolver")
+                        || base.contains("gunshot"))
+            })
+        })
+        .or_else(|| {
+            find_matching(&|base| {
+                base.contains("colt") || base.contains("revolver") || base.contains("gunshot")
+            })
+        });
+
+    // Prefer clean non-cutscene footstep WAVs (excluding digit-prefixed cutscene
+    // foley like `014a_kroky1a.wav`), with authentic `A0.dta` concrete steps
+    // (`c_conc1_1.wav`, `t_conc1_1.wav`, `b_conc1.wav`) and safe last-resort fallback.
+    let footstep = find_matching(&|base| {
+        !is_cutscene_foley_basename(base)
+            && (base.starts_with("step")
+                || base.starts_with("walk")
+                || base.starts_with("krok")
+                || base.starts_with("foot")
+                || base.contains("footstep"))
+    })
+    .or_else(|| {
+        find_preferred(&[
+            "sounds/c_conc1_1.wav",
+            "sounds/t_conc1_1.wav",
+            "sounds/b_conc1.wav",
+            "sounds/c_conc1_2.wav",
+            "sounds/t_conc1_2.wav",
+        ])
+    })
+    .or_else(|| {
+        find_matching(&|base| {
+            !is_cutscene_foley_basename(base)
+                && (base.contains("step")
+                    || base.contains("walk")
+                    || base.contains("krok")
+                    || base.contains("foot"))
+        })
+    })
+    .or_else(|| {
+        find_matching(&|base| {
+            base.contains("foot")
+                || base.contains("step")
+                || base.contains("krok")
+                || base.contains("walk")
+        })
+    });
+
+    GameplaySoundPaths {
+        engine,
+        skid,
+        horn,
+        gear_shift,
+        footstep,
+        gunshot,
+        car_door,
+        siren,
+    }
+}
+
+/// Discover authentic seamless `A0.dta` vehicle, weapon, and footstep WAV paths
+/// from `installation`, gracefully returning empty slots if `sounds/` is absent.
+pub fn select_authentic_gameplay_sound_paths(
+    installation: &lhr_assets::Installation,
+) -> GameplaySoundPaths {
+    let Ok(asset_paths) = installation.asset_paths("sounds") else {
+        return GameplaySoundPaths::default();
+    };
+    select_authentic_gameplay_sound_paths_from_catalog(&asset_paths)
+}
+
+/// Compute target 1930s 4-speed gear (`1..=4`) and smooth target engine pitch
+/// (`0.72..=1.85`) from vehicle speed (`km/h`) and normalized throttle (`0.0..=1.0`).
+///
+/// Shifts at authentic 1930s speed thresholds (`22`, `48`, `78` km/h) with a
+/// natural RPM drop across each upshift.
+pub fn compute_engine_gear_and_pitch(speed_kmh: f32, throttle: f32) -> (u8, f32) {
+    let speed = if speed_kmh.is_finite() {
+        speed_kmh.abs()
+    } else {
+        0.0
+    };
+    let gear = if speed < VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[0] {
+        1
+    } else if speed < VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[1] {
+        2
+    } else if speed < VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[2] {
+        3
+    } else {
+        4
+    };
+    let pitch = engine_target_pitch_for_gear(gear, speed, throttle);
+    (gear, pitch)
+}
+
+fn engine_target_pitch_for_gear(gear: u8, speed_kmh: f32, throttle: f32) -> f32 {
+    let speed = if speed_kmh.is_finite() {
+        speed_kmh.abs()
+    } else {
+        0.0
+    };
+    let thr = clamp01(throttle);
+    let (band_min, band_max) = match gear.clamp(1, 4) {
+        1 => (0.0_f32, VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[0]),
+        2 => (14.0_f32, VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[1]),
+        3 => (34.0_f32, VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[2]),
+        _ => (56.0_f32, 132.0_f32),
+    };
+    let span = (band_max - band_min).max(1.0);
+    let gear_progress = ((speed - band_min) / span).clamp(0.0, 1.0);
+    let rpm_factor = (gear_progress * 0.88 + thr * 0.12).clamp(0.0, 1.0);
+    let pitch = ENGINE_RPM_PITCH_MIN + rpm_factor * (ENGINE_RPM_PITCH_MAX - ENGINE_RPM_PITCH_MIN);
+    pitch.clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX)
+}
 
 /// Logical gameplay audio cue channels managed by [`GameplayAudioBridge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1606,6 +1968,8 @@ pub struct GameplayAudioBridge {
     pub pursuer_dist_m: Option<f32>,
     engine_gain: f32,
     engine_pitch: f32,
+    current_gear: u8,
+    engine_rpm_pitch: f32,
     skid_gain: f32,
     horn_active: bool,
     last_in_car: bool,
@@ -1648,7 +2012,9 @@ impl Default for GameplayAudioBridge {
             nearest_tram_dist_m: None,
             pursuer_dist_m: None,
             engine_gain: 0.0,
-            engine_pitch: 0.72,
+            engine_pitch: ENGINE_RPM_PITCH_MIN,
+            current_gear: 1,
+            engine_rpm_pitch: ENGINE_RPM_PITCH_MIN,
             skid_gain: 0.0,
             horn_active: false,
             last_in_car: false,
@@ -1705,6 +2071,65 @@ impl GameplayAudioBridge {
         self.pursuer_dist_m = sanitize(pursuer_dist_m);
     }
 
+    /// Current active automatic 4-speed audio gear (`1..=4`) tracked for
+    /// `C_Vehicle_sounds` RPM pitch modulation.
+    pub fn current_gear(&self) -> u8 {
+        self.current_gear.clamp(1, 4)
+    }
+
+    /// Current smoothed engine RPM playback pitch ratio (`0.72..=1.85`).
+    pub fn engine_rpm_pitch(&self) -> f32 {
+        self.engine_rpm_pitch
+            .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX)
+    }
+
+    /// Advance 4-gear automatic audio shifting (`22`, `48`, `78` km/h) and smooth
+    /// `engine_rpm_pitch` (`0.72..=1.85`) from vehicle speed (`km/h`) and throttle.
+    ///
+    /// Returns `(current_gear, engine_rpm_pitch, upshifted)`.
+    pub fn update_engine_rpm_and_gear(
+        &mut self,
+        speed_kmh: f32,
+        throttle: f32,
+        dt_s: f32,
+    ) -> (u8, f32, bool) {
+        let speed = if speed_kmh.is_finite() {
+            speed_kmh.abs()
+        } else {
+            0.0
+        };
+        let dt = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s.min(0.1)
+        } else {
+            0.0
+        };
+
+        const DOWNSHIFT_THRESHOLDS_KMH: [f32; 3] = [18.0, 42.0, 70.0];
+        let prev_gear = self.current_gear.clamp(1, 4);
+        let mut next_gear = prev_gear;
+        while next_gear < 4 && speed >= VEHICLE_AUDIO_GEAR_THRESHOLDS_KMH[(next_gear - 1) as usize]
+        {
+            next_gear += 1;
+        }
+        while next_gear > 1 && speed < DOWNSHIFT_THRESHOLDS_KMH[(next_gear - 2) as usize] {
+            next_gear -= 1;
+        }
+        let upshifted = next_gear > prev_gear;
+        self.current_gear = next_gear;
+
+        let target_pitch = engine_target_pitch_for_gear(next_gear, speed, throttle);
+        if dt > 0.0 {
+            let alpha = (14.0 * dt).min(1.0);
+            self.engine_rpm_pitch = (self.engine_rpm_pitch
+                + (target_pitch - self.engine_rpm_pitch) * alpha)
+                .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX);
+        } else {
+            self.engine_rpm_pitch = target_pitch;
+        }
+        self.engine_pitch = self.engine_rpm_pitch;
+        (self.current_gear, self.engine_rpm_pitch, upshifted)
+    }
+
     /// Total footsteps triggered since creation or last release.
     pub fn footstep_count(&self) -> u64 {
         self.footstep_count
@@ -1752,6 +2177,11 @@ impl GameplayAudioBridge {
     pub fn set_music_pcm(&mut self, mut stereo_f32: Vec<f32>, gain: f32) {
         if !stereo_f32.len().is_multiple_of(2) {
             stereo_f32.pop();
+        }
+        for sample in &mut stereo_f32 {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
         }
         self.music_pcm = stereo_f32;
         self.music_cursor = 0;
@@ -1836,14 +2266,88 @@ impl GameplayAudioBridge {
             self.clear_voice();
             return;
         }
+        for sample in &mut stereo_f32 {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
         self.voice_pcm = stereo_f32;
         self.voice_cursor = 0;
         self.voice_gain = clamped_gain;
     }
 
+    /// Decode a WAV asset at `path` from `installation` into 44,100 Hz
+    /// interleaved stereo `f32` PCM — first via pure-Rust [`crate::runtime_audio::PcmSource::from_wav`]
+    /// (requiring no external `ffmpeg`), falling back to `ffmpeg` via
+    /// [`mafia_music::decode_audio_bytes_to_stereo_f32`] for non-PCM codecs.
+    fn decode_installation_wav_stereo_f32(
+        installation: &lhr_assets::Installation,
+        path: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let normalized = path.replace('\\', "/");
+        let Some(wav_bytes) = installation
+            .read_optional(&normalized)
+            .map_err(|error| format!("reading voice track {path}: {error:?}"))?
+        else {
+            return Ok(None);
+        };
+
+        if let Ok(source) = crate::runtime_audio::PcmSource::from_wav(&normalized, &wav_bytes) {
+            let src_frames = source.frames();
+            if src_frames > 0 && source.sample_rate > 0 {
+                let max_out_frames = (mafia_music::MAX_MUSIC_SECONDS
+                    * mafia_music::MUSIC_SAMPLE_RATE as f32)
+                    .ceil() as usize;
+                let exact_out_frames = ((src_frames as f64)
+                    * f64::from(mafia_music::MUSIC_SAMPLE_RATE)
+                    / f64::from(source.sample_rate))
+                .ceil() as usize;
+                let out_frames = exact_out_frames.clamp(1, max_out_frames);
+
+                let scratch = RuntimeAudio::default();
+                let handle = BRIDGE_SOUND_HANDLE_BASE;
+                if scratch.create_sound_at(handle).is_ok() {
+                    if let Ok(id) = scratch.sound_id_from_handle(handle) {
+                        if matches!(
+                            scratch.open_original_sound(handle, &normalized, 0, installation),
+                            Ok(0)
+                        ) {
+                            let prepared = scratch
+                                .set_listener([0.0; 3], [1.0, 0.0, 0.0], None)
+                                .and_then(|()| scratch.set_sound_kind(&id, SoundKind::Ambient))
+                                .and_then(|()| scratch.set_sound_looping(&id, false))
+                                .and_then(|()| scratch.set_sound_volume(&id, 1.0))
+                                .and_then(|()| scratch.set_sound_frequency(&id, 1.0))
+                                .and_then(|()| scratch.set_sound_playback(&id, true, true));
+                            if prepared.is_ok() {
+                                let mut stereo = vec![0.0_f32; out_frames * 2];
+                                if scratch
+                                    .mix_stereo(mafia_music::MUSIC_SAMPLE_RATE, &mut stereo)
+                                    .is_ok()
+                                {
+                                    return Ok(Some(stereo));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let pcm = mafia_music::decode_audio_bytes_to_stereo_f32(
+            &wav_bytes,
+            "wav",
+            mafia_music::MAX_MUSIC_SECONDS,
+        )?;
+        Ok(Some(pcm))
+    }
+
     /// Decode a WAV voice-over clip at `path` from `installation` and start
-    /// one-shot stereo playback at `gain`.
+    /// one-shot stereo playback at `gain` (automatically ducking background
+    /// music to `0.45x` during [`Self::mix_music_into`]).
     ///
+    /// Uses pure-Rust [`crate::runtime_audio::PcmSource::from_wav`] first without
+    /// requiring external `ffmpeg`, falling back to `decode_audio_bytes_to_stereo_f32`.
     /// Returns `Ok(false)` if `path` is absent from `installation`, or
     /// `Ok(true)` once queued for playback.
     pub fn play_voice_from_installation(
@@ -1852,20 +2356,31 @@ impl GameplayAudioBridge {
         path: &str,
         gain: f32,
     ) -> Result<bool, String> {
-        let normalized = path.replace('\\', "/");
-        let Some(wav_bytes) = installation
-            .read_optional(&normalized)
-            .map_err(|error| format!("reading voice track {path}: {error:?}"))?
-        else {
+        let Some(pcm) = Self::decode_installation_wav_stereo_f32(installation, path)? else {
             return Ok(false);
         };
-        let pcm = mafia_music::decode_audio_bytes_to_stereo_f32(
-            &wav_bytes,
-            "wav",
-            mafia_music::MAX_MUSIC_SECONDS,
-        )?;
+        if pcm.len() < 2 {
+            return Ok(false);
+        }
         self.play_voice_pcm(pcm, gain);
-        Ok(true)
+        Ok(self.has_voice())
+    }
+
+    /// Decode a chapter voice-over WAV at `rel_path` from `installation` (first
+    /// via pure-Rust `PcmSource::from_wav`, falling back to
+    /// `decode_audio_bytes_to_stereo_f32`) and queue it into `voice_pcm` at full
+    /// voice gain with automatic `0.45x` music ducking during mixing.
+    ///
+    /// Returns `true` if queued for playback, or `false` if absent or undecodable.
+    pub fn play_voice_track(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        rel_path: &str,
+    ) -> bool {
+        matches!(
+            self.play_voice_from_installation(installation, rel_path, 1.0),
+            Ok(true)
+        )
     }
 
     /// Stop and clear any active one-shot voice-over PCM buffer.
@@ -1937,8 +2452,14 @@ impl GameplayAudioBridge {
                 if self.music_cursor + 1 >= music_len {
                     self.music_cursor = 0;
                 }
-                mix_l += self.music_pcm[self.music_cursor] * music_gain * duck;
-                mix_r += self.music_pcm[self.music_cursor + 1] * music_gain * duck;
+                let ml = self.music_pcm[self.music_cursor];
+                let mr = self.music_pcm[self.music_cursor + 1];
+                if ml.is_finite() {
+                    mix_l += ml * music_gain * duck;
+                }
+                if mr.is_finite() {
+                    mix_r += mr * music_gain * duck;
+                }
                 self.music_cursor += 2;
                 if self.music_cursor >= music_len {
                     self.music_cursor = 0;
@@ -1946,8 +2467,14 @@ impl GameplayAudioBridge {
             }
 
             if voice_active {
-                mix_l += self.voice_pcm[self.voice_cursor] * voice_gain;
-                mix_r += self.voice_pcm[self.voice_cursor + 1] * voice_gain;
+                let vl = self.voice_pcm[self.voice_cursor];
+                let vr = self.voice_pcm[self.voice_cursor + 1];
+                if vl.is_finite() {
+                    mix_l += vl * voice_gain;
+                }
+                if vr.is_finite() {
+                    mix_r += vr * voice_gain;
+                }
                 self.voice_cursor += 2;
                 if self.voice_cursor + 1 >= voice_len {
                     self.clear_voice();
@@ -1956,18 +2483,23 @@ impl GameplayAudioBridge {
             }
 
             if spatial_active {
-                let t = (self.spatial_sample_index as f32) / SPATIAL_AMBIENT_SAMPLE_RATE_HZ;
+                let t =
+                    (self.spatial_sample_index as f64) / f64::from(SPATIAL_AMBIENT_SAMPLE_RATE_HZ);
                 self.spatial_sample_index = self.spatial_sample_index.wrapping_add(1);
+                let sin_phase = |freq_hz: f64, offset: f64| -> f32 {
+                    let phase = (std::f64::consts::TAU * freq_hz * t + offset)
+                        .rem_euclid(std::f64::consts::TAU);
+                    phase.sin() as f32
+                };
 
                 // Subtle low-frequency traffic engine/tire rumble (58 Hz + 116 Hz).
                 if traffic_gain > 1e-4 {
-                    let throb = 0.80 + 0.20 * (TAU * 4.5 * t).sin();
-                    let sig_l = (0.65 * (TAU * 58.0 * t).sin() + 0.35 * (TAU * 116.0 * t).sin())
+                    let throb = 0.80 + 0.20 * sin_phase(4.5, 0.0);
+                    let sig_l = (0.65 * sin_phase(58.0, 0.0) + 0.35 * sin_phase(116.0, 0.0))
                         * throb
                         * 0.10
                         * traffic_gain;
-                    let sig_r = (0.65 * (TAU * 58.0 * t + 0.25).sin()
-                        + 0.35 * (TAU * 116.0 * t + 0.50).sin())
+                    let sig_r = (0.65 * sin_phase(58.0, 0.25) + 0.35 * sin_phase(116.0, 0.50))
                         * throb
                         * 0.10
                         * traffic_gain;
@@ -1977,13 +2509,12 @@ impl GameplayAudioBridge {
 
                 // Metallic rhythmic streetcar/tram rail rumble (46 Hz base + 2.4 Hz rail-joint clack).
                 if tram_gain > 1e-4 {
-                    let rail_base = (TAU * 46.0 * t).sin() * 0.55;
-                    let clack_pulse = (0.5 + 0.5 * (TAU * 2.4 * t).sin()).powi(4);
-                    let metallic_l = (0.60 * (TAU * 185.0 * t).sin()
-                        + 0.40 * (TAU * 310.0 * t).sin())
+                    let rail_base = sin_phase(46.0, 0.0) * 0.55;
+                    let clack_pulse = (0.5 + 0.5 * sin_phase(2.4, 0.0)).powi(4);
+                    let metallic_l = (0.60 * sin_phase(185.0, 0.0) + 0.40 * sin_phase(310.0, 0.0))
                         * (0.25 + 0.75 * clack_pulse);
-                    let metallic_r = (0.60 * (TAU * 185.0 * t + 0.35).sin()
-                        + 0.40 * (TAU * 310.0 * t + 0.60).sin())
+                    let metallic_r = (0.60 * sin_phase(185.0, 0.35)
+                        + 0.40 * sin_phase(310.0, 0.60))
                         * (0.25 + 0.75 * clack_pulse);
                     mix_l += (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain;
                     mix_r += (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain;
@@ -1991,16 +2522,16 @@ impl GameplayAudioBridge {
 
                 // Tense approaching pursuer engine growl (92 Hz + 184 Hz + 276 Hz with 9 Hz throb).
                 if pursuer_gain > 1e-4 {
-                    let growl_mod = 0.72 + 0.28 * (TAU * 9.0 * t).sin();
-                    let growl_l = (0.55 * (TAU * 92.0 * t).sin()
-                        + 0.30 * (TAU * 184.0 * t).sin()
-                        + 0.15 * (TAU * 276.0 * t).sin())
+                    let growl_mod = 0.72 + 0.28 * sin_phase(9.0, 0.0);
+                    let growl_l = (0.55 * sin_phase(92.0, 0.0)
+                        + 0.30 * sin_phase(184.0, 0.0)
+                        + 0.15 * sin_phase(276.0, 0.0))
                         * growl_mod
                         * 0.13
                         * pursuer_gain;
-                    let growl_r = (0.55 * (TAU * 92.0 * t + 0.20).sin()
-                        + 0.30 * (TAU * 184.0 * t + 0.40).sin()
-                        + 0.15 * (TAU * 276.0 * t + 0.60).sin())
+                    let growl_r = (0.55 * sin_phase(92.0, 0.20)
+                        + 0.30 * sin_phase(184.0, 0.40)
+                        + 0.15 * sin_phase(276.0, 0.60))
                         * growl_mod
                         * 0.13
                         * pursuer_gain;
@@ -2009,8 +2540,20 @@ impl GameplayAudioBridge {
                 }
             }
 
-            frame[0] = (frame[0] + mix_l).clamp(-1.0, 1.0);
-            frame[1] = (frame[1] + mix_r).clamp(-1.0, 1.0);
+            let base_l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let base_r = if frame[1].is_finite() { frame[1] } else { 0.0 };
+            let out_l = base_l + if mix_l.is_finite() { mix_l } else { 0.0 };
+            let out_r = base_r + if mix_r.is_finite() { mix_r } else { 0.0 };
+            frame[0] = if out_l.is_finite() {
+                out_l.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            frame[1] = if out_r.is_finite() {
+                out_r.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
             mixed_frames += 1;
 
             if !music_active && !voice_active && !spatial_active {
@@ -2038,6 +2581,34 @@ impl GameplayAudioBridge {
     /// Whether the looping police siren SFX is currently enabled.
     pub fn siren_active(&self) -> bool {
         self.siren_active
+    }
+
+    /// Discover and attach authentic seamless `A0.dta` vehicle, weapon, and
+    /// footstep WAV loops from `installation` via [`select_authentic_gameplay_sound_paths`].
+    ///
+    /// Never fails if any optional sound is missing; returns the number of newly
+    /// attached owned slots.
+    pub fn attach_authentic_sounds_from_installation(
+        &mut self,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+    ) -> usize {
+        let selected = select_authentic_gameplay_sound_paths(installation);
+        let mut attached = 0usize;
+        for (slot, maybe_path) in selected.iter_slots() {
+            if self.has_slot(slot) {
+                continue;
+            }
+            if let Some(path) = maybe_path {
+                if matches!(
+                    self.attach_owned_sound_from_installation(slot, audio, installation, path),
+                    Ok(true)
+                ) {
+                    attached += 1;
+                }
+            }
+        }
+        attached
     }
 
     /// Optionally attach the canonical Mafia 1 WAV SFX clips (`colt_l.wav`,
@@ -2244,19 +2815,68 @@ impl GameplayAudioBridge {
 
         self.gear_shift_cooldown_s = (self.gear_shift_cooldown_s - dt).max(0.0);
 
-        // 1. Engine loop pitch & gain.
+        // 1. Engine loop pitch & gain with authentic 4-gear RPM pitch modulation
+        //    (`current_gear: 1..=4` shifting at 22 / 48 / 78 km/h; `engine_rpm_pitch`
+        //    smoothly bounded to `0.72..=1.85`).
         let engine_wanted = input.in_car && input.engine_running;
-        let clutch_dip = (1.0 - clutch) * 0.08;
-        let target_engine_pitch =
-            (0.62 + rpm_norm * 1.18 + load * 0.06 - clutch_dip).clamp(0.45, 2.15);
+        let car_speed_abs = if input.car_speed_mps.is_finite() {
+            input.car_speed_mps.abs()
+        } else {
+            0.0
+        };
+        let speed_kmh = car_speed_abs * 3.6;
+        let auto_upshifted = if input.in_car {
+            let clutch_dip = (1.0 - clutch) * 0.06;
+            if speed_kmh <= 0.5 {
+                // Stationary revving (neutral / dyno) modulates smoothly via `car_rpm_norm` + load.
+                let target_rpm_pitch = (ENGINE_RPM_PITCH_MIN + rpm_norm * 1.05 + load * 0.08
+                    - clutch_dip)
+                    .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX);
+                if dt > 0.0 {
+                    let pitch_alpha = (14.0 * dt).min(1.0);
+                    self.engine_rpm_pitch = (self.engine_rpm_pitch
+                        + (target_rpm_pitch - self.engine_rpm_pitch) * pitch_alpha)
+                        .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX);
+                } else {
+                    self.engine_rpm_pitch = target_rpm_pitch;
+                }
+                self.engine_pitch = self.engine_rpm_pitch;
+                false
+            } else {
+                let throttle_hint = load.max(rpm_norm * 0.25);
+                let (_gear, speed_pitch, upshifted) =
+                    self.update_engine_rpm_and_gear(speed_kmh, throttle_hint, dt);
+                if clutch_dip > 0.0 {
+                    self.engine_rpm_pitch = (speed_pitch - clutch_dip)
+                        .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX);
+                }
+                self.engine_pitch = self.engine_rpm_pitch;
+                self.last_in_car && upshifted
+            }
+        } else {
+            self.current_gear = 1;
+            if dt > 0.0 {
+                let pitch_alpha = (14.0 * dt).min(1.0);
+                self.engine_rpm_pitch = (self.engine_rpm_pitch
+                    + (ENGINE_RPM_PITCH_MIN - self.engine_rpm_pitch) * pitch_alpha)
+                    .clamp(ENGINE_RPM_PITCH_MIN, ENGINE_RPM_PITCH_MAX);
+            } else {
+                self.engine_rpm_pitch = ENGINE_RPM_PITCH_MIN;
+            }
+            self.engine_pitch = self.engine_rpm_pitch;
+            false
+        };
+
         let target_engine_gain = if engine_wanted {
-            ((0.28 + rpm_norm * 0.30 + load * 0.32) * master).clamp(0.0, 1.0)
+            let effective_rpm = ((self.engine_rpm_pitch - ENGINE_RPM_PITCH_MIN)
+                / (ENGINE_RPM_PITCH_MAX - ENGINE_RPM_PITCH_MIN))
+                .clamp(0.0, 1.0)
+                .max(rpm_norm);
+            ((0.28 + effective_rpm * 0.30 + load * 0.32) * master).clamp(0.0, 1.0)
         } else {
             0.0
         };
         if dt > 0.0 {
-            let pitch_alpha = (14.0 * dt).min(1.0);
-            self.engine_pitch += (target_engine_pitch - self.engine_pitch) * pitch_alpha;
             let gain_rate = if target_engine_gain > self.engine_gain {
                 5.0
             } else {
@@ -2264,17 +2884,16 @@ impl GameplayAudioBridge {
             };
             self.engine_gain = move_toward(self.engine_gain, target_engine_gain, gain_rate * dt);
         } else {
-            self.engine_pitch = target_engine_pitch;
             self.engine_gain = target_engine_gain;
         }
         let engine_active = self.engine_gain >= 0.01;
 
         // 2. Tire brake/drift skid threshold & envelope.
         let fallback_skid = if input.in_car
-            && input.car_speed_mps.abs() > 3.0
+            && car_speed_abs > 3.0
             && (input.handbrake || clamp01(input.brake_input) > 0.75)
         {
-            let spd = ((input.car_speed_mps.abs() - 3.0) / 8.0).clamp(0.2, 1.0);
+            let spd = ((car_speed_abs - 3.0) / 8.0).clamp(0.2, 1.0);
             if input.handbrake {
                 0.85 * spd
             } else {
@@ -2306,8 +2925,7 @@ impl GameplayAudioBridge {
             self.skid_gain = target_skid_gain;
         }
         let skid_active = self.skid_gain >= 0.02;
-        let skid_pitch =
-            (0.85 + (input.car_speed_mps.abs() / 35.0).clamp(0.0, 1.0) * 0.40).clamp(0.80, 1.30);
+        let skid_pitch = (0.85 + (car_speed_abs / 35.0).clamp(0.0, 1.0) * 0.40).clamp(0.80, 1.30);
 
         // 3. Horn cue with rising/falling edge flags.
         let horn_now = input.in_car && input.horn_pressed;
@@ -2320,10 +2938,11 @@ impl GameplayAudioBridge {
             0.0
         };
 
-        // 4. Gear-shift clunk cue with retrigger cooldown.
+        // 4. Gear-shift clunk cue with retrigger cooldown (fires on explicit
+        //    drivetrain shifts OR automatic 22/48/78 km/h upshifts).
         let gear_changed = input.in_car && self.last_in_car && input.car_gear != self.last_gear;
         let gear_shift_triggered = input.in_car
-            && (input.just_shifted || gear_changed)
+            && (input.just_shifted || gear_changed || auto_upshifted)
             && self.gear_shift_cooldown_s <= 0.0;
         if gear_shift_triggered {
             self.gear_shift_cooldown_s = 0.25;
@@ -2424,28 +3043,41 @@ impl GameplayAudioBridge {
 
 fn classify_source_name(name: &str) -> Option<GameplayAudioSlot> {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("klakson") || lower.contains("horn") {
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if base.contains("klakson") || base.contains("horn") {
         Some(GameplayAudioSlot::Horn)
-    } else if lower.contains("siren") {
+    } else if base.contains("siren") {
         Some(GameplayAudioSlot::Siren)
-    } else if lower.contains("colt") || lower.contains("gunshot") {
+    } else if base.contains("colt") || base.contains("revolver") || base.contains("gunshot") {
         Some(GameplayAudioSlot::Gunshot)
-    } else if lower.contains("t-door") || lower.contains("cardoor") {
+    } else if base.contains("t-door") || base.contains("cardoor") || base.starts_with("door0") {
         Some(GameplayAudioSlot::CarDoor)
-    } else if lower.contains("skid") || lower.contains("smyk") || lower.contains("brzd") {
+    } else if base.contains("pneu")
+        || base.contains("slip")
+        || base.contains("skid")
+        || base.contains("smyk")
+        || base.contains("brzd")
+    {
         Some(GameplayAudioSlot::Skid)
-    } else if lower.contains("gear") || lower.contains("razen") || lower.contains("shift") {
+    } else if base.contains("gear") || base.contains("razen") || base.contains("shift") {
         Some(GameplayAudioSlot::GearShift)
-    } else if lower.contains("foot")
-        || lower.contains("step")
-        || lower.contains("krok")
-        || lower.contains("walk")
+    } else if base.contains("foot")
+        || base.contains("step")
+        || base.contains("krok")
+        || base.contains("walk")
+        || base.starts_with("c_conc")
+        || base.starts_with("t_conc")
+        || base.starts_with("b_conc")
     {
         Some(GameplayAudioSlot::Footstep)
-    } else if lower.contains("motor")
-        || lower.contains("engine")
-        || lower.contains("mot_")
-        || lower.contains("idle")
+    } else if base.starts_with("fordt_")
+        || base.starts_with("forda_")
+        || base.starts_with("fordv8_")
+        || base.starts_with("chev6_")
+        || base.contains("motor")
+        || base.contains("engine")
+        || base.contains("mot_")
+        || base.contains("idle")
     {
         Some(GameplayAudioSlot::Engine)
     } else {
@@ -2596,7 +3228,11 @@ fn sync_continuous_slot(
     let _ = audio.set_velocity(bound.handle, vel_clean);
 
     if let Some(freq) = pitch {
-        let clamped_freq = freq.clamp(0.25, 3.0);
+        let clamped_freq = if freq.is_finite() {
+            freq.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
         let _ = audio.set_sound_frequency(&bound.id, clamped_freq);
     }
     let _ = audio.set_sound_volume(&bound.id, clamp01(gain));
@@ -2650,7 +3286,12 @@ fn sync_oneshot_slot(
     ];
     let _ = audio.set_position(bound.handle, pos_clean, [0.0, 0.0, 1.0]);
     if let Some(freq) = pitch {
-        let _ = audio.set_sound_frequency(&bound.id, freq.clamp(0.25, 3.0));
+        let clamped_freq = if freq.is_finite() {
+            freq.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
+        let _ = audio.set_sound_frequency(&bound.id, clamped_freq);
     }
     let _ = audio.set_sound_volume(&bound.id, clamp01(gain));
     let _ = audio.set_sound_looping(&bound.id, false);
@@ -3880,5 +4521,301 @@ mod tests {
             pursuer_far > 0.0 && pursuer_near > pursuer_far * 4.0,
             "near pursuer energy ({pursuer_near}) should exceed far ({pursuer_far})"
         );
+    }
+
+    #[test]
+    fn select_authentic_gameplay_sound_paths_rejects_cutscene_foley_and_prefers_loops() {
+        // Cutscene foley (`01b_motoron.wav`, `014a_kroky1a.wav`, `8_horn1.wav`, etc.)
+        // sorts alphabetically BEFORE authentic loops (`fordt_0.wav`, `horn1.wav`, etc.) —
+        // authentic selection MUST reject cutscene foley in favor of real seamless loops.
+        let fixture = TempAudioFixture::new("authentic-paths");
+        let wav = make_sine_wav(22_050, 120.0, 100);
+        for name in [
+            "01b_motoron.wav",
+            "014a_kroky1a.wav",
+            "03c_opendoor.wav",
+            "16c_pistenipneu.wav",
+            "18_sirena.wav",
+            "8_horn1.wav",
+            "fordt_0.wav",
+            "forda_0.wav",
+            "pneu.wav",
+            "pneu1.wav",
+            "horn1.wav",
+            "gear1.wav",
+            "t-door.wav",
+            "door01op.wav",
+            "sirene1.wav",
+            "colt_l.wav",
+            "revolver_l.wav",
+            "step_concrete.wav",
+        ] {
+            fixture.write(&format!("Sounds/{name}"), &wav);
+        }
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let selected = select_authentic_gameplay_sound_paths(&installation);
+        assert_eq!(selected.engine.as_deref(), Some("sounds/fordt_0.wav"));
+        assert_eq!(selected.skid.as_deref(), Some("sounds/pneu.wav"));
+        assert_eq!(selected.horn.as_deref(), Some("sounds/horn1.wav"));
+        assert_eq!(selected.gear_shift.as_deref(), Some("sounds/gear1.wav"));
+        assert_eq!(selected.car_door.as_deref(), Some("sounds/t-door.wav"));
+        assert_eq!(selected.siren.as_deref(), Some("sounds/sirene1.wav"));
+        assert_eq!(selected.gunshot.as_deref(), Some("sounds/colt_l.wav"));
+        assert_eq!(
+            selected.footstep.as_deref(),
+            Some("sounds/step_concrete.wav")
+        );
+
+        // When no `step*`/`walk*`/`krok*` exists, authentic `c_conc1_1.wav` beats `014a_kroky1a.wav`.
+        let retail_like = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/01b_motoron.wav".into(),
+            "sounds/014a_kroky1a.wav".into(),
+            "sounds/introkrokykob.wav".into(),
+            "sounds/c_conc1_1.wav".into(),
+            "sounds/forda_0.wav".into(),
+            "sounds/slip1.wav".into(),
+            "sounds/horn2.wav".into(),
+            "sounds/gear2.wav".into(),
+            "sounds/door01op.wav".into(),
+            "sounds/sirene2.wav".into(),
+            "sounds/revolver_l.wav".into(),
+        ]);
+        assert_eq!(retail_like.engine.as_deref(), Some("sounds/forda_0.wav"));
+        assert_eq!(retail_like.skid.as_deref(), Some("sounds/slip1.wav"));
+        assert_eq!(retail_like.horn.as_deref(), Some("sounds/horn2.wav"));
+        assert_eq!(retail_like.gear_shift.as_deref(), Some("sounds/gear2.wav"));
+        assert_eq!(retail_like.car_door.as_deref(), Some("sounds/door01op.wav"));
+        assert_eq!(retail_like.siren.as_deref(), Some("sounds/sirene2.wav"));
+        assert_eq!(
+            retail_like.gunshot.as_deref(),
+            Some("sounds/revolver_l.wav")
+        );
+        assert_eq!(
+            retail_like.footstep.as_deref(),
+            Some("sounds/c_conc1_1.wav")
+        );
+
+        // Safe fallback when only cutscene footstep exists; empty catalog yields None.
+        let fallback =
+            select_authentic_gameplay_sound_paths_from_catalog(&["sounds/014a_kroky1a.wav".into()]);
+        assert_eq!(
+            fallback.footstep.as_deref(),
+            Some("sounds/014a_kroky1a.wav")
+        );
+        assert_eq!(
+            select_authentic_gameplay_sound_paths_from_catalog(&[]),
+            GameplaySoundPaths::default()
+        );
+    }
+
+    #[test]
+    fn engine_rpm_and_four_gear_pitch_modulation_shifts_at_authentic_thresholds() {
+        // Pure helper: check 1..=4 gear thresholds (22, 48, 78 km/h) and finite pitch bounds.
+        for &(speed_kmh, expected_gear) in &[
+            (0.0_f32, 1u8),
+            (21.9, 1),
+            (22.0, 2),
+            (47.9, 2),
+            (48.0, 3),
+            (77.9, 3),
+            (78.0, 4),
+            (140.0, 4),
+            (f32::NAN, 1),
+            (f32::INFINITY, 1),
+            (-15.0, 1),
+        ] {
+            let (gear, pitch) = compute_engine_gear_and_pitch(speed_kmh, 0.8);
+            assert_eq!(gear, expected_gear, "wrong gear at {speed_kmh} km/h");
+            assert!(
+                pitch.is_finite() && (ENGINE_RPM_PITCH_MIN..=ENGINE_RPM_PITCH_MAX).contains(&pitch),
+                "pitch {pitch} out of bounds at {speed_kmh} km/h"
+            );
+        }
+
+        // Verify authentic RPM pitch rev-drop right across each upshift threshold.
+        let (_, pre_1_2) = compute_engine_gear_and_pitch(21.5, 1.0);
+        let (_, post_1_2) = compute_engine_gear_and_pitch(22.5, 1.0);
+        assert!(
+            pre_1_2 > post_1_2 + 0.3,
+            "expected rev drop across 1->2 upshift: {pre_1_2} -> {post_1_2}"
+        );
+        let (_, pre_2_3) = compute_engine_gear_and_pitch(47.5, 1.0);
+        let (_, post_2_3) = compute_engine_gear_and_pitch(48.5, 1.0);
+        assert!(
+            pre_2_3 > post_2_3 + 0.3,
+            "expected rev drop across 2->3 upshift: {pre_2_3} -> {post_2_3}"
+        );
+        let (_, pre_3_4) = compute_engine_gear_and_pitch(77.5, 1.0);
+        let (_, post_3_4) = compute_engine_gear_and_pitch(78.5, 1.0);
+        assert!(
+            pre_3_4 > post_3_4 + 0.3,
+            "expected rev drop across 3->4 upshift: {pre_3_4} -> {post_3_4}"
+        );
+
+        // Live RuntimeAudio + GameplayAudioBridge sweep from 0 to 95 km/h:
+        // verifies automatic 1->2->3->4 shifts, GearShift WAV trigger, smooth frequency update,
+        // and zero-leak cleanup.
+        let fixture = TempAudioFixture::new("rpm-four-gear");
+        fixture.write("Sounds/fordt_0.wav", &make_sine_wav(22_050, 95.0, 200));
+        fixture.write("Sounds/gear1.wav", &make_sine_wav(22_050, 260.0, 120));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        assert_eq!(
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation),
+            2
+        );
+
+        let mut seen_gears = Vec::new();
+        let mut shift_triggers = 0usize;
+        let engine_handle = bridge.engine_slot.as_ref().unwrap().handle;
+        for step in 0..=190 {
+            let speed_kmh = (step as f32) * 0.5; // 0.0 -> 95.0 km/h over ~6.3 s
+            let report = sync_gameplay_audio(
+                &mut session,
+                &mut bridge,
+                &AudioCueInput {
+                    dt_s: 1.0 / 30.0,
+                    in_car: true,
+                    engine_running: true,
+                    car_speed_mps: speed_kmh / 3.6,
+                    car_gear: 1,
+                    car_rpm_norm: 0.4,
+                    engine_load: 0.85,
+                    ..AudioCueInput::default()
+                },
+            )
+            .unwrap();
+            let g = bridge.current_gear();
+            if seen_gears.last().copied() != Some(g) {
+                seen_gears.push(g);
+            }
+            if report.cues.gear_shift_triggered {
+                assert!(report.gear_shift_synced);
+                shift_triggers += 1;
+            }
+            let pitch = bridge.engine_rpm_pitch();
+            assert!(
+                pitch.is_finite() && (ENGINE_RPM_PITCH_MIN..=ENGINE_RPM_PITCH_MAX).contains(&pitch),
+                "engine_rpm_pitch {pitch} out of bounds"
+            );
+            let live_freq = session.audio().sound(engine_handle).unwrap().frequency;
+            assert!(
+                (live_freq - pitch).abs() < 1e-4,
+                "RuntimeAudio frequency ({live_freq}) should match engine_rpm_pitch ({pitch})"
+            );
+        }
+
+        assert_eq!(seen_gears, vec![1, 2, 3, 4]);
+        assert!(
+            shift_triggers >= 3,
+            "expected at least 3 upshift GearShift triggers (22/48/78 km/h), got {shift_triggers}"
+        );
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn play_voice_track_decodes_pure_rust_wav_and_ducks_music() {
+        let fixture = TempAudioFixture::new("voice-track");
+        // Retail Mafia 1 Czech voice WAVs are 22,050 Hz mono 16-bit PCM.
+        fixture.write("Sounds/02010010.wav", &make_sine_wav(22_050, 340.0, 120));
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
+        // Missing track returns false cleanly without touching state.
+        assert!(!bridge.play_voice_track(&installation, "sounds/99999999.wav"));
+        assert!(!bridge.has_voice());
+
+        // Real PCM WAV decodes in pure Rust (no external ffmpeg) and queues into voice_pcm.
+        bridge.set_music_pcm(vec![0.4, -0.4], 1.0);
+        assert!(bridge.play_voice_track(&installation, "sounds/02010010.wav"));
+        assert!(bridge.has_voice());
+
+        // Mix 512 stereo frames: verify non-zero voice energy and automatic 0.45x music ducking.
+        let mut mixed = vec![0.0_f32; 1024];
+        let frames = bridge.mix_music_into(&mut mixed);
+        assert_eq!(frames, 512);
+        // Left channel mean should be centered near ducked music (+0.4 * 0.45 = +0.18),
+        // not unducked (+0.40), confirming automatic 0.45x music ducking!
+        let mean_l: f32 = mixed.iter().step_by(2).sum::<f32>() / 512.0;
+        assert!(
+            (mean_l - 0.18).abs() < 0.08,
+            "expected music ducked near 0.18 (0.4 * 0.45), got mean_l={mean_l}"
+        );
+        let energy: f32 = mixed.iter().map(|s| s * s).sum();
+        assert!(
+            energy > 10.0,
+            "expected substantial decoded voice + ducked music energy, got {energy}"
+        );
+    }
+
+    #[test]
+    fn vehicle_drive_and_audio_sanitize_nan_and_inverted_bounds() {
+        let mut params = VehicleDriveParams {
+            idle_rpm: 6000.0,
+            redline_rpm: 1000.0,          // inverted!
+            max_reverse_speed_mps: -5.0,  // inverted!
+            max_forward_speed_mps: -10.0, // inverted!
+            ..VehicleDriveParams::default()
+        };
+        let torque = params.compute_engine_torque_nm(f32::NAN, 1.0);
+        assert!(torque.is_finite());
+
+        let mut state = VehicleDriveState::default();
+        let out = step_vehicle_drive(&mut state, &params, 1.0, 0.0, false, 0.0, 0.016);
+        assert!(out.speed_mps.is_finite());
+        assert!(out.rpm.is_finite());
+
+        params.idle_rpm = f32::NAN;
+        params.redline_rpm = f32::NAN;
+        params.max_reverse_speed_mps = f32::NAN;
+        params.max_forward_speed_mps = f32::NAN;
+        assert!(params.compute_engine_torque_nm(2000.0, 0.5).is_finite());
+        let mut nan_state = VehicleDriveState::new(&params);
+        assert_eq!(nan_state.rpm, DEFAULT_IDLE_RPM);
+        nan_state.rpm = f32::NAN;
+        let out_zero_dt = step_vehicle_drive(&mut nan_state, &params, 1.0, 0.0, false, 0.0, 0.0);
+        assert!(out_zero_dt.rpm.is_finite());
+        assert!(out_zero_dt.rpm_norm.is_finite());
+        nan_state.rpm = f32::NAN;
+        let out_nan = step_vehicle_drive(&mut nan_state, &params, 1.0, 0.0, false, 0.0, 0.016);
+        assert!(out_nan.speed_mps.is_finite());
+        assert!(out_nan.rpm.is_finite());
+        assert!(out_nan.rpm_norm.is_finite());
+
+        // Non-finite PCM samples and audio cue speed never poison mix_music_into or evaluate_cues.
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(1.0, 1.0);
+        bridge.set_music_pcm(vec![f32::NAN, f32::INFINITY, 0.25, f32::NEG_INFINITY], 1.0);
+        bridge.play_voice_pcm(vec![f32::NAN, 0.5, f32::INFINITY, -0.5], 1.0);
+        let mut out_pcm = vec![f32::NAN, f32::INFINITY, 0.0, 0.0];
+        let mixed = bridge.mix_music_into(&mut out_pcm);
+        assert_eq!(mixed, 2);
+        assert!(out_pcm.iter().all(|s| s.is_finite()));
+
+        let cue_input = AudioCueInput {
+            in_car: true,
+            engine_running: true,
+            handbrake: true,
+            car_speed_mps: f32::NAN,
+            ..AudioCueInput::default()
+        };
+        let cues = bridge.evaluate_cues(&cue_input);
+        assert!(cues.skid_pitch.is_finite());
+        assert!(cues.skid_gain.is_finite());
+        assert!(cues.engine_pitch.is_finite());
     }
 }

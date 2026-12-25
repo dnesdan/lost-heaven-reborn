@@ -18,6 +18,7 @@ pub(crate) mod session_visual_environment;
 
 use self::session_visual_environment::apply_session_visual_environment;
 use lhr_engine::{
+    car_database::CarDatabase,
     cutscene_camera::CutsceneTimelineState,
     frame_transform::FrameKind,
     game_camera_projection::GameCameraProjection,
@@ -28,6 +29,10 @@ use lhr_engine::{
     host_message_pump::HostMessagePumpMode,
     host_scene_adapters::InspectionScreen,
     indicators::IndicatorsState,
+    load_save_ui::{
+        GStream, ProfileFileHead, SaveGameFileHead, SaveGameInfo, FREERIDE_EXTREME, PROFILE_MAGIC,
+        PROFILE_NAME_LENGTH, PROFILE_VERSION, SAVEGAME_MAGIC, SAVEGAME_VERSION,
+    },
     load_scene_callback::{LoadingScreenDevice, LoadingScreenFrame},
     loading_surface::LoadingSwapchain,
     mafia_hud_assets::MafiaHudAssets,
@@ -48,14 +53,15 @@ use lhr_engine::{
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
         composite_hud_on_png_with_assets, load_localized_text_db, project_world_fx_with_camera,
-        telemetry_from_session_with_text, HudTextLookup, LiveHudTelemetry, PauseMenuOverlay,
-        PoliceAlertKind, RadarBlip, RadarBlipKind,
+        telemetry_from_session_with_text, CarcyclopediaHudCard, HudTextLookup, LiveHudTelemetry,
+        PauseMenuOverlay, PoliceAlertKind, RadarBlip, RadarBlipKind,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
-        mafia_music, release_gameplay_audio_bridge, sync_gameplay_audio, AudioCueInput,
-        GameplayAudioBridge, GameplayAudioSlot,
+        mafia_music, release_gameplay_audio_bridge, select_authentic_gameplay_sound_paths,
+        sync_gameplay_audio, AudioCueInput, GameplayAudioBridge,
     },
+    session_world_fx,
 };
 use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Scene, Vertex};
 use std::{
@@ -117,6 +123,373 @@ fn camera_mode_label_for(mode: u8) -> &'static str {
     CAMERA_MODE_LABELS[(mode as usize) % CAMERA_MODE_LABELS.len()]
 }
 
+/// Returns `true` for the interactive Carcyclopedia showroom (`autosalon`).
+pub fn is_carcyclopedia_mission(mission: &str) -> bool {
+    mission.trim().eq_ignore_ascii_case("autosalon")
+}
+
+/// Single car entry loaded from `tables/carindex.def` + `tables/carcyclopedia.def`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarcyclopediaCard {
+    pub car_index: u32,
+    pub model_id: String,
+    pub car_name: String,
+    pub manufacturer_class: String,
+    pub color_count: u32,
+    pub description: String,
+}
+
+/// Interactive showroom state for `autosalon` / `GM_Carcyclopedia`.
+#[derive(Clone, Debug)]
+pub struct CarcyclopediaHostState {
+    pub selected_index: usize,
+    pub turntable_yaw: f32,
+    pub zoom: f32,
+    pub auto_rotate: bool,
+    pub entries: Vec<CarcyclopediaCard>,
+}
+
+/// Outcome of handling a keyboard press inside the Carcyclopedia showroom.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CarcyclopediaKeyOutcome {
+    Consumed,
+    ExitToMainMenu,
+}
+
+fn czech_manufacturer_label(mask: u32) -> &'static str {
+    let idx = if mask == 0 { 0 } else { mask.trailing_zeros() };
+    match idx {
+        0 => "Bolt",
+        1 => "Schubert",
+        2 => "Lassiter",
+        3 => "Falconer",
+        4 => "Silver Fletcher",
+        5 => "Bruno",
+        6 => "Celeste",
+        7 => "Thor",
+        8 => "Trautenberg",
+        9 => "Ulver",
+        10 => "Wright",
+        11 => "Guardian",
+        12 => "Crusader",
+        13 => "Brubaker",
+        14 => "Carrozella",
+        _ => "Lost Heaven Motorworks",
+    }
+}
+
+fn czech_car_class_label(class_mask: u32) -> &'static str {
+    if class_mask == 0 {
+        return "Klasický automobil";
+    }
+    if (class_mask & 0x01) != 0 {
+        "Lidový vůz"
+    } else if (class_mask & 0x02) != 0 {
+        "Rodinný sedan"
+    } else if (class_mask & 0x04) != 0 {
+        "Luxusní limuzína"
+    } else if (class_mask & 0x08) != 0 {
+        "Sportovní kupé"
+    } else if (class_mask & 0x10) != 0 {
+        "Závodní speciál"
+    } else if (class_mask & 0x20) != 0 {
+        "Užitkový vůz"
+    } else if (class_mask & 0x40) != 0 {
+        "Služební vůz"
+    } else {
+        "Speciální prototyp"
+    }
+}
+
+impl CarcyclopediaHostState {
+    fn decode_car_text(bytes: &[u8]) -> String {
+        lhr_assets::decode_windows1250(bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+            .trim()
+            .to_string()
+    }
+
+    pub fn load_for_installation(
+        installation: Option<&lhr_assets::Installation>,
+        text_db: Option<&lhr_assets::TextDb>,
+    ) -> Self {
+        let mut entries = Vec::new();
+        if let Some(inst) = installation {
+            let mut db = CarDatabase::new();
+            let _ = db.init(|rel| {
+                let normalized = rel.replace('\\', "/");
+                inst.read_optional(&normalized).map_err(|e| format!("{e}"))
+            });
+            let _ = db.load_details(|rel| {
+                let normalized = rel.replace('\\', "/");
+                inst.read_optional(&normalized).map_err(|e| format!("{e}"))
+            });
+
+            let total = db.car_count();
+            for idx in 0..total {
+                let rec = db.get_car(idx);
+                let id_str = String::from_utf8_lossy(rec.id_bytes()).trim().to_string();
+                let raw_name = Self::decode_car_text(rec.name_bytes());
+                if id_str.is_empty()
+                    || id_str.eq_ignore_ascii_case("none")
+                    || raw_name.starts_with("Spatny")
+                {
+                    continue;
+                }
+                let car_name = if raw_name.is_empty() {
+                    id_str.clone()
+                } else {
+                    raw_name
+                };
+                let details = db.get_car_details(idx);
+                let color_count = details.map_or(1, |d| d.num_colors.max(1));
+                let mfg = czech_manufacturer_label(rec.manufacturer);
+                let class_name = czech_car_class_label(rec.car_class);
+                let manufacturer_class = format!("{mfg}  |  {class_name}");
+                let description = details
+                    .and_then(|d| (d.text_id != 0).then_some(d.text_id))
+                    .and_then(|text_id| text_db.and_then(|t| t.lookup_hud_text(text_id)))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let doors = rec.doors.max(2);
+                        format!(
+                            "Klasický vůz značky {mfg} z ulic Lost Heaven 30. let ({class_name}, {doors} dveře, {color_count} barevné varianty)."
+                        )
+                    });
+                entries.push(CarcyclopediaCard {
+                    car_index: idx,
+                    model_id: id_str,
+                    car_name,
+                    manufacturer_class,
+                    color_count,
+                    description,
+                });
+            }
+        }
+
+        if entries.is_empty() {
+            entries = vec![
+                CarcyclopediaCard {
+                    car_index: 1,
+                    model_id: "fordttud".into(),
+                    car_name: "Bolt Ace Tudor".into(),
+                    manufacturer_class: "Bolt  |  Lidový vůz".into(),
+                    color_count: 5,
+                    description: "Kultovní dvoudveřový vůz konce dvacátých let. Jednoduchý, spolehlivý a všudypřítomný v ulicích Lost Heaven.".into(),
+                },
+                CarcyclopediaCard {
+                    car_index: 2,
+                    model_id: "schubert".into(),
+                    car_name: "Schubert Six".into(),
+                    manufacturer_class: "Schubert  |  Rodinný sedan".into(),
+                    color_count: 4,
+                    description: "Elegantní šestiválcový sedan oblíbený mezi taxikáři i obchodníky na Central Islandu.".into(),
+                },
+                CarcyclopediaCard {
+                    car_index: 3,
+                    model_id: "lassiter".into(),
+                    car_name: "Lassiter V16 Phaeton".into(),
+                    manufacturer_class: "Lassiter  |  Luxusní limuzína".into(),
+                    color_count: 3,
+                    description: "Prestižní šestnáctiválcový křižník s mohutným výkonem a ručně zpracovanou karoserií.".into(),
+                },
+            ];
+        }
+
+        Self {
+            selected_index: 0,
+            turntable_yaw: 0.55,
+            zoom: 1.0,
+            auto_rotate: true,
+            entries,
+        }
+    }
+
+    pub fn next_car(&mut self) {
+        if !self.entries.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.entries.len();
+        }
+    }
+
+    pub fn prev_car(&mut self) {
+        if !self.entries.is_empty() {
+            self.selected_index =
+                (self.selected_index + self.entries.len() - 1) % self.entries.len();
+        }
+    }
+
+    pub fn adjust_zoom(&mut self, delta: f32) {
+        if delta.is_finite() {
+            self.zoom = (self.zoom + delta).clamp(0.55, 1.85);
+        }
+    }
+
+    pub fn toggle_auto_rotate(&mut self) {
+        self.auto_rotate = !self.auto_rotate;
+    }
+
+    pub fn tick(&mut self, dt_ms: u32) {
+        if self.auto_rotate {
+            let dt_s = (dt_ms as f32 * 0.001).clamp(0.0, 0.1);
+            self.turntable_yaw =
+                (self.turntable_yaw + dt_s * 0.42).rem_euclid(std::f32::consts::TAU);
+        }
+    }
+
+    fn handle_key(&mut self, code: KeyCode) -> Option<CarcyclopediaKeyOutcome> {
+        match code {
+            KeyCode::ArrowLeft | KeyCode::KeyA => {
+                self.prev_car();
+                Some(CarcyclopediaKeyOutcome::Consumed)
+            }
+            KeyCode::ArrowRight | KeyCode::KeyD => {
+                self.next_car();
+                Some(CarcyclopediaKeyOutcome::Consumed)
+            }
+            KeyCode::ArrowUp => {
+                self.adjust_zoom(-0.12);
+                Some(CarcyclopediaKeyOutcome::Consumed)
+            }
+            KeyCode::ArrowDown => {
+                self.adjust_zoom(0.12);
+                Some(CarcyclopediaKeyOutcome::Consumed)
+            }
+            KeyCode::KeyR => {
+                self.toggle_auto_rotate();
+                Some(CarcyclopediaKeyOutcome::Consumed)
+            }
+            KeyCode::Escape => Some(CarcyclopediaKeyOutcome::ExitToMainMenu),
+            _ => None,
+        }
+    }
+
+    pub fn selected_card(&self) -> Option<&CarcyclopediaCard> {
+        self.entries.get(
+            self.selected_index
+                .min(self.entries.len().saturating_sub(1)),
+        )
+    }
+
+    pub fn to_hud_card(&self) -> CarcyclopediaHudCard {
+        let total = self.entries.len().max(1);
+        let idx = self.selected_index.min(total - 1);
+        let entry = &self.entries[idx];
+        let description_lines = entry
+            .description
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        CarcyclopediaHudCard {
+            car_name: entry.car_name.clone(),
+            manufacturer_class: entry.manufacturer_class.clone(),
+            index_label: format!("{} / {}", idx + 1, total),
+            color_count: entry.color_count,
+            description_lines,
+            auto_rotate: self.auto_rotate,
+            footer_hint: CarcyclopediaHudCard::DEFAULT_FOOTER_HINT.to_string(),
+        }
+    }
+
+    /// Compute a smooth finite showroom camera pose strictly inside the
+    /// `autosalon` showroom walls, anchored to `"NGon02"` + `[0.0, 0.85, 0.0]`
+    /// and derived from `"autosalon2"` / `"autosalon"` camera height & radius,
+    /// with a slight rightward look-at shift so the 3D car centers cleanly in
+    /// the left 62% of the viewport next to the parchment Carcyclopedia plate.
+    fn compute_orbit_camera_pose(
+        &self,
+        turntable_anchor_pc: Option<[f32; 3]>,
+        showroom_camera_pc: Option<[f32; 3]>,
+        fallback_camera: Option<&SceneCameraPose>,
+    ) -> SceneCameraPose {
+        let turntable_pc = turntable_anchor_pc
+            .filter(|p| vec3_is_finite(*p))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let car_target_pc =
+            glam::Vec3::new(turntable_pc[0], turntable_pc[1] + 0.85, turntable_pc[2]);
+
+        let zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(0.55, 1.85)
+        } else {
+            1.0
+        };
+
+        let ref_cam_pc = showroom_camera_pc
+            .filter(|p| vec3_is_finite(*p))
+            .or_else(|| {
+                fallback_camera
+                    .map(|cam| cam.eye_pc)
+                    .filter(|p| vec3_is_finite(*p))
+            });
+
+        let (base_azimuth, base_radius, base_height) = if let Some(cam) = ref_cam_pc {
+            let dx = cam[0] - turntable_pc[0];
+            let dz = cam[2] - turntable_pc[2];
+            let horiz = dx.hypot(dz);
+            let az = if horiz.is_finite() && horiz > 0.25 {
+                dx.atan2(dz)
+            } else {
+                0.55
+            };
+            let radius = if horiz.is_finite() && horiz > 1.0 {
+                horiz.clamp(6.5, 7.6)
+            } else {
+                7.0
+            };
+            let rel_y = cam[1] - turntable_pc[1];
+            let height = if rel_y.is_finite() && rel_y > 0.5 {
+                rel_y.clamp(2.2, 3.4)
+            } else {
+                2.55
+            };
+            (az, radius, height)
+        } else {
+            (0.55_f32, 7.0_f32, 2.55_f32)
+        };
+
+        let (sin_az, cos_az) = base_azimuth.sin_cos();
+        let horiz_r = (base_radius * zoom).clamp(3.8, 7.8);
+        let eye_rel_y = (base_height * (0.78 + 0.22 * zoom)).clamp(1.8, 3.4);
+        let mut offset = glam::Vec3::new(sin_az * horiz_r, eye_rel_y, cos_az * horiz_r);
+        let dist = offset.length();
+        if dist > 8.2 {
+            offset *= 8.2 / dist;
+        } else if dist < 3.8 {
+            offset *= 3.8 / dist.max(1e-4);
+        }
+
+        let eye_pc_vec = glam::Vec3::from_array(turntable_pc) + offset;
+        let raw_fwd_pc = (car_target_pc - eye_pc_vec)
+            .try_normalize()
+            .unwrap_or(glam::Vec3::Z);
+        // PC LH space (+Y up, +Z forward; GPU negates Z): screen-right in PC space is Y.cross(fwd).
+        let right_pc = glam::Vec3::Y
+            .cross(raw_fwd_pc)
+            .try_normalize()
+            .unwrap_or(glam::Vec3::X);
+        let right_shift_m = (offset.length() * 0.20).clamp(0.75, 1.55);
+        let framed_target_pc = car_target_pc + right_pc * right_shift_m;
+        let fwd_pc = (framed_target_pc - eye_pc_vec)
+            .try_normalize()
+            .unwrap_or(raw_fwd_pc);
+
+        SceneCameraPose {
+            frame_name: if ref_cam_pc.is_some() {
+                "carcyclopedia_turntable".into()
+            } else {
+                "carcyclopedia_turntable_fallback".into()
+            },
+            eye_pc: eye_pc_vec.to_array(),
+            forward_pc: fwd_pc.to_array(),
+            up_pc: [0.0, 1.0, 0.0],
+            vertical_fov_radians: 46.0_f32.to_radians(),
+            near: 0.1,
+            far: 400.0,
+        }
+    }
+}
+
 /// Returns `true` for menu and cutscene scenes (`00menu`, `intro`,
 /// `intermezzo*`, `fmv*`, case-insensitive) that should use their authored
 /// scene camera and suppress the in-game combat HUD.
@@ -156,7 +529,7 @@ fn is_named_scene_camera(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "camera" | "kamera" | "cam01" | "menu_cam" | "intro_pos"
+        "camera" | "kamera" | "cam01" | "menu_cam" | "intro_pos" | "autosalon" | "autosalon2"
     )
 }
 
@@ -522,6 +895,8 @@ pub enum ScriptedAction {
     ParnikMission,
     MolotovShowcase,
     GalleryFinale,
+    CombatMechanicsShowcase,
+    CarcyclopediaShowcase,
 }
 
 impl ScriptedAction {
@@ -554,8 +929,16 @@ impl ScriptedAction {
             "gallery-finale" | "gallery_finale" | "gallery" | "mise20-galery" => {
                 Ok(Self::GalleryFinale)
             }
+            "combat-mechanics-showcase"
+            | "combat_mechanics_showcase"
+            | "combat-mechanics"
+            | "combat_mechanics" => Ok(Self::CombatMechanicsShowcase),
+            "carcyclopedia-showcase"
+            | "carcyclopedia_showcase"
+            | "carcyclopedia"
+            | "autosalon" => Ok(Self::CarcyclopediaShowcase),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party, parnik-mission, molotov-showcase or gallery-finale"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party, parnik-mission, molotov-showcase, gallery-finale, combat-mechanics-showcase or carcyclopedia-showcase"
             )),
         }
     }
@@ -863,6 +1246,33 @@ impl ScriptedAction {
                     ..GameplayInputState::default()
                 }
             }
+            Self::CombatMechanicsShowcase => match tick_index {
+                // Ticks 1..=30: crouch walk forward.
+                1..=30 => GameplayInputState {
+                    forward: 1.0,
+                    crouch: true,
+                    ..GameplayInputState::default()
+                },
+                // Tick 35: jump.
+                35 => GameplayInputState {
+                    jump_pressed: true,
+                    ..GameplayInputState::default()
+                },
+                // Ticks 50..=120: select Colt 1911 (Digit1), aim & fire at hostile targets.
+                50..=120 => GameplayInputState {
+                    select_weapon_slot: (tick_index == 50).then_some(1),
+                    fire_weapon: tick_index >= 54 && (tick_index - 54).is_multiple_of(8),
+                    ..GameplayInputState::default()
+                },
+                // Ticks 121..=160: approach and trigger interact (`E`) to collect pickups/interact.
+                121..=160 => GameplayInputState {
+                    forward: 1.0,
+                    enter_exit_car_pressed: (tick_index - 121).is_multiple_of(10),
+                    ..GameplayInputState::default()
+                },
+                _ => GameplayInputState::default(),
+            },
+            Self::CarcyclopediaShowcase => GameplayInputState::default(),
         }
     }
 }
@@ -976,6 +1386,8 @@ pub struct ScriptedCaptureReport {
     pub shots_fired: u32,
     pub hits_landed: u32,
     pub enemies_defeated: u32,
+    pub hostile_visuals: usize,
+    pub dropped_weapons: usize,
     pub cash_usd: i32,
     pub fares_completed: u32,
     pub fines_paid: u32,
@@ -995,11 +1407,16 @@ pub struct InteractiveGameplayConfig {
     pub viewport: [u32; 2],
     pub screenshot_dir: PathBuf,
     pub linear_filtering: bool,
+    pub active_profile_number: u32,
+    pub active_profile_name: String,
 }
 
 impl InteractiveGameplayConfig {
     #[allow(dead_code)]
     pub fn new(root: PathBuf, mission: impl Into<String>) -> Self {
+        let (active_profile_number, active_profile_name) =
+            load_active_profile(&save_profile::default_save_dir())
+                .unwrap_or_else(|| (0, "Tommy".to_string()));
         Self {
             root,
             mission: mission.into(),
@@ -1008,6 +1425,8 @@ impl InteractiveGameplayConfig {
             viewport: DEFAULT_WINDOW_VIEWPORT,
             screenshot_dir: PathBuf::from("."),
             linear_filtering: false,
+            active_profile_number,
+            active_profile_name,
         }
     }
 
@@ -1023,13 +1442,14 @@ impl InteractiveGameplayConfig {
     }
 }
 
-/// Tracks held movement/orbit keys, mouse-look camera deltas, and single-tick
-/// edge-triggered actions (`E` enter/exit car, `C` cycle camera, `L` headlights,
+/// Tracks held movement/orbit/crouch keys, mouse-look camera deltas, and single-tick
+/// edge-triggered actions (`Space` jump, `E` enter/exit car, `C` cycle camera, `L` headlights,
 /// `F4` mouse-look lock, `F5` speed limiter, `1`..`6`/`Q`/`F`/LMB/`R`/`G`
 /// weapons, throwables, medkit & retry, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
+    pending_jump: bool,
     pending_enter_exit_car: bool,
     pending_camera_cycle: bool,
     pending_toggle_headlights: bool,
@@ -1054,7 +1474,7 @@ impl InteractiveInputTracker {
             return;
         }
         let yaw_delta = (dx as f32) * MOUSE_LOOK_RAD_PER_PX;
-        let pitch_delta = (-dy as f32) * MOUSE_LOOK_RAD_PER_PX;
+        let pitch_delta = (dy as f32) * MOUSE_LOOK_RAD_PER_PX;
         if yaw_delta.is_finite() {
             self.pending_mouse_yaw_delta = (self.pending_mouse_yaw_delta + yaw_delta)
                 .clamp(-MAX_MOUSE_LOOK_DELTA_RAD, MAX_MOUSE_LOOK_DELTA_RAD);
@@ -1084,6 +1504,7 @@ impl InteractiveInputTracker {
         self.held.insert(code);
         if !repeat {
             match code {
+                KeyCode::Space => self.pending_jump = true,
                 KeyCode::KeyE => self.pending_enter_exit_car = true,
                 KeyCode::KeyC => self.pending_camera_cycle = true,
                 KeyCode::KeyL => self.pending_toggle_headlights = true,
@@ -1158,6 +1579,7 @@ impl InteractiveInputTracker {
     /// latched across window switches.
     pub fn on_focus_lost(&mut self) {
         self.held.clear();
+        self.pending_jump = false;
         self.pending_enter_exit_car = false;
         self.pending_camera_cycle = false;
         self.pending_toggle_headlights = false;
@@ -1184,9 +1606,12 @@ impl InteractiveInputTracker {
         let backward = f32::from(u8::from(self.held.contains(&KeyCode::KeyS)));
         let left = f32::from(u8::from(self.held.contains(&KeyCode::KeyA)));
         let right = f32::from(u8::from(self.held.contains(&KeyCode::KeyD)));
-        let sprint_or_handbrake = self.held.contains(&KeyCode::ShiftLeft)
-            || self.held.contains(&KeyCode::ShiftRight)
-            || self.held.contains(&KeyCode::Space);
+        let sprint_or_handbrake =
+            self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
+        let handbrake = self.held.contains(&KeyCode::Space);
+        let crouch =
+            self.held.contains(&KeyCode::ControlLeft) || self.held.contains(&KeyCode::ControlRight);
+        let jump_pressed = std::mem::take(&mut self.pending_jump);
         let yaw_dir = f32::from(u8::from(self.held.contains(&KeyCode::ArrowRight)))
             - f32::from(u8::from(self.held.contains(&KeyCode::ArrowLeft)));
         let pitch_dir = f32::from(u8::from(self.held.contains(&KeyCode::ArrowUp)))
@@ -1220,6 +1645,9 @@ impl InteractiveInputTracker {
             left,
             right,
             sprint_or_handbrake,
+            handbrake,
+            crouch,
+            jump_pressed,
             horn_pressed: self.horn_pressed(),
             enter_exit_car_pressed,
             camera_cycle_pressed,
@@ -1324,6 +1752,7 @@ struct TickSummary {
     headlights_lit: usize,
     railways_moved: usize,
     bridges_updated: usize,
+    shots_fired: u32,
 }
 
 impl TickSummary {
@@ -1345,6 +1774,16 @@ impl TickSummary {
             headlights_lit: report.city_tick.headlights_lit,
             railways_moved: report.city_tick.railways_moved,
             bridges_updated: report.city_tick.bridges_updated,
+            shots_fired: report.shots_fired,
+        }
+    }
+
+    fn to_world_fx_summary(&self) -> session_world_fx::GameplayTickSummary {
+        session_world_fx::GameplayTickSummary {
+            player_pos: self.player_pos,
+            player_yaw: self.player_yaw,
+            camera_pos: self.camera_pos,
+            camera_target: self.camera_target,
         }
     }
 }
@@ -1362,86 +1801,184 @@ fn stereo_frames_for_ms(sample_rate: u32, dt_ms: u32, remainder: &mut u64) -> us
     (total / 1000) as usize
 }
 
-/// Select ordered `.wav` candidates from `sounds/` (`a0.dta` + loose files)
-/// matching `GameplayAudioBridge`'s slot classification keywords so attached
-/// sounds are also auto-discovered by `session.tick_gameplay`.
-fn select_gameplay_sound_paths(asset_paths: &[String]) -> [(GameplayAudioSlot, Vec<String>); 5] {
-    let mut engine = Vec::new();
-    let mut skid = Vec::new();
-    let mut horn = Vec::new();
-    let mut gear_shift = Vec::new();
-    let mut footstep = Vec::new();
-
-    for path in asset_paths {
-        let lower = path.to_ascii_lowercase();
-        if !lower.ends_with(".wav") {
-            continue;
-        }
-        let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-        if base.contains("klakson") || base.contains("horn") {
-            horn.push(path.clone());
-        } else if base.contains("skid") || base.contains("smyk") || base.contains("brzd") {
-            skid.push(path.clone());
-        } else if base.contains("gear") || base.contains("razen") || base.contains("shift") {
-            gear_shift.push(path.clone());
-        } else if base.contains("foot")
-            || base.contains("step")
-            || base.contains("krok")
-            || base.contains("walk")
-        {
-            footstep.push(path.clone());
-        } else if base.contains("motor")
-            || base.contains("engine")
-            || base.contains("mot_")
-            || base.contains("idle")
-        {
-            engine.push(path.clone());
-        }
-    }
-
-    [
-        (GameplayAudioSlot::Engine, engine),
-        (GameplayAudioSlot::Skid, skid),
-        (GameplayAudioSlot::Horn, horn),
-        (GameplayAudioSlot::GearShift, gear_shift),
-        (GameplayAudioSlot::Footstep, footstep),
-    ]
-}
-
-/// Discover and attach real `.wav` sound assets from `installation` (`a0.dta` /
-/// `Sounds/`) into `bridge` on `session.audio()`. Never fails window startup if
-/// sound assets are absent or use an unsupported codec; returns the number of
-/// slots attached.
+/// Discover and attach authentic seamless `A0.dta` vehicle, weapon, and footstep
+/// `.wav` sound assets from `installation` via
+/// [`select_authentic_gameplay_sound_paths`]. Never fails window startup if sound
+/// assets are absent or use an unsupported codec; returns the number of slots
+/// attached.
 fn attach_installation_gameplay_sounds(
     session: &MissionLoadSession,
     installation: &lhr_assets::Installation,
     bridge: &mut GameplayAudioBridge,
 ) -> usize {
-    let Ok(sound_paths) = installation.asset_paths("sounds") else {
-        return 0;
-    };
-    let candidates = select_gameplay_sound_paths(&sound_paths);
+    let selected = select_authentic_gameplay_sound_paths(installation);
     let mut attached = 0usize;
-    for (slot, paths) in candidates {
+    for (slot, maybe_path) in selected.iter_slots() {
         if bridge.has_slot(slot) {
             continue;
         }
-        for path in paths {
-            match bridge.attach_owned_sound_from_installation(
-                slot,
-                session.audio(),
-                installation,
-                &path,
-            ) {
-                Ok(true) => {
-                    attached += 1;
-                    break;
-                }
-                Ok(false) | Err(_) => continue,
-            }
+        let Some(path) = maybe_path else {
+            continue;
+        };
+        if matches!(
+            bridge.attach_owned_sound_from_installation(slot, session.audio(), installation, path),
+            Ok(true)
+        ) {
+            attached += 1;
         }
     }
     attached
+}
+
+fn encrypt_gstream_payload(magic: u32, payload: &[u8]) -> Vec<u8> {
+    let mut stream = GStream::new();
+    stream.set_params(magic, true, false);
+    let _ = stream.open_write();
+    let head = [magic, 0u32, 1u32, 0u32, 0u32, 0u32];
+    let mut encrypted = payload.to_vec();
+    stream.crypt_in_place(&mut encrypted);
+    let mut out = Vec::with_capacity(24 + encrypted.len());
+    for word in head {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&encrypted);
+    out
+}
+
+const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
+
+/// Persist the active profile `(number, name)` into `save_dir/active_profile.txt`.
+pub fn save_active_profile(
+    save_dir: &Path,
+    profile_number: u32,
+    profile_name: &str,
+) -> Result<PathBuf, String> {
+    let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES as u32;
+    if profile_number >= max_profiles {
+        return Err(format!(
+            "Profile number {profile_number} exceeds MAX_PROFILES ({max_profiles})"
+        ));
+    }
+    let trimmed = profile_name.trim();
+    if trimmed.is_empty() {
+        return Err("Active profile name must not be empty".into());
+    }
+    std::fs::create_dir_all(save_dir).map_err(|err| {
+        format!(
+            "Failed to create save directory '{}': {err}",
+            save_dir.display()
+        )
+    })?;
+    let sanitized: String = trimmed.chars().filter(|c| !c.is_control()).collect();
+    let path = save_dir.join(ACTIVE_PROFILE_FILE);
+    std::fs::write(&path, format!("{profile_number}\n{sanitized}\n")).map_err(|err| {
+        format!(
+            "Failed to persist active profile '{}': {err}",
+            path.display()
+        )
+    })?;
+    Ok(path)
+}
+
+/// Load the previously persisted active profile `(number, name)` from `save_dir/active_profile.txt`.
+pub fn load_active_profile(save_dir: &Path) -> Option<(u32, String)> {
+    let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES as u32;
+    let raw = std::fs::read_to_string(save_dir.join(ACTIVE_PROFILE_FILE)).ok()?;
+    let mut lines = raw.lines();
+    let number: u32 = lines.next()?.trim().parse().ok()?;
+    if number >= max_profiles {
+        return None;
+    }
+    let name = lines.next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((number, name.to_string()))
+}
+
+/// Mirror a valid native encrypted `savegame/mafiaNNN.sav` (`ProfileFileHead`)
+/// and `savegame/mafiaNNN.SSS` (`SaveGameFileHead` + `SaveGameInfo`) header via
+/// [`lhr_engine::load_save_ui::GStream`] alongside the text `.lhrsave` slot.
+fn mirror_native_encrypted_save_headers(
+    save_dir: &Path,
+    profile: &GameSaveProfile,
+    profile_number: u32,
+    profile_name: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let max_profiles = lhr_engine::load_save_ui::MAX_PROFILES as u32;
+    let clamped_profile_number = profile_number.min(max_profiles.saturating_sub(1));
+    let native_dir = save_dir.join("savegame");
+    std::fs::create_dir_all(&native_dir).map_err(|err| {
+        format!(
+            "Failed to create native savegame directory '{}': {err}",
+            native_dir.display()
+        )
+    })?;
+
+    let mut prof_head = ProfileFileHead {
+        magic: PROFILE_MAGIC,
+        version: PROFILE_VERSION,
+        number: clamped_profile_number,
+        unknown_c: 0,
+        name: [0u8; 0x34],
+        freeride_enabled: FREERIDE_EXTREME,
+        freeride_cars: 0xffff_ffff,
+        unknown_4c: 0,
+        race_cars: 0xffff_ffff,
+    };
+    let trimmed_name = profile_name.trim();
+    let effective_name = if trimmed_name.is_empty() {
+        "Tommy"
+    } else {
+        trimmed_name
+    };
+    let name_bytes = effective_name.as_bytes();
+    let copy_len = name_bytes.len().min(PROFILE_NAME_LENGTH);
+    prof_head.name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    let prof_bytes = encrypt_gstream_payload(PROFILE_MAGIC, &prof_head.to_bytes());
+    let prof_path = native_dir.join(format!("mafia{clamped_profile_number:03}.sav"));
+    std::fs::write(&prof_path, &prof_bytes).map_err(|err| {
+        format!(
+            "Failed to mirror native profile header '{}': {err}",
+            prof_path.display()
+        )
+    })?;
+
+    let save_slot_idx = u32::from(profile.slot.saturating_sub(1));
+    let save_head = SaveGameFileHead {
+        magic: SAVEGAME_MAGIC,
+        version: SAVEGAME_VERSION,
+        number: save_slot_idx,
+        unknown_c: [0u8; 8],
+        mission_name_id: 5000 + u32::from(profile.slot),
+    };
+    let save_info = SaveGameInfo {
+        number: u32::from(profile.slot),
+        unknown_4: 0,
+        time: 0,
+        date: 0,
+        health: profile.player_health.clamp(0, 100) as u32,
+        play_time: 0,
+        unknown_18: 0,
+        steal_cars: 0,
+    };
+    let mut save_payload = Vec::with_capacity(
+        lhr_engine::load_save_ui::SAVEGAME_HEAD_BYTES
+            + lhr_engine::load_save_ui::SAVEGAME_INFO_BYTES,
+    );
+    save_payload.extend_from_slice(&save_head.to_bytes());
+    save_payload.extend_from_slice(&save_info.to_bytes());
+    let save_bytes = encrypt_gstream_payload(SAVEGAME_MAGIC, &save_payload);
+    let save_path = native_dir.join(format!(
+        "mafia{clamped_profile_number:03}.{save_slot_idx:03}"
+    ));
+    std::fs::write(&save_path, &save_bytes).map_err(|err| {
+        format!(
+            "Failed to mirror native savegame header '{}': {err}",
+            save_path.display()
+        )
+    })?;
+    Ok((prof_path, save_path))
 }
 
 /// Headless `C_mission::Open` render/loading device used during mission boot.
@@ -1689,7 +2226,10 @@ fn boot_mission_session_inner(
         .player_select()
         .and_then(|select| select.player)
         .is_some();
-    let scene_camera = if is_menu_or_cutscene_mission(mission) || !has_player_actor {
+    let scene_camera = if is_menu_or_cutscene_mission(mission)
+        || is_carcyclopedia_mission(mission)
+        || !has_player_actor
+    {
         let pose = extract_scene_camera_pose(session);
         if let Some(ref cam) = pose {
             println!(
@@ -1703,7 +2243,6 @@ fn boot_mission_session_inner(
     };
     let initial_player_yaw = session.gameplay_tick_state().player_yaw;
     session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
-    session.enable_freeride_economy(mission, initial_player_pos, initial_player_yaw);
 
     Ok(BootInfo {
         initial_streamed_blocks: initial_stream.blocks_activated,
@@ -1964,6 +2503,7 @@ fn build_live_hud_telemetry(
     session: &MissionLoadSession,
     text_db: Option<&lhr_assets::TextDb>,
     summary: &TickSummary,
+    viewport: [u32; 2],
     mission_label: &str,
     fallback_camera_label: &'static str,
 ) -> LiveHudTelemetry {
@@ -2004,15 +2544,17 @@ fn build_live_hud_telemetry(
         + (summary.camera_target[1] - summary.camera_pos[1]).powi(2)
         + (summary.camera_target[2] - summary.camera_pos[2]).powi(2);
     if cam_delta_sq.is_finite() && cam_delta_sq > 1e-4 {
+        let aspect = viewport[0] as f32 / viewport[1].max(1) as f32;
         project_world_fx_with_camera(
             tick_state,
             summary.camera_pos,
             summary.camera_target,
-            16.0 / 9.0,
+            aspect,
             &mut hud,
         );
     }
     apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
+    hud.suppress_2d_world_fx = true;
     hud
 }
 
@@ -2049,9 +2591,10 @@ fn build_save_profile_from_session(
     }
 }
 
-/// Restore saved combat and economy progress from `profile` onto a live
+/// Restore saved pose, combat, and economy progress from `profile` onto a live
 /// [`MissionLoadSession`] and display the Czech load confirmation toast.
 pub fn apply_saved_profile_to_session(session: &mut MissionLoadSession, profile: &GameSaveProfile) {
+    session.apply_saved_player_pose(profile.player_pos, profile.player_yaw);
     let state = session.gameplay_tick_state_mut();
     let max_hp = state.combat.player_max_health.max(1);
     state.combat.player_health = profile.player_health.clamp(0, max_hp);
@@ -2080,13 +2623,28 @@ fn capture_frame_with_hud(
     use_scene_camera: bool,
     boot_scene_camera: Option<&SceneCameraPose>,
     cutscene: &CutsceneTimelineState,
+    carcyclopedia: Option<&CarcyclopediaHostState>,
     path: &Path,
 ) -> Result<(), String> {
     ensure_parent_dir(path)?;
     let mut snapshot = session
         .snapshot_loaded_scene(viewport, sequence)
         .map_err(|error| format!("Snapshot loaded scene failed: {error}"))?;
-    if use_scene_camera {
+    if let Some(cc) = carcyclopedia {
+        let (turntable_anchor_pc, showroom_camera_pc) = session.carcyclopedia_showroom_anchors();
+        let orbit_pose = cc.compute_orbit_camera_pose(
+            turntable_anchor_pc,
+            showroom_camera_pc,
+            boot_scene_camera,
+        );
+        apply_scene_camera_to_frame(&orbit_pose, viewport, &mut snapshot.frame);
+        summary.camera_pos = orbit_pose.eye_pc;
+        summary.camera_target = [
+            orbit_pose.eye_pc[0] + orbit_pose.forward_pc[0] * 10.0,
+            orbit_pose.eye_pc[1] + orbit_pose.forward_pc[1] * 10.0,
+            orbit_pose.eye_pc[2] + orbit_pose.forward_pc[2] * 10.0,
+        ];
+    } else if use_scene_camera {
         resolve_scene_camera_for_snapshot(
             boot_scene_camera,
             Some(cutscene),
@@ -2095,7 +2653,12 @@ fn capture_frame_with_hud(
             summary,
         );
     }
-    let preview_seconds = session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
+    let elapsed_ms = session.gameplay_tick_state().elapsed_ms;
+    let preview_seconds = if elapsed_ms > 0 {
+        elapsed_ms as f32 * 0.001
+    } else {
+        summary.tick_count as f32 * (FIXED_TICK_MS as f32 * 0.001)
+    };
     apply_session_visual_environment(
         renderer,
         session,
@@ -2104,6 +2667,14 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("Visual environment setup failed: {error}"))?;
+    let world_fx_summary = summary.to_world_fx_summary();
+    session_world_fx::apply_session_world_fx_and_lights(
+        renderer,
+        session,
+        &world_fx_summary,
+        preview_seconds,
+    )
+    .map_err(|error| format!("World FX and dynamic lights setup failed: {error}"))?;
     gpu_sync.sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
     renderer
         .capture_scene_frame(viewport[0], viewport[1], &snapshot.frame, path)
@@ -2114,13 +2685,26 @@ fn capture_frame_with_hud(
             )
         })?;
     renderer.device.poll(wgpu::Maintain::Wait);
-    if cutscene.active {
+    if let Some(cc) = carcyclopedia {
+        let telemetry = LiveHudTelemetry {
+            carcyclopedia: Some(cc.to_hud_card()),
+            ..LiveHudTelemetry::default()
+        };
+        composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
+            .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
+    } else if cutscene.active {
         let telemetry = build_cutscene_hud_telemetry(cutscene, None);
         composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
             .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
     } else if !is_menu_or_cutscene_mission(mission_label) {
-        let telemetry =
-            build_live_hud_telemetry(session, text_db, summary, mission_label, camera_mode_label);
+        let telemetry = build_live_hud_telemetry(
+            session,
+            text_db,
+            summary,
+            viewport,
+            mission_label,
+            camera_mode_label,
+        );
         composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
             .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
     }
@@ -2168,10 +2752,12 @@ pub fn run_scripted_gameplay_capture(
                 report.final_bridges_updated,
             );
             println!(
-                "Gameplay combat/economy summary: shots_fired={} hits_landed={} enemies_defeated={} cash_usd=${} fares_completed={} fines_paid={} game_over={}",
+                "Gameplay combat/economy summary: shots_fired={} hits_landed={} enemies_defeated={} hostile_visuals={} dropped_weapons={} cash_usd=${} fares_completed={} fines_paid={} game_over={}",
                 report.shots_fired,
                 report.hits_landed,
                 report.enemies_defeated,
+                report.hostile_visuals,
+                report.dropped_weapons,
                 report.cash_usd,
                 report.fares_completed,
                 report.fines_paid,
@@ -2231,6 +2817,23 @@ fn execute_scripted_capture(
     let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
     let _has_player_actor = boot_info.has_player_actor;
     let mut cutscene = CutsceneTimelineState::for_scene(&config.mission);
+    let mut carcyclopedia = (is_carcyclopedia_mission(&config.mission)
+        || config.script == ScriptedAction::CarcyclopediaShowcase)
+        .then(|| {
+            CarcyclopediaHostState::load_for_installation(
+                installation_opt.as_ref(),
+                text_db.as_ref(),
+            )
+        });
+    if let Some(cc) = carcyclopedia.as_ref() {
+        if let Some(card) = cc.selected_card() {
+            session.sync_carcyclopedia_car_model(&card.model_id, 0, cc.turntable_yaw);
+        }
+    }
+    let mut scripted_audio_bridge = GameplayAudioBridge::default();
+    let mut scripted_native_voices: Vec<(f32, String)> = Vec::new();
+    let mut scripted_audio_scratch: Vec<f32> = Vec::new();
+    let mut scripted_audio_remainder: u64 = 0;
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
     let mut player_anim_ticked_frames: u64 = 0;
@@ -2245,7 +2848,21 @@ fn execute_scripted_capture(
     for tick_idx in 0..config.ticks {
         let completed_tick = tick_idx + 1;
         cutscene.tick(FIXED_TICK_MS);
-        if use_scene_camera {
+        if let Some(cc) = carcyclopedia.as_mut() {
+            cc.tick(FIXED_TICK_MS);
+            if config.script == ScriptedAction::CarcyclopediaShowcase {
+                if completed_tick.is_multiple_of(25) {
+                    cc.next_car();
+                }
+                if completed_tick == 40 {
+                    cc.adjust_zoom(-0.18);
+                }
+            }
+            if let Some(card) = cc.selected_card() {
+                session.sync_carcyclopedia_car_model(&card.model_id, 0, cc.turntable_yaw);
+            }
+            summary.tick_count = u64::from(completed_tick);
+        } else if use_scene_camera {
             if cutscene.active {
                 if let Ok(animated) = session.tick_cutscene_animations(FIXED_TICK_MS) {
                     summary.mission_humans_animated = animated;
@@ -2267,6 +2884,33 @@ fn execute_scripted_capture(
                     format!("tick_gameplay failed at tick {completed_tick}: {error}")
                 })?;
             let _dt_ms = report.dt_ms;
+            if config.audio_out_path.is_some() {
+                if !scripted_audio_bridge.has_voice() {
+                    if let Some(ref installation) = installation_opt {
+                        while !scripted_audio_bridge.has_voice() {
+                            let Some(speech_id) = session.pop_staged_speech_id() else {
+                                break;
+                            };
+                            let voice_path = format!("sounds/{speech_id:08}.wav");
+                            if scripted_audio_bridge.play_voice_track(installation, &voice_path) {
+                                let tick_time_s =
+                                    (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
+                                scripted_native_voices.push((tick_time_s, voice_path));
+                            }
+                        }
+                    }
+                }
+                let frames = stereo_frames_for_ms(
+                    mafia_music::MUSIC_SAMPLE_RATE,
+                    FIXED_TICK_MS,
+                    &mut scripted_audio_remainder,
+                );
+                if frames > 0 && scripted_audio_bridge.has_voice() {
+                    scripted_audio_scratch.resize(frames * 2, 0.0);
+                    scripted_audio_scratch.fill(0.0);
+                    scripted_audio_bridge.mix_music_into(&mut scripted_audio_scratch);
+                }
+            }
             total_streamed_blocks += report.streamed_blocks_activated;
             total_streamed_models += report.streamed_models_spawned;
             if report.player_anim_ticked {
@@ -2298,6 +2942,7 @@ fn execute_scripted_capture(
                     use_scene_camera,
                     boot_info.scene_camera.as_ref(),
                     &cutscene,
+                    carcyclopedia.as_ref(),
                     extra_path,
                 )?;
                 captured_paths.push(extra_path.clone());
@@ -2319,6 +2964,7 @@ fn execute_scripted_capture(
         use_scene_camera,
         boot_info.scene_camera.as_ref(),
         &cutscene,
+        carcyclopedia.as_ref(),
         &config.output_path,
     )?;
     captured_paths.push(config.output_path.clone());
@@ -2337,16 +2983,39 @@ fn execute_scripted_capture(
             match mafia_music::load_mission_music_pcm(installation, track, duration_s) {
                 Ok(mut pcm) => {
                     let mut mixed_voices = 0usize;
-                    if config.mission.eq_ignore_ascii_case("mise01") {
-                        let voice_schedule = [
-                            (mafia_music::MISE01_VOICE_TRACKS[0], 0.4_f32),
-                            (mafia_music::MISE01_VOICE_TRACKS[1], 4.5_f32),
-                            (
-                                mafia_music::MISE01_VOICE_TRACKS[2],
-                                (duration_s - 4.2).max(9.0),
-                            ),
-                        ];
-                        for (voice_path, start_s) in voice_schedule {
+                    if !scripted_native_voices.is_empty() {
+                        for (start_s, voice_path) in &scripted_native_voices {
+                            if *start_s < duration_s {
+                                if let Ok(voice) = mafia_music::load_wav_as_stereo_f32(
+                                    installation,
+                                    voice_path,
+                                    8.0,
+                                ) {
+                                    let start_frame =
+                                        (*start_s * mafia_music::MUSIC_SAMPLE_RATE as f32).round()
+                                            as usize;
+                                    mafia_music::overlay_stereo_pcm(
+                                        &mut pcm,
+                                        &voice,
+                                        start_frame,
+                                        1.0,
+                                        0.38,
+                                    );
+                                    mixed_voices += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        let chapter_voices = mafia_music::chapter_voice_tracks_for_mission(
+                            &config.mission,
+                            installation,
+                        );
+                        let voice_start_times = [0.4_f32, 4.5_f32, (duration_s - 4.2).max(9.0)];
+                        for (voice_path, start_s) in chapter_voices
+                            .iter()
+                            .take(voice_start_times.len())
+                            .zip(voice_start_times)
+                        {
                             if start_s < duration_s {
                                 if let Ok(voice) = mafia_music::load_wav_as_stereo_f32(
                                     installation,
@@ -2504,6 +3173,8 @@ fn execute_scripted_capture(
         shots_fired: tick_state.combat.shots_fired,
         hits_landed: tick_state.combat.hits_landed,
         enemies_defeated: tick_state.combat.enemies_defeated,
+        hostile_visuals: tick_state.active_hostile_visual_count(),
+        dropped_weapons: tick_state.dropped_weapon_count(),
         cash_usd: tick_state.freeride_economy.cash_usd,
         fares_completed: tick_state.freeride_economy.fares_completed,
         fines_paid: tick_state.freeride_economy.fines_paid,
@@ -2821,6 +3492,8 @@ struct LiveSessionBootBundle {
     host_audio_bridge: GameplayAudioBridge,
     attached_sounds: usize,
     initial_mise01_phase: Option<Mise01Phase>,
+    chapter_voice_tracks: Vec<String>,
+    carcyclopedia: Option<CarcyclopediaHostState>,
 }
 
 /// Reusable live DX12 gameplay session controller over [`MissionLoadSession`].
@@ -2839,6 +3512,9 @@ pub struct LiveGameplaySessionController {
     hud_assets: Option<MafiaHudAssets>,
     host_audio_bridge: GameplayAudioBridge,
     last_mise01_phase: Option<Mise01Phase>,
+    chapter_voice_tracks: Vec<String>,
+    next_chapter_voice_index: usize,
+    chapter_voice_elapsed_ms: u32,
     audio_output: Option<DeviceAudioOutput>,
     audio_pcm_buf: Vec<f32>,
     audio_frame_remainder: u64,
@@ -2860,6 +3536,7 @@ pub struct LiveGameplaySessionController {
     use_scene_camera: bool,
     boot_scene_camera: Option<SceneCameraPose>,
     cutscene: CutsceneTimelineState,
+    carcyclopedia: Option<CarcyclopediaHostState>,
 }
 
 impl LiveGameplaySessionController {
@@ -2890,6 +3567,8 @@ impl LiveGameplaySessionController {
         let mut hud_assets = None;
         let mut host_audio_bridge = GameplayAudioBridge::default();
         let mut attached_sounds = 0usize;
+        let mut chapter_voice_tracks = Vec::new();
+        let mut carcyclopedia = None;
         let initial_mise01_phase = {
             let mise01 = &session.gameplay_tick_state().mise01;
             mise01.active.then_some(mise01.phase)
@@ -2897,6 +3576,12 @@ impl LiveGameplaySessionController {
         if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
             text_db = load_localized_text_db(&installation);
             hud_assets = Some(MafiaHudAssets::load(&installation));
+            if is_carcyclopedia_mission(&config.mission) {
+                carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(
+                    Some(&installation),
+                    text_db.as_ref(),
+                ));
+            }
             attached_sounds = attach_installation_gameplay_sounds(
                 &session,
                 &installation,
@@ -2916,14 +3601,18 @@ impl LiveGameplaySessionController {
                     config.mission
                 );
             }
-            if initial_mise01_phase == Some(Mise01Phase::BoardTaxi) {
-                if let Err(error) = host_audio_bridge.play_voice_from_installation(
-                    &installation,
-                    mafia_music::MISE01_VOICE_TRACKS[0],
-                    0.95,
-                ) {
-                    eprintln!("Note: MISE01 intro voice-over skipped: {error}");
-                }
+            chapter_voice_tracks =
+                mafia_music::chapter_voice_tracks_for_mission(&config.mission, &installation);
+            if let Some(first_voice) = chapter_voice_tracks.first() {
+                let _ = host_audio_bridge.play_voice_track(&installation, first_voice);
+            }
+        } else if is_carcyclopedia_mission(&config.mission) {
+            carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(None, None));
+        }
+
+        if let Some(cc) = carcyclopedia.as_ref() {
+            if let Some(card) = cc.selected_card() {
+                session.sync_carcyclopedia_car_model(&card.model_id, 0, cc.turntable_yaw);
             }
         }
 
@@ -2949,6 +3638,8 @@ impl LiveGameplaySessionController {
             host_audio_bridge,
             attached_sounds,
             initial_mise01_phase,
+            chapter_voice_tracks,
+            carcyclopedia,
         })
     }
 
@@ -2989,6 +3680,7 @@ impl LiveGameplaySessionController {
         let _has_player_actor = bundle.boot_info.has_player_actor;
         let boot_scene_camera = bundle.boot_info.scene_camera;
         let cutscene = CutsceneTimelineState::for_scene(&config.mission);
+        let next_chapter_voice_index = usize::from(!bundle.chapter_voice_tracks.is_empty());
         let summary = TickSummary {
             player_pos: bundle.boot_info.initial_player_pos,
             player_yaw: bundle.session.gameplay_tick_state().player_yaw,
@@ -2996,12 +3688,13 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter next chapter, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} chapter_voices={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter next chapter, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
             audio_device_label,
             bundle.attached_sounds,
+            bundle.chapter_voice_tracks.len(),
         );
         let now = Instant::now();
         Self {
@@ -3015,6 +3708,9 @@ impl LiveGameplaySessionController {
             hud_assets: bundle.hud_assets,
             host_audio_bridge: bundle.host_audio_bridge,
             last_mise01_phase: bundle.initial_mise01_phase,
+            chapter_voice_tracks: bundle.chapter_voice_tracks,
+            next_chapter_voice_index,
+            chapter_voice_elapsed_ms: 0,
             audio_output,
             audio_pcm_buf: Vec::new(),
             audio_frame_remainder: 0,
@@ -3036,6 +3732,7 @@ impl LiveGameplaySessionController {
             use_scene_camera,
             boot_scene_camera,
             cutscene,
+            carcyclopedia: bundle.carcyclopedia,
         }
     }
 
@@ -3077,10 +3774,16 @@ impl LiveGameplaySessionController {
         Ok((controller, swapchain))
     }
 
-    /// Restore saved combat and economy progress from `profile` onto this
+    /// Restore saved pose, combat, and economy progress from `profile` onto this
     /// active gameplay session.
     pub fn apply_saved_profile(&mut self, profile: &GameSaveProfile) {
         apply_saved_profile_to_session(&mut self.session, profile);
+        if profile.player_pos.iter().all(|v| v.is_finite()) {
+            self.summary.player_pos = profile.player_pos;
+        }
+        if profile.player_yaw.is_finite() {
+            self.summary.player_yaw = self.session.gameplay_tick_state().player_yaw;
+        }
     }
 
     /// Boot a live gameplay session onto an existing [`LoadingSwapchain`]
@@ -3148,6 +3851,17 @@ impl LiveGameplaySessionController {
         let save_dir = save_profile::default_save_dir();
         match save_profile::save_slot(&save_dir, 1, &profile) {
             Ok(path) => {
+                if let Err(err) = mirror_native_encrypted_save_headers(
+                    &save_dir,
+                    &profile,
+                    self.config.active_profile_number,
+                    &self.config.active_profile_name,
+                ) {
+                    eprintln!(
+                        "Note: native mafia{:03}.sav/.000 header mirror skipped: {err}",
+                        self.config.active_profile_number
+                    );
+                }
                 println!("Saved game profile to {}", path.display());
                 self.session
                     .gameplay_tick_state_mut()
@@ -3212,6 +3926,37 @@ impl LiveGameplaySessionController {
             if was_options_open && !self.options_menu_open && !self.pause_menu_open {
                 self.last_redraw = Some(Instant::now());
                 self.accumulated_ms = 0;
+            }
+            return GameplayKeyOutcome::Continue;
+        }
+        if let Some(cc) = self.carcyclopedia.as_mut() {
+            if state == ElementState::Pressed && !is_synthetic {
+                let allow_repeat = matches!(
+                    code,
+                    KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::KeyA
+                        | KeyCode::KeyD
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                );
+                if !repeat || allow_repeat {
+                    if let Some(outcome) = cc.handle_key(code) {
+                        if outcome == CarcyclopediaKeyOutcome::ExitToMainMenu {
+                            self.pending_pause_action = Some(PauseMenuAction::ReturnToMainMenu);
+                        } else if let Some(card) = cc.selected_card() {
+                            self.session.sync_carcyclopedia_car_model(
+                                &card.model_id,
+                                0,
+                                cc.turntable_yaw,
+                            );
+                        }
+                        return GameplayKeyOutcome::Continue;
+                    }
+                }
+            }
+            if code == KeyCode::F12 && state == ElementState::Pressed && !repeat && !is_synthetic {
+                let _ = self.input.on_key(code, state, repeat, is_synthetic);
             }
             return GameplayKeyOutcome::Continue;
         }
@@ -3370,7 +4115,19 @@ impl LiveGameplaySessionController {
 
             for _ in 0..ticks_to_run {
                 self.cutscene.tick(FIXED_TICK_MS);
-                let tick_dt_ms = if self.use_scene_camera {
+                let tick_dt_ms = if let Some(cc) = self.carcyclopedia.as_mut() {
+                    cc.tick(FIXED_TICK_MS);
+                    if let Some(card) = cc.selected_card() {
+                        self.session.sync_carcyclopedia_car_model(
+                            &card.model_id,
+                            0,
+                            cc.turntable_yaw,
+                        );
+                    }
+                    self.summary.tick_count = self.summary.tick_count.saturating_add(1);
+                    self.has_ticked = true;
+                    FIXED_TICK_MS
+                } else if self.use_scene_camera {
                     if self.cutscene.active {
                         if let Ok(animated) = self.session.tick_cutscene_animations(FIXED_TICK_MS) {
                             self.summary.mission_humans_animated = animated;
@@ -3381,6 +4138,7 @@ impl LiveGameplaySessionController {
                     FIXED_TICK_MS
                 } else {
                     let prev_in_car = self.summary.in_car;
+                    let prev_shots_fired = self.summary.shots_fired;
                     let input = self.input.take_tick_input();
                     let report = self
                         .session
@@ -3392,7 +4150,7 @@ impl LiveGameplaySessionController {
                     if report.in_car != prev_in_car {
                         self.host_audio_bridge.trigger_car_door();
                     }
-                    if input.fire_weapon {
+                    if report.shots_fired > prev_shots_fired {
                         self.host_audio_bridge.trigger_gunshot();
                     }
                     let (siren_needed, car_rpm_norm, current_mise01_phase) = {
@@ -3417,27 +4175,64 @@ impl LiveGameplaySessionController {
                             ) {
                                 eprintln!("Note: mission music phase switch skipped: {error}");
                             }
-                            let voice_track = match current_mise01_phase {
-                                Some(Mise01Phase::BoardTaxi) => {
-                                    Some(mafia_music::MISE01_VOICE_TRACKS[0])
-                                }
-                                Some(Mise01Phase::EscapeMorello) => {
-                                    Some(mafia_music::MISE01_VOICE_TRACKS[1])
-                                }
-                                Some(Mise01Phase::MissionComplete) => {
-                                    Some(mafia_music::MISE01_VOICE_TRACKS[2])
-                                }
+                            let voice_idx = match current_mise01_phase {
+                                Some(Mise01Phase::BoardTaxi) => Some(0usize),
+                                Some(Mise01Phase::EscapeMorello) => Some(1usize),
+                                Some(Mise01Phase::MissionComplete) => Some(2usize),
                                 _ => None,
                             };
-                            if let Some(voice_path) = voice_track {
-                                if let Err(error) = self
-                                    .host_audio_bridge
-                                    .play_voice_from_installation(&installation, voice_path, 0.95)
-                                {
-                                    eprintln!(
-                                        "Note: MISE01 voice-over '{voice_path}' skipped: {error}"
-                                    );
+                            if let Some(idx) = voice_idx {
+                                if let Some(voice_path) = self.chapter_voice_tracks.get(idx) {
+                                    let _ = self
+                                        .host_audio_bridge
+                                        .play_voice_track(&installation, voice_path);
                                 }
+                            }
+                        }
+                    } else {
+                        let mut played_native_speech = false;
+                        if !self.host_audio_bridge.has_voice() {
+                            if let Some(first_speech_id) = self.session.pop_staged_speech_id() {
+                                if let Ok(installation) =
+                                    lhr_assets::Installation::open(&self.config.root)
+                                {
+                                    let mut next_id = Some(first_speech_id);
+                                    while let Some(speech_id) = next_id {
+                                        let voice_path = format!("sounds/{speech_id:08}.wav");
+                                        if self
+                                            .host_audio_bridge
+                                            .play_voice_track(&installation, &voice_path)
+                                        {
+                                            played_native_speech = true;
+                                            break;
+                                        }
+                                        next_id = self.session.pop_staged_speech_id();
+                                    }
+                                }
+                            }
+                        }
+                        if !played_native_speech
+                            && self.last_mise01_phase.is_none()
+                            && self.next_chapter_voice_index < self.chapter_voice_tracks.len()
+                        {
+                            self.chapter_voice_elapsed_ms =
+                                self.chapter_voice_elapsed_ms.saturating_add(report.dt_ms);
+                            let trigger_ms =
+                                (self.next_chapter_voice_index as u32).saturating_mul(14_000);
+                            if self.chapter_voice_elapsed_ms >= trigger_ms
+                                && !self.host_audio_bridge.has_voice()
+                            {
+                                if let Ok(installation) =
+                                    lhr_assets::Installation::open(&self.config.root)
+                                {
+                                    let voice_path = self.chapter_voice_tracks
+                                        [self.next_chapter_voice_index]
+                                        .clone();
+                                    let _ = self
+                                        .host_audio_bridge
+                                        .play_voice_track(&installation, &voice_path);
+                                }
+                                self.next_chapter_voice_index += 1;
                             }
                         }
                     }
@@ -3448,9 +4243,14 @@ impl LiveGameplaySessionController {
                         car_speed_mps: report.car_speed_kmh / 3.6,
                         car_gear: report.car_gear,
                         car_rpm_norm,
+                        engine_load: report.engine_load,
+                        clutch_engagement: report.clutch_engagement,
+                        just_shifted: report.just_shifted,
+                        skid_intensity: report.skid_intensity,
                         horn_pressed: input.horn_pressed,
-                        handbrake: input.sprint_or_handbrake,
+                        handbrake: input.sprint_or_handbrake || input.handbrake,
                         brake_input: input.backward,
+                        on_foot_speed_mps: report.on_foot_speed_mps,
                         player_pos: report.player_pos,
                         camera_pos: report.camera_pos,
                         camera_target: report.camera_target,
@@ -3513,7 +4313,22 @@ impl LiveGameplaySessionController {
             .session
             .snapshot_loaded_scene(viewport, &mut self.sequence)
             .map_err(|error| format!("Scene snapshot failed: {error}"))?;
-        if self.use_scene_camera {
+        if let Some(cc) = self.carcyclopedia.as_ref() {
+            let (turntable_anchor_pc, showroom_camera_pc) =
+                self.session.carcyclopedia_showroom_anchors();
+            let orbit_pose = cc.compute_orbit_camera_pose(
+                turntable_anchor_pc,
+                showroom_camera_pc,
+                self.boot_scene_camera.as_ref(),
+            );
+            apply_scene_camera_to_frame(&orbit_pose, viewport, &mut snapshot.frame);
+            self.summary.camera_pos = orbit_pose.eye_pc;
+            self.summary.camera_target = [
+                orbit_pose.eye_pc[0] + orbit_pose.forward_pc[0] * 10.0,
+                orbit_pose.eye_pc[1] + orbit_pose.forward_pc[1] * 10.0,
+                orbit_pose.eye_pc[2] + orbit_pose.forward_pc[2] * 10.0,
+            ];
+        } else if self.use_scene_camera {
             resolve_scene_camera_for_snapshot(
                 self.boot_scene_camera.as_ref(),
                 Some(&self.cutscene),
@@ -3522,7 +4337,12 @@ impl LiveGameplaySessionController {
                 &mut self.summary,
             );
         }
-        let preview_seconds = self.session.gameplay_tick_state().elapsed_ms as f32 * 0.001;
+        let elapsed_ms = self.session.gameplay_tick_state().elapsed_ms;
+        let preview_seconds = if elapsed_ms > 0 {
+            elapsed_ms as f32 * 0.001
+        } else {
+            self.summary.tick_count as f32 * (FIXED_TICK_MS as f32 * 0.001)
+        };
         apply_session_visual_environment(
             &mut self.renderer,
             &self.session,
@@ -3531,12 +4351,34 @@ impl LiveGameplaySessionController {
             preview_seconds,
         )
         .map_err(|error| format!("Visual environment update failed: {error}"))?;
+        let world_fx_summary = self.summary.to_world_fx_summary();
+        session_world_fx::apply_session_world_fx_and_lights(
+            &mut self.renderer,
+            &self.session,
+            &world_fx_summary,
+            preview_seconds,
+        )
+        .map_err(|error| format!("World FX and dynamic lights update failed: {error}"))?;
         self.gpu_sync.sync(
             &mut self.renderer,
             snapshot.scene.meshes,
             &snapshot.lighting,
         )?;
-        if self.cutscene.active {
+        if let Some(cc) = self.carcyclopedia.as_ref() {
+            let mut telemetry = LiveHudTelemetry {
+                carcyclopedia: Some(cc.to_hud_card()),
+                ..LiveHudTelemetry::default()
+            };
+            if self.options_menu_open {
+                telemetry.options_menu = Some(self.build_options_menu_overlay());
+            }
+            self.gpu_sync.sync_hud_overlay(
+                &mut self.renderer,
+                viewport,
+                &telemetry,
+                self.hud_assets.as_ref(),
+            )?;
+        } else if self.cutscene.active {
             let pause_menu = self
                 .pause_menu_open
                 .then(|| PauseMenuOverlay::czech_default(self.pause_selected));
@@ -3561,6 +4403,7 @@ impl LiveGameplaySessionController {
                 &self.session,
                 self.text_db.as_ref(),
                 &self.summary,
+                viewport,
                 &self.mission_label,
                 CAMERA_MODE_LABELS[0],
             );
@@ -3838,7 +4681,7 @@ impl ApplicationHandler for InteractiveGameplayApp {
                                                 self.fail(
                                                     event_loop,
                                                     format!(
-                                                        "Campaign chapter transition leaked mission owners: {:?}",
+                                                        "Mission restart leaked mission owners: {:?}",
                                                         report.owned_counts_after_disposal
                                                     ),
                                                 );
@@ -4030,6 +4873,7 @@ impl ApplicationHandler for InteractiveGameplayApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lhr_engine::session_vehicle_audio_bridge::GameplayAudioSlot;
 
     #[test]
     fn scripted_action_generates_expected_inputs() {
@@ -4840,39 +5684,12 @@ mod tests {
             "sounds/krok_beton.wav".to_string(),
             "sounds/ambient_wind.wav".to_string(),
         ];
-        let selected = select_gameplay_sound_paths(&catalog);
-        assert_eq!(
-            selected[0],
-            (
-                GameplayAudioSlot::Engine,
-                vec!["sounds/motor_taxi.wav".into()]
-            )
-        );
-        assert_eq!(
-            selected[1],
-            (
-                GameplayAudioSlot::Skid,
-                vec!["sounds/smyk_asphalt.wav".into()]
-            )
-        );
-        assert_eq!(
-            selected[2],
-            (GameplayAudioSlot::Horn, vec!["sounds/klakson01.wav".into()])
-        );
-        assert_eq!(
-            selected[3],
-            (
-                GameplayAudioSlot::GearShift,
-                vec!["sounds/razeni.wav".into()]
-            )
-        );
-        assert_eq!(
-            selected[4],
-            (
-                GameplayAudioSlot::Footstep,
-                vec!["sounds/krok_beton.wav".into()]
-            )
-        );
+        let selected = lhr_engine::session_vehicle_audio_bridge::select_authentic_gameplay_sound_paths_from_catalog(&catalog);
+        assert_eq!(selected.engine.as_deref(), Some("sounds/motor_taxi.wav"));
+        assert_eq!(selected.skid.as_deref(), Some("sounds/smyk_asphalt.wav"));
+        assert_eq!(selected.horn.as_deref(), Some("sounds/klakson01.wav"));
+        assert_eq!(selected.gear_shift.as_deref(), Some("sounds/razeni.wav"));
+        assert_eq!(selected.footstep.as_deref(), Some("sounds/krok_beton.wav"));
     }
 
     #[test]
@@ -5662,6 +6479,7 @@ mod tests {
         apply_saved_profile_to_session(&mut session, &profile);
 
         let state = session.gameplay_tick_state();
+        assert!((state.player_yaw - 0.75).abs() < 1e-5);
         assert_eq!(state.combat.player_health, 64);
         assert!((state.combat.car_health - 78.5).abs() < 1e-5);
         assert_eq!(state.freeride_economy.cash_usd, 1450);
@@ -5940,13 +6758,13 @@ mod tests {
         assert_eq!(idle_tick.look_pitch_delta, 0.0);
         assert_eq!(tracker.last_cursor_pos, Some([140.0, 180.0]));
 
-        // Holding RMB enables cursor-delta accumulation; moving up (-dy) pitches positively.
+        // Holding RMB enables cursor-delta accumulation; moving up (-dy) pitches negatively (tilts camera UP via -sin(pitch) > 0).
         tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
         assert!(tracker.right_mouse_held);
         tracker.on_cursor_moved(165.0, 160.0, true);
         let tick1 = tracker.take_tick_input();
         assert!((tick1.look_yaw_delta - 25.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
-        assert!((tick1.look_pitch_delta - 20.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!((tick1.look_pitch_delta - (-20.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
 
         // Drained deltas reset to zero on the following tick.
         let tick2 = tracker.take_tick_input();
@@ -5970,7 +6788,7 @@ mod tests {
                 .abs()
                 < 1e-6
         );
-        assert!((combined.look_pitch_delta - 5.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!((combined.look_pitch_delta - (-5.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
         assert!(!tracker.on_key(KeyCode::ArrowRight, ElementState::Released, false, false));
 
         // Releasing RMB clears right_mouse_held and last_cursor_pos so re-pressing never jumps.
@@ -6008,13 +6826,13 @@ mod tests {
         tracker.on_cursor_moved(290.0, 315.0, true);
         let tick = tracker.take_tick_input();
         assert!((tick.look_yaw_delta - (-10.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
-        assert!((tick.look_pitch_delta - (-15.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
+        assert!((tick.look_pitch_delta - (15.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
 
         // Raw mouse motion also works while F4 lock is active.
         tracker.on_raw_mouse_motion(12.0, -8.0, true);
         let raw_tick = tracker.take_tick_input();
         assert!((raw_tick.look_yaw_delta - 12.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
-        assert!((raw_tick.look_pitch_delta - 8.0 * MOUSE_LOOK_RAD_PER_PX).abs() < 1e-6);
+        assert!((raw_tick.look_pitch_delta - (-8.0 * MOUSE_LOOK_RAD_PER_PX)).abs() < 1e-6);
 
         // Pressing F4 again disables mouse-look lock.
         assert!(!tracker.on_key(KeyCode::F4, ElementState::Pressed, false, false));
@@ -6034,14 +6852,14 @@ mod tests {
         tracker.on_raw_mouse_motion(5000.0, -5000.0, true);
         let clamped_pos = tracker.take_tick_input();
         assert!((clamped_pos.look_yaw_delta - MAX_MOUSE_LOOK_DELTA_RAD).abs() < 1e-6);
-        assert!((clamped_pos.look_pitch_delta - MAX_MOUSE_LOOK_DELTA_RAD).abs() < 1e-6);
+        assert!((clamped_pos.look_pitch_delta - (-MAX_MOUSE_LOOK_DELTA_RAD)).abs() < 1e-6);
 
-        // Multiple deltas accumulating past negative limit clamp cleanly.
+        // Multiple deltas accumulating past limit clamp cleanly.
         tracker.on_raw_mouse_motion(-60.0, 60.0, true);
         tracker.on_raw_mouse_motion(-60.0, 60.0, true);
         let clamped_neg = tracker.take_tick_input();
         assert!((clamped_neg.look_yaw_delta - (-MAX_MOUSE_LOOK_DELTA_RAD)).abs() < 1e-6);
-        assert!((clamped_neg.look_pitch_delta - (-MAX_MOUSE_LOOK_DELTA_RAD)).abs() < 1e-6);
+        assert!((clamped_neg.look_pitch_delta - MAX_MOUSE_LOOK_DELTA_RAD).abs() < 1e-6);
 
         // Non-finite cursor or raw values are ignored without corrupting state.
         tracker.on_cursor_moved(100.0, 100.0, true);
@@ -6061,7 +6879,7 @@ mod tests {
         tracker.on_mouse_button(MouseButton::Right, ElementState::Pressed);
         tracker.on_cursor_moved(280.0, 160.0, true);
         assert!(tracker.pending_mouse_yaw_delta > 0.0);
-        assert!(tracker.pending_mouse_pitch_delta > 0.0);
+        assert!(tracker.pending_mouse_pitch_delta < 0.0);
         assert!(tracker.right_mouse_held);
         assert_eq!(tracker.last_cursor_pos, Some([280.0, 160.0]));
 
@@ -6492,5 +7310,300 @@ mod tests {
                 .input_for_tick(93, false)
                 .fire_weapon
         );
+    }
+
+    #[test]
+    fn milestone37_crouch_jump_controls_and_combat_mechanics_showcase() {
+        // 1. ControlLeft / ControlRight (held) -> crouch; Space (press, !repeat) -> jump_pressed;
+        //    KeyC preserved as camera cycle; Space still engages handbrake while held.
+        let mut tracker = InteractiveInputTracker::default();
+        assert!(!tracker.on_key(KeyCode::ControlLeft, ElementState::Pressed, false, false));
+        let t1 = tracker.take_tick_input();
+        assert!(t1.crouch);
+        assert!(!t1.jump_pressed);
+
+        // Held crouch persists until released.
+        assert!(tracker.take_tick_input().crouch);
+        assert!(!tracker.on_key(KeyCode::ControlLeft, ElementState::Released, false, false));
+        assert!(!tracker.take_tick_input().crouch);
+
+        // ControlRight also activates crouch; focus loss clears it.
+        assert!(!tracker.on_key(KeyCode::ControlRight, ElementState::Pressed, false, false));
+        assert!(tracker.take_tick_input().crouch);
+        tracker.on_focus_lost();
+        assert!(!tracker.take_tick_input().crouch);
+
+        // Shift sprints on foot without triggering jump or space-handbrake.
+        assert!(!tracker.on_key(KeyCode::ShiftLeft, ElementState::Pressed, false, false));
+        let shift_tick = tracker.take_tick_input();
+        assert!(shift_tick.sprint_or_handbrake);
+        assert!(!shift_tick.handbrake);
+        assert!(!shift_tick.jump_pressed);
+        assert!(!tracker.on_key(KeyCode::ShiftLeft, ElementState::Released, false, false));
+        assert!(!tracker.take_tick_input().sprint_or_handbrake);
+
+        // Space triggers jump_pressed for a single tick and engages in-car handbrake while held
+        // WITHOUT injecting on-foot sprint_or_handbrake.
+        assert!(!tracker.on_key(KeyCode::Space, ElementState::Pressed, false, false));
+        let jump_tick = tracker.take_tick_input();
+        assert!(jump_tick.jump_pressed);
+        assert!(jump_tick.handbrake);
+        assert!(!jump_tick.sprint_or_handbrake);
+
+        // OS key repeat on Space must NOT re-trigger jump_pressed.
+        assert!(!tracker.on_key(KeyCode::Space, ElementState::Pressed, true, false));
+        let hold_tick = tracker.take_tick_input();
+        assert!(!hold_tick.jump_pressed);
+        assert!(hold_tick.handbrake);
+        assert!(!hold_tick.sprint_or_handbrake);
+        assert!(!tracker.on_key(KeyCode::Space, ElementState::Released, false, false));
+        assert!(!tracker.take_tick_input().handbrake);
+
+        // Focus loss clears an unconsumed jump_pressed edge trigger.
+        assert!(!tracker.on_key(KeyCode::Space, ElementState::Pressed, false, false));
+        tracker.on_focus_lost();
+        assert!(!tracker.take_tick_input().jump_pressed);
+
+        // KeyC remains camera cycle (does not crouch).
+        assert!(!tracker.on_key(KeyCode::KeyC, ElementState::Pressed, false, false));
+        let cam_tick = tracker.take_tick_input();
+        assert!(cam_tick.camera_cycle_pressed);
+        assert!(!cam_tick.crouch);
+
+        // 2. ScriptedAction::CombatMechanicsShowcase parsing and deterministic keyframes.
+        for alias in [
+            "combat-mechanics-showcase",
+            "combat_mechanics_showcase",
+            "combat-mechanics",
+            "combat_mechanics",
+            "Combat-Mechanics-Showcase",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::CombatMechanicsShowcase,
+                "failed to parse combat-mechanics-showcase alias '{alias}'"
+            );
+        }
+
+        // Tick 0: idle baseline.
+        assert_eq!(
+            ScriptedAction::CombatMechanicsShowcase.input_for_tick(0, false),
+            GameplayInputState::default()
+        );
+        // Ticks 1..=30: crouch walk forward.
+        for t in 1..=30 {
+            let inp = ScriptedAction::CombatMechanicsShowcase.input_for_tick(t, false);
+            assert!(inp.crouch, "expected crouch at tick {t}");
+            assert_eq!(inp.forward, 1.0, "expected forward=1.0 at tick {t}");
+            assert!(!inp.jump_pressed);
+        }
+        // Tick 35: jump.
+        let jump = ScriptedAction::CombatMechanicsShowcase.input_for_tick(35, false);
+        assert!(jump.jump_pressed);
+        assert!(!jump.crouch);
+        // Ticks 50..=120: select Colt 1911 on tick 50 and fire at hostile targets.
+        assert_eq!(
+            ScriptedAction::CombatMechanicsShowcase
+                .input_for_tick(50, false)
+                .select_weapon_slot,
+            Some(1)
+        );
+        assert!(
+            (50..=120).any(|t| {
+                ScriptedAction::CombatMechanicsShowcase
+                    .input_for_tick(t, false)
+                    .fire_weapon
+            }),
+            "expected weapon fire during ticks 50..=120"
+        );
+        // Ticks 121..=160: approach and trigger interact.
+        for t in 121..=160 {
+            let inp = ScriptedAction::CombatMechanicsShowcase.input_for_tick(t, false);
+            assert_eq!(
+                inp.forward, 1.0,
+                "expected approach forward=1.0 at tick {t}"
+            );
+        }
+        assert!(
+            (121..=160).any(|t| {
+                ScriptedAction::CombatMechanicsShowcase
+                    .input_for_tick(t, false)
+                    .enter_exit_car_pressed
+            }),
+            "expected interact trigger during ticks 121..=160"
+        );
+    }
+
+    #[test]
+    fn carcyclopedia_state_controls_orbit_camera_script_and_native_save_mirror() {
+        assert!(is_carcyclopedia_mission("autosalon"));
+        assert!(is_carcyclopedia_mission("AUTOSALON"));
+        assert!(!is_carcyclopedia_mission("MISE01"));
+
+        for alias in [
+            "carcyclopedia-showcase",
+            "carcyclopedia_showcase",
+            "carcyclopedia",
+            "autosalon",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::CarcyclopediaShowcase
+            );
+        }
+
+        let mut cc = CarcyclopediaHostState::load_for_installation(None, None);
+        assert!(cc.entries.len() >= 3);
+        assert_eq!(cc.selected_index, 0);
+        assert!(cc.auto_rotate);
+
+        let initial_yaw = cc.turntable_yaw;
+        cc.tick(100);
+        assert!(cc.turntable_yaw != initial_yaw);
+
+        assert_eq!(
+            cc.handle_key(KeyCode::ArrowRight),
+            Some(CarcyclopediaKeyOutcome::Consumed)
+        );
+        assert_eq!(cc.selected_index, 1);
+        assert_eq!(
+            cc.handle_key(KeyCode::KeyA),
+            Some(CarcyclopediaKeyOutcome::Consumed)
+        );
+        assert_eq!(cc.selected_index, 0);
+
+        let zoom_before = cc.zoom;
+        assert_eq!(
+            cc.handle_key(KeyCode::ArrowUp),
+            Some(CarcyclopediaKeyOutcome::Consumed)
+        );
+        assert!(cc.zoom < zoom_before);
+        assert_eq!(
+            cc.handle_key(KeyCode::ArrowDown),
+            Some(CarcyclopediaKeyOutcome::Consumed)
+        );
+
+        assert_eq!(
+            cc.handle_key(KeyCode::KeyR),
+            Some(CarcyclopediaKeyOutcome::Consumed)
+        );
+        assert!(!cc.auto_rotate);
+        let frozen_yaw = cc.turntable_yaw;
+        cc.tick(200);
+        assert_eq!(cc.turntable_yaw, frozen_yaw);
+
+        assert_eq!(
+            cc.handle_key(KeyCode::Escape),
+            Some(CarcyclopediaKeyOutcome::ExitToMainMenu)
+        );
+
+        let card = cc.to_hud_card();
+        assert!(card.index_label.starts_with("1 / "));
+        assert_eq!(card.footer_hint, CarcyclopediaHudCard::DEFAULT_FOOTER_HINT);
+
+        let pose = cc.compute_orbit_camera_pose(None, None, None);
+        assert!(pose.eye_pc.iter().all(|v| v.is_finite()));
+        assert!(pose.forward_pc.iter().all(|v| v.is_finite()));
+        let dist_origin = glam::Vec3::from_array(pose.eye_pc).length();
+        assert!(
+            (3.8..=8.5).contains(&dist_origin),
+            "fallback showroom camera distance must stay inside showroom bounds: {dist_origin}"
+        );
+
+        // Verify is_named_scene_camera accepts autosalon / autosalon2 and showroom
+        // orbit camera stays strictly <= 8.5m from NGon02 across all zoom levels.
+        assert!(is_named_scene_camera("autosalon"));
+        assert!(is_named_scene_camera("AutoSalon2"));
+        let ngon = [2.0_f32, 0.1, -1.5];
+        let far_cam = [25.0_f32, 18.0, 20.0];
+        for zoom in [0.55_f32, 1.0, 1.85] {
+            cc.zoom = zoom;
+            let showroom_pose = cc.compute_orbit_camera_pose(Some(ngon), Some(far_cam), None);
+            let dist = (glam::Vec3::from_array(showroom_pose.eye_pc)
+                - glam::Vec3::from_array(ngon))
+            .length();
+            assert!(
+                (3.8..=8.5).contains(&dist),
+                "showroom orbit camera at zoom={zoom} must stay strictly <= 8.5m from NGon02, got {dist:.2}m"
+            );
+            let rel_y = showroom_pose.eye_pc[1] - ngon[1];
+            assert!(
+                (1.5..=3.6).contains(&rel_y),
+                "showroom eye height must stay inside showroom ceiling, got {rel_y:.2}m"
+            );
+        }
+
+        // Verify native encrypted savegame/mafia000.sav & mafia000.000 mirror round-trips via GStream.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lhr-native-save-mirror-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let profile = GameSaveProfile {
+            version: SAVE_PROFILE_VERSION,
+            slot: 1,
+            mission_name: "MISE01".into(),
+            player_pos: [1.0, 2.0, 3.0],
+            player_yaw: 0.5,
+            player_health: 92,
+            car_health: 100.0,
+            cash_usd: 500,
+            fares_completed: 2,
+            completed_missions: Vec::new(),
+        };
+        let (prof_path, save_path) =
+            mirror_native_encrypted_save_headers(&tmp_dir, &profile, 0, "Tommy").unwrap();
+        assert!(prof_path.exists());
+        assert!(save_path.exists());
+
+        // Also verify non-zero active profile writes mafia002.sav & mafia002.000 with its own name.
+        let (prof2_path, save2_path) =
+            mirror_native_encrypted_save_headers(&tmp_dir, &profile, 2, "Paulie").unwrap();
+        assert!(prof2_path.ends_with("mafia002.sav"));
+        assert!(save2_path.ends_with("mafia002.000"));
+        let prof2_raw = std::fs::read(&prof2_path).unwrap();
+        let mut prof2_dec = prof2_raw[24..].to_vec();
+        let mut s_p2 = GStream::new();
+        s_p2.set_params(PROFILE_MAGIC, true, false);
+        s_p2.decrypt_in_place(&mut prof2_dec);
+        let decoded_p2 =
+            ProfileFileHead::from_bytes(&prof2_dec).expect("valid Paulie ProfileFileHead");
+        assert_eq!(decoded_p2.number, 2);
+        assert_eq!(decoded_p2.name_str(), "Paulie");
+
+        // Decrypt both files with GStream::decrypt_in_place and verify exact binary headers.
+        let prof_raw = std::fs::read(&prof_path).unwrap();
+        assert_eq!(
+            prof_raw.len(),
+            24 + lhr_engine::load_save_ui::PROFILE_HEAD_BYTES
+        );
+        let mut prof_dec = prof_raw[24..].to_vec();
+        let mut s1 = GStream::new();
+        s1.set_params(PROFILE_MAGIC, true, false);
+        s1.decrypt_in_place(&mut prof_dec);
+        let decoded_prof = ProfileFileHead::from_bytes(&prof_dec).expect("valid ProfileFileHead");
+        assert_eq!(decoded_prof.magic, PROFILE_MAGIC);
+        assert_eq!(decoded_prof.version, PROFILE_VERSION);
+        assert_eq!(decoded_prof.name_str(), "Tommy");
+
+        let save_raw = std::fs::read(&save_path).unwrap();
+        assert_eq!(
+            save_raw.len(),
+            24 + lhr_engine::load_save_ui::SAVEGAME_HEAD_BYTES
+                + lhr_engine::load_save_ui::SAVEGAME_INFO_BYTES
+        );
+        let mut save_dec = save_raw[24..].to_vec();
+        let mut s2 = GStream::new();
+        s2.set_params(SAVEGAME_MAGIC, true, false);
+        s2.decrypt_in_place(&mut save_dec);
+        let decoded_save = SaveGameFileHead::from_bytes(&save_dec).expect("valid SaveGameFileHead");
+        let decoded_info =
+            SaveGameInfo::from_bytes(&save_dec[lhr_engine::load_save_ui::SAVEGAME_HEAD_BYTES..])
+                .expect("valid SaveGameInfo");
+        assert_eq!(decoded_save.magic, SAVEGAME_MAGIC);
+        assert_eq!(decoded_save.version, SAVEGAME_VERSION);
+        assert_eq!(decoded_info.health, 92);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

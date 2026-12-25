@@ -3157,6 +3157,46 @@ impl ActorWorld {
             .as_ref()
             .ok_or(ActorWorldError::NotDoor)
     }
+    /// Script `DOOR_LOCK` (`39`, `C_program.cpp:3618`): directly mutates
+    /// `DoorState::locked` on the target `ActorVtable::Door`.
+    pub fn set_door_locked(
+        &mut self,
+        actor: ActorReferenceId,
+        locked: bool,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if self.actors[i].state.vtable != ActorVtable::Door {
+            return Err(ActorWorldError::NotDoor);
+        }
+        self.actors[i]
+            .door
+            .as_mut()
+            .ok_or(ActorWorldError::NotDoor)?
+            .set_locked(locked);
+        Ok(())
+    }
+    /// Script `DOOR_ENABLEUS` (`41`, `C_program.cpp:3648`): directly mutates
+    /// `DOORF_NO_USE` in `DoorState::flags` on the target `ActorVtable::Door`.
+    pub fn set_door_enable_using(
+        &mut self,
+        actor: ActorReferenceId,
+        enabled: bool,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if self.actors[i].state.vtable != ActorVtable::Door {
+            return Err(ActorWorldError::NotDoor);
+        }
+        let door = self.actors[i]
+            .door
+            .as_mut()
+            .ok_or(ActorWorldError::NotDoor)?;
+        if enabled {
+            door.flags &= !crate::door_actor::DOORF_NO_USE;
+        } else {
+            door.flags |= crate::door_actor::DOORF_NO_USE;
+        }
+        Ok(())
+    }
     /// Test staging of any actor's base words (type, flags, frame), also
     /// for the derived kinds [`ActorWorld::state_mut`] refuses.
     #[cfg(test)]
@@ -4847,6 +4887,48 @@ impl ActorWorld {
             .store_process_state(state);
         Ok(())
     }
+    /// Script `GETENEMYAISTATE` (`174`, `C_program.cpp:5698`): reads normalized
+    /// AI state (`ENTITY_STATE_*`, stripping `ENTITY_STATE_STOPPED=10000` and
+    /// `ENTITY_STATE_BLOCKED=666`) for an `ACTOR_ENTITY`, or `None` for non-entities.
+    pub fn entity_ai_state(&self, actor: ActorReferenceId) -> Result<Option<u32>, ActorWorldError> {
+        let i = self.index(actor)?;
+        if self.actors[i].state.vtable != ActorVtable::Entity {
+            return Ok(None);
+        }
+        let Some(entity) = self.actors[i].entity.as_ref() else {
+            return Ok(None);
+        };
+        let mut state = entity.game_init_state().ai_state;
+        if state >= crate::ai_entity_core::ENTITY_STATE_STOPPED {
+            state -= crate::ai_entity_core::ENTITY_STATE_STOPPED;
+        }
+        if state >= crate::ai_entity_core::ENTITY_STATE_BLOCKED {
+            state -= crate::ai_entity_core::ENTITY_STATE_BLOCKED;
+        }
+        Ok(Some(state))
+    }
+    /// Script `ENEMY_LOCKSTATE` (`0x1026`, `jp_ai_entity.cpp:11156`): updates
+    /// locked AI state/substate on an `ACTOR_ENTITY` (silent no-op on non-entities).
+    pub fn set_entity_lock_state(
+        &mut self,
+        actor: ActorReferenceId,
+        state: u32,
+        substate: u32,
+        unlock: bool,
+    ) -> Result<(), ActorWorldError> {
+        let i = self.index(actor)?;
+        if let Some(entity) = self.actors[i].entity.as_mut() {
+            let gi = entity.game_init_state_mut();
+            if unlock {
+                gi.locked_state = crate::entity_actor::game_init::ENTITY_STATE_NONE;
+                gi.locked_substate = 0;
+            } else {
+                gi.locked_state = state;
+                gi.locked_substate = substate as i32;
+            }
+        }
+        Ok(())
+    }
     /// Take an entity actor's embedded program for one tick. The actor keeps
     /// its identity and phase; only the program moves. The caller must return
     /// it through [`Self::return_entity_program`] on every path, including
@@ -4986,6 +5068,74 @@ impl ActorWorld {
             .inventory
             .push_weapon(HumanInventoryItem::from_weapon_parts(id, loaded, spare));
         Ok(())
+    }
+    /// Script `HUMAN_ISWEAPON` (`62`, `C_program.cpp:4029`): returns `Some(true)`
+    /// when the human carries `weapon_id` in right hand, big weapon, pockets, or
+    /// script-added items; `None` for non-humans.
+    pub fn human_is_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Entity | ActorVtable::Player
+        ) {
+            return Ok(None);
+        }
+        let Some(human) = self.actors[i].human.as_ref() else {
+            return Ok(None);
+        };
+        if weapon_id == 0 {
+            return Ok(Some(false));
+        }
+        let inv = human.inventory();
+        let found = inv.right_hand().item_id() == weapon_id
+            || inv.big_weapon().item_id() == weapon_id
+            || inv.pockets().iter().any(|slot| slot.item_id() == weapon_id)
+            || inv.items().iter().any(|item| item.item_id() == weapon_id);
+        Ok(Some(found))
+    }
+    /// Script `HUMAN_CANADDWEAPON` (`60`, `C_program.cpp:3936`): returns
+    /// `Some(true)` when the human already carries `weapon_id` (ammo stacking)
+    /// or has capacity across inventory slots; `None` for non-humans.
+    pub fn human_can_add_weapon(
+        &self,
+        actor: ActorReferenceId,
+        weapon_id: u16,
+    ) -> Result<Option<bool>, ActorWorldError> {
+        let i = self.index(actor)?;
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Entity | ActorVtable::Player
+        ) {
+            return Ok(None);
+        }
+        let Some(human) = self.actors[i].human.as_ref() else {
+            return Ok(None);
+        };
+        if weapon_id == 0 {
+            return Ok(Some(false));
+        }
+        let inv = human.inventory();
+        let already_has = inv.right_hand().item_id() == weapon_id
+            || inv.big_weapon().item_id() == weapon_id
+            || inv.pockets().iter().any(|slot| slot.item_id() == weapon_id)
+            || inv.items().iter().any(|item| item.item_id() == weapon_id);
+        if already_has {
+            return Ok(Some(true));
+        }
+        let occupied_slots = usize::from(inv.right_hand().item_id() != 0)
+            + usize::from(inv.big_weapon().item_id() != 0)
+            + inv
+                .pockets()
+                .iter()
+                .filter(|slot| slot.item_id() != 0)
+                .count();
+        let used = occupied_slots.max(inv.items().len());
+        let max_slots = if inv.can_have_big_weapon() { 8 } else { 7 };
+        Ok(Some(used < max_slots))
     }
     /// Original C_actor::GetDead read (mafia-re game/actors/C_actor.h:359 at
     /// 0x5e, GetDead GAME 0x47afc0) for GETACTORSDIST. Stale actors propagate.
@@ -6260,10 +6410,25 @@ impl ActorWorld {
         backend: &mut B,
     ) -> Result<(), ActorWorldError> {
         let i = self.ready(actor)?;
-        if self.actors[i].detector.is_some()
+        if !matches!(
+            self.actors[i].state.vtable,
+            ActorVtable::Base | ActorVtable::DonOcas
+        ) || self.actors[i].detector.is_some()
             || self.actors[i].railway.is_some()
+            || self.actors[i].bridge.is_some()
+            || self.actors[i].door.is_some()
+            || self.actors[i].traffic_car.is_some()
+            || self.actors[i].pumper.is_some()
+            || self.actors[i].box_new.is_some()
             || self.actors[i].human.is_some()
+            || self.actors[i].player.is_some()
+            || self.actors[i].entity.is_some()
             || self.actors[i].car.is_some()
+            || self.actors[i].car_ex.is_some()
+            || self.actors[i].clock.is_some()
+            || self.actors[i].actor_shot.is_some()
+            || self.actors[i].rail_generator.is_some()
+            || self.actors[i].racecam.is_some()
             || self.actors[i].traffic.is_some()
         {
             return Err(ActorWorldError::UnsupportedVtable);
@@ -6283,7 +6448,12 @@ impl ActorWorld {
         };
         self.actors[i].state.vtable = ActorVtable::Base;
         self.actor_count = self.actor_count.wrapping_sub(1);
-        self.remove_from_manager(actor)?;
+        if let Err(err) = self.remove_from_manager(actor) {
+            if let Ok(idx) = self.index(actor) {
+                self.actors[idx].phase = ActorPhase::DestructionInterrupted;
+            }
+            return Err(err);
+        }
         let state = self.state(actor)?;
         if state.release_frame != 0 {
             if let Some(frame) = state.frame {
@@ -7208,10 +7378,14 @@ mod tests {
         w.state_mut(a).unwrap().frame = Some(f.reference());
         w.state_mut(a).unwrap().flags = 0x31;
         w.state_mut(a).unwrap().vtable = ActorVtable::Opaque(8);
+        assert_eq!(
+            w.destroy_base(a, &mut e),
+            Err(ActorWorldError::UnsupportedVtable)
+        );
         w.manager.first.push(a);
         w.actor_count = 0;
         e.fail = Some("release");
-        assert!(w.destroy_base(a, &mut e).is_err());
+        assert!(w.destroy_base_inner(a, &mut e).is_err());
         assert_eq!(e.events, [Event::ReleaseFrame(f.reference(), u32::MAX, 1)]);
         assert_eq!(w.state(a).unwrap().flags, 0x21);
         assert_eq!(w.state(a).unwrap().vtable, ActorVtable::Base);

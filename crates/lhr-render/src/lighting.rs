@@ -105,6 +105,7 @@ impl Renderer {
                 }
                 let key = (Arc::as_ptr(source) as usize, false);
                 let mut cache = self.lighting_materials.borrow_mut();
+                cache.retain(|_, entry| entry.source.strong_count() != 0);
                 if let Some(entry) = cache.get(&key) {
                     Arc::clone(&entry.material)
                 } else {
