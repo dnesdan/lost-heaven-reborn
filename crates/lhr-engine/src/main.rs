@@ -3044,6 +3044,18 @@ impl<S> MenuGameplayStateMachine<S> {
         }
         Ok(Some(report))
     }
+
+    #[cfg(test)]
+    fn transition_to_next_mission(
+        &mut self,
+        next_scene: String,
+        shutdown: impl FnOnce(S) -> Result<live_gameplay_host::LiveGameplayShutdownReport, String>,
+        start: impl FnOnce(&MenuGameplayLaunch) -> Result<S, String>,
+    ) -> Result<Option<live_gameplay_host::LiveGameplayShutdownReport>, String> {
+        let report = self.teardown_to_menu(shutdown)?;
+        self.launch(MenuGameplayLaunch::CustomMission(next_scene), start)?;
+        Ok(report)
+    }
 }
 
 /// Resolve one button's 800x600 design-space hit rectangle from `mainmenu.mnu`
@@ -3657,6 +3669,31 @@ impl MainShellApp {
         self.start_live_gameplay(event_loop, relaunch);
     }
 
+    fn transition_to_next_mission(&mut self, event_loop: &ActiveEventLoop, next_scene: String) {
+        match self
+            .state
+            .teardown_to_menu(live_gameplay_host::LiveGameplaySessionController::shutdown)
+        {
+            Ok(Some(report)) => {
+                println!(
+                    "Campaign chapter complete ('{}', ticks={}, zero_leaks={}, owned_counts={:?}) -> transitioning directly to '{}'",
+                    report.mission,
+                    report.ticks_executed,
+                    report.zero_leaks,
+                    report.owned_counts_after_disposal,
+                    next_scene,
+                );
+            }
+            Ok(None) => return,
+            Err(error) => {
+                self.app.fail(event_loop, &error);
+                return;
+            }
+        }
+        self.active_launch = None;
+        self.start_live_gameplay(event_loop, MenuGameplayLaunch::CustomMission(next_scene));
+    }
+
     fn return_to_main_menu(&mut self, event_loop: &ActiveEventLoop) {
         self.active_launch = None;
         match self
@@ -3819,6 +3856,11 @@ impl ApplicationHandler for MainShellApp {
                             Some(live_gameplay_host::PauseMenuAction::QuitApp) => {
                                 self.teardown_live_gameplay_for_exit();
                                 event_loop.exit();
+                            }
+                            Some(live_gameplay_host::InteractiveExitReason::NextMission(
+                                next_scene,
+                            )) => {
+                                self.transition_to_next_mission(event_loop, next_scene);
                             }
                             Some(live_gameplay_host::PauseMenuAction::Resume) | None => {}
                         }
@@ -6554,6 +6596,86 @@ mod menu_live_gameplay_state_machine_tests {
             ),
             MenuShellTransition::ExitApp
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_mission_exit_reason_transitions_directly_with_zero_leaks() {
+        let root = std::env::temp_dir().join(format!(
+            "lhr-next-mission-transition-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut sm: MenuGameplayStateMachine<TestLiveSession> = MenuGameplayStateMachine::default();
+        sm.launch(MenuGameplayLaunch::NewGameMise01, |launch| {
+            TestLiveSession::open(&root, launch)
+        })
+        .unwrap();
+        sm.active_mut().unwrap().ticks = 180;
+
+        // Simulate InteractiveExitReason::NextMission("mise02a-taxi") after MISE01 completion.
+        let exit_reason =
+            live_gameplay_host::InteractiveExitReason::NextMission("mise02a-taxi".to_string());
+        let next_scene = match exit_reason {
+            live_gameplay_host::InteractiveExitReason::NextMission(scene) => scene,
+            other => panic!("expected NextMission, got {other:?}"),
+        };
+        let mut observed_launch = None;
+        let report = sm
+            .transition_to_next_mission(next_scene, TestLiveSession::shutdown, |launch| {
+                observed_launch = Some(launch.clone());
+                TestLiveSession::open(&root, launch)
+            })
+            .unwrap()
+            .expect("previous MISE01 session must produce zero-leak teardown report");
+
+        assert_eq!(report.mission, "MISE01");
+        assert_eq!(report.ticks_executed, 180);
+        assert!(report.zero_leaks);
+        assert_eq!(
+            report.owned_counts_after_disposal,
+            MissionOwnedCounts::default()
+        );
+        assert_eq!(
+            observed_launch,
+            Some(MenuGameplayLaunch::CustomMission(
+                "mise02a-taxi".to_string()
+            ))
+        );
+        assert_eq!(
+            sm.phase(),
+            MenuShellPhase::LiveGameplay {
+                mission: "mise02a-taxi".to_string()
+            }
+        );
+
+        // Chain seamlessly to Chapter 3 (mise03-morello) and dispose cleanly.
+        let report2 = sm
+            .transition_to_next_mission(
+                "mise03-morello".to_string(),
+                TestLiveSession::shutdown,
+                |launch| TestLiveSession::open(&root, launch),
+            )
+            .unwrap()
+            .expect("mise02a-taxi teardown report");
+        assert_eq!(report2.mission, "mise02a-taxi");
+        assert!(report2.zero_leaks);
+        assert_eq!(
+            sm.phase(),
+            MenuShellPhase::LiveGameplay {
+                mission: "mise03-morello".to_string()
+            }
+        );
+
+        let final_report = sm
+            .teardown_to_menu(TestLiveSession::shutdown)
+            .unwrap()
+            .expect("final mise03-morello teardown report");
+        assert!(final_report.zero_leaks);
+        assert_eq!(sm.phase(), MenuShellPhase::MainMenu);
 
         let _ = std::fs::remove_dir_all(&root);
     }

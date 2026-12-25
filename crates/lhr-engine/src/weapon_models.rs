@@ -13,9 +13,11 @@ pub const ITEM_DEF_RECORD_BYTES: usize = 0xbc;
 
 /// Authentic `GAMEITEM_*` table indices from Mafia's `tables/predmety.def`.
 pub const GAMEITEM_BASEBALL_BAT: usize = 4;
+pub const GAMEITEM_MOLOTOV: usize = 5;
 pub const GAMEITEM_COLT_1911: usize = 9;
 pub const GAMEITEM_THOMPSON: usize = 10;
 pub const GAMEITEM_SHOTGUN: usize = 11;
+pub const GAMEITEM_GRENADE: usize = 15;
 
 /// Child frame name for the Colt 1911 reciprocating slide.
 pub const COLT_1911_SLIDE_FRAME_NAME: &str = "zaver1";
@@ -89,13 +91,29 @@ pub fn parse_predmety_def(bytes: &[u8]) -> Vec<ItemDefSummary> {
         .collect()
 }
 
-/// Maps a quick-weapon slot index to its authentic `GAMEITEM_*` table ID.
+/// Maps a 0-based quick-weapon slot index (`0..=5`, corresponding to hotkeys `1..=6`)
+/// to its authentic `GAMEITEM_*` table ID.
 pub fn weapon_slot_to_gameitem_id(slot: usize) -> usize {
     match slot {
         0 => GAMEITEM_COLT_1911,
         1 => GAMEITEM_THOMPSON,
         2 => GAMEITEM_SHOTGUN,
         3 => GAMEITEM_BASEBALL_BAT,
+        4 => GAMEITEM_MOLOTOV,
+        5 => GAMEITEM_GRENADE,
+        _ => GAMEITEM_COLT_1911,
+    }
+}
+
+/// Maps a 1-based hotkey weapon slot (`1..=6`) to its authentic `GAMEITEM_*` table ID.
+pub fn weapon_slot_1_based_to_gameitem_id(slot_1_based: u8) -> usize {
+    match slot_1_based {
+        1 => GAMEITEM_COLT_1911,
+        2 => GAMEITEM_THOMPSON,
+        3 => GAMEITEM_SHOTGUN,
+        4 => GAMEITEM_BASEBALL_BAT,
+        5 => GAMEITEM_MOLOTOV,
+        6 => GAMEITEM_GRENADE,
         _ => GAMEITEM_COLT_1911,
     }
 }
@@ -160,6 +178,8 @@ pub fn resolve_weapon_model_candidates(items: &[ItemDefSummary], slot: usize) ->
         GAMEITEM_THOMPSON => &["models/thompson.4ds", "models/tommygun.4ds"],
         GAMEITEM_SHOTGUN => &["models/pumpa.4ds", "models/brokovnice.4ds"],
         GAMEITEM_BASEBALL_BAT => &["models/baseball.4ds", "models/palka.4ds"],
+        GAMEITEM_MOLOTOV => &["models/2mol.4ds", "models/molotov.4ds"],
+        GAMEITEM_GRENADE => &["models/2grenade.4ds", "models/granat.4ds"],
         _ => &["models/colt1911.4ds", "models/colt.4ds"],
     };
 
@@ -344,8 +364,19 @@ mod tests {
         assert_eq!(weapon_slot_to_gameitem_id(1), GAMEITEM_THOMPSON);
         assert_eq!(weapon_slot_to_gameitem_id(2), GAMEITEM_SHOTGUN);
         assert_eq!(weapon_slot_to_gameitem_id(3), GAMEITEM_BASEBALL_BAT);
-        assert_eq!(weapon_slot_to_gameitem_id(4), GAMEITEM_COLT_1911);
+        assert_eq!(weapon_slot_to_gameitem_id(4), GAMEITEM_MOLOTOV);
+        assert_eq!(weapon_slot_to_gameitem_id(5), GAMEITEM_GRENADE);
+        assert_eq!(weapon_slot_to_gameitem_id(6), GAMEITEM_COLT_1911);
         assert_eq!(weapon_slot_to_gameitem_id(99), GAMEITEM_COLT_1911);
+
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(1), GAMEITEM_COLT_1911);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(2), GAMEITEM_THOMPSON);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(3), GAMEITEM_SHOTGUN);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(4), GAMEITEM_BASEBALL_BAT);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(5), GAMEITEM_MOLOTOV);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(6), GAMEITEM_GRENADE);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(0), GAMEITEM_COLT_1911);
+        assert_eq!(weapon_slot_1_based_to_gameitem_id(7), GAMEITEM_COLT_1911);
     }
 
     #[test]
@@ -440,6 +471,57 @@ mod tests {
                 "models/palka_custom.4ds".to_string(),
                 "models/baseball.4ds".to_string(),
                 "models/palka.4ds".to_string(),
+            ]
+        );
+
+        // Empty table falls back cleanly for Molotov (slot 4 / key 5) and Frag Grenade (slot 5 / key 6).
+        assert_eq!(
+            resolve_weapon_model_candidates(&[], 4),
+            vec![
+                "models/2mol.4ds".to_string(),
+                "models/molotov.4ds".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_weapon_model_candidates(&[], 5),
+            vec![
+                "models/2grenade.4ds".to_string(),
+                "models/granat.4ds".to_string(),
+            ]
+        );
+
+        // Table entries for GAMEITEM_MOLOTOV (5) and GAMEITEM_GRENADE (15) resolve with deduplication.
+        let mut throwable_table = Vec::new();
+        for id in 0..=GAMEITEM_GRENADE {
+            let model = match id {
+                GAMEITEM_MOLOTOV => "2mol.i3d",
+                GAMEITEM_GRENADE => "models\\2grenade.I3D",
+                _ => "",
+            };
+            throwable_table.push(ItemDefSummary {
+                id,
+                name: format!("item_{id}"),
+                flags: 0,
+                model_name: model.to_string(),
+                kind: 4,
+                ammo_max: 1,
+                spare_max: 4,
+                range: 15.0,
+                power: 50.0,
+            });
+        }
+        assert_eq!(
+            resolve_weapon_model_candidates(&throwable_table, 4),
+            vec![
+                "models/2mol.4ds".to_string(),
+                "models/molotov.4ds".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_weapon_model_candidates(&throwable_table, 5),
+            vec![
+                "models/2grenade.4ds".to_string(),
+                "models/granat.4ds".to_string(),
             ]
         );
 

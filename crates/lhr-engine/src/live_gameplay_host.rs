@@ -47,9 +47,9 @@ use lhr_engine::{
     scene_render::SceneSnapshotSequence,
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
-        composite_hud_on_png_with_assets, load_localized_text_db, telemetry_from_session_with_text,
-        HudTextLookup, LiveHudTelemetry, PauseMenuOverlay, PoliceAlertKind, RadarBlip,
-        RadarBlipKind,
+        composite_hud_on_png_with_assets, load_localized_text_db, project_world_fx_with_camera,
+        telemetry_from_session_with_text, HudTextLookup, LiveHudTelemetry, PauseMenuOverlay,
+        PoliceAlertKind, RadarBlip, RadarBlipKind,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
@@ -520,6 +520,8 @@ pub enum ScriptedAction {
     WeaponShowcase,
     MorelloParty,
     ParnikMission,
+    MolotovShowcase,
+    GalleryFinale,
 }
 
 impl ScriptedAction {
@@ -546,8 +548,14 @@ impl ScriptedAction {
             "weapon-showcase" | "weapon_showcase" | "weapons" => Ok(Self::WeaponShowcase),
             "morello-party" | "morello_party" | "mise03-morello" => Ok(Self::MorelloParty),
             "parnik-mission" | "parnik_mission" | "mise14-parnik" => Ok(Self::ParnikMission),
+            "molotov-showcase" | "molotov_showcase" | "molotov" | "grenades" => {
+                Ok(Self::MolotovShowcase)
+            }
+            "gallery-finale" | "gallery_finale" | "gallery" | "mise20-galery" => {
+                Ok(Self::GalleryFinale)
+            }
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party or parnik-mission"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party, parnik-mission, molotov-showcase or gallery-finale"
             )),
         }
     }
@@ -808,6 +816,53 @@ impl ScriptedAction {
                     ..GameplayInputState::default()
                 }
             }
+            Self::MolotovShowcase => {
+                // Ticks 0..=5 select Molotov (5), tick 8 throws Molotov,
+                // ticks 10..=45 watch impact & burning fire pool,
+                // tick 50 selects Frag Grenade (6), tick 54 throws Frag Grenade,
+                // ticks 55..=145+ watch bounce & 5s explosion.
+                let select_weapon_slot = match tick_index {
+                    0..=5 => Some(5),
+                    50 => Some(6),
+                    _ => None,
+                };
+                let fire_weapon = matches!(tick_index, 8 | 54);
+                GameplayInputState {
+                    select_weapon_slot,
+                    fire_weapon,
+                    ..GameplayInputState::default()
+                }
+            }
+            Self::GalleryFinale => {
+                // Art Gallery ("Smrt umění") combat showcase:
+                // tick 0 selects Thompson 1928 (2), advances & fires bursts at
+                // hostile enemies, tick 56 selects Molotov (5) & tick 62 throws it,
+                // ticks 72 / 110 press G Medkit, tick 80 re-equips Thompson (2)
+                // and engages in sustained return-fire combat.
+                let select_weapon_slot = match tick_index {
+                    0 | 80 => Some(2),
+                    56 => Some(5),
+                    _ => None,
+                };
+                let forward = if (1..=55).contains(&tick_index) || (85..=120).contains(&tick_index)
+                {
+                    1.0
+                } else if (68..=78).contains(&tick_index) {
+                    0.5
+                } else {
+                    0.0
+                };
+                let fire_weapon = matches!(tick_index, 20 | 26 | 32 | 38 | 44 | 50 | 62)
+                    || ((85..=170).contains(&tick_index) && (tick_index - 85).is_multiple_of(8));
+                let use_medkit_pressed = matches!(tick_index, 72 | 110);
+                GameplayInputState {
+                    forward,
+                    select_weapon_slot,
+                    fire_weapon,
+                    use_medkit_pressed,
+                    ..GameplayInputState::default()
+                }
+            }
         }
     }
 }
@@ -970,8 +1025,8 @@ impl InteractiveGameplayConfig {
 
 /// Tracks held movement/orbit keys, mouse-look camera deltas, and single-tick
 /// edge-triggered actions (`E` enter/exit car, `C` cycle camera, `L` headlights,
-/// `F4` mouse-look lock, `F5` speed limiter, `1`/`2`/`3`/`4`/`Q`/`F`/LMB/`R`
-/// weapons & retry, `F12` screenshot) for the interactive DX12 window loop.
+/// `F4` mouse-look lock, `F5` speed limiter, `1`..`6`/`Q`/`F`/LMB/`R`/`G`
+/// weapons, throwables, medkit & retry, `F12` screenshot) for the interactive DX12 window loop.
 #[derive(Clone, Debug, Default)]
 pub struct InteractiveInputTracker {
     held: HashSet<KeyCode>,
@@ -983,6 +1038,7 @@ pub struct InteractiveInputTracker {
     pending_toggle_holster: bool,
     pending_fire_weapon: bool,
     pending_reload: bool,
+    pending_use_medkit: bool,
     pending_retry: bool,
     pending_screenshot: bool,
     pending_mouse_yaw_delta: f32,
@@ -1037,8 +1093,11 @@ impl InteractiveInputTracker {
                 KeyCode::Digit2 => self.pending_select_weapon = Some(2),
                 KeyCode::Digit3 => self.pending_select_weapon = Some(3),
                 KeyCode::Digit4 => self.pending_select_weapon = Some(4),
+                KeyCode::Digit5 => self.pending_select_weapon = Some(5),
+                KeyCode::Digit6 => self.pending_select_weapon = Some(6),
                 KeyCode::KeyQ => self.pending_toggle_holster = true,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
+                KeyCode::KeyG => self.pending_use_medkit = true,
                 KeyCode::KeyR => {
                     self.pending_reload = true;
                     self.pending_retry = true;
@@ -1107,6 +1166,7 @@ impl InteractiveInputTracker {
         self.pending_toggle_holster = false;
         self.pending_fire_weapon = false;
         self.pending_reload = false;
+        self.pending_use_medkit = false;
         self.pending_retry = false;
         self.pending_screenshot = false;
         self.pending_mouse_yaw_delta = 0.0;
@@ -1139,6 +1199,7 @@ impl InteractiveInputTracker {
         let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
         let reload_weapon = std::mem::take(&mut self.pending_reload);
+        let use_medkit_pressed = std::mem::take(&mut self.pending_use_medkit);
         let retry_game_over = std::mem::take(&mut self.pending_retry);
         let raw_mouse_yaw = std::mem::take(&mut self.pending_mouse_yaw_delta);
         let mouse_yaw_delta = if raw_mouse_yaw.is_finite() {
@@ -1168,6 +1229,7 @@ impl InteractiveInputTracker {
             toggle_holster,
             fire_weapon,
             reload_weapon,
+            use_medkit_pressed,
             retry_game_over,
             look_yaw_delta: yaw_dir * CAMERA_ORBIT_YAW_STEP_RAD + mouse_yaw_delta,
             look_pitch_delta: pitch_dir * CAMERA_ORBIT_PITCH_STEP_RAD + mouse_pitch_delta,
@@ -1938,6 +2000,18 @@ fn build_live_hud_telemetry(
     hud.crosshair_spread = tick_state.crosshair_spread();
     hud.crosshair_hit_flash = tick_state.crosshair_hit_flash();
     hud.engine_smoke_alpha = tick_state.engine_smoke_alpha;
+    let cam_delta_sq = (summary.camera_target[0] - summary.camera_pos[0]).powi(2)
+        + (summary.camera_target[1] - summary.camera_pos[1]).powi(2)
+        + (summary.camera_target[2] - summary.camera_pos[2]).powi(2);
+    if cam_delta_sq.is_finite() && cam_delta_sq > 1e-4 {
+        project_world_fx_with_camera(
+            tick_state,
+            summary.camera_pos,
+            summary.camera_target,
+            16.0 / 9.0,
+            &mut hud,
+        );
+    }
     apply_mise01_hud_overlay(&mut hud, &tick_state.mise01);
     hud
 }
@@ -2160,6 +2234,7 @@ fn execute_scripted_capture(
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
     let mut player_anim_ticked_frames: u64 = 0;
+    let mut max_explosions_observed: usize = 0;
     let mut captured_paths = Vec::new();
     let mut summary = TickSummary {
         player_pos: boot_info.initial_player_pos,
@@ -2197,6 +2272,13 @@ fn execute_scripted_capture(
             if report.player_anim_ticked {
                 player_anim_ticked_frames += 1;
             }
+            max_explosions_observed = max_explosions_observed.max(
+                session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .explosions
+                    .len(),
+            );
             summary = TickSummary::from_report(&report);
         }
 
@@ -2356,6 +2438,44 @@ fn execute_scripted_capture(
             tick_state.mise14_parnik.phase, tick_state.mise14_parnik.distance_to_target_m,
         );
     }
+    if tick_state.campaign_chapter.active {
+        let ch = &tick_state.campaign_chapter;
+        let title = ch
+            .descriptor()
+            .map_or(config.mission.as_str(), |d| d.czech_title);
+        println!(
+            "Campaign chapter summary: title='{}' phase={:?} enemies_alive={}/{} medkit_used={} distance_to_target_m={:.1} next_scene={:?}",
+            title,
+            ch.phase,
+            ch.alive_enemy_count(),
+            ch.enemy_count,
+            ch.medkit_used,
+            ch.distance_to_target_m,
+            session.next_campaign_transition_target(),
+        );
+    }
+    let hostile_shots: u32 = tick_state
+        .hostile_ai
+        .shooters()
+        .iter()
+        .map(|s| s.shots_fired)
+        .sum();
+    if !tick_state.grenade_explosions.projectiles.is_empty()
+        || !tick_state.grenade_explosions.fire_zones.is_empty()
+        || !tick_state.grenade_explosions.explosions.is_empty()
+        || max_explosions_observed > 0
+        || hostile_shots > 0
+    {
+        println!(
+            "Explosions & hostile AI summary: projectiles={} fire_zones={} explosions={} max_explosions={} hostile_shooters={} hostile_shots={}",
+            tick_state.grenade_explosions.projectiles.len(),
+            tick_state.grenade_explosions.fire_zones.len(),
+            tick_state.grenade_explosions.explosions.len(),
+            max_explosions_observed,
+            tick_state.hostile_ai.active_count(),
+            hostile_shots,
+        );
+    }
     Ok(ScriptedCaptureReport {
         mission: config.mission.clone(),
         script: config.script,
@@ -2394,13 +2514,48 @@ fn execute_scripted_capture(
     })
 }
 
-/// Action selected from the in-game 1930s Mafia pause menu (`Esc`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Action selected from the in-game 1930s Mafia pause menu (`Esc`) or an
+/// interactive session exit / chapter-progression transition (`Enter` on completion).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PauseMenuAction {
     Resume,
     RestartMission,
     ReturnToMainMenu,
     QuitApp,
+    NextMission(String),
+}
+
+/// Alias for [`PauseMenuAction`] representing live interactive gameplay exit / transition reasons.
+#[allow(dead_code)]
+pub type InteractiveExitReason = PauseMenuAction;
+
+#[allow(clippy::too_many_arguments)]
+fn handle_next_chapter_enter_key(
+    next_campaign_target: Option<&str>,
+    options_menu_open: bool,
+    full_map_open: bool,
+    pause_menu_open: bool,
+    pending_pause_action: &mut Option<PauseMenuAction>,
+    code: KeyCode,
+    state: ElementState,
+    repeat: bool,
+    is_synthetic: bool,
+) -> bool {
+    if options_menu_open
+        || full_map_open
+        || pause_menu_open
+        || state != ElementState::Pressed
+        || repeat
+        || is_synthetic
+        || !matches!(code, KeyCode::Enter | KeyCode::NumpadEnter)
+    {
+        return false;
+    }
+    let Some(next_scene) = next_campaign_target else {
+        return false;
+    };
+    *pending_pause_action = Some(InteractiveExitReason::NextMission(next_scene.to_string()));
+    true
 }
 
 const PAUSE_MENU_ITEM_COUNT: usize = 5;
@@ -2841,7 +2996,7 @@ impl LiveGameplaySessionController {
             ..TickSummary::default()
         };
         println!(
-            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1/2/3/4/Q/F/LMB/R weapon/reload/retry, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
+            "Lost Heaven Reborn live gameplay ready: mission={} streamed_blocks={} streamed_models={} audio={} attached_sounds={} controls=[WASD move/drive, Shift/Space sprint/handbrake, E enter/exit car, H horn, L headlights, F4 mouse-look lock, F5 speed limiter, Tab/M map, 1..6/Q/F/LMB/R/G weapons/throwables/reload/medkit/retry, Enter next chapter, RMB/Arrows orbit, C camera, F12 screenshot, Esc exit]",
             config.mission,
             bundle.boot_info.initial_streamed_blocks,
             bundle.boot_info.initial_streamed_models,
@@ -3090,6 +3245,19 @@ impl LiveGameplaySessionController {
                 self.last_redraw = Some(Instant::now());
                 self.accumulated_ms = 0;
             }
+            return GameplayKeyOutcome::Continue;
+        }
+        if handle_next_chapter_enter_key(
+            self.session.next_campaign_transition_target(),
+            self.options_menu_open,
+            self.full_map_open,
+            self.pause_menu_open,
+            &mut self.pending_pause_action,
+            code,
+            state,
+            repeat,
+            is_synthetic,
+        ) {
             return GameplayKeyOutcome::Continue;
         }
         let _ = self.input.on_key(code, state, repeat, is_synthetic);
@@ -3661,9 +3829,26 @@ impl ApplicationHandler for InteractiveGameplayApp {
                                     self.config.mission
                                 );
                                 if let Some(old_controller) = self.controller.take() {
-                                    if let Err(error) = old_controller.shutdown() {
-                                        self.fail(event_loop, error);
-                                        return;
+                                    match old_controller.shutdown() {
+                                        Ok(report) => {
+                                            if !report.zero_leaks
+                                                || report.owned_counts_after_disposal
+                                                    != MissionOwnedCounts::default()
+                                            {
+                                                self.fail(
+                                                    event_loop,
+                                                    format!(
+                                                        "Campaign chapter transition leaked mission owners: {:?}",
+                                                        report.owned_counts_after_disposal
+                                                    ),
+                                                );
+                                                return;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            self.fail(event_loop, error);
+                                            return;
+                                        }
                                     }
                                 }
                                 match (
@@ -3688,6 +3873,73 @@ impl ApplicationHandler for InteractiveGameplayApp {
                                             surface_config.clone(),
                                         ) {
                                             Ok(new_controller) => {
+                                                self.controller = Some(new_controller);
+                                                win.request_redraw();
+                                            }
+                                            Err(error) => self.fail(event_loop, error),
+                                        }
+                                    }
+                                    _ => {
+                                        self.exit_requested = true;
+                                        event_loop.exit();
+                                    }
+                                }
+                            }
+                            Some(PauseMenuAction::NextMission(next_scene)) => {
+                                println!(
+                                    "Transitioning standalone campaign from '{}' to next chapter '{}'...",
+                                    self.config.mission, next_scene
+                                );
+                                if let Some(old_controller) = self.controller.take() {
+                                    match old_controller.shutdown() {
+                                        Ok(report) => {
+                                            if !report.zero_leaks
+                                                || report.owned_counts_after_disposal
+                                                    != MissionOwnedCounts::default()
+                                            {
+                                                self.fail(
+                                                    event_loop,
+                                                    format!(
+                                                        "Campaign chapter transition leaked mission owners: {:?}",
+                                                        report.owned_counts_after_disposal
+                                                    ),
+                                                );
+                                                return;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            self.fail(event_loop, error);
+                                            return;
+                                        }
+                                    }
+                                }
+                                self.config.mission = next_scene.clone();
+                                self.config.freeride_selection = next_scene
+                                    .eq_ignore_ascii_case(FREERIDE_MISSION)
+                                    .then(default_freeride_selection);
+                                match (
+                                    self.adapter.as_ref(),
+                                    self.surface_config.as_mut(),
+                                    self.swapchain.as_mut(),
+                                    self.window.as_ref(),
+                                ) {
+                                    (
+                                        Some(adapter),
+                                        Some(surface_config),
+                                        Some(swapchain),
+                                        Some(win),
+                                    ) => {
+                                        let size = win.inner_size();
+                                        surface_config.width = size.width.max(1);
+                                        surface_config.height = size.height.max(1);
+                                        match LiveGameplaySessionController::start_on_swapchain(
+                                            self.config.clone(),
+                                            adapter,
+                                            swapchain,
+                                            surface_config.clone(),
+                                        ) {
+                                            Ok(new_controller) => {
+                                                win.set_title(&new_controller.window_title());
                                                 self.controller = Some(new_controller);
                                                 win.request_redraw();
                                             }
@@ -5992,5 +6244,253 @@ mod tests {
             assert!(!inp.reload_weapon);
             assert!(!inp.toggle_holster);
         }
+    }
+
+    #[test]
+    fn interactive_input_tracker_maps_digit5_digit6_and_key_g_one_shot() {
+        let mut tracker = InteractiveInputTracker::default();
+
+        // Digit5 -> Molotov (slot 5)
+        assert!(!tracker.on_key(KeyCode::Digit5, ElementState::Pressed, false, false));
+        let tick1 = tracker.take_tick_input();
+        assert_eq!(tick1.select_weapon_slot, Some(5));
+        assert!(!tick1.use_medkit_pressed);
+        // One-shot: next tick clears select_weapon_slot.
+        assert_eq!(tracker.take_tick_input().select_weapon_slot, None);
+
+        // Digit6 -> Frag Grenade (slot 6)
+        assert!(!tracker.on_key(KeyCode::Digit6, ElementState::Pressed, false, false));
+        let tick2 = tracker.take_tick_input();
+        assert_eq!(tick2.select_weapon_slot, Some(6));
+        assert!(!tick2.use_medkit_pressed);
+
+        // KeyG -> one-shot Medkit heal
+        assert!(!tracker.on_key(KeyCode::KeyG, ElementState::Pressed, false, false));
+        let tick3 = tracker.take_tick_input();
+        assert!(tick3.use_medkit_pressed);
+        assert!(!tracker.take_tick_input().use_medkit_pressed);
+
+        // Focus loss clears pending medkit trigger.
+        let _ = tracker.on_key(KeyCode::KeyG, ElementState::Pressed, false, false);
+        tracker.on_focus_lost();
+        assert!(!tracker.take_tick_input().use_medkit_pressed);
+    }
+
+    #[test]
+    fn next_chapter_enter_key_emits_interactive_exit_reason_only_without_modals() {
+        let mut pending: Option<InteractiveExitReason> = None;
+
+        // Suppressed when pause/options/map modal is open.
+        for (opts, map, pause) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!handle_next_chapter_enter_key(
+                Some("mise02a-taxi"),
+                opts,
+                map,
+                pause,
+                &mut pending,
+                KeyCode::Enter,
+                ElementState::Pressed,
+                false,
+                false,
+            ));
+            assert_eq!(pending, None);
+        }
+
+        // Suppressed when no target, on release, on repeat, or on synthetic press.
+        assert!(!handle_next_chapter_enter_key(
+            None,
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert!(!handle_next_chapter_enter_key(
+            Some("mise02a-taxi"),
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::Enter,
+            ElementState::Released,
+            false,
+            false,
+        ));
+        assert!(!handle_next_chapter_enter_key(
+            Some("mise02a-taxi"),
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            true,
+            false,
+        ));
+        assert!(!handle_next_chapter_enter_key(
+            Some("mise02a-taxi"),
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            true,
+        ));
+        assert_eq!(pending, None);
+
+        // Active completion + Enter without modals -> NextMission("mise02a-taxi").
+        assert!(handle_next_chapter_enter_key(
+            Some("mise02a-taxi"),
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert_eq!(
+            pending.take(),
+            Some(InteractiveExitReason::NextMission("mise02a-taxi".into()))
+        );
+
+        // NumpadEnter also transitions cleanly.
+        assert!(handle_next_chapter_enter_key(
+            Some("fmv konec"),
+            false,
+            false,
+            false,
+            &mut pending,
+            KeyCode::NumpadEnter,
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        assert_eq!(
+            pending.take(),
+            Some(InteractiveExitReason::NextMission("fmv konec".into()))
+        );
+    }
+
+    #[test]
+    fn molotov_showcase_and_gallery_finale_scripts_parse_and_match_keyframes() {
+        for alias in [
+            "molotov-showcase",
+            "molotov_showcase",
+            "molotov",
+            "grenades",
+            "Molotov-Showcase",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::MolotovShowcase,
+                "failed to parse molotov-showcase alias '{alias}'"
+            );
+        }
+        for alias in [
+            "gallery-finale",
+            "gallery_finale",
+            "gallery",
+            "mise20-galery",
+            "Gallery-Finale",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::GalleryFinale,
+                "failed to parse gallery-finale alias '{alias}'"
+            );
+        }
+
+        // MolotovShowcase: 0..=5 select Molotov (5), tick 8 throw, 10..=45 watch,
+        // tick 50 select Frag Grenade (6), tick 54 throw, 55..=145 watch.
+        for t in 0..=5 {
+            let inp = ScriptedAction::MolotovShowcase.input_for_tick(t, false);
+            assert_eq!(inp.select_weapon_slot, Some(5));
+            assert!(!inp.fire_weapon);
+        }
+        assert!(
+            ScriptedAction::MolotovShowcase
+                .input_for_tick(8, false)
+                .fire_weapon
+        );
+        for t in 10..=45 {
+            assert_eq!(
+                ScriptedAction::MolotovShowcase.input_for_tick(t, false),
+                GameplayInputState::default()
+            );
+        }
+        assert_eq!(
+            ScriptedAction::MolotovShowcase
+                .input_for_tick(50, false)
+                .select_weapon_slot,
+            Some(6)
+        );
+        assert!(
+            ScriptedAction::MolotovShowcase
+                .input_for_tick(54, false)
+                .fire_weapon
+        );
+        for t in 55..=145 {
+            assert_eq!(
+                ScriptedAction::MolotovShowcase.input_for_tick(t, false),
+                GameplayInputState::default()
+            );
+        }
+
+        // GalleryFinale: Thompson (2), advance & bursts, Molotov (5) + throw, G Medkit, return fire.
+        assert_eq!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(0, false)
+                .select_weapon_slot,
+            Some(2)
+        );
+        assert!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(20, false)
+                .fire_weapon
+        );
+        assert_eq!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(20, false)
+                .forward,
+            1.0
+        );
+        assert_eq!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(56, false)
+                .select_weapon_slot,
+            Some(5)
+        );
+        assert!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(62, false)
+                .fire_weapon
+        );
+        assert!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(72, false)
+                .use_medkit_pressed
+        );
+        assert_eq!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(80, false)
+                .select_weapon_slot,
+            Some(2)
+        );
+        assert!(
+            ScriptedAction::GalleryFinale
+                .input_for_tick(93, false)
+                .fire_weapon
+        );
     }
 }

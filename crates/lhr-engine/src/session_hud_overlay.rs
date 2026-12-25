@@ -209,8 +209,54 @@ pub struct SceneSelectorOverlay {
     pub footer_hint: String,
 }
 
+/// Screen-projected thrown Molotov cocktail or Frag Grenade projectile for HUD FX rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ThrownProjectileHudFx {
+    pub screen_x_norm: f32,
+    pub screen_y_norm: f32,
+    pub scale: f32,
+    pub is_molotov: bool,
+    pub spin_rad: f32,
+}
+
+/// Screen-projected burning Molotov fire pool for HUD FX rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FireZoneHudFx {
+    pub screen_x_norm: f32,
+    pub screen_y_norm: f32,
+    pub radius_norm: f32,
+    pub intensity: f32,
+    pub phase: f32,
+}
+
+/// Screen-projected expanding `NewExplosion` fireball & blast smoke halo for HUD FX rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExplosionHudFx {
+    pub screen_x_norm: f32,
+    pub screen_y_norm: f32,
+    pub radius_norm: f32,
+    pub progress: f32,
+}
+
+/// Canonical 1930s Czech HUD weapon plate label for 1-based slots `1..=6`
+/// (`1` = Colt 1911, `2` = Thompson 1928, `3` = Pump Shotgun,
+/// `4` = Baseballka, `5` = Molotov, `6` = Granát).
+pub fn weapon_slot_label(slot_1based: usize) -> Option<&'static str> {
+    match slot_1based {
+        1 => Some("COLT 1911"),
+        2 => Some("THOMPSON 1928"),
+        3 => Some("PUMP SHOTGUN"),
+        4 => Some("BASEBALLKA"),
+        5 => Some("MOLOTOV"),
+        6 => Some("GRANÁT"),
+        _ => None,
+    }
+}
+
 /// Type alias for [`LiveHudTelemetry`].
 pub type HudState = LiveHudTelemetry;
+/// Type alias for [`LiveHudTelemetry`].
+pub type HudTelemetry = LiveHudTelemetry;
 
 /// Live per-frame gameplay HUD telemetry snapshot.
 #[derive(Clone, Debug, PartialEq)]
@@ -311,6 +357,24 @@ pub struct LiveHudTelemetry {
     pub engine_smoke_alpha: f32,
     /// Live screen-space gunfire ballistics FX state (muzzle star, tracers, casings, sparks).
     pub ballistics_fx: crate::ballistics_fx::BallisticsFxState,
+    /// Screen-projected thrown Molotov bottles & Frag Grenades in flight.
+    pub thrown_projectiles: Vec<ThrownProjectileHudFx>,
+    /// Screen-projected burning Molotov fire pools.
+    pub fire_zones: Vec<FireZoneHudFx>,
+    /// Screen-projected expanding `NewExplosion` fireballs & blast halos.
+    pub explosions: Vec<ExplosionHudFx>,
+    /// Authentic `C_human.cpp:3897` crimson blood droplet intensity on screen (`0.0..=1.0`).
+    pub blood_splash_alpha: f32,
+    /// World `[x, z]` positions of hostile gangsters/enemies rendered as crimson diamonds on radar.
+    pub hostile_blips: Vec<[f32; 2]>,
+    /// Optional world `[x, z]` position of a nearby wall Medkit rendered as an emerald cross on radar.
+    pub medkit_blip: Option<[f32; 2]>,
+    /// Optional contextual interaction prompt pill rendered cleanly above the subtitle bar
+    /// (e.g. `"[G] Lékárnička (+50 HP)"` or `"[Enter] Další kapitola -> ..."`).
+    pub interaction_prompt: Option<String>,
+    /// Optional 1930s Mafia chapter title or chapter-complete banner
+    /// (e.g. `"KAPITOLA 8 — KNĚZ (HOTEL CORLEONE)"`).
+    pub chapter_banner: Option<String>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -362,6 +426,14 @@ impl Default for LiveHudTelemetry {
             crosshair_hit_flash: 0.0,
             engine_smoke_alpha: 0.0,
             ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
+            thrown_projectiles: Vec::new(),
+            fire_zones: Vec::new(),
+            explosions: Vec::new(),
+            blood_splash_alpha: 0.0,
+            hostile_blips: Vec::new(),
+            medkit_blip: None,
+            interaction_prompt: None,
+            chapter_banner: None,
         }
     }
 }
@@ -381,6 +453,297 @@ pub struct HudQuad {
     pub ndc_positions: [[f32; 2]; 4],
     /// Normalized RGBA color (`0.0..=1.0`).
     pub color: [f32; 4],
+}
+
+/// Default vertical field of view (radians) used for 3D->2D world FX HUD projection (~50°).
+const HUD_PROJECTION_VFOV_RAD: f32 = 50.0_f32 * std::f32::consts::PI / 180.0;
+/// Default aspect ratio used for 3D->2D world FX HUD projection (16:9).
+const HUD_PROJECTION_ASPECT: f32 = 16.0 / 9.0;
+/// Minimum camera-forward depth (in meters) required to project a 3D world point onto the HUD.
+const HUD_PROJECTION_NEAR_Z: f32 = 0.2;
+
+/// Orthonormal left-handed PC world camera basis used to project 3D throwables,
+/// Molotov fire pools, and `NewExplosion` fireballs into normalized `[0, 1]` screen coords.
+#[derive(Clone, Copy, Debug)]
+struct CameraProjectionBasis {
+    pos: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    fwd: [f32; 3],
+    tan_half_x: f32,
+    tan_half_y: f32,
+}
+
+impl CameraProjectionBasis {
+    fn from_look_at(
+        camera_pos: [f32; 3],
+        camera_target: [f32; 3],
+        vfov_rad: f32,
+        aspect: f32,
+    ) -> Option<Self> {
+        if !camera_pos.iter().all(|c| c.is_finite())
+            || !camera_target.iter().all(|c| c.is_finite())
+            || !vfov_rad.is_finite()
+            || !aspect.is_finite()
+            || vfov_rad <= 0.05
+            || vfov_rad >= std::f32::consts::PI - 0.05
+            || aspect <= 0.1
+        {
+            return None;
+        }
+        let dx = camera_target[0] - camera_pos[0];
+        let dy = camera_target[1] - camera_pos[1];
+        let dz = camera_target[2] - camera_pos[2];
+        let len_sq = dx * dx + dy * dy + dz * dz;
+        if !len_sq.is_finite() || len_sq < 1e-8 {
+            return None;
+        }
+        let inv_len = len_sq.sqrt().recip();
+        let fwd = [dx * inv_len, dy * inv_len, dz * inv_len];
+
+        // PC source space is left-handed (+X right, +Y up, +Z forward):
+        // right = normalize(world_up x fwd), up = normalize(fwd x right).
+        let world_up = if fwd[1].abs() < 0.99 {
+            [0.0_f32, 1.0, 0.0]
+        } else {
+            [0.0_f32, 0.0, 1.0]
+        };
+        let rx = world_up[1] * fwd[2] - world_up[2] * fwd[1];
+        let ry = world_up[2] * fwd[0] - world_up[0] * fwd[2];
+        let rz = world_up[0] * fwd[1] - world_up[1] * fwd[0];
+        let r_len_sq = rx * rx + ry * ry + rz * rz;
+        if !r_len_sq.is_finite() || r_len_sq < 1e-8 {
+            return None;
+        }
+        let r_inv = r_len_sq.sqrt().recip();
+        let right = [rx * r_inv, ry * r_inv, rz * r_inv];
+
+        let ux = fwd[1] * right[2] - fwd[2] * right[1];
+        let uy = fwd[2] * right[0] - fwd[0] * right[2];
+        let uz = fwd[0] * right[1] - fwd[1] * right[0];
+        let u_len_sq = ux * ux + uy * uy + uz * uz;
+        if !u_len_sq.is_finite() || u_len_sq < 1e-8 {
+            return None;
+        }
+        let u_inv = u_len_sq.sqrt().recip();
+        let up = [ux * u_inv, uy * u_inv, uz * u_inv];
+
+        let tan_half_y = (vfov_rad * 0.5).tan();
+        let tan_half_x = tan_half_y * aspect;
+        if !tan_half_y.is_finite()
+            || !tan_half_x.is_finite()
+            || tan_half_y <= 1e-5
+            || tan_half_x <= 1e-5
+        {
+            return None;
+        }
+
+        Some(Self {
+            pos: camera_pos,
+            right,
+            up,
+            fwd,
+            tan_half_x,
+            tan_half_y,
+        })
+    }
+
+    fn project_point(&self, world_pos: [f32; 3]) -> Option<(f32, f32, f32)> {
+        if !world_pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let dx = world_pos[0] - self.pos[0];
+        let dy = world_pos[1] - self.pos[1];
+        let dz = world_pos[2] - self.pos[2];
+        let z_cam = dx * self.fwd[0] + dy * self.fwd[1] + dz * self.fwd[2];
+        if !z_cam.is_finite() || z_cam <= HUD_PROJECTION_NEAR_Z {
+            return None;
+        }
+        let x_cam = dx * self.right[0] + dy * self.right[1] + dz * self.right[2];
+        let y_cam = dx * self.up[0] + dy * self.up[1] + dz * self.up[2];
+        let ndc_x = x_cam / (z_cam * self.tan_half_x);
+        let ndc_y = y_cam / (z_cam * self.tan_half_y);
+        let sx = 0.5 + 0.5 * ndc_x;
+        let sy = 0.5 - 0.5 * ndc_y;
+        if sx.is_finite() && sy.is_finite() {
+            Some((sx, sy, z_cam))
+        } else {
+            None
+        }
+    }
+}
+
+/// Project active 3D thrown projectiles, Molotov fire zones, and `NewExplosion`
+/// fireballs from `gs.grenade_explosions` into screen-normalized HUD FX lists
+/// using the supplied `(camera_pos, camera_target)` basis (~50° vertical FOV).
+///
+/// Performs zero heap allocations when all three source buffers are empty.
+pub fn project_world_fx_with_camera(
+    gs: &crate::mission_load_session::GameplaySessionState,
+    camera_pos: [f32; 3],
+    camera_target: [f32; 3],
+    aspect: f32,
+    telemetry: &mut LiveHudTelemetry,
+) {
+    if !telemetry.thrown_projectiles.is_empty() {
+        telemetry.thrown_projectiles.clear();
+    }
+    if !telemetry.fire_zones.is_empty() {
+        telemetry.fire_zones.clear();
+    }
+    if !telemetry.explosions.is_empty() {
+        telemetry.explosions.clear();
+    }
+
+    let ge = &gs.grenade_explosions;
+    if ge.projectiles.is_empty() && ge.fire_zones.is_empty() && ge.explosions.is_empty() {
+        return;
+    }
+    let Some(basis) = CameraProjectionBasis::from_look_at(
+        camera_pos,
+        camera_target,
+        HUD_PROJECTION_VFOV_RAD,
+        aspect,
+    ) else {
+        return;
+    };
+
+    for proj in &ge.projectiles {
+        let Some((sx, sy, z_cam)) = basis.project_point(proj.pos) else {
+            continue;
+        };
+        if !(-0.25..=1.25).contains(&sx) || !(-0.25..=1.25).contains(&sy) {
+            continue;
+        }
+        let scale = (5.0 / z_cam).clamp(0.25, 2.5);
+        telemetry.thrown_projectiles.push(ThrownProjectileHudFx {
+            screen_x_norm: sx,
+            screen_y_norm: sy,
+            scale,
+            is_molotov: proj.kind == crate::grenade_explosions::ThrowableKind::Molotov,
+            spin_rad: sanitize_finite(proj.spin_angle_rad),
+        });
+    }
+
+    for zone in &ge.fire_zones {
+        let intensity = sanitize_unit(zone.intensity());
+        if intensity <= 0.01 || !zone.radius_m.is_finite() || zone.radius_m <= 0.0 {
+            continue;
+        }
+        let Some((sx, sy, z_cam)) = basis.project_point(zone.pos) else {
+            continue;
+        };
+        if !(-0.5..=1.5).contains(&sx) || !(-0.5..=1.5).contains(&sy) {
+            continue;
+        }
+        let radius_norm = (zone.radius_m / (2.0 * z_cam * basis.tan_half_y)).clamp(0.012, 0.55);
+        telemetry.fire_zones.push(FireZoneHudFx {
+            screen_x_norm: sx,
+            screen_y_norm: sy,
+            radius_norm,
+            intensity,
+            phase: sanitize_finite(zone.flicker_phase),
+        });
+    }
+
+    for exp in &ge.explosions {
+        let progress = exp.fireball_progress();
+        if !progress.is_finite()
+            || progress < 0.0
+            || progress >= 1.0
+            || !exp.radius_m.is_finite()
+            || exp.radius_m <= 0.0
+        {
+            continue;
+        }
+        let Some((sx, sy, z_cam)) = basis.project_point(exp.pos) else {
+            continue;
+        };
+        if !(-0.5..=1.5).contains(&sx) || !(-0.5..=1.5).contains(&sy) {
+            continue;
+        }
+        let radius_norm = (exp.radius_m / (2.0 * z_cam * basis.tan_half_y)).clamp(0.02, 0.65);
+        telemetry.explosions.push(ExplosionHudFx {
+            screen_x_norm: sx,
+            screen_y_norm: sy,
+            radius_norm,
+            progress,
+        });
+    }
+}
+
+fn resolve_session_camera_pose(
+    session: &MissionLoadSession,
+    in_car: bool,
+    player_pos: [f32; 3],
+    player_yaw_rad: f32,
+) -> ([f32; 3], [f32; 3]) {
+    if let Ok(Some(scene_key)) = session.scene() {
+        let arena = session.arena();
+        if let Ok(Some(cam_key)) = arena.scene_active_camera(scene_key) {
+            if let Ok(state) = arena.state(cam_key.frame()) {
+                let m = if frm_wmat_valid(state.flags) {
+                    state.world.elements
+                } else {
+                    state.local.elements
+                };
+                let cam_pos = [m[12], m[13], m[14]];
+                let fwd = [m[8], m[9], m[10]];
+                let fwd_len_sq = fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2];
+                if cam_pos.iter().all(|c| c.is_finite())
+                    && fwd.iter().all(|c| c.is_finite())
+                    && fwd_len_sq > 1e-6
+                {
+                    let inv = fwd_len_sq.sqrt().recip();
+                    let cam_target = [
+                        cam_pos[0] + fwd[0] * inv * 10.0,
+                        cam_pos[1] + fwd[1] * inv * 10.0,
+                        cam_pos[2] + fwd[2] * inv * 10.0,
+                    ];
+                    return (cam_pos, cam_target);
+                }
+            }
+        }
+    }
+
+    let gs = session.gameplay_tick_state();
+    let px = sanitize_finite(player_pos[0]);
+    let py = sanitize_finite(player_pos[1]);
+    let pz = sanitize_finite(player_pos[2]);
+    let orbit_yaw = sanitize_finite(player_yaw_rad + gs.camera_yaw_offset);
+    let pitch = sanitize_finite(gs.camera_pitch).clamp(-0.6, 0.6);
+    let (sin_y, cos_y) = orbit_yaw.sin_cos();
+    let (sin_p, cos_p) = pitch.sin_cos();
+
+    if gs.camera_distance_mode == 2 {
+        let (fwd_offset, eye_height) = if in_car { (0.45, 1.45) } else { (0.15, 1.65) };
+        let cam_pos = [
+            px + sin_y * fwd_offset,
+            py + eye_height,
+            pz + cos_y * fwd_offset,
+        ];
+        let cam_target = [
+            cam_pos[0] + sin_y * cos_p * 10.0,
+            cam_pos[1] - sin_p * 10.0,
+            cam_pos[2] + cos_y * cos_p * 10.0,
+        ];
+        (cam_pos, cam_target)
+    } else {
+        let (dist, height, target_height) = match (in_car, gs.camera_distance_mode) {
+            (true, 1) => (7.8_f32, 2.8_f32, 1.35_f32),
+            (true, _) => (5.8_f32, 2.15_f32, 1.25_f32),
+            (false, 1) => (5.2_f32, 2.2_f32, 1.50_f32),
+            (false, _) => (3.6_f32, 1.85_f32, 1.45_f32),
+        };
+        let horiz = dist * cos_p.max(0.25);
+        let cam_pos = [
+            px - sin_y * horiz,
+            py + height + dist * sin_p,
+            pz - cos_y * horiz,
+        ];
+        let cam_target = [px, py + target_height, pz];
+        (cam_pos, cam_target)
+    }
 }
 
 /// Build a [`LiveHudTelemetry`] snapshot from a live [`MissionLoadSession`],
@@ -729,9 +1092,113 @@ pub fn telemetry_from_session_with_text(
                 });
             }
         }
+    } else if !tick_state.mise01.active && tick_state.campaign_chapter.active {
+        let chapter = &tick_state.campaign_chapter;
+        if let Some(obj) = chapter.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (chapter.phase != crate::campaign_missions::ChapterPhase::Complete)
+            .then_some(chapter.distance_to_target_m);
+        if subtitle_text.is_none() {
+            subtitle_text = chapter.subtitle_text().map(str::to_string);
+        }
+        if mission_banner.is_none() {
+            mission_banner = chapter.mission_banner().map(str::to_string);
+        }
+        if status_toast.is_none() {
+            status_toast = chapter.active_toast().map(str::to_string);
+        }
+        if let Some(wp) = chapter.target_blip() {
+            if wp[0].is_finite() && wp[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: wp,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
     }
 
-    LiveHudTelemetry {
+    let blood_splash_alpha = (combat.blood_splash_ms as f32 / 360.0)
+        .clamp(0.0, 1.0)
+        .max(tick_state.hostile_ai.blood_splash_alpha());
+
+    let mut hostile_blips = Vec::new();
+    if tick_state.campaign_chapter.active {
+        for xz in tick_state.campaign_chapter.enemy_blips() {
+            if xz[0].is_finite() && xz[1].is_finite() {
+                hostile_blips.push(xz);
+            }
+        }
+    }
+    for shooter in tick_state.hostile_ai.shooters() {
+        if shooter.health <= 0 {
+            continue;
+        }
+        let xz = [shooter.pos[0], shooter.pos[2]];
+        if !xz[0].is_finite() || !xz[1].is_finite() {
+            continue;
+        }
+        let duplicate = hostile_blips.iter().any(|existing| {
+            let dx = existing[0] - xz[0];
+            let dz = existing[1] - xz[1];
+            dx * dx + dz * dz <= 0.04
+        });
+        if !duplicate {
+            hostile_blips.push(xz);
+        }
+    }
+
+    let medkit_blip = tick_state
+        .campaign_chapter
+        .medkit_blip()
+        .filter(|xz| xz[0].is_finite() && xz[1].is_finite());
+
+    let next_transition_target = session.next_campaign_transition_target();
+
+    let chapter_banner = if next_transition_target.is_some() {
+        Some("MISE SPLNĚNA — STISKNI ENTER PRO DALŠÍ KAPITOLU".to_string())
+    } else if tick_state.elapsed_ms < 4000 {
+        let lookup_name = if !tick_state.active_mission_name.is_empty() {
+            tick_state.active_mission_name.as_str()
+        } else {
+            mission_label
+        };
+        crate::campaign_missions::chapter_descriptor_for_mission(lookup_name).map(|desc| {
+            if desc.chapter_number > 0 {
+                format!("KAPITOLA {} — {}", desc.chapter_number, desc.czech_title)
+            } else {
+                desc.czech_title.to_string()
+            }
+        })
+    } else {
+        None
+    };
+
+    let interaction_prompt = if let Some(next_scene) = next_transition_target {
+        Some(format!("[Enter] Další kapitola -> {next_scene}"))
+    } else if let Some(medkit_xz) = medkit_blip {
+        if player_pos[0].is_finite()
+            && player_pos[2].is_finite()
+            && (medkit_xz[0] - player_pos[0]).hypot(medkit_xz[1] - player_pos[2])
+                <= crate::campaign_missions::CHAPTER_MEDKIT_RADIUS_M
+        {
+            Some("[G] Lékárnička (+50 HP)".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let weapon_label = Some(
+        weapon_slot_label(tick_state.weapons.active_slot + 1)
+            .unwrap_or(active_weapon.label)
+            .to_string(),
+    );
+    let weapon_ammo = (active_weapon.mag_size > 0 || active_weapon.is_throwable)
+        .then_some((active_weapon.loaded, active_weapon.reserve));
+
+    let mut telemetry = LiveHudTelemetry {
         health,
         max_health,
         in_car,
@@ -754,9 +1221,8 @@ pub fn telemetry_from_session_with_text(
         fps_or_tick: tick,
         police_alert,
         police_progress,
-        weapon_label: Some(active_weapon.label.to_string()),
-        weapon_ammo: (active_weapon.mag_size > 0)
-            .then_some((active_weapon.loaded, active_weapon.reserve)),
+        weapon_label,
+        weapon_ammo,
         weapon_holstered: tick_state.weapons.holstered,
         headlights_on,
         is_night_mission: false,
@@ -783,7 +1249,32 @@ pub fn telemetry_from_session_with_text(
         crosshair_hit_flash: 0.0,
         engine_smoke_alpha: 0.0,
         ballistics_fx: tick_state.ballistics_fx.clone(),
+        thrown_projectiles: Vec::new(),
+        fire_zones: Vec::new(),
+        explosions: Vec::new(),
+        blood_splash_alpha,
+        hostile_blips,
+        medkit_blip,
+        interaction_prompt,
+        chapter_banner,
+    };
+
+    if !tick_state.grenade_explosions.projectiles.is_empty()
+        || !tick_state.grenade_explosions.fire_zones.is_empty()
+        || !tick_state.grenade_explosions.explosions.is_empty()
+    {
+        let (camera_pos, camera_target) =
+            resolve_session_camera_pose(session, in_car, player_pos, player_yaw_rad);
+        project_world_fx_with_camera(
+            tick_state,
+            camera_pos,
+            camera_target,
+            HUD_PROJECTION_ASPECT,
+            &mut telemetry,
+        );
     }
+
+    telemetry
 }
 
 /// Convert a [`HudQuad`] into an untextured solid-color [`lhr_render::Mesh`]
@@ -1037,6 +1528,75 @@ pub fn build_hud_overlay_vertices(
                 blip_half * 2.0,
                 blip_half * 2.0,
                 rgba_u8_to_f32(color),
+            );
+        }
+    }
+    // Hostile gangster/enemy crimson diamond blips (clipped strictly inside radar circle).
+    let hostile_half = (3.3 * layout.scale).max(1.3);
+    for &hostile_xz in &telemetry.hostile_blips {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            hostile_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        ) {
+            let bx = layout.radar_cx + ox;
+            let by = layout.radar_cy + oy;
+            push_diamond_quad(
+                &mut quads,
+                w,
+                h,
+                bx,
+                by,
+                hostile_half + (0.9 * layout.scale).max(0.5),
+                rgba_u8_to_f32([18, 4, 4, 235]),
+            );
+            push_diamond_quad(
+                &mut quads,
+                w,
+                h,
+                bx,
+                by,
+                hostile_half,
+                rgba_u8_to_f32(COL_RADAR_HOSTILE_CRIMSON),
+            );
+        }
+    }
+    // Nearby wall Medkit bright emerald green cross blip.
+    if let Some(medkit_xz) = telemetry.medkit_blip {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            medkit_xz,
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        ) {
+            let bx = layout.radar_cx + ox;
+            let by = layout.radar_cy + oy;
+            let arm = (3.6 * layout.scale).max(1.4);
+            let thick = (1.6 * layout.scale).max(0.8);
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                bx - arm,
+                by - thick * 0.5,
+                arm * 2.0,
+                thick,
+                rgba_u8_to_f32(COL_RADAR_MEDKIT_EMERALD),
+            );
+            push_rect_quad(
+                &mut quads,
+                w,
+                h,
+                bx - thick * 0.5,
+                by - arm,
+                thick,
+                arm * 2.0,
+                rgba_u8_to_f32(COL_RADAR_MEDKIT_EMERALD),
             );
         }
     }
@@ -1689,7 +2249,9 @@ pub fn composite_hud_rgba8_with_assets(
     draw_engine_damage_smoke(&mut canvas, telemetry);
     draw_muzzle_flash(&mut canvas, telemetry);
     draw_ballistics_fx(&mut canvas, &layout, telemetry);
+    draw_explosions_and_fire_fx(&mut canvas, &layout, telemetry);
     draw_damage_flash(&mut canvas, telemetry);
+    draw_blood_splash(&mut canvas, &layout, telemetry);
     draw_radar_widget(&mut canvas, &layout, telemetry, assets);
     draw_cash_badge(&mut canvas, &layout, telemetry, assets);
     draw_health_card(&mut canvas, &layout, telemetry, assets);
@@ -1705,7 +2267,9 @@ pub fn composite_hud_rgba8_with_assets(
     }
     draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
     draw_mission_banner(&mut canvas, &layout, telemetry, assets);
+    draw_chapter_banner(&mut canvas, &layout, telemetry, assets);
     draw_status_toast(&mut canvas, &layout, telemetry, assets);
+    draw_interaction_prompt(&mut canvas, &layout, telemetry, assets);
     draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
     draw_objective_card(&mut canvas, &layout, telemetry, assets);
     if let Some(ref selector) = telemetry.scene_selector {
@@ -1783,8 +2347,15 @@ const COL_RADAR_OBJECTIVE_GOLD: [u8; 4] = [255, 212, 64, 255];
 const COL_RADAR_OBJECTIVE_BORDER: [u8; 4] = [44, 28, 8, 245];
 const COL_RADAR_PURSUER_CRIMSON: [u8; 4] = [238, 28, 28, 255];
 const COL_RADAR_PURSUER_RING: [u8; 4] = [255, 118, 96, 235];
+const COL_RADAR_HOSTILE_CRIMSON: [u8; 4] = [232, 26, 26, 255];
+const COL_RADAR_MEDKIT_EMERALD: [u8; 4] = [44, 232, 108, 255];
 const COL_MISSION_BANNER_BG: [u8; 4] = [84, 14, 14, 236];
 const COL_MISSION_BANNER_INNER: [u8; 4] = [56, 10, 10, 224];
+const COL_CHAPTER_BANNER_BG: [u8; 4] = [26, 15, 13, 238];
+const COL_CHAPTER_BANNER_INNER: [u8; 4] = [44, 19, 15, 228];
+const COL_PROMPT_PILL_BG: [u8; 4] = [18, 22, 18, 228];
+const COL_WEAPON_MOLOTOV_ORANGE: [u8; 4] = [244, 118, 32, 255];
+const COL_WEAPON_GRENADE_OLIVE: [u8; 4] = [136, 168, 76, 255];
 const COL_MODAL_SCRIM: [u8; 4] = [8, 7, 6, 178];
 const COL_MODAL_BG: [u8; 4] = [18, 15, 13, 242];
 const COL_MODAL_HEADER_BG: [u8; 4] = [44, 14, 14, 244];
@@ -2260,6 +2831,50 @@ impl Canvas<'_> {
                 let dist = (dx * dx + dy * dy).sqrt();
                 let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Soft radial-falloff disc for smoke plumes, embers, and explosion halos.
+    fn fill_soft_disc_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        color: [u8; 4],
+        peak_alpha: f32,
+    ) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !rx.is_finite()
+            || !ry.is_finite()
+            || !peak_alpha.is_finite()
+            || rx <= 0.25
+            || ry <= 0.25
+            || peak_alpha <= 0.002
+        {
+            return;
+        }
+        let peak = peak_alpha.clamp(0.0, 1.0);
+        let ix0 = ((cx - rx).floor() as i32).max(0);
+        let iy0 = ((cy - ry).floor() as i32).max(0);
+        let ix1 = ((cx + rx).ceil() as i32).min(self.width);
+        let iy1 = ((cy + ry).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let ny = ((y as f32 + 0.5) - cy) / ry;
+            let ny2 = ny * ny;
+            for x in ix0..ix1 {
+                let nx = ((x as f32 + 0.5) - cx) / rx;
+                let dist_sq = nx * nx + ny2;
+                if dist_sq >= 1.0 {
+                    continue;
+                }
+                let falloff = 1.0 - dist_sq.sqrt();
+                let cov = falloff * falloff * peak;
+                if cov > 0.002 {
                     self.blend_pixel(x, y, color, cov);
                 }
             }
@@ -2853,6 +3468,100 @@ fn draw_radar_widget(
                 }
                 _ => {}
             }
+        }
+    }
+
+    // Hostile gangster/enemy blips: crisp crimson diamonds strictly clipped inside r_in.
+    let hostile_half = (3.3 * sc).max(1.3);
+    for &hostile_xz in &telemetry.hostile_blips {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            hostile_xz,
+            RADAR_WORLD_RANGE_METERS,
+            r_in,
+            sc,
+        ) {
+            let bx = cx + ox;
+            let by = cy + oy;
+            canvas.fill_diamond_clipped_aa(
+                bx,
+                by,
+                hostile_half + (1.0 * sc).max(0.6),
+                [18, 4, 4, 235],
+                cx,
+                cy,
+                r_in,
+            );
+            canvas.fill_diamond_clipped_aa(
+                bx,
+                by,
+                hostile_half,
+                COL_RADAR_HOSTILE_CRIMSON,
+                cx,
+                cy,
+                r_in,
+            );
+            canvas.fill_diamond_clipped_aa(
+                bx,
+                by,
+                (hostile_half * 0.35).max(0.5),
+                [255, 112, 96, 240],
+                cx,
+                cy,
+                r_in,
+            );
+        }
+    }
+
+    // Nearby wall Medkit blip: bright emerald green cross (+) strictly clipped inside r_in.
+    if let Some(medkit_xz) = telemetry.medkit_blip {
+        if let Some([ox, oy]) = world_to_radar_offset(
+            telemetry.player_pos,
+            yaw,
+            medkit_xz,
+            RADAR_WORLD_RANGE_METERS,
+            r_in,
+            sc,
+        ) {
+            let bx = cx + ox;
+            let by = cy + oy;
+            let arm = (3.8 * sc).max(1.5);
+            let thick = (1.3 * sc).max(0.6);
+            canvas.fill_circle_clipped_aa(
+                bx,
+                by,
+                arm + (1.2 * sc).max(0.6),
+                [8, 22, 12, 225],
+                cx,
+                cy,
+                r_in,
+            );
+            canvas.draw_tapered_segment_aa(
+                [bx - arm, by],
+                [bx + arm, by],
+                thick,
+                thick,
+                COL_RADAR_MEDKIT_EMERALD,
+                Some((cx, cy, r_in)),
+            );
+            canvas.draw_tapered_segment_aa(
+                [bx, by - arm],
+                [bx, by + arm],
+                thick,
+                thick,
+                COL_RADAR_MEDKIT_EMERALD,
+                Some((cx, cy, r_in)),
+            );
+            canvas.fill_circle_clipped_aa(
+                bx,
+                by,
+                (thick * 0.72).max(0.45),
+                [196, 255, 214, 245],
+                cx,
+                cy,
+                r_in,
+            );
         }
     }
 
@@ -4122,6 +4831,23 @@ struct PoliceAlertGeometry {
     progress: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThrowableWeaponKind {
+    Molotov,
+    Grenade,
+}
+
+fn classify_throwable_weapon(label: &str) -> Option<ThrowableWeaponKind> {
+    let folded: String = label.chars().map(fold_hud_char).collect();
+    if folded.contains("MOLOTOV") {
+        Some(ThrowableWeaponKind::Molotov)
+    } else if folded.contains("GRANAT") || folded.contains("GRENADE") {
+        Some(ThrowableWeaponKind::Grenade)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 struct WeaponCardGeometry {
     x: f32,
@@ -4134,6 +4860,7 @@ struct WeaponCardGeometry {
     status_text: String,
     holstered: bool,
     empty_mag: bool,
+    throwable: Option<ThrowableWeaponKind>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4396,11 +5123,16 @@ fn weapon_card_geometry(
     let max_chars = ((inner_w / 6.0).floor() as usize).max(6);
     let first_line = cleaned.lines().next().unwrap_or(&cleaned);
     let weapon_name = truncate_with_ellipsis(first_line, max_chars);
+    let throwable = classify_throwable_weapon(&cleaned);
 
     let (status_text, empty_mag) = if telemetry.weapon_holstered {
         ("POUZDRO".to_string(), false)
     } else if let Some((loaded, reserve)) = telemetry.weapon_ammo {
-        (format!("{loaded} / {reserve}"), loaded == 0)
+        if throwable.is_some() && reserve == 0 {
+            (format!("{loaded} KS"), loaded == 0)
+        } else {
+            (format!("{loaded} / {reserve}"), loaded == 0)
+        }
     } else {
         ("PRIPRAVENO".to_string(), false)
     };
@@ -4416,6 +5148,7 @@ fn weapon_card_geometry(
         status_text,
         holstered: telemetry.weapon_holstered,
         empty_mag,
+        throwable,
     })
 }
 
@@ -4486,6 +5219,23 @@ fn draw_weapon_card(
             0.96,
         );
 
+        if let Some(kind) = geom.throwable {
+            if !geom.holstered && !geom.empty_mag {
+                let accent = match kind {
+                    ThrowableWeaponKind::Molotov => COL_WEAPON_MOLOTOV_ORANGE,
+                    ThrowableWeaponKind::Grenade => COL_WEAPON_GRENADE_OLIVE,
+                };
+                let bar_w = (3.0 * sc).max(1.0);
+                canvas.fill_rect(
+                    px + (2.0 * sc).max(1.0),
+                    py + (3.0 * sc).max(1.0),
+                    bar_w,
+                    (plate_h - (6.0 * sc).max(2.0)).max(1.0),
+                    accent,
+                );
+            }
+        }
+
         if sc >= 0.55 {
             let font = hud_font(assets);
             let line_h = (12.0 * sc).clamp(9.0, 14.0);
@@ -4513,7 +5263,11 @@ fn draw_weapon_card(
             } else if geom.empty_mag {
                 COL_CRIMSON_BRIGHT
             } else {
-                COL_BRASS_HIGHLIGHT
+                match geom.throwable {
+                    Some(ThrowableWeaponKind::Molotov) => COL_WEAPON_MOLOTOV_ORANGE,
+                    Some(ThrowableWeaponKind::Grenade) => COL_WEAPON_GRENADE_OLIVE,
+                    None => COL_BRASS_HIGHLIGHT,
+                }
             };
             let status_str = if is_reloading {
                 "PŘEBÍJENÍ..."
@@ -4576,7 +5330,11 @@ fn draw_weapon_card(
     } else if geom.empty_mag {
         COL_CRIMSON_BRIGHT
     } else {
-        COL_BRASS_HIGHLIGHT
+        match geom.throwable {
+            Some(ThrowableWeaponKind::Molotov) => COL_WEAPON_MOLOTOV_ORANGE,
+            Some(ThrowableWeaponKind::Grenade) => COL_WEAPON_GRENADE_OLIVE,
+            None => COL_BRASS_HIGHLIGHT,
+        }
     };
     canvas.fill_rect(stripe_x, stripe_y, stripe_w, stripe_h, stripe_col);
 
@@ -4612,7 +5370,11 @@ fn draw_weapon_card(
         } else if geom.empty_mag {
             COL_CRIMSON_BRIGHT
         } else {
-            COL_BRASS_HIGHLIGHT
+            match geom.throwable {
+                Some(ThrowableWeaponKind::Molotov) => COL_WEAPON_MOLOTOV_ORANGE,
+                Some(ThrowableWeaponKind::Grenade) => COL_WEAPON_GRENADE_OLIVE,
+                None => COL_BRASS_HIGHLIGHT,
+            }
         };
         let status_str = if is_reloading {
             "PŘEBÍJENÍ..."
@@ -4624,7 +5386,23 @@ fn draw_weapon_card(
         canvas.draw_hud_text(text_x, bot_y, status_str, font, line_h, 1, status_col, true);
 
         if !geom.holstered && !is_reloading && telemetry.weapon_ammo.is_some() {
-            let tag = if font.is_some() { "NÁBOJE" } else { "NABOJE" };
+            let tag = match geom.throwable {
+                Some(ThrowableWeaponKind::Molotov) => {
+                    if font.is_some() {
+                        "ZÁPALNÁ"
+                    } else {
+                        "ZAPALNA"
+                    }
+                }
+                Some(ThrowableWeaponKind::Grenade) => "VRH",
+                None => {
+                    if font.is_some() {
+                        "NÁBOJE"
+                    } else {
+                        "NABOJE"
+                    }
+                }
+            };
             let tag_w = measure_hud_text(tag, font, line_h, 1);
             let right_edge = geom.x + geom.w - geom.pad_x;
             let tag_x = right_edge - tag_w;
@@ -5050,6 +5828,14 @@ fn draw_status_toast(
             y = below_banner.clamp(0.0, (h - pill_h).max(0.0));
         }
     }
+    if let Some(chapter) =
+        chapter_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    {
+        let below_chapter = chapter.y + chapter.h + (6.0 * sc).max(2.0);
+        if below_chapter > y {
+            y = below_chapter.clamp(0.0, (h - pill_h).max(0.0));
+        }
+    }
 
     canvas.fill_rect(x + 2.0 * sc, y + 2.0 * sc, pill_w, pill_h, [0, 0, 0, 128]);
     canvas.fill_rect(x, y, pill_w, pill_h, COL_TOAST_MAHOGANY);
@@ -5435,8 +6221,12 @@ fn draw_ballistics_fx(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &L
         1.0
     };
 
-    // 1. Bullet & buckshot tracers (warm white-gold AA streaks).
+    // 1. Player bullet & buckshot tracers (warm white-gold AA streaks;
+    // incoming enemy tracers are rendered in hot crimson-orange by `draw_explosions_and_fire_fx`).
     for tracer in &fx.tracers {
+        if tracer.is_enemy {
+            continue;
+        }
         if !tracer.start_x.is_finite()
             || !tracer.start_y.is_finite()
             || !tracer.end_x.is_finite()
@@ -5660,6 +6450,548 @@ fn draw_ballistics_fx(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &L
             None,
         );
         canvas.fill_circle_aa(cx, cy, (1.8 * sc).max(0.6), [255, 232, 138, core_a]);
+    }
+}
+
+/// Screen-projected combat pyrotechnics & incoming fire FX:
+/// 1. Blazing Molotov fire pools (layered flickering gold/orange/crimson flame tongues
+///    + rising dark charcoal smoke wisps).
+/// 2. Expanding `NewExplosion` fireballs (blinding white-gold core -> fiery orange ring
+///    -> dark billowing blast smoke halo).
+/// 3. Flying Molotov bottles (amber glass silhouette + glowing burning rag tip) & dark
+///    olive Frag Grenades.
+/// 4. Incoming enemy tracers rendered in hot crimson-orange (distinct from Tommy's bright
+///    golden tracers).
+fn draw_explosions_and_fire_fx(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) {
+    if canvas.width <= 0
+        || canvas.height <= 0
+        || telemetry.full_map_open
+        || telemetry.cutscene_letterbox
+        || telemetry.pause_menu.is_some()
+        || telemetry.options_menu.is_some()
+        || telemetry.scene_selector.is_some()
+    {
+        return;
+    }
+
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let min_dim = w.min(h);
+    let sc = if layout.scale.is_finite() {
+        layout.scale.clamp(0.14, 1.0)
+    } else {
+        1.0
+    };
+
+    // 1. Blazing Molotov fire pools (rising dark charcoal smoke + flickering gold/orange/crimson flames).
+    for zone in &telemetry.fire_zones {
+        if !zone.screen_x_norm.is_finite()
+            || !zone.screen_y_norm.is_finite()
+            || !zone.radius_norm.is_finite()
+            || !zone.intensity.is_finite()
+            || !zone.phase.is_finite()
+        {
+            continue;
+        }
+        if !(-0.5..=1.5).contains(&zone.screen_x_norm)
+            || !(-0.5..=1.5).contains(&zone.screen_y_norm)
+            || zone.radius_norm <= 0.001
+        {
+            continue;
+        }
+        let intensity = zone.intensity.clamp(0.0, 1.0);
+        if intensity <= 0.01 {
+            continue;
+        }
+
+        let cx = zone.screen_x_norm * w;
+        let cy = zone.screen_y_norm * h;
+        let max_pool_r = (min_dim * 0.55).max(0.5);
+        let radius_px = (zone.radius_norm.clamp(0.002, 0.55) * min_dim).clamp(0.5, max_pool_r);
+        let phase = zone.phase.rem_euclid(TAU * 64.0);
+
+        // Rising dark charcoal smoke wisps above the burning pool.
+        let max_smoke_r = (min_dim * 0.30).max(0.5);
+        for i in 0..5usize {
+            let p = ((phase * 0.18 + (i as f32) * 0.20).fract()).clamp(0.0, 1.0);
+            let env = (p * 3.5).min(1.0) * (1.0 - p).powf(0.85);
+            let smoke_a = intensity * env * 0.58;
+            if smoke_a <= 0.01 {
+                continue;
+            }
+            let spread = ((i as f32) - 2.0) * 0.24 * radius_px;
+            let sway = (phase * 1.7 + (i as f32) * 1.45).sin() * radius_px * 0.16;
+            let sx = cx + spread + sway;
+            let sy = cy - radius_px * (0.28 + 1.18 * p);
+            let sr = (radius_px * (0.22 + 0.34 * p)).clamp(0.5, max_smoke_r);
+            let shade = lerp_u8(22, 48, p);
+            canvas.fill_soft_disc_aa(
+                sx,
+                sy,
+                sr,
+                sr * 0.86,
+                [shade, shade.saturating_sub(2), shade.saturating_sub(4), 255],
+                smoke_a,
+            );
+        }
+
+        // Ground molten heat bed (crimson-orange outer glow + hot orange-gold center).
+        canvas.fill_soft_disc_aa(
+            cx,
+            cy,
+            radius_px * 1.12,
+            (radius_px * 0.46).max(1.2),
+            [216, 48, 16, 255],
+            intensity * 0.62,
+        );
+        canvas.fill_soft_disc_aa(
+            cx,
+            cy,
+            radius_px * 0.72,
+            (radius_px * 0.30).max(1.0),
+            [255, 146, 28, 255],
+            intensity * 0.78,
+        );
+
+        // 7 layered flickering flame tongues (crimson -> fiery orange -> bright gold core).
+        for i in 0..7usize {
+            let u = (i as f32 / 6.0) * 2.0 - 1.0;
+            let arch = (1.0 - 0.42 * u * u).max(0.35);
+            let flicker =
+                0.72 + 0.28 * (phase * (3.1 + (i as f32) * 0.62) + (i as f32) * 1.85).sin();
+            let sway = (phase * 2.4 + (i as f32) * 2.05).cos() * radius_px * 0.14;
+            let bx = cx + u * radius_px * 0.74;
+            let by = cy + radius_px * 0.06 * (1.0 - u.abs());
+            let fh = radius_px * (0.72 + 0.56 * arch) * flicker * (0.55 + 0.45 * intensity);
+            let base_r = (radius_px * 0.20 * arch).max(1.0);
+            let tip_r = (radius_px * 0.045).max(0.45);
+
+            let a_crimson = (212.0 * intensity).round().clamp(1.0, 255.0) as u8;
+            let a_orange = (232.0 * intensity).round().clamp(1.0, 255.0) as u8;
+            let a_gold = (242.0 * intensity).round().clamp(1.0, 255.0) as u8;
+
+            // Outer crimson tongue.
+            canvas.draw_tapered_segment_aa(
+                [bx, by],
+                [bx + sway, by - fh],
+                base_r,
+                tip_r,
+                [226, 36, 18, a_crimson],
+                None,
+            );
+            // Mid fiery orange tongue.
+            canvas.draw_tapered_segment_aa(
+                [bx, by],
+                [bx + sway * 0.75, by - fh * 0.80],
+                base_r * 0.74,
+                tip_r * 0.8,
+                [255, 132, 22, a_orange],
+                None,
+            );
+            // Inner bright gold core tongue.
+            canvas.draw_tapered_segment_aa(
+                [bx, by],
+                [bx + sway * 0.48, by - fh * 0.54],
+                base_r * 0.46,
+                tip_r * 0.6,
+                [255, 232, 98, a_gold],
+                None,
+            );
+        }
+    }
+
+    // 2. Expanding `NewExplosion` fireballs (dark smoke halo -> fiery orange ring -> white-gold core).
+    for exp in &telemetry.explosions {
+        if !exp.screen_x_norm.is_finite()
+            || !exp.screen_y_norm.is_finite()
+            || !exp.radius_norm.is_finite()
+            || !exp.progress.is_finite()
+        {
+            continue;
+        }
+        if !(-0.5..=1.5).contains(&exp.screen_x_norm)
+            || !(-0.5..=1.5).contains(&exp.screen_y_norm)
+            || exp.radius_norm <= 0.001
+            || exp.progress < 0.0
+            || exp.progress >= 1.0
+        {
+            continue;
+        }
+
+        let p = exp.progress.clamp(0.0, 1.0);
+        let cx = exp.screen_x_norm * w;
+        let cy = exp.screen_y_norm * h;
+        let max_exp_r = (min_dim * 0.70).max(0.5);
+        let max_r = (exp.radius_norm.clamp(0.004, 0.70) * min_dim).clamp(0.5, max_exp_r);
+        let expand = 0.28 + 0.72 * (1.0 - (1.0 - p) * (1.0 - p));
+        let cur_r = (max_r * expand).max(2.0);
+
+        // Outermost dark billowing blast smoke halo + 8 perimeter smoke billows.
+        let smoke_a = ((0.42 + 0.58 * p) * (1.0 - p * 0.82)).clamp(0.0, 1.0) * 0.78;
+        if smoke_a > 0.01 {
+            canvas.fill_soft_disc_aa(
+                cx,
+                cy,
+                cur_r * 1.18,
+                cur_r * 1.18,
+                [28, 24, 22, 255],
+                smoke_a * 0.75,
+            );
+            for i in 0..8usize {
+                let ang = (i as f32) * (TAU / 8.0) + p * 0.55;
+                let (sa, ca) = ang.sin_cos();
+                let dist = cur_r * (0.68 + 0.14 * ((i % 2) as f32));
+                let bx = cx + ca * dist;
+                let by = cy + sa * dist - cur_r * 0.12 * p;
+                let br = (cur_r * 0.38).max(1.5);
+                let shade = if i % 2 == 0 { 26 } else { 42 };
+                canvas.fill_soft_disc_aa(
+                    bx,
+                    by,
+                    br,
+                    br,
+                    [shade, shade.saturating_sub(2), shade.saturating_sub(4), 255],
+                    smoke_a * 0.72,
+                );
+            }
+        }
+
+        // Fiery orange-crimson blast body & expanding shockwave ring.
+        let fire_a = ((1.0 - p / 0.86).clamp(0.0, 1.0)).powf(0.72);
+        if fire_a > 0.01 {
+            canvas.fill_soft_disc_aa(
+                cx,
+                cy,
+                cur_r * 0.88,
+                cur_r * 0.88,
+                [232, 54, 18, 255],
+                fire_a * 0.82,
+            );
+            canvas.fill_soft_disc_aa(
+                cx,
+                cy,
+                cur_r * 0.70,
+                cur_r * 0.70,
+                [255, 134, 26, 255],
+                fire_a * 0.90,
+            );
+            let ring_a = (232.0 * fire_a).round().clamp(1.0, 255.0) as u8;
+            let ring_in = (cur_r * 0.66).max(0.5);
+            let ring_out = (cur_r * 0.86).max(ring_in + 1.0);
+            canvas.stroke_ring_aa(cx, cy, ring_in, ring_out, [255, 128, 24, ring_a]);
+        }
+
+        // Blinding white-gold blast core & outward incandescent sparks.
+        let core_a = ((1.0 - p / 0.65).clamp(0.0, 1.0)).powf(0.58);
+        if core_a > 0.01 {
+            canvas.fill_soft_disc_aa(
+                cx,
+                cy,
+                cur_r * 0.50,
+                cur_r * 0.50,
+                [255, 224, 102, 255],
+                core_a * 0.95,
+            );
+            let core_u8 = (252.0 * core_a).round().clamp(1.0, 255.0) as u8;
+            canvas.fill_circle_aa(cx, cy, (cur_r * 0.26).max(1.0), [255, 252, 224, core_u8]);
+
+            let spark_a = (225.0 * core_a).round().clamp(1.0, 255.0) as u8;
+            for i in 0..6usize {
+                let ang = (i as f32) * (TAU / 6.0) + 0.35;
+                let (sa, ca) = ang.sin_cos();
+                let r0 = cur_r * 0.28;
+                let r1 = cur_r * (0.78 + 0.25 * p);
+                canvas.draw_tapered_segment_aa(
+                    [cx + ca * r0, cy + sa * r0],
+                    [cx + ca * r1, cy + sa * r1],
+                    (1.6 * sc).max(0.6),
+                    (0.45 * sc).max(0.25),
+                    [255, 232, 132, spark_a],
+                    None,
+                );
+            }
+        }
+    }
+
+    // 3. Flying Molotov bottles (amber glass + glowing burning rag tip) & dark olive Frag Grenades.
+    for proj in &telemetry.thrown_projectiles {
+        if !proj.screen_x_norm.is_finite()
+            || !proj.screen_y_norm.is_finite()
+            || !proj.scale.is_finite()
+            || !proj.spin_rad.is_finite()
+        {
+            continue;
+        }
+        if !(-0.25..=1.25).contains(&proj.screen_x_norm)
+            || !(-0.25..=1.25).contains(&proj.screen_y_norm)
+            || proj.scale <= 0.01
+        {
+            continue;
+        }
+
+        let cx = proj.screen_x_norm * w;
+        let cy = proj.screen_y_norm * h;
+        let s = (proj.scale.clamp(0.15, 3.0) * sc).max(0.28);
+        let (sin_a, cos_a) = proj.spin_rad.rem_euclid(TAU).sin_cos();
+        let ux = cos_a;
+        let uy = sin_a;
+        let px = -sin_a;
+        let py = cos_a;
+
+        if proj.is_molotov {
+            let base = [cx - ux * 6.5 * s, cy - uy * 6.5 * s];
+            let shoulder = [cx + ux * 2.5 * s, cy + uy * 2.5 * s];
+            let mouth = [cx + ux * 7.6 * s, cy + uy * 7.6 * s];
+            let rag_wave = (proj.spin_rad * 2.0).sin() * 2.2 * s;
+            let flame_tip = [
+                cx + ux * 11.8 * s + px * rag_wave,
+                cy + uy * 11.8 * s + py * rag_wave,
+            ];
+
+            // Dark bottle outline.
+            canvas.draw_tapered_segment_aa(
+                base,
+                shoulder,
+                4.3 * s,
+                4.0 * s,
+                [22, 14, 8, 230],
+                None,
+            );
+            canvas.draw_tapered_segment_aa(
+                shoulder,
+                mouth,
+                2.5 * s,
+                2.1 * s,
+                [22, 14, 8, 230],
+                None,
+            );
+
+            // Amber glass bottle silhouette + specular glass highlight.
+            canvas.draw_tapered_segment_aa(
+                base,
+                shoulder,
+                3.3 * s,
+                3.0 * s,
+                [182, 98, 24, 248],
+                None,
+            );
+            canvas.draw_tapered_segment_aa(
+                shoulder,
+                mouth,
+                1.7 * s,
+                1.4 * s,
+                [158, 82, 20, 246],
+                None,
+            );
+            let glint_p0 = [base[0] + px * 1.1 * s, base[1] + py * 1.1 * s];
+            let glint_p1 = [shoulder[0] + px * 1.0 * s, shoulder[1] + py * 1.0 * s];
+            canvas.draw_tapered_segment_aa(
+                glint_p0,
+                glint_p1,
+                0.85 * s,
+                0.65 * s,
+                [242, 184, 82, 210],
+                None,
+            );
+
+            // Burning cloth rag + glowing fire tip.
+            canvas.draw_tapered_segment_aa(
+                mouth,
+                flame_tip,
+                1.2 * s,
+                0.8 * s,
+                [220, 202, 170, 235],
+                None,
+            );
+            canvas.fill_soft_disc_aa(
+                flame_tip[0],
+                flame_tip[1],
+                7.0 * s,
+                7.0 * s,
+                [255, 86, 18, 255],
+                0.58,
+            );
+            canvas.fill_circle_aa(
+                flame_tip[0],
+                flame_tip[1],
+                (3.4 * s).max(1.0),
+                [255, 148, 24, 238],
+            );
+            canvas.fill_circle_aa(
+                flame_tip[0],
+                flame_tip[1],
+                (1.8 * s).max(0.6),
+                [255, 246, 178, 252],
+            );
+        } else {
+            // Dark olive-drab segmented Frag Grenade + steel spoon & brass pull-ring.
+            let bot = [cx - ux * 2.2 * s, cy - uy * 2.2 * s];
+            let top = [cx + ux * 2.2 * s, cy + uy * 2.2 * s];
+            let fuse = [cx + ux * 6.2 * s, cy + uy * 6.2 * s];
+            let spoon = [
+                cx + ux * 4.2 * s + px * 3.8 * s,
+                cy + uy * 4.2 * s + py * 3.8 * s,
+            ];
+            let ring_c = [
+                cx + ux * 6.8 * s - px * 2.6 * s,
+                cy + uy * 6.8 * s - py * 2.6 * s,
+            ];
+
+            // Dark contrast outline + olive body.
+            canvas.draw_tapered_segment_aa(bot, top, 5.5 * s, 5.5 * s, [14, 18, 10, 238], None);
+            canvas.draw_tapered_segment_aa(bot, top, 4.4 * s, 4.4 * s, [76, 92, 48, 248], None);
+            // Segmented pineapple-grenade olive highlights.
+            let h0 = [cx - px * 2.6 * s, cy - py * 2.6 * s];
+            let h1 = [cx + px * 2.6 * s, cy + py * 2.6 * s];
+            canvas.draw_tapered_segment_aa(h0, h1, 0.7 * s, 0.7 * s, [114, 132, 74, 190], None);
+            canvas.draw_tapered_segment_aa(bot, top, 0.85 * s, 0.85 * s, [114, 132, 74, 180], None);
+            // Steel fuse neck & lever spoon.
+            canvas.draw_tapered_segment_aa(top, fuse, 1.9 * s, 1.5 * s, [138, 144, 136, 245], None);
+            canvas.draw_tapered_segment_aa(
+                fuse,
+                spoon,
+                1.1 * s,
+                0.85 * s,
+                [156, 162, 152, 240],
+                None,
+            );
+            // Brass safety pin ring.
+            canvas.stroke_ring_aa(
+                ring_c[0],
+                ring_c[1],
+                (0.9 * s).max(0.4),
+                (1.9 * s).max(0.9),
+                [218, 188, 92, 240],
+            );
+        }
+    }
+
+    // 4. Incoming enemy tracers rendered in hot crimson-orange (vs Tommy's warm white-gold).
+    for tracer in &telemetry.ballistics_fx.tracers {
+        if !tracer.is_enemy {
+            continue;
+        }
+        if !tracer.start_x.is_finite()
+            || !tracer.start_y.is_finite()
+            || !tracer.end_x.is_finite()
+            || !tracer.end_y.is_finite()
+        {
+            continue;
+        }
+        if !(-2.0..=3.0).contains(&tracer.start_x)
+            || !(-2.0..=3.0).contains(&tracer.start_y)
+            || !(-2.0..=3.0).contains(&tracer.end_x)
+            || !(-2.0..=3.0).contains(&tracer.end_y)
+        {
+            continue;
+        }
+        let alpha = sanitize_unit(tracer.alpha());
+        if alpha <= 0.01 {
+            continue;
+        }
+
+        let p0 = [tracer.start_x * w, tracer.start_y * h];
+        let p1 = [tracer.end_x * w, tracer.end_y * h];
+        let glow_a = (135.0 * alpha).round().clamp(1.0, 235.0) as u8;
+        let core_a = (248.0 * alpha).round().clamp(1.0, 255.0) as u8;
+        let r0 = (1.65 * sc).max(0.6);
+        let r1 = (0.85 * sc).max(0.4);
+
+        canvas.draw_tapered_segment_aa(p0, p1, r0 * 2.1, r1 * 1.9, [232, 34, 18, glow_a], None);
+        canvas.draw_tapered_segment_aa(p0, p1, r0, r1, [255, 92, 32, core_a], None);
+        canvas.fill_circle_aa(p1[0], p1[1], (r0 * 1.15).max(0.7), [255, 162, 78, core_a]);
+    }
+}
+
+/// Authentic Mafia 1 (`C_human.cpp:3897`) arterial crimson blood droplets splashed
+/// around the viewport perimeter when Tommy takes damage, keeping the aiming center clear.
+fn draw_blood_splash(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
+    let alpha_in = sanitize_finite(telemetry.blood_splash_alpha).clamp(0.0, 1.0);
+    if alpha_in <= 0.01
+        || canvas.width <= 0
+        || canvas.height <= 0
+        || telemetry.full_map_open
+        || telemetry.cutscene_letterbox
+        || telemetry.pause_menu.is_some()
+        || telemetry.options_menu.is_some()
+        || telemetry.scene_selector.is_some()
+    {
+        return;
+    }
+
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let min_dim = w.min(h);
+    let _sc = layout.scale;
+
+    // Deterministic perimeter blood droplets: (x_norm, y_norm, radius_frac, drip_len_frac).
+    const DROPLETS: [(f32, f32, f32, f32); 18] = [
+        (0.055, 0.120, 0.022, 0.036),
+        (0.095, 0.245, 0.013, 0.018),
+        (0.042, 0.440, 0.025, 0.042),
+        (0.078, 0.675, 0.018, 0.028),
+        (0.115, 0.865, 0.021, 0.024),
+        (0.245, 0.055, 0.019, 0.032),
+        (0.410, 0.042, 0.014, 0.020),
+        (0.625, 0.052, 0.020, 0.034),
+        (0.790, 0.075, 0.016, 0.024),
+        (0.935, 0.135, 0.024, 0.040),
+        (0.905, 0.290, 0.015, 0.022),
+        (0.952, 0.485, 0.026, 0.044),
+        (0.918, 0.690, 0.019, 0.030),
+        (0.875, 0.870, 0.022, 0.026),
+        (0.715, 0.935, 0.017, 0.018),
+        (0.545, 0.948, 0.015, 0.016),
+        (0.350, 0.932, 0.019, 0.020),
+        (0.175, 0.092, 0.011, 0.014),
+    ];
+
+    let drip_progress = (1.0 - alpha_in * 0.65).clamp(0.15, 1.0);
+    let rim_a = (210.0 * alpha_in).round().clamp(1.0, 230.0) as u8;
+    let body_a = (232.0 * alpha_in).round().clamp(1.0, 245.0) as u8;
+    let spec_a = (135.0 * alpha_in).round().clamp(1.0, 185.0) as u8;
+
+    for (idx, &(nx, ny, r_frac, drip_frac)) in DROPLETS.iter().enumerate() {
+        let cx = nx * w;
+        let cy = ny * h;
+        let r = (r_frac * min_dim).clamp(0.9, 28.0);
+        let drip = drip_frac * min_dim * drip_progress;
+
+        // Subtle gravity drip streak trailing below larger crimson droplets.
+        if drip >= 1.5 {
+            canvas.draw_tapered_segment_aa(
+                [cx, cy],
+                [cx, cy + drip],
+                (r * 0.44).max(0.5),
+                (r * 0.14).max(0.3),
+                [124, 10, 12, rim_a],
+                None,
+            );
+        }
+
+        // Clotted dark arterial rim + rich Mafia 1 crimson droplet body + glossy specular glint.
+        canvas.fill_circle_aa(cx, cy, r * 1.12, [96, 8, 10, rim_a]);
+        canvas.fill_circle_aa(cx, cy, r, [172, 14, 16, body_a]);
+        if r >= 2.2 {
+            canvas.fill_circle_aa(
+                cx - r * 0.28,
+                cy - r * 0.28,
+                (r * 0.28).max(0.5),
+                [232, 74, 68, spec_a],
+            );
+            // Satellite micro-droplet beside alternating splatters.
+            let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            canvas.fill_circle_aa(
+                cx + side * r * 1.55,
+                cy - r * 0.45,
+                (r * 0.34).max(0.6),
+                [154, 12, 14, body_a],
+            );
+        }
     }
 }
 
@@ -6013,6 +7345,355 @@ fn draw_mission_banner(
                 true,
             );
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ChapterBannerGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pad_y: f32,
+    text_scale: i32,
+    line_step: i32,
+    lines: Vec<String>,
+}
+
+fn chapter_banner_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<ChapterBannerGeometry> {
+    let raw = telemetry.chapter_banner.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (18.0 * sc).max(4.0);
+    let pad_y = (8.0 * sc).max(2.0);
+
+    let radar_right = layout.radar_cx + layout.radar_outer_r + (12.0 * sc).max(2.0);
+    let corridor_w = (w - 2.0 * radar_right).min(w * 0.46).max(w * 0.36);
+    let max_banner_w = corridor_w.min((w - 2.0 * margin).max(16.0));
+    let inner_w = (max_banner_w - 2.0 * pad_x).max(8.0);
+
+    let single_w_scale2 = text_width_px(&cleaned, 2) as f32;
+    let text_scale = if width >= 960 && single_w_scale2 <= inner_w {
+        2
+    } else {
+        1
+    };
+    let char_step = (6 * text_scale) as f32;
+    let max_chars = ((inner_w / char_step).floor() as usize).max(6);
+    let lines = wrap_hud_lines(&cleaned, max_chars, 2);
+    if lines.is_empty() {
+        return None;
+    }
+
+    let max_line_w = lines
+        .iter()
+        .map(|l| text_width_px(l, text_scale) as f32)
+        .fold(0.0f32, f32::max);
+    let min_banner_w = (160.0 * sc).min(max_banner_w);
+    let banner_w =
+        (max_line_w + 2.0 * pad_x + (18.0 * sc).max(4.0)).clamp(min_banner_w, max_banner_w);
+
+    let line_h = (7 * text_scale) as f32;
+    let line_gap = (4.0 * sc).max(2.0);
+    let line_step = (line_h + line_gap).round() as i32;
+    let text_block_h = if sc >= 0.55 {
+        line_h * (lines.len() as f32) + line_gap * (lines.len().saturating_sub(1) as f32)
+    } else {
+        (8.0 * sc).max(4.0)
+    };
+    let banner_h = (text_block_h + 2.0 * pad_y).min((h * 0.24).max(10.0));
+
+    let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
+    let base_y = if let Some(mb) = mission_banner_geometry(width, height, layout, telemetry) {
+        mb.y + mb.h + (8.0 * sc).max(2.0)
+    } else if let Some(pol) = police_alert_geometry(width, height, layout, telemetry) {
+        pol.y + pol.h + (8.0 * sc).max(2.0)
+    } else {
+        margin + (4.0 * sc).max(1.0)
+    };
+    let y = base_y.clamp(0.0, (h - banner_h).max(0.0));
+
+    Some(ChapterBannerGeometry {
+        x,
+        y,
+        w: banner_w,
+        h: banner_h,
+        pad_y,
+        text_scale,
+        line_step,
+        lines,
+    })
+}
+
+/// Prestigious 1930s Mafia chapter title / chapter-complete banner plate.
+fn draw_chapter_banner(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) =
+        chapter_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    else {
+        return;
+    };
+    let sc = layout.scale;
+
+    canvas.fill_rect(
+        geom.x + 2.5 * sc,
+        geom.y + 3.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 152],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_CHAPTER_BANNER_BG);
+
+    let outer_t = (2.0 * sc).max(1.0);
+    canvas.stroke_rect(geom.x, geom.y, geom.w, geom.h, outer_t, COL_BRASS_HIGHLIGHT);
+    if geom.w > 14.0 && geom.h > 12.0 {
+        let inset = outer_t + (2.0 * sc).max(1.0);
+        let inner_w = (geom.w - 2.0 * inset).max(1.0);
+        let inner_h = (geom.h - 2.0 * inset).max(1.0);
+        canvas.fill_rect(
+            geom.x + inset,
+            geom.y + inset,
+            inner_w,
+            inner_h,
+            COL_CHAPTER_BANNER_INNER,
+        );
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            inner_w,
+            inner_h,
+            (1.0 * sc).max(0.7),
+            COL_BRASS_OUTER,
+        );
+    }
+
+    // Flanking antique-gold Art Deco diamonds.
+    if geom.w >= 84.0 * sc && geom.h >= 16.0 * sc {
+        let diam_r = (3.4 * sc).max(1.4);
+        let cy = geom.y + geom.h * 0.5;
+        let left_x = geom.x + (12.0 * sc).max(5.0);
+        let right_x = geom.x + geom.w - (12.0 * sc).max(5.0);
+        canvas.fill_diamond_clipped_aa(
+            left_x,
+            cy,
+            diam_r,
+            COL_BRASS_HIGHLIGHT,
+            left_x,
+            cy,
+            diam_r + 2.0,
+        );
+        canvas.fill_diamond_clipped_aa(
+            right_x,
+            cy,
+            diam_r,
+            COL_BRASS_HIGHLIGHT,
+            right_x,
+            cy,
+            diam_r + 2.0,
+        );
+    }
+
+    if sc >= 0.55 {
+        let font = title_font(assets);
+        let line_h = if geom.text_scale >= 2 {
+            (17.0 * sc).clamp(11.5, 21.0)
+        } else {
+            (13.0 * sc).clamp(9.5, 16.0)
+        };
+        let step = if font.is_some() {
+            line_h.max(geom.line_step as f32)
+        } else {
+            geom.line_step as f32
+        };
+        let start_y = geom.y + geom.pad_y;
+        for (idx, line) in geom.lines.iter().enumerate() {
+            let lw = measure_hud_text(line, font, line_h, geom.text_scale);
+            let tx = geom.x + (geom.w - lw) * 0.5;
+            let ty = start_y + (idx as f32) * step;
+            canvas.draw_hud_text(
+                tx,
+                ty,
+                line,
+                font,
+                line_h,
+                geom.text_scale,
+                COL_BRASS_HIGHLIGHT,
+                true,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InteractionPromptGeometry {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    display: String,
+}
+
+fn interaction_prompt_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) -> Option<InteractionPromptGeometry> {
+    let raw = telemetry.interaction_prompt.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (14.0 * sc).max(3.0);
+    let gap = (8.0 * sc).max(2.0);
+    let pill_h = (26.0 * sc).min((h * 0.16).max(6.0)).max(6.0);
+    let max_w = (w * 0.54)
+        .min(540.0 * sc)
+        .max(16.0)
+        .min((w - 2.0 * margin).max(12.0));
+
+    let font = hud_font(assets);
+    let line_h = (13.0 * sc).clamp(9.0, 15.0);
+    let max_chars = (((max_w - 2.0 * pad_x).max(6.0)) / 6.0).floor() as usize;
+    let first_line = cleaned.lines().next().unwrap_or(&cleaned);
+    let display = truncate_with_ellipsis(first_line, max_chars.max(6));
+    let text_w = measure_hud_text(&display, font, line_h, 1);
+
+    let pill_w = (text_w + 2.0 * pad_x + (10.0 * sc).max(2.0))
+        .max((136.0 * sc).min(max_w))
+        .min(max_w)
+        .max(8.0);
+    let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
+
+    // Anchor cleanly above the subtitle bar (whether present or absent).
+    let y = if let Some(sub) = subtitle_bar_geometry(width, height, layout, telemetry) {
+        let mut sub_top = sub.y;
+        if font.is_some() {
+            let sub_line_h = (20.0 * sc).clamp(11.0, 26.0);
+            let sub_gap = (4.0 * sc).max(2.0);
+            let total_h = sub_line_h * (sub.lines.len() as f32)
+                + sub_gap * (sub.lines.len().saturating_sub(1) as f32);
+            let font_top = (h - (20.0 * sc).max(4.0) - total_h).max(0.0);
+            sub_top = sub_top.min(font_top);
+        }
+        (sub_top - gap - pill_h).clamp(0.0, (h - pill_h).max(0.0))
+    } else {
+        (h - (68.0 * sc).max(10.0) - pill_h).clamp(0.0, (h - pill_h).max(0.0))
+    };
+
+    Some(InteractionPromptGeometry {
+        x,
+        y,
+        w: pill_w,
+        h: pill_h,
+        display,
+    })
+}
+
+/// Contextual interaction prompt pill rendered cleanly above the subtitle bar
+/// (e.g. `"[G] Lékárnička (+50 HP)"` or `"[Enter] Další kapitola -> ..."`).
+fn draw_interaction_prompt(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) = interaction_prompt_geometry(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        assets,
+    ) else {
+        return;
+    };
+    let sc = layout.scale;
+
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 138],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PROMPT_PILL_BG);
+
+    let border_t = (1.5 * sc).max(1.0);
+    canvas.stroke_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        border_t,
+        COL_BRASS_HIGHLIGHT,
+    );
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    // Subtle flanking gold pips when wide enough.
+    if geom.w >= 54.0 * sc && geom.h >= 12.0 * sc {
+        let pip_r = (2.0 * sc).max(0.9);
+        let cy = geom.y + geom.h * 0.5;
+        canvas.fill_circle_aa(geom.x + (7.5 * sc).max(3.0), cy, pip_r, COL_BRASS_HIGHLIGHT);
+        canvas.fill_circle_aa(
+            geom.x + geom.w - (7.5 * sc).max(3.0),
+            cy,
+            pip_r,
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    if sc >= 0.55 {
+        let font = hud_font(assets);
+        let line_h = (13.0 * sc).clamp(9.0, 15.0);
+        let tw = measure_hud_text(&geom.display, font, line_h, 1);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let ty = if font.is_some() {
+            geom.y + (geom.h - line_h) * 0.5
+        } else {
+            geom.y + (geom.h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(
+            tx,
+            ty,
+            &geom.display,
+            font,
+            line_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
     }
 }
 
@@ -6847,6 +8528,7 @@ pub fn fold_hud_char(ch: char) -> char {
         'y' | 'Y' | 'ý' | 'Ý' | 'ÿ' | 'Ÿ' => 'Y',
         'z' | 'Z' | 'ž' | 'Ž' | 'ź' | 'Ź' | 'ż' | 'Ż' => 'Z',
         '–' | '—' | '−' => '-',
+        '→' => '>',
         '’' | '‘' | '`' => '\'',
         '„' | '“' | '”' => '"',
         other => other.to_ascii_uppercase(),
@@ -7728,6 +9410,14 @@ mod tests {
             crosshair_hit_flash: 0.0,
             engine_smoke_alpha: 0.0,
             ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
+            thrown_projectiles: Vec::new(),
+            fire_zones: Vec::new(),
+            explosions: Vec::new(),
+            blood_splash_alpha: 0.0,
+            hostile_blips: Vec::new(),
+            medkit_blip: None,
+            interaction_prompt: None,
+            chapter_banner: None,
         }
     }
 
@@ -10241,6 +11931,7 @@ mod tests {
                 age_ms: 0,
                 life_ms: 80,
                 is_pellet: false,
+                is_enemy: false,
             });
         nan_tel
             .ballistics_fx
@@ -10264,5 +11955,523 @@ mod tests {
 
         // Empty baseline remains unaffected by default BallisticsFxState.
         assert_ne!(baseline_rgba, colt_rgba);
+    }
+
+    #[test]
+    fn milestone35_wave1c_explosions_fire_projectiles_enemy_tracers_blood_radar_and_banners() {
+        let (w, h) = (1280u32, 720u32);
+        let layout = HudLayout::for_viewport(w, h);
+
+        // 1. Verify HudTelemetry alias & weapon_slot_label for slots 5 ("MOLOTOV") & 6 ("GRANÁT").
+        let _alias_check: HudTelemetry = LiveHudTelemetry::default();
+        assert_eq!(weapon_slot_label(5), Some("MOLOTOV"));
+        assert_eq!(weapon_slot_label(6), Some("GRANÁT"));
+
+        // 2. Blazing Molotov fire pool: flickering gold/orange/crimson flame + rising charcoal smoke.
+        let mut fire_tel = sample_telemetry(false);
+        fire_tel.fire_zones.push(FireZoneHudFx {
+            screen_x_norm: 0.35,
+            screen_y_norm: 0.62,
+            radius_norm: 0.08,
+            intensity: 1.0,
+            phase: 1.2,
+        });
+        let mut fire_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut fire_rgba, w, h, &fire_tel);
+        let fcx = (0.35 * w as f32).round() as u32;
+        let fcy = (0.62 * h as f32).round() as u32;
+        let mut flame_px = 0usize;
+        let mut smoke_px = 0usize;
+        for y in fcy.saturating_sub(70)..(fcy + 25).min(h) {
+            for x in fcx.saturating_sub(65)..(fcx + 65).min(w) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if fire_rgba[idx + 3] > 60 {
+                    if fire_rgba[idx] >= 200 && fire_rgba[idx + 1] >= 40 {
+                        flame_px += 1;
+                    } else if fire_rgba[idx] <= 80 && fire_rgba[idx + 1] <= 80 {
+                        smoke_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            flame_px >= 80,
+            "expected blazing Molotov flame pixels, got {flame_px}"
+        );
+        assert!(
+            smoke_px >= 10,
+            "expected dark rising charcoal smoke pixels above fire pool, got {smoke_px}"
+        );
+
+        // 3. Expanding NewExplosion fireball: white-gold core + fiery orange ring + dark smoke halo.
+        let mut exp_tel = sample_telemetry(false);
+        exp_tel.explosions.push(ExplosionHudFx {
+            screen_x_norm: 0.65,
+            screen_y_norm: 0.45,
+            radius_norm: 0.14,
+            progress: 0.25,
+        });
+        let mut exp_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut exp_rgba, w, h, &exp_tel);
+        let ecx = (0.65 * w as f32).round() as u32;
+        let ecy = (0.45 * h as f32).round() as u32;
+        let core_idx = ((ecy as usize) * (w as usize) + (ecx as usize)) * 4;
+        assert!(
+            exp_rgba[core_idx] >= 240
+                && exp_rgba[core_idx + 1] >= 230
+                && exp_rgba[core_idx + 3] >= 200,
+            "expected blinding white-gold explosion core at ({ecx}, {ecy}), got {:?}",
+            &exp_rgba[core_idx..core_idx + 4]
+        );
+        let mut orange_ring_px = 0usize;
+        let mut dark_halo_px = 0usize;
+        for y in ecy.saturating_sub(110)..(ecy + 110).min(h) {
+            for x in ecx.saturating_sub(110)..(ecx + 110).min(w) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if exp_rgba[idx + 3] > 35 {
+                    if exp_rgba[idx] >= 210 && exp_rgba[idx + 1] >= 70 && exp_rgba[idx + 2] <= 70 {
+                        orange_ring_px += 1;
+                    } else if exp_rgba[idx] <= 75
+                        && exp_rgba[idx + 1] <= 70
+                        && exp_rgba[idx + 2] <= 70
+                    {
+                        dark_halo_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            orange_ring_px >= 100,
+            "expected fiery orange explosion ring pixels, got {orange_ring_px}"
+        );
+        assert!(
+            dark_halo_px >= 50,
+            "expected dark billowing blast smoke halo pixels, got {dark_halo_px}"
+        );
+
+        // 4. Flying Molotov bottle (amber + burning rag) & dark olive Frag Grenade.
+        let mut proj_tel = sample_telemetry(false);
+        proj_tel.thrown_projectiles.push(ThrownProjectileHudFx {
+            screen_x_norm: 0.40,
+            screen_y_norm: 0.35,
+            scale: 1.4,
+            is_molotov: true,
+            spin_rad: 0.6,
+        });
+        proj_tel.thrown_projectiles.push(ThrownProjectileHudFx {
+            screen_x_norm: 0.60,
+            screen_y_norm: 0.35,
+            scale: 1.4,
+            is_molotov: false,
+            spin_rad: 1.1,
+        });
+        let mut proj_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut proj_rgba, w, h, &proj_tel);
+        let mol_px = count_nonzero_alpha(&proj_rgba, w, 490, 230, 540, 280);
+        let grn_px = count_nonzero_alpha(&proj_rgba, w, 745, 230, 795, 280);
+        assert!(mol_px >= 40, "expected flying Molotov pixels, got {mol_px}");
+        assert!(
+            grn_px >= 40,
+            "expected flying Frag Grenade pixels, got {grn_px}"
+        );
+
+        // 5. Enemy tracer renders in hot crimson-orange vs Tommy's bright golden tracer,
+        // and enemy tracers remain visible while driving (`in_car == true`).
+        let mut enemy_tracer_tel = sample_telemetry(true);
+        enemy_tracer_tel
+            .ballistics_fx
+            .spawn_enemy_tracer([0.25, 0.30, 0.0], [0.45, 0.50, 0.0]);
+        let mut enemy_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut enemy_rgba, w, h, &enemy_tracer_tel);
+        let mid_x = (0.35 * w as f32).round() as u32;
+        let mid_y = (0.40 * h as f32).round() as u32;
+        let mut crimson_orange_px = 0usize;
+        for y in mid_y.saturating_sub(4)..(mid_y + 5).min(h) {
+            for x in mid_x.saturating_sub(4)..(mid_x + 5).min(w) {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                if enemy_rgba[idx + 3] > 80
+                    && enemy_rgba[idx] >= 210
+                    && enemy_rgba[idx + 1] <= 130
+                    && enemy_rgba[idx + 2] <= 65
+                {
+                    crimson_orange_px += 1;
+                }
+            }
+        }
+        assert!(
+            crimson_orange_px >= 4,
+            "expected hot crimson-orange enemy tracer pixels near ({mid_x}, {mid_y}), got {crimson_orange_px}"
+        );
+
+        // 6. Blood splash renders crimson droplets on screen perimeter without blocking center.
+        let mut blood_tel = sample_telemetry(false);
+        blood_tel.blood_splash_alpha = 0.85;
+        let mut blood_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut blood_rgba, w, h, &blood_tel);
+        // Check perimeter droplet at (0.952 * w, 0.485 * h).
+        let bx = (0.952 * w as f32).round() as u32;
+        let by = (0.485 * h as f32).round() as u32;
+        let b_idx = ((by as usize) * (w as usize) + (bx as usize)) * 4;
+        assert!(
+            blood_rgba[b_idx] >= 120 && blood_rgba[b_idx + 1] <= 45 && blood_rgba[b_idx + 3] >= 150,
+            "expected arterial crimson blood droplet at ({bx}, {by}), got {:?}",
+            &blood_rgba[b_idx..b_idx + 4]
+        );
+
+        // 7. Hostile crimson diamond blips & emerald Medkit cross on circular radar.
+        let mut radar_tel = sample_telemetry(false);
+        radar_tel.radar_cars.clear();
+        radar_tel.hostile_blips = vec![[30.0, 0.0], [500.0, 500.0]]; // 2nd clips inside radar edge
+        radar_tel.medkit_blip = Some([-30.0, 0.0]);
+        let mut radar_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut radar_rgba, w, h, &radar_tel);
+        let [h_ox, h_oy] = world_to_radar_offset(
+            radar_tel.player_pos,
+            0.0,
+            [30.0, 0.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .unwrap();
+        let hx = (layout.radar_cx + h_ox).round() as u32;
+        let hy = (layout.radar_cy + h_oy).round() as u32;
+        let h_idx = ((hy as usize) * (w as usize) + (hx as usize)) * 4;
+        assert!(
+            radar_rgba[h_idx] >= 200 && radar_rgba[h_idx + 1] <= 120,
+            "expected crimson hostile diamond at ({hx}, {hy}), got {:?}",
+            &radar_rgba[h_idx..h_idx + 4]
+        );
+        let [m_ox, m_oy] = world_to_radar_offset(
+            radar_tel.player_pos,
+            0.0,
+            [-30.0, 0.0],
+            RADAR_WORLD_RANGE_METERS,
+            layout.radar_inner_r,
+            layout.scale,
+        )
+        .unwrap();
+        let mx = (layout.radar_cx + m_ox).round() as u32;
+        let my = (layout.radar_cy + m_oy).round() as u32;
+        let m_idx = ((my as usize) * (w as usize) + (mx as usize)) * 4;
+        assert!(
+            radar_rgba[m_idx + 1] >= 180 && radar_rgba[m_idx] <= 210,
+            "expected bright emerald Medkit cross at ({mx}, {my}), got {:?}",
+            &radar_rgba[m_idx..m_idx + 4]
+        );
+
+        // 8. Interaction prompt above subtitle bar + chapter banner + Molotov/Granát weapon plates.
+        let mut ui_tel = sample_telemetry(false);
+        ui_tel.subtitle_text = Some("Nalezl jsi lékárničku na chodbě hotelu.".into());
+        ui_tel.interaction_prompt = Some("[G] Lékárnička (+50 HP)".into());
+        ui_tel.chapter_banner = Some("KAPITOLA 8 — KNĚZ (HOTEL CORLEONE)".into());
+        ui_tel.weapon_label = Some("MOLOTOV".into());
+        ui_tel.weapon_ammo = Some((3, 0));
+        ui_tel.weapon_holstered = false;
+
+        let sub_g = subtitle_bar_geometry(w, h, &layout, &ui_tel).unwrap();
+        let prompt_g = interaction_prompt_geometry(w, h, &layout, &ui_tel, None).unwrap();
+        assert!(
+            prompt_g.y + prompt_g.h < sub_g.y,
+            "interaction prompt bottom ({}) must sit cleanly above subtitle top ({})",
+            prompt_g.y + prompt_g.h,
+            sub_g.y
+        );
+        let chapter_g = chapter_banner_geometry(w, h, &layout, &ui_tel).unwrap();
+        let wpn_mol = weapon_card_geometry(w, h, &layout, &ui_tel).unwrap();
+        assert_eq!(wpn_mol.weapon_name, "MOLOTOV");
+        assert_eq!(wpn_mol.status_text, "3 KS");
+        assert_eq!(wpn_mol.throwable, Some(ThrowableWeaponKind::Molotov));
+
+        let mut granat_tel = ui_tel.clone();
+        granat_tel.weapon_label = Some("GRANÁT".into());
+        granat_tel.weapon_ammo = Some((2, 0));
+        let wpn_grn = weapon_card_geometry(w, h, &layout, &granat_tel).unwrap();
+        assert_eq!(wpn_grn.weapon_name, "GRANÁT");
+        assert_eq!(wpn_grn.status_text, "2 KS");
+        assert_eq!(wpn_grn.throwable, Some(ThrowableWeaponKind::Grenade));
+
+        let mut ui_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut ui_rgba, w, h, &ui_tel);
+        assert!(
+            count_nonzero_alpha(
+                &ui_rgba,
+                w,
+                prompt_g.x.floor() as u32,
+                prompt_g.y.floor() as u32,
+                (prompt_g.x + prompt_g.w).ceil() as u32,
+                (prompt_g.y + prompt_g.h).ceil() as u32,
+            ) > 1_000,
+            "interaction prompt pill must draw visible pixels"
+        );
+        assert!(
+            count_nonzero_alpha(
+                &ui_rgba,
+                w,
+                chapter_g.x.floor() as u32,
+                chapter_g.y.floor() as u32,
+                (chapter_g.x + chapter_g.w).ceil() as u32,
+                (chapter_g.y + chapter_g.h).ceil() as u32,
+            ) > 1_000,
+            "chapter banner must draw visible pixels"
+        );
+
+        // 9. Zero panics across 0x0, 1x1, 64x64, 1280x720 with EVERY Wave 1C feature active
+        // (and also with MafiaHudAssets + non-finite NaN/Inf stress values!).
+        let mut full_fx = ui_tel.clone();
+        full_fx.mission_banner = Some("MISE SPLNĚNA".into());
+        full_fx.chapter_banner = Some("MISE SPLNĚNA — STISKNI ENTER PRO DALŠÍ KAPITOLU".into());
+        full_fx.interaction_prompt = Some("[Enter] Další kapitola -> Výlet do přírody".into());
+        full_fx.fire_zones = fire_tel.fire_zones.clone();
+        full_fx.explosions = exp_tel.explosions.clone();
+        full_fx.thrown_projectiles = proj_tel.thrown_projectiles.clone();
+        full_fx.blood_splash_alpha = 0.9;
+        full_fx.hostile_blips = vec![[20.0, 15.0], [-18.0, 42.0]];
+        full_fx.medkit_blip = Some([12.0, -24.0]);
+        full_fx.ballistics_fx.spawn_gunshot(1, true);
+        full_fx
+            .ballistics_fx
+            .spawn_enemy_tracer([14.0, 1.7, 22.0], [0.0, 1.5, 0.0]);
+
+        let mut nan_fx = full_fx.clone();
+        nan_fx.blood_splash_alpha = f32::NAN;
+        nan_fx.fire_zones.push(FireZoneHudFx {
+            screen_x_norm: f32::NAN,
+            screen_y_norm: 0.5,
+            radius_norm: f32::INFINITY,
+            intensity: 1.0,
+            phase: f32::NEG_INFINITY,
+        });
+        nan_fx.explosions.push(ExplosionHudFx {
+            screen_x_norm: 0.5,
+            screen_y_norm: f32::INFINITY,
+            radius_norm: 0.2,
+            progress: f32::NAN,
+        });
+        nan_fx.thrown_projectiles.push(ThrownProjectileHudFx {
+            screen_x_norm: f32::NAN,
+            screen_y_norm: 0.4,
+            scale: f32::INFINITY,
+            is_molotov: true,
+            spin_rad: f32::NAN,
+        });
+        nan_fx.hostile_blips.push([f32::NAN, f32::INFINITY]);
+        nan_fx.medkit_blip = Some([f32::NEG_INFINITY, 0.0]);
+
+        let assets = synthetic_hud_assets();
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (64, 64), (1280, 720)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &full_fx);
+            composite_hud_rgba8_with_assets(&mut buf, vw, vh, &full_fx, Some(&assets));
+            composite_hud_rgba8_with_assets(&mut buf, vw, vh, &granat_tel, Some(&assets));
+            composite_hud_rgba8(&mut buf, vw, vh, &nan_fx);
+            let quads = build_hud_overlay_vertices(&full_fx, [vw, vh]);
+            for q in &quads {
+                for p in q.ndc_positions {
+                    assert!(p[0].is_finite() && p[1].is_finite());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn milestone35_wave1d2_3d_projection_campaign_chapter_medkit_and_slots_5_6() {
+        use crate::combat_gameplay::{HostileCombatant, SLOT_GRENADE, SLOT_MOLOTOV};
+        use crate::grenade_explosions::ThrowableKind;
+        use crate::native_precision::Pc24PrecisionState;
+
+        // 1. Verify CameraProjectionBasis 3D->2D projection: center, right, up, behind-camera, NaN.
+        let basis = CameraProjectionBasis::from_look_at(
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 10.0],
+            HUD_PROJECTION_VFOV_RAD,
+            HUD_PROJECTION_ASPECT,
+        )
+        .expect("valid forward camera basis");
+        let (cx, cy, cz) = basis.project_point([0.0, 2.0, 10.0]).expect("point ahead");
+        assert!((cx - 0.5).abs() < 1e-4, "center x={cx}");
+        assert!((cy - 0.5).abs() < 1e-4, "center y={cy}");
+        assert!((cz - 10.0).abs() < 1e-4, "center z={cz}");
+
+        let (rx, ry, _) = basis.project_point([2.0, 3.0, 10.0]).expect("right+up");
+        assert!(rx > 0.5, "right point must project right of center: {rx}");
+        assert!(ry < 0.5, "higher point must project above center: {ry}");
+
+        assert!(
+            basis.project_point([0.0, 2.0, 0.1]).is_none(),
+            "near clip <= 0.2m"
+        );
+        assert!(
+            basis.project_point([0.0, 2.0, -5.0]).is_none(),
+            "behind camera"
+        );
+        assert!(
+            basis.project_point([f32::NAN, 2.0, 10.0]).is_none(),
+            "NaN rejected"
+        );
+
+        // 2. Verify zero-allocation empty path on project_world_fx_with_camera.
+        let empty_gs = crate::mission_load_session::GameplaySessionState::default();
+        let mut empty_tel = LiveHudTelemetry::default();
+        project_world_fx_with_camera(
+            &empty_gs,
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 10.0],
+            HUD_PROJECTION_ASPECT,
+            &mut empty_tel,
+        );
+        assert_eq!(empty_tel.thrown_projectiles.capacity(), 0);
+        assert_eq!(empty_tel.fire_zones.capacity(), 0);
+        assert_eq!(empty_tel.explosions.capacity(), 0);
+
+        // 3. Verify live session telemetry_from_session_with_text bridges Wave 1D-2 fields.
+        let root =
+            std::env::temp_dir().join(format!("lhr-hud-wave1d2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let mut session =
+            MissionLoadSession::new(installation, Pc24PrecisionState::new(false)).unwrap();
+
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.enable_mise01_mission("MISE20-GALERY", [0.0, 0.0, 0.0], 0.0);
+            gs.elapsed_ms = 1_500;
+            gs.weapons.select_and_draw((SLOT_MOLOTOV + 1) as u8);
+            gs.combat.blood_splash_ms = 180;
+            gs.hostile_ai.blood_splash_ms = 300;
+            gs.hostile_ai
+                .register_shooter(HostileCombatant::new(9001, [5.0, 0.0, 12.0], 80));
+
+            // Spawn active projectile, burning fire zone, and explosion ahead of player.
+            assert!(gs.grenade_explosions.throw_projectile(
+                ThrowableKind::Molotov,
+                [0.0, 1.8, 6.0],
+                [0.0, 0.0, 1.0],
+                0.0,
+            ));
+            let _ = gs.grenade_explosions.trigger_molotov_fire([1.5, 0.2, 8.0]);
+            let _ = gs
+                .grenade_explosions
+                .trigger_explosion([-1.0, 0.5, 9.0], 4.5, 90.0);
+            // Advance explosion age slightly so progress is strictly inside (0, 1).
+            for exp in &mut gs.grenade_explosions.explosions {
+                exp.age_ms = exp.age_ms.max(80);
+            }
+        }
+
+        let medkit_xz = session
+            .gameplay_tick_state()
+            .campaign_chapter
+            .medkit_blip()
+            .expect("MISE20-GALERY must have a medkit blip");
+
+        let tel_open = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            "MISE20-GALERY",
+            "FOLLOW",
+            10,
+        );
+        assert_eq!(tel_open.weapon_label.as_deref(), Some("MOLOTOV"));
+        assert_eq!(tel_open.weapon_ammo, Some((4, 0)));
+        assert!(!tel_open.weapon_holstered);
+        assert!(!tel_open.thrown_projectiles.is_empty());
+        assert!(tel_open.thrown_projectiles[0].is_molotov);
+        assert!(!tel_open.fire_zones.is_empty());
+        assert!(!tel_open.explosions.is_empty());
+        assert!(
+            (tel_open.blood_splash_alpha - (300.0 / 450.0)).abs() < 1e-4,
+            "blood_splash_alpha should reflect max(combat=0.5, hostile_ai=2/3): {}",
+            tel_open.blood_splash_alpha
+        );
+        assert!(
+            tel_open.hostile_blips.len() >= 2,
+            "hostile_blips must include chapter enemies + hostile_ai shooters"
+        );
+        assert_eq!(tel_open.medkit_blip, Some(medkit_xz));
+        assert!(tel_open.objective_text.is_some());
+        assert!(tel_open.subtitle_text.is_some());
+        assert!(tel_open
+            .traffic_blips
+            .iter()
+            .any(|b| b.kind == RadarBlipKind::Objective));
+        assert!(
+            tel_open
+                .chapter_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("KAPITOLA 20")),
+            "opening <4s must display chapter banner, got {:?}",
+            tel_open.chapter_banner
+        );
+
+        // Move player within 4.0m of medkit and switch to slot 6 (GRANÁT) after >4s.
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.elapsed_ms = 5_000;
+            gs.weapons.select_and_draw((SLOT_GRENADE + 1) as u8);
+        }
+        let tel_medkit = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [medkit_xz[0] + 1.5, 0.0, medkit_xz[1]],
+            0.0,
+            "MISE20-GALERY",
+            "FOLLOW",
+            320,
+        );
+        assert_eq!(tel_medkit.weapon_label.as_deref(), Some("GRANÁT"));
+        assert_eq!(tel_medkit.weapon_ammo, Some((3, 0)));
+        assert_eq!(tel_medkit.chapter_banner, None);
+        assert_eq!(
+            tel_medkit.interaction_prompt.as_deref(),
+            Some("[G] Lékárnička (+50 HP)")
+        );
+
+        // Complete chapter -> completion banner & [Enter] next-chapter prompt appear!
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.campaign_chapter.phase = crate::campaign_missions::ChapterPhase::Complete;
+        }
+        let next_scene = session
+            .next_campaign_transition_target()
+            .expect("MISE20-GALERY transitions to fmv konec");
+        let tel_done = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            "MISE20-GALERY",
+            "FOLLOW",
+            400,
+        );
+        assert_eq!(
+            tel_done.chapter_banner.as_deref(),
+            Some("MISE SPLNĚNA — STISKNI ENTER PRO DALŠÍ KAPITOLU")
+        );
+        assert_eq!(
+            tel_done.interaction_prompt.as_deref(),
+            Some(format!("[Enter] Další kapitola -> {next_scene}").as_str())
+        );
+        assert_eq!(
+            tel_done.mission_banner.as_deref(),
+            Some("KAPITOLA DOKONČENA!")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -67,7 +67,8 @@ impl ShellCasing {
     }
 }
 
-/// Short-lived bullet or shotgun pellet streak from muzzle toward crosshair.
+/// Short-lived bullet or shotgun pellet streak from muzzle toward crosshair,
+/// or incoming enemy gunfire streak.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BulletTracer {
     pub start_x: f32,
@@ -77,6 +78,7 @@ pub struct BulletTracer {
     pub age_ms: u32,
     pub life_ms: u32,
     pub is_pellet: bool,
+    pub is_enemy: bool,
 }
 
 impl BulletTracer {
@@ -231,6 +233,7 @@ impl BallisticsFxState {
                     age_ms: 0,
                     life_ms,
                     is_pellet: is_shotgun,
+                    is_enemy: false,
                 },
                 MAX_BULLET_TRACERS,
             );
@@ -261,6 +264,61 @@ impl BallisticsFxState {
                 );
             }
         }
+    }
+
+    /// Spawns a hot orange-red incoming enemy tracer line in the existing
+    /// fixed-capacity tracer buffer with zero heap allocations.
+    ///
+    /// Accepts either pre-projected 2D screen-normalized coordinates
+    /// (`origin[2] == 0.0 && target[2] == 0.0` with `x, y` in `[-0.25, 1.25]`)
+    /// or 3D world-space `[x, y, z]` shooter and target positions (mapped
+    /// deterministically into an incoming viewport streak). Non-finite inputs
+    /// are ignored safely.
+    pub fn spawn_enemy_tracer(&mut self, origin: [f32; 3], target: [f32; 3]) {
+        if !origin.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+            return;
+        }
+
+        let is_screen_projected = origin[2] == 0.0
+            && target[2] == 0.0
+            && (-0.25..=1.25).contains(&origin[0])
+            && (-0.25..=1.25).contains(&origin[1])
+            && (-0.25..=1.25).contains(&target[0])
+            && (-0.25..=1.25).contains(&target[1])
+            && (origin[0] - target[0]).hypot(origin[1] - target[1]) > 0.01;
+
+        let (start_x, start_y, end_x, end_y) = if is_screen_projected {
+            (origin[0], origin[1], target[0], target[1])
+        } else {
+            let dx = origin[0] - target[0];
+            let dy = origin[1] - target[1];
+            let dz = origin[2] - target[2];
+            let horiz = (dx * dx + dz * dz).sqrt().max(0.5);
+            let lateral = (dx / horiz).clamp(-1.0, 1.0);
+            let elev = (dy / horiz).clamp(-0.6, 0.6);
+
+            let sx = (0.50 + lateral * 0.38 + self.next_signed_f32() * 0.03).clamp(0.06, 0.94);
+            let sy = (0.44 - elev * 0.24 + self.next_signed_f32() * 0.03).clamp(0.10, 0.72);
+            let ex = (0.50 + self.next_signed_f32() * 0.08).clamp(0.32, 0.68);
+            let ey = (0.62 + self.next_signed_f32() * 0.06).clamp(0.48, 0.78);
+            (sx, sy, ex, ey)
+        };
+
+        let life_ms = 110 + (self.next_u32() % 31);
+        push_capped(
+            &mut self.tracers,
+            BulletTracer {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                age_ms: 0,
+                life_ms,
+                is_pellet: false,
+                is_enemy: true,
+            },
+            MAX_BULLET_TRACERS,
+        );
     }
 
     /// Advances all timers, physics, and expirations by `dt_ms` milliseconds.
@@ -514,6 +572,7 @@ mod tests {
             age_ms: 40,
             life_ms: 80,
             is_pellet: false,
+            is_enemy: false,
         };
         assert!((tracer.alpha() - 0.5).abs() < 1e-5);
 
@@ -567,6 +626,7 @@ mod tests {
             age_ms: 0,
             life_ms: 100,
             is_pellet: false,
+            is_enemy: false,
         });
         fx.sparks.push(ImpactSpark {
             x_norm: 0.5,
@@ -618,5 +678,58 @@ mod tests {
         }
 
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn spawn_enemy_tracer_marks_is_enemy_and_allocates_nothing() {
+        let mut fx = BallisticsFxState::default();
+        let initial_cap = fx.tracers.capacity();
+
+        // Player gunshot tracer is not marked enemy.
+        fx.spawn_gunshot(0, false);
+        assert_eq!(fx.tracers.len(), 1);
+        assert!(!fx.tracers[0].is_enemy);
+
+        // Screen-projected 2D enemy tracer preserves normalized endpoints.
+        fx.spawn_enemy_tracer([0.22, 0.34, 0.0], [0.51, 0.58, 0.0]);
+        assert_eq!(fx.tracers.len(), 2);
+        let screen_tracer = fx.tracers[1];
+        assert!(screen_tracer.is_enemy);
+        assert!(!screen_tracer.is_pellet);
+        assert!((screen_tracer.start_x - 0.22).abs() < 1e-6);
+        assert!((screen_tracer.start_y - 0.34).abs() < 1e-6);
+        assert!((screen_tracer.end_x - 0.51).abs() < 1e-6);
+        assert!((screen_tracer.end_y - 0.58).abs() < 1e-6);
+
+        // 3D world-space enemy tracer maps deterministically to finite viewport coords.
+        fx.spawn_enemy_tracer([18.0, 2.2, 24.0], [0.0, 1.5, 0.0]);
+        let world_tracer = *fx.tracers.last().unwrap();
+        assert!(world_tracer.is_enemy);
+        assert!(world_tracer.start_x.is_finite() && (0.0..=1.0).contains(&world_tracer.start_x));
+        assert!(world_tracer.start_y.is_finite() && (0.0..=1.0).contains(&world_tracer.start_y));
+        assert!(world_tracer.end_x.is_finite() && (0.0..=1.0).contains(&world_tracer.end_x));
+        assert!(world_tracer.end_y.is_finite() && (0.0..=1.0).contains(&world_tracer.end_y));
+        assert!(
+            world_tracer.start_x > 0.5,
+            "enemy to the right (+X) should originate on right half of viewport"
+        );
+
+        // Non-finite inputs are ignored cleanly.
+        let count_before_nan = fx.tracers.len();
+        fx.spawn_enemy_tracer([f32::NAN, 1.0, 2.0], [0.0, 0.0, 0.0]);
+        fx.spawn_enemy_tracer([1.0, 1.0, 2.0], [0.0, f32::INFINITY, 0.0]);
+        assert_eq!(fx.tracers.len(), count_before_nan);
+
+        // Flooding beyond MAX_BULLET_TRACERS never reallocates.
+        for i in 0..48 {
+            fx.spawn_enemy_tracer([-12.0 + i as f32, 1.6, 15.0], [0.0, 1.5, 0.0]);
+        }
+        assert_eq!(fx.tracers.len(), MAX_BULLET_TRACERS);
+        assert_eq!(fx.tracers.capacity(), initial_cap);
+        assert!(fx.tracers.iter().all(|t| t.is_enemy));
+
+        // Enemy tracers expire cleanly on tick.
+        fx.tick(200);
+        assert!(fx.tracers.is_empty());
     }
 }

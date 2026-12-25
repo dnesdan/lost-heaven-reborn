@@ -6,8 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+use crate::grenade_explosions::ThrowableKind;
+
 /// Default player maximum health (`0..=100`).
 pub const DEFAULT_PLAYER_MAX_HEALTH: i32 = 100;
+/// Health threshold at or below which the player enters low-HP danger state.
+pub const LOW_HP_DANGER_THRESHOLD: i32 = 25;
 /// Default vehicle hull integrity (`0.0..=100.0`).
 pub const DEFAULT_CAR_HEALTH: f32 = 100.0;
 /// Default vehicle fuel fraction (`0.0..=1.0`).
@@ -27,6 +31,52 @@ pub const SLOT_THOMPSON_1928: usize = 1;
 pub const SLOT_PUMP_SHOTGUN: usize = 2;
 /// Weapon slot index for the Baseball Bat (melee).
 pub const SLOT_BASEBALL_BAT: usize = 3;
+/// Weapon slot index for the Molotov Cocktail (throwable, hotkey `5`).
+pub const SLOT_MOLOTOV: usize = 4;
+/// Weapon slot index for the Frag Grenade (throwable, hotkey `6`).
+pub const SLOT_GRENADE: usize = 5;
+
+/// 1-based hotkey weapon slot for the Colt 1911 pistol.
+pub const WEAPON_SLOT_COLT_1911: u8 = 1;
+/// 1-based hotkey weapon slot for the Thompson 1928 submachine gun.
+pub const WEAPON_SLOT_THOMPSON_1928: u8 = 2;
+/// 1-based hotkey weapon slot for the Pump Shotgun.
+pub const WEAPON_SLOT_PUMP_SHOTGUN: u8 = 3;
+/// 1-based hotkey weapon slot for the Baseball Bat.
+pub const WEAPON_SLOT_BASEBALL_BAT: u8 = 4;
+/// 1-based hotkey weapon slot for the Molotov Cocktail.
+pub const WEAPON_SLOT_MOLOTOV: u8 = 5;
+/// 1-based hotkey weapon slot for the Frag Grenade.
+pub const WEAPON_SLOT_GRENADE: u8 = 6;
+
+/// Starting Molotov cocktail count.
+pub const MOLOTOV_INITIAL_AMMO: u32 = 4;
+/// Maximum Molotov cocktail carry capacity.
+pub const MOLOTOV_MAX_AMMO: u32 = 8;
+/// Authentic Czech HUD label for Molotov cocktail.
+pub const MOLOTOV_LABEL: &str = "MOLOTOV";
+/// Throw cooldown for the Molotov cocktail in milliseconds.
+pub const MOLOTOV_COOLDOWN_MS: u32 = 650;
+
+/// Starting Frag Grenade count.
+pub const GRENADE_INITIAL_AMMO: u32 = 3;
+/// Maximum Frag Grenade carry capacity.
+pub const GRENADE_MAX_AMMO: u32 = 6;
+/// Authentic Czech HUD label for Frag Grenade.
+pub const GRENADE_LABEL: &str = "GRANÁT";
+/// Throw cooldown for the Frag Grenade in milliseconds.
+pub const GRENADE_COOLDOWN_MS: u32 = 750;
+/// Subtle camera recoil kick (radians) when throwing a Molotov or grenade.
+pub const THROW_RECOIL_PITCH_RAD: f32 = 0.018;
+
+/// Squared close-range knockdown threshold (`5.0 m`) for `ITEMF_CLOSE_RANGE`
+/// (`mafia-re/game/actors/C_human.cpp:3885`).
+pub const CLOSE_RANGE_KNOCKDOWN_DIST_SQ: f32 = 25.0;
+/// Squared close-range instant-lethal threshold (`3.0 m`) for `ITEMF_CLOSE_RANGE`
+/// (`mafia-re/game/actors/C_human.cpp:3888`).
+pub const CLOSE_RANGE_LETHAL_DIST_SQ: f32 = 9.0;
+/// Instant-lethal damage floor (`energy = 0.0`) for point-blank close-range shotgun hits.
+pub const CLOSE_RANGE_INSTANT_LETHAL_DAMAGE: f32 = 100.0;
 
 /// Fire cooldown for the Colt 1911 in milliseconds.
 pub const COLT_FIRE_COOLDOWN_MS: u32 = 240;
@@ -73,6 +123,474 @@ pub const fn is_melee_slot(slot: usize) -> bool {
     slot == SLOT_BASEBALL_BAT
 }
 
+/// Returns `true` if `slot` is a throwable weapon slot (Molotov or Frag Grenade).
+pub const fn is_throwable_slot(slot: usize) -> bool {
+    slot == SLOT_MOLOTOV || slot == SLOT_GRENADE
+}
+
+/// Maps a 0-based throwable weapon slot (`SLOT_MOLOTOV` or `SLOT_GRENADE`) to its
+/// [`ThrowableKind`].
+pub const fn throwable_kind_for_slot(slot: usize) -> Option<ThrowableKind> {
+    match slot {
+        SLOT_MOLOTOV => Some(ThrowableKind::Molotov),
+        SLOT_GRENADE => Some(ThrowableKind::FragGrenade),
+        _ => None,
+    }
+}
+
+/// Authentic `C_human::Hit(HIT_SHOT)` hit-location classification
+/// (`mafia-re/game/actors/C_human.cpp:3854-3874`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitBodyPart {
+    Head,
+    Body,
+    Leg,
+    Arm,
+}
+
+impl HitBodyPart {
+    /// Authentic `C_human::Hit(HIT_SHOT)` body-part damage multiplier:
+    /// `Head = 1.5`, `Body = 1.0`, `Leg = 0.5`, `Arm = 0.3`.
+    pub const fn damage_multiplier(self) -> f32 {
+        match self {
+            Self::Head => 1.5,
+            Self::Body => 1.0,
+            Self::Leg => 0.5,
+            Self::Arm => 0.3,
+        }
+    }
+}
+
+/// Computes authentic `C_human::Hit(HIT_SHOT)` shot damage and knockdown state
+/// (`mafia-re/game/actors/C_human.cpp:3854-3891`).
+///
+/// - Applies [`HitBodyPart::damage_multiplier`].
+/// - For `SLOT_PUMP_SHOTGUN` (`ITEMF_CLOSE_RANGE`):
+///   - `dist² < 25.0` (`< 5.0 m`): knocks the target down (`knockdown = true`).
+///   - `dist² < 9.0` (`< 3.0 m`): instant lethal (`energy = 0.0`, damage floored at `100.0`).
+pub fn compute_authentic_shot_damage(
+    weapon_slot: usize,
+    base_damage: f32,
+    part: HitBodyPart,
+    distance_m: f32,
+) -> (f32, bool) {
+    if !base_damage.is_finite() || base_damage <= 0.0 {
+        return (0.0, false);
+    }
+
+    let mut damage = base_damage * part.damage_multiplier();
+    let mut knockdown = false;
+
+    if weapon_slot == SLOT_PUMP_SHOTGUN && distance_m.is_finite() && distance_m >= 0.0 {
+        let dist_sq = distance_m * distance_m;
+        if dist_sq < CLOSE_RANGE_KNOCKDOWN_DIST_SQ {
+            knockdown = true;
+            if dist_sq < CLOSE_RANGE_LETHAL_DIST_SQ {
+                damage = damage.max(CLOSE_RANGE_INSTANT_LETHAL_DAMAGE);
+            }
+        }
+    }
+
+    (damage, knockdown)
+}
+
+/// Single weapon slot entry in [`WeaponLoadout`] covering firearms, melee, and throwables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponLoadoutSlot {
+    pub label: &'static str,
+    pub loaded: u32,
+    pub reserve: u32,
+    pub max_ammo: u32,
+    pub cooldown_ms: u32,
+}
+
+/// Six-slot player weapon loadout supporting keys `1..=6` (Colt 1911, Thompson 1928,
+/// Pump Shotgun, Baseball Bat, Molotov Cocktail, and Frag Grenade).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponLoadout {
+    pub slots: [WeaponLoadoutSlot; 6],
+    pub active_slot: usize,
+    pub holstered: bool,
+}
+
+impl Default for WeaponLoadout {
+    fn default() -> Self {
+        Self {
+            slots: [
+                WeaponLoadoutSlot {
+                    label: "COLT 1911",
+                    loaded: 7,
+                    reserve: 42,
+                    max_ammo: 49,
+                    cooldown_ms: COLT_FIRE_COOLDOWN_MS,
+                },
+                WeaponLoadoutSlot {
+                    label: "THOMPSON 1928",
+                    loaded: 50,
+                    reserve: 150,
+                    max_ammo: 200,
+                    cooldown_ms: THOMPSON_FIRE_COOLDOWN_MS,
+                },
+                WeaponLoadoutSlot {
+                    label: "PUMP SHOTGUN",
+                    loaded: 8,
+                    reserve: 32,
+                    max_ammo: 40,
+                    cooldown_ms: SHOTGUN_FIRE_COOLDOWN_MS,
+                },
+                WeaponLoadoutSlot {
+                    label: "BASEBALLKA",
+                    loaded: 0,
+                    reserve: 0,
+                    max_ammo: 0,
+                    cooldown_ms: BAT_SWING_COOLDOWN_MS,
+                },
+                WeaponLoadoutSlot {
+                    label: MOLOTOV_LABEL,
+                    loaded: MOLOTOV_INITIAL_AMMO,
+                    reserve: 0,
+                    max_ammo: MOLOTOV_MAX_AMMO,
+                    cooldown_ms: MOLOTOV_COOLDOWN_MS,
+                },
+                WeaponLoadoutSlot {
+                    label: GRENADE_LABEL,
+                    loaded: GRENADE_INITIAL_AMMO,
+                    reserve: 0,
+                    max_ammo: GRENADE_MAX_AMMO,
+                    cooldown_ms: GRENADE_COOLDOWN_MS,
+                },
+            ],
+            active_slot: SLOT_COLT_1911,
+            holstered: true,
+        }
+    }
+}
+
+impl WeaponLoadout {
+    /// Returns the currently selected weapon slot descriptor.
+    pub fn active(&self) -> &WeaponLoadoutSlot {
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        &self.slots[idx]
+    }
+
+    /// Selects a 1-based weapon slot (`1..=6`) and draws it.
+    /// Returns `true` if `slot_1_based` was valid (`1..=6`).
+    pub fn select_and_draw(&mut self, slot_1_based: u8) -> bool {
+        if let Some(idx) = usize::from(slot_1_based).checked_sub(1) {
+            if idx < self.slots.len() {
+                self.active_slot = idx;
+                self.holstered = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when the active slot is drawn and ready to fire, swing, or throw.
+    pub fn can_fire_now(&self) -> bool {
+        !self.holstered && (is_melee_slot(self.active_slot) || self.active().loaded > 0)
+    }
+
+    /// Consumes one throwable or round from the active slot when drawn and non-empty.
+    pub fn consume_one(&mut self) -> bool {
+        if self.holstered {
+            return false;
+        }
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        if self.slots[idx].loaded == 0 {
+            return false;
+        }
+        self.slots[idx].loaded -= 1;
+        true
+    }
+
+    /// Adds throwable/ammunition count to a 0-based slot, clamped at `max_ammo`.
+    pub fn add_ammo(&mut self, slot: usize, amount: u32) -> u32 {
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return 0;
+        };
+        if is_throwable_slot(slot) {
+            let before = entry.loaded;
+            entry.loaded = entry.loaded.saturating_add(amount).min(entry.max_ammo);
+            entry.loaded - before
+        } else {
+            let before = entry.reserve;
+            let max_reserve = entry.max_ammo.saturating_sub(entry.loaded);
+            entry.reserve = entry.reserve.saturating_add(amount).min(max_reserve);
+            entry.reserve - before
+        }
+    }
+}
+
+/// Fixed maximum capacity of active hostile shooters tracked by [`HostileAiTracker`].
+pub const MAX_HOSTILE_SHOOTERS: usize = 16;
+/// Maximum engagement acquisition distance for hostile return fire (meters).
+pub const HOSTILE_ACQUISITION_RANGE_M: f32 = 32.0;
+/// Minimum hostile shot cadence interval in milliseconds.
+pub const HOSTILE_FIRE_CADENCE_MIN_MS: u32 = 1100;
+/// Maximum hostile shot cadence interval in milliseconds.
+pub const HOSTILE_FIRE_CADENCE_MAX_MS: u32 = 1800;
+/// Default damage inflicted by a hostile firearm hit.
+pub const HOSTILE_DEFAULT_DAMAGE: u8 = 8;
+/// Minimum player blood splash duration in milliseconds (`C_human.cpp:3897`: `+ 50`).
+pub const BLOOD_SPLASH_MIN_MS: u32 = 50;
+/// Maximum player blood splash duration in milliseconds (`C_human.cpp:3897`: `400 + 50`).
+pub const BLOOD_SPLASH_MAX_MS: u32 = 450;
+
+const HOSTILE_PRNG_SEED: u32 = 0x9E37_1930;
+
+/// Active hostile combatant participating in return-fire combat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostileCombatant {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub health: i32,
+    pub weapon_damage: u8,
+    pub base_accuracy: f32,
+    pub fire_timer_ms: u32,
+    pub alerted: bool,
+    pub shots_fired: u32,
+}
+
+impl HostileCombatant {
+    /// Creates a new hostile combatant with default return-fire parameters.
+    pub fn new(id: u32, pos: [f32; 3], health: i32) -> Self {
+        Self {
+            id,
+            pos,
+            health,
+            weapon_damage: HOSTILE_DEFAULT_DAMAGE,
+            base_accuracy: 0.75,
+            fire_timer_ms: HOSTILE_FIRE_CADENCE_MIN_MS,
+            alerted: false,
+            shots_fired: 0,
+        }
+    }
+}
+
+/// Event emitted whenever a hostile combatant discharges a return-fire shot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostileFireEvent {
+    pub shooter_pos: [f32; 3],
+    pub target_pos: [f32; 3],
+    pub damage: f32,
+    pub hit_player: bool,
+}
+
+/// Fixed-capacity (`16` shooters) hostile return-fire AI tracker with distance-scaled
+/// accuracy and `C_human.cpp:3897` player blood splash tracking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostileAiTracker {
+    shooters: Vec<HostileCombatant>,
+    pub blood_splash_ms: u32,
+    pub blood_splash_screen_xy: [f32; 2],
+    prng: u32,
+}
+
+impl Default for HostileAiTracker {
+    fn default() -> Self {
+        Self {
+            shooters: Vec::with_capacity(MAX_HOSTILE_SHOOTERS),
+            blood_splash_ms: 0,
+            blood_splash_screen_xy: [0.5, 0.5],
+            prng: HOSTILE_PRNG_SEED,
+        }
+    }
+}
+
+impl HostileAiTracker {
+    /// Creates a new pre-allocated [`HostileAiTracker`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all tracked shooters and resets the blood splash timer.
+    pub fn clear(&mut self) {
+        self.shooters.clear();
+        self.blood_splash_ms = 0;
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        self.prng = self
+            .prng
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.prng
+    }
+
+    fn next_unit_f32(&mut self) -> f32 {
+        ((self.next_u32() >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    fn next_cadence_ms(&mut self) -> u32 {
+        let span = HOSTILE_FIRE_CADENCE_MAX_MS - HOSTILE_FIRE_CADENCE_MIN_MS + 1;
+        HOSTILE_FIRE_CADENCE_MIN_MS + (self.next_u32() % span)
+    }
+
+    /// Registers or updates a hostile shooter (up to [`MAX_HOSTILE_SHOOTERS`] = `16`).
+    /// Returns `false` if all 16 slots are occupied by living shooters or `pos` is non-finite.
+    pub fn register_shooter(&mut self, mut combatant: HostileCombatant) -> bool {
+        if !combatant.pos[0].is_finite()
+            || !combatant.pos[1].is_finite()
+            || !combatant.pos[2].is_finite()
+        {
+            return false;
+        }
+        if combatant.fire_timer_ms == 0 {
+            combatant.fire_timer_ms = self.next_cadence_ms();
+        }
+        if let Some(existing) = self.shooters.iter_mut().find(|s| s.id == combatant.id) {
+            existing.pos = combatant.pos;
+            existing.health = combatant.health;
+            existing.weapon_damage = combatant.weapon_damage;
+            existing.base_accuracy = combatant.base_accuracy;
+            return true;
+        }
+        if self.shooters.len() >= MAX_HOSTILE_SHOOTERS {
+            if let Some(dead) = self.shooters.iter_mut().find(|s| s.health <= 0) {
+                *dead = combatant;
+                return true;
+            }
+            return false;
+        }
+        self.shooters.push(combatant);
+        true
+    }
+
+    /// Updates a registered shooter's world position and health.
+    pub fn update_shooter_pos(&mut self, id: u32, pos: [f32; 3], health: i32) -> bool {
+        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+            return false;
+        }
+        if let Some(shooter) = self.shooters.iter_mut().find(|s| s.id == id) {
+            shooter.pos = pos;
+            shooter.health = health;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a shooter by `id`. Returns `true` if a matching shooter was removed.
+    pub fn remove_shooter(&mut self, id: u32) -> bool {
+        let before = self.shooters.len();
+        self.shooters.retain(|s| s.id != id);
+        self.shooters.len() < before
+    }
+
+    /// Read-only view of currently tracked hostile shooters.
+    pub fn shooters(&self) -> &[HostileCombatant] {
+        &self.shooters
+    }
+
+    /// Number of living tracked shooters.
+    pub fn active_count(&self) -> usize {
+        self.shooters.iter().filter(|s| s.health > 0).count()
+    }
+
+    /// Normalized `[0.0, 1.0]` blood splash overlay alpha (`C_human.cpp:3897`).
+    pub fn blood_splash_alpha(&self) -> f32 {
+        (self.blood_splash_ms as f32 / BLOOD_SPLASH_MAX_MS as f32).clamp(0.0, 1.0)
+    }
+
+    /// Distance-scaled hit probability in `[0.0, 0.95]` within [`HOSTILE_ACQUISITION_RANGE_M`].
+    pub fn hit_probability(base_accuracy: f32, distance_m: f32) -> f32 {
+        if !base_accuracy.is_finite()
+            || !distance_m.is_finite()
+            || distance_m < 0.0
+            || distance_m > HOSTILE_ACQUISITION_RANGE_M
+        {
+            return 0.0;
+        }
+        let norm_dist = (distance_m / HOSTILE_ACQUISITION_RANGE_M).clamp(0.0, 1.0);
+        let dist_scale = (1.0 - norm_dist * 0.72).clamp(0.15, 1.0);
+        (base_accuracy.clamp(0.05, 1.0) * dist_scale).clamp(0.05, 0.95)
+    }
+
+    /// Steps all hostile shooters by `dt_ms`, writing any return-fire events into
+    /// `out_events` and updating `blood_splash_ms` whenever a shot hits the player.
+    pub fn tick_into(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_alive: bool,
+        out_events: &mut Vec<HostileFireEvent>,
+    ) {
+        self.blood_splash_ms = self.blood_splash_ms.saturating_sub(dt_ms);
+        self.shooters.retain(|s| s.health > 0);
+
+        if !player_alive
+            || dt_ms == 0
+            || !player_pos[0].is_finite()
+            || !player_pos[1].is_finite()
+            || !player_pos[2].is_finite()
+        {
+            return;
+        }
+
+        let len = self.shooters.len();
+        for idx in 0..len {
+            let (s_pos, base_acc, weapon_dmg) = {
+                let s = &self.shooters[idx];
+                (s.pos, s.base_accuracy, s.weapon_damage)
+            };
+            let dx = player_pos[0] - s_pos[0];
+            let dy = player_pos[1] - s_pos[1];
+            let dz = player_pos[2] - s_pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() {
+                continue;
+            }
+            let dist_m = dist_sq.sqrt();
+            if dist_m > HOSTILE_ACQUISITION_RANGE_M {
+                self.shooters[idx].alerted = false;
+                continue;
+            }
+
+            self.shooters[idx].alerted = true;
+            let remaining = self.shooters[idx].fire_timer_ms.saturating_sub(dt_ms);
+            if remaining > 0 {
+                self.shooters[idx].fire_timer_ms = remaining;
+                continue;
+            }
+
+            let next_cadence = self.next_cadence_ms();
+            let hit_roll = self.next_unit_f32();
+            let prob = Self::hit_probability(base_acc, dist_m);
+            let hit_player = hit_roll < prob;
+            let damage = if hit_player { weapon_dmg as f32 } else { 0.0 };
+
+            self.shooters[idx].fire_timer_ms = next_cadence;
+            self.shooters[idx].shots_fired = self.shooters[idx].shots_fired.saturating_add(1);
+
+            if hit_player {
+                let splash_span = BLOOD_SPLASH_MAX_MS - BLOOD_SPLASH_MIN_MS + 1;
+                self.blood_splash_ms = BLOOD_SPLASH_MIN_MS + (self.next_u32() % splash_span);
+                self.blood_splash_screen_xy = [self.next_unit_f32(), self.next_unit_f32()];
+            }
+
+            out_events.push(HostileFireEvent {
+                shooter_pos: s_pos,
+                target_pos: player_pos,
+                damage,
+                hit_player,
+            });
+        }
+    }
+
+    /// Steps all hostile shooters by `dt_ms`, returning any return-fire events emitted.
+    pub fn tick(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_alive: bool,
+    ) -> Vec<HostileFireEvent> {
+        let mut events = Vec::new();
+        self.tick_into(dt_ms, player_pos, player_alive, &mut events);
+        events
+    }
+}
+
 /// Maximum distance (meters) at which Morello's pursuers open fire.
 pub const MORELLO_ENGAGE_RANGE_M: f32 = 42.0;
 /// Interval (milliseconds) between hostile bursts from Morello's pursuers.
@@ -97,6 +615,8 @@ pub struct CombatState {
     pub fire_cooldown_ms: u32,
     pub reload_remaining_ms: u32,
     pub damage_flash_ms: u32,
+    pub blood_splash_ms: u32,
+    pub low_hp_danger: bool,
     pub shots_fired: u32,
     pub hits_landed: u32,
     pub enemies_defeated: u32,
@@ -118,6 +638,8 @@ impl Default for CombatState {
             fire_cooldown_ms: 0,
             reload_remaining_ms: 0,
             damage_flash_ms: 0,
+            blood_splash_ms: 0,
+            low_hp_danger: false,
             shots_fired: 0,
             hits_landed: 0,
             enemies_defeated: 0,
@@ -142,6 +664,7 @@ pub struct CombatTarget {
 pub struct CombatTickOutput {
     pub shot_fired: bool,
     pub melee_swung: bool,
+    pub throwable_thrown: Option<ThrowableKind>,
     pub reload_started: bool,
     pub reload_completed: bool,
     pub hit_target_id: Option<u32>,
@@ -164,6 +687,8 @@ impl CombatState {
         self.fire_cooldown_ms = 0;
         self.reload_remaining_ms = 0;
         self.damage_flash_ms = 0;
+        self.blood_splash_ms = 0;
+        self.low_hp_danger = false;
         self.morello_fire_timer_ms = 0;
         self.game_over = false;
         self.status_toast = None;
@@ -205,17 +730,46 @@ impl CombatState {
         }
     }
 
+    /// Returns `true` while the player is in the low-HP danger warning state.
+    pub fn is_low_hp_danger(&self) -> bool {
+        self.low_hp_danger
+    }
+
     /// Apply damage to the player, clamping health to `>= 0`, triggering the
-    /// damage flash, and setting `game_over` when health reaches `0`.
+    /// damage flash, updating low-HP danger state, and setting `game_over` when
+    /// health reaches `0`.
     pub fn apply_player_damage(&mut self, amount: i32) {
         if amount <= 0 {
             return;
         }
         self.player_health = self.player_health.saturating_sub(amount).max(0);
         self.damage_flash_ms = DAMAGE_FLASH_DURATION_MS;
+        self.blood_splash_ms = BLOOD_SPLASH_MAX_MS;
+        self.low_hp_danger =
+            self.player_health > 0 && self.player_health <= LOW_HP_DANGER_THRESHOLD;
         if self.player_health == 0 {
             self.game_over = true;
         }
+    }
+
+    /// Heals the player by up to `amount` HP (e.g. Medkit pickup), clamping at
+    /// `player_max_health` (`100`), clearing the low-HP danger & damage flash
+    /// states, and returning the actual HP restored.
+    pub fn heal_player(&mut self, amount: u8) -> u8 {
+        if self.game_over || self.player_health <= 0 || amount == 0 {
+            return 0;
+        }
+        let cap = self.player_max_health.clamp(0, DEFAULT_PLAYER_MAX_HEALTH);
+        let before = self.player_health.clamp(0, cap);
+        let after = before.saturating_add(i32::from(amount)).min(cap);
+        let healed = (after - before).max(0) as u8;
+        self.player_health = after;
+        if healed > 0 {
+            self.low_hp_danger = false;
+            self.damage_flash_ms = 0;
+            self.blood_splash_ms = 0;
+        }
+        healed
     }
 
     /// Apply damage to the player's vehicle, clamping hull integrity to `>= 0.0`.
@@ -336,6 +890,7 @@ impl CombatState {
         self.muzzle_flash_ms = self.muzzle_flash_ms.saturating_sub(dt_ms);
         self.melee_swing_ms = self.melee_swing_ms.saturating_sub(dt_ms);
         self.damage_flash_ms = self.damage_flash_ms.saturating_sub(dt_ms);
+        self.blood_splash_ms = self.blood_splash_ms.saturating_sub(dt_ms);
         self.fire_cooldown_ms = self.fire_cooldown_ms.saturating_sub(dt_ms);
 
         let dt_s = dt_ms as f32 * 0.001;
@@ -365,75 +920,87 @@ impl CombatState {
         }
 
         if !self.game_over {
-            // Start manual reload if requested and eligible (melee weapons do not reload).
+            // Start manual reload if requested and eligible (melee/throwable weapons do not reload).
             if reload_requested
                 && !self.is_reloading()
                 && can_reload_weapon
                 && !is_melee_slot(active_slot)
+                && !is_throwable_slot(active_slot)
             {
                 self.reload_remaining_ms = RELOAD_DURATION_MS;
                 output.reload_started = true;
                 self.set_toast("PŘEBÍJENÍ...", RELOAD_DURATION_MS);
             }
 
-            // Fire or swing active weapon if requested and ready.
+            // Fire, swing, or throw active weapon if requested and ready.
             if fire_requested
                 && !self.is_reloading()
                 && self.fire_cooldown_ms == 0
                 && can_fire_weapon
             {
-                let melee = is_melee_slot(active_slot);
-                let (cooldown_ms, recoil_kick, damage, max_range_m) = match active_slot {
-                    SLOT_THOMPSON_1928 => (
-                        THOMPSON_FIRE_COOLDOWN_MS,
-                        THOMPSON_RECOIL_PITCH_RAD,
-                        THOMPSON_DAMAGE,
-                        WEAPON_MAX_RANGE_M,
-                    ),
-                    SLOT_PUMP_SHOTGUN => (
-                        SHOTGUN_FIRE_COOLDOWN_MS,
-                        SHOTGUN_RECOIL_PITCH_RAD,
-                        SHOTGUN_DAMAGE,
-                        SHOTGUN_MAX_RANGE_M,
-                    ),
-                    SLOT_BASEBALL_BAT => (
-                        BAT_SWING_COOLDOWN_MS,
-                        BAT_RECOIL_PITCH_RAD,
-                        BAT_DAMAGE,
-                        BAT_MELEE_RANGE_M,
-                    ),
-                    _ => (
-                        COLT_FIRE_COOLDOWN_MS,
-                        COLT_RECOIL_PITCH_RAD,
-                        COLT_DAMAGE,
-                        WEAPON_MAX_RANGE_M,
-                    ),
-                };
-
-                if melee {
-                    self.melee_swing_ms = MELEE_SWING_DURATION_MS;
-                    output.melee_swung = true;
+                if let Some(throw_kind) = throwable_kind_for_slot(active_slot) {
+                    let cooldown_ms = match throw_kind {
+                        ThrowableKind::Molotov => MOLOTOV_COOLDOWN_MS,
+                        ThrowableKind::FragGrenade => GRENADE_COOLDOWN_MS,
+                    };
+                    self.recoil_pitch_rad =
+                        (self.recoil_pitch_rad + THROW_RECOIL_PITCH_RAD).clamp(0.0, 0.35);
+                    self.fire_cooldown_ms = cooldown_ms;
+                    output.throwable_thrown = Some(throw_kind);
                 } else {
-                    self.muzzle_flash_ms = MUZZLE_FLASH_DURATION_MS;
-                    self.shots_fired = self.shots_fired.saturating_add(1);
-                    output.shot_fired = true;
-                }
-                self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil_kick).clamp(0.0, 0.35);
-                self.fire_cooldown_ms = cooldown_ms;
+                    let melee = is_melee_slot(active_slot);
+                    let (cooldown_ms, recoil_kick, damage, max_range_m) = match active_slot {
+                        SLOT_THOMPSON_1928 => (
+                            THOMPSON_FIRE_COOLDOWN_MS,
+                            THOMPSON_RECOIL_PITCH_RAD,
+                            THOMPSON_DAMAGE,
+                            WEAPON_MAX_RANGE_M,
+                        ),
+                        SLOT_PUMP_SHOTGUN => (
+                            SHOTGUN_FIRE_COOLDOWN_MS,
+                            SHOTGUN_RECOIL_PITCH_RAD,
+                            SHOTGUN_DAMAGE,
+                            SHOTGUN_MAX_RANGE_M,
+                        ),
+                        SLOT_BASEBALL_BAT => (
+                            BAT_SWING_COOLDOWN_MS,
+                            BAT_RECOIL_PITCH_RAD,
+                            BAT_DAMAGE,
+                            BAT_MELEE_RANGE_M,
+                        ),
+                        _ => (
+                            COLT_FIRE_COOLDOWN_MS,
+                            COLT_RECOIL_PITCH_RAD,
+                            COLT_DAMAGE,
+                            WEAPON_MAX_RANGE_M,
+                        ),
+                    };
 
-                if let Some(hit_idx) =
-                    Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
-                {
-                    let target = &mut targets[hit_idx];
-                    target.health = target.health.saturating_sub(damage).max(0);
-                    self.hits_landed = self.hits_landed.saturating_add(1);
-                    output.hit_target_id = Some(target.id);
-                    if target.health == 0 {
-                        self.enemies_defeated = self.enemies_defeated.saturating_add(1);
-                        output.enemy_defeated = true;
-                        self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+                    if melee {
+                        self.melee_swing_ms = MELEE_SWING_DURATION_MS;
+                        output.melee_swung = true;
                     } else {
-                        self.set_toast("ZÁSAH!", 1200);
+                        self.muzzle_flash_ms = MUZZLE_FLASH_DURATION_MS;
+                        self.shots_fired = self.shots_fired.saturating_add(1);
+                        output.shot_fired = true;
+                    }
+                    self.recoil_pitch_rad = (self.recoil_pitch_rad + recoil_kick).clamp(0.0, 0.35);
+                    self.fire_cooldown_ms = cooldown_ms;
+
+                    if let Some(hit_idx) =
+                        Self::ray_hit_test_xz(player_xz, player_yaw, max_range_m, targets)
+                    {
+                        let target = &mut targets[hit_idx];
+                        target.health = target.health.saturating_sub(damage).max(0);
+                        self.hits_landed = self.hits_landed.saturating_add(1);
+                        output.hit_target_id = Some(target.id);
+                        if target.health == 0 {
+                            self.enemies_defeated = self.enemies_defeated.saturating_add(1);
+                            output.enemy_defeated = true;
+                            self.set_toast("NEPŘÍTEL ZNEŠKODNĚN", 2000);
+                        } else {
+                            self.set_toast("ZÁSAH!", 1200);
+                        }
                     }
                 }
             }
@@ -1072,5 +1639,243 @@ mod tests {
         assert_eq!(combat.fire_cooldown_ms, MELEE_FIST_COOLDOWN_MS);
         assert_eq!(combat.melee_swing_ms, MELEE_SWING_DURATION_MS);
         assert_eq!(combat.muzzle_flash_ms, 0);
+    }
+
+    #[test]
+    fn throwable_weapon_slots_loadout_and_step_combat_cooldowns() {
+        assert_eq!(WEAPON_SLOT_MOLOTOV, 5);
+        assert_eq!(WEAPON_SLOT_GRENADE, 6);
+        assert!(is_throwable_slot(SLOT_MOLOTOV));
+        assert!(is_throwable_slot(SLOT_GRENADE));
+        assert!(!is_throwable_slot(SLOT_COLT_1911));
+        assert!(!is_throwable_slot(SLOT_BASEBALL_BAT));
+        assert_eq!(
+            throwable_kind_for_slot(SLOT_MOLOTOV),
+            Some(ThrowableKind::Molotov)
+        );
+        assert_eq!(
+            throwable_kind_for_slot(SLOT_GRENADE),
+            Some(ThrowableKind::FragGrenade)
+        );
+        assert_eq!(throwable_kind_for_slot(SLOT_PUMP_SHOTGUN), None);
+
+        let mut loadout = WeaponLoadout::default();
+        assert!(loadout.holstered);
+        assert!(!loadout.select_and_draw(0));
+        assert!(!loadout.select_and_draw(7));
+        assert!(loadout.holstered);
+
+        // Keys 1..=4 remain valid.
+        for key in 1..=4 {
+            assert!(loadout.select_and_draw(key));
+            assert!(!loadout.holstered);
+            assert_eq!(loadout.active_slot, usize::from(key - 1));
+        }
+
+        // Key 5 = Molotov (ammo 4, max 8, label "MOLOTOV", cooldown 650 ms).
+        assert!(loadout.select_and_draw(WEAPON_SLOT_MOLOTOV));
+        assert_eq!(loadout.active_slot, SLOT_MOLOTOV);
+        assert_eq!(loadout.active().label, "MOLOTOV");
+        assert_eq!(loadout.active().loaded, 4);
+        assert_eq!(loadout.active().max_ammo, 8);
+        assert_eq!(loadout.active().cooldown_ms, 650);
+        assert!(loadout.can_fire_now());
+        assert!(loadout.consume_one());
+        assert_eq!(loadout.active().loaded, 3);
+        assert_eq!(loadout.add_ammo(SLOT_MOLOTOV, 10), 5);
+        assert_eq!(loadout.active().loaded, 8);
+
+        // Key 6 = Frag Grenade (ammo 3, max 6, label "GRANÁT", cooldown 750 ms).
+        assert!(loadout.select_and_draw(WEAPON_SLOT_GRENADE));
+        assert_eq!(loadout.active_slot, SLOT_GRENADE);
+        assert_eq!(loadout.active().label, "GRANÁT");
+        assert_eq!(loadout.active().loaded, 3);
+        assert_eq!(loadout.active().max_ammo, 6);
+        assert_eq!(loadout.active().cooldown_ms, 750);
+        assert!(loadout.can_fire_now());
+
+        // Step combat with Molotov & Frag Grenade: emits throwable_thrown, no reload/muzzle flash.
+        let mut combat = CombatState::default();
+        let mut targets = [];
+        let out_mol = combat.step_combat(
+            16,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            true,
+            SLOT_MOLOTOV,
+            true,
+            true,
+            &mut targets,
+            None,
+        );
+        assert_eq!(out_mol.throwable_thrown, Some(ThrowableKind::Molotov));
+        assert!(!out_mol.shot_fired);
+        assert!(!out_mol.melee_swung);
+        assert!(!out_mol.reload_started);
+        assert_eq!(combat.fire_cooldown_ms, MOLOTOV_COOLDOWN_MS);
+        assert_eq!(combat.muzzle_flash_ms, 0);
+
+        let out_gren = combat.step_combat(
+            MOLOTOV_COOLDOWN_MS,
+            [0.0, 0.0],
+            0.0,
+            false,
+            true,
+            false,
+            SLOT_GRENADE,
+            true,
+            false,
+            &mut targets,
+            None,
+        );
+        assert_eq!(out_gren.throwable_thrown, Some(ThrowableKind::FragGrenade));
+        assert_eq!(combat.fire_cooldown_ms, GRENADE_COOLDOWN_MS);
+    }
+
+    #[test]
+    fn authentic_hit_body_part_multipliers_and_shotgun_close_range_rules() {
+        assert!((HitBodyPart::Head.damage_multiplier() - 1.5).abs() < 1e-6);
+        assert!((HitBodyPart::Body.damage_multiplier() - 1.0).abs() < 1e-6);
+        assert!((HitBodyPart::Leg.damage_multiplier() - 0.5).abs() < 1e-6);
+        assert!((HitBodyPart::Arm.damage_multiplier() - 0.3).abs() < 1e-6);
+
+        // Colt 1911 (40 base damage) across body parts: no shotgun knockdown.
+        assert_eq!(
+            compute_authentic_shot_damage(SLOT_COLT_1911, 40.0, HitBodyPart::Head, 2.0),
+            (60.0, false)
+        );
+        assert_eq!(
+            compute_authentic_shot_damage(SLOT_COLT_1911, 40.0, HitBodyPart::Body, 2.0),
+            (40.0, false)
+        );
+        assert_eq!(
+            compute_authentic_shot_damage(SLOT_COLT_1911, 40.0, HitBodyPart::Leg, 2.0),
+            (20.0, false)
+        );
+        let (arm_dmg, arm_kd) =
+            compute_authentic_shot_damage(SLOT_COLT_1911, 40.0, HitBodyPart::Arm, 2.0);
+        assert!((arm_dmg - 12.0).abs() < 1e-5);
+        assert!(!arm_kd);
+
+        // Pump Shotgun (ITEMF_CLOSE_RANGE):
+        // - >= 5.0m: standard body-part scaling, no knockdown.
+        let (far_dmg, far_kd) =
+            compute_authentic_shot_damage(SLOT_PUMP_SHOTGUN, 65.0, HitBodyPart::Body, 5.0);
+        assert!((far_dmg - 65.0).abs() < 1e-5);
+        assert!(!far_kd);
+
+        // - 3.0m <= dist < 5.0m (dist² in [9, 25)): knockdown = true, normal damage.
+        let (mid_dmg, mid_kd) =
+            compute_authentic_shot_damage(SLOT_PUMP_SHOTGUN, 65.0, HitBodyPart::Leg, 4.0);
+        assert!((mid_dmg - 32.5).abs() < 1e-5);
+        assert!(mid_kd);
+
+        // - dist < 3.0m (dist² < 9.0): knockdown = true AND instant lethal (>= 100.0).
+        let (pb_dmg, pb_kd) =
+            compute_authentic_shot_damage(SLOT_PUMP_SHOTGUN, 65.0, HitBodyPart::Arm, 2.5);
+        assert!(pb_dmg >= 100.0);
+        assert!(pb_kd);
+
+        // Non-finite / non-positive base damage safely yields (0.0, false).
+        assert_eq!(
+            compute_authentic_shot_damage(SLOT_PUMP_SHOTGUN, f32::NAN, HitBodyPart::Head, 1.0),
+            (0.0, false)
+        );
+        assert_eq!(
+            compute_authentic_shot_damage(SLOT_PUMP_SHOTGUN, -5.0, HitBodyPart::Head, 1.0),
+            (0.0, false)
+        );
+    }
+
+    #[test]
+    fn heal_player_clamps_at_100_clears_low_hp_danger_and_returns_actual_healed() {
+        let mut combat = CombatState::default();
+        assert!(!combat.is_low_hp_danger());
+        assert_eq!(combat.heal_player(50), 0);
+
+        // Drop player to 20 HP -> low-HP danger state active.
+        combat.apply_player_damage(80);
+        assert_eq!(combat.player_health, 20);
+        assert!(combat.is_low_hp_danger());
+        assert!(combat.damage_flash_ms > 0);
+        assert!(combat.blood_splash_ms > 0);
+
+        // Heal by 50 -> 70 HP, returns 50, clears low-HP danger & flashes.
+        assert_eq!(combat.heal_player(50), 50);
+        assert_eq!(combat.player_health, 70);
+        assert!(!combat.is_low_hp_danger());
+        assert_eq!(combat.damage_flash_ms, 0);
+        assert_eq!(combat.blood_splash_ms, 0);
+
+        // Heal by 50 again -> clamps at 100, returns actual 30.
+        assert_eq!(combat.heal_player(50), 30);
+        assert_eq!(combat.player_health, 100);
+
+        // Cannot heal once dead / game_over.
+        combat.apply_player_damage(100);
+        assert!(combat.game_over);
+        assert_eq!(combat.heal_player(50), 0);
+        assert_eq!(combat.player_health, 0);
+    }
+
+    #[test]
+    fn hostile_ai_tracker_range_cadence_accuracy_capacity_and_blood_splash() {
+        let mut tracker = HostileAiTracker::new();
+
+        // Accuracy strictly scales down with distance and drops to 0 beyond 32 m.
+        let p_close = HostileAiTracker::hit_probability(0.8, 3.0);
+        let p_mid = HostileAiTracker::hit_probability(0.8, 16.0);
+        let p_far = HostileAiTracker::hit_probability(0.8, 31.0);
+        assert!(p_close > p_mid);
+        assert!(p_mid > p_far);
+        assert!(p_far > 0.0);
+        assert_eq!(HostileAiTracker::hit_probability(0.8, 32.5), 0.0);
+
+        // Shooter beyond 32m does not engage or fire.
+        assert!(tracker.register_shooter(HostileCombatant::new(1, [0.0, 0.0, 40.0], 100)));
+        assert!(tracker.tick(2000, [0.0, 0.0, 0.0], true).is_empty());
+        assert!(!tracker.shooters()[0].alerted);
+
+        // Move shooter inside 32m: fires within 1100..=1800 ms cadence and triggers blood splash on hit.
+        assert!(tracker.update_shooter_pos(1, [0.0, 0.0, 6.0], 100));
+        let mut total_events = 0usize;
+        let mut total_hits = 0usize;
+        let mut saw_blood_splash = false;
+        for _ in 0..40 {
+            let events = tracker.tick(200, [0.0, 0.0, 0.0], true);
+            for ev in events {
+                total_events += 1;
+                assert_eq!(ev.shooter_pos, [0.0, 0.0, 6.0]);
+                assert_eq!(ev.target_pos, [0.0, 0.0, 0.0]);
+                if ev.hit_player {
+                    total_hits += 1;
+                    assert!(ev.damage > 0.0);
+                    assert!((BLOOD_SPLASH_MIN_MS..=BLOOD_SPLASH_MAX_MS)
+                        .contains(&tracker.blood_splash_ms));
+                    saw_blood_splash = true;
+                } else {
+                    assert_eq!(ev.damage, 0.0);
+                }
+            }
+            let next_timer = tracker.shooters()[0].fire_timer_ms;
+            assert!(next_timer <= HOSTILE_FIRE_CADENCE_MAX_MS);
+        }
+        assert!(total_events >= 4);
+        assert!(total_hits >= 1);
+        assert!(saw_blood_splash);
+
+        // Fixed capacity of 16 active shooters enforced.
+        tracker.clear();
+        for id in 1..=20u32 {
+            let ok = tracker.register_shooter(HostileCombatant::new(id, [id as f32, 0.0, 5.0], 80));
+            if id <= MAX_HOSTILE_SHOOTERS as u32 {
+                assert!(ok);
+            } else {
+                assert!(!ok);
+            }
+        }
+        assert_eq!(tracker.active_count(), MAX_HOSTILE_SHOOTERS);
     }
 }

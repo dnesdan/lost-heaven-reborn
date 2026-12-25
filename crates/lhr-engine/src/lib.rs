@@ -141,6 +141,7 @@ pub mod game_spatial_sound;
 pub mod game_track_resources;
 pub mod game_weather_apply;
 pub mod glass_subdivision;
+pub mod grenade_explosions;
 pub mod host_message_pump;
 pub mod host_scene_adapters;
 pub mod human_actor;

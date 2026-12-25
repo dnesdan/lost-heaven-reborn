@@ -45,33 +45,46 @@ at **100.0% non-STL/non-CRT parity** with [`mafia-re`](https://github.com/Marvis
     WAV SFX (`colt_l.wav`, `t-door.wav`, `sirene1.wav`), and **3D
     distance-attenuated spatial audio** for nearby city traffic, trams, and
     pursuers—live via CPAL and exportable to 44.1 kHz WAV (`--gameplay-audio-out`).
-  - **6 Playable Story Missions & Freeride Modes (`MISE01`, `mise02a-taxi`,
-    `mise03-morello`, `mise06-autodrom`, `mise14-parnik`, Freeride):**
-    end-to-end `MISE01` (*Nabídka, která se neodmítá*: `BoardTaxi` ->
-    `EscapeMorello` with visible 3D Morello chase car, Paulie & Sam companions
-    seated in Tommy's taxi, and crimson radar blip -> `ReachSalieriBar` gold
-    radar beacon -> `MissionComplete` *MISE SPLNĚNA* banner & Don Salieri Czech
-    subtitles), playable **`mise02a-taxi`** (5-passenger Lost Heaven taxi shift
-    with pickup/dropoff waypoints and fare earnings), playable
-    **`mise03-morello`** ("Molotov Party" courtyard car-smashing with patrol
-    guard & escape to Salieri's bar), playable **`mise06-autodrom`** ("Fairplay"
-    3-lap circuit race with 3 AI rivals, live position/lap HUD, and race
-    banners), and playable **`mise14-parnik`** ("Happy Birthday" steamboat
-    infiltration, councilman elimination & stern escape boat), alongside all 5
-    Freeride presets—reproducible headlessly via `--gameplay-script`
-    (`mise01-playthrough`, `taxi-shift`, `morello-party`, `autodrom-race`,
-    `parnik-mission`, `weapon-showcase`, `locomotion-showcase`).
-  - **Skeletal Animation Blending, Real 3D Weapons, Ballistics FX, Mouse-Look,
-    Vehicle Physics & Presentation:** multi-slot 2-channel skeletal animation
-    blending (`tick_blended_model_animation` + `human_anim_blender.rs`), full
-    stance locomotion (idle/walk/sprint/backpedal/strafe/Colt 1911/Thompson
-    1928/Pump Shotgun/Baseball Bat `MeleeSwing` with stride-synced playback
-    speed), visible seated driver & companions, NPC hit/death reactions, and
+  - **Full 20-Chapter Story Campaign Progression (`MISE01` -> `MISE20-GALERY` ->
+    `fmv konec`) & Freeride Modes:** end-to-end `MISE01` (*Nabídka, která se
+    neodmítá*: `BoardTaxi` -> `EscapeMorello` with visible 3D Morello chase
+    car, Paulie & Sam companions seated in Tommy's taxi, and crimson radar blip
+    -> `ReachSalieriBar` gold radar beacon -> `MissionComplete` *MISE SPLNĚNA*
+    banner & Don Salieri Czech subtitles), playable **`mise02a-taxi`**
+    (5-passenger Lost Heaven taxi shift with pickup/dropoff waypoints and fare
+    earnings), playable **`mise03-morello`** ("Molotov Party" courtyard
+    car-smashing with patrol guard & escape to Salieri's bar), playable
+    **`mise06-autodrom`** ("Fairplay" 3-lap circuit race with 3 AI rivals, live
+    position/lap HUD, and race banners), playable **`mise14-parnik`** ("Happy
+    Birthday" steamboat infiltration, councilman elimination & stern escape
+    boat), and universal playable chapter progression across all 20 retail
+    Mafia chapters (including Salieri briefings, Hotel Corleone, Clark's Motel,
+    Airport, Prosecutor's Villa, Old Prison, First National Bank, Art Gallery
+    `MISE20-GALERY`, Tutorial, and Freeride Extreme) with seamless **`Enter`
+    next-chapter transitions** (disposing each completed session with
+    `zero_leaks=true`) alongside all 5 Freeride presets—reproducible headlessly
+    via `--gameplay-script` (`mise01-playthrough`, `taxi-shift`,
+    `morello-party`, `autodrom-race`, `parnik-mission`, `weapon-showcase`,
+    `molotov-showcase`, `gallery-finale`, `locomotion-showcase`).
+  - **Skeletal Animation Blending, Real 3D Weapons, Throwables (`C_grenade` /
+    `NewExplosion`), Authentic `C_human::Hit` Combat, Mouse-Look, Vehicle
+    Physics & Presentation:** multi-slot 2-channel skeletal animation blending
+    (`tick_blended_model_animation` + `human_anim_blender.rs`), full stance
+    locomotion (idle/walk/sprint/backpedal/strafe/Colt 1911/Thompson 1928/Pump
+    Shotgun/Baseball Bat `MeleeSwing` with stride-synced playback speed),
+    visible seated driver & companions, NPC hit/death reactions, and
     zero-T-pose cutscenes (`intro` 16/16 humans). Real 3D `.4ds` equipped
     weapons attached to Tommy's `"r_hand"` bone (`tables/predmety.def`): Colt
     1911 (`1`, with `"zaver1"` slide kickback), Thompson 1928 (`2`), Pump
-    Shotgun (`3`), Baseball Bat (`4`, `MeleeSwing` animation), plus unarmed
-    fist punch when holstered (`Q`). Gunfire ballistics FX (`ballistics_fx.rs`):
+    Shotgun (`3`), Baseball Bat (`4`, `MeleeSwing` animation), **Molotov
+    Cocktails (`5`, `2mol.4ds`)**, and **Frag Grenades (`6`, `2grenade.4ds`)**,
+    plus unarmed fist punch when holstered (`Q`). Authentic `C_grenade` /
+    `NewExplosion` ballistic arcs, bouncing 5-second Frag Grenade detonations,
+    shattering Molotov fire pools with radial blast & DoT damage, authentic
+    **`C_human::Hit` hit-zones** (head/torso/limb damage multipliers &
+    close-range shotgun scaling), **hostile enemy return fire** with incoming
+    crimson-orange tracers & screen blood-splash droplets, and wall-mounted
+    **`G` Medkits** (`+50 HP`). Gunfire ballistics FX (`ballistics_fx.rs`):
     8-point fiery barrel muzzle star, golden bullet tracers (5 buckshot pellets
     for Pump Shotgun), flying brass shell casings & red 12-gauge shotgun hulls,
     and impact sparks. Smooth Mouse-Look (`RMB` hold / `F4` lock +
@@ -159,17 +172,23 @@ obtained original PC installation as the asset root.
 - **On foot / driving:** `WASD` move/drive, `Shift` sprint, `Space` handbrake,
   `E` enter/exit nearby car, `H` horn, `L` toggle headlights, `F5` toggle
   60 km/h city speed limiter.
-- **Combat & weapons:** `1` draw Colt 1911 (3D `.4ds` in `"r_hand"` with
-  `"zaver1"` slide kickback), `2` draw Thompson 1928, `3` draw Pump Shotgun,
-  `4` draw Baseball Bat (`MeleeSwing`), `Q` holster/draw (unarmed fist punch
-  when holstered), `F` / `LMB` fire/swing (on foot, with barrel muzzle star,
-  golden bullet/buckshot tracers, flying brass casings / red 12-gauge hulls,
-  impact sparks, dynamic aiming crosshair & hit-marker), `R` reload.
+- **Combat, throwables & Medkits:** `1` draw Colt 1911 (3D `.4ds` in `"r_hand"`
+  with `"zaver1"` slide kickback), `2` draw Thompson 1928, `3` draw Pump
+  Shotgun, `4` draw Baseball Bat (`MeleeSwing`), `5` draw Molotov Cocktail
+  (`2mol.4ds`, shatters into burning fire pool), `6` draw Frag Grenade
+  (`2grenade.4ds`, bounces with 5 s fuse & `NewExplosion` blast), `Q`
+  holster/draw (unarmed fist punch when holstered), `F` / `LMB` fire/swing/throw
+  (on foot, with authentic `C_human::Hit` hit-zones, hostile enemy return fire,
+  barrel muzzle star, golden/crimson tracers, flying brass casings / red
+  12-gauge hulls, impact sparks, dynamic aiming crosshair & hit-marker), `R`
+  reload, `G` use nearby Medkit (`+50 HP`).
 - **Camera, map & capture:** `RMB` hold or `F4` lock for smooth Mouse-Look
   (`DeviceEvent::MouseMotion`), arrow keys orbit camera, `C` cycle
   chase/far/hood view, `Tab` / `M` toggle Full-Screen Lost Heaven City Map
   (`Esc` closes map first), `F12` save screenshot with HUD.
-- **Session / Pause Menu:** `Esc` toggles the 1930s in-game Pause Menu
+- **Campaign progression & Pause Menu:** `Enter` advances seamlessly to the
+  next story chapter once a chapter completes (all 20 retail chapters with
+  `zero_leaks=true` teardown); `Esc` toggles the 1930s in-game Pause Menu
   (*Pokračovat*, *Uložit hru*, *Restartovat misi*, *Hlavní menu*, *Konec*),
   saving persistent profiles or cleanly disposing the active session with
   `zero_leaks=true` on restart, menu return, or exit.

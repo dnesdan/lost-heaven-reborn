@@ -127,21 +127,27 @@ const INTERIOR_DETECTOR_KEYWORDS: &[&[u8]] = &[
     b"NORMAN",
 ];
 
-/// Lightweight ammo state for one carried firearm slot.
+/// Deterministic hostile AI IDs for dedicated-mission guards.
+const MORELLO_GUARD_HOSTILE_ID: u32 = 101;
+const PARNIK_GUARD_HOSTILE_ID: u32 = 102;
+
+/// Lightweight ammo state for one carried weapon slot (firearm, melee, or throwable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeaponSlotState {
     pub label: &'static str,
     pub loaded: u16,
     pub reserve: u16,
     pub mag_size: u16,
+    pub cooldown_ms: u32,
+    pub is_throwable: bool,
 }
 
 /// Lightweight player weapon inventory and holster state for live gameplay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveWeaponInventory {
-    pub slots: [WeaponSlotState; 4],
+    pub slots: [WeaponSlotState; 6],
     /// Currently selected slot index (`0` = Colt 1911, `1` = Thompson 1928,
-    /// `2` = Pump Shotgun, `3` = Baseball Bat).
+    /// `2` = Pump Shotgun, `3` = Baseball Bat, `4` = Molotov, `5` = Frag Grenade).
     pub active_slot: usize,
     /// `true` when holstered (`POUZDRO`), `false` when drawn.
     pub holstered: bool,
@@ -156,24 +162,48 @@ impl Default for LiveWeaponInventory {
                     loaded: 7,
                     reserve: 42,
                     mag_size: 7,
+                    cooldown_ms: crate::combat_gameplay::COLT_FIRE_COOLDOWN_MS,
+                    is_throwable: false,
                 },
                 WeaponSlotState {
                     label: "THOMPSON 1928",
                     loaded: 50,
                     reserve: 150,
                     mag_size: 50,
+                    cooldown_ms: crate::combat_gameplay::THOMPSON_FIRE_COOLDOWN_MS,
+                    is_throwable: false,
                 },
                 WeaponSlotState {
                     label: "PUMP SHOTGUN",
                     loaded: 8,
                     reserve: 32,
                     mag_size: 8,
+                    cooldown_ms: crate::combat_gameplay::SHOTGUN_FIRE_COOLDOWN_MS,
+                    is_throwable: false,
                 },
                 WeaponSlotState {
                     label: "BASEBALLKA",
                     loaded: 0,
                     reserve: 0,
                     mag_size: 0,
+                    cooldown_ms: crate::combat_gameplay::BAT_SWING_COOLDOWN_MS,
+                    is_throwable: false,
+                },
+                WeaponSlotState {
+                    label: crate::combat_gameplay::MOLOTOV_LABEL,
+                    loaded: crate::combat_gameplay::MOLOTOV_INITIAL_AMMO as u16,
+                    reserve: 0,
+                    mag_size: crate::combat_gameplay::MOLOTOV_INITIAL_AMMO as u16,
+                    cooldown_ms: crate::combat_gameplay::MOLOTOV_COOLDOWN_MS,
+                    is_throwable: true,
+                },
+                WeaponSlotState {
+                    label: crate::combat_gameplay::GRENADE_LABEL,
+                    loaded: crate::combat_gameplay::GRENADE_INITIAL_AMMO as u16,
+                    reserve: 0,
+                    mag_size: crate::combat_gameplay::GRENADE_INITIAL_AMMO as u16,
+                    cooldown_ms: crate::combat_gameplay::GRENADE_COOLDOWN_MS,
+                    is_throwable: true,
                 },
             ],
             active_slot: 0,
@@ -190,7 +220,8 @@ impl LiveWeaponInventory {
     }
 
     /// Select a 1-based weapon slot (`1` = Colt 1911, `2` = Thompson 1928,
-    /// `3` = Pump Shotgun, `4` = Baseball Bat) and draw it.
+    /// `3` = Pump Shotgun, `4` = Baseball Bat, `5` = Molotov, `6` = Frag Grenade)
+    /// and draw it.
     pub fn select_and_draw(&mut self, slot_1_based: u8) {
         if let Some(idx) = usize::from(slot_1_based).checked_sub(1) {
             if idx < self.slots.len() {
@@ -205,7 +236,7 @@ impl LiveWeaponInventory {
         self.holstered = !self.holstered;
     }
 
-    /// Returns `true` when the active weapon is drawn and ready to fire or swing.
+    /// Returns `true` when the active weapon is drawn and ready to fire, swing, or throw.
     pub fn can_fire_now(&self) -> bool {
         !self.holstered
             && (crate::combat_gameplay::is_melee_slot(self.active_slot) || self.active().loaded > 0)
@@ -214,10 +245,13 @@ impl LiveWeaponInventory {
     /// Returns `true` when the active firearm is drawn, below magazine capacity,
     /// and has reserve ammunition available.
     pub fn can_reload_now(&self) -> bool {
-        !self.holstered && !crate::combat_gameplay::is_melee_slot(self.active_slot) && {
-            let s = self.active();
-            s.loaded < s.mag_size && s.reserve > 0
-        }
+        !self.holstered
+            && !crate::combat_gameplay::is_melee_slot(self.active_slot)
+            && !crate::combat_gameplay::is_throwable_slot(self.active_slot)
+            && {
+                let s = self.active();
+                s.loaded < s.mag_size && s.reserve > 0
+            }
     }
 
     /// Decrement `loaded` by 1 if the weapon is drawn and has loaded rounds.
@@ -290,11 +324,14 @@ pub struct GameplayInputState {
     /// Toggle authentic Mafia 1 `60 km/h` (`F5`) city speed limiter.
     pub toggle_speed_limiter: bool,
     /// `Some(1)` for Colt 1911, `Some(2)` for Thompson 1928,
-    /// `Some(3)` for Pump Shotgun, `Some(4)` for Baseball Bat.
+    /// `Some(3)` for Pump Shotgun, `Some(4)` for Baseball Bat,
+    /// `Some(5)` for Molotov, `Some(6)` for Frag Grenade.
     pub select_weapon_slot: Option<u8>,
     pub toggle_holster: bool,
     pub fire_weapon: bool,
     pub reload_weapon: bool,
+    /// Press `G` to use a nearby wall Medkit station (`+50 HP`).
+    pub use_medkit_pressed: bool,
     pub retry_game_over: bool,
     pub look_yaw_delta: f32,
     pub look_pitch_delta: f32,
@@ -352,7 +389,11 @@ pub struct GameplaySessionState {
     pub mise02a_taxi: crate::campaign_missions::Mise02aTaxiState,
     pub mise03_morello: crate::campaign_missions::Mise03MorelloState,
     pub mise14_parnik: crate::campaign_missions::Mise14ParnikState,
+    pub campaign_chapter: crate::campaign_missions::CampaignChapterState,
+    pub active_mission_name: String,
     pub combat: crate::combat_gameplay::CombatState,
+    pub grenade_explosions: crate::grenade_explosions::GrenadeExplosionsState,
+    pub hostile_ai: crate::combat_gameplay::HostileAiTracker,
     pub ballistics_fx: crate::ballistics_fx::BallisticsFxState,
     pub freeride_economy: crate::freeride_gameplay::FreerideEconomyState,
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
@@ -414,7 +455,11 @@ impl Default for GameplaySessionState {
             mise02a_taxi: crate::campaign_missions::Mise02aTaxiState::default(),
             mise03_morello: crate::campaign_missions::Mise03MorelloState::default(),
             mise14_parnik: crate::campaign_missions::Mise14ParnikState::default(),
+            campaign_chapter: crate::campaign_missions::CampaignChapterState::default(),
+            active_mission_name: String::new(),
             combat: crate::combat_gameplay::CombatState::default(),
+            grenade_explosions: crate::grenade_explosions::GrenadeExplosionsState::default(),
+            hostile_ai: crate::combat_gameplay::HostileAiTracker::default(),
             ballistics_fx: crate::ballistics_fx::BallisticsFxState::default(),
             freeride_economy: crate::freeride_gameplay::FreerideEconomyState::default(),
             combat_targets: Vec::new(),
@@ -429,14 +474,16 @@ impl Default for GameplaySessionState {
 }
 
 impl GameplaySessionState {
-    /// Activate (or deactivate) the `MISE01` mission state machine and
-    /// Freeride economy state for `mission_name`.
+    /// Activate (or deactivate) campaign mission state machines, universal
+    /// chapter controller, hostile return-fire trackers, and Freeride economy
+    /// state for `mission_name`.
     pub fn enable_mise01_mission(
         &mut self,
         mission_name: &str,
         start_pos: [f32; 3],
         start_yaw: f32,
     ) {
+        self.active_mission_name = mission_name.to_string();
         self.mise01 = crate::mise01_mission::Mise01MissionState::for_mission(
             mission_name,
             start_pos,
@@ -462,9 +509,64 @@ impl GameplaySessionState {
             start_pos,
             start_yaw,
         );
+        self.campaign_chapter = crate::campaign_missions::CampaignChapterState::for_mission(
+            mission_name,
+            start_pos,
+            start_yaw,
+        );
+        self.grenade_explosions.clear();
+        self.register_mission_hostiles(finite_or_zero(start_pos[1]));
         self.weather_particles =
             crate::weather_particles::WeatherParticleState::for_mission(mission_name);
         self.enable_freeride_economy(mission_name, start_pos, start_yaw);
+    }
+
+    /// Clear and register all active mission/chapter hostile combatants into
+    /// `self.hostile_ai` using deterministic IDs and floor height `ground_y`.
+    fn register_mission_hostiles(&mut self, ground_y: f32) {
+        self.hostile_ai.clear();
+        let y = finite_or_zero(ground_y);
+        if self.campaign_chapter.active {
+            for (idx, enemy) in self.campaign_chapter.enemies_slice().iter().enumerate() {
+                if !enemy.alive {
+                    continue;
+                }
+                let id = (idx + 1) as u32;
+                let hp = enemy.hp.ceil().max(1.0) as i32;
+                self.hostile_ai
+                    .register_shooter(crate::combat_gameplay::HostileCombatant::new(
+                        id,
+                        [enemy.pos_xz[0], y, enemy.pos_xz[1]],
+                        hp,
+                    ));
+            }
+        }
+        if self.mise03_morello.active
+            && self.mise03_morello.phase != crate::campaign_missions::MorelloPhase::MissionComplete
+        {
+            let guard = self.mise03_morello.guard_xz;
+            self.hostile_ai
+                .register_shooter(crate::combat_gameplay::HostileCombatant::new(
+                    MORELLO_GUARD_HOSTILE_ID,
+                    [guard[0], y, guard[1]],
+                    100,
+                ));
+        }
+        if self.mise14_parnik.active
+            && matches!(
+                self.mise14_parnik.phase,
+                crate::campaign_missions::ParnikPhase::FindCouncilman
+                    | crate::campaign_missions::ParnikPhase::EliminateCouncilman
+            )
+        {
+            let guard = self.mise14_parnik.councilman_xz;
+            self.hostile_ai
+                .register_shooter(crate::combat_gameplay::HostileCombatant::new(
+                    PARNIK_GUARD_HOSTILE_ID,
+                    [guard[0], y, guard[1]],
+                    100,
+                ));
+        }
     }
 
     /// Activate (or deactivate) the Freeride taxi economy state machine for `mission_name`.
@@ -813,6 +915,51 @@ fn frame_name_is_camera_or_intro(name: &[u8], is_camera_kind: bool) -> bool {
     check(trimmed) || check(local)
 }
 
+fn query_ground_hit_y_in_collision(
+    collision: &crate::game_collision::GameCollision,
+    pos: [f32; 3],
+) -> Option<f32> {
+    let origin = [
+        flush_pc24(pos[0]),
+        flush_pc24(pos[1] + GROUND_RAY_UP_M),
+        flush_pc24(pos[2]),
+    ];
+    let delta = [0.0, -GROUND_RAY_SPAN_M, 0.0];
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs {
+        point: Some([0.0; 3]),
+        normal: None,
+    };
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    if let Ok(Some(hit)) =
+        collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
+    {
+        if let Some(point) = outputs.point {
+            if point[1].is_finite() {
+                return Some(flush_pc24(point[1]));
+            }
+        }
+        let hit_y = origin[1] + delta[1] * hit.fraction;
+        if hit_y.is_finite() {
+            return Some(flush_pc24(hit_y));
+        }
+    }
+    None
+}
+
+fn query_ground_height_in_collision(
+    collision: &crate::game_collision::GameCollision,
+    pos: [f32; 3],
+) -> f32 {
+    query_ground_hit_y_in_collision(collision, pos).unwrap_or_else(|| flush_pc24(pos[1]))
+}
+
 fn frame_name_is_interior_detector(name: &[u8]) -> bool {
     let trimmed = trim_nul_bytes(name);
     if trimmed.is_empty() || frame_name_is_energy_meter(trimmed) {
@@ -922,6 +1069,29 @@ impl MissionLoadSession {
             .enable_freeride_economy(mission_name, start_pos, start_yaw);
     }
 
+    /// Returns the next story scene ID in retail Mafia (2002) campaign order
+    /// once the currently active mission or chapter has completed.
+    pub fn next_campaign_transition_target(&self) -> Option<&'static str> {
+        let gt = &self.gameplay_tick;
+        let completed = gt.mise01.is_complete()
+            || (gt.mise02a_taxi.active
+                && gt.mise02a_taxi.phase
+                    == crate::campaign_missions::TaxiShiftPhase::ShiftComplete)
+            || (gt.mise03_morello.active
+                && gt.mise03_morello.phase
+                    == crate::campaign_missions::MorelloPhase::MissionComplete)
+            || (gt.autodrom_race.active && gt.autodrom_race.finished)
+            || (gt.mise14_parnik.active
+                && gt.mise14_parnik.phase
+                    == crate::campaign_missions::ParnikPhase::MissionComplete)
+            || (gt.campaign_chapter.active
+                && gt.campaign_chapter.phase == crate::campaign_missions::ChapterPhase::Complete);
+        if !completed {
+            return None;
+        }
+        crate::campaign_missions::next_campaign_scene(&gt.active_mission_name)
+    }
+
     /// Whether vehicle headlights are currently enabled (respecting interactive
     /// `L` override, falling back to `session.game_inline.night_mission()`).
     pub fn headlights_active(&self) -> bool {
@@ -969,6 +1139,24 @@ impl MissionLoadSession {
                 self.gameplay_tick.engine_smoke_alpha = 0.0;
                 self.gameplay_tick.player_moving = false;
                 self.gameplay_tick.ballistics_fx.clear();
+                self.gameplay_tick.grenade_explosions.clear();
+                self.gameplay_tick.hostile_ai.clear();
+                let retry_y = self.game_inline.player_pos()[1];
+                if self.gameplay_tick.campaign_chapter.active
+                    && !self.gameplay_tick.active_mission_name.is_empty()
+                {
+                    let mission_name = self.gameplay_tick.active_mission_name.clone();
+                    let spawn_xz = self.gameplay_tick.campaign_chapter.spawn_xz;
+                    let start_pos = [spawn_xz[0], retry_y, spawn_xz[1]];
+                    let start_yaw = self.gameplay_tick.player_yaw;
+                    self.gameplay_tick.campaign_chapter =
+                        crate::campaign_missions::CampaignChapterState::for_mission(
+                            &mission_name,
+                            start_pos,
+                            start_yaw,
+                        );
+                }
+                self.gameplay_tick.register_mission_hostiles(retry_y);
                 if let Some(indicators) = self.indicators.as_mut() {
                     indicators
                         .player_set_lives(self.gameplay_tick.combat.player_health.max(0) as u32);
@@ -982,6 +1170,7 @@ impl MissionLoadSession {
                 effective_input.enter_exit_car_pressed = false;
                 effective_input.fire_weapon = false;
                 effective_input.reload_weapon = false;
+                effective_input.use_medkit_pressed = false;
             }
         }
 
@@ -1335,6 +1524,7 @@ impl MissionLoadSession {
             && !in_car_now
             && !self.gameplay_tick.weapons.holstered
             && !crate::combat_gameplay::is_melee_slot(active_slot)
+            && !crate::combat_gameplay::is_throwable_slot(active_slot)
             && self.gameplay_tick.weapons.active().loaded == 0
             && self.gameplay_tick.weapons.active().reserve > 0;
         let reload_requested = input.reload_weapon || auto_reload_on_empty_fire;
@@ -1371,6 +1561,31 @@ impl MissionLoadSession {
                 .ballistics_fx
                 .spawn_gunshot(active_slot, combat_out.hit_target_id.is_some());
         }
+        let mut throw_triggered = false;
+        if let Some(throw_kind) = combat_out.throwable_thrown {
+            let (sin_y, cos_y) = aim_yaw.sin_cos();
+            let throw_origin = [
+                flush_pc24(player_pos[0] + cos_y * 0.25),
+                flush_pc24(player_pos[1] + 1.45),
+                flush_pc24(player_pos[2] - sin_y * 0.25),
+            ];
+            let throw_fwd = [sin_y, 0.0, cos_y];
+            let throw_pitch = -finite_or_zero(self.gameplay_tick.camera_pitch);
+            if self.gameplay_tick.grenade_explosions.throw_projectile(
+                throw_kind,
+                throw_origin,
+                throw_fwd,
+                throw_pitch,
+            ) {
+                self.gameplay_tick.weapons.consume_one_round();
+                self.gameplay_tick.combat.melee_swing_ms = self
+                    .gameplay_tick
+                    .combat
+                    .melee_swing_ms
+                    .max(crate::combat_gameplay::MELEE_SWING_DURATION_MS);
+                throw_triggered = true;
+            }
+        }
         if let Some(target_id) = combat_out.hit_target_id {
             self.gameplay_tick.crosshair_hit_flash_ms = 220;
             if target_id >= 1_000 {
@@ -1385,7 +1600,7 @@ impl MissionLoadSession {
             }
         }
         let mut punch_swung = false;
-        let mut melee_swung = combat_out.melee_swung;
+        let mut melee_swung = combat_out.melee_swung || throw_triggered;
         if !in_car_now
             && self.gameplay_tick.weapons.holstered
             && input.fire_weapon
@@ -1413,15 +1628,299 @@ impl MissionLoadSession {
             }
         }
         let attack_triggered = combat_out.shot_fired || combat_out.melee_swung || punch_swung;
+
+        // Route player firearm/melee attacks through authentic `C_human::Hit`
+        // body-part and close-range shotgun multipliers into `campaign_chapter`.
+        if attack_triggered && self.gameplay_tick.campaign_chapter.active {
+            let (weapon_slot, base_damage, range) = if punch_swung {
+                (
+                    crate::combat_gameplay::SLOT_BASEBALL_BAT,
+                    crate::combat_gameplay::MELEE_FIST_DAMAGE as f32,
+                    crate::combat_gameplay::MELEE_FIST_RANGE_M,
+                )
+            } else {
+                match active_slot {
+                    crate::combat_gameplay::SLOT_THOMPSON_1928 => (
+                        active_slot,
+                        crate::combat_gameplay::THOMPSON_DAMAGE as f32,
+                        crate::combat_gameplay::WEAPON_MAX_RANGE_M,
+                    ),
+                    crate::combat_gameplay::SLOT_PUMP_SHOTGUN => (
+                        active_slot,
+                        crate::combat_gameplay::SHOTGUN_DAMAGE as f32,
+                        crate::combat_gameplay::SHOTGUN_MAX_RANGE_M,
+                    ),
+                    crate::combat_gameplay::SLOT_BASEBALL_BAT => (
+                        active_slot,
+                        crate::combat_gameplay::BAT_DAMAGE as f32,
+                        crate::combat_gameplay::BAT_MELEE_RANGE_M,
+                    ),
+                    _ => (
+                        crate::combat_gameplay::SLOT_COLT_1911,
+                        crate::combat_gameplay::COLT_DAMAGE as f32,
+                        crate::combat_gameplay::WEAPON_MAX_RANGE_M,
+                    ),
+                }
+            };
+            let nearest_dist = self
+                .gameplay_tick
+                .campaign_chapter
+                .enemies_slice()
+                .iter()
+                .filter(|e| e.alive)
+                .filter_map(|e| dist_xz_finite([player_pos[0], player_pos[2]], e.pos_xz))
+                .filter(|&d| d <= range)
+                .fold(f32::INFINITY, f32::min);
+            if nearest_dist.is_finite() {
+                let hit_part = if (-0.30..=-0.04).contains(&self.gameplay_tick.camera_pitch) {
+                    crate::combat_gameplay::HitBodyPart::Head
+                } else {
+                    crate::combat_gameplay::HitBodyPart::Body
+                };
+                let (authentic_dmg, _knockdown) =
+                    crate::combat_gameplay::compute_authentic_shot_damage(
+                        weapon_slot,
+                        base_damage,
+                        hit_part,
+                        nearest_dist,
+                    );
+                let kills = self.gameplay_tick.campaign_chapter.apply_player_attack(
+                    player_pos,
+                    range,
+                    authentic_dmg,
+                );
+                if combat_out.hit_target_id.is_none() {
+                    self.gameplay_tick.combat.hits_landed =
+                        self.gameplay_tick.combat.hits_landed.saturating_add(1);
+                }
+                self.gameplay_tick.crosshair_hit_flash_ms = 220;
+                if kills > 0 {
+                    self.gameplay_tick.combat.enemies_defeated = self
+                        .gameplay_tick
+                        .combat
+                        .enemies_defeated
+                        .saturating_add(kills as u32);
+                }
+            }
+        }
+
+        // Tick thrown Molotovs, Frag Grenades, explosions, fire pools, and smoke trails.
+        let explosion_events = {
+            let collision = &self.collision;
+            let base_y = player_pos[1];
+            self.gameplay_tick.grenade_explosions.tick(dt_ms, |x, z| {
+                query_ground_height_in_collision(collision, [x, base_y, z])
+            })
+        };
+        for ev in explosion_events {
+            if self.gameplay_tick.mise03_morello.active {
+                self.gameplay_tick
+                    .mise03_morello
+                    .apply_explosion_or_fire(ev.pos, ev.radius, ev.power);
+            }
+            if !ev.is_fire && self.gameplay_tick.campaign_chapter.active {
+                let kills = self
+                    .gameplay_tick
+                    .campaign_chapter
+                    .apply_explosion_damage(ev.pos, ev.radius, ev.power);
+                if kills > 0 {
+                    self.gameplay_tick.combat.enemies_defeated = self
+                        .gameplay_tick
+                        .combat
+                        .enemies_defeated
+                        .saturating_add(kills as u32);
+                }
+            }
+            if self.gameplay_tick.mise14_parnik.active
+                && matches!(
+                    self.gameplay_tick.mise14_parnik.phase,
+                    crate::campaign_missions::ParnikPhase::FindCouncilman
+                        | crate::campaign_missions::ParnikPhase::EliminateCouncilman
+                )
+            {
+                if let Some(d) = dist_xz_finite(
+                    [ev.pos[0], ev.pos[2]],
+                    self.gameplay_tick.mise14_parnik.councilman_xz,
+                ) {
+                    if d <= ev.radius {
+                        self.gameplay_tick.mise14_parnik.phase =
+                            crate::campaign_missions::ParnikPhase::EscapeToBoat;
+                        self.gameplay_tick.mise14_parnik.distance_to_target_m = dist_xz_finite(
+                            [player_pos[0], player_pos[2]],
+                            self.gameplay_tick.mise14_parnik.boat_xz,
+                        )
+                        .unwrap_or(0.0);
+                        self.gameplay_tick.mise14_parnik.toast = Some((
+                            "Radní zneškodněn! Rychle na záď k Paulieho člunu!".to_string(),
+                            3200,
+                        ));
+                        self.gameplay_tick.combat.enemies_defeated =
+                            self.gameplay_tick.combat.enemies_defeated.saturating_add(1);
+                    }
+                }
+            }
+            self.gameplay_tick.crash_shake_ms = self.gameplay_tick.crash_shake_ms.max(280);
+            self.gameplay_tick.crash_shake_intensity =
+                self.gameplay_tick.crash_shake_intensity.max(0.65);
+        }
+
+        // Apply ongoing Molotov fire-zone DPS each tick to mission targets & chapter hostiles.
+        for fz in &self.gameplay_tick.grenade_explosions.fire_zones {
+            if fz.remaining_ms == 0 || fz.damage_dps <= 0.0 || fz.radius_m <= 0.0 {
+                continue;
+            }
+            let fire_dmg = fz.damage_dps * dt_sec;
+            if self.gameplay_tick.mise03_morello.active {
+                self.gameplay_tick.mise03_morello.apply_explosion_or_fire(
+                    fz.pos,
+                    fz.radius_m,
+                    fire_dmg,
+                );
+            }
+            if self.gameplay_tick.campaign_chapter.active {
+                let kills = self.gameplay_tick.campaign_chapter.apply_explosion_damage(
+                    fz.pos,
+                    fz.radius_m,
+                    fire_dmg,
+                );
+                if kills > 0 {
+                    self.gameplay_tick.combat.enemies_defeated = self
+                        .gameplay_tick
+                        .combat
+                        .enemies_defeated
+                        .saturating_add(kills as u32);
+                }
+            }
+        }
+
         if self.gameplay_tick.mise03_morello.active {
             self.gameplay_tick
                 .mise03_morello
                 .tick(dt_ms, player_pos, attack_triggered, in_car_now);
+            let y = finite_or_zero(player_pos[1]);
+            if self.gameplay_tick.mise03_morello.phase
+                == crate::campaign_missions::MorelloPhase::MissionComplete
+            {
+                self.gameplay_tick
+                    .hostile_ai
+                    .remove_shooter(MORELLO_GUARD_HOSTILE_ID);
+            } else {
+                let g = self.gameplay_tick.mise03_morello.guard_xz;
+                let pos = [g[0], y, g[1]];
+                if !self.gameplay_tick.hostile_ai.update_shooter_pos(
+                    MORELLO_GUARD_HOSTILE_ID,
+                    pos,
+                    100,
+                ) {
+                    self.gameplay_tick.hostile_ai.register_shooter(
+                        crate::combat_gameplay::HostileCombatant::new(
+                            MORELLO_GUARD_HOSTILE_ID,
+                            pos,
+                            100,
+                        ),
+                    );
+                }
+            }
         }
         if self.gameplay_tick.mise14_parnik.active {
             self.gameplay_tick
                 .mise14_parnik
                 .tick(dt_ms, player_pos, attack_triggered);
+            let y = finite_or_zero(player_pos[1]);
+            if matches!(
+                self.gameplay_tick.mise14_parnik.phase,
+                crate::campaign_missions::ParnikPhase::FindCouncilman
+                    | crate::campaign_missions::ParnikPhase::EliminateCouncilman
+            ) {
+                let g = self.gameplay_tick.mise14_parnik.councilman_xz;
+                let pos = [g[0], y, g[1]];
+                if !self.gameplay_tick.hostile_ai.update_shooter_pos(
+                    PARNIK_GUARD_HOSTILE_ID,
+                    pos,
+                    100,
+                ) {
+                    self.gameplay_tick.hostile_ai.register_shooter(
+                        crate::combat_gameplay::HostileCombatant::new(
+                            PARNIK_GUARD_HOSTILE_ID,
+                            pos,
+                            100,
+                        ),
+                    );
+                }
+            } else {
+                self.gameplay_tick
+                    .hostile_ai
+                    .remove_shooter(PARNIK_GUARD_HOSTILE_ID);
+            }
+        }
+
+        // Tick universal campaign chapter controller and sync alive hostiles into `hostile_ai`.
+        if self.gameplay_tick.campaign_chapter.active {
+            self.gameplay_tick.campaign_chapter.tick(dt_ms, player_pos);
+            let y = finite_or_zero(player_pos[1]);
+            for (idx, enemy) in self
+                .gameplay_tick
+                .campaign_chapter
+                .enemies_slice()
+                .iter()
+                .enumerate()
+            {
+                let id = (idx + 1) as u32;
+                if enemy.alive {
+                    let hp = enemy.hp.ceil().max(1.0) as i32;
+                    let pos = [enemy.pos_xz[0], y, enemy.pos_xz[1]];
+                    if !self
+                        .gameplay_tick
+                        .hostile_ai
+                        .update_shooter_pos(id, pos, hp)
+                    {
+                        self.gameplay_tick.hostile_ai.register_shooter(
+                            crate::combat_gameplay::HostileCombatant::new(id, pos, hp),
+                        );
+                    }
+                } else {
+                    self.gameplay_tick.hostile_ai.remove_shooter(id);
+                }
+            }
+        }
+
+        // Tick hostile return-fire AI: spawn incoming enemy tracers and apply player hit damage.
+        let hostile_events = self.gameplay_tick.hostile_ai.tick(
+            dt_ms,
+            player_pos,
+            !self.gameplay_tick.combat.game_over,
+        );
+        for ev in hostile_events {
+            self.gameplay_tick
+                .ballistics_fx
+                .spawn_enemy_tracer(ev.shooter_pos, ev.target_pos);
+            if ev.hit_player && ev.damage.is_finite() && ev.damage > 0.0 {
+                let dmg = ev.damage.round().max(1.0) as i32;
+                self.gameplay_tick.combat.apply_player_damage(dmg);
+                self.gameplay_tick.combat.blood_splash_ms =
+                    self.gameplay_tick.combat.blood_splash_ms.max(360);
+                self.gameplay_tick.combat.damage_flash_ms =
+                    self.gameplay_tick.combat.damage_flash_ms.max(220);
+            }
+        }
+
+        // Handle wall Medkit heal (`G`). Only consume a one-use Medkit when Tommy
+        // actually needs healing (`player_health < player_max_health`).
+        if input.use_medkit_pressed
+            && !self.gameplay_tick.combat.game_over
+            && self.gameplay_tick.combat.player_health < self.gameplay_tick.combat.player_max_health
+            && self
+                .gameplay_tick
+                .campaign_chapter
+                .try_use_medkit(player_pos)
+        {
+            let healed = self.gameplay_tick.combat.heal_player(50);
+            if healed > 0 {
+                self.gameplay_tick.hostile_ai.blood_splash_ms = 0;
+                self.gameplay_tick
+                    .combat
+                    .set_toast(format!("LÉKÁRNIČKA (+{healed} HP)"), 2200);
+            }
         }
         if melee_swung && !in_car_now {
             if let Some(pframe) = player_frame {
@@ -2046,6 +2545,34 @@ impl MissionLoadSession {
             self.gameplay_tick.initialized_from_scene = true;
             self.game_inline.set_player_pos(fallback.anchor_pos);
             self.game_inline.set_player_speed(0.0);
+
+            // Re-anchor universal chapter waypoints & hostiles around the real
+            // interior fallback spawn when booted before `initialize_gameplay_from_scene`
+            // (including scenes whose default editor camera placed initial spawn at `[10, 5, 10]`).
+            let chapter_spawn_is_sentinel = self.gameplay_tick.campaign_chapter.spawn_xz
+                == [0.0, 0.0]
+                || ((self.gameplay_tick.campaign_chapter.spawn_xz[0]
+                    - FALLBACK_DEFAULT_SPAWN_POS[0])
+                    .abs()
+                    < 0.05
+                    && (self.gameplay_tick.campaign_chapter.spawn_xz[1]
+                        - FALLBACK_DEFAULT_SPAWN_POS[2])
+                        .abs()
+                        < 0.05);
+            if self.gameplay_tick.campaign_chapter.active
+                && !self.gameplay_tick.active_mission_name.is_empty()
+                && chapter_spawn_is_sentinel
+            {
+                let mission_name = self.gameplay_tick.active_mission_name.clone();
+                self.gameplay_tick.campaign_chapter =
+                    crate::campaign_missions::CampaignChapterState::for_mission(
+                        &mission_name,
+                        fallback.anchor_pos,
+                        fallback.yaw,
+                    );
+                self.gameplay_tick
+                    .register_mission_hostiles(fallback.anchor_pos[1]);
+            }
 
             if self.camera_runtime.scene_key().is_none() && scene.is_some() {
                 self.camera_runtime.set_scene(scene);
@@ -3247,44 +3774,11 @@ impl MissionLoadSession {
     }
 
     fn query_ground_hit_y(&self, pos: [f32; 3]) -> Option<f32> {
-        let origin = [
-            flush_pc24(pos[0]),
-            flush_pc24(pos[1] + GROUND_RAY_UP_M),
-            flush_pc24(pos[2]),
-        ];
-        let delta = [0.0, -GROUND_RAY_SPAN_M, 0.0];
-        let request = CollisionLineRequest {
-            origin,
-            delta,
-            selector: -1,
-            reject_mask: 0,
-        };
-        let mut outputs = CollisionLineOutputs {
-            point: Some([0.0; 3]),
-            normal: None,
-        };
-        let mut traversal = CollisionTraversalState::default();
-        let mut resolver = NoDynamicCollisionResolver;
-        if let Ok(Some(hit)) =
-            self.collision
-                .test_line_v(&request, &mut outputs, &mut traversal, &mut resolver)
-        {
-            if let Some(point) = outputs.point {
-                if point[1].is_finite() {
-                    return Some(flush_pc24(point[1]));
-                }
-            }
-            let hit_y = origin[1] + delta[1] * hit.fraction;
-            if hit_y.is_finite() {
-                return Some(flush_pc24(hit_y));
-            }
-        }
-        None
+        query_ground_hit_y_in_collision(&self.collision, pos)
     }
 
     fn query_ground_height(&self, pos: [f32; 3]) -> f32 {
-        self.query_ground_hit_y(pos)
-            .unwrap_or_else(|| flush_pc24(pos[1]))
+        query_ground_height_in_collision(&self.collision, pos)
     }
 
     fn raycast_static_fraction(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
@@ -3386,7 +3880,14 @@ impl MissionLoadSession {
             if self.gameplay_tick.weapons.holstered || self.gameplay_tick.in_car.is_some() {
                 None
             } else {
-                Some(self.gameplay_tick.weapons.active_slot)
+                let slot = self.gameplay_tick.weapons.active_slot;
+                if crate::combat_gameplay::is_throwable_slot(slot)
+                    && self.gameplay_tick.weapons.active().loaded == 0
+                {
+                    None
+                } else {
+                    Some(slot)
+                }
             };
 
         if desired_slot != self.gameplay_tick.weapon_visual.attached_slot {
@@ -3629,6 +4130,8 @@ impl MissionLoadSession {
             return Err(error);
         }
 
+        self.gameplay_tick.grenade_explosions.clear();
+        self.gameplay_tick.hostile_ai.clear();
         self.gameplay_tick = GameplaySessionState::default();
         Ok(())
     }
@@ -5867,9 +6370,9 @@ mod tests {
         let (_car, _car_frame) =
             spawn_dummy_actor(&mut session, scene, 4, [2.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
 
-        // Verify 4-slot inventory defaults.
+        // Verify 6-slot inventory defaults (4 core slots + Molotov & Frag Grenade).
         let inv = session.gameplay_tick_state().weapons;
-        assert_eq!(inv.slots.len(), 4);
+        assert_eq!(inv.slots.len(), 6);
         assert_eq!(inv.slots[0].label, "COLT 1911");
         assert_eq!(
             (
@@ -7043,6 +7546,580 @@ mod tests {
             );
 
             session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    #[test]
+    fn milestone35_throwables_morello_molotov_hostile_return_fire_medkit_and_campaign_transition_zero_leaks(
+    ) {
+        use crate::campaign_missions::{ChapterPhase, MorelloPhase};
+        use crate::combat_gameplay::{
+            GRENADE_COOLDOWN_MS, GRENADE_INITIAL_AMMO, GRENADE_LABEL, MOLOTOV_COOLDOWN_MS,
+            MOLOTOV_INITIAL_AMMO, MOLOTOV_LABEL, SLOT_GRENADE, SLOT_MOLOTOV,
+        };
+        use crate::grenade_explosions::{ThrowableKind, MOLOTOV_SMALL_FIRE_COUNT};
+
+        // --- Part 1: 6-slot Molotov/Grenade 3D attach + mise03-morello Molotov/Grenade car destruction ---
+        {
+            let fixture = TestFixture::new("m35-throwables-morello");
+            fixture.write(
+                "Models/Tommy.4ds",
+                &four_ds(&[dummy_frame_bytes(b"base"), dummy_frame_bytes(b"r_hand")]),
+            );
+            fixture.write("Models/2mol.4ds", &four_ds(&[dummy_frame_bytes(b"bottle")]));
+            fixture.write(
+                "Models/2grenade.4ds",
+                &four_ds(&[dummy_frame_bytes(b"body")]),
+            );
+            fixture.write("Anims/breath01a.5ds", &synthetic_5ds(b"base"));
+            fixture.write("Anims/boj basb z LH.5ds", &synthetic_5ds(b"base"));
+
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            session
+                .select_host_message_pump(HostMessagePumpMode::NoWindow)
+                .unwrap();
+
+            let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+            let player = session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .create_mission_actor_for_test(2);
+            let player_model = session
+                .driver
+                .create_model_frame(&mut session.arena, &session.resources, scene)
+                .unwrap();
+            assert_eq!(
+                session
+                    .caches
+                    .open_static_model(
+                        &mut session.arena,
+                        &session.installation,
+                        player_model,
+                        b"Tommy.i3d",
+                        &mut session.cache_memory,
+                    )
+                    .unwrap(),
+                0
+            );
+            let player_frame = player_model.root();
+            session
+                .arena
+                .link_frame(player_frame, Some(primary), 0)
+                .unwrap();
+            session
+                .arena
+                .set_frame_position(player_frame, [0.0, 0.0, 0.0])
+                .unwrap();
+            session
+                .arena
+                .set_frame_direction(player_frame, [0.0, 0.0, 1.0], 0.0)
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session.arena.scene_add_frame(scene, player_frame).unwrap();
+            session.arena.release(player_frame).unwrap();
+            let player_ref = session.arena.lookup_reference(player_frame);
+            session
+                .loader
+                .as_mut()
+                .unwrap()
+                .content
+                .actors
+                .world
+                .base_state_mut_for_test(player)
+                .frame = Some(player_ref);
+            session.game_inline.set_player(Some(player));
+
+            let r_hand = find_child_frame(
+                &session.arena,
+                player_frame,
+                Some(b"r_hand"),
+                ENUMF_ALL,
+                MAX_LOOKUP_VISITS,
+            )
+            .unwrap()
+            .expect("Tommy model has r_hand bone");
+
+            // Verify 6-slot weapon inventory defaults for Molotov (slot 4) & Frag Grenade (slot 5).
+            let inv = session.gameplay_tick_state().weapons;
+            assert_eq!(inv.slots.len(), 6);
+            assert_eq!(inv.slots[SLOT_MOLOTOV].label, MOLOTOV_LABEL);
+            assert_eq!(inv.slots[SLOT_MOLOTOV].loaded, MOLOTOV_INITIAL_AMMO as u16);
+            assert_eq!(inv.slots[SLOT_MOLOTOV].reserve, 0);
+            assert_eq!(inv.slots[SLOT_MOLOTOV].cooldown_ms, MOLOTOV_COOLDOWN_MS);
+            assert!(inv.slots[SLOT_MOLOTOV].is_throwable);
+            assert_eq!(inv.slots[SLOT_GRENADE].label, GRENADE_LABEL);
+            assert_eq!(inv.slots[SLOT_GRENADE].loaded, GRENADE_INITIAL_AMMO as u16);
+            assert_eq!(inv.slots[SLOT_GRENADE].reserve, 0);
+            assert_eq!(inv.slots[SLOT_GRENADE].cooldown_ms, GRENADE_COOLDOWN_MS);
+            assert!(inv.slots[SLOT_GRENADE].is_throwable);
+
+            session.enable_mise01_mission("mise03-morello", [0.0, 0.0, 0.0], 0.0);
+            assert_eq!(
+                session.gameplay_tick_state().active_mission_name,
+                "mise03-morello"
+            );
+            assert!(session.gameplay_tick_state().mise03_morello.active);
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 1);
+            assert_eq!(session.next_campaign_transition_target(), None);
+
+            // Position Tommy 13.0 m back from Car 0 (outside 10 m melee/attack reach) facing +Z.
+            let car0 = session.gameplay_tick_state().mise03_morello.car_xz[0];
+            session
+                .arena
+                .set_frame_position(player_frame, [car0[0], 0.0, car0[1] - 13.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+
+            // Select slot 5 (Molotov) -> attaches models/2mol.4ds to r_hand, cannot reload.
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(5),
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().weapon_visual.attached_slot,
+                Some(SLOT_MOLOTOV)
+            );
+            let mol_frame = session
+                .gameplay_tick_state()
+                .weapon_visual
+                .weapon_model_frame
+                .expect("Molotov 3D model attached");
+            assert_eq!(session.arena.links(mol_frame).unwrap().parent, Some(r_hand));
+            assert!(!session.gameplay_tick_state().weapons.can_reload_now());
+
+            // Throw Molotov toward Car 0 -> ammo 4 -> 3, projectile in flight, throw anim active.
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().weapons.slots[SLOT_MOLOTOV].loaded,
+                MOLOTOV_INITIAL_AMMO as u16 - 1
+            );
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .projectiles
+                    .len(),
+                1
+            );
+            assert_eq!(
+                session.gameplay_tick_state().grenade_explosions.projectiles[0].kind,
+                ThrowableKind::Molotov
+            );
+            assert!(session.gameplay_tick_state().combat.is_melee_swinging());
+
+            // Advance physics until Molotov hits ground & ignites Car 0!
+            let mut shook = false;
+            for _ in 0..35 {
+                session
+                    .tick_gameplay(50, &GameplayInputState::default())
+                    .unwrap();
+                if session.gameplay_tick_state().crash_shake_ms >= 280
+                    && session.gameplay_tick_state().crash_shake_intensity >= 0.65
+                {
+                    shook = true;
+                }
+                if !session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .fire_zones
+                    .is_empty()
+                {
+                    break;
+                }
+            }
+            assert!(shook, "Molotov detonation should trigger explosion shake");
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .fire_zones
+                    .len(),
+                1 + MOLOTOV_SMALL_FIRE_COUNT
+            );
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise03_morello
+                    .cars_destroyed_count,
+                1,
+                "Molotov impact & fire zone should destroy Morello Car 0"
+            );
+
+            // Switch to slot 6 (Frag Grenade) -> old Molotov model released, 2grenade.4ds attached.
+            for _ in 0..12 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+            }
+            let car1 = session.gameplay_tick_state().mise03_morello.car_xz[1];
+            session
+                .arena
+                .set_frame_position(player_frame, [car1[0], 0.0, car1[1] - 13.0])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(6),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(session.arena.frame(mol_frame).is_err());
+            assert_eq!(
+                session.gameplay_tick_state().weapon_visual.attached_slot,
+                Some(SLOT_GRENADE)
+            );
+            let grn_frame = session
+                .gameplay_tick_state()
+                .weapon_visual
+                .weapon_model_frame
+                .expect("Frag Grenade 3D model attached");
+            assert_eq!(session.arena.links(grn_frame).unwrap().parent, Some(r_hand));
+            assert_eq!(
+                session.gameplay_tick_state().weapons.slots[SLOT_GRENADE].loaded,
+                GRENADE_INITIAL_AMMO as u16 - 1
+            );
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .projectiles
+                    .len(),
+                1
+            );
+            assert_eq!(
+                session.gameplay_tick_state().grenade_explosions.projectiles[0].kind,
+                ThrowableKind::FragGrenade
+            );
+
+            // Advance past 5000 ms Frag Grenade fuse (15 m blast destroys Car 1 & Car 2!).
+            for _ in 0..80 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+                if session.gameplay_tick_state().mise03_morello.phase
+                    == MorelloPhase::EscapeToSalieri
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .mise03_morello
+                    .cars_destroyed_count,
+                3
+            );
+            assert_eq!(
+                session.gameplay_tick_state().mise03_morello.phase,
+                MorelloPhase::EscapeToSalieri
+            );
+            assert!(
+                !session
+                    .gameplay_tick_state()
+                    .grenade_explosions
+                    .smoke_trails
+                    .is_empty(),
+                "Frag Grenade blast must spawn rising smoke trails"
+            );
+
+            // Escape to Salieri's bar -> MissionComplete & next transition targets MISE04-MOTOREST.
+            let escape = session
+                .gameplay_tick_state()
+                .mise03_morello
+                .escape_target_xz()
+                .expect("escape waypoint");
+            session
+                .arena
+                .set_frame_position(player_frame, [escape[0], 0.0, escape[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().mise03_morello.phase,
+                MorelloPhase::MissionComplete
+            );
+            assert_eq!(
+                session.next_campaign_transition_target(),
+                Some("MISE04-MOTOREST")
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            assert!(session.arena.frame(grn_frame).is_err());
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Part 2: campaign_chapter (MISE04-MOTOREST) hostile return-fire, headshot multiplier, Medkit heal, completion ---
+        {
+            let fixture = TestFixture::new("m35-campaign-chapter");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let (player, player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            session.enable_mise01_mission("MISE04-MOTOREST", [0.0, 0.0, 0.0], 0.0);
+            assert!(session.gameplay_tick_state().campaign_chapter.active);
+            assert_eq!(
+                session.gameplay_tick_state().campaign_chapter.enemy_count,
+                4
+            );
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 4);
+            assert_eq!(session.next_campaign_transition_target(), None);
+
+            // Step into engagement range (< 32 m) and let hostile AI open return fire.
+            let mut saw_enemy_tracer = false;
+            let mut saw_blood_splash = false;
+            for _ in 0..50 {
+                session
+                    .tick_gameplay(60, &GameplayInputState::default())
+                    .unwrap();
+                if session
+                    .gameplay_tick_state()
+                    .ballistics_fx
+                    .tracers
+                    .iter()
+                    .any(|t| t.is_enemy)
+                {
+                    saw_enemy_tracer = true;
+                }
+                if session.gameplay_tick_state().combat.blood_splash_ms > 0 {
+                    saw_blood_splash = true;
+                }
+                if saw_enemy_tracer
+                    && saw_blood_splash
+                    && session.gameplay_tick_state().combat.player_health < 100
+                {
+                    break;
+                }
+            }
+            assert!(
+                saw_enemy_tracer,
+                "hostile AI must spawn incoming enemy tracers"
+            );
+            assert!(saw_blood_splash, "hostile hits must trigger blood splash");
+            let damaged_hp = session.gameplay_tick_state().combat.player_health;
+            assert!(
+                damaged_hp < 100,
+                "player should have taken return-fire damage"
+            );
+
+            // Blood splash timer decays across ticks.
+            let splash_before = session.gameplay_tick_state().combat.blood_splash_ms;
+            session
+                .tick_gameplay(50, &GameplayInputState::default())
+                .unwrap();
+            assert!(session.gameplay_tick_state().combat.blood_splash_ms < splash_before);
+
+            // Move to wall Medkit station and press G (`use_medkit_pressed`) -> heals up to +50 HP.
+            let medkit = session
+                .gameplay_tick_state()
+                .campaign_chapter
+                .medkit_blip()
+                .expect("MISE04-MOTOREST has wall Medkit");
+            session.gameplay_tick.combat.player_health = 35;
+            session
+                .arena
+                .set_frame_position(player_frame, [medkit[0], 0.0, medkit[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        use_medkit_pressed: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(session.gameplay_tick_state().campaign_chapter.medkit_used);
+            assert_eq!(session.gameplay_tick_state().combat.player_health, 85);
+
+            // Reach objective waypoint -> transitions ActiveObjective -> EliminateHostiles.
+            let target_xz = session.gameplay_tick_state().campaign_chapter.target_xz;
+            session
+                .arena
+                .set_frame_position(player_frame, [target_xz[0], 0.0, target_xz[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().campaign_chapter.phase,
+                ChapterPhase::EliminateHostiles
+            );
+
+            // Aim at head level (`camera_pitch = -0.10`) with Colt 1911 (40 * 1.5 = 60 dmg):
+            // 1 shot leaves nearest hostile at 40 HP; 2nd shot eliminates it!
+            session.gameplay_tick.camera_pitch = -0.10;
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        select_weapon_slot: Some(1),
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .campaign_chapter
+                    .alive_enemy_count(),
+                4
+            );
+            assert!(
+                session
+                    .gameplay_tick_state()
+                    .campaign_chapter
+                    .enemies_slice()
+                    .iter()
+                    .any(|e| (e.hp - 40.0).abs() < 1e-3),
+                "headshot 1.5x multiplier should drop 100 HP hostile to 40 HP"
+            );
+
+            // Wait out Colt cooldown and finish the first hostile.
+            for _ in 0..4 {
+                session
+                    .tick_gameplay(70, &GameplayInputState::default())
+                    .unwrap();
+            }
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        fire_weapon: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .campaign_chapter
+                    .alive_enemy_count(),
+                3
+            );
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 3);
+
+            // Finish remaining 3 hostiles with a Frag Grenade blast at the objective -> ReachExit!
+            session.gameplay_tick.grenade_explosions.throw_projectile(
+                ThrowableKind::FragGrenade,
+                [target_xz[0], 0.5, target_xz[1]],
+                [0.0, 0.0, 1.0],
+                0.0,
+            );
+            if let Some(proj) = session
+                .gameplay_tick
+                .grenade_explosions
+                .projectiles
+                .last_mut()
+            {
+                proj.pos = [target_xz[0], 0.12, target_xz[1]];
+                proj.vel = [0.0; 3];
+                proj.at_rest = true;
+                proj.fuse_remaining_ms = 50;
+            }
+            session
+                .tick_gameplay(60, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session
+                    .gameplay_tick_state()
+                    .campaign_chapter
+                    .alive_enemy_count(),
+                0
+            );
+            assert_eq!(session.gameplay_tick_state().hostile_ai.active_count(), 0);
+            assert_eq!(
+                session.gameplay_tick_state().campaign_chapter.phase,
+                ChapterPhase::ReachExit
+            );
+
+            // Reach exit waypoint -> Complete -> next_campaign_transition_target == Some("mise05-mesto").
+            let exit_xz = session.gameplay_tick_state().campaign_chapter.exit_xz;
+            session
+                .arena
+                .set_frame_position(player_frame, [exit_xz[0], 0.0, exit_xz[1]])
+                .unwrap();
+            session.arena.update_frame(player_frame).unwrap();
+            session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(
+                session.gameplay_tick_state().campaign_chapter.phase,
+                ChapterPhase::Complete
+            );
+            assert_eq!(
+                session.next_campaign_transition_target(),
+                Some("mise05-mesto")
+            );
+
+            // Retry from game over clears grenade_explosions and resets chapter cleanly.
+            session.gameplay_tick.combat.game_over = true;
+            session
+                .tick_gameplay(
+                    16,
+                    &GameplayInputState {
+                        retry_game_over: true,
+                        ..GameplayInputState::default()
+                    },
+                )
+                .unwrap();
+            assert!(session
+                .gameplay_tick_state()
+                .grenade_explosions
+                .projectiles
+                .is_empty());
+            assert!(session
+                .gameplay_tick_state()
+                .grenade_explosions
+                .fire_zones
+                .is_empty());
+            assert_eq!(
+                session.gameplay_tick_state().campaign_chapter.phase,
+                ChapterPhase::ActiveObjective
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            assert_eq!(
+                *session.gameplay_tick_state(),
+                GameplaySessionState::default()
+            );
             session.discard_terminal().unwrap();
             assert_eq!(
                 session.owned_counts().unwrap(),
