@@ -99,6 +99,34 @@ const POLICE_DECAY_PER_SEC: f32 = 0.25;
 /// Police speeding alert build-up rate per second while exceeding [`POLICE_SPEED_LIMIT_KMH`].
 const POLICE_SPEEDING_BUILD_PER_SEC: f32 = 0.35;
 
+/// Minimum squared distance from the world origin required for a scene-grounded
+/// fallback spawn candidate when `player_actor` is `None`.
+const FALLBACK_SPAWN_MIN_ORIGIN_DIST_SQ: f32 = 0.25;
+/// Last-resort fallback spawn position when a `player_actor == None` scene has
+/// no finite non-origin actor or camera anchor.
+const FALLBACK_DEFAULT_SPAWN_POS: [f32; 3] = [10.0, 5.0, 10.0];
+/// Default eye height (meters) above a ground-level free-camera anchor.
+const FREE_CAM_EYE_HEIGHT_M: f32 = 1.65;
+/// Slight forward offset (meters) when spawning at a human/entity actor so the
+/// eye-level camera sits just in front of the character's head mesh.
+const FREE_CAM_HUMAN_FWD_OFFSET_M: f32 = 0.25;
+/// Interior gameplay detector name substrings prioritized for `player_actor == None`
+/// interior/cutscene scenes.
+const INTERIOR_DETECTOR_KEYWORDS: &[&[u8]] = &[
+    b"RECEPC",
+    b"BAR",
+    b"START",
+    b"SUPERVISOR",
+    b"REDITEL",
+    b"GALER",
+    b"BANK",
+    b"SALIERY",
+    b"PAULIE",
+    b"SAM",
+    b"TOMMY",
+    b"NORMAN",
+];
+
 /// Lightweight ammo state for one carried firearm slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeaponSlotState {
@@ -330,6 +358,16 @@ pub struct GameplaySessionState {
     pub combat_targets: Vec<crate::combat_gameplay::CombatTarget>,
     pub weather_particles: crate::weather_particles::WeatherParticleState,
     pub rain_effects_enabled: bool,
+    /// `true` when gameplay initialized without a real `ACTOR_PLAYER`
+    /// (interior / cutscene / script-spawned scene) using a scene-grounded
+    /// free-camera anchor.
+    pub free_camera_anchor_active: bool,
+    /// Eye height above the free-camera anchor (meters). Defaults to `1.65` for
+    /// ground-level actor/detector anchors, or `0.0` / floor-relative height
+    /// when spawned directly at an eye-level scene camera frame.
+    pub free_camera_eye_height: f32,
+    /// Forward horizontal camera offset (meters) in free-camera first-person mode.
+    pub free_camera_forward_offset: f32,
     pub initialized_from_scene: bool,
 }
 
@@ -382,6 +420,9 @@ impl Default for GameplaySessionState {
             combat_targets: Vec::new(),
             weather_particles: crate::weather_particles::WeatherParticleState::default(),
             rain_effects_enabled: true,
+            free_camera_anchor_active: false,
+            free_camera_eye_height: FREE_CAM_EYE_HEIGHT_M,
+            free_camera_forward_offset: 0.0,
             initialized_from_scene: false,
         }
     }
@@ -671,6 +712,22 @@ fn weapon_open_input_name(candidate: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FallbackSpawnPose {
+    anchor_pos: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    eye_height: f32,
+    forward_offset: f32,
+}
+
+fn trim_nul_bytes(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == 0) {
+        Some(nul) => &name[..nul],
+        None => name,
+    }
+}
+
 fn bytes_contain_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
     if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
         return false;
@@ -680,15 +737,104 @@ fn bytes_contain_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle_upper))
 }
 
+fn bytes_start_with_ascii_ci(haystack: &[u8], prefix_upper: &[u8]) -> bool {
+    haystack.len() >= prefix_upper.len()
+        && haystack[..prefix_upper.len()].eq_ignore_ascii_case(prefix_upper)
+}
+
+fn bytes_start_with_token_ci(haystack: &[u8], prefix_upper: &[u8]) -> bool {
+    if !bytes_start_with_ascii_ci(haystack, prefix_upper) {
+        return false;
+    }
+    match haystack.get(prefix_upper.len()) {
+        None => true,
+        Some(&b) => !b.is_ascii_alphabetic(),
+    }
+}
+
 fn trim_nul_and_local_name(name: &[u8]) -> &[u8] {
-    let trimmed = match name.iter().position(|&b| b == 0) {
-        Some(nul) => &name[..nul],
-        None => name,
-    };
+    let trimmed = trim_nul_bytes(name);
     match trimmed.iter().rposition(|&b| b == b'.') {
         Some(dot) => &trimmed[dot + 1..],
         None => trimmed,
     }
+}
+
+fn is_valid_non_origin_pos(pos: [f32; 3]) -> bool {
+    if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+        return false;
+    }
+    let len_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+    len_sq.is_finite() && len_sq > FALLBACK_SPAWN_MIN_ORIGIN_DIST_SQ
+}
+
+/// Default LS3D editor camera position saved in `scene2.bin` when a scene relies
+/// on scripts to place the gameplay camera (`[10.0, 5.0, 10.0]`). Skipping this
+/// sentinel allows real interior actors and detectors to anchor the camera.
+fn is_default_editor_camera_pos(pos: [f32; 3]) -> bool {
+    (pos[0] - FALLBACK_DEFAULT_SPAWN_POS[0]).abs() < 0.05
+        && (pos[1] - FALLBACK_DEFAULT_SPAWN_POS[1]).abs() < 0.05
+        && (pos[2] - FALLBACK_DEFAULT_SPAWN_POS[2]).abs() < 0.05
+}
+
+fn frame_name_is_energy_meter(name: &[u8]) -> bool {
+    let trimmed = trim_nul_bytes(name);
+    !trimmed.is_empty() && bytes_contain_ascii_ci(trimmed, b"ENERGYMETER")
+}
+
+fn frame_name_is_tommy_or_player(name: &[u8]) -> bool {
+    let trimmed = trim_nul_bytes(name);
+    if trimmed.is_empty() || frame_name_is_energy_meter(trimmed) {
+        return false;
+    }
+    let local = trim_nul_and_local_name(trimmed);
+    bytes_start_with_ascii_ci(trimmed, b"TOMMY")
+        || bytes_start_with_ascii_ci(trimmed, b"PLAYER")
+        || bytes_start_with_ascii_ci(local, b"TOMMY")
+        || bytes_start_with_ascii_ci(local, b"PLAYER")
+}
+
+fn frame_name_is_camera_or_intro(name: &[u8], is_camera_kind: bool) -> bool {
+    let trimmed = trim_nul_bytes(name);
+    if trimmed.is_empty() || frame_name_is_energy_meter(trimmed) {
+        return false;
+    }
+    let local = trim_nul_and_local_name(trimmed);
+    let check = |s: &[u8]| {
+        bytes_contain_ascii_ci(s, b"CAMERA")
+            || bytes_contain_ascii_ci(s, b"KAMERA")
+            || bytes_contain_ascii_ci(s, b"_CAM")
+            || bytes_contain_ascii_ci(s, b"_INTRO")
+            || bytes_start_with_token_ci(s, b"CAM")
+            || bytes_start_with_token_ci(s, b"INTRO")
+            || (is_camera_kind
+                && (bytes_contain_ascii_ci(s, b"CAM") || bytes_contain_ascii_ci(s, b"INTRO")))
+    };
+    check(trimmed) || check(local)
+}
+
+fn frame_name_is_interior_detector(name: &[u8]) -> bool {
+    let trimmed = trim_nul_bytes(name);
+    if trimmed.is_empty() || frame_name_is_energy_meter(trimmed) {
+        return false;
+    }
+    INTERIOR_DETECTOR_KEYWORDS
+        .iter()
+        .any(|kw| bytes_contain_ascii_ci(trimmed, kw))
+}
+
+fn actor_frame_name(arena: &ModelArena, frame: FrameKey) -> &[u8] {
+    let primary = arena.frame_name_or_empty(frame).unwrap_or(&[]);
+    if !trim_nul_bytes(primary).is_empty() {
+        primary
+    } else {
+        arena.frame_orig_name_or_empty(frame).unwrap_or(&[])
+    }
+}
+
+fn pitch_from_direction(dir: [f32; 3]) -> f32 {
+    let clean = sanitize_direction(dir);
+    flush_pc24((-clean[1]).clamp(-0.98, 0.98).asin()).clamp(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX)
 }
 
 fn frame_name_is_brake_light(name: &[u8]) -> bool {
@@ -1606,6 +1752,271 @@ impl MissionLoadSession {
         None
     }
 
+    /// Deterministic, original-scene-grounded spawn fallback priority chain for
+    /// scenes where `player_actor` is `None`:
+    /// 1. `Tommy*` / `Player*` human or entity actor frame with finite non-origin position.
+    /// 2. Scene's active camera or named `"camera"` / `"cam"` / `"intro"` camera frame.
+    /// 3. Any live human/entity, car, named interior gameplay detector, or other
+    ///    non-`EnergyMeter` actor with a finite non-origin position.
+    /// 4. Last-resort default `[10.0, 5.0, 10.0]`.
+    fn resolve_fallback_spawn_pose(
+        &mut self,
+        scene: Option<SceneKey>,
+        active_camera: Option<CameraKey>,
+    ) -> FallbackSpawnPose {
+        // Collect live mission actors deterministically across Primary / Active / Static.
+        let mut live_actors: Vec<(ActorVtable, FrameKey)> = Vec::new();
+        if let Some(loader) = self.loader.as_ref() {
+            let world = &loader.content.actors.world;
+            for source in [
+                ActorSource::Primary,
+                ActorSource::Active,
+                ActorSource::Static,
+            ] {
+                for slot in world.source(source) {
+                    let Some(actor) = *slot else {
+                        continue;
+                    };
+                    let Ok(state) = world.state(actor) else {
+                        continue;
+                    };
+                    let Some(frame) = self.resolve_live_actor_frame(actor) else {
+                        continue;
+                    };
+                    live_actors.push((state.vtable, frame));
+                }
+            }
+        }
+
+        // Tier 1: `Tommy*` / `Player*` human/entity actor frame with finite non-origin position.
+        let mut best_tommy: Option<(u8, [f32; 3], [f32; 3])> = None;
+        for &(vtable, frame) in &live_actors {
+            if !matches!(
+                vtable,
+                ActorVtable::Human | ActorVtable::Entity | ActorVtable::Player
+            ) {
+                continue;
+            }
+            if !frame_name_is_tommy_or_player(actor_frame_name(&self.arena, frame)) {
+                continue;
+            }
+            let Ok(pos) = self.arena.frame_world_position(frame) else {
+                continue;
+            };
+            if !is_valid_non_origin_pos(pos) {
+                continue;
+            }
+            let dir = self
+                .arena
+                .frame_world_direction(frame)
+                .map(sanitize_direction)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            let is_on = self.arena.graph.frame_is_on(frame).unwrap_or(false);
+            let prio = u8::from(!is_on);
+            if best_tommy.is_none_or(|(best_prio, _, _)| prio < best_prio) {
+                best_tommy = Some((prio, pos, dir));
+                if prio == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some((_, pos, dir)) = best_tommy {
+            let ground_y = self.query_ground_height(pos);
+            return FallbackSpawnPose {
+                anchor_pos: [flush_pc24(pos[0]), ground_y, flush_pc24(pos[2])],
+                yaw: yaw_from_direction(dir),
+                pitch: 0.0,
+                eye_height: FREE_CAM_EYE_HEIGHT_M,
+                forward_offset: FREE_CAM_HUMAN_FWD_OFFSET_M,
+            };
+        }
+
+        // Tier 2a: scene's active camera if finite, non-origin, and not the
+        // LS3D default editor camera sentinel `[10.0, 5.0, 10.0]`.
+        let mut best_camera: Option<([f32; 3], [f32; 3])> = None;
+        if let Some(cam) = active_camera {
+            let cam_frame = cam.frame();
+            if !frame_name_is_energy_meter(actor_frame_name(&self.arena, cam_frame)) {
+                if let Ok(pos) = self.arena.frame_world_position(cam_frame) {
+                    if is_valid_non_origin_pos(pos) && !is_default_editor_camera_pos(pos) {
+                        let dir = self
+                            .arena
+                            .frame_world_direction(cam_frame)
+                            .map(sanitize_direction)
+                            .unwrap_or([0.0, 0.0, 1.0]);
+                        best_camera = Some((pos, dir));
+                    }
+                }
+            }
+        }
+
+        // Tier 2b: named `"camera"` / `"kamera"` / `"cam"` / `"intro"` camera frame
+        // or other `FrameKind::Camera` in the scene graph.
+        if best_camera.is_none() {
+            if let Some(scene_key) = scene {
+                let mut stack = vec![scene_key.root()];
+                if let Ok(scene_obj) = self.arena.scene(scene_key) {
+                    for &sector in &scene_obj.sectors {
+                        stack.push(sector.frame());
+                    }
+                }
+                let mut visited = std::collections::HashSet::<u32>::new();
+                let mut visits = 0usize;
+                let mut best_scene_cam: Option<(u8, [f32; 3], [f32; 3])> = None;
+
+                while let Some(key) = stack.pop() {
+                    if visits >= MAX_LOOKUP_VISITS {
+                        break;
+                    }
+                    if !visited.insert(key.0) {
+                        continue;
+                    }
+                    visits += 1;
+
+                    if let Ok(links) = self.arena.links(key) {
+                        if let Some(next) = links.next {
+                            stack.push(next);
+                        }
+                        if let Some(child) = links.child {
+                            stack.push(child);
+                        }
+                    }
+
+                    let Ok(kind) = self.arena.state(key).map(|st| st.kind) else {
+                        continue;
+                    };
+                    let is_camera_kind = kind == FrameKind::Camera;
+                    let name = actor_frame_name(&self.arena, key);
+                    if frame_name_is_energy_meter(name) {
+                        continue;
+                    }
+                    let is_named_cam = frame_name_is_camera_or_intro(name, is_camera_kind);
+                    if !is_camera_kind && !is_named_cam {
+                        continue;
+                    }
+
+                    let Ok(pos) = self.arena.frame_world_position(key) else {
+                        continue;
+                    };
+                    if !is_valid_non_origin_pos(pos) || is_default_editor_camera_pos(pos) {
+                        continue;
+                    }
+                    let dir = self
+                        .arena
+                        .frame_world_direction(key)
+                        .map(sanitize_direction)
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    let prio: u8 = match (is_camera_kind, is_named_cam) {
+                        (true, true) => 0,
+                        (false, true) => 1,
+                        (true, false) => 2,
+                        (false, false) => continue,
+                    };
+                    if best_scene_cam.is_none_or(|(best_prio, _, _)| prio < best_prio) {
+                        best_scene_cam = Some((prio, pos, dir));
+                        if prio == 0 {
+                            break;
+                        }
+                    }
+                }
+                if let Some((_, pos, dir)) = best_scene_cam {
+                    best_camera = Some((pos, dir));
+                }
+            }
+        }
+
+        if let Some((cam_pos, cam_dir)) = best_camera {
+            let (anchor_pos, eye_height) = match self.query_ground_hit_y(cam_pos) {
+                Some(hit_y) if (0.3..=2.8).contains(&(cam_pos[1] - hit_y)) => (
+                    [flush_pc24(cam_pos[0]), hit_y, flush_pc24(cam_pos[2])],
+                    flush_pc24(cam_pos[1] - hit_y),
+                ),
+                _ => (flush_vec3(cam_pos), 0.0),
+            };
+            return FallbackSpawnPose {
+                anchor_pos,
+                yaw: yaw_from_direction(cam_dir),
+                pitch: pitch_from_direction(cam_dir),
+                eye_height,
+                forward_offset: 0.0,
+            };
+        }
+
+        // Tier 3: live human/entity, car, named interior gameplay detector, or
+        // first finite non-origin detector/actor not named `"EnergyMeter"`.
+        let mut best_interior: Option<(u8, ActorVtable, [f32; 3], [f32; 3])> = None;
+        for &(vtable, frame) in &live_actors {
+            let name = actor_frame_name(&self.arena, frame);
+            if frame_name_is_energy_meter(name) {
+                continue;
+            }
+            let is_interior_det =
+                vtable == ActorVtable::Detector && frame_name_is_interior_detector(name);
+            let is_on = self.arena.graph.frame_is_on(frame).unwrap_or(false);
+            let prio: u8 = match vtable {
+                ActorVtable::Human | ActorVtable::Entity => {
+                    if is_on {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                ActorVtable::Car | ActorVtable::CarEx => {
+                    if is_on {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                ActorVtable::Detector if is_interior_det => 4,
+                ActorVtable::Detector => 5,
+                _ => 6,
+            };
+            if best_interior.is_some_and(|(best_prio, _, _, _)| prio >= best_prio) {
+                continue;
+            }
+            let Ok(pos) = self.arena.frame_world_position(frame) else {
+                continue;
+            };
+            if !is_valid_non_origin_pos(pos) {
+                continue;
+            }
+            let dir = self
+                .arena
+                .frame_world_direction(frame)
+                .map(sanitize_direction)
+                .unwrap_or([0.0, 0.0, 1.0]);
+            best_interior = Some((prio, vtable, pos, dir));
+            if prio == 0 {
+                break;
+            }
+        }
+        if let Some((_, vtable, pos, dir)) = best_interior {
+            let ground_y = self.query_ground_height(pos);
+            let forward_offset = if matches!(vtable, ActorVtable::Human | ActorVtable::Entity) {
+                FREE_CAM_HUMAN_FWD_OFFSET_M
+            } else {
+                0.0
+            };
+            return FallbackSpawnPose {
+                anchor_pos: [flush_pc24(pos[0]), ground_y, flush_pc24(pos[2])],
+                yaw: yaw_from_direction(dir),
+                pitch: 0.0,
+                eye_height: FREE_CAM_EYE_HEIGHT_M,
+                forward_offset,
+            };
+        }
+
+        // Tier 4: last-resort fallback when the scene has no valid non-origin anchor.
+        FallbackSpawnPose {
+            anchor_pos: FALLBACK_DEFAULT_SPAWN_POS,
+            yaw: 0.0,
+            pitch: 0.0,
+            eye_height: FREE_CAM_EYE_HEIGHT_M,
+            forward_offset: 0.0,
+        }
+    }
+
     fn initialize_gameplay_from_scene(
         &mut self,
         scene: Option<SceneKey>,
@@ -1613,6 +2024,41 @@ impl MissionLoadSession {
         player_actor: Option<ActorReferenceId>,
         player_frame: Option<FrameKey>,
     ) -> Result<(), String> {
+        let use_fallback_spawn = player_actor.is_none()
+            && player_frame.is_none_or(|frame| {
+                !self
+                    .arena
+                    .frame_world_position(frame)
+                    .ok()
+                    .is_some_and(|p| is_valid_non_origin_pos(p) && !is_default_editor_camera_pos(p))
+            });
+
+        if use_fallback_spawn {
+            let fallback = self.resolve_fallback_spawn_pose(scene, active_camera);
+            self.gameplay_tick.free_camera_anchor_active = true;
+            self.gameplay_tick.free_camera_eye_height = fallback.eye_height;
+            self.gameplay_tick.free_camera_forward_offset = fallback.forward_offset;
+            self.gameplay_tick.player_yaw = fallback.yaw;
+            self.gameplay_tick.camera_yaw_offset = 0.0;
+            self.gameplay_tick.camera_pitch = fallback.pitch;
+            self.gameplay_tick.camera_distance_mode = 2;
+            self.gameplay_tick.in_car = None;
+            self.gameplay_tick.initialized_from_scene = true;
+            self.game_inline.set_player_pos(fallback.anchor_pos);
+            self.game_inline.set_player_speed(0.0);
+
+            if self.camera_runtime.scene_key().is_none() && scene.is_some() {
+                self.camera_runtime.set_scene(scene);
+            }
+            if self.camera_runtime.camera_key().is_none() && active_camera.is_some() {
+                let _ = self
+                    .camera_runtime
+                    .set_camera(&mut self.arena, active_camera);
+            }
+            return Ok(());
+        }
+
+        self.gameplay_tick.free_camera_anchor_active = false;
         let initial_car = self.detect_initial_car(player_actor, player_frame);
         let focus_frame = initial_car
             .and_then(|car| self.resolve_live_actor_frame(car))
@@ -2227,6 +2673,82 @@ impl MissionLoadSession {
         self.gameplay_tick.active_car_brake_lights = None;
     }
 
+    fn tick_free_camera_on_foot_movement(
+        &mut self,
+        dt_sec: f32,
+        input: &GameplayInputState,
+    ) -> [f32; 3] {
+        let cur_pos = flush_vec3(self.game_inline.player_pos());
+
+        let cam_yaw =
+            wrap_angle(self.gameplay_tick.player_yaw + self.gameplay_tick.camera_yaw_offset);
+        self.gameplay_tick.player_yaw = cam_yaw;
+        self.gameplay_tick.camera_yaw_offset = 0.0;
+
+        let move_fwd = clamp01(input.forward) - clamp01(input.backward);
+        let move_right = clamp01(input.right) - clamp01(input.left);
+
+        let (cam_sin, cam_cos) = cam_yaw.sin_cos();
+        let wish_x = cam_sin * move_fwd + cam_cos * move_right;
+        let wish_z = cam_cos * move_fwd - cam_sin * move_right;
+        let wish_len = (wish_x * wish_x + wish_z * wish_z).sqrt();
+
+        let moving = wish_len > 1e-4;
+        self.gameplay_tick.player_moving = moving;
+
+        let grounded_mode = self.gameplay_tick.free_camera_eye_height > 0.1;
+
+        let (next_pos, actual_speed) = if moving {
+            let dir_x = wish_x / wish_len;
+            let dir_z = wish_z / wish_len;
+            let speed = if input.sprint_or_handbrake && input.forward > 0.1 {
+                FOOT_SPRINT_SPEED_MPS
+            } else if input.backward > 0.1 && input.forward <= 0.1 {
+                FOOT_BACK_SPEED_MPS
+            } else if move_fwd.abs() <= 0.1 {
+                FOOT_STRAFE_SPEED_MPS
+            } else {
+                FOOT_WALK_SPEED_MPS
+            };
+
+            let desired_pos = [
+                flush_pc24(cur_pos[0] + dir_x * speed * dt_sec),
+                cur_pos[1],
+                flush_pc24(cur_pos[2] + dir_z * speed * dt_sec),
+            ];
+            let resolved_pos = if grounded_mode {
+                self.resolve_session_on_foot_move(cur_pos, desired_pos).pos
+            } else if let Some(hit_frac) = self.raycast_static_fraction(cur_pos, desired_pos) {
+                let safe_frac = (hit_frac - 0.15).clamp(0.0, 1.0);
+                [
+                    flush_pc24(cur_pos[0] + (desired_pos[0] - cur_pos[0]) * safe_frac),
+                    cur_pos[1],
+                    flush_pc24(cur_pos[2] + (desired_pos[2] - cur_pos[2]) * safe_frac),
+                ]
+            } else {
+                desired_pos
+            };
+
+            let actual_dx = resolved_pos[0] - cur_pos[0];
+            let actual_dz = resolved_pos[2] - cur_pos[2];
+            let actual_speed = if dt_sec > 1e-5 {
+                ((actual_dx * actual_dx + actual_dz * actual_dz).sqrt() / dt_sec).min(speed)
+            } else {
+                speed
+            };
+            (resolved_pos, actual_speed)
+        } else if grounded_mode {
+            let grounded_y = self.query_ground_height(cur_pos);
+            ([cur_pos[0], grounded_y, cur_pos[2]], 0.0)
+        } else {
+            (cur_pos, 0.0)
+        };
+
+        self.game_inline.set_player_pos(next_pos);
+        self.game_inline.set_player_speed(actual_speed);
+        next_pos
+    }
+
     fn tick_on_foot_movement(
         &mut self,
         player_actor: Option<ActorReferenceId>,
@@ -2236,6 +2758,9 @@ impl MissionLoadSession {
         input: &GameplayInputState,
         player_anim_ticked: &mut bool,
     ) -> Result<[f32; 3], String> {
+        if self.gameplay_tick.free_camera_anchor_active || player_frame.is_none() {
+            return Ok(self.tick_free_camera_on_foot_movement(dt_sec, input));
+        }
         let Some(pframe) = player_frame else {
             self.gameplay_tick.player_moving = false;
             return Ok(self.game_inline.player_pos());
@@ -2562,12 +3087,36 @@ impl MissionLoadSession {
 
         let (desired_pos, target) = if mode == 2 {
             // Mode 2: hood / first-person close camera.
-            let (fwd_offset, eye_height) = if in_car { (0.45, 1.45) } else { (0.15, 1.65) };
-            let cam_pos = [
+            let (fwd_offset, eye_height) = if in_car {
+                (0.45, 1.45)
+            } else if self.gameplay_tick.free_camera_anchor_active {
+                (
+                    flush_pc24(self.gameplay_tick.free_camera_forward_offset),
+                    flush_pc24(self.gameplay_tick.free_camera_eye_height),
+                )
+            } else {
+                (0.15, 1.65)
+            };
+            let mut cam_pos = [
                 flush_pc24(anchor_pos[0] + sin_y * fwd_offset),
                 flush_pc24(anchor_pos[1] + eye_height),
                 flush_pc24(anchor_pos[2] + cos_y * fwd_offset),
             ];
+            if self.gameplay_tick.free_camera_anchor_active && fwd_offset > 1e-4 {
+                let eye_origin = [
+                    flush_pc24(anchor_pos[0]),
+                    flush_pc24(anchor_pos[1] + eye_height),
+                    flush_pc24(anchor_pos[2]),
+                ];
+                if let Some(hit_frac) = self.raycast_static_fraction(eye_origin, cam_pos) {
+                    let safe_frac = (hit_frac - 0.1).clamp(0.0, 1.0);
+                    cam_pos = [
+                        flush_pc24(eye_origin[0] + (cam_pos[0] - eye_origin[0]) * safe_frac),
+                        flush_pc24(eye_origin[1] + (cam_pos[1] - eye_origin[1]) * safe_frac),
+                        flush_pc24(eye_origin[2] + (cam_pos[2] - eye_origin[2]) * safe_frac),
+                    ];
+                }
+            }
             let look_dir = sanitize_direction([sin_y * cos_p, -sin_p, cos_y * cos_p]);
             let cam_target = [
                 flush_pc24(cam_pos[0] + look_dir[0] * 10.0),
@@ -2583,16 +3132,21 @@ impl MissionLoadSession {
                 (false, 1) => (5.2_f32, 2.2_f32, 1.50_f32),
                 (false, _) => (3.6_f32, 1.85_f32, 1.45_f32),
             };
+            let free_cam_y_adj = if !in_car && self.gameplay_tick.free_camera_anchor_active {
+                flush_pc24(self.gameplay_tick.free_camera_eye_height - FREE_CAM_EYE_HEIGHT_M)
+            } else {
+                0.0
+            };
             let cam_target = [
                 flush_pc24(anchor_pos[0]),
-                flush_pc24(anchor_pos[1] + target_height),
+                flush_pc24(anchor_pos[1] + target_height + free_cam_y_adj),
                 flush_pc24(anchor_pos[2]),
             ];
             let horiz = dist * cos_p.max(0.25);
             let extra_y = dist * sin_p;
             let mut cam_pos = [
                 flush_pc24(anchor_pos[0] - sin_y * horiz),
-                flush_pc24(anchor_pos[1] + height + extra_y),
+                flush_pc24(anchor_pos[1] + height + free_cam_y_adj + extra_y),
                 flush_pc24(anchor_pos[2] - cos_y * horiz),
             ];
 
@@ -2692,7 +3246,7 @@ impl MissionLoadSession {
         Ok((final_pos, shaken_target))
     }
 
-    fn query_ground_height(&self, pos: [f32; 3]) -> f32 {
+    fn query_ground_hit_y(&self, pos: [f32; 3]) -> Option<f32> {
         let origin = [
             flush_pc24(pos[0]),
             flush_pc24(pos[1] + GROUND_RAY_UP_M),
@@ -2717,15 +3271,20 @@ impl MissionLoadSession {
         {
             if let Some(point) = outputs.point {
                 if point[1].is_finite() {
-                    return flush_pc24(point[1]);
+                    return Some(flush_pc24(point[1]));
                 }
             }
             let hit_y = origin[1] + delta[1] * hit.fraction;
             if hit_y.is_finite() {
-                return flush_pc24(hit_y);
+                return Some(flush_pc24(hit_y));
             }
         }
-        flush_pc24(pos[1])
+        None
+    }
+
+    fn query_ground_height(&self, pos: [f32; 3]) -> f32 {
+        self.query_ground_hit_y(pos)
+            .unwrap_or_else(|| flush_pc24(pos[1]))
     }
 
     fn raycast_static_fraction(&self, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
@@ -6041,6 +6600,449 @@ mod tests {
                 *session.gameplay_tick_state(),
                 GameplaySessionState::default()
             );
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
+
+    fn spawn_named_dummy_actor(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        actor_kind: u32,
+        name: &[u8],
+        pos: [f32; 3],
+        dir: [f32; 3],
+    ) -> (ActorReferenceId, FrameKey) {
+        let (actor, frame) = spawn_dummy_actor(session, scene, actor_kind, pos, dir);
+        session.arena.set_frame_name(frame, Some(name)).unwrap();
+        (actor, frame)
+    }
+
+    #[test]
+    fn milestone34_fallback_spawn_priority_tommy_free_walk_and_zero_leaks() {
+        let fixture = TestFixture::new("m34-fallback-tommy");
+        let (mut session, scene, cam) = open_gameplay_test_session(&fixture);
+
+        // Place competing candidates: active camera, EnergyMeter, interior detector, and Tommy entity.
+        session
+            .arena
+            .set_frame_position(cam.frame(), [100.0, 7.0, 150.0])
+            .unwrap();
+        session
+            .arena
+            .set_frame_direction(cam.frame(), [0.0, 0.0, 1.0], 0.0)
+            .unwrap();
+        session.arena.update_frame(cam.frame()).unwrap();
+
+        spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            5,
+            b"EnergyMeter",
+            [900.0, 50.0, 900.0],
+            [0.0, 0.0, 1.0],
+        );
+        spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            5,
+            b"recepc_hotel",
+            [200.0, 2.0, 300.0],
+            [0.0, 0.0, 1.0],
+        );
+        spawn_named_dummy_actor(
+            &mut session,
+            scene,
+            27,
+            b"Tommy_hotel",
+            [-531.8, 5.5, -437.9],
+            [1.0, 0.0, 0.0],
+        );
+
+        // Tick 1: Tier 1 Tommy* entity must win over active camera and detectors.
+        let r1 = session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+        assert!(session.gameplay_tick_state().free_camera_anchor_active);
+        assert_eq!(session.gameplay_tick_state().camera_distance_mode, 2);
+        assert!(
+            (r1.player_pos[0] - (-531.8)).abs() < 1e-3,
+            "pos={:?}",
+            r1.player_pos
+        );
+        assert!(
+            (r1.player_pos[1] - 5.5).abs() < 1e-3,
+            "pos={:?}",
+            r1.player_pos
+        );
+        assert!(
+            (r1.player_pos[2] - (-437.9)).abs() < 1e-3,
+            "pos={:?}",
+            r1.player_pos
+        );
+        assert!(
+            (r1.player_yaw - FRAC_PI_2).abs() < 1e-3,
+            "yaw={}",
+            r1.player_yaw
+        );
+        assert!(
+            (r1.camera_pos[1] - (5.5 + FREE_CAM_EYE_HEIGHT_M)).abs() < 1e-2,
+            "cam_pos={:?}",
+            r1.camera_pos
+        );
+        assert!(
+            r1.camera_target[0] > r1.camera_pos[0] + 5.0,
+            "cam_pos={:?} cam_target={:?}",
+            r1.camera_pos,
+            r1.camera_target
+        );
+
+        // WASD free-walk + Mouse-Look exploration works cleanly inside the scene.
+        let walk_look = GameplayInputState {
+            forward: 1.0,
+            look_yaw_delta: 0.05,
+            look_pitch_delta: -0.02,
+            ..GameplayInputState::default()
+        };
+        let mut last = r1.clone();
+        for _ in 0..8 {
+            last = session.tick_gameplay(50, &walk_look).unwrap();
+        }
+        assert!(
+            last.player_pos[0] > r1.player_pos[0] + 0.4,
+            "start={:?} walked={:?}",
+            r1.player_pos,
+            last.player_pos
+        );
+        assert!(
+            last.player_yaw > r1.player_yaw + 0.2,
+            "yaw before={} after={}",
+            r1.player_yaw,
+            last.player_yaw
+        );
+        assert!(
+            last.camera_target[1] > last.camera_pos[1] + 0.5,
+            "pitch up look: cam={:?} target={:?}",
+            last.camera_pos,
+            last.camera_target
+        );
+
+        session.release_gameplay_tick_host().unwrap();
+        assert_eq!(
+            *session.gameplay_tick_state(),
+            GameplaySessionState::default()
+        );
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn milestone34_fallback_spawn_tiers_camera_detector_default_and_actor_player_unchanged() {
+        // --- Tier 2a: Active camera wins when Tommy* is at/near origin, beating detectors & EnergyMeter ---
+        {
+            let fixture = TestFixture::new("m34-fallback-active-cam");
+            let (mut session, scene, cam) = open_gameplay_test_session(&fixture);
+
+            // Origin and near-origin Tommy entities (len_sq <= 0.25) must be skipped.
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                27,
+                b"Tommy_origin",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                27,
+                b"Player_tiny",
+                [0.1, 0.1, 0.1],
+                [0.0, 0.0, 1.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"EnergyMeter",
+                [50.0, 5.0, 50.0],
+                [0.0, 0.0, 1.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"bar_saliery",
+                [-1783.0, -5.5, 20.0],
+                [0.0, 0.0, 1.0],
+            );
+
+            session
+                .arena
+                .set_frame_position(cam.frame(), [-120.0, 4.2, 85.0])
+                .unwrap();
+            session
+                .arena
+                .set_frame_direction(cam.frame(), [-1.0, 0.0, 0.0], 0.0)
+                .unwrap();
+            session.arena.update_frame(cam.frame()).unwrap();
+
+            let r = session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                (r.camera_pos[0] - (-120.0)).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                (r.camera_pos[1] - 4.2).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                (r.camera_pos[2] - 85.0).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                r.camera_target[0] < r.camera_pos[0] - 5.0,
+                "cam={:?} target={:?}",
+                r.camera_pos,
+                r.camera_target
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Tier 2b: Named "intro_cam" frame wins when active_camera is at origin ---
+        {
+            let fixture = TestFixture::new("m34-fallback-named-cam");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+            let primary = session.arena.scene_primary_sector(scene).unwrap().frame();
+
+            let intro_cam = session.arena.create_dummy_frame().unwrap();
+            session
+                .arena
+                .set_frame_name(intro_cam, Some(b"intro_cam"))
+                .unwrap();
+            session
+                .arena
+                .link_frame(intro_cam, Some(primary), 0)
+                .unwrap();
+            session
+                .arena
+                .set_frame_position(intro_cam, [42.0, 3.0, -77.0])
+                .unwrap();
+            session
+                .arena
+                .set_frame_direction(intro_cam, [0.0, 0.0, -1.0], 0.0)
+                .unwrap();
+            session.arena.update_frame(intro_cam).unwrap();
+            session.arena.scene_add_frame(scene, intro_cam).unwrap();
+            session.arena.release(intro_cam).unwrap();
+
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"bar_start",
+                [300.0, 1.0, 300.0],
+                [0.0, 0.0, 1.0],
+            );
+
+            let r = session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                (r.camera_pos[0] - 42.0).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                (r.camera_pos[1] - 3.0).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                (r.camera_pos[2] - (-77.0)).abs() < 1e-3,
+                "cam={:?}",
+                r.camera_pos
+            );
+            assert!(
+                r.camera_target[2] < r.camera_pos[2] - 5.0,
+                "cam={:?} target={:?}",
+                r.camera_pos,
+                r.camera_target
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Tier 3: Named interior detector wins over generic detector & skips EnergyMeter ---
+        {
+            let fixture = TestFixture::new("m34-fallback-detector");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"EnergyMeter",
+                [500.0, 20.0, 500.0],
+                [0.0, 0.0, 1.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"misc_trigger",
+                [80.0, 1.0, 80.0],
+                [0.0, 0.0, 1.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"saliery_bar_main",
+                [-1783.0, -5.5, 20.0],
+                [0.0, 0.0, 1.0],
+            );
+
+            let r = session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(
+                (r.player_pos[0] - (-1783.0)).abs() < 1e-2,
+                "pos={:?}",
+                r.player_pos
+            );
+            assert!(
+                (r.player_pos[1] - (-5.5)).abs() < 1e-2,
+                "pos={:?}",
+                r.player_pos
+            );
+            assert!(
+                (r.player_pos[2] - 20.0).abs() < 1e-2,
+                "pos={:?}",
+                r.player_pos
+            );
+            assert!(
+                (r.camera_pos[1] - (-5.5 + FREE_CAM_EYE_HEIGHT_M)).abs() < 1e-2,
+                "cam={:?}",
+                r.camera_pos
+            );
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Tier 4: Default [10.0, 5.0, 10.0] when only EnergyMeter & non-finite/origin actors exist ---
+        {
+            let fixture = TestFixture::new("m34-fallback-default");
+            let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"EnergyMeter",
+                [500.0, 20.0, 500.0],
+                [0.0, 0.0, 1.0],
+            );
+            let (_bad_actor, bad_frame) = spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                27,
+                b"Tommy_nan",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            let _ = session
+                .arena
+                .set_frame_position(bad_frame, [f32::NAN, 1.0, 2.0]);
+
+            let r = session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert_eq!(r.player_pos, FALLBACK_DEFAULT_SPAWN_POS);
+            assert!(r.camera_pos.iter().all(|v| v.is_finite()));
+            assert!(r.camera_target.iter().all(|v| v.is_finite()));
+
+            session.release_gameplay_tick_host().unwrap();
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // --- Guardrail: Real ACTOR_PLAYER scenes are completely unaffected ---
+        {
+            let fixture = TestFixture::new("m34-actor-player-unchanged");
+            let (mut session, scene, cam) = open_gameplay_test_session(&fixture);
+
+            // Real ACTOR_PLAYER at origin [0, 0, 0] must NOT trigger fallback spawn!
+            let (player, _player_frame) =
+                spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            session.game_inline.set_player(Some(player));
+
+            // Add tempting fallback candidates that must be completely ignored.
+            session
+                .arena
+                .set_frame_position(cam.frame(), [100.0, 7.0, 150.0])
+                .unwrap();
+            session.arena.update_frame(cam.frame()).unwrap();
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                27,
+                b"Tommy_cutscene",
+                [-531.8, 5.5, -437.9],
+                [1.0, 0.0, 0.0],
+            );
+            spawn_named_dummy_actor(
+                &mut session,
+                scene,
+                5,
+                b"recepc_hotel",
+                [200.0, 2.0, 300.0],
+                [0.0, 0.0, 1.0],
+            );
+
+            let r = session
+                .tick_gameplay(16, &GameplayInputState::default())
+                .unwrap();
+            assert!(!session.gameplay_tick_state().free_camera_anchor_active);
+            assert_eq!(session.gameplay_tick_state().camera_distance_mode, 0);
+            assert_eq!(r.player_pos, [0.0, 0.0, 0.0]);
+            assert!(
+                (r.camera_pos[2] - (-3.6)).abs() < 0.1,
+                "cam={:?}",
+                r.camera_pos
+            );
+
+            session.release_gameplay_tick_host().unwrap();
             session.discard_terminal().unwrap();
             assert_eq!(
                 session.owned_counts().unwrap(),

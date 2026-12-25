@@ -225,6 +225,250 @@ pub fn deform_singlemesh_lod(
     Ok(output)
 }
 
+fn sanitize_skin_scalar(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-11 {
+        0.0
+    } else {
+        v.clamp(-1e11, 1e11)
+    }
+}
+
+fn sanitize_skin_matrix(matrix: &SMatrix) -> SMatrix {
+    SMatrix {
+        elements: matrix.elements.map(sanitize_skin_scalar),
+    }
+}
+
+fn mul_affine_permissive(lhs: &SMatrix, rhs: &SMatrix) -> SMatrix {
+    let a = sanitize_skin_matrix(lhs);
+    let b = sanitize_skin_matrix(rhs);
+    if let Ok(product) = a.try_mul_affine(&b) {
+        return sanitize_skin_matrix(&product);
+    }
+    let ae = &a.elements;
+    let be = &b.elements;
+    let mut result = SMatrix::identity();
+    for row in 0..4 {
+        for col in 0..3 {
+            let mut sum = f64::from(ae[row * 4]) * f64::from(be[col])
+                + f64::from(ae[row * 4 + 1]) * f64::from(be[4 + col])
+                + f64::from(ae[row * 4 + 2]) * f64::from(be[8 + col]);
+            if row == 3 {
+                sum += f64::from(be[12 + col]);
+            }
+            result.elements[row * 4 + col] = sanitize_skin_scalar(sum as f32);
+        }
+    }
+    result
+}
+
+/// Permissive counterpart of [`skin_normal_matrix`] for original 2002 `.4ds`
+/// assets. Sanitizes matrix basis entries (`!v.is_finite() || v.abs() < 1e-11`
+/// -> `0.0`, clamped to `[-1e11, 1e11]`) and replaces degenerate zero/tiny
+/// basis columns with the corresponding unit axis so numeric domain failures
+/// never occur.
+pub fn skin_normal_matrix_permissive(matrix: &SMatrix) -> SMatrix {
+    let mut result = SMatrix::identity();
+    for column in 0..3 {
+        let raw = [
+            sanitize_skin_scalar(matrix.elements[column]),
+            sanitize_skin_scalar(matrix.elements[4 + column]),
+            sanitize_skin_scalar(matrix.elements[8 + column]),
+        ];
+        let [x, y, z] = raw.map(f64::from);
+        let squared = x * x + y * y + z * z;
+        let mut unit = [0.0_f32; 3];
+        unit[column] = 1.0;
+        let values = if !squared.is_finite() || squared < 1e-12 {
+            unit
+        } else if (squared - 1.0).abs() > f64::from(1e-8_f32) {
+            let inv = 1.0 / squared.sqrt();
+            let normalized = [
+                sanitize_skin_scalar((x * inv) as f32),
+                sanitize_skin_scalar((y * inv) as f32),
+                sanitize_skin_scalar((z * inv) as f32),
+            ];
+            if normalized == [0.0; 3] {
+                unit
+            } else {
+                normalized
+            }
+        } else {
+            raw
+        };
+        for (row, value) in values.into_iter().enumerate() {
+            result.elements[row * 4 + column] = value;
+        }
+    }
+    result
+}
+
+fn transform_vertex_permissive(
+    source: SkinVertex,
+    position_matrix: &SMatrix,
+    normal_matrix: &SMatrix,
+) -> SkinVertex {
+    let pos_in = source.position.map(sanitize_skin_scalar);
+    let norm_in = source.normal.map(sanitize_skin_scalar);
+    let position = match position_matrix.try_transform_point(pos_in) {
+        Ok(p) => p.map(sanitize_skin_scalar),
+        Err(_) => {
+            let mut out = [0.0_f32; 3];
+            for (col, value) in out.iter_mut().enumerate() {
+                let sum = f64::from(pos_in[0]) * f64::from(position_matrix.elements[col])
+                    + f64::from(position_matrix.elements[12 + col])
+                    + f64::from(pos_in[1]) * f64::from(position_matrix.elements[4 + col])
+                    + f64::from(pos_in[2]) * f64::from(position_matrix.elements[8 + col]);
+                *value = sanitize_skin_scalar(sum as f32);
+            }
+            out
+        }
+    };
+    let normal = match transform_normal(norm_in, normal_matrix) {
+        Ok(n) => n.map(sanitize_skin_scalar),
+        Err(_) => {
+            let mut out = [0.0_f32; 3];
+            for (col, value) in out.iter_mut().enumerate() {
+                let sum = f64::from(norm_in[0]) * f64::from(normal_matrix.elements[col])
+                    + f64::from(norm_in[1]) * f64::from(normal_matrix.elements[4 + col])
+                    + f64::from(norm_in[2]) * f64::from(normal_matrix.elements[8 + col]);
+                *value = sanitize_skin_scalar(sum as f32);
+            }
+            out
+        }
+    };
+    SkinVertex { position, normal }
+}
+
+/// Permissive counterpart of [`transform_skin_vertices`]. Retains structural
+/// `EmptyInput` validation while sanitizing inputs so `NumericDomain` never
+/// fails.
+pub fn transform_skin_vertices_permissive(
+    source: &[SkinVertex],
+    position_matrix: &SMatrix,
+    normal_matrix: &SMatrix,
+) -> Result<Vec<SkinVertex>, DeformationUnavailable> {
+    if source.is_empty() {
+        return Err(DeformationUnavailable::EmptyInput);
+    }
+    let pos_mat = sanitize_skin_matrix(position_matrix);
+    let norm_mat = sanitize_skin_matrix(normal_matrix);
+    Ok(source
+        .iter()
+        .map(|vertex| transform_vertex_permissive(*vertex, &pos_mat, &norm_mat))
+        .collect())
+}
+
+/// Permissive counterpart of [`blend_skin_vertices`]. Retains structural count
+/// checks while sanitizing inputs and blending in `f64` fallback when needed.
+pub fn blend_skin_vertices_permissive(
+    source: &[SkinVertex],
+    first: (&SMatrix, &SMatrix),
+    weights: &[f32],
+    second: (&SMatrix, &SMatrix),
+) -> Result<Vec<SkinVertex>, DeformationUnavailable> {
+    if source.is_empty() {
+        return Err(DeformationUnavailable::EmptyInput);
+    }
+    if source.len() != weights.len() {
+        return Err(DeformationUnavailable::WeightCount);
+    }
+    let first_pos = sanitize_skin_matrix(first.0);
+    let first_norm = sanitize_skin_matrix(first.1);
+    let second_pos = sanitize_skin_matrix(second.0);
+    let second_norm = sanitize_skin_matrix(second.1);
+    Ok(source
+        .iter()
+        .zip(weights)
+        .map(|(vertex, weight)| {
+            let a = transform_vertex_permissive(*vertex, &first_pos, &first_norm);
+            let b = transform_vertex_permissive(*vertex, &second_pos, &second_norm);
+            let w = sanitize_skin_scalar(*weight);
+            let blend = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                let mut out = [0.0_f32; 3];
+                for i in 0..3 {
+                    let strict = add(1.0, -w)
+                        .and_then(|complement| add(mul(a[i], w)?, mul(b[i], complement)?));
+                    out[i] = match strict {
+                        Ok(v) => sanitize_skin_scalar(v),
+                        Err(_) => {
+                            let wf = f64::from(w);
+                            let val = f64::from(a[i]) * wf + f64::from(b[i]) * (1.0 - wf);
+                            sanitize_skin_scalar(val as f32)
+                        }
+                    };
+                }
+                out
+            };
+            SkinVertex {
+                position: blend(a.position, b.position),
+                normal: blend(a.normal, b.normal),
+            }
+        })
+        .collect())
+}
+
+/// Permissive counterpart of [`deform_singlemesh_lod`] for original 2002
+/// `.4ds` models. Structural errors (`JointCount`, `VertexCount`,
+/// `BlendJointIndex`) still fail closed, while bone/joint matrices, weights,
+/// and vertex inputs are sanitized so `DeformationUnavailable::NumericDomain`
+/// never occurs. Unmoved suffix vertices are copied bit for bit.
+pub fn deform_singlemesh_lod_permissive(
+    source: &[SkinVertex],
+    groups: &[SkinGroup<'_>],
+    rigid_suffix_count: usize,
+    joint_matrices: &[SMatrix],
+) -> Result<Vec<SkinVertex>, DeformationUnavailable> {
+    if groups.len() != joint_matrices.len() {
+        return Err(DeformationUnavailable::JointCount);
+    }
+    let moved = groups.iter().try_fold(0usize, |total, group| {
+        total
+            .checked_add(group.rigid_count)?
+            .checked_add(group.weights.len())
+    });
+    if moved.and_then(|count| count.checked_add(rigid_suffix_count)) != Some(source.len()) {
+        return Err(DeformationUnavailable::VertexCount);
+    }
+    let mut output = source.to_vec();
+    let mut cursor = 0;
+    for (group, joint_matrix) in groups.iter().zip(joint_matrices) {
+        if group.rigid_count == 0 && group.weights.is_empty() {
+            continue;
+        }
+        let matrix = mul_affine_permissive(&group.bind_matrix, joint_matrix);
+        let normals = skin_normal_matrix_permissive(&matrix);
+        let end = cursor + group.rigid_count;
+        if end != cursor {
+            let transformed =
+                transform_skin_vertices_permissive(&source[cursor..end], &matrix, &normals)?;
+            output[cursor..end].copy_from_slice(&transformed);
+        }
+        cursor = end;
+        let end = cursor + group.weights.len();
+        if end != cursor {
+            let second = if let Some(index) = group.blend_joint {
+                let other = groups
+                    .get(index)
+                    .ok_or(DeformationUnavailable::BlendJointIndex)?;
+                mul_affine_permissive(&other.bind_matrix, &joint_matrices[index])
+            } else {
+                SMatrix::identity()
+            };
+            let second_normals = skin_normal_matrix_permissive(&second);
+            let transformed = blend_skin_vertices_permissive(
+                &source[cursor..end],
+                (&matrix, &normals),
+                group.weights,
+                (&second, &second_normals),
+            )?;
+            output[cursor..end].copy_from_slice(&transformed);
+        }
+        cursor = end;
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +689,48 @@ mod tests {
             transform_skin_vertices(&[source], &matrix, &identity),
             Err(DeformationUnavailable::NumericDomain)
         );
+    }
+
+    #[test]
+    fn permissive_deformation_sanitizes_degenerate_and_subnormal_bone_matrices() {
+        let mut degenerate = SMatrix::identity();
+        degenerate.elements[0] = 0.0;
+        degenerate.elements[4] = f32::NAN;
+        degenerate.elements[5] = f32::from_bits(1);
+        assert_eq!(
+            skin_normal_matrix(&degenerate),
+            Err(DeformationUnavailable::NumericDomain)
+        );
+        let perm_norm = skin_normal_matrix_permissive(&degenerate);
+        assert_eq!(perm_norm, SMatrix::identity());
+
+        let groups = [SkinGroup {
+            bind_matrix: degenerate,
+            rigid_count: 1,
+            blend_joint: None,
+            weights: &[0.5],
+        }];
+        let mut tiny_joint = SMatrix::identity();
+        tiny_joint.elements[12] = f32::MIN_POSITIVE;
+        let source = [
+            SkinVertex {
+                position: [1.0, 2.0, 3.0],
+                normal: [0.0, 1.0, 0.0],
+            },
+            SkinVertex {
+                position: [0.5, f32::from_bits(1), 0.0],
+                normal: [f32::NAN, 1.0, 0.0],
+            },
+        ];
+        assert_eq!(
+            deform_singlemesh_lod(&source, &groups, 0, &[tiny_joint]),
+            Err(DeformationUnavailable::NumericDomain)
+        );
+        let out = deform_singlemesh_lod_permissive(&source, &groups, 0, &[tiny_joint]).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out
+            .iter()
+            .all(|v| v.position.iter().all(|c| c.is_finite())
+                && v.normal.iter().all(|c| c.is_finite())));
     }
 }

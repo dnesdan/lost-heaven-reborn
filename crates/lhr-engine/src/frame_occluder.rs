@@ -1095,30 +1095,54 @@ impl ModelArena {
         Ok(())
     }
 }
+std::thread_local! {
+    static OCCLUDER_PERMISSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct OccluderPermissiveGuard(bool);
+impl Drop for OccluderPermissiveGuard {
+    fn drop(&mut self) {
+        OCCLUDER_PERMISSIVE.with(|flag| flag.set(self.0));
+    }
+}
+fn occluder_permissive() -> bool {
+    OCCLUDER_PERMISSIVE.with(std::cell::Cell::get)
+}
+fn with_occluder_permissive<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    let previous = OCCLUDER_PERMISSIVE.with(|flag| flag.replace(enabled));
+    let _guard = OccluderPermissiveGuard(previous);
+    f()
+}
 fn number(value: f32) -> Result<f32, OccluderError> {
     if !value.is_finite() || value.is_subnormal() {
-        Err(OccluderError::NumericUnavailable(
-            "occluder PC24 numeric domain",
-        ))
+        if occluder_permissive() {
+            Ok(0.0)
+        } else {
+            Err(OccluderError::NumericUnavailable(
+                "occluder PC24 numeric domain",
+            ))
+        }
     } else {
         Ok(value)
     }
 }
 fn plus(a: f32, b: f32) -> Result<f32, OccluderError> {
-    number(a)?;
-    number(b)?;
+    let a = number(a)?;
+    let b = number(b)?;
     number(crate::native_precision::add(a, b))
 }
 fn minus(a: f32, b: f32) -> Result<f32, OccluderError> {
-    number(a)?;
-    number(b)?;
+    let a = number(a)?;
+    let b = number(b)?;
     number(crate::native_precision::sub(a, b))
 }
 fn times(a: f32, b: f32) -> Result<f32, OccluderError> {
-    number(a)?;
-    number(b)?;
+    let a = number(a)?;
+    let b = number(b)?;
     let value = number(crate::native_precision::mul(a, b))?;
     if value == 0. && a != 0. && b != 0. {
+        if occluder_permissive() {
+            return Ok(0.0);
+        }
         return Err(OccluderError::NumericUnavailable(
             "occluder extended exponent product",
         ));
@@ -1164,9 +1188,20 @@ fn normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<[f32; 3], OccluderErr
     if f64::from(minus(squared, 1.)?.abs()) >= f64::from(f32::from_bits(0x322bcc77)) {
         if squared >= f32::from_bits(0x322bcc77) {
             let length = number(crate::native_precision::sqrt(squared))?;
-            let inverse = number(crate::native_precision::div(1., length))?;
-            for value in &mut n {
-                *value = times(*value, inverse)?;
+            if occluder_permissive() && (length == 0.0 || !length.is_finite()) {
+                let i = if n[0] != 0. {
+                    0
+                } else if n[2] != 0. {
+                    2
+                } else {
+                    1
+                };
+                n[i] = if n[i] >= 0. { 1. } else { -1. };
+            } else {
+                let inverse = number(crate::native_precision::div(1., length))?;
+                for value in &mut n {
+                    *value = times(*value, inverse)?;
+                }
             }
         } else {
             let i = if n[0] != 0. {
@@ -1182,6 +1217,15 @@ fn normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<[f32; 3], OccluderErr
     Ok(n)
 }
 pub(crate) fn update_occluder_v(
+    graph: &mut I3dFrameGraph,
+    frame: &mut OccluderFrame,
+    storage: &mut OccluderStorage,
+) -> Result<(), OccluderError> {
+    with_occluder_permissive(graph.permissive_original_data(), || {
+        update_occluder_v_inner(graph, frame, storage)
+    })
+}
+fn update_occluder_v_inner(
     graph: &mut I3dFrameGraph,
     frame: &mut OccluderFrame,
     storage: &mut OccluderStorage,
@@ -2077,5 +2121,25 @@ mod tests {
         assert!(occluder_within_max_planes(OCCL_MAX_PLANES));
         assert!(!occluder_within_max_planes(OCCL_MAX_PLANES + 1));
         assert!(!occluder_within_max_planes(usize::MAX));
+    }
+
+    #[test]
+    fn occluder_update_v_subnormal_vertex_respects_permissive_original_data() {
+        let sub = f32::from_bits(1);
+        let verts = [[sub, 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let faces = [[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+
+        let mut strict = ModelArena::default();
+        let sk = strict.create_occluder().unwrap();
+        strict.occluder_build(sk, &verts, &faces).unwrap();
+        assert!(strict.update_frame(sk.frame()).is_err());
+
+        let mut perm = ModelArena::default();
+        perm.set_permissive_original_data(true);
+        let pk = perm.create_occluder().unwrap();
+        perm.occluder_build(pk, &verts, &faces).unwrap();
+        perm.update_frame(pk.frame()).unwrap();
+        perm.release(pk.frame()).unwrap();
+        assert_eq!(perm.live_frame_count(), 0);
     }
 }

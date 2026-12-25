@@ -11,17 +11,21 @@ at **100.0% non-STL/non-CRT parity** with [`mafia-re`](https://github.com/Marvis
 ## Status
 
 - **Playable today in DX12 (native window & headless capture):**
-  - **Original Czech Main Menu & 39 verified real PC Mafia scenes**
+  - **Original Czech Main Menu & all 79/79 verified real PC Mafia scenes (100% of `a1.dta` + `a8.dta`)**
     (`--root /path/to/Mafia`): *Nová hra* (`1`/Enter) launches live `MISE01`,
     *Volná jízda* (`2`/`F`) launches the active Freeride preset (`4`/`N` cycles
     `freeride`, `freeridenoc`, `freeitaly`, `freekrajina`, `freekrajinanoc`),
-    `3`/`S` opens the in-menu **Scene Selector** across all **39 verified real
-    PC Mafia scenes** (`00menu`, `autosalon`, `intro`, `intermezzo02..05`,
-    `fmv konec`, `MISE01` through `mise19-mesto` including `mise08-hotel` and
-    `mise15-mesto`, `mise06-autodrom`, `mise09-krajina`, `mise14-parnik`, and
-    all 5 Freeride presets), `5`/`L`
-    loads persistent Save Slot 1 (*Nahrát hru*), and `6`/`O` or clicking
-    *Nastavení* opens the interactive **Options (`Nastavení`) submenu**
+    `3`/`S` opens the in-menu **Scene Selector** across all **79/79 verified real
+    PC Mafia scenes** (100% of the retail PC installation: `00menu`, `TUTORIAL`,
+    `EXTREME` Freeride Extreme, `autosalon`, `intro`, `02NORMANCELA`,
+    `intermezzo02..05`, `fmv konec`, every chapter from `MISE01` through
+    `MISE20-GALERY` including all Salieri's Bar briefings, Hotel Corleone,
+    Clark's Motel, Airport, Prosecutor's Villa, Old Prison, First National Bank,
+    Art Gallery, Steamboat, Raceway, and all 5 Freeride presets), `5`/`L`
+    loads persistent Save Slot 1 (*Nahrát hru*), `6`/`O` or clicking
+    *Nastavení* opens the interactive **Options (`Nastavení`) submenu**,
+    `7`/`T` or *Výuka* launches `TUTORIAL`, and `8`/`X` or *Extrémní jízda*
+    launches `EXTREME`
     (music/SFX volume, KM/H vs. MPH speedometer, default `F5` speed limiter,
     and weather/exhaust particle effects persisted to disk). Pressing `Esc`
     in-game opens the 1930s **Pause Menu** (*Pokračovat*, *Uložit hru*,
@@ -171,10 +175,11 @@ obtained original PC installation as the asset root.
   `zero_leaks=true` on restart, menu return, or exit.
 - **Czech Main Menu:** arrow keys / `Tab` / mouse (`1` or *Nová hra* =
   `MISE01`, `2` / `F` or *Volná jízda* = active Freeride preset, `3` / `S` =
-  Scene Selector across all 39 verified PC Mafia scenes, `4` / `N` = cycle
+  Scene Selector across all 79/79 verified PC Mafia scenes, `4` / `N` = cycle
   Freeride preset, `5` / `L` or *Nahrát hru* = load saved profile Slot 1,
-  `6` / `O` or *Nastavení* = interactive Options submenu with arrow-key
-  adjustment & `Esc` / *Zpět* save-and-close, `Esc` / *Konec* = exit).
+  `6` / `O` or *Nastavení* = interactive Options submenu, `7` / `T` or *Výuka* =
+  `TUTORIAL`, `8` / `X` or *Extrémní jízda* = `EXTREME`, *Intro* = `intro`,
+  *Encyklopedie aut* = `autosalon`, `Esc` / *Konec* = exit).
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

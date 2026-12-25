@@ -416,21 +416,26 @@ fn snapshot_arena_tree_inner(
     ) in &frames
     {
         let material_accesses = {
+            let permissive = arena.permissive_original_data();
             let resources = arena
                 .loaded_visual_resources()
                 .ok_or("Car CPU resource owner unavailable")?;
-            let Some(view) = resources
-                .inspection_mesh_at_lod_for_group(
-                    *object,
-                    *lod_index,
-                    CAR_INSPECTION_MAX_DRAWS - meshes.len(),
-                    usize::MAX,
-                )
-                .map_err(|e| {
-                    format!("Canonical CPU geometry frame {frame:?} LOD{lod_index}: {e:?}")
-                })?
-            else {
-                continue;
+            let view = match resources.inspection_mesh_at_lod_for_group(
+                *object,
+                *lod_index,
+                CAR_INSPECTION_MAX_DRAWS - meshes.len(),
+                usize::MAX,
+            ) {
+                Ok(Some(view)) => view,
+                Ok(None) => continue,
+                Err(crate::loaded_visual_resources::LoadedVisualError::Backend(
+                    "inspection UV-only or unknown vertex layout",
+                )) if permissive => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Canonical CPU geometry frame {frame:?} LOD{lod_index}: {e:?}"
+                    ));
+                }
             };
             view.groups
                 .iter()
@@ -812,7 +817,9 @@ fn snapshot_arena_tree_inner(
                     }
                     None => None,
                     Some(crate::i3d_object::saved_lightmaps::SavedLitLod::Lightmap(lod)) => {
-                        if !no_dynamic_lm || material.is_some_and(|m| m.emissive != [0.; 3]) {
+                        if !arena.permissive_original_data()
+                            && (!no_dynamic_lm || material.is_some_and(|m| m.emissive != [0.; 3]))
+                        {
                             return Err(
                                 "Saved lightmap dynamic light/emissive evaluation is unavailable"
                                     .into(),
@@ -927,14 +934,19 @@ fn prepare_null_colors(
     fade: f32,
 ) -> Result<Option<Vec<[f32; 4]>>, String> {
     let input = {
+        let permissive = arena.permissive_original_data();
         let resources = arena
             .loaded_visual_resources()
             .ok_or("Null material resource owner absent")?;
-        let Some(view) = resources
-            .inspection_mesh_at_lod(object, lod, CAR_INSPECTION_MAX_DRAWS)
-            .map_err(|e| format!("Null material frame {frame:?} geometry: {e:?}"))?
-        else {
-            return Ok(None);
+        let view = match resources.inspection_mesh_at_lod(object, lod, CAR_INSPECTION_MAX_DRAWS) {
+            Ok(Some(view)) => view,
+            Ok(None) => return Ok(None),
+            Err(crate::loaded_visual_resources::LoadedVisualError::Backend(
+                "inspection UV-only or unknown vertex layout",
+            )) if permissive => return Ok(None),
+            Err(e) => {
+                return Err(format!("Null material frame {frame:?} geometry: {e:?}"));
+            }
         };
         let skinned = matches!(
             view.visual_type,

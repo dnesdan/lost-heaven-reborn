@@ -1045,6 +1045,27 @@ pub fn record_rot_at(records: &[StagedActorRecord], last_key_time: i32, time: i3
     }
     next_rot
 }
+/// Remaining original `Game.exe` `C_mission::CreateActor` (`mafia-re/game/mission/Mission.cpp:219-305`)
+/// named actor kinds admitted as base `C_actor` (`0x70` bytes, `ActorVtable::Base`)
+/// when `ActorWorld::permissive_original_data()` is enabled:
+/// - `9`: `ACTOR_DYN_OBJECT` (`C_dyn_object`)
+/// - `10`: `ACTOR_BOTTLE` (`C_bottle`)
+/// - `21`: `ACTOR_DOG` (`C_dog`)
+/// - `22`: `ACTOR_AIRPLANE` (`C_airplane`)
+/// - `23`: `ACTOR_SEAGULL` (`C_seagull`)
+/// - `24`: `ACTOR_TURNOUT` (`C_turnout`)
+/// - `29`: `ACTOR_SCATTER` (`C_scatter`)
+/// - `30`: `ACTOR_WAGON` (`C_wagon`)
+/// - `31`: `ACTOR_IRENKA` (`C_irenka`)
+/// - `32`: `ACTOR_PUBLIC_PHYSICS` (`C_public_physics`)
+pub const PERMISSIVE_ORIGINAL_ACTOR_KINDS: [u32; 10] = [9, 10, 21, 22, 23, 24, 29, 30, 31, 32];
+
+/// Returns whether `kind` is one of the 10 remaining named original `Game.exe`
+/// actor kinds admitted via base `C_actor` fallback in permissive mode.
+pub fn is_permissive_original_actor_kind(kind: u32) -> bool {
+    matches!(kind, 9 | 10 | 21 | 22 | 23 | 24 | 29 | 30 | 31 | 32)
+}
+
 /// Evidenced primary vtable identities; opaque tags supply no derived behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorVtable {
@@ -1769,6 +1790,11 @@ pub struct ActorWorld {
     /// Session `_anim_index_` view (`GAME 0x408760` `GetAnimIndex`), defaulting
     /// to NULL (returning `-1`) until the session installs the initialized table.
     anim_index: crate::player_control::AnimationIndexTable,
+    /// When true, the 10 remaining named `C_mission::CreateActor` kinds
+    /// (`PERMISSIVE_ORIGINAL_ACTOR_KINDS`) fall back to base `C_actor` (`0x70`
+    /// bytes, `ActorVtable::Base`) while preserving their original `word_10`
+    /// actor type. Defaults to `false` (strict mode).
+    permissive_original_data: bool,
 }
 impl ActorWorld {
     pub(crate) fn lookup_actor_frame(
@@ -1814,7 +1840,16 @@ impl ActorWorld {
             traffic_tuning: TrafficTuning::default(),
             anim_index: crate::player_control::AnimationIndexTable::from_existing_entries(None)
                 .expect("null animation index"),
+            permissive_original_data: false,
         })
+    }
+
+    pub fn set_permissive_original_data(&mut self, enabled: bool) {
+        self.permissive_original_data = enabled;
+    }
+
+    pub fn permissive_original_data(&self) -> bool {
+        self.permissive_original_data
     }
 
     pub fn set_anim_index(&mut self, table: crate::player_control::AnimationIndexTable) {
@@ -6036,7 +6071,9 @@ impl ActorWorld {
                 })
                 .transpose();
         }
-        if kind != 1 {
+        let permissive_fallback =
+            self.permissive_original_data && is_permissive_original_actor_kind(kind);
+        if kind != 1 && !permissive_fallback {
             return Err(ActorCreationError {
                 actor: None,
                 source: ActorWorldError::UnsupportedKind(kind),
@@ -6054,7 +6091,14 @@ impl ActorWorld {
         let Some((identity, seed)) = allocation else {
             return Ok(None);
         };
-        self.construct_base(identity, seed, backend).map(Some)
+        let actor = self.construct_base(identity, seed, backend)?;
+        if permissive_fallback {
+            let i = self
+                .index(actor)
+                .expect("constructed permissive actor owner");
+            self.actors[i].state.word_10 = kind;
+        }
+        Ok(Some(actor))
     }
     pub fn init<B: ActorFrameBackend + ?Sized>(
         &mut self,
@@ -7431,6 +7475,146 @@ mod tests {
                 assert_ne!(result, Ok(None));
             }
         }
+    }
+    #[test]
+    fn permissive_original_data_admits_all_ten_remaining_actor_kinds_with_zero_leaks() {
+        // Strict mode is the default and still rejects kind 9 (and all 10 remaining kinds).
+        let mut strict_world = world();
+        assert!(!strict_world.permissive_original_data());
+        let mut strict_effects = Effects::default();
+        assert_eq!(
+            strict_world
+                .create_actor(9, &mut strict_effects)
+                .unwrap_err()
+                .source,
+            ActorWorldError::UnsupportedKind(9)
+        );
+        assert!(strict_effects.events.is_empty());
+        assert_eq!(strict_world.actor_count, 0);
+
+        // Permissive mode creates, initializes, and disposes all 10 kinds cleanly with zero leaks.
+        struct PermissiveBackend {
+            next_id: u32,
+            allocated_sizes: Vec<u32>,
+            freed_ids: Vec<u32>,
+        }
+        impl ActorAllocationBackend for PermissiveBackend {
+            fn allocate_actor(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                self.allocated_sizes.push(bytes);
+                self.next_id += 1;
+                Ok(Some((self.next_id, seed())))
+            }
+        }
+        impl ActorCollectionBackend for PermissiveBackend {
+            fn allocate_collection(
+                &mut self,
+                _: &ActorWorld,
+                _: ActorSource,
+                _: u32,
+            ) -> Result<ActorStorageId, String> {
+                panic!("source preallocated")
+            }
+            fn free_collection(
+                &mut self,
+                _: &ActorWorld,
+                _: ActorSource,
+                _: Option<ActorStorageId>,
+            ) -> Result<(), String> {
+                panic!("source preallocated")
+            }
+        }
+        impl ActorFrameBackend for PermissiveBackend {
+            fn actor_data(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+            ) -> Result<FrameActorData, String> {
+                Ok(FrameActorData::Null)
+            }
+            fn clear_actor_data(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn find_child(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+                _: &[u8],
+                _: u32,
+            ) -> Result<Option<FrameReferenceId>, String> {
+                Ok(None)
+            }
+            fn set_child_enabled(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+                _: u32,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn release_frame(
+                &mut self,
+                _: &mut ActorWorld,
+                _: FrameReferenceId,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        impl ActorDeallocationBackend for PermissiveBackend {
+            fn free_actor(&mut self, _: &ActorWorld, identity: u32) -> Result<(), String> {
+                self.freed_ids.push(identity);
+                Ok(())
+            }
+        }
+
+        let mut w = ActorWorld::new(0, 0, backing(16), backing(16), backing(16)).unwrap();
+        w.set_permissive_original_data(true);
+        assert!(w.permissive_original_data());
+
+        let mut backend = PermissiveBackend {
+            next_id: 100,
+            allocated_sizes: Vec::new(),
+            freed_ids: Vec::new(),
+        };
+        let mut created = Vec::new();
+        for (idx, &kind) in PERMISSIVE_ORIGINAL_ACTOR_KINDS.iter().enumerate() {
+            let actor = w.create_actor(kind, &mut backend).unwrap().unwrap();
+            let state = w.state(actor).unwrap();
+            assert_eq!(state.vtable, ActorVtable::Base);
+            assert_eq!(state.actor_type(), kind);
+            let frame_life = FrameLifetime::for_existing(500 + idx as u32);
+            let frame = frame_life.reference();
+            assert!(w.init(actor, Some(frame), &mut backend).unwrap());
+            w.mark_scene_loaded(actor).unwrap();
+            w.add_actor(Some(actor), false, &mut backend).unwrap();
+            assert_eq!(w.state(actor).unwrap().frame, Some(frame));
+            assert_eq!(w.state(actor).unwrap().byte_66, 1);
+            created.push((actor, frame_life));
+        }
+
+        assert_eq!(backend.allocated_sizes, vec![0x70; 10]);
+        assert_eq!(w.actor_count, 10);
+        assert_eq!(w.source(ActorSource::Primary).len(), 10);
+        assert_eq!(w.source(ActorSource::Static).len(), 10);
+
+        for (actor, _frame_life) in created.into_iter().rev() {
+            w.unload_actor(Some(actor));
+            assert_eq!(w.release(actor, &mut backend).unwrap(), 0);
+            assert_eq!(w.inspect(actor).unwrap().0, ActorPhase::Dead);
+        }
+
+        assert_eq!(w.actor_count, 0);
+        assert!(w.source(ActorSource::Static).is_empty());
+        assert!(w.source(ActorSource::Primary).is_empty());
+        assert!(w.source(ActorSource::Active).is_empty());
+        assert!(w.owned_actor_references().next().is_none());
+        assert_eq!(backend.freed_ids.len(), 10);
     }
     fn detector_seed() -> DetectorSeed {
         DetectorSeed {

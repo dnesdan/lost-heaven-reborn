@@ -2466,7 +2466,9 @@ impl MissionSceneLoader {
         if current == requested {
             return Ok(());
         }
-        let new = match arena.create_owned_object_visual(requested) {
+        let new = match arena
+            .create_owned_object_visual_with_permissive(requested, arena.permissive_original_data())
+        {
             Ok(Some(new)) => new,
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -2619,6 +2621,7 @@ impl MissionSceneLoader {
                     let field = input
                         .current()
                         .ok_or((0x543b86, "missing saved-lighting field".into()))?;
+                    let permissive = arena.permissive_original_data();
                     let result = arena.visual_resource_owner_mut().map_err(|e| (0x543b8d, format!("{e:?}")))?
                         .load_saved_lightmaps_native(object, field.payload,
                             crate::loaded_visual_resources::SavedLightmapLoadContext::TrueColorRgba8);
@@ -2632,6 +2635,20 @@ impl MissionSceneLoader {
                         Ok(outcome) => {
                             self.object_fields.saved_lightmap_result =
                                 Some(outcome.native_result as u32);
+                            self.object_fields.flags |= 0x400;
+                        }
+                        Err(failure)
+                            if permissive
+                                && matches!(
+                                    failure.error,
+                                    crate::loaded_visual_resources::LoadedVisualError::SavedLighting(
+                                        _
+                                    )
+                                ) =>
+                        {
+                            // Match original Game.exe (Mission.cpp:1424-1431),
+                            // which ignores I3D_lit_object::Load's return code,
+                            // sets bit 0x400, and descends out of CT_LIGHTMAP.
                             self.object_fields.flags |= 0x400;
                         }
                         Err(failure) => return Err((0x543b8d, format!("{:?}", failure.error))),

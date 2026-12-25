@@ -1445,6 +1445,7 @@ fn boot_mission_session(
         .map_err(|error| format!("Cannot open installation at {}: {error}", root.display()))?;
     let mut session = MissionLoadSession::new(installation, Pc24PrecisionState::new(false))
         .map_err(|error| format!("MissionLoadSession creation failed: {error:?}"))?;
+    session.set_permissive_original_data(true);
 
     let mut sequence = SceneSnapshotSequence::default();
     let boot = boot_mission_session_inner(
@@ -2153,8 +2154,8 @@ fn execute_scripted_capture(
 
     let mission_label = config.mission.to_ascii_uppercase();
     let camera_mode_label = CAMERA_MODE_LABELS[0];
-    let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
-        || (!boot_info.has_player_actor && boot_info.scene_camera.is_some());
+    let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
+    let _has_player_actor = boot_info.has_player_actor;
     let mut cutscene = CutsceneTimelineState::for_scene(&config.mission);
     let mut total_streamed_blocks = boot_info.initial_streamed_blocks;
     let mut total_streamed_models = boot_info.initial_streamed_models;
@@ -2829,8 +2830,8 @@ impl LiveGameplaySessionController {
             };
 
         let mission_label = config.mission.to_ascii_uppercase();
-        let use_scene_camera = is_menu_or_cutscene_mission(&config.mission)
-            || (!bundle.boot_info.has_player_actor && bundle.boot_info.scene_camera.is_some());
+        let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
+        let _has_player_actor = bundle.boot_info.has_player_actor;
         let boot_scene_camera = bundle.boot_info.scene_camera;
         let cutscene = CutsceneTimelineState::for_scene(&config.mission);
         let summary = TickSummary {

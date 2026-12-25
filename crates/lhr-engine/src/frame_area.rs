@@ -383,19 +383,23 @@ impl AreaFrame {
         if self.vertex_count == 0 {
             return Ok(());
         }
+        let permissive = graph.permissive_original_data();
         let m = graph
             .world_matrix(self.key.frame())
             .map_err(|_| AreaError::NumericUnavailable)?;
         for index in 0..self.vertex_count as usize {
             let v = self.local_vertex(storage, index)?;
             for axis in 0..3 {
-                let value = number(add(
+                let value = number_with_permissive(
                     add(
-                        add(mul(v[0], m.elements[axis]), m.elements[12 + axis]),
-                        mul(v[1], m.elements[4 + axis]),
+                        add(
+                            add(mul(v[0], m.elements[axis]), m.elements[12 + axis]),
+                            mul(v[1], m.elements[4 + axis]),
+                        ),
+                        mul(v[2], m.elements[8 + axis]),
                     ),
-                    mul(v[2], m.elements[8 + axis]),
-                ))?;
+                    permissive,
+                )?;
                 storage.write(
                     self.buffers[1].ok_or(AreaError::UnwrittenGeometry)?,
                     index * 12 + axis * 4,
@@ -415,7 +419,7 @@ impl AreaFrame {
             let a = self.world_vertex(storage, usize::from(face[0]))?;
             let b = self.world_vertex(storage, usize::from(face[1]))?;
             let c = self.world_vertex(storage, usize::from(face[2]))?;
-            let p = plane(a, b, c)?;
+            let p = plane_with_permissive(a, b, c, permissive)?;
             for (axis, value) in p.iter().enumerate() {
                 storage.write(
                     self.buffers[3].ok_or(AreaError::UnwrittenGeometry)?,
@@ -453,15 +457,28 @@ impl AreaFrame {
     }
 }
 fn number(value: f32) -> Result<f32, AreaError> {
+    number_with_permissive(value, false)
+}
+fn number_with_permissive(value: f32, permissive: bool) -> Result<f32, AreaError> {
     if value.is_finite() && !value.is_subnormal() {
         Ok(value)
+    } else if permissive {
+        Ok(0.0)
     } else {
         Err(AreaError::NumericUnavailable)
     }
 }
-fn plane(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<[f32; 4], AreaError> {
-    for value in a.into_iter().chain(b).chain(c) {
-        number(value)?;
+fn plane_with_permissive(
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    permissive: bool,
+) -> Result<[f32; 4], AreaError> {
+    let mut a = a;
+    let mut b = b;
+    let mut c = c;
+    for value in a.iter_mut().chain(b.iter_mut()).chain(c.iter_mut()) {
+        *value = number_with_permissive(*value, permissive)?;
     }
     let ab = std::array::from_fn::<_, 3, _>(|i| sub(a[i], b[i]));
     let cb = std::array::from_fn::<_, 3, _>(|i| sub(c[i], b[i]));
@@ -470,12 +487,27 @@ fn plane(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<[f32; 4], AreaError> {
         sub(mul(ab[0], cb[2]), mul(cb[0], ab[2])),
         sub(mul(cb[0], ab[1]), mul(ab[0], cb[1])),
     ];
-    let square = number(add(add(mul(n[2], n[2]), mul(n[1], n[1])), mul(n[0], n[0])))?;
+    let square = number_with_permissive(
+        add(add(mul(n[2], n[2]), mul(n[1], n[1])), mul(n[0], n[0])),
+        permissive,
+    )?;
     if f64::from(sub(square, 1.).abs()) >= f64::from_bits(0x3e45798ee0000000) {
         if square >= f32::from_bits(0x322bcc77) {
-            let inverse = number(div(1., sqrt(square)))?;
-            for value in &mut n {
-                *value = number(mul(*value, inverse))?;
+            let root = sqrt(square);
+            if permissive && (root == 0.0 || !root.is_finite()) {
+                let axis = if n[0] != 0. {
+                    0
+                } else if n[2] != 0. {
+                    2
+                } else {
+                    1
+                };
+                n[axis] = if n[axis] >= 0. { 1. } else { -1. };
+            } else {
+                let inverse = number_with_permissive(div(1., root), permissive)?;
+                for value in &mut n {
+                    *value = number_with_permissive(mul(*value, inverse), permissive)?;
+                }
             }
         } else {
             let axis = if n[0] != 0. {
@@ -488,7 +520,10 @@ fn plane(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<[f32; 4], AreaError> {
             n[axis] = if n[axis] >= 0. { 1. } else { -1. };
         }
     }
-    let d = -number(add(add(mul(a[2], n[2]), mul(a[1], n[1])), mul(a[0], n[0])))?;
+    let d = -number_with_permissive(
+        add(add(mul(a[2], n[2]), mul(a[1], n[1])), mul(a[0], n[0])),
+        permissive,
+    )?;
     Ok([n[0], n[1], n[2], d])
 }
 
@@ -1321,5 +1356,25 @@ mod area_switch_fade_time_rva_0x5280_tests {
             .unwrap();
         assert_eq!(arena.area(key).unwrap().vertex_count_of(), 3);
         assert_eq!(arena.area(key).unwrap().face_count_of(), 1);
+    }
+
+    #[test]
+    fn area_update_v_subnormal_vertex_respects_permissive_original_data() {
+        let sub = f32::from_bits(1);
+        let verts = [[sub, 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let faces = [[0, 1, 2]];
+
+        let mut strict = ModelArena::default();
+        let sk = strict.create_area().unwrap();
+        strict.area_build(sk, &verts, &faces).unwrap();
+        assert!(strict.update_frame(sk.frame()).is_err());
+
+        let mut perm = ModelArena::default();
+        perm.set_permissive_original_data(true);
+        let pk = perm.create_area().unwrap();
+        perm.area_build(pk, &verts, &faces).unwrap();
+        perm.update_frame(pk.frame()).unwrap();
+        perm.release(pk.frame()).unwrap();
+        assert_eq!(perm.live_frame_count(), 0);
     }
 }

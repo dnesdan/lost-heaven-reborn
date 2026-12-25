@@ -247,3 +247,56 @@ fn saved_lighting_host_boundary_keeps_consumed_cursor_and_resource_prefix() {
         assert!(arena.frame_object_resources(key).unwrap().is_some());
     });
 }
+
+#[test]
+fn permissive_saved_lighting_ignores_saved_lighting_error_sets_flag_and_closes_chunk() {
+    crate::native_precision::Pc24PrecisionState::default().run(|| {
+        let mut arena = ModelArena::default();
+        arena.set_permissive_original_data(true);
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let old = crate::visual_replacement::tests::triangle(&mut arena, scene, false);
+        let mut loader =
+            MissionSceneLoader::new(&arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+        loader.current_frame = Some(arena.lookup_reference(old));
+        loader.version[0] = Some(3);
+        read_subtype_fixture(
+            &mut loader,
+            &mut arena,
+            crate::visual_replacement::LIT_OBJECT_VISUAL,
+        )
+        .unwrap();
+        loader.object_fields.flags &= !0x400;
+        let bytes = chunk(0x4c53, &chunk(0x40a0, &saved_vertex_colors(0x21, 0)));
+        let mut input = MissionSceneInput::new(&bytes).unwrap();
+        input.next_chunk().unwrap();
+        loader.read_saved_lightmaps(&mut arena, &mut input).unwrap();
+        assert_eq!(loader.object_fields.saved_lightmap_consumed, Some(16));
+        assert!(input.current().is_none());
+        assert_eq!(loader.object_fields.flags & 0x400, 0x400);
+        let key = FrameKey(loader.current_frame.unwrap().identity());
+        assert_eq!(arena.frame(key).unwrap().owner, Some(scene.into()));
+        assert!(arena.frame_object_resources(key).unwrap().is_some());
+    });
+}
+
+#[test]
+fn permissive_visual_subtype_replaces_mirr_with_plain_visual_cleanly() {
+    crate::native_precision::Pc24PrecisionState::default().run(|| {
+        let mut arena = ModelArena::default();
+        arena.set_permissive_original_data(true);
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let old = crate::visual_replacement::tests::triangle(&mut arena, scene, false);
+        let mut loader =
+            MissionSceneLoader::new(&arena, scene).unwrap_or_else(|e| panic!("{}", e.detail));
+        let old_ref = arena.lookup_reference(old);
+        loader.current_frame = Some(old_ref);
+        read_subtype_fixture(&mut loader, &mut arena, u32::from_le_bytes(*b"MIRR")).unwrap();
+        let new_ref = loader.current_frame.unwrap();
+        assert_ne!(new_ref, old_ref);
+        let new_key = FrameKey(new_ref.identity());
+        assert_eq!(arena.frame(new_key).unwrap().owner, Some(scene.into()));
+        assert!(arena.frame_object_resources(new_key).unwrap().is_some());
+        assert_eq!(loader.object_fields.flags & 0x400, 0x400);
+        assert!(loader.pending_visual_replacement.is_none());
+    });
+}

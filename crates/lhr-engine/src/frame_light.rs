@@ -463,6 +463,9 @@ impl I3dFrameGraph {
             // Fog, point ambient and point fog use unscaled scene units here.
             // Their active-sector selection belongs to the sector owner.
             5..=7 => self.light_percent_range(key)?,
+            // Native `I3D_light::UpdateV` switch treats `I3DLIGHT_NULL` (0)
+            // and `I3DLIGHT_LAYEREDFOG` (8) as no-ops after dirtying sectors.
+            0 | 8 if self.permissive_original_data() => {}
             _ => return Err(FrameError::UnsupportedFrameUpdate(key)),
         }
         Ok(())
@@ -482,7 +485,12 @@ impl I3dFrameGraph {
         // Only fog<->non-fog needs the sector owner to reorder first.
         // Callers of this graph-only setter have no sector owner to perform
         // that effect. Scene2 unlinks before SetLightType.
-        if !(1..=7).contains(&kind)
+        let valid_kind = if self.permissive_original_data() {
+            (0..=8).contains(&kind)
+        } else {
+            (1..=7).contains(&kind)
+        };
+        if !valid_kind
             || (!self.light_state(key)?.sectors.is_empty()
                 && (light_is_fog_kind(old) != light_is_fog_kind(kind)))
         {
@@ -1616,5 +1624,31 @@ mod tests {
             (-5.0f32).to_bits()
         );
         assert!(light_range_delta_from_scaled(f32::NAN, 1.0).is_nan());
+    }
+
+    #[test]
+    fn light_type_null_and_layered_fog_respect_permissive_original_data() {
+        let mut strict = ModelArena::default();
+        let sl = strict.create_light().unwrap();
+        assert_eq!(
+            strict.graph.set_light_type(sl, 0),
+            Err(FrameError::UnsupportedFrameUpdate(sl))
+        );
+        assert_eq!(
+            strict.graph.set_light_type(sl, 8),
+            Err(FrameError::UnsupportedFrameUpdate(sl))
+        );
+
+        let mut perm = ModelArena::default();
+        perm.set_permissive_original_data(true);
+        let pl = perm.create_light().unwrap();
+        perm.graph.set_light_type(pl, 0).unwrap();
+        assert_eq!(perm.light_type_of(pl).unwrap(), 0);
+        perm.update_frame(pl).unwrap();
+        perm.graph.set_light_type(pl, 8).unwrap();
+        assert_eq!(perm.light_type_of(pl).unwrap(), 8);
+        perm.update_frame(pl).unwrap();
+        perm.release(pl).unwrap();
+        assert_eq!(perm.live_frame_count(), 0);
     }
 }

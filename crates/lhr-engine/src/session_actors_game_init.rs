@@ -149,8 +149,10 @@ impl TrafficModelPrediction {
 /// with mafia-re's class names (the original names for these classes).
 fn game_init_class(vtable: ActorVtable) -> (String, Option<ClassGameInit>) {
     match vtable {
-        // Only factory kind 1 (ACTOR_ACTOR, 0x70 bytes) has the base vtable;
-        // its GameInit is C_actor::GameInit itself.
+        // Factory kind 1 (ACTOR_ACTOR, 0x70 bytes) and permissive original-data
+        // fallback kinds (9, 10, 21..=24, 29..=32) use the base vtable; their
+        // GameInit is C_actor::GameInit itself and GameDone/teardown releases
+        // them cleanly via base_game_done / delete_base.
         ActorVtable::Base => ("C_actor".into(), Some(ClassGameInit::Actor)),
         ActorVtable::Detector => ("C_detector".into(), Some(ClassGameInit::Detector)),
         ActorVtable::Railway => ("C_railway".into(), Some(ClassGameInit::Railway)),
@@ -3103,5 +3105,173 @@ mod tests {
             game_init_class(ActorVtable::Opaque(0xdead)),
             ("vtable 0xdead".to_string(), None)
         );
+    }
+
+    #[test]
+    fn permissive_original_actors_run_base_game_init_and_done_with_zero_leaks() {
+        use crate::actor_frames::ModelActorFrames;
+        use crate::actor_world::{
+            ActorAllocationBackend, ActorCollectionBackend, ActorDeallocationBackend,
+            ActorFrameBackend, ActorStorageId, ActorWorld, BaseActorSeed, FrameActorData,
+            SourceBacking, PERMISSIVE_ORIGINAL_ACTOR_KINDS,
+        };
+        use crate::model_loading::ModelArena;
+        use crate::script_scheduler::FrameReferenceId;
+
+        struct Backend {
+            next: u32,
+            freed: usize,
+        }
+        impl ActorAllocationBackend for Backend {
+            fn allocate_actor(
+                &mut self,
+                bytes: u32,
+            ) -> Result<Option<(u32, BaseActorSeed)>, String> {
+                assert_eq!(bytes, 0x70);
+                self.next += 1;
+                Ok(Some((
+                    self.next,
+                    BaseActorSeed {
+                        word_0e: 0,
+                        actor_id: 0,
+                        state_1c: 0,
+                        bytes_21_5f: [0; 63],
+                        bytes_64_65: [0; 2],
+                        byte_67: 0,
+                        release_frame: 0,
+                        bytes_6d_6f: [0; 3],
+                    },
+                )))
+            }
+        }
+        impl ActorCollectionBackend for Backend {
+            fn allocate_collection(
+                &mut self,
+                _: &ActorWorld,
+                _: ActorSource,
+                _: u32,
+            ) -> Result<ActorStorageId, String> {
+                panic!("source preallocated")
+            }
+            fn free_collection(
+                &mut self,
+                _: &ActorWorld,
+                _: ActorSource,
+                _: Option<ActorStorageId>,
+            ) -> Result<(), String> {
+                panic!("source preallocated")
+            }
+        }
+        impl ActorDeallocationBackend for Backend {
+            fn free_actor(&mut self, _: &ActorWorld, _: u32) -> Result<(), String> {
+                self.freed += 1;
+                Ok(())
+            }
+        }
+        struct DeleteBackend<'a, 'b> {
+            frames: ModelActorFrames<'a>,
+            backend: &'b mut Backend,
+        }
+        impl ActorDeallocationBackend for DeleteBackend<'_, '_> {
+            fn free_actor(&mut self, world: &ActorWorld, id: u32) -> Result<(), String> {
+                self.backend.free_actor(world, id)
+            }
+        }
+        impl ActorFrameBackend for DeleteBackend<'_, '_> {
+            fn actor_data(
+                &mut self,
+                w: &mut ActorWorld,
+                f: FrameReferenceId,
+            ) -> Result<FrameActorData, String> {
+                ActorFrameBackend::actor_data(&mut self.frames, w, f)
+            }
+            fn clear_actor_data(
+                &mut self,
+                w: &mut ActorWorld,
+                f: FrameReferenceId,
+            ) -> Result<(), String> {
+                ActorFrameBackend::clear_actor_data(&mut self.frames, w, f)
+            }
+            fn find_child(
+                &mut self,
+                w: &mut ActorWorld,
+                f: FrameReferenceId,
+                n: &[u8],
+                flags: u32,
+            ) -> Result<Option<FrameReferenceId>, String> {
+                ActorFrameBackend::find_child(&mut self.frames, w, f, n, flags)
+            }
+            fn set_child_enabled(
+                &mut self,
+                w: &mut ActorWorld,
+                f: FrameReferenceId,
+                e: u32,
+            ) -> Result<(), String> {
+                ActorFrameBackend::set_child_enabled(&mut self.frames, w, f, e)
+            }
+            fn release_frame(
+                &mut self,
+                w: &mut ActorWorld,
+                f: FrameReferenceId,
+            ) -> Result<(), String> {
+                ActorFrameBackend::release_frame(&mut self.frames, w, f)
+            }
+        }
+
+        let backing = SourceBacking {
+            storage: Some(ActorStorageId(1)),
+            capacity: 16,
+        };
+        let mut world = ActorWorld::new(0, 0, backing, backing, backing).unwrap();
+        world.set_permissive_original_data(true);
+        let mut arena = ModelArena::default();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let primary_sector = arena.scene_primary_sector(scene).unwrap().frame();
+        let baseline_frames = arena.live_frame_count();
+        let mut backend = Backend { next: 0, freed: 0 };
+        let mut actors = Vec::new();
+        for &kind in &PERMISSIVE_ORIGINAL_ACTOR_KINDS {
+            let actor = world.create_actor(kind, &mut backend).unwrap().unwrap();
+            let model = arena.create_model().unwrap();
+            arena
+                .link_frame(model.root(), Some(primary_sector), 0)
+                .unwrap();
+            let frame_ref = arena.lookup_reference(model.root());
+            {
+                let mut frames = ModelActorFrames::borrow(&mut arena, true);
+                assert!(world.init(actor, Some(frame_ref), &mut frames).unwrap());
+            }
+            let state = world.state(actor).unwrap();
+            assert_eq!(
+                game_init_class(state.vtable),
+                ("C_actor".to_string(), Some(ClassGameInit::Actor))
+            );
+            assert_eq!(state.actor_type(), kind);
+            world.base_game_init_admission(&arena, actor).unwrap();
+            world.base_game_init(&mut arena, scene, actor).unwrap();
+            assert!(world.state(actor).unwrap().alive());
+            assert!(!world.state(actor).unwrap().is_unknown65());
+            actors.push((actor, model));
+        }
+
+        for (actor, model) in actors.into_iter().rev() {
+            world.base_game_done(&mut arena, actor).unwrap();
+            let frames = ModelActorFrames::borrow(&mut arena, true);
+            world
+                .delete_base(
+                    actor,
+                    1,
+                    &mut DeleteBackend {
+                        frames,
+                        backend: &mut backend,
+                    },
+                )
+                .unwrap();
+            arena.destroy_model(model).unwrap();
+        }
+        assert_eq!(world.actor_count, 0);
+        assert_eq!(backend.freed, PERMISSIVE_ORIGINAL_ACTOR_KINDS.len());
+        assert_eq!(arena.live_actor_data_record_count(), 0);
+        assert_eq!(arena.live_frame_count(), baseline_frames);
     }
 }

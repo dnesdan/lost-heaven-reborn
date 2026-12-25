@@ -511,6 +511,18 @@ pub struct LiveDuplicateQueues {
 }
 
 impl ModelArena {
+    /// Enable or disable permissive intake of original 2002 PC Mafia data
+    /// quirks (non-finite floats, degenerate transforms/skins, plain morph
+    /// visuals in world scenes, and non-fatal visual subtype / lightmap
+    /// fallbacks). Defaults to `false` so strict unit tests remain unchanged.
+    pub fn set_permissive_original_data(&mut self, enabled: bool) {
+        self.graph.set_permissive_original_data(enabled);
+    }
+
+    pub fn permissive_original_data(&self) -> bool {
+        self.graph.permissive_original_data()
+    }
+
     /// The driver's animation sets (`I3D_driver::CreateAnimationSet`).
     pub fn animation_sets(&self) -> &crate::animation_set_store::AnimationSetArena {
         &self.animation_sets
@@ -2866,11 +2878,14 @@ impl ModelArena {
                 error: ModelError::Asset(error.to_string()),
                 partial: empty(),
             })?;
-        let parsed = lhr_assets::parse_four_ds_scene_morphs(&bytes).map_err(|error| {
-            SharedModelLoadFailure {
-                error: ModelError::Asset(error.to_string()),
-                partial: empty(),
-            }
+        let parsed = if self.permissive_original_data() {
+            lhr_assets::parse_four_ds_scene_billboards_permissive(&bytes)
+        } else {
+            lhr_assets::parse_four_ds_scene_morphs(&bytes)
+        }
+        .map_err(|error| SharedModelLoadFailure {
+            error: ModelError::Asset(error.to_string()),
+            partial: empty(),
         })?;
         let content = self.load_parsed_billboards_into_model(
             model,
@@ -2989,14 +3004,21 @@ impl ModelArena {
                         partial: empty(),
                     })?;
             let source = if companion {
-                lhr_assets::parse_four_ds_hierarchy(&bytes)
+                if self.permissive_original_data() {
+                    lhr_assets::parse_four_ds_hierarchy_permissive(&bytes)
+                } else {
+                    lhr_assets::parse_four_ds_hierarchy(&bytes)
+                }
             } else {
-                lhr_assets::parse_four_ds_scene_morphs(&bytes).map(|source| {
-                    lhr_assets::HierarchyModel {
-                        model: source.model,
-                        billboards: source.billboards,
-                        load_animation_count: 0,
-                    }
+                let parsed = if self.permissive_original_data() {
+                    lhr_assets::parse_four_ds_scene_billboards_permissive(&bytes)
+                } else {
+                    lhr_assets::parse_four_ds_scene_morphs(&bytes)
+                };
+                parsed.map(|source| lhr_assets::HierarchyModel {
+                    model: source.model,
+                    billboards: source.billboards,
+                    load_animation_count: 0,
                 })
             }
             .map_err(|error| SharedModelLoadFailure {

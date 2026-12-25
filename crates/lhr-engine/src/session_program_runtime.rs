@@ -4,11 +4,14 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::actor_world::ActorWorld;
+use crate::actor_world::{ActorPhase, ActorProgramKind, ActorWorld};
 use crate::game_housekeeping::GameInlineState;
 use crate::mission_content_loading::{DetectorTickError, EntityTickError, GlobalProgramError};
-use crate::original_program::{RuntimeBackend, RuntimeEffect, RuntimeStage, RuntimeView};
+use crate::original_program::{
+    RuntimeBackend, RuntimeEffect, RuntimeError, RuntimeStage, RuntimeView,
+};
 use crate::program_parameters::ScalarParameter;
+use crate::script_scheduler::ActorReferenceId;
 
 /// CProgram performs and owns the Rust allocations after each successful
 /// storage notification. Gameplay requests must reach an actual game owner;
@@ -572,9 +575,48 @@ impl MissionLoadSession {
             return Err(SessionActorProgramError::OwnedByActorsGameInit);
         }
         self.with_owned_actor_programs(diagnostic, locales, |world, context| {
-            context
-                .init_detector_programs(world)
-                .map_err(SessionActorProgramError::Detector)
+            if !world.permissive_original_data() {
+                return context
+                    .init_detector_programs(world)
+                    .map_err(SessionActorProgramError::Detector);
+            }
+            let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+            let mut initialized = 0usize;
+            for actor in actors {
+                if world.phase(actor) != Ok(ActorPhase::Ready) {
+                    continue;
+                }
+                if world.detector(actor).is_err() {
+                    continue;
+                }
+                let fresh = world
+                    .with_program_dispatch_lease(actor, ActorProgramKind::Detector, |_, program| {
+                        match program.runtime() {
+                            Some(runtime)
+                                if matches!(
+                                    runtime.stage,
+                                    RuntimeStage::Ready | RuntimeStage::CompileInterrupted
+                                ) =>
+                            {
+                                Ok(false)
+                            }
+                            Some(_) => Err(RuntimeError::Domain("runtime not ready")),
+                            None => match program.init_fresh_runtime(context.effects_mut()) {
+                                Ok(_) => Ok(true),
+                                Err(RuntimeError::Compile(_)) => Ok(false),
+                                Err(error) => Err(error),
+                            },
+                        }
+                    })
+                    .map_err(|_| {
+                        SessionActorProgramError::Detector(DetectorTickError::Actor(actor))
+                    })?
+                    .map_err(|error| {
+                        SessionActorProgramError::Detector(DetectorTickError::Runtime(error))
+                    })?;
+                initialized += usize::from(fresh);
+            }
+            Ok(initialized)
         })
     }
 
@@ -608,9 +650,42 @@ impl MissionLoadSession {
         locales: ProgramWorldLocales,
     ) -> Result<usize, SessionActorProgramError> {
         self.with_owned_actor_programs(diagnostic, locales, |world, context| {
-            context
-                .tick_detector_programs(world, delta, budget)
-                .map_err(SessionActorProgramError::Detector)
+            if !world.permissive_original_data() {
+                return context
+                    .tick_detector_programs(world, delta, budget)
+                    .map_err(SessionActorProgramError::Detector);
+            }
+            let actors: Vec<ActorReferenceId> = world.owned_actor_references().collect();
+            let mut stepped = 0usize;
+            for actor in actors {
+                if world.phase(actor) != Ok(ActorPhase::Ready) {
+                    continue;
+                }
+                let Ok(detector) = world.detector(actor) else {
+                    continue;
+                };
+                if detector
+                    .program()
+                    .and_then(|program| program.runtime())
+                    .is_some_and(|runtime| runtime.stage == RuntimeStage::CompileInterrupted)
+                {
+                    continue;
+                }
+                world
+                    .with_program_dispatch_lease(
+                        actor,
+                        ActorProgramKind::Detector,
+                        |world, program| context.call_process(program, world, delta, budget),
+                    )
+                    .map_err(|_| {
+                        SessionActorProgramError::Detector(DetectorTickError::Actor(actor))
+                    })?
+                    .map_err(|error| {
+                        SessionActorProgramError::Detector(DetectorTickError::Runtime(error))
+                    })?;
+                stepped += 1;
+            }
+            Ok(stepped)
         })
     }
 
@@ -725,6 +800,32 @@ impl MissionLoadSession {
             .actors
             .world
             .detector_game_init(&mut self.arena, scene, actor, &mut effects)
+    }
+
+    /// Teardown counterpart for [`Self::detector_game_init_in_session`]:
+    /// restores saved base frame placement, runs `C_program::Done` only when
+    /// the detector program runtime is `Ready` or `ProcessInterrupted`
+    /// (skipping `done_fresh_runtime` for `CompileInterrupted`), and always
+    /// calls `discard_runtime_host()` so terminal disposal sees zero leaks.
+    pub fn detector_game_done_in_session(
+        &mut self,
+        actor: crate::script_scheduler::ActorReferenceId,
+    ) -> Result<(), String> {
+        let lights = session_light_snapshot(self, |detail| detail)?;
+        let mut effects = SessionProgramEffects {
+            game: &mut self.game_inline,
+            lights,
+            police: &mut self.police_init,
+            indicators: self.indicators.as_mut(),
+            mission_number: self.mission_counters.get_mission_number(),
+        };
+        self.loader
+            .as_mut()
+            .ok_or("mission actors unavailable")?
+            .content
+            .actors
+            .world
+            .detector_game_done(&mut self.arena, actor, &mut effects)
     }
 
     fn with_owned_actor_programs<D: MissionProgramDiagnostic, R>(

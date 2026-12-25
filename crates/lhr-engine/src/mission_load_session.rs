@@ -842,6 +842,10 @@ pub struct MissionLoadSession {
     open_restored: Option<f32>,
     /// Native OPENBIN_CORRUPTED detail from the ordered Open, if any.
     open_bin_corruption: Option<crate::mission_scene_loading::MissionSceneLoadError>,
+    /// Permissive original 2002 PC Mafia data intake flag propagated to
+    /// `self.arena`, `self.collision`, and `self.loader`'s `ActorWorld`.
+    /// Defaults to `false` so strict tests remain unchanged.
+    permissive_original_data: bool,
     precision: Pc24PrecisionState,
     phase: MissionLoadPhase,
     entered: bool,
@@ -1279,6 +1283,7 @@ impl MissionLoadSession {
             open_muted: false,
             open_restored: None,
             open_bin_corruption: None,
+            permissive_original_data: false,
             precision,
             phase: MissionLoadPhase::NotStarted,
             entered: false,
@@ -1291,6 +1296,26 @@ impl MissionLoadSession {
             discard: MissionDiscardProgress::default(),
             discard_failure: None,
         })
+    }
+
+    /// Enable or disable permissive original 2002 PC Mafia data intake across
+    /// the session's `ModelArena`, `GameCollision`, and `ActorWorld` owners.
+    /// Defaults to `false` so strict unit tests remain unchanged.
+    pub fn set_permissive_original_data(&mut self, enabled: bool) {
+        self.permissive_original_data = enabled;
+        self.arena.set_permissive_original_data(enabled);
+        self.collision.set_permissive_original_data(enabled);
+        if let Some(loader) = self.loader.as_mut() {
+            loader
+                .content
+                .actors
+                .world
+                .set_permissive_original_data(enabled);
+        }
+    }
+
+    pub fn permissive_original_data(&self) -> bool {
+        self.permissive_original_data
     }
 
     /// Opt-in RGBA8 color-key cutout texture upload (`MTLF_COLORKEY` alpha
@@ -3142,22 +3167,29 @@ impl MissionLoadSession {
         })?;
         let scene_reference = &self.scene;
         let arena = &self.arena;
+        let permissive = self.permissive_original_data;
         self.effects
-            .load_static_particles(file.as_deref(), |frame_name| {
-                let scene = Self::resolve_scene_reference(arena, scene_reference)
-                    .map_err(|error| {
-                        format!("C_effects::LoadStaticParticles (GAME 0x44ad30) scene: {error:?}")
-                    })?
-                    .ok_or("FindFrame: act_mission has no scene")?;
-                arena
-                    .scene_find_frame(
-                        scene,
-                        Some(frame_name),
-                        0xffff,
-                        crate::frame_lookup::MAX_LOOKUP_VISITS,
-                    )
-                    .map_err(|error| format!("I3D_scene::FindFrame: {error:?}"))
-            })
+            .load_static_particles_with_permissive(
+                file.as_deref(),
+                |frame_name| {
+                    let scene = Self::resolve_scene_reference(arena, scene_reference)
+                        .map_err(|error| {
+                            format!(
+                                "C_effects::LoadStaticParticles (GAME 0x44ad30) scene: {error:?}"
+                            )
+                        })?
+                        .ok_or("FindFrame: act_mission has no scene")?;
+                    arena
+                        .scene_find_frame(
+                            scene,
+                            Some(frame_name),
+                            0xffff,
+                            crate::frame_lookup::MAX_LOOKUP_VISITS,
+                        )
+                        .map_err(|error| format!("I3D_scene::FindFrame: {error:?}"))
+                },
+                permissive,
+            )
             .map(|_| ())
     }
 
@@ -3685,6 +3717,11 @@ impl MissionLoadSession {
                         .as_bytes()
                         .to_vec()
                 });
+                loader
+                    .content
+                    .actors
+                    .world
+                    .set_permissive_original_data(self.permissive_original_data);
                 loader
                     .content
                     .actors

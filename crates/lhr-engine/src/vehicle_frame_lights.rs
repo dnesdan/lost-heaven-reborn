@@ -175,8 +175,20 @@ impl<B: VehicleComponentTailBackend> VehicleLightResourceBackend for VehicleFram
             ))?;
         let name = std::str::from_utf8(name)
             .map_err(|_| VehicleFrameError::UnavailableFrameMethod("texture filename encoding"))?;
-        let key = self.arena.load_cpu_texture(installation, name)?;
-        Ok((0, self.texture_address(key)?))
+        match self.arena.load_cpu_texture(installation, name) {
+            Ok(key) => Ok((0, self.texture_address(key)?)),
+            Err(ModelError::LoadedVisual(
+                crate::loaded_visual_resources::LoadedVisualError::Asset(ref msg),
+            )) if self.arena.graph.permissive_original_data()
+                && msg.contains("original asset unavailable") =>
+            {
+                // Native `texture_cache.Open` returns a non-zero status and NULL
+                // texture handle when a `LIGHT*` bracket tag (such as
+                // `[DEFORM LIGHT]`) does not name an existing `maps/` asset.
+                Ok((1, 0))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 impl<B: VehicleComponentTailBackend> VehicleLightInitBackend for VehicleFrameBackend<'_, B> {
@@ -229,5 +241,48 @@ mod projector_dispatch_tests {
         assert_eq!(backend.arena.projector(key).unwrap().reverse, 0.5);
         assert_eq!(backend.vehicle_light_virtual(address, 0, &[]).unwrap(), 0);
         assert!(backend.arena.projector(key).is_err());
+    }
+
+    #[test]
+    fn vehicle_light_texture_cache_missing_asset_respects_permissive_original_data() {
+        let path = std::env::temp_dir().join(format!(
+            "lhr-veh-light-tex-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let installation = lhr_assets::Installation::open(&path).unwrap();
+        let mut arena = ModelArena::default();
+        let mut memory = VehicleFrameMemory::default();
+
+        // Strict mode surfaces missing projector texture as an asset error.
+        {
+            let mut backend =
+                VehicleFrameBackend::with_installation(&mut arena, &mut memory, &installation);
+            let err = backend
+                .vehicle_light_texture_cache(b"DEFORM LIGHT")
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                VehicleFrameError::Arena(ModelError::LoadedVisual(
+                    crate::loaded_visual_resources::LoadedVisualError::Asset(ref msg)
+                )) if msg.contains("original asset unavailable")
+            ));
+        }
+
+        // Permissive mode returns non-zero status + NULL handle (native texture_cache.Open).
+        arena.set_permissive_original_data(true);
+        {
+            let mut backend =
+                VehicleFrameBackend::with_installation(&mut arena, &mut memory, &installation);
+            assert_eq!(
+                backend
+                    .vehicle_light_texture_cache(b"DEFORM LIGHT")
+                    .unwrap(),
+                (1, 0)
+            );
+        }
+        assert_eq!(arena.live_frame_count(), 0);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

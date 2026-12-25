@@ -2,7 +2,9 @@
 use super::*;
 #[path = "car_game_init_levels_convert.rs"]
 mod convert;
-pub use convert::car_convert_packed_vehicle_parameters;
+pub use convert::{
+    car_convert_packed_vehicle_parameters, car_convert_packed_vehicle_parameters_with_permissive,
+};
 
 /// Calls the existing original parameter worker with a live canonical view.
 /// The flags2 sound dependency receives that same view rather than a snapshot.
@@ -200,7 +202,7 @@ impl<B: CarGameInitSupportBackend> GameInit<'_, B> {
                     }
                     let converted = self.stack.wrapping_add(0x118c);
                     self.call(0x41e40b, &[packed, converted, 0])?;
-                    self.convert_packed_parameters(packed, converted, false)?;
+                    self.convert_packed_parameters(packed, converted, false, false)?;
                     let capacity = self.read(self.car + 0x21bc)?;
                     self.copy(converted, self.stack.wrapping_add(0x50), 0x449)?;
                     self.copy(

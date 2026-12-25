@@ -6,7 +6,8 @@ use crate::{
     native_transform::SMatrix,
     singlemesh_bounds::SinglemeshBoundingBox,
     singlemesh_deformation::{
-        deform_singlemesh_lod, DeformationUnavailable, SkinGroup, SkinVertex,
+        deform_singlemesh_lod, deform_singlemesh_lod_permissive, DeformationUnavailable, SkinGroup,
+        SkinVertex,
     },
     singlemorph_state::{SinglemorphError, SinglemorphState},
 };
@@ -233,12 +234,22 @@ impl SinglemeshPose {
                     normal: vertex.normal,
                 })
                 .collect();
-            output.vertices[index] = Some(deform_singlemesh_lod(
-                &vertices,
-                &groups,
-                definition.root_vertex_count as usize,
-                &matrices,
-            )?);
+            let deformed = if graph.permissive_original_data() {
+                deform_singlemesh_lod_permissive(
+                    &vertices,
+                    &groups,
+                    definition.root_vertex_count as usize,
+                    &matrices,
+                )?
+            } else {
+                deform_singlemesh_lod(
+                    &vertices,
+                    &groups,
+                    definition.root_vertex_count as usize,
+                    &matrices,
+                )?
+            };
+            output.vertices[index] = Some(deformed);
         }
         Ok(output)
     }
@@ -371,12 +382,22 @@ impl SinglemeshPose {
                 normal: vertex.normal,
             })
             .collect();
-        *slot = Some(deform_singlemesh_lod(
-            &vertices,
-            &groups,
-            definition.root_vertex_count as usize,
-            &matrices,
-        )?);
+        let deformed = if graph.permissive_original_data() {
+            deform_singlemesh_lod_permissive(
+                &vertices,
+                &groups,
+                definition.root_vertex_count as usize,
+                &matrices,
+            )?
+        } else {
+            deform_singlemesh_lod(
+                &vertices,
+                &groups,
+                definition.root_vertex_count as usize,
+                &matrices,
+            )?
+        };
+        *slot = Some(deformed);
         Ok(())
     }
 
@@ -434,5 +455,149 @@ impl SinglemeshPose {
                 )
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame_transform::{FrameKind, I3dFrameState};
+    use crate::joint_state::{I3dJointState, SinglemeshInvalidationState};
+
+    fn tiny_joint_model() -> Model {
+        let mesh = lhr_assets::Frame {
+            kind: 1,
+            visual: Some(2),
+            render_flags: 0,
+            logic_flags: 0,
+            culling: 0,
+            name: "skin_mesh".into(),
+            name_bytes: b"skin_mesh".to_vec(),
+            properties: Vec::new(),
+            parent: None,
+            position: [0.0; 3],
+            scale: [1.0; 3],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            instance: None,
+            lods: vec![lhr_assets::Lod {
+                distance: 0.0,
+                vertices: vec![lhr_assets::Vertex {
+                    position: [1.0, 2.0, 3.0],
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                }],
+                uv_only: None,
+                groups: Vec::new(),
+            }],
+            skin: Some(lhr_assets::SkinRecord {
+                lods: vec![lhr_assets::SkinLodRecord {
+                    definition: Some(lhr_assets::SkinLodDefinition {
+                        root_vertex_count: 0,
+                        bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                        bones: vec![lhr_assets::SkinBoneRecord {
+                            matrix: [
+                                1.0e-20, 0.0, 0.0, 0.0, 0.0, 1.0e-20, 0.0, 0.0, 0.0, 0.0, 1.0e-20,
+                                0.0, 0.0, 0.0, 0.0, 1.0,
+                            ],
+                            rigid_vertex_count: 1,
+                            weighted_vertex_count: 0,
+                            blend_joint_index: 0,
+                            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                            weights: Vec::new(),
+                        }],
+                    }),
+                }],
+            }),
+            morph: None,
+            light: None,
+            sector: None,
+            occluder: None,
+            dummy_bounds: None,
+            target: None,
+            joint: None,
+            lensflare: None,
+            mirror: None,
+        };
+        let joint = lhr_assets::Frame {
+            kind: 10,
+            visual: None,
+            render_flags: 0,
+            logic_flags: 0,
+            culling: 0,
+            name: "joint0".into(),
+            name_bytes: b"joint0".to_vec(),
+            properties: Vec::new(),
+            parent: Some(0),
+            position: [0.0; 3],
+            scale: [1.0; 3],
+            rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+            instance: None,
+            lods: Vec::new(),
+            skin: None,
+            morph: None,
+            light: None,
+            sector: None,
+            occluder: None,
+            dummy_bounds: None,
+            target: None,
+            joint: Some(lhr_assets::JointRecord {
+                index: 0,
+                bone_matrix: SMatrix::identity().elements,
+            }),
+            lensflare: None,
+            mirror: None,
+        };
+        Model {
+            materials: Vec::new(),
+            frames: vec![mesh, joint],
+        }
+    }
+
+    fn graph_with_singlemesh(permissive: bool) -> (I3dFrameGraph, [FrameKey; 2]) {
+        let mut graph = I3dFrameGraph::default();
+        graph.set_permissive_original_data(permissive);
+        let mut mesh_state = I3dFrameState::mesh();
+        mesh_state.kind = FrameKind::Singlemesh;
+        let mesh_key = graph
+            .insert_singlemesh_binding(
+                mesh_state,
+                SinglemeshInvalidationState { joints_changed: 0 },
+                true,
+            )
+            .unwrap();
+        let joint_key = graph
+            .insert_joint_state(I3dFrameState::joint(), I3dJointState::default())
+            .unwrap();
+        graph
+            .apply_joint_load_image_fields(joint_key, SMatrix::identity(), 0)
+            .unwrap();
+        graph.link_to(joint_key, Some(mesh_key)).unwrap();
+        (graph, [mesh_key, joint_key])
+    }
+
+    #[test]
+    fn singlemesh_pose_build_dispatches_permissive_deformation_when_enabled() {
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let model = tiny_joint_model();
+
+            let (mut strict_graph, strict_keys) = graph_with_singlemesh(false);
+            let mut strict_morphs = vec![None, None];
+            let err =
+                SinglemeshPose::build(&model, &strict_keys, &mut strict_graph, &mut strict_morphs)
+                    .unwrap_err();
+            assert_eq!(
+                err,
+                SkinPoseError::Deformation(DeformationUnavailable::NumericDomain)
+            );
+
+            let (mut perm_graph, perm_keys) = graph_with_singlemesh(true);
+            let mut perm_morphs = vec![None, None];
+            let pose = SinglemeshPose::build(&model, &perm_keys, &mut perm_graph, &mut perm_morphs)
+                .unwrap();
+            let vertices = pose.vertices(0).unwrap();
+            assert_eq!(vertices.len(), 1);
+            assert!(vertices[0].position.iter().all(|v| v.is_finite()));
+            assert!(vertices[0].normal.iter().all(|v| v.is_finite()));
+        });
     }
 }

@@ -451,3 +451,44 @@ fn saved_lightmap_dynamic_lights_include_both_signed_threshold_equalities() {
         w.close();
     });
 }
+
+#[test]
+fn saved_lightmap_dynamic_light_respects_permissive_original_data() {
+    crate::native_precision::Pc24PrecisionState::default().run(|| {
+        let mut w = World::new();
+        let primary = w.arena.scene(w.scene).unwrap().sectors[0];
+        let frame = w.visual(primary, true);
+        let object = w.arena.frame_object_resources(frame).unwrap().unwrap();
+        w.arena
+            .loaded_visual_resources_mut()
+            .unwrap()
+            .load_saved_lightmaps(
+                object,
+                &payload(),
+                crate::loaded_visual_resources::SavedLightmapLoadContext::TrueColorRgba8,
+            )
+            .unwrap();
+        let light = w.ambient(primary, [1.; 3], 0x10);
+        w.arena.graph.set_light_diffuse_power(light, 1.0).unwrap();
+        let view = crate::scene_render::active_lod_view(&mut w.arena, w.scene, 1.).unwrap();
+
+        // Strict mode refuses saved lightmap with dynamic-LM light enabled.
+        assert!(!w.arena.permissive_original_data());
+        let strict_err = snapshot_selected_frames_with_view(&mut w.arena, &[frame], view)
+            .err()
+            .unwrap();
+        assert!(
+            strict_err.contains("Saved lightmap dynamic light/emissive evaluation is unavailable")
+        );
+
+        // Permissive mode renders the saved lightmap cleanly without refusing.
+        w.arena.set_permissive_original_data(true);
+        let snapshot = snapshot_selected_frames_with_view(&mut w.arena, &[frame], view).unwrap();
+        assert_eq!(snapshot.lighting.len(), 1);
+        assert!(matches!(
+            snapshot.lighting[0].as_ref().unwrap().mode,
+            lhr_render::LightingMode::LightMap { .. }
+        ));
+        w.close();
+    });
+}

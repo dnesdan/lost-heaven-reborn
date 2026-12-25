@@ -631,23 +631,40 @@ impl ModelArena {
         key: crate::frame_transform::FrameKey,
         bbox: [[f32; 3]; 2],
     ) -> Result<(), ModelError> {
+        let permissive = self.graph.permissive_original_data();
         let fi = self.frame_index(key)?;
         if bbox[0][0] <= bbox[1][0] {
-            self.frames[fi].hr_bounds.bbox = bbox;
-            let delta = [
-                math::sub(bbox[1][0], bbox[0][0])?,
-                math::sub(bbox[1][1], bbox[0][1])?,
-                math::sub(bbox[1][2], bbox[0][2])?,
-            ];
-            let half = [
-                math::mul(delta[0], 0.5)?,
-                math::mul(delta[1], 0.5)?,
-                math::mul(delta[2], 0.5)?,
-            ];
-            for axis in 0..3 {
-                self.frames[fi].hr_bounds.center[axis] = math::add(bbox[0][axis], half[axis])?;
-            }
-            self.frames[fi].hr_bounds.radius = math::sqrt(math::squared(half)?)?;
+            let bbox = if permissive {
+                bbox.map(|corner| {
+                    corner.map(|v| {
+                        if v.is_finite() && !v.is_subnormal() {
+                            v
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+            } else {
+                bbox
+            };
+            math::with_permissive(permissive, || -> Result<(), SectorError> {
+                self.frames[fi].hr_bounds.bbox = bbox;
+                let delta = [
+                    math::sub(bbox[1][0], bbox[0][0])?,
+                    math::sub(bbox[1][1], bbox[0][1])?,
+                    math::sub(bbox[1][2], bbox[0][2])?,
+                ];
+                let half = [
+                    math::mul(delta[0], 0.5)?,
+                    math::mul(delta[1], 0.5)?,
+                    math::mul(delta[2], 0.5)?,
+                ];
+                for axis in 0..3 {
+                    self.frames[fi].hr_bounds.center[axis] = math::add(bbox[0][axis], half[axis])?;
+                }
+                self.frames[fi].hr_bounds.radius = math::sqrt(math::squared(half)?)?;
+                Ok(())
+            })?;
         } else {
             self.frames[fi].hr_bounds.bbox = crate::mesh_bounds::MeshBoundVolume::CONSTRUCTOR.bbox;
             self.frames[fi].hr_bounds.radius = 0.;
@@ -881,13 +898,14 @@ impl ModelArena {
         if self.sectors[i].geometry.update_interrupted {
             return Err(SectorError::Interrupted.into());
         }
-        let result = (|| {
+        let permissive = graph.permissive_original_data();
+        let result = math::with_permissive(permissive, || {
             self.sector_update_planes_with_graph(graph, key)?;
             for portal in self.sectors[i].geometry.portals.clone() {
                 self.portal_update_with_graph(graph, portal)?;
             }
             Ok(())
-        })();
+        });
         if result.is_err() {
             self.sectors[i].geometry.update_interrupted = true;
         }
@@ -1291,11 +1309,23 @@ impl ModelArena {
         position: [f32; 3],
     ) -> Result<bool, ModelError> {
         self.sector(key)?;
+        let permissive = self.graph.permissive_original_data();
         // The original updates bounds before testing either the box or point.
         let bounds = self.hr_bound_volume_w(key.frame())?;
-        if position.iter().any(|v| !v.is_finite() || v.is_subnormal()) {
-            return Err(SectorError::NumericUnavailable.into());
-        }
+        let position = if permissive {
+            position.map(|v| {
+                if v.is_finite() && !v.is_subnormal() {
+                    v
+                } else {
+                    0.0
+                }
+            })
+        } else {
+            if position.iter().any(|v| !v.is_finite() || v.is_subnormal()) {
+                return Err(SectorError::NumericUnavailable.into());
+            }
+            position
+        };
         let [min, max] = bounds.bbox;
         if min[0].partial_cmp(&max[0]).is_none_or(|v| v.is_gt()) {
             return Ok(false);
@@ -1303,22 +1333,25 @@ impl ModelArena {
         if (0..3).any(|i| min[i] > position[i] || max[i] < position[i]) {
             return Ok(false);
         }
-        for p in self.sector_planes(key)? {
-            let p = p.map(f32::from_bits);
-            // No intermediate native FST32. In this guarded PC24 exponent
-            // domain each operation has the same value as these f32 results.
-            let distance = math::add(
-                math::add(
-                    math::add(math::mul(p[2], position[2])?, math::mul(p[1], position[1])?)?,
-                    math::mul(p[0], position[0])?,
-                )?,
-                p[3],
-            )?;
-            if distance < f32::from_bits(0xb22bcc77) {
-                return Ok(false);
+        let planes = self.sector_planes(key)?;
+        math::with_permissive(permissive, || -> Result<bool, ModelError> {
+            for p in planes {
+                let p = p.map(f32::from_bits);
+                // No intermediate native FST32. In this guarded PC24 exponent
+                // domain each operation has the same value as these f32 results.
+                let distance = math::add(
+                    math::add(
+                        math::add(math::mul(p[2], position[2])?, math::mul(p[1], position[1])?)?,
+                        math::mul(p[0], position[0])?,
+                    )?,
+                    p[3],
+                )?;
+                if distance < f32::from_bits(0xb22bcc77) {
+                    return Ok(false);
+                }
             }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
     pub fn scene_get_sector(
         &mut self,
@@ -2539,6 +2572,37 @@ mod tests {
             assert_eq!(arena.occluder_storage().live_allocations(), 0);
             assert_eq!(arena.sector_storage().live_allocations(), 0);
             assert_eq!(arena.scene_occluder_ring(scene).unwrap().1, 0);
+        });
+    }
+    #[test]
+    fn permissive_sector_build_and_point_queries_flush_subnormals_and_nonfinite() {
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let mut record = image();
+            record.vertices[0][0] = f32::from_bits(1); // subnormal
+            record.portals[0].vertices[0][1] = f32::from_bits(1);
+
+            // Strict mode rejects subnormal during sector_make_ready.
+            let mut strict = ModelArena::default();
+            let sk = strict.create_sector_frame().unwrap();
+            assert_eq!(strict.load_sector_record(sk, &record).unwrap(), None);
+            assert_eq!(
+                strict.sector_make_ready(sk),
+                Err(ModelError::Sector(SectorError::NumericUnavailable))
+            );
+
+            // Permissive mode flushes subnormal/non-finite floats to 0.0 and succeeds.
+            let mut perm = ModelArena::default();
+            perm.graph.set_permissive_original_data(true);
+            let pk = perm.create_sector_frame().unwrap();
+            assert_eq!(perm.load_sector_record(pk, &record).unwrap(), None);
+            perm.sector_make_ready(pk).unwrap();
+            assert_eq!(perm.sector_planes(pk).unwrap().len(), 1);
+            // Also check sector_check_point with NaN/subnormal input.
+            let _ = perm
+                .sector_check_point(pk, [f32::NAN, f32::from_bits(1), 0.0])
+                .unwrap();
+            perm.release(pk.frame()).unwrap();
+            assert_eq!(perm.sector_storage().live_allocations(), 0);
         });
     }
 }

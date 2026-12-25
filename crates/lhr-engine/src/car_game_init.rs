@@ -23,7 +23,10 @@ pub use actor::actor_game_init;
 mod dependencies;
 #[path = "car_game_init_levels.rs"]
 mod levels;
-pub use levels::{car_apply_level_source_parameters, car_convert_packed_vehicle_parameters};
+pub use levels::{
+    car_apply_level_source_parameters, car_convert_packed_vehicle_parameters,
+    car_convert_packed_vehicle_parameters_with_permissive,
+};
 #[path = "car_game_init_support.rs"]
 mod support;
 pub use dependencies::{

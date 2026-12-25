@@ -392,6 +392,59 @@ impl<'a> Reader<'a> {
         Ok(String::from_utf8(b.to_vec()).unwrap())
     }
 }
+struct FourDsReader<'a> {
+    r: Reader<'a>,
+    sanitize_nonfinite: bool,
+}
+impl<'a> FourDsReader<'a> {
+    fn new(b: &'a [u8], sanitize_nonfinite: bool) -> Self {
+        Self {
+            r: Reader { b, p: 0 },
+            sanitize_nonfinite,
+        }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        self.r.take(n)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        self.r.u8()
+    }
+    fn u16(&mut self) -> Result<u16> {
+        self.r.u16()
+    }
+    fn u32(&mut self) -> Result<u32> {
+        self.r.u32()
+    }
+    fn f(&mut self) -> Result<f32> {
+        self.f_or(0.0)
+    }
+    fn f_or(&mut self, nonfinite_fallback: f32) -> Result<f32> {
+        let v = f32::from_bits(self.r.u32()?);
+        if !v.is_finite() {
+            if self.sanitize_nonfinite {
+                return Ok(nonfinite_fallback);
+            }
+            return err("nonfinite numeric field");
+        }
+        Ok(v)
+    }
+    fn vec<const N: usize>(&mut self) -> Result<[f32; N]> {
+        self.vec_or(0.0)
+    }
+    fn vec_or<const N: usize>(&mut self, nonfinite_fallback: f32) -> Result<[f32; N]> {
+        let mut v = [0.; N];
+        for x in &mut v {
+            *x = self.f_or(nonfinite_fallback)?;
+        }
+        Ok(v)
+    }
+    fn raw_vec<const N: usize>(&mut self) -> Result<[f32; N]> {
+        self.r.raw_vec()
+    }
+    fn string(&mut self) -> Result<String> {
+        self.r.string()
+    }
+}
 // Parse the complete source suffix with a shared decoded-storage budget.
 fn read_sector_suffix(
     r: &mut Reader<'_>,
@@ -449,8 +502,18 @@ fn read_sector_suffix(
         portals,
     })
 }
+#[derive(Clone, Copy, Default)]
+struct FourDsParseOptions {
+    scene: bool,
+    allow_animation: bool,
+    allow_skin: bool,
+    allow_morph: bool,
+    allow_billboard: bool,
+    allow_plain_morph: bool,
+    sanitize_nonfinite: bool,
+}
 pub fn parse_four_ds(b: &[u8]) -> Result<Model> {
-    parse_four_ds_impl(b, false, false, false, false, false, false).map(|(model, _, _)| model)
+    parse_four_ds_impl(b, FourDsParseOptions::default()).map(|(model, _, _)| model)
 }
 /// Broader scene intake: retains material effects as metadata and accepts sector,
 /// light, target, occluder and joint frames, and visual-2 singlemesh skin records. Joint
@@ -459,14 +522,93 @@ pub fn parse_four_ds(b: &[u8]) -> Result<Model> {
 /// Callers must implement or report material
 /// effects; this does not promise identical original rendering or simulation.
 pub fn parse_four_ds_scene(b: &[u8]) -> Result<Model> {
-    parse_four_ds_impl(b, true, false, true, true, false, false).map(|(model, _, _)| model)
+    parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            ..Default::default()
+        },
+    )
+    .map(|(model, _, _)| model)
+}
+/// Permissive scene intake for original PC Mafia (2002) world/scene `.4ds`
+/// files that contain non-finite float fields or plain morph visuals
+/// (`visual == 5`). Non-finite floats are sanitized (`1.0` for frame scales
+/// and material opacity, `0.0` elsewhere; degenerate quaternions fall back to
+/// identity) matching original `LS3DF.dll` behavior. Strict `parse_four_ds*`
+/// entry points remain unchanged.
+pub fn parse_scene_model_permissive(bytes: &[u8]) -> Result<Model> {
+    parse_four_ds_impl(
+        bytes,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            allow_plain_morph: true,
+            sanitize_nonfinite: true,
+            ..Default::default()
+        },
+    )
+    .map(|(model, _, _)| model)
+}
+/// Permissive billboard-retaining scene intake counterpart to
+/// `parse_four_ds_scene_billboards` / `parse_four_ds_scene_morphs` for original
+/// PC Mafia (2002) world/scene `.4ds` files with non-finite floats or plain
+/// morph visuals (`visual == 5`).
+pub fn parse_four_ds_scene_billboards_permissive(bytes: &[u8]) -> Result<BillboardModel> {
+    parse_four_ds_impl(
+        bytes,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            allow_plain_morph: true,
+            sanitize_nonfinite: true,
+            ..Default::default()
+        },
+    )
+    .map(|(model, _, billboards)| BillboardModel { model, billboards })
+}
+/// Permissive hierarchy intake counterpart to `parse_four_ds_hierarchy` for
+/// original PC Mafia (2002) `.4ds` files with non-finite floats.
+pub fn parse_four_ds_hierarchy_permissive(bytes: &[u8]) -> Result<HierarchyModel> {
+    parse_four_ds_impl(
+        bytes,
+        FourDsParseOptions {
+            scene: true,
+            allow_animation: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            allow_plain_morph: true,
+            sanitize_nonfinite: true,
+        },
+    )
+    .map(|(model, load_animation_count, billboards)| HierarchyModel {
+        model,
+        billboards,
+        load_animation_count,
+    })
 }
 /// Source-only scene intake for native visual type 4. Its caller must own the
 /// distinct billboard constructor, duplicate, bounds and camera-facing draw.
 /// The trailing LoadAnimCount remains gated just as in `parse_four_ds_scene`.
 pub fn parse_four_ds_scene_billboards(b: &[u8]) -> Result<BillboardModel> {
-    parse_four_ds_impl(b, true, false, true, true, true, false)
-        .map(|(model, _, billboards)| BillboardModel { model, billboards })
+    parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            ..Default::default()
+        },
+    )
+    .map(|(model, _, billboards)| BillboardModel { model, billboards })
 }
 /// Explicit scene intake for distinct MRPH (file visual 5) owners as well as
 /// billboards and inherited singlemorphs. MRPH has the ordinary mesh prefix and
@@ -474,27 +616,53 @@ pub fn parse_four_ds_scene_billboards(b: &[u8]) -> Result<BillboardModel> {
 /// definition/weight lifetime, derived duplication and selected-LOD rendering.
 /// Static and older scene intake keep their existing visual gates.
 pub fn parse_four_ds_scene_morphs(b: &[u8]) -> Result<BillboardModel> {
-    parse_four_ds_impl(b, true, false, true, true, true, true)
-        .map(|(model, _, billboards)| BillboardModel { model, billboards })
+    parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            allow_plain_morph: true,
+            ..Default::default()
+        },
+    )
+    .map(|(model, _, billboards)| BillboardModel { model, billboards })
 }
 /// Retains the complete admitted scene material/hierarchy domain and the
 /// trailing companion request. Callers must execute or report that request;
 /// this parser alone does not establish animation or rendering availability.
 pub fn parse_four_ds_hierarchy(b: &[u8]) -> Result<HierarchyModel> {
-    parse_four_ds_impl(b, true, true, true, true, true, true).map(
-        |(model, load_animation_count, billboards)| HierarchyModel {
-            model,
-            billboards,
-            load_animation_count,
+    parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_animation: true,
+            allow_skin: true,
+            allow_morph: true,
+            allow_billboard: true,
+            allow_plain_morph: true,
+            sanitize_nonfinite: false,
         },
     )
+    .map(|(model, load_animation_count, billboards)| HierarchyModel {
+        model,
+        billboards,
+        load_animation_count,
+    })
 }
 /// Bounded singlemesh metadata intake with the static material and animation
 /// gates. Accepts only mesh, dummy and joint frames and requires a visual-2
 /// frame. Raw skin records still require binding/deformation validation before
 /// use; this function does not establish a renderable character.
 pub fn parse_four_ds_skin(b: &[u8]) -> Result<Model> {
-    let (model, _, _) = parse_four_ds_impl(b, false, false, true, false, false, false)?;
+    let (model, _, _) = parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            allow_skin: true,
+            ..Default::default()
+        },
+    )?;
     if !model.frames.iter().any(|frame| frame.skin.is_some()) {
         return err("singlemesh metadata requires a visual-2 frame");
     }
@@ -506,7 +674,15 @@ pub fn parse_four_ds_skin(b: &[u8]) -> Result<Model> {
 /// This establishes neither morph initialization nor renderable deformation.
 /// Existing static, scene and visual-2-only intake keep their original gates.
 pub fn parse_four_ds_singlemorph(b: &[u8]) -> Result<Model> {
-    let (model, _, _) = parse_four_ds_impl(b, true, false, true, true, false, false)?;
+    let (model, _, _) = parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            ..Default::default()
+        },
+    )?;
     if !model.frames.iter().any(|frame| frame.morph.is_some()) {
         return err("singlemorph metadata requires a visual-3 frame");
     }
@@ -517,7 +693,15 @@ pub fn parse_four_ds_singlemorph(b: &[u8]) -> Result<Model> {
 /// billboards, lensflares and ordinary MRPH remain outside this bounded route;
 /// the caller must still validate every material effect and own runtime draws.
 pub fn parse_four_ds_animated_model(b: &[u8]) -> Result<Model> {
-    let (model, _, _) = parse_four_ds_impl(b, true, false, true, true, false, false)?;
+    let (model, _, _) = parse_four_ds_impl(
+        b,
+        FourDsParseOptions {
+            scene: true,
+            allow_skin: true,
+            allow_morph: true,
+            ..Default::default()
+        },
+    )?;
     if !model
         .materials
         .iter()
@@ -563,8 +747,13 @@ pub fn parse_four_ds_position_animation(
     model_bytes: &[u8],
     animation_bytes: &[u8],
 ) -> Result<PositionAnimatedModel> {
-    let (model, load_animation_count, _) =
-        parse_four_ds_impl(model_bytes, false, true, false, false, false, false)?;
+    let (model, load_animation_count, _) = parse_four_ds_impl(
+        model_bytes,
+        FourDsParseOptions {
+            allow_animation: true,
+            ..Default::default()
+        },
+    )?;
     if load_animation_count != 1 || model.frames.len() != 1 {
         return err("position animation requires original count1 and one root frame");
     }
@@ -602,17 +791,21 @@ pub fn parse_four_ds_position_animation(
 
 fn parse_four_ds_impl(
     b: &[u8],
-    scene: bool,
-    allow_animation: bool,
-    allow_skin: bool,
-    allow_morph: bool,
-    allow_billboard: bool,
-    allow_plain_morph: bool,
+    opts: FourDsParseOptions,
 ) -> Result<(Model, u8, Vec<BillboardSource>)> {
+    let FourDsParseOptions {
+        scene,
+        allow_animation,
+        allow_skin,
+        allow_morph,
+        allow_billboard,
+        allow_plain_morph,
+        sanitize_nonfinite,
+    } = opts;
     if b.len() > MAX_BYTES {
         return err("4DS exceeds 64 MiB quota");
     }
-    let mut r = Reader { b, p: 0 };
+    let mut r = FourDsReader::new(b, sanitize_nonfinite);
     if r.take(4)? != b"4DS\0" || r.u16()? != 29 {
         return err("expected 4DS version 29");
     };
@@ -621,10 +814,10 @@ fn parse_four_ds_impl(
     let mut materials = Vec::new();
     for _ in 0..count {
         let flags = r.u32()?;
-        let ambient = r.vec()?;
-        let diffuse = r.vec()?;
+        let mut ambient = r.vec()?;
+        let mut diffuse = r.vec()?;
         let emission: [f32; 3] = r.vec()?;
-        let opacity = r.f()?;
+        let mut opacity = r.f_or(1.0)?;
         if !scene
             && (flags & (0x80000 | 0x01000000 | 0x04000000 | 0x20000000 | 0x40000000 | 0x80000000)
                 != 0
@@ -633,15 +826,22 @@ fn parse_four_ds_impl(
         {
             return err("unsupported alpha, reflection, emissive or animated material");
         }
-        if ambient
-            .iter()
-            .chain(diffuse.iter())
-            .any(|x| !(0. ..=1.).contains(x))
-        {
-            return err("material color outside 0..1");
-        }
-        if !(0. ..=1.).contains(&opacity) {
-            return err("material opacity outside 0..1");
+        if sanitize_nonfinite {
+            for channel in ambient.iter_mut().chain(diffuse.iter_mut()) {
+                *channel = channel.clamp(0.0, 1.0);
+            }
+            opacity = opacity.clamp(0.0, 1.0);
+        } else {
+            if ambient
+                .iter()
+                .chain(diffuse.iter())
+                .any(|x| !(0. ..=1.).contains(x))
+            {
+                return err("material color outside 0..1");
+            }
+            if !(0. ..=1.).contains(&opacity) {
+                return err("material opacity outside 0..1");
+            }
         }
         let reflection = if flags & 0x80000 != 0 {
             Some(r.f()?)
@@ -649,14 +849,14 @@ fn parse_four_ds_impl(
             None
         };
         let environment_texture = if reflection.is_some() {
-            Some(texture_name(&mut r)?)
+            Some(texture_name(&mut r.r)?)
         } else {
             None
         };
-        let texture = texture_name(&mut r)?;
+        let texture = texture_name(&mut r.r)?;
         let alpha_texture =
             if !texture.is_empty() && flags & 0x40000000 != 0 && flags & 0xa1000000 == 0 {
-                Some(texture_name(&mut r)?)
+                Some(texture_name(&mut r.r)?)
             } else {
                 None
             };
@@ -734,27 +934,31 @@ fn parse_four_ds_impl(
         }
         let parent = r.u16()? as usize;
         let position = r.vec()?;
-        let scale = r.vec()?;
+        let scale = r.vec_or(1.0)?;
         if !scene && scale.iter().any(|x| *x <= 0.) {
             return err("nonpositive scale unsupported");
         };
-        let rotation_wxyz: [f32; 4] = r.vec()?;
+        let mut rotation_wxyz: [f32; 4] = r.vec()?;
         if rotation_wxyz
             .iter()
             .map(|x| (*x as f64).powi(2))
             .sum::<f64>()
             < 1e-20
         {
-            return err("zero quaternion");
+            if sanitize_nonfinite {
+                rotation_wxyz = [1.0, 0.0, 0.0, 0.0];
+            } else {
+                return err("zero quaternion");
+            }
         };
         let culling = r.u8()?;
-        let name_start = r.p;
+        let name_start = r.r.p;
         let name = if scene {
-            source_string(&mut r)?
+            source_string(&mut r.r)?
         } else {
             r.string()?
         };
-        let name_bytes = r.b[name_start + 1..r.p].to_vec();
+        let name_bytes = r.r.b[name_start + 1..r.r.p].to_vec();
         let property_length = r.u8()? as usize;
         let properties = r.take(property_length)?.to_vec();
         let mut dummy_bounds = None;
@@ -845,7 +1049,7 @@ fn parse_four_ds_impl(
                 });
             } else {
                 sector = Some(read_sector_suffix(
-                    &mut r,
+                    &mut r.r,
                     vertices,
                     faces,
                     geometry_bytes,
@@ -1216,7 +1420,7 @@ fn parse_four_ds_impl(
     if load_animation_count != 0 && !allow_animation {
         return err("animated model unsupported");
     };
-    if r.p != b.len() {
+    if r.r.p != b.len() {
         return err("trailing bytes after 4DS");
     }
     for (i, f) in frames.iter().enumerate() {
@@ -3864,5 +4068,135 @@ mod animation_archive_tests {
         let parsed = parse_four_ds_scene(&bytes).unwrap();
         assert_eq!(parsed.frames.len(), 1);
         assert_eq!(parsed.frames[0].scale, [-1.0, 1.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod permissive_scene_intake_tests {
+    use super::*;
+
+    #[test]
+    fn strict_rejects_nonfinite_floats_while_permissive_sanitizes_them() {
+        let mut bytes = mesh_tests::mesh();
+        // Material layout in mesh_tests::mesh():
+        // 0..4: "4DS\0", 4..6: version 29, 6..14: timestamp, 14..16: mat_count=1
+        // 16..20: flags, 20..32: ambient, 32..44: diffuse, 44..56: emission, 56..60: opacity
+        // 60: texture_len=0, 61..63: frame_count=1
+        // 63..67: [kind=1, visual=0, render=0, logic=0], 67..69: parent=0
+        // 69..81: position, 81..93: scale, 93..109: rotation_wxyz
+        // 109..112: [culling, name_len, prop_len], 112..114: instance=0, 114: lod_count=1
+        // 115..119: lod.distance, 119..121: vert_count=1
+        // 121..133: pos, 133..145: normal, 145..153: uv
+        let nan = f32::NAN.to_le_bytes();
+        let inf = f32::INFINITY.to_le_bytes();
+        let neg_inf = f32::NEG_INFINITY.to_le_bytes();
+
+        // Inject non-finite floats into material ambient, opacity, frame position/scale/rotation,
+        // LOD distance, and vertex normal/UV.
+        bytes[20..24].copy_from_slice(&nan); // ambient[0] -> 0.0
+        bytes[56..60].copy_from_slice(&nan); // opacity -> 1.0
+        bytes[69..73].copy_from_slice(&inf); // frame position[0] -> 0.0
+        bytes[81..85].copy_from_slice(&nan); // frame scale[0] -> 1.0
+        bytes[85..89].copy_from_slice(&neg_inf); // frame scale[1] -> 1.0
+        for slot in 0..4 {
+            bytes[93 + slot * 4..97 + slot * 4].copy_from_slice(&nan); // rotation -> identity
+        }
+        bytes[115..119].copy_from_slice(&inf); // lod.distance -> 0.0
+        bytes[133..137].copy_from_slice(&nan); // vertex normal[0] -> 0.0
+        bytes[145..149].copy_from_slice(&neg_inf); // vertex uv[0] -> 0.0
+
+        assert!(
+            parse_four_ds(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonfinite numeric field")
+        );
+        assert!(
+            parse_four_ds_scene(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonfinite numeric field")
+        );
+        assert!(
+            parse_four_ds_scene_billboards(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonfinite numeric field")
+        );
+        assert!(
+            parse_four_ds_scene_morphs(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonfinite numeric field")
+        );
+        assert!(
+            parse_four_ds_hierarchy(&bytes)
+                .unwrap_err()
+                .0
+                .contains("nonfinite numeric field")
+        );
+
+        let model = parse_scene_model_permissive(&bytes).unwrap();
+        assert_eq!(model.materials[0].ambient, [0.0, 0.0, 0.0]);
+        assert_eq!(model.materials[0].opacity, 1.0);
+        assert_eq!(model.frames[0].position, [0.0, 0.0, 0.0]);
+        assert_eq!(model.frames[0].scale, [1.0, 1.0, 1.0]);
+        assert_eq!(model.frames[0].rotation_wxyz, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(model.frames[0].lods[0].distance, 0.0);
+        assert_eq!(model.frames[0].lods[0].vertices[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(model.frames[0].lods[0].vertices[0].uv, [0.0, 0.75]);
+
+        let bb = parse_four_ds_scene_billboards_permissive(&bytes).unwrap();
+        assert_eq!(bb.model.frames.len(), 1);
+        assert!(bb.billboards.is_empty());
+
+        let hier = parse_four_ds_hierarchy_permissive(&bytes).unwrap();
+        assert_eq!(hier.model.frames.len(), 1);
+        assert_eq!(hier.load_animation_count, 0);
+
+        // Truncated inputs must still be rejected even in permissive mode.
+        for length in 0..bytes.len() {
+            assert!(
+                parse_scene_model_permissive(&bytes[..length]).is_err(),
+                "truncated at {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_scene_rejects_visual_type_5_while_permissive_loads_plain_morph() {
+        let mut bytes = mesh_tests::mesh();
+        bytes[64] = 5; // visual = 5 (plain morph / MRPH)
+        let end = bytes.len() - 1;
+        bytes.insert(end, 0); // target_count = 0 morph suffix before LoadAnimCount
+
+        assert!(
+            parse_four_ds(&bytes)
+                .unwrap_err()
+                .0
+                .contains("visual type 5;")
+        );
+        assert!(
+            parse_four_ds_scene(&bytes)
+                .unwrap_err()
+                .0
+                .contains("visual type 5;")
+        );
+        assert!(
+            parse_four_ds_scene_billboards(&bytes)
+                .unwrap_err()
+                .0
+                .contains("visual type 5;")
+        );
+
+        let model = parse_scene_model_permissive(&bytes).unwrap();
+        assert_eq!(model.frames.len(), 1);
+        assert_eq!(model.frames[0].visual, Some(5));
+        let morph = model.frames[0].morph.as_ref().unwrap();
+        assert_eq!(morph.target_count, 0);
+        assert!(morph.definition.is_none());
+
+        let bb = parse_four_ds_scene_billboards_permissive(&bytes).unwrap();
+        assert_eq!(bb.model.frames[0].visual, Some(5));
     }
 }

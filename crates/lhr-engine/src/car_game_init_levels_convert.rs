@@ -14,13 +14,33 @@ pub fn car_convert_packed_vehicle_parameters<B: CarGameInitBackend>(
     destination: u32,
     remap_tyres: bool,
 ) -> Out<B, ()> {
+    car_convert_packed_vehicle_parameters_with_permissive(
+        backend,
+        memory,
+        car,
+        source,
+        destination,
+        remap_tyres,
+        false,
+    )
+}
+
+pub fn car_convert_packed_vehicle_parameters_with_permissive<B: CarGameInitBackend>(
+    backend: &mut B,
+    memory: VehicleComponentTailMemory<'_>,
+    car: u32,
+    source: u32,
+    destination: u32,
+    remap_tyres: bool,
+    permissive: bool,
+) -> Out<B, ()> {
     let mut call = GameInit {
         backend,
         memory,
         car,
         stack: 0,
     };
-    call.convert_packed_parameters(source, destination, remap_tyres)
+    call.convert_packed_parameters(source, destination, remap_tyres, permissive)
 }
 
 impl<B: CarGameInitBackend> GameInit<'_, B> {
@@ -113,11 +133,31 @@ impl<B: CarGameInitBackend> GameInit<'_, B> {
         }
         Ok(())
     }
+    fn float_with_permissive(&mut self, address: u32, permissive: bool) -> Out<B, f32> {
+        if !permissive {
+            return self.float(address);
+        }
+        let value = f32::from_bits(self.read(address)?);
+        Ok(crate::frame_transform::sanitize_verified_scalar(value))
+    }
+    fn multiply_with_permissive(left: f32, right: f32, permissive: bool) -> Out<B, f32> {
+        if !permissive {
+            return Self::multiply(left, right);
+        }
+        match Self::multiply(left, right) {
+            Ok(value) => Ok(value),
+            Err(CarGameInitUnavailable::NumericDomain(_)) => Ok(
+                crate::frame_transform::sanitize_verified_scalar(left * right),
+            ),
+            Err(other) => Err(other),
+        }
+    }
     pub(super) fn convert_packed_parameters(
         &mut self,
         source: u32,
         target: u32,
         remap_tyres: bool,
+        permissive: bool,
     ) -> Out<B, ()> {
         for word in 0..20u32 {
             self.packed_word(source, target, word * 4, word * 4)?;
@@ -296,13 +336,21 @@ impl<B: CarGameInitBackend> GameInit<'_, B> {
         }
         let value = self.read(source + 0x1a1 * 4)?;
         self.put(self.car + 0x20bc, value)?;
-        let first = self.float(source + 0x19f * 4)?;
-        let factor = self.float(self.car + 0x664)?;
-        let speed = Self::multiply(Self::multiply(first, factor)?, f32::from_bits(0x3e8e38e4))?;
+        let first = self.float_with_permissive(source + 0x19f * 4, permissive)?;
+        let factor = self.float_with_permissive(self.car + 0x664, permissive)?;
+        let speed = Self::multiply_with_permissive(
+            Self::multiply_with_permissive(first, factor, permissive)?,
+            f32::from_bits(0x3e8e38e4),
+            permissive,
+        )?;
         self.put(self.car + 0x20b4, speed.to_bits())?;
-        let second = self.float(source + 0x1a0 * 4)?;
-        let factor = self.float(self.car + 0x664)?;
-        let speed = Self::multiply(Self::multiply(second, factor)?, f32::from_bits(0x3e8e38e4))?;
+        let second = self.float_with_permissive(source + 0x1a0 * 4, permissive)?;
+        let factor = self.float_with_permissive(self.car + 0x664, permissive)?;
+        let speed = Self::multiply_with_permissive(
+            Self::multiply_with_permissive(second, factor, permissive)?,
+            f32::from_bits(0x3e8e38e4),
+            permissive,
+        )?;
         self.put(self.car + 0x20b8, speed.to_bits())?;
         let value = self.read(source + 0x1a2 * 4)?;
         self.put(self.car + 0x20c0, value)?;

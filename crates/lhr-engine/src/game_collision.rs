@@ -432,6 +432,14 @@ struct LevelLayout {
     cells: i64,
 }
 
+fn sanitize_collision_scalar(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-11 {
+        0.0
+    } else {
+        v.clamp(-1e11, 1e11)
+    }
+}
+
 /// The level: tree.klz's data block read whole (native `level` is this
 /// buffer) and the typed state the load has bound over it so far.
 #[derive(Clone, Debug, PartialEq)]
@@ -445,6 +453,7 @@ pub struct CollisionLevel {
     pub volumes: Vec<LevelVolume>,
     /// Built cells, row by row.
     pub cells: Vec<LevelCell>,
+    permissive_original_data: bool,
 }
 
 /// `g_collision_header::flags` moving-surface bit (`COLLHF_MOVING`, mafia-re
@@ -474,6 +483,7 @@ impl CollisionLevel {
             triangles: Vec::new(),
             volumes: Vec::new(),
             cells: Vec::new(),
+            permissive_original_data: false,
         }
     }
 
@@ -518,9 +528,14 @@ impl CollisionLevel {
     /// The face's stored plane (`normal`, `d`), read from its record.
     pub fn triangle_plane(&self, index: usize) -> Option<[f32; 4]> {
         let raw = self.bytes(self.face_record(index)? + 16, 16)?;
-        Some(std::array::from_fn(|i| {
-            f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
-        }))
+        let mut plane =
+            std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        if self.permissive_original_data {
+            for value in &mut plane {
+                *value = sanitize_collision_scalar(*value);
+            }
+        }
+        Some(plane)
     }
 
     fn face_record(&self, index: usize) -> Option<i64> {
@@ -550,11 +565,89 @@ impl CollisionLevel {
 
     /// The face's current corner positions read through its vertex words.
     pub fn triangle_positions(&self, index: usize) -> Option<[[f32; 3]; 3]> {
-        Some([
+        let mut vertices = [
             self.triangle_vertex(index, 0)?,
             self.triangle_vertex(index, 1)?,
             self.triangle_vertex(index, 2)?,
-        ])
+        ];
+        if self.permissive_original_data {
+            for vertex in &mut vertices {
+                for value in vertex {
+                    *value = sanitize_collision_scalar(*value);
+                }
+            }
+            vertices.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        }
+        Some(vertices)
+    }
+
+    /// In permissive mode, sort each active triangle's 3 vertex indices by
+    /// sanitized `x` ascending before classification so `GrantCoherence`
+    /// classifies against the sorted edge order.
+    fn sort_permissive_triangle_vertices(&mut self) {
+        let count = self.triangles.len();
+        for index in 0..count {
+            if self.triangles[index].properties & VOLF_SKIP_COHERENCE != 0 {
+                continue;
+            }
+            let (Some(v0), Some(v1), Some(v2)) = (
+                self.triangle_vertex(index, 0),
+                self.triangle_vertex(index, 1),
+                self.triangle_vertex(index, 2),
+            ) else {
+                continue;
+            };
+            let xs = [
+                sanitize_collision_scalar(v0[0]),
+                sanitize_collision_scalar(v1[0]),
+                sanitize_collision_scalar(v2[0]),
+            ];
+            if xs[0] <= xs[1] && xs[1] <= xs[2] {
+                continue;
+            }
+            let mut order = [0usize, 1, 2];
+            order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+            match &mut self.triangles[index].vertices {
+                TriangleVertices::Level(indices) | TriangleVertices::Frame { indices, .. } => {
+                    let orig = *indices;
+                    *indices = [orig[order[0]], orig[order[1]], orig[order[2]]];
+                }
+                TriangleVertices::Unbound { .. } => {}
+            }
+        }
+    }
+
+    /// In permissive mode, remove disabled/unbound triangle references from
+    /// each cell and sort active triangle candidates by sanitized `vertices[0][0]`
+    /// ascending (keeping non-triangle volumes first in their original order).
+    fn sort_permissive_candidates(&mut self) {
+        for cell_idx in 0..self.cells.len() {
+            let refs = std::mem::take(&mut self.cells[cell_idx].references);
+            let mut non_triangles = Vec::new();
+            let mut triangles: Vec<(f32, CellVolume)> = Vec::new();
+            for cell_ref in refs {
+                match cell_ref {
+                    CellVolume::Primitive(primitive)
+                        if primitive.kind == PrimitiveKind::Triangle =>
+                    {
+                        let Some(entry) = self.triangles.get(primitive.index) else {
+                            continue;
+                        };
+                        if entry.properties & VOLF_SKIP_COHERENCE != 0 {
+                            continue;
+                        }
+                        let Some(positions) = self.triangle_positions(primitive.index) else {
+                            continue;
+                        };
+                        triangles.push((positions[0][0], cell_ref));
+                    }
+                    other => non_triangles.push(other),
+                }
+            }
+            triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+            non_triangles.extend(triangles.into_iter().map(|(_, cell_ref)| cell_ref));
+            self.cells[cell_idx].references = non_triangles;
+        }
     }
 
     fn volume_slot(&self, primitive: PrimitiveId) -> Option<usize> {
@@ -908,9 +1001,26 @@ pub struct GameCollision {
     next_coll_flag: i32,
     loaded_level: bool,
     progress: LoadCollisionProgress,
+    permissive_original_data: bool,
 }
 
 impl GameCollision {
+    pub fn set_permissive_original_data(&mut self, enabled: bool) {
+        self.permissive_original_data = enabled;
+        if let Some(level) = self.level.as_mut() {
+            level.permissive_original_data = enabled;
+            if enabled && level.phase == CollisionLevelPhase::Coherent {
+                level.sort_permissive_triangle_vertices();
+                let _ = grant_coherence::<std::convert::Infallible>(level);
+                level.sort_permissive_candidates();
+            }
+        }
+    }
+
+    pub fn permissive_original_data(&self) -> bool {
+        self.permissive_original_data
+    }
+
     /// The published level, complete or as far as an interrupted load bound
     /// it (see [`CollisionLevel::phase`]).
     pub fn level(&self) -> Option<&CollisionLevel> {
@@ -1131,7 +1241,10 @@ impl GameCollision {
         }
         self.loaded_level = true;
         // g_c_glob.cpp:164: `level = data`, published before its arrays are set.
-        let level = self.level.insert(CollisionLevel::stored(data));
+        let permissive = self.permissive_original_data;
+        let mut stored_level = CollisionLevel::stored(data);
+        stored_level.permissive_original_data = permissive;
+        let level = self.level.insert(stored_level);
 
         // g_c_glob.cpp:165-181: the array pointers from the header's counts.
         let Some(grid) = level.grid() else {
@@ -1242,17 +1355,31 @@ impl GameCollision {
                             corner(indices[2])?,
                         ];
                         // The plane is carried, not read, by the binding test.
-                        properties = load_triangle(
-                            properties,
-                            corners,
-                            [0.0; 4],
-                            TrianglePreparationSource::Frame,
-                        )
-                        .map_err(|error| LoadCollisionError::Numeric {
-                            triangle: index,
-                            error,
-                        })?
-                        .properties;
+                        if permissive {
+                            let sanitized_corners =
+                                corners.map(|v| v.map(sanitize_collision_scalar));
+                            match load_triangle(
+                                properties,
+                                sanitized_corners,
+                                [0.0; 4],
+                                TrianglePreparationSource::Frame,
+                            ) {
+                                Ok(prepared) => properties = prepared.properties,
+                                Err(_) => properties = VOLF_DISABLED,
+                            }
+                        } else {
+                            properties = load_triangle(
+                                properties,
+                                corners,
+                                [0.0; 4],
+                                TrianglePreparationSource::Frame,
+                            )
+                            .map_err(|error| LoadCollisionError::Numeric {
+                                triangle: index,
+                                error,
+                            })?
+                            .properties;
+                        }
                         TriangleVertices::Frame {
                             link,
                             indices,
@@ -1308,7 +1435,13 @@ impl GameCollision {
         }
         // 0x5c3554: GrantCoherence (GAME 0x5c2980), the classifier over each
         // cell's references in row-major order.
+        if level.permissive_original_data {
+            level.sort_permissive_triangle_vertices();
+        }
         grant_coherence(level)?;
+        if level.permissive_original_data {
+            level.sort_permissive_candidates();
+        }
         level.phase = CollisionLevelPhase::Coherent;
         Ok(LoadCollisionOutcome::Installed)
     }
@@ -1379,7 +1512,13 @@ fn grant_coherence<E>(level: &mut CollisionLevel) -> Result<(), LoadCollisionErr
                     .triangle_vertex(triangle, i)
                     .ok_or(LoadCollisionError::LevelVertexIndex { triangle })
             };
-            let (a, b) = (corner(0)?, corner(1)?);
+            let (mut a, mut b) = (corner(0)?, corner(1)?);
+            let mut stored_plane = stored_plane;
+            if level.permissive_original_data {
+                a = a.map(sanitize_collision_scalar);
+                b = b.map(sanitize_collision_scalar);
+                stored_plane = stored_plane.map(sanitize_collision_scalar);
+            }
             // The classifier reads only the first edge; the third corner is
             // not dereferenced.
             let mut prepared = PreparedCollisionTriangle {
@@ -1387,9 +1526,17 @@ fn grant_coherence<E>(level: &mut CollisionLevel) -> Result<(), LoadCollisionErr
                 vertices: [a, b, b],
                 stored_plane,
             };
-            classify_triangle(&mut prepared)
-                .map_err(|error| LoadCollisionError::Numeric { triangle, error })?;
-            level.triangles[triangle].properties = prepared.properties;
+            if level.permissive_original_data {
+                if classify_triangle(&mut prepared).is_err() {
+                    level.triangles[triangle].properties = VOLF_DISABLED;
+                } else {
+                    level.triangles[triangle].properties = prepared.properties;
+                }
+            } else {
+                classify_triangle(&mut prepared)
+                    .map_err(|error| LoadCollisionError::Numeric { triangle, error })?;
+                level.triangles[triangle].properties = prepared.properties;
+            }
         }
     }
     Ok(())
@@ -1398,3 +1545,219 @@ fn grant_coherence<E>(level: &mut CollisionLevel) -> Result<(), LoadCollisionErr
 #[cfg(test)]
 #[path = "game_collision_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod permissive_tests {
+    use super::*;
+    use crate::collision_query::{
+        CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState,
+    };
+    use std::convert::Infallible;
+
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_f32(out: &mut Vec<u8>, v: f32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    struct SingleFrameScene {
+        bytes: Vec<u8>,
+        buffer: LodVertexBuffer,
+    }
+    impl CollisionLevelScene for SingleFrameScene {
+        type Error = Infallible;
+        fn read_source(&mut self, _name: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+            Ok(Some(self.bytes.clone()))
+        }
+        fn find_frame_fast(&mut self, _name: &[u8]) -> Result<Option<FrameKey>, Self::Error> {
+            Ok(Some(FrameKey(1)))
+        }
+        fn frame_type(&mut self, _frame: FrameKey) -> Result<u32, Self::Error> {
+            Ok(FRAME_VISUAL)
+        }
+        fn set_visual_space_world(&mut self, _frame: FrameKey) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn lock_lod0_vertices(
+            &mut self,
+            _frame: FrameKey,
+        ) -> Result<Option<LodVertexBuffer>, Self::Error> {
+            Ok(Some(self.buffer.clone()))
+        }
+    }
+
+    fn build_frame_klz(faces: &[(u16, u16, u16, [f32; 4])]) -> Vec<u8> {
+        let mut header = Vec::new();
+        // 1 link named "mesh\0"
+        let link_record_offset = HEADER_BYTES + 4;
+        let mut names = Vec::new();
+        push_u32(&mut names, KLZF_VISUAL);
+        names.extend_from_slice(b"mesh\0");
+        while names.len() % 4 != 0 {
+            names.push(0);
+        }
+        let data_offset = link_record_offset + names.len();
+        push_u32(&mut header, KLZ_MAGIC);
+        push_u32(&mut header, 5);
+        push_u32(&mut header, data_offset as u32);
+        push_u32(&mut header, 1); // link_count
+        push_u32(&mut header, 0);
+        push_u32(&mut header, 0);
+        assert_eq!(header.len(), HEADER_BYTES);
+        push_u32(&mut header, link_record_offset as u32);
+        header.extend_from_slice(&names);
+        assert_eq!(header.len(), data_offset);
+
+        let mut data = Vec::new();
+        push_f32(&mut data, -10.0);
+        push_f32(&mut data, -10.0);
+        push_f32(&mut data, 10.0);
+        push_f32(&mut data, 10.0);
+        push_f32(&mut data, 20.0);
+        push_f32(&mut data, 20.0);
+        push_u32(&mut data, 1); // width
+        push_u32(&mut data, 1); // height
+        push_f32(&mut data, 20.0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, faces.len() as u32); // face_count
+        for _ in 0..13 {
+            push_u32(&mut data, 0);
+        }
+        assert_eq!(data.len(), LEVEL_HEADER_BYTES);
+        data.resize(data.len() + 20, 0);
+        for &(i0, i1, i2, plane) in faces {
+            push_u32(&mut data, 0);
+            push_u32(&mut data, u32::from(i0)); // link = 0
+            push_u32(&mut data, u32::from(i1));
+            push_u32(&mut data, u32::from(i2));
+            for c in plane {
+                push_f32(&mut data, c);
+            }
+        }
+        push_u32(&mut data, 0); // sentinel before cells
+        push_u32(&mut data, faces.len() as u32);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 10.0);
+        for idx in 0..faces.len() {
+            push_u32(
+                &mut data,
+                (u32::from(PrimitiveKind::Triangle.tag()) << 24) | (idx as u32 * 32),
+            );
+        }
+        let pad = faces.len() + ((4 - (faces.len() & 3)) & 3);
+        data.resize(data.len() + pad, 0);
+        header.extend_from_slice(&data);
+        header
+    }
+
+    #[test]
+    fn permissive_load_collision_sanitizes_and_skips_numeric_degenerate_triangles() {
+        let verts = StandaloneLodVertices::new(vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [4.0, 0.0, 0.0],
+            // Huge coordinates whose squared edge distance overflows 2^40 in load_triangle
+            [1e9, 0.0, 0.0],
+            [-1e9, 0.0, 0.0],
+            [0.0, f32::from_bits(1), 1e9],
+        ]);
+        let bytes = build_frame_klz(&[
+            (0, 1, 2, [0.0, -1.0, 0.0, 0.0]),
+            (3, 4, 5, [0.0, -1.0, 0.0, 0.0]),
+        ]);
+        let mut strict = GameCollision::default();
+        assert!(!strict.permissive_original_data());
+        let mut scene = SingleFrameScene {
+            bytes: bytes.clone(),
+            buffer: verts.view(),
+        };
+        assert!(matches!(
+            strict.load_collision("tree.klz", false, &mut scene),
+            Err(LoadCollisionError::Numeric { triangle: 1, .. })
+        ));
+
+        let mut perm = GameCollision::default();
+        perm.set_permissive_original_data(true);
+        assert!(perm.permissive_original_data());
+        let mut scene = SingleFrameScene {
+            bytes,
+            buffer: verts.view(),
+        };
+        assert_eq!(
+            perm.load_collision("tree.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+        assert_eq!(perm.level().unwrap().triangles[1].properties, VOLF_DISABLED);
+    }
+
+    #[test]
+    fn permissive_test_line_v_handles_unsorted_vertices_and_candidates() {
+        // Two triangles whose vertices and candidate order are reversed in X,
+        // plus a subnormal component.
+        let verts = StandaloneLodVertices::new(vec![
+            // Triangle 0 (higher X): unsorted vertices x = 6, 4, 5
+            [6.0, 0.0, 0.0],
+            [4.0, 0.0, 4.0],
+            [5.0, f32::from_bits(1), 0.0],
+            // Triangle 1 (lower X): unsorted vertices x = 3, 0, 0
+            [3.0, 0.0, 0.0],
+            [0.0, 0.0, 3.0],
+            [0.0, 0.0, 0.0],
+        ]);
+        let bytes = build_frame_klz(&[
+            (0, 1, 2, [0.0, -1.0, 0.0, 0.0]),
+            (3, 4, 5, [0.0, -1.0, 0.0, 0.0]),
+        ]);
+        let request = CollisionLineRequest {
+            origin: [0.5, 2.0, 0.5],
+            delta: [0.0, -4.0, 0.0],
+            selector: -1,
+            reject_mask: 0,
+        };
+
+        // Strict mode fails (subnormal during load, or UnsortedVertices/UnsortedCandidates).
+        let mut strict = GameCollision::default();
+        let mut scene = SingleFrameScene {
+            bytes: bytes.clone(),
+            buffer: verts.view(),
+        };
+        assert!(strict
+            .load_collision("tree.klz", false, &mut scene)
+            .is_err());
+
+        // Permissive mode loads, sorts vertices & candidates, and hits Triangle 1 at t = 0.5.
+        let mut perm = GameCollision::default();
+        perm.set_permissive_original_data(true);
+        let mut scene = SingleFrameScene {
+            bytes,
+            buffer: verts.view(),
+        };
+        assert_eq!(
+            perm.load_collision("tree.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+        let mut outputs = CollisionLineOutputs::default();
+        let mut traversal = CollisionTraversalState::default();
+        let hit = perm
+            .test_line_v(
+                &request,
+                &mut outputs,
+                &mut traversal,
+                &mut NoDynamicCollisionResolver,
+            )
+            .unwrap()
+            .expect("expected floor hit");
+        assert_eq!(
+            hit.target,
+            SessionLineHitTarget::Static(PrimitiveId {
+                kind: PrimitiveKind::Triangle,
+                index: 1,
+            })
+        );
+        assert!((hit.fraction - 0.5).abs() < 1e-6);
+    }
+}

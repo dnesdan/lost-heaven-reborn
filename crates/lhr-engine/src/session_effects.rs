@@ -220,7 +220,25 @@ impl SessionEffects {
     pub fn load_static_particles<F>(
         &mut self,
         file: Option<&[u8]>,
+        find_frame: F,
+    ) -> Result<StaticParticlesOutcome, String>
+    where
+        F: FnMut(&[u8]) -> Result<Option<FrameKey>, String>,
+    {
+        self.load_static_particles_with_permissive(file, find_frame, false)
+    }
+
+    /// Permissive-aware variant of [`Self::load_static_particles`]. In strict
+    /// mode (`permissive == false`) the native frame-name double-`Descend`
+    /// stops at `C_chunk::Size` over an empty stack; in permissive mode
+    /// (`permissive == true`) the redundant `Descend` after `ReadString` is
+    /// skipped so shipped `effects.bin` files with frame-attached static
+    /// emitters (such as `mise17-vezeni`) load cleanly.
+    pub fn load_static_particles_with_permissive<F>(
+        &mut self,
+        file: Option<&[u8]>,
         mut find_frame: F,
+        permissive: bool,
     ) -> Result<StaticParticlesOutcome, String>
     where
         F: FnMut(&[u8]) -> Result<Option<FrameKey>, String>,
@@ -261,11 +279,18 @@ impl SessionEffects {
                     .r_ascend()?
                     .ok_or("LoadStaticParticles: short frame-name chunk header")?;
                 let name = chunk.read_string()?;
-                chunk.descend()?;
-                if name.is_empty() {
-                    return Err("LoadStaticParticles: FindFrame of an empty C_str (its pointer is unmodeled)".into());
+                if !permissive {
+                    chunk.descend()?;
                 }
-                find_frame(&name)?
+                if name.is_empty() {
+                    if permissive {
+                        None
+                    } else {
+                        return Err("LoadStaticParticles: FindFrame of an empty C_str (its pointer is unmodeled)".into());
+                    }
+                } else {
+                    find_frame(&name)?
+                }
             } else {
                 None
             };
@@ -614,6 +639,22 @@ mod tests {
         // is never reached.
         assert_eq!(names, vec![b"lampa".to_vec()]);
         assert!(error.contains("empty chunk stack"), "{error}");
+
+        // Permissive mode avoids the redundant Descend and reads every effect cleanly.
+        let mut perm_owner = self::owner(vec![Effect::default()]);
+        let mut perm_names = Vec::new();
+        let outcome = perm_owner
+            .load_static_particles_with_permissive(
+                Some(&file),
+                |name| {
+                    perm_names.push(name.to_vec());
+                    Ok(None)
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(perm_names, vec![b"lampa".to_vec()]);
+        assert_eq!(outcome, StaticParticlesOutcome::Read { effects: 2 });
     }
 
     #[test]

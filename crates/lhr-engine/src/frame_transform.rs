@@ -219,6 +219,138 @@ pub struct I3dFrameGraph {
     deferred_error: Option<FrameError>,
     /// Sector +0x140 invalidation counters shared with registered lights.
     pub(crate) sector_light_changes: std::collections::BTreeMap<u32, u32>,
+    permissive_original_data: bool,
+}
+
+/// Sanitize a scalar into the verified finite f32 domain for permissive
+/// original-data loading: non-finite values and magnitudes below `1e-11` flush
+/// to `0.0`, and larger magnitudes clamp to `[-1e11, 1e11]`.
+pub(crate) fn sanitize_verified_scalar(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-11 {
+        0.0
+    } else {
+        v.clamp(-1e11, 1e11)
+    }
+}
+
+/// Sanitize every element of a matrix into the verified finite f32 domain.
+pub(crate) fn sanitize_matrix(m: &mut SMatrix) {
+    for v in &mut m.elements {
+        *v = sanitize_verified_scalar(*v);
+    }
+}
+
+/// Sanitize quaternion components into the verified finite f32 domain,
+/// resetting degenerate quaternions (squared norm `< 1e-12`) to identity
+/// `[1.0, 0.0, 0.0, 0.0]`.
+pub(crate) fn sanitize_quat(q: &mut SQuat) {
+    for v in &mut q.wxyz {
+        *v = sanitize_verified_scalar(*v);
+    }
+    let norm2: f64 = q
+        .wxyz
+        .iter()
+        .map(|&v| {
+            let d = f64::from(v);
+            d * d
+        })
+        .sum();
+    if !norm2.is_finite() || norm2 < 1e-12 {
+        q.wxyz = [1.0, 0.0, 0.0, 0.0];
+    }
+}
+
+/// Permissively normalize a quaternion, falling back to `f64` normalization or
+/// identity `[1.0, 0.0, 0.0, 0.0]` if `try_normalize` still fails.
+pub(crate) fn normalize_quat_permissive(q: &mut SQuat) {
+    sanitize_quat(q);
+    if q.try_normalize().is_ok() {
+        return;
+    }
+    let [w, x, y, z] = q.wxyz.map(f64::from);
+    let norm2 = w * w + x * x + y * y + z * z;
+    if !norm2.is_finite() || norm2 < 1e-12 {
+        q.wxyz = [1.0, 0.0, 0.0, 0.0];
+        return;
+    }
+    let inv = 1.0 / norm2.sqrt();
+    q.wxyz = [
+        sanitize_verified_scalar((w * inv) as f32),
+        sanitize_verified_scalar((x * inv) as f32),
+        sanitize_verified_scalar((y * inv) as f32),
+        sanitize_verified_scalar((z * inv) as f32),
+    ];
+    let check: f64 = q
+        .wxyz
+        .iter()
+        .map(|&v| {
+            let d = f64::from(v);
+            d * d
+        })
+        .sum();
+    if !check.is_finite() || check < 1e-12 {
+        q.wxyz = [1.0, 0.0, 0.0, 0.0];
+    }
+}
+
+/// Build an orthonormal right-handed 3x3 basis via Gram-Schmidt from forward
+/// (`direction`, row 2) and `up` (row 1), falling back to the identity basis
+/// `[1,0,0], [0,1,0], [0,0,1]` if degenerate, and write it directly into
+/// `local`'s 3x3 rows.
+fn set_dir3_permissive(local: &mut SMatrix, direction: [f32; 3], up: [f32; 3]) {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let normalize = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let len2 = dot(v, v);
+        if !len2.is_finite() || len2 < 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / len2.sqrt();
+        Some([v[0] * inv, v[1] * inv, v[2] * inv])
+    };
+    let fwd = direction.map(|v| f64::from(sanitize_verified_scalar(v)));
+    let up_v = up.map(|v| f64::from(sanitize_verified_scalar(v)));
+    let basis = (|| -> Option<[[f32; 3]; 3]> {
+        let z = normalize(fwd)?;
+        let proj = dot(up_v, z);
+        let y_raw = [
+            up_v[0] - proj * z[0],
+            up_v[1] - proj * z[1],
+            up_v[2] - proj * z[2],
+        ];
+        let y = match normalize(y_raw) {
+            Some(y) => y,
+            None => {
+                let fallback = if z[1].abs() < 0.9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let p = dot(fallback, z);
+                normalize([
+                    fallback[0] - p * z[0],
+                    fallback[1] - p * z[1],
+                    fallback[2] - p * z[2],
+                ])?
+            }
+        };
+        let x = normalize(cross(y, z))?;
+        Some([
+            x.map(|c| sanitize_verified_scalar(c as f32)),
+            y.map(|c| sanitize_verified_scalar(c as f32)),
+            z.map(|c| sanitize_verified_scalar(c as f32)),
+        ])
+    })()
+    .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    local.elements[0..3].copy_from_slice(&basis[0]);
+    local.elements[4..7].copy_from_slice(&basis[1]);
+    local.elements[8..11].copy_from_slice(&basis[2]);
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameError {
@@ -1678,6 +1810,14 @@ pub fn frame_add_child_result_count(was_empty: bool, count: u32) -> u32 {
     }
 }
 impl I3dFrameGraph {
+    pub fn set_permissive_original_data(&mut self, enabled: bool) {
+        self.permissive_original_data = enabled;
+    }
+
+    pub fn permissive_original_data(&self) -> bool {
+        self.permissive_original_data
+    }
+
     pub fn insert(&mut self, state: I3dFrameState) -> Result<FrameKey, FrameError> {
         let id = u32::try_from(self.nodes.len())
             .ok()
@@ -2220,11 +2360,16 @@ impl I3dFrameGraph {
     pub fn store_frame_local_matrix(
         &mut self,
         key: FrameKey,
-        matrix: SMatrix,
+        mut matrix: SMatrix,
     ) -> Result<(), FrameError> {
-        let scale = matrix
-            .try_get_scale()
-            .map_err(|_| FrameError::NumericDomain("SetLocalMatrix GetScale"))?;
+        let scale = if self.permissive_original_data {
+            sanitize_matrix(&mut matrix);
+            matrix.try_get_scale().unwrap_or([1.0, 1.0, 1.0])
+        } else {
+            matrix
+                .try_get_scale()
+                .map_err(|_| FrameError::NumericDomain("SetLocalMatrix GetScale"))?
+        };
         let state = &mut self.node_mut(key)?.state;
         state.local = matrix;
         state.scale = scale;
@@ -2244,12 +2389,25 @@ impl I3dFrameGraph {
         direction: [f32; 3],
         up: [f32; 3],
     ) -> Result<(), FrameError> {
+        let permissive = self.permissive_original_data;
         let result = (|| {
-            self.node_mut(key)?
-                .state
-                .local
-                .try_set_dir3(direction, up)
-                .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
+            if permissive {
+                if self
+                    .node_mut(key)?
+                    .state
+                    .local
+                    .try_set_dir3(direction, up)
+                    .is_err()
+                {
+                    set_dir3_permissive(&mut self.node_mut(key)?.state.local, direction, up);
+                }
+            } else {
+                self.node_mut(key)?
+                    .state
+                    .local
+                    .try_set_dir3(direction, up)
+                    .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
+            }
             let state = &mut self.node_mut(key)?.state;
             state.flags = (state.flags & 0xfffffed3) | 0x40000010;
             Ok(())
@@ -2268,20 +2426,35 @@ impl I3dFrameGraph {
     /// returned row is raw. Otherwise a normalized copy of row 2 is
     /// returned and no state moves.
     pub fn frame_local_direction(&mut self, key: FrameKey) -> Result<[f32; 3], FrameError> {
+        let permissive = self.permissive_original_data;
         let result = (|| {
             if self.state(key)?.flags & 0x10 == 0 {
                 self.node_mut(key)?.state.flags |= 0x10;
                 let mut rotation = self.state(key)?.rotation;
-                rotation
-                    .try_normalize()
-                    .map_err(|_| FrameError::NumericDomain("GetDir Normalize"))?;
+                if permissive {
+                    normalize_quat_permissive(&mut rotation);
+                } else {
+                    rotation
+                        .try_normalize()
+                        .map_err(|_| FrameError::NumericDomain("GetDir Normalize"))?;
+                }
                 self.node_mut(key)?.state.rotation = rotation;
                 let rotation = self.state(key)?.rotation;
-                self.node_mut(key)?
-                    .state
-                    .local
-                    .try_set_rot3(rotation)
-                    .map_err(|_| FrameError::NumericDomain("GetDir SetRot3"))?;
+                if permissive {
+                    let mut rot = rotation;
+                    sanitize_quat(&mut rot);
+                    if self.node_mut(key)?.state.local.try_set_rot3(rot).is_err() {
+                        self.node_mut(key)?.state.local.set_rot3(SQuat {
+                            wxyz: [1.0, 0.0, 0.0, 0.0],
+                        });
+                    }
+                } else {
+                    self.node_mut(key)?
+                        .state
+                        .local
+                        .try_set_rot3(rotation)
+                        .map_err(|_| FrameError::NumericDomain("GetDir SetRot3"))?;
+                }
                 let local = self.state(key)?.local;
                 Ok([local.elements[8], local.elements[9], local.elements[10]])
             } else {
@@ -3191,24 +3364,47 @@ impl I3dFrameGraph {
         parameter: LensflareParameter,
         value: f32,
     ) -> Result<(), FrameError> {
+        let permissive = self.permissive_original_data;
         let state = &mut self.node_mut(key)?.state;
         if state.kind != FrameKind::Lensflare {
+            if permissive {
+                return Ok(());
+            }
             return Err(FrameError::NumericDomain("lensflare owner"));
         }
-        state
-            .lensflare_parameters
-            .as_mut()
-            .ok_or(FrameError::NumericDomain("lensflare owner"))?
+        let Some(params) = state.lensflare_parameters.as_mut() else {
+            if permissive {
+                return Ok(());
+            }
+            return Err(FrameError::NumericDomain("lensflare owner"));
+        };
+        let value = if permissive {
+            params.fade_in = sanitize_verified_scalar(params.fade_in);
+            params.fade_out = sanitize_verified_scalar(params.fade_out);
+            sanitize_verified_scalar(value)
+        } else {
+            value
+        };
+        params
             .assign(parameter, value)
             .map_err(FrameError::LensflareParameterUnavailable)
     }
     /// Scale stores precede the guarded matrix-to-quaternion dependency.
     pub fn assign_scale(&mut self, key: FrameKey, scale: [f32; 3]) -> Result<(), FrameError> {
+        let permissive = self.permissive_original_data;
         let node = self.node_mut(key)?;
         node.state.scale = scale;
         if node.state.flags & 8 == 0 {
             match SQuat::try_make_from_matrix(&node.state.local) {
                 Ok(rotation) => node.state.rotation = rotation,
+                Err(_) if permissive => {
+                    let mut sanitized = node.state.local;
+                    sanitize_matrix(&mut sanitized);
+                    node.state.rotation =
+                        SQuat::try_make_from_matrix(&sanitized).unwrap_or(SQuat {
+                            wxyz: [1.0, 0.0, 0.0, 0.0],
+                        });
+                }
                 Err(_) => {
                     // Preserve native stores/flags preceding the unsupported
                     // dependency, while keeping interrupted caches unavailable.
@@ -3231,9 +3427,13 @@ impl I3dFrameGraph {
         mut rotation: SQuat,
     ) -> Result<(), FrameError> {
         self.index(key)?;
-        rotation
-            .try_normalize()
-            .map_err(|_| FrameError::NumericDomain("Normalize"))?;
+        if self.permissive_original_data {
+            normalize_quat_permissive(&mut rotation);
+        } else {
+            rotation
+                .try_normalize()
+                .map_err(|_| FrameError::NumericDomain("Normalize"))?;
+        }
         let state = &mut self.node_mut(key)?.state;
         state.rotation = rotation;
         state.flags = (state.flags & 0xfffffecb) | 0x40000008;
@@ -3266,10 +3466,12 @@ impl I3dFrameGraph {
     pub fn apply_evaluated_rotation(
         &mut self,
         key: FrameKey,
-        rotation: SQuat,
+        mut rotation: SQuat,
     ) -> Result<(), FrameError> {
         self.index(key)?;
-        if !rotation.is_verified_input() {
+        if self.permissive_original_data {
+            sanitize_quat(&mut rotation);
+        } else if !rotation.is_verified_input() {
             return Err(FrameError::NumericDomain("evaluated rotation"));
         }
         let state = &mut self.node_mut(key)?.state;
@@ -3813,38 +4015,77 @@ impl I3dFrameGraph {
         } else {
             let relative = if let Some(p) = parent {
                 let parent_world = self.world_matrix(p)?;
-                // Native discards Inverse's false flag and uses its identity
-                // fallback for a singular parent.
-                let (inverse, _) = parent_world
-                    .inverse()
-                    .map_err(|_| FrameError::NumericDomain("LinkTo inverse"))?;
-                let child_world = self.world_matrix(child)?;
-                if !child_world.is_verified_input() || !inverse.is_verified_input() {
-                    return Err(FrameError::NumericDomain("LinkTo multiply"));
+                if self.permissive_original_data {
+                    let mut inverse = match parent_world.inverse() {
+                        Ok((inv, _)) => inv,
+                        Err(_) => {
+                            let mut sanitized_parent = parent_world;
+                            sanitize_matrix(&mut sanitized_parent);
+                            sanitized_parent
+                                .inverse()
+                                .map(|(inv, _)| inv)
+                                .unwrap_or_else(|_| SMatrix::identity())
+                        }
+                    };
+                    let mut child_world = self.world_matrix(child)?;
+                    sanitize_matrix(&mut child_world);
+                    sanitize_matrix(&mut inverse);
+                    let mut relative = child_world.mul_affine(&inverse);
+                    sanitize_matrix(&mut relative);
+                    relative
+                } else {
+                    // Native discards Inverse's false flag and uses its identity
+                    // fallback for a singular parent.
+                    let (inverse, _) = parent_world
+                        .inverse()
+                        .map_err(|_| FrameError::NumericDomain("LinkTo inverse"))?;
+                    let child_world = self.world_matrix(child)?;
+                    if !child_world.is_verified_input() || !inverse.is_verified_input() {
+                        return Err(FrameError::NumericDomain("LinkTo multiply"));
+                    }
+                    let relative = child_world.mul_affine(&inverse);
+                    if !relative.is_verified_input() {
+                        return Err(FrameError::NumericDomain("LinkTo multiply"));
+                    }
+                    relative
                 }
-                let relative = child_world.mul_affine(&inverse);
-                if !relative.is_verified_input() {
-                    return Err(FrameError::NumericDomain("LinkTo multiply"));
+            } else {
+                let mut relative = self.world_matrix(child)?;
+                if self.permissive_original_data {
+                    sanitize_matrix(&mut relative);
                 }
                 relative
-            } else {
-                self.world_matrix(child)?
             };
             self.assign_position(child, relative.elements[12..15].try_into().unwrap())?;
-            let scale = relative
-                .try_get_scale()
-                .map_err(|_| FrameError::NumericDomain("LinkTo GetScale"))?;
+            let scale = if self.permissive_original_data {
+                relative.try_get_scale().unwrap_or([1.0, 1.0, 1.0])
+            } else {
+                relative
+                    .try_get_scale()
+                    .map_err(|_| FrameError::NumericDomain("LinkTo GetScale"))?
+            };
             // This setter intentionally derives any missing quaternion from the
             // previous local matrix, before SetDir3 replaces the basis.
             self.assign_scale(child, scale)?;
-            self.node_mut(child)?
-                .state
-                .local
-                .try_set_dir3(
-                    relative.elements[8..11].try_into().unwrap(),
-                    relative.elements[4..7].try_into().unwrap(),
-                )
-                .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
+            let dir: [f32; 3] = relative.elements[8..11].try_into().unwrap();
+            let up: [f32; 3] = relative.elements[4..7].try_into().unwrap();
+            if self.permissive_original_data {
+                if self
+                    .node_mut(child)?
+                    .state
+                    .local
+                    .try_set_dir3(dir, up)
+                    .is_err()
+                {
+                    set_dir3_permissive(&mut self.node_mut(child)?.state.local, dir, up);
+                }
+            } else {
+                self.node_mut(child)?
+                    .state
+                    .local
+                    .try_set_dir3(dir, up)
+                    .map_err(|_| FrameError::DirectionFromVectorsUnavailable)?;
+            }
             let node = self.node_mut(child)?;
             node.state.flags = (node.state.flags & 0xfffffed3) | 0x40000010;
             node.local_error = None;
@@ -3891,19 +4132,44 @@ impl I3dFrameGraph {
         result
     }
     fn update_matrix_inner(&mut self, key: FrameKey) -> Result<(), FrameError> {
+        let permissive = self.permissive_original_data;
         let flags = self.state(key)?.flags;
         if flags & 0x10 == 0 {
             self.node_mut(key)?.state.flags |= 0x14;
-            let s = *self.state(key)?;
-            self.node_mut(key)?
-                .state
-                .local
-                .try_set_rot3(s.rotation)
-                .map_err(|_| FrameError::NumericDomain("SetRot3"))?;
+            let mut s = *self.state(key)?;
+            if permissive {
+                sanitize_quat(&mut s.rotation);
+                if self
+                    .node_mut(key)?
+                    .state
+                    .local
+                    .try_set_rot3(s.rotation)
+                    .is_err()
+                {
+                    self.node_mut(key)?.state.local.set_rot3(SQuat {
+                        wxyz: [1.0, 0.0, 0.0, 0.0],
+                    });
+                }
+            } else {
+                self.node_mut(key)?
+                    .state
+                    .local
+                    .try_set_rot3(s.rotation)
+                    .map_err(|_| FrameError::NumericDomain("SetRot3"))?;
+            }
         } else if flags & 4 == 0 {
             if flags & 8 == 0 {
-                let rotation = SQuat::try_make_from_matrix(&self.state(key)?.local)
-                    .map_err(|_| FrameError::QuaternionFromMatrixUnavailable)?;
+                let rotation = match SQuat::try_make_from_matrix(&self.state(key)?.local) {
+                    Ok(rotation) => rotation,
+                    Err(_) if permissive => {
+                        let mut sanitized = self.state(key)?.local;
+                        sanitize_matrix(&mut sanitized);
+                        SQuat::try_make_from_matrix(&sanitized).unwrap_or(SQuat {
+                            wxyz: [1.0, 0.0, 0.0, 0.0],
+                        })
+                    }
+                    Err(_) => return Err(FrameError::QuaternionFromMatrixUnavailable),
+                };
                 self.node_mut(key)?.state.rotation = rotation;
             }
             self.node_mut(key)?.state.flags |= 0xc;
@@ -3917,9 +4183,15 @@ impl I3dFrameGraph {
             for col in 0..3 {
                 let i = row * 4 + col;
                 let s = self.state(key)?;
-                self.node_mut(key)?.state.local.elements[i] =
-                    checked_f32_mul(s.local.elements[i], s.scale[row])
-                        .map_err(|_| FrameError::NumericDomain("local row scaling"))?;
+                let scaled = match checked_f32_mul(s.local.elements[i], s.scale[row]) {
+                    Ok(v) => v,
+                    Err(_) if permissive => sanitize_verified_scalar(
+                        sanitize_verified_scalar(s.local.elements[i])
+                            * sanitize_verified_scalar(s.scale[row]),
+                    ),
+                    Err(_) => return Err(FrameError::NumericDomain("local row scaling")),
+                };
+                self.node_mut(key)?.state.local.elements[i] = scaled;
             }
         }
         Ok(())
@@ -4000,6 +4272,7 @@ impl I3dFrameGraph {
         result
     }
     fn assemble_world(&mut self, key: FrameKey) -> Result<(), FrameError> {
+        let permissive = self.permissive_original_data;
         let s = *self.state(key)?;
         let parent = self.links(key)?.parent;
         let world = if let Some(p) = parent {
@@ -4007,29 +4280,57 @@ impl I3dFrameGraph {
                 return Err(error);
             }
             let right = self.state(p)?.world;
-            s.local
-                .try_mul_affine(&right)
-                .map_err(|_| FrameError::NumericDomain("matrix multiply"))?
+            match s.local.try_mul_affine(&right) {
+                Ok(w) => w,
+                Err(_) if permissive => {
+                    let mut lhs = s.local;
+                    let mut rhs = right;
+                    sanitize_matrix(&mut lhs);
+                    sanitize_matrix(&mut rhs);
+                    let mut w = lhs.mul_affine(&rhs);
+                    sanitize_matrix(&mut w);
+                    w
+                }
+                Err(_) => return Err(FrameError::NumericDomain("matrix multiply")),
+            }
         } else {
             s.local
         };
         let unavailable = |_| FrameError::NumericDomain("world scale");
-        let zy = checked_f32_add(s.scale[2], s.scale[1]).map_err(unavailable)?;
+        let add_scale = |a: f32, b: f32| -> Result<f32, FrameError> {
+            match checked_f32_add(a, b) {
+                Ok(v) => Ok(v),
+                Err(_) if permissive => Ok(sanitize_verified_scalar(
+                    sanitize_verified_scalar(a) + sanitize_verified_scalar(b),
+                )),
+                Err(e) => Err(unavailable(e)),
+            }
+        };
+        let mul_scale = |a: f32, b: f32| -> Result<f32, FrameError> {
+            match checked_f32_mul(a, b) {
+                Ok(v) => Ok(v),
+                Err(_) if permissive => Ok(sanitize_verified_scalar(
+                    sanitize_verified_scalar(a) * sanitize_verified_scalar(b),
+                )),
+                Err(e) => Err(unavailable(e)),
+            }
+        };
+        let zy = add_scale(s.scale[2], s.scale[1])?;
         // The parent branch adds X before the matrix copy; the root copies first.
         let total = if parent.is_some() {
-            Some(checked_f32_add(zy, s.scale[0]).map_err(unavailable)?)
+            Some(add_scale(zy, s.scale[0])?)
         } else {
             None
         };
         self.node_mut(key)?.state.world = world;
         let mut scale = match total {
             Some(v) => v,
-            None => checked_f32_add(zy, s.scale[0]).map_err(unavailable)?,
+            None => add_scale(zy, s.scale[0])?,
         };
         if let Some(p) = parent {
-            scale = checked_f32_mul(scale, self.state(p)?.world_scale).map_err(unavailable)?;
+            scale = mul_scale(scale, self.state(p)?.world_scale)?;
         }
-        scale = checked_f32_mul(scale, f32::from_bits(0x3eaaaaab)).map_err(unavailable)?;
+        scale = mul_scale(scale, f32::from_bits(0x3eaaaaab))?;
         let s = &mut self.node_mut(key)?.state;
         s.world_scale = scale;
         s.flags |= 0x20;
@@ -7872,5 +8173,108 @@ mod tests {
         assert!(frame_update_count_is_initial(0));
         assert!(!frame_update_count_is_initial(1));
         assert!(!frame_update_count_is_initial(u32::MAX));
+    }
+    #[test]
+    fn permissive_original_data_handles_link_to_and_assign_rotation_edge_cases() {
+        // 1. assign_rotation rejects subnormal/non-finite in strict mode, succeeds in permissive.
+        let mut strict = I3dFrameGraph::default();
+        assert!(!strict.permissive_original_data());
+        let sf = strict.insert(I3dFrameState::model()).unwrap();
+        let bad_q = SQuat {
+            wxyz: [f32::NAN, f32::from_bits(1), 0.0, 0.0],
+        };
+        assert_eq!(
+            strict.assign_rotation(sf, bad_q),
+            Err(FrameError::NumericDomain("Normalize"))
+        );
+
+        let mut perm = I3dFrameGraph::default();
+        perm.set_permissive_original_data(true);
+        assert!(perm.permissive_original_data());
+        let pf = perm.insert(I3dFrameState::model()).unwrap();
+        perm.assign_rotation(pf, bad_q).unwrap();
+        assert_eq!(perm.state(pf).unwrap().rotation.wxyz, [1.0, 0.0, 0.0, 0.0]);
+
+        // 2. LinkTo I3DLINK_UPDMATRIX with tiny unverified entry (`LinkTo multiply`).
+        let mut strict = I3dFrameGraph::default();
+        let sp = strict.insert(I3dFrameState::model()).unwrap();
+        let sc = strict.insert(I3dFrameState::model()).unwrap();
+        strict.projected_state_mut(sc).unwrap().world.elements[12] = 1e-15;
+        assert_eq!(
+            strict.link_to_with_flags(sc, Some(sp), I3DLINK_UPDMATRIX),
+            Err(FrameError::NumericDomain("LinkTo multiply"))
+        );
+
+        let mut perm = I3dFrameGraph::default();
+        perm.set_permissive_original_data(true);
+        let pp = perm.insert(I3dFrameState::model()).unwrap();
+        let pc = perm.insert(I3dFrameState::model()).unwrap();
+        perm.projected_state_mut(pc).unwrap().world.elements[12] = 1e-15;
+        perm.link_to_with_flags(pc, Some(pp), I3DLINK_UPDMATRIX)
+            .unwrap();
+        assert_eq!(perm.links(pc).unwrap().parent, Some(pp));
+
+        // 3. LinkTo I3DLINK_UPDMATRIX with collinear forward/up (`DirectionFromVectorsUnavailable`).
+        let mut strict = I3dFrameGraph::default();
+        let sp = strict.insert(I3dFrameState::model()).unwrap();
+        let sc = strict.insert(I3dFrameState::model()).unwrap();
+        {
+            let w = &mut strict.projected_state_mut(sc).unwrap().world.elements;
+            w[4..7].copy_from_slice(&[0.0, 0.0, 1.0]);
+            w[8..11].copy_from_slice(&[0.0, 0.0, 1.0]);
+        }
+        assert_eq!(
+            strict.link_to_with_flags(sc, Some(sp), I3DLINK_UPDMATRIX),
+            Err(FrameError::DirectionFromVectorsUnavailable)
+        );
+
+        let mut perm = I3dFrameGraph::default();
+        perm.set_permissive_original_data(true);
+        let pp = perm.insert(I3dFrameState::model()).unwrap();
+        let pc = perm.insert(I3dFrameState::model()).unwrap();
+        {
+            let w = &mut perm.projected_state_mut(pc).unwrap().world.elements;
+            w[4..7].copy_from_slice(&[0.0, 0.0, 1.0]);
+            w[8..11].copy_from_slice(&[0.0, 0.0, 1.0]);
+        }
+        perm.link_to_with_flags(pc, Some(pp), I3DLINK_UPDMATRIX)
+            .unwrap();
+        let local = perm.state(pc).unwrap().local.elements;
+        assert_eq!(&local[0..3], &[1.0, 0.0, 0.0]);
+        assert_eq!(&local[4..7], &[0.0, 1.0, 0.0]);
+        assert_eq!(&local[8..11], &[0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn assign_lensflare_parameter_respects_permissive_original_data() {
+        // Non-lensflare owner: strict rejects, permissive ignores cleanly.
+        let mut strict = I3dFrameGraph::default();
+        let sm = strict.insert(I3dFrameState::model()).unwrap();
+        assert_eq!(
+            strict.assign_lensflare_parameter(sm, LensflareParameter::Size, 1.0),
+            Err(FrameError::NumericDomain("lensflare owner"))
+        );
+
+        let mut perm = I3dFrameGraph::default();
+        perm.set_permissive_original_data(true);
+        let pm = perm.insert(I3dFrameState::model()).unwrap();
+        perm.assign_lensflare_parameter(pm, LensflareParameter::Size, 1.0)
+            .unwrap();
+
+        // Lensflare owner with subnormal/NaN input: strict rejects, permissive flushes to 0.0.
+        let sl = strict.insert(I3dFrameState::lensflare()).unwrap();
+        assert!(matches!(
+            strict.assign_lensflare_parameter(sl, LensflareParameter::Size, f32::from_bits(1)),
+            Err(FrameError::LensflareParameterUnavailable(_))
+        ));
+
+        let pl = perm.insert(I3dFrameState::lensflare()).unwrap();
+        perm.assign_lensflare_parameter(pl, LensflareParameter::Size, f32::from_bits(1))
+            .unwrap();
+        perm.assign_lensflare_parameter(pl, LensflareParameter::Intensity, f32::NAN)
+            .unwrap();
+        let params = perm.state(pl).unwrap().lensflare_parameters.unwrap();
+        assert_eq!(params.size, 0.0);
+        assert_eq!(params.intensity, 0.0);
     }
 }

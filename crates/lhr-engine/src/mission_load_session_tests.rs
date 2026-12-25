@@ -3625,3 +3625,51 @@ fn managed_loading_open_and_init_dispatch_on_one_surface_with_explicit_recovery(
         discard(&mut session);
     });
 }
+
+#[test]
+fn permissive_original_data_propagates_to_arena_collision_and_loader_world() {
+    let fixture = Fixture::new(None, None, None);
+    let mut session = fixture.session_without_hud();
+    assert!(!session.permissive_original_data());
+    assert!(!session.arena.permissive_original_data());
+    assert!(!session.collision.permissive_original_data());
+
+    session.set_permissive_original_data(true);
+    assert!(session.permissive_original_data());
+    assert!(session.arena.permissive_original_data());
+    assert!(session.collision.permissive_original_data());
+
+    let scene = session.arena.construct_scene_owner_prefix().unwrap();
+    session
+        .initialize_source_map(scene, "missions/synthetic/scene2.bin")
+        .unwrap();
+    assert!(session
+        .loader
+        .as_ref()
+        .unwrap()
+        .content
+        .actors
+        .world
+        .permissive_original_data());
+
+    session.set_permissive_original_data(false);
+    assert!(!session.permissive_original_data());
+    assert!(!session.arena.permissive_original_data());
+    assert!(!session.collision.permissive_original_data());
+    assert!(!session
+        .loader
+        .as_ref()
+        .unwrap()
+        .content
+        .actors
+        .world
+        .permissive_original_data());
+
+    for key in session.arena.scene(scene).unwrap().sectors {
+        session.arena.release(key.frame()).unwrap();
+    }
+    session
+        .arena
+        .destroy_empty_scene_base(scene.root())
+        .unwrap();
+}

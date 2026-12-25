@@ -6,24 +6,34 @@ use crate::native_transform::native_trig::car_resource_math as math;
 impl<B: VehicleInitBackend> CarEffectsBackend for VehicleFrameBackend<'_, B> {
     fn car_normalize_frame_quaternion(&mut self, frame: u32) -> Result<(), Self::Error> {
         let key = self.frame_key(frame)?;
+        let permissive = self.arena.graph.permissive_original_data();
         let state = self
             .arena
             .graph
             .projected_state_mut(key)
             .map_err(ModelError::from)?;
-        if !state.rotation.is_verified_input() {
+        if permissive {
+            crate::frame_transform::sanitize_quat(&mut state.rotation);
+        } else if !state.rotation.is_verified_input() {
             return Err(VehicleFrameError::NumericDomain("Normalize"));
         }
         state.rotation.normalize();
+        if permissive {
+            crate::frame_transform::sanitize_quat(&mut state.rotation);
+        }
         Ok(())
     }
     fn car_set_frame_rotation_matrix(&mut self, frame: u32) -> Result<(), Self::Error> {
         let key = self.frame_key(frame)?;
+        let permissive = self.arena.graph.permissive_original_data();
         let state = self
             .arena
             .graph
             .projected_state_mut(key)
             .map_err(ModelError::from)?;
+        if permissive {
+            crate::frame_transform::sanitize_quat(&mut state.rotation);
+        }
         state
             .local
             .try_set_rot3(state.rotation)
@@ -263,5 +273,32 @@ mod tests {
         assert_eq!(memory.read_word(0x1000).unwrap(), 3f32.to_bits());
         assert_eq!(memory.read_word(0x100c).unwrap(), 0xa5a5a5a5);
         assert_eq!(owner.cached_tracks().count(), 1);
+    }
+    #[test]
+    fn car_normalize_frame_quaternion_respects_permissive_original_data() {
+        let mut arena = ModelArena::default();
+        let model = arena.create_model().unwrap();
+        let root = model.root();
+        arena.graph.projected_state_mut(root).unwrap().rotation.wxyz = [1.0, 1e-20, 0.0, 0.0];
+        let mut memory = VehicleFrameMemory::default();
+        let frame_addr = {
+            let mut b = VehicleFrameBackend::new(&mut arena, &mut memory);
+            let addr = b.frame_address(root).unwrap();
+            assert_eq!(
+                b.car_normalize_frame_quaternion(addr),
+                Err(VehicleFrameError::NumericDomain("Normalize"))
+            );
+            addr
+        };
+        arena.graph.set_permissive_original_data(true);
+        {
+            let mut b = VehicleFrameBackend::new(&mut arena, &mut memory);
+            b.car_normalize_frame_quaternion(frame_addr).unwrap();
+            b.car_set_frame_rotation_matrix(frame_addr).unwrap();
+        }
+        assert_eq!(
+            arena.graph.state(root).unwrap().rotation.wxyz,
+            [1.0, 0.0, 0.0, 0.0]
+        );
     }
 }

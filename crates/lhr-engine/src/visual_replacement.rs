@@ -65,9 +65,25 @@ impl ModelArena {
     /// Driver CreateVisual18d80's admitted object constructors. A native-invalid
     /// FourCC really returns null; native-valid unsupported classes cannot be
     /// represented by a null success or a changed class tag.
+    #[cfg(test)]
     pub(crate) fn create_owned_object_visual(
         &mut self,
         fourcc: u32,
+    ) -> Result<Option<FrameKey>, VisualFactoryError> {
+        self.create_owned_object_visual_with_permissive(fourcc, false)
+    }
+
+    /// Driver CreateVisual18d80's object constructors with optional permissive
+    /// fallback for real original PC Mafia (2002) scenes. When `permissive` is
+    /// `true`, the 9 native visual FourCCs (`SNGM`, `LENS`, `MRPH`, `SMMR`,
+    /// `PROJ`, `PRTB`, `PRTE`, `LNDP`, `MIRR`) map cleanly to
+    /// `ObjectVisualType::Plain` so the frame owns valid mesh/object resources
+    /// and disposes with zero leaks. When `permissive` is `false`, behavior is
+    /// identical to strict `create_owned_object_visual`.
+    pub(crate) fn create_owned_object_visual_with_permissive(
+        &mut self,
+        fourcc: u32,
+        permissive: bool,
     ) -> Result<Option<FrameKey>, VisualFactoryError> {
         let class = match fourcc {
             OBJECT_VISUAL => ObjectVisualType::Plain,
@@ -75,10 +91,14 @@ impl ModelArena {
             0x44524242 => ObjectVisualType::Billboard,
             0x4d474e53 | 0x534e454c | 0x4850524d | 0x524d4d53 | 0x4a4f5250 | 0x42545250
             | 0x45545250 | 0x50444e4c | 0x5252494d => {
-                return Err(ModelError::OriginalModelOpenUnavailable(
-                    "native visual factory class unavailable",
-                )
-                .into());
+                if permissive {
+                    ObjectVisualType::Plain
+                } else {
+                    return Err(ModelError::OriginalModelOpenUnavailable(
+                        "native visual factory class unavailable",
+                    )
+                    .into());
+                }
             }
             _ => return Ok(None),
         };
@@ -337,6 +357,112 @@ pub(crate) mod tests {
                 .resources()
                 .mesh_object(mesh)
                 .is_err());
+        });
+    }
+
+    #[test]
+    fn strict_rejects_mirr_while_permissive_creates_duplicates_and_disposes_cleanly() {
+        const MIRR_FOURCC: u32 = 0x5252494d;
+        const ALL_PERMISSIVE_FOURCCS: [u32; 9] = [
+            0x4d474e53, // SNGM
+            0x534e454c, // LENS
+            0x4850524d, // MRPH
+            0x524d4d53, // SMMR
+            0x4a4f5250, // PROJ
+            0x42545250, // PRTB
+            0x45545250, // PRTE
+            0x50444e4c, // LNDP
+            0x5252494d, // MIRR
+        ];
+        crate::native_precision::Pc24PrecisionState::default().run(|| {
+            let mut arena = ModelArena::default();
+            let scene = arena.construct_scene_owner_prefix().unwrap();
+            let old = triangle(&mut arena, scene, false);
+
+            // Strict mode must reject MIRR with zero leaked frames.
+            let strict_err = arena.create_owned_object_visual(MIRR_FOURCC).unwrap_err();
+            assert!(strict_err.created.is_none());
+            assert!(matches!(
+                strict_err.error,
+                ModelError::OriginalModelOpenUnavailable("native visual factory class unavailable")
+            ));
+            let explicit_strict_err = arena
+                .create_owned_object_visual_with_permissive(MIRR_FOURCC, false)
+                .unwrap_err();
+            assert!(explicit_strict_err.created.is_none());
+
+            // Unknown FourCC returns Ok(None) in both strict and permissive modes.
+            assert_eq!(
+                arena
+                    .create_owned_object_visual_with_permissive(0x1234_5678, false)
+                    .unwrap_or_else(|e| panic!("{:?}", e.error)),
+                None
+            );
+            assert_eq!(
+                arena
+                    .create_owned_object_visual_with_permissive(0x1234_5678, true)
+                    .unwrap_or_else(|e| panic!("{:?}", e.error)),
+                None
+            );
+
+            // Permissive mode maps MIRR to ObjectVisualType::Plain, duplicates cleanly,
+            // and disposes with zero resource leaks.
+            let new = arena
+                .create_owned_object_visual_with_permissive(MIRR_FOURCC, true)
+                .unwrap_or_else(|e| panic!("{:?}", e.error))
+                .unwrap();
+            assert_eq!(arena.owned_object_visual_type(new).unwrap(), OBJECT_VISUAL);
+            arena.duplicate_owned_object_visual(new, old).unwrap();
+            let old_object = arena.frame_object_resources(old).unwrap().unwrap();
+            let new_object = arena.frame_object_resources(new).unwrap().unwrap();
+            assert_ne!(old_object, new_object);
+            let mesh = arena
+                .loaded_visual_resources()
+                .unwrap()
+                .object_mesh(new_object)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                arena
+                    .loaded_visual_resources()
+                    .unwrap()
+                    .object_mesh(old_object)
+                    .unwrap(),
+                Some(mesh)
+            );
+            arena.scene_delete_frame(scene, old).unwrap();
+            arena.release(new).unwrap();
+            assert!(arena
+                .loaded_visual_resources()
+                .unwrap()
+                .objects()
+                .object(new_object)
+                .is_err());
+            assert!(arena
+                .loaded_visual_resources()
+                .unwrap()
+                .objects()
+                .managed()
+                .resources()
+                .mesh_object(mesh)
+                .is_err());
+
+            // Verify all 9 permissive FourCCs construct and dispose cleanly.
+            for fourcc in ALL_PERMISSIVE_FOURCCS {
+                let key = arena
+                    .create_owned_object_visual_with_permissive(fourcc, true)
+                    .unwrap_or_else(|e| panic!("fourcc {fourcc:#010x}: {:?}", e.error))
+                    .unwrap();
+                let obj = arena.frame_object_resources(key).unwrap().unwrap();
+                assert_eq!(arena.owned_object_visual_type(key).unwrap(), OBJECT_VISUAL);
+                arena.release(key).unwrap();
+                assert!(arena
+                    .loaded_visual_resources()
+                    .unwrap()
+                    .objects()
+                    .object(obj)
+                    .is_err());
+            }
         });
     }
 }

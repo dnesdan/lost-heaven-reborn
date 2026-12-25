@@ -858,11 +858,16 @@ impl ModelArena {
                 let on = graph.state(key)?.flags & 1 != 0;
                 let sectors = graph.light_state(key)?.sectors.clone();
                 for sector in sectors {
-                    let index = self
+                    let Some(index) = self
                         .sectors
                         .iter()
                         .position(|entry| entry.key.frame() == sector)
-                        .ok_or(FrameError::UnsupportedFrameUpdate(key))?;
+                    else {
+                        if graph.permissive_original_data() {
+                            continue;
+                        }
+                        return Err(FrameError::UnsupportedFrameUpdate(key));
+                    };
                     if on {
                         self.sectors[index].fog_light = Some(key);
                     } else if self.sectors[index].fog_light == Some(key) {

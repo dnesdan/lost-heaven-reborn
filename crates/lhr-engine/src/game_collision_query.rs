@@ -23,7 +23,10 @@ use std::convert::Infallible;
 use lhr_assets::klz::{PrimitiveId, PrimitiveKind};
 
 use crate::{
-    collision_line::{line_in_tree_level_triangles, LineQuery, QueryError, Triangle},
+    collision_line::{
+        line_in_tree_level_triangles, line_in_tree_level_triangles_permissive, LineQuery,
+        QueryError, Triangle,
+    },
     collision_query::{
         prepare_line_query, test_line_v_grid_continue, CollisionLineOutputs, CollisionLineRequest,
         CollisionQueryError, CollisionTraversalState, StaticGridGeometry, StaticQueryGrid,
@@ -189,6 +192,7 @@ enum LevelCellFault {
 struct LevelStaticGrid<'a> {
     level: &'a CollisionLevel,
     geometry: StaticGridGeometry,
+    permissive: bool,
     last_static_hit: Cell<Option<PrimitiveId>>,
     cell_fault: Cell<Option<LevelCellFault>>,
 }
@@ -244,7 +248,7 @@ impl StaticQueryGrid for LevelStaticGrid<'_> {
                     return Err(CollisionQueryError::InvalidGrid);
                 };
                 let minimum = vertices[0][0];
-                if previous_min.is_some_and(|x| x > minimum) {
+                if !self.permissive && previous_min.is_some_and(|x| x > minimum) {
                     return Err(CollisionQueryError::Triangle(
                         QueryError::UnsortedCandidates,
                     ));
@@ -254,6 +258,9 @@ impl StaticQueryGrid for LevelStaticGrid<'_> {
                     continue;
                 }
                 if minimum > result.max_xz[0] {
+                    if self.permissive {
+                        continue;
+                    }
                     break;
                 }
                 let tri = Triangle {
@@ -262,9 +269,13 @@ impl StaticQueryGrid for LevelStaticGrid<'_> {
                     plane,
                     identity: STATIC_HIT_TAG,
                 };
-                if line_in_tree_level_triangles(std::slice::from_ref(&tri), &mut result)
-                    .map_err(CollisionQueryError::Triangle)?
-                {
+                let hit = if self.permissive {
+                    line_in_tree_level_triangles_permissive(std::slice::from_ref(&tri), &mut result)
+                } else {
+                    line_in_tree_level_triangles(std::slice::from_ref(&tri), &mut result)
+                }
+                .map_err(CollisionQueryError::Triangle)?;
+                if hit {
                     best_static = Some(primitive);
                 }
             } else {
@@ -607,6 +618,7 @@ impl GameCollision {
         let static_grid = LevelStaticGrid {
             level,
             geometry,
+            permissive: self.permissive_original_data(),
             last_static_hit: Cell::new(None),
             cell_fault: Cell::new(None),
         };

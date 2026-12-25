@@ -229,19 +229,21 @@ impl CarSourceBackend for SourceBackend<'_> {
             .vehicle
             .car_live_memory(&mut self.scratch)
             .ok_or("car conversion storage unavailable")?;
+        let permissive = self.arena.permissive_original_data();
         let mut backend = SourceMemory {
             frames: VehicleFrameBackend::new(self.arena, &mut self.services.memory)
                 .with_vehicle_tables(&mut self.services.tables),
             packed: Some(packed),
             parameters,
         };
-        car_convert_packed_vehicle_parameters(
+        car_convert_packed_vehicle_parameters_with_permissive(
             &mut backend,
             memory,
             self.identity,
             PACKED,
             PARAMETERS,
             false,
+            permissive,
         )
         .map_err(|e| format!("car packed conversion: {e:?}"))
     }
@@ -396,5 +398,65 @@ mod validity_tests {
             Some([0x11, 0x22].as_slice())
         );
         assert!(backend.parameters.read(0x4fc, 4).is_none());
+    }
+
+    #[test]
+    fn packed_car_conversion_sanitizes_operands_only_in_permissive_mode() {
+        let (mut state, mut scratch) = state();
+        let mut arena = ModelArena::default();
+        let mut host = VehicleFrameMemory::default();
+        let mut packed = CarDataBuffer::uninitialized(4385);
+        packed.write(0, &vec![0u8; 4385]);
+        // Subnormal at source + 0x19f * 4 and NaN at source + 0x1a0 * 4.
+        packed.write(0x19f * 4, &1u32.to_le_bytes());
+        packed.write(0x1a0 * 4, &f32::NAN.to_bits().to_le_bytes());
+        let mut parameters = CarDataBuffer::uninitialized(4388);
+        {
+            let mut memory = state.car_live_memory(&mut scratch).unwrap();
+            let mut backend = SourceMemory {
+                frames: VehicleFrameBackend::new(&mut arena, &mut host),
+                packed: Some(&packed),
+                parameters: &mut parameters,
+            };
+            memory
+                .write_word_with_backend(&mut backend, 0x10000 + 0x664, 1.0f32.to_bits())
+                .unwrap();
+            // Strict mode rejects subnormal operand.
+            let err = car_convert_packed_vehicle_parameters_with_permissive(
+                &mut backend,
+                memory.reborrow(),
+                0x10000,
+                PACKED,
+                PARAMETERS,
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err, CarGameInitUnavailable::NumericDomain("operand"));
+
+            // Permissive mode sanitizes subnormal/NaN operands to 0.0 and succeeds.
+            car_convert_packed_vehicle_parameters_with_permissive(
+                &mut backend,
+                memory.reborrow(),
+                0x10000,
+                PACKED,
+                PARAMETERS,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                memory
+                    .read_word_with_backend(&mut backend, 0x10000 + 0x20b4)
+                    .unwrap(),
+                0.0f32.to_bits()
+            );
+            assert_eq!(
+                memory
+                    .read_word_with_backend(&mut backend, 0x10000 + 0x20b8)
+                    .unwrap(),
+                0.0f32.to_bits()
+            );
+        }
     }
 }

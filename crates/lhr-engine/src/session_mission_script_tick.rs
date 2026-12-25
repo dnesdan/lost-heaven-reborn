@@ -2165,4 +2165,214 @@ mod tests {
             MissionOwnedCounts::default()
         );
     }
+
+    #[test]
+    fn detector_game_init_strict_rejects_and_permissive_isolates_empty_instruction_with_zero_leaks()
+    {
+        let empty_instr_source = b"commandblock 1\n   \ncommandblock 0";
+        let healthy_source =
+            b"commandblock 1\ndim_flt 1\ngetgametime 0\nsubtitle_add 7205\nmission_objectives 1960005\ncommandblock 0";
+
+        // 1. Strict mode (`permissive_original_data == false`):
+        //    `detector_game_init` with `EmptyInstruction` MUST still return `Err(...)`.
+        {
+            let fixture = ScriptTestFixture::new("detector-empty-instr-strict");
+            let mut body = Vec::new();
+            body.extend(detector_actor_chunk(
+                b"det_broken",
+                b"det_broken_prog",
+                empty_instr_source,
+            ));
+            fixture.write_mission(
+                "mise05",
+                &four_ds(&[dummy_frame(b"det_broken")]),
+                &scene2(&body),
+            );
+
+            let (mut session, scene) = open_test_mission(&fixture, "mise05");
+            assert!(!session.permissive_original_data());
+            let det_broken = {
+                let world = &session.loader().unwrap().content.actors.world;
+                assert!(!world.permissive_original_data());
+                world
+                    .owned_actor_references()
+                    .find(|&a| world.detector(a).is_ok())
+                    .unwrap()
+            };
+
+            let err = session
+                .detector_game_init_in_session(scene, det_broken)
+                .expect_err("strict mode must reject EmptyInstruction in C_detector::GameInit");
+            assert!(
+                err.contains("EmptyInstruction"),
+                "expected EmptyInstruction compile error, got: {err}"
+            );
+            {
+                let world = &session.loader().unwrap().content.actors.world;
+                let runtime = world
+                    .detector(det_broken)
+                    .unwrap()
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .expect("failed compile leaves CompileInterrupted runtime");
+                assert_eq!(runtime.stage, RuntimeStage::CompileInterrupted);
+            }
+
+            // `detector_game_done_in_session` must skip `done_fresh_runtime` and
+            // call `discard_runtime_host()` cleanly with zero leaks.
+            session.detector_game_done_in_session(det_broken).unwrap();
+            {
+                let world = &session.loader().unwrap().content.actors.world;
+                assert!(world
+                    .detector(det_broken)
+                    .unwrap()
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .is_none());
+                assert!(!world.program_disposal_pending());
+            }
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+
+        // 2. Permissive mode (`permissive_original_data == true`):
+        //    `detector_game_init` tolerates `EmptyInstruction`, leaves the broken
+        //    detector in `CompileInterrupted` (`not_saved == true`), live script
+        //    ticking and `tick_owned_detector_programs` skip it while healthy
+        //    sibling detectors run cleanly, and teardown disposes all resources
+        //    with zero leaks (verified for both `detector_game_done_in_session`
+        //    and `release_mission_script_tick_state` teardown paths).
+        for use_explicit_done in [true, false] {
+            let tag = if use_explicit_done {
+                "detector-empty-instr-perm-done"
+            } else {
+                "detector-empty-instr-perm-release"
+            };
+            let fixture = ScriptTestFixture::new(tag);
+            let mut body = Vec::new();
+            body.extend(detector_actor_chunk(
+                b"det_broken",
+                b"det_broken_prog",
+                empty_instr_source,
+            ));
+            body.extend(detector_actor_chunk(
+                b"det_healthy",
+                b"det_healthy_prog",
+                healthy_source,
+            ));
+            fixture.write_mission(
+                "mise05",
+                &four_ds(&[dummy_frame(b"det_broken"), dummy_frame(b"det_healthy")]),
+                &scene2(&body),
+            );
+
+            let (mut session, scene) = open_test_mission(&fixture, "mise05");
+            session.set_permissive_original_data(true);
+            assert!(session.permissive_original_data());
+
+            let detectors: Vec<ActorReferenceId> = {
+                let world = &session.loader().unwrap().content.actors.world;
+                assert!(world.permissive_original_data());
+                world
+                    .owned_actor_references()
+                    .filter(|&a| world.detector(a).is_ok())
+                    .collect()
+            };
+            assert_eq!(detectors.len(), 2);
+            let (det_broken, det_healthy) = (detectors[0], detectors[1]);
+
+            session
+                .detector_game_init_in_session(scene, det_broken)
+                .expect("permissive C_detector::GameInit must tolerate EmptyInstruction");
+            session
+                .detector_game_init_in_session(scene, det_healthy)
+                .expect("healthy sibling C_detector::GameInit must succeed");
+            session.actors_game_init_entered = true;
+
+            {
+                let world = &session.loader().unwrap().content.actors.world;
+                assert_eq!(
+                    world.state(det_broken).unwrap().bytes_64_65[1],
+                    1,
+                    "CompileInterrupted detector has 0 active instructions so not_saved (+0x65) must be 1"
+                );
+                let broken_rt = world
+                    .detector(det_broken)
+                    .unwrap()
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .expect("permissive compile typo leaves CompileInterrupted runtime");
+                assert_eq!(broken_rt.stage, RuntimeStage::CompileInterrupted);
+                let healthy_rt = world
+                    .detector(det_healthy)
+                    .unwrap()
+                    .program()
+                    .unwrap()
+                    .runtime()
+                    .expect("healthy detector runtime must be Ready");
+                assert_eq!(healthy_rt.stage, RuntimeStage::Ready);
+            }
+
+            // Read-only frontier diagnostic reports the `CompileInterrupted` detector.
+            let frontier = session.detector_schedule_frontier();
+            assert_eq!(frontier.len(), 1);
+            assert_eq!(frontier[0].identity, det_broken.identity());
+            assert_eq!(frontier[0].stage, RuntimeStage::CompileInterrupted);
+
+            // Live mission script ticks isolate `det_broken` and run `det_healthy`.
+            let mut script_state = MissionScriptTickState::new();
+            let r1 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+            assert_eq!(r1.detector_programs_ticked, 1);
+            assert_eq!(r1.newly_isolated_actors, 1);
+            assert_eq!(r1.total_isolated_actors, 1);
+            assert!(script_state.is_actor_paused(det_broken, ActorProgramKind::Detector));
+            assert!(!script_state.is_actor_paused(det_healthy, ActorProgramKind::Detector));
+            assert_eq!(
+                script_state.frontiers[0].stage,
+                RuntimeStage::CompileInterrupted
+            );
+            assert_eq!(session.game_state().objectives(), &[1_960_005]);
+            assert_eq!(
+                session.game_state().subtitles(),
+                &[StagedSubtitle::Simple(7205)]
+            );
+
+            // Second live tick continues skipping `det_broken` without errors.
+            let r2 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+            assert_eq!(r2.detector_programs_ticked, 1);
+            assert_eq!(r2.newly_isolated_actors, 0);
+            assert_eq!(r2.total_isolated_actors, 1);
+
+            // Direct host detector pass (`tick_owned_detector_programs`) also skips
+            // `CompileInterrupted` in permissive mode without error.
+            let mut budget = DispatchBudget::new(1024).unwrap();
+            let mut diag = LiveMissionScriptDiagnostic::default();
+            let stepped = session
+                .tick_owned_detector_programs(16, &mut budget, &mut diag, GAME_INIT_PROGRAM_LOCALES)
+                .unwrap();
+            assert_eq!(stepped, 1);
+
+            if use_explicit_done {
+                session.detector_game_done_in_session(det_broken).unwrap();
+                session.detector_game_done_in_session(det_healthy).unwrap();
+            }
+            release_mission_script_tick_state(&mut session, &mut script_state);
+            assert_eq!(script_state, MissionScriptTickState::default());
+            {
+                let world = &session.loader().unwrap().content.actors.world;
+                assert!(!world.program_disposal_pending());
+            }
+            session.discard_terminal().unwrap();
+            assert_eq!(
+                session.owned_counts().unwrap(),
+                MissionOwnedCounts::default()
+            );
+        }
+    }
 }

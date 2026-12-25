@@ -714,6 +714,19 @@ impl MissionActorLoader {
                                 self.pending_load_data = None;
                                 return Ok(());
                             }
+                            if self.world.permissive_original_data()
+                                && self
+                                    .current_kind
+                                    .is_some_and(is_permissive_original_actor_kind)
+                            {
+                                // Permissive original-data fallback: remaining
+                                // Game.exe actor kinds constructed as base
+                                // C_actor skip class-specific CT_ACTORDATA
+                                // payloads cleanly and advance to the chunk end.
+                                self.cursor = field.offset + 6;
+                                self.pending_load_data = None;
+                                return Ok(());
+                            }
                             return Err(format!(
                                 "unimplemented actor kind {:?} virtual LoadData+50; actor prefix retained",
                                 self.current_kind
@@ -1444,5 +1457,105 @@ mod tests {
         );
         assert_eq!(loader.world.state(a).unwrap().byte_66, 1);
         assert!(loader.pending_load_data.is_none());
+    }
+    #[test]
+    fn permissive_original_data_loads_all_ten_remaining_actor_kinds_and_skips_payloads() {
+        let backing = SourceBacking {
+            storage: Some(ActorStorageId(9)),
+            capacity: 16,
+        };
+        let mut world = ActorWorld::new(0, 0, backing, backing, backing).unwrap();
+        world.set_permissive_original_data(true);
+        let frames: Vec<_> = PERMISSIVE_ORIGINAL_ACTOR_KINDS
+            .iter()
+            .map(|kind| {
+                let mut f = frame(1, None, [0.; 3]);
+                f.name_bytes = format!("perm_{kind}").into_bytes();
+                f
+            })
+            .collect();
+        let mut model = MaterializedModel::from_parsed(Arc::new(lhr_assets::Model {
+            materials: vec![],
+            frames,
+        }))
+        .unwrap();
+        let mut map = OriginalLoadMap::for_preceding_loader();
+        let mut published = Vec::new();
+        for (i, &kind) in PERMISSIVE_ORIGINAL_ACTOR_KINDS.iter().enumerate() {
+            let name = format!("perm_{kind}");
+            let r = ModelFrameLookup::borrow(model.arena(), true)
+                .reference(model.source_frame_keys()[i])
+                .unwrap();
+            map.publish_loaded_frame(model.arena(), name.as_bytes(), r)
+                .unwrap();
+            published.push((kind, r));
+        }
+        let mut records = Vec::new();
+        for &kind in &PERMISSIVE_ORIGINAL_ACTOR_KINDS {
+            let mut name_nul = format!("perm_{kind}").into_bytes();
+            name_nul.push(0);
+            records.extend(chunk(
+                0xae21,
+                &[
+                    chunk(0xae23, &name_nul),
+                    chunk(0xae22, &kind.to_le_bytes()),
+                    chunk(0xae24, &[0xde, 0xad, 0xbe, 0xef, kind as u8]),
+                ]
+                .concat(),
+            ));
+        }
+        let bytes = chunk(0x4c53, &chunk(0xae20, &records));
+        let mut loader = MissionActorLoader::new(world, map);
+        let mut storage = Storage::default();
+        loader
+            .load_collection(
+                collection(&bytes),
+                model.arena_mut(),
+                None,
+                &[],
+                &mut storage,
+            )
+            .unwrap();
+        assert_eq!(storage.next, 10);
+        assert_eq!(loader.cursor, bytes.len());
+        assert!(loader.pending_load_data.is_none());
+        assert!(loader.interrupted_offset.is_none());
+        let primary = loader.world.source(ActorSource::Primary).to_vec();
+        assert_eq!(primary.len(), 10);
+        for ((kind, frame_ref), slot) in published.into_iter().zip(primary.iter()) {
+            let actor = slot.unwrap();
+            let state = loader.world.state(actor).unwrap();
+            assert_eq!(state.vtable, ActorVtable::Base);
+            assert_eq!(state.actor_type(), kind);
+            assert_eq!(state.frame, Some(frame_ref));
+            assert_eq!(state.byte_66, 1);
+            assert_eq!(
+                ModelActorFrames::borrow(model.arena_mut(), true)
+                    .actor_data(frame_ref)
+                    .unwrap(),
+                FrameActorData::Present(Some(actor))
+            );
+        }
+        for slot in primary.into_iter().rev() {
+            let actor = slot.unwrap();
+            loader.world.unload_actor(Some(actor));
+            let frames = ModelActorFrames::borrow(model.arena_mut(), true);
+            assert_eq!(
+                loader
+                    .world
+                    .release(
+                        actor,
+                        &mut ReleaseFrames {
+                            frames,
+                            backend: &mut storage,
+                        },
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(loader.world.actor_count, 0);
+        assert!(loader.world.source(ActorSource::Primary).is_empty());
+        assert!(loader.world.source(ActorSource::Static).is_empty());
     }
 }

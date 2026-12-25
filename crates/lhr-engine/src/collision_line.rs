@@ -228,6 +228,83 @@ pub fn line_in_tree_level_triangles(
     Ok(hit)
 }
 
+fn sanitize_line_scalar(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-11 {
+        0.0
+    } else {
+        v.clamp(-1e11, 1e11)
+    }
+}
+
+/// Permissive counterpart of [`line_in_tree_level_triangles`] for original
+/// collision data. Flushes non-finite/subnormal/`< 1e-11` scalars to `0.0`,
+/// sorts each eligible triangle's 3 vertices by `v[0]` ascending, sorts the
+/// candidate list by `vertices[0][0]` ascending, and evaluates via strict
+/// [`line_in_tree_level_triangles`] (skipping degenerate triangles that still
+/// trigger [`QueryError::NumericDomain`]).
+pub fn line_in_tree_level_triangles_permissive(
+    candidates: &[Triangle],
+    query: &mut LineQuery,
+) -> Result<bool, QueryError> {
+    let mut sanitized_query = *query;
+    for value in sanitized_query
+        .origin
+        .iter_mut()
+        .chain(sanitized_query.delta.iter_mut())
+        .chain(sanitized_query.min_xz.iter_mut())
+        .chain(sanitized_query.max_xz.iter_mut())
+        .chain(std::iter::once(&mut sanitized_query.best_fraction))
+    {
+        *value = sanitize_line_scalar(*value);
+    }
+    if sanitized_query.min_xz[0] > sanitized_query.max_xz[0]
+        || sanitized_query.min_xz[1] > sanitized_query.max_xz[1]
+    {
+        return Err(QueryError::InvalidBounds);
+    }
+
+    let mut prepared: Vec<Triangle> = Vec::with_capacity(candidates.len());
+    for triangle in candidates {
+        if triangle.properties & sanitized_query.reject_mask != 0 {
+            continue;
+        }
+        if triangle.properties & 0xa0 != 0 {
+            return Err(QueryError::UnsupportedVolume);
+        }
+        if !(1..=7).contains(&(triangle.properties as u8)) {
+            return Err(QueryError::UnsupportedClassification);
+        }
+        let mut tri = *triangle;
+        for vertex in &mut tri.vertices {
+            for value in vertex {
+                *value = sanitize_line_scalar(*value);
+            }
+        }
+        for value in &mut tri.plane {
+            *value = sanitize_line_scalar(*value);
+        }
+        tri.vertices.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        prepared.push(tri);
+    }
+    prepared.sort_by(|a, b| a.vertices[0][0].total_cmp(&b.vertices[0][0]));
+
+    let mut hit = false;
+    for triangle in &prepared {
+        match line_in_tree_level_triangles(std::slice::from_ref(triangle), &mut sanitized_query) {
+            Ok(true) => hit = true,
+            Ok(false) => {}
+            Err(QueryError::NumericDomain) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if hit {
+        query.best_fraction = sanitized_query.best_fraction;
+        query.normal = sanitized_query.normal;
+        query.primitive = sanitized_query.primitive;
+    }
+    Ok(hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +462,47 @@ mod tests {
             Err(QueryError::NumericDomain)
         );
         assert_eq!(query, sentinel);
+    }
+
+    #[test]
+    fn permissive_line_triangles_sorts_vertices_candidates_and_flushes_subnormals() {
+        let (mut tri_b, mut query) = fixture(3);
+        // Unsorted vertices + subnormal normal noise.
+        tri_b.vertices = [
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [0.0, f32::from_bits(1), 0.0],
+        ];
+        tri_b.plane[0] = f32::from_bits(1);
+        tri_b.identity = 77;
+        // A second candidate with higher min_x placed BEFORE tri_b (unsorted candidates).
+        let mut tri_a = tri_b;
+        tri_a.vertices = [[5.0, 0.0, 0.0], [3.0, 0.0, 2.0], [3.0, 0.0, 0.0]];
+        tri_a.identity = 88;
+
+        // Strict path rejects unsorted/subnormal inputs.
+        let mut strict_query = query;
+        assert_eq!(
+            line_in_tree_level_triangles(&[tri_a, tri_b], &mut strict_query),
+            Err(QueryError::NumericDomain)
+        );
+        tri_a.vertices[2][1] = 0.0;
+        tri_a.plane[0] = 0.0;
+        tri_b.vertices[2][1] = 0.0;
+        tri_b.plane[0] = 0.0;
+        assert_eq!(
+            line_in_tree_level_triangles(&[tri_a, tri_b], &mut strict_query),
+            Err(QueryError::UnsortedVertices)
+        );
+
+        // Permissive path sorts vertices + candidates, flushes subnormals, and hits tri_b.
+        tri_b.vertices[2][1] = f32::from_bits(1);
+        tri_b.plane[0] = f32::from_bits(1);
+        assert_eq!(
+            line_in_tree_level_triangles_permissive(&[tri_a, tri_b], &mut query),
+            Ok(true)
+        );
+        assert_eq!(query.primitive, Some(77));
+        assert_eq!(query.best_fraction.to_bits(), 0.5_f32.to_bits());
     }
 }

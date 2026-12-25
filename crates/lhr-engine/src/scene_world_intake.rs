@@ -158,8 +158,12 @@ impl ModelArena {
             let bytes = installation
                 .read_original_path(&path)
                 .map_err(|e| ModelError::Asset(e.to_string()))?;
-            let source = lhr_assets::parse_four_ds_scene_billboards(&bytes)
-                .map_err(|e| ModelError::Asset(e.to_string()))?;
+            let source = if self.permissive_original_data() {
+                lhr_assets::parse_four_ds_scene_billboards_permissive(&bytes)
+            } else {
+                lhr_assets::parse_four_ds_scene_billboards(&bytes)
+            }
+            .map_err(|e| ModelError::Asset(e.to_string()))?;
             let count = |len: usize| {
                 u16::try_from(len)
                     .map_err(|_| ModelError::Asset("4DS entry count exceeds its u16 field".into()))
@@ -226,6 +230,7 @@ impl ModelArena {
         for (index, frame) in source.frames.iter().enumerate() {
             let admitted = match (frame.kind, frame.visual) {
                 (1, Some(0 | 4)) | (6, None) | (5, None) => true,
+                (1, Some(5)) if self.permissive_original_data() => frame.morph.is_some(),
                 (1, Some(6)) => frame.lensflare.is_some(),
                 (1, Some(8)) => frame.mirror.is_some(),
                 _ => false,

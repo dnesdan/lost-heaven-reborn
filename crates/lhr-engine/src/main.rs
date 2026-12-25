@@ -2726,42 +2726,92 @@ impl ApplicationHandler for App {
 
 const MENU_WINDOW_TITLE: &str = "Lost Heaven Reborn — original menu / static scene inspection";
 
-/// Verified real Mafia (2002) scenes selectable from the Czech Main Menu (`3` / `S`).
+/// Verified real Mafia (2002) scenes selectable from the Czech Main Menu (`3` / `S`) —
+/// all 79/79 original PC scenes from `a1.dta` + `a8.dta` verified in DX12 with `zero_leaks=true`.
 pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("MISE01", "Mise 01 — Nabídka, která se neodmítá"),
     ("00menu", "00menu — 3D Hlavní menu"),
-    ("autosalon", "Autosalon"),
+    ("TUTORIAL", "Výuka — Sklad (Tutorial)"),
+    ("EXTREME", "Volná jízda — Extrémní"),
+    ("autosalon", "Autosalon (Encyklopedie aut)"),
     ("intro", "Intro — Lost Heaven"),
+    ("02NORMANCELA", "Prolog — Kavárna (Detektiv Norman)"),
     ("intermezzo02", "Intermezzo 02"),
     ("intermezzo03", "Intermezzo 03"),
     ("intermezzo4", "Intermezzo 04"),
     ("fmv intermezzo05", "Intermezzo 05"),
     ("fmv konec", "Konec hry (FMV)"),
-    ("mise02-ulicka", "Mise 02 — Ulička"),
-    ("mise02a-taxi", "Mise 02a — Taxikář"),
-    ("mise03-morello", "Mise 03 — Molotov Party"),
+    ("mise02-ulicka", "Mise 02 — Uprchlík (Ulička)"),
+    ("mise02a-taxi", "Mise 02a — Uprchlík (Taxikář)"),
+    ("MISE02-SALIERY", "Mise 02 — Salieriho bar"),
+    ("MISE03-SALIERY", "Mise 03 — Molotov Party (Salieriho bar)"),
+    ("mise03-morello", "Mise 03 — Molotov Party (Morellův dvůr)"),
+    ("MISE03-SALIERYKONEC", "Mise 03 — Molotov Party (Návrat)"),
+    ("MISE04-SALIERY", "Mise 04 — Běžná rutina (Salieriho bar)"),
     ("mise04-mesto", "Mise 04 — Běžná rutina (Město)"),
     ("mise04-krajina", "Mise 04 — Běžná rutina (Venkov)"),
+    (
+        "MISE04-MOTOREST",
+        "Mise 04 — Běžná rutina (Clarkův motorest)",
+    ),
+    ("MISE05-SALIERY", "Mise 05 — Fairplay (Salieriho bar)"),
     ("mise05-mesto", "Mise 05 — Fairplay (Město)"),
+    ("MISE06-SALIERY", "Mise 06 — Fairplay (Závod — Bar)"),
     ("mise06-autodrom", "Mise 06 — Fairplay (Autodrom)"),
     ("mise06-mesto", "Mise 06 — Fairplay (Závod — Město)"),
     ("mise06-oslava", "Mise 06 — Oslava"),
+    ("MISE07-SALIERY", "Mise 07 — Sára (Salieriho bar)"),
+    ("MISE07-SARA", "Mise 07 — Sára (Noční doprovod)"),
+    ("MISE07B-SALIERY", "Mise 07b — Radši si zvykej (Bar)"),
+    (
+        "MISE07B-CHULIGANI",
+        "Mise 07b — Radši si zvykej (Chuligáni)",
+    ),
+    ("mise08-mesto", "Mise 08 — Kněz (Město)"),
     ("mise08-hotel", "Mise 08 — Kněz (Hotel Corleone)"),
     ("mise08-kostel", "Mise 08 — Kněz (Kostel)"),
-    ("mise08-mesto", "Mise 08 — Kněz (Město)"),
-    ("mise09-krajina", "Mise 09 — Výlet do přírody (Venkov)"),
-    ("mise11-mesto", "Mise 11 — Návštěva lepších lidí"),
-    ("mise12-garage", "Mise 12 — Garáž"),
+    ("MISE09-SALIERY", "Mise 09 — Výlet do přírody (Bar)"),
+    ("MISE09-MESTO", "Mise 09 — Výlet do přírody (Město)"),
+    ("mise09-krajina", "Mise 09 — Výlet do přírody (Farma)"),
+    ("MISE09-PREJIMKA", "Mise 09 — Výlet do přírody (Přejímka)"),
+    ("MISE10-SALIERY", "Mise 10 — Omerta (Salieriho bar)"),
+    ("MISE10-MESTO", "Mise 10 — Omerta (Město)"),
+    ("MISE10-LETISTE", "Mise 10 — Omerta (Letiště)"),
+    ("MISE11-SALIERY", "Mise 11 — Návštěva lepších lidí (Bar)"),
+    ("mise11-mesto", "Mise 11 — Návštěva lepších lidí (Město)"),
+    ("MISE11-VILA", "Mise 11 — Návštěva lepších lidí (Vila)"),
+    ("MISE12-SALIERY", "Mise 12 — Skvělý obchod (Salieriho bar)"),
+    ("MISE12-MESTO", "Mise 12 — Skvělý obchod (Město)"),
+    ("mise12-garage", "Mise 12 — Skvělý obchod (Garáž)"),
     ("mise13-mesto", "Mise 13 — Bon Appétit (Město)"),
+    (
+        "MISE13-RESTAURACE",
+        "Mise 13 — Bon Appétit (Pepeho restaurace)",
+    ),
+    ("MISE13-MESTO2", "Mise 13 — Bon Appétit (Útok)"),
+    ("MISE13-ZRADCE", "Mise 13 — Bon Appétit (Zrádce Carlo)"),
+    ("MISE14-SALIERY", "Mise 14 — Všechno nejlepší (Bar)"),
     ("mise14-mesto", "Mise 14 — Všechno nejlepší (Město)"),
     ("mise14-parnik", "Mise 14 — Všechno nejlepší (Parník)"),
+    ("mise15-saliery", "Mise 15 — Bastard se štěstím (Bar)"),
     ("mise15-mesto", "Mise 15 — Bastard se štěstím (Město)"),
-    ("mise16-krajina", "Mise 16 — Jen tak pro radost (Venkov)"),
-    ("mise16-mesto", "Mise 16 — Jen tak pro radost (Město)"),
+    ("MISE15-PRISTAV", "Mise 15 — Bastard se štěstím (Přístav)"),
+    ("MISE16-SALIERY", "Mise 16 — Smetánka (Salieriho bar)"),
+    ("mise16-mesto", "Mise 16 — Smetánka (Město)"),
+    ("mise16-krajina", "Mise 16 — Smetánka (Venkov)"),
+    ("MISE16-LETISTE", "Mise 16 — Smetánka (Letiště)"),
+    ("mise17-saliery", "Mise 17 — Volební kampaň (Bar)"),
     ("mise17-mesto", "Mise 17 — Volební kampaň (Město)"),
-    ("mise18-mesto", "Mise 18 — Kousek štěstí (Město)"),
-    ("mise18-pristav", "Mise 18 — Přístav"),
+    ("mise17-vezeni", "Mise 17 — Volební kampaň (Stará věznice)"),
+    ("MISE18-SALIERY", "Mise 18 — Jen tak pro radost (Bar)"),
+    ("mise18-mesto", "Mise 18 — Jen tak pro radost (Město)"),
+    ("mise18-pristav", "Mise 18 — Jen tak pro radost (Přístav)"),
+    ("MISE19-PAULI", "Mise 19 — Melouch (Paulieho byt)"),
     ("mise19-mesto", "Mise 19 — Melouch (Město)"),
+    ("mise19-banka", "Mise 19 — Melouch (Banka)"),
+    ("MISE20-PAULI", "Mise 20 — Smrt umění (Paulieho byt)"),
+    ("MISE20-MESTO", "Mise 20 — Smrt umění (Město)"),
+    ("MISE20-GALERY", "Mise 20 — Smrt umění (Galerie)"),
     ("freeride", "Volná jízda — Město (Den)"),
     ("freeridenoc", "Volná jízda — Město (Noc)"),
     ("freeitaly", "Volná jízda — Malá Itálie"),
@@ -2877,6 +2927,30 @@ fn resolve_menu_shell_transition(
             MenuShellPhase::MainMenu,
             MenuShellInput::ShortcutKey(KeyCode::KeyF | KeyCode::Digit2),
         ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::FreeRide),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Tutorial))
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyT | KeyCode::Digit7),
+        ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+            "TUTORIAL".to_string(),
+        )),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Extreme))
+        | (
+            MenuShellPhase::MainMenu,
+            MenuShellInput::ShortcutKey(KeyCode::KeyX | KeyCode::Digit8),
+        ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+            "EXTREME".to_string(),
+        )),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Intro)) => {
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "intro".to_string(),
+            ))
+        }
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Carcyclopedia)) => {
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "autosalon".to_string(),
+            ))
+        }
         (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::LoadGame))
         | (MenuShellPhase::MainMenu, MenuShellInput::ClickLoadGameButton)
         | (
@@ -3981,6 +4055,10 @@ impl ApplicationHandler for MainShellApp {
                             | KeyCode::Digit5
                             | KeyCode::KeyO
                             | KeyCode::Digit6
+                            | KeyCode::KeyT
+                            | KeyCode::Digit7
+                            | KeyCode::KeyX
+                            | KeyCode::Digit8
                             | KeyCode::Escape => {
                                 let transition = resolve_menu_shell_transition(
                                     &self.state.phase(),
@@ -5025,7 +5103,7 @@ fn run() -> Result<(), String> {
     println!("Application state: {mode:?}");
     if ui.is_some() {
         println!(
-            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (39 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
+            "Czech Main Menu ready: 1 = Nová hra (MISE01), 2/F = Volná jízda, 3/S = Výběr scény (79/79 scén), 4/N = Režim Volné jízdy, 5/L = Nahrát hru (Slot 1), 6/O = Nastavení, 7/T = Výuka (Tutorial), 8/X = Extrémní jízda, Tab/M = Mapa Lost Heaven, F5 = Omezovač 60 km/h, Esc = Pauza / Konec"
         );
     }
     println!(
@@ -6505,8 +6583,11 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
-        assert_eq!(VERIFIED_SCENES.len(), 39);
+        assert_eq!(VERIFIED_SCENES.len(), 79);
         assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "TUTORIAL"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "EXTREME"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "02NORMANCELA"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
         assert!(VERIFIED_SCENES
             .iter()
@@ -6515,8 +6596,20 @@ mod menu_live_gameplay_state_machine_tests {
         assert!(VERIFIED_SCENES
             .iter()
             .any(|(id, _)| *id == "mise09-krajina"));
+        assert!(VERIFIED_SCENES
+            .iter()
+            .any(|(id, _)| *id == "MISE10-LETISTE"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "MISE11-VILA"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise14-parnik"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise15-mesto"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise17-vezeni"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "mise19-banka"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "MISE20-GALERY"));
+        let unique: std::collections::HashSet<String> = VERIFIED_SCENES
+            .iter()
+            .map(|(id, _)| id.to_ascii_lowercase())
+            .collect();
+        assert_eq!(unique.len(), 79, "all 79 verified scene IDs must be unique");
         for (scene_id, _) in VERIFIED_SCENES {
             let launch = MenuGameplayLaunch::CustomMission((*scene_id).to_string());
             let cfg = launch.build_config(PathBuf::from("game"), [1280, 720], false);
@@ -6561,8 +6654,64 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_scene_selector_overlay(idx);
         assert_eq!(overlay.title, "Výběr scény / mise");
-        assert_eq!(overlay.items.len(), 39);
+        assert_eq!(overlay.items.len(), 79);
         assert_eq!(overlay.selected_index, 1);
+
+        // Verify Tutorial, Freeride Extreme, Intro, and Carcyclopedia Main Menu actions.
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ActivateAction(menu::Action::Tutorial)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "TUTORIAL".into()
+            ))
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ShortcutKey(KeyCode::KeyT)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "TUTORIAL".into()
+            ))
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ActivateAction(menu::Action::Extreme)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "EXTREME".into()
+            ))
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ShortcutKey(KeyCode::KeyX)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "EXTREME".into()
+            ))
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ActivateAction(menu::Action::Intro)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "intro".into()
+            ))
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ActivateAction(menu::Action::Carcyclopedia)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
+                "autosalon".into()
+            ))
+        );
 
         // Enter launches CustomMission("00menu") and closes selector.
         assert_eq!(

@@ -594,6 +594,13 @@ impl ActorWorld {
     ///
     /// Stops after the base keep the effects already made; a failed
     /// compile leaves the program's interrupted runtime with its owner.
+    /// When [`Self::permissive_original_data`] is enabled, a
+    /// [`crate::original_program::RuntimeError::Compile`] error from
+    /// `C_program::Init` is tolerated (matching native `void C_program::Init()`
+    /// for retail script typos such as `EmptyInstruction` in `MISE05-SALIERY`,
+    /// `MISE16-SALIERY`, and `TUTORIAL`): the runtime remains in
+    /// `CompileInterrupted`, instruction count is treated as 0 (setting
+    /// `not_saved = true`), and `GameInit` completes cleanly.
     pub fn detector_game_init<B: crate::original_program::RuntimeBackend>(
         &mut self,
         arena: &mut ModelArena,
@@ -603,19 +610,36 @@ impl ActorWorld {
     ) -> Result<(), String> {
         self.detector_game_init_admission(arena, actor)?;
         self.base_game_init(arena, scene, actor)?;
+        let permissive = self.permissive_original_data();
         let instructions = self
             .with_program_dispatch_lease(actor, ActorProgramKind::Detector, |_, program| {
                 program
                     .set_owner(Some(actor))
                     .map_err(|error| arena_error("C_program actor = this", error))?;
-                program
-                    .init_fresh_runtime(effects)
-                    .map_err(|error| arena_error("C_program::Init", error))?;
-                Ok::<usize, String>(
-                    program
-                        .runtime()
-                        .map_or(0, |runtime| runtime.instructions.active().len()),
-                )
+                match program.init_fresh_runtime(effects) {
+                    Ok(_) => {}
+                    Err(crate::original_program::RuntimeError::Compile(_)) if permissive => {
+                        // Native `C_detector::GameInit` (`0x432a00`,
+                        // `game/actors/C_detector.cpp:56-73`) calls void
+                        // `C_program::Init()` and continues mission boot even
+                        // when a retail detector script contains a compile typo
+                        // (e.g. `EmptyInstruction` in `MISE05-SALIERY`,
+                        // `MISE16-SALIERY`, and `TUTORIAL`). Leave the runtime
+                        // in `CompileInterrupted` so live script ticks isolate
+                        // it and teardown discards it with zero leaks.
+                    }
+                    Err(error) => {
+                        return Err(arena_error("C_program::Init", error));
+                    }
+                }
+                Ok::<usize, String>(match program.runtime() {
+                    Some(runtime)
+                        if runtime.stage == crate::original_program::RuntimeStage::Ready =>
+                    {
+                        runtime.instructions.active().len()
+                    }
+                    Some(_) | None => 0,
+                })
             })
             .map_err(|error| arena_error("C_detector::GameInit program", error))??;
         let i = self.index(actor).unwrap();
@@ -632,6 +656,45 @@ impl ActorWorld {
             .as_mut()
             .ok_or_else(|| "C_detector::GameInit: not a detector".to_string())?;
         detector.apply_game_init();
+        Ok(())
+    }
+
+    /// Teardown counterpart for [`Self::detector_game_init`]: restores saved
+    /// base actor frame placement via [`Self::base_game_done`], runs
+    /// `C_program::Done` only when the embedded detector program is in `Ready`
+    /// or `ProcessInterrupted` (skipping `done_fresh_runtime` for
+    /// `CompileInterrupted`), and always discards the host runtime via
+    /// `discard_runtime_host()` so shutdown, restart, and scene switch leave
+    /// zero leaks.
+    pub fn detector_game_done<B: crate::original_program::RuntimeBackend>(
+        &mut self,
+        arena: &mut ModelArena,
+        actor: ActorReferenceId,
+        effects: &mut B,
+    ) -> Result<(), String> {
+        self.base_game_done(arena, actor)?;
+        self.with_program_dispatch_lease(actor, ActorProgramKind::Detector, |_, program| {
+            if let Some(runtime) = program.runtime() {
+                if matches!(
+                    runtime.stage,
+                    crate::original_program::RuntimeStage::Ready
+                        | crate::original_program::RuntimeStage::ProcessInterrupted
+                ) {
+                    program.done_fresh_runtime(effects).map_err(|error| {
+                        arena_error("C_detector::GameDone C_program::Done", error)
+                    })?;
+                }
+                program.discard_runtime_host().map_err(|error| {
+                    arena_error("C_detector::GameDone discard_runtime_host", error)
+                })?;
+            }
+            Ok::<(), String>(())
+        })
+        .map_err(|error| arena_error("C_detector::GameDone program", error))??;
+        let i = self.index(actor).unwrap();
+        if let Some(detector) = self.actors[i].detector.as_mut() {
+            detector.apply_game_init();
+        }
         Ok(())
     }
 }
