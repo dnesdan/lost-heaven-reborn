@@ -100,8 +100,8 @@ impl ChampionshipDifficulty {
 pub enum ChampionshipCarClass {
     #[default]
     Brubaker4wd,
-    CarrozellaCSeries,
-    TrautenbergModelJ,
+    CarrozellaCOtto4wd,
+    TrautenbergRacer4wd,
     Caesar8cMostro,
 }
 
@@ -110,8 +110,8 @@ impl ChampionshipCarClass {
     pub const fn czech_name(self) -> &'static str {
         match self {
             Self::Brubaker4wd => "Brubaker 4WD",
-            Self::CarrozellaCSeries => "Carrozella C-Series",
-            Self::TrautenbergModelJ => "Trautenberg Model J",
+            Self::CarrozellaCOtto4wd => "Carrozella C-Otto 4WD",
+            Self::TrautenbergRacer4wd => "Trautenberg Racer 4WD",
             Self::Caesar8cMostro => "Caesar 8C Mostro",
         }
     }
@@ -120,8 +120,8 @@ impl ChampionshipCarClass {
     pub const fn top_speed_multiplier(self) -> f32 {
         match self {
             Self::Brubaker4wd => 1.00,
-            Self::CarrozellaCSeries => 1.06,
-            Self::TrautenbergModelJ => 1.03,
+            Self::CarrozellaCOtto4wd => 1.06,
+            Self::TrautenbergRacer4wd => 1.03,
             Self::Caesar8cMostro => 1.10,
         }
     }
@@ -130,8 +130,8 @@ impl ChampionshipCarClass {
     pub const fn acceleration_multiplier(self) -> f32 {
         match self {
             Self::Brubaker4wd => 1.04,
-            Self::CarrozellaCSeries => 1.00,
-            Self::TrautenbergModelJ => 1.08,
+            Self::CarrozellaCOtto4wd => 1.00,
+            Self::TrautenbergRacer4wd => 1.08,
             Self::Caesar8cMostro => 1.05,
         }
     }
@@ -139,19 +139,19 @@ impl ChampionshipCarClass {
     /// Retail Mafia 1 car model identifier associated with this class.
     pub const fn model_id(self) -> &'static str {
         match self {
-            Self::Brubaker4wd => "miler",
-            Self::CarrozellaCSeries => "bugatti",
-            Self::TrautenbergModelJ => "duesenracing",
-            Self::Caesar8cMostro => "alfa",
+            Self::Brubaker4wd => "miller00",
+            Self::CarrozellaCOtto4wd => "bugatti00",
+            Self::TrautenbergRacer4wd => "duesenberg00",
+            Self::Caesar8cMostro => "alfa8c00",
         }
     }
 
     /// Cycle to the next car class.
     pub const fn cycle_next(self) -> Self {
         match self {
-            Self::Brubaker4wd => Self::CarrozellaCSeries,
-            Self::CarrozellaCSeries => Self::TrautenbergModelJ,
-            Self::TrautenbergModelJ => Self::Caesar8cMostro,
+            Self::Brubaker4wd => Self::CarrozellaCOtto4wd,
+            Self::CarrozellaCOtto4wd => Self::TrautenbergRacer4wd,
+            Self::TrautenbergRacer4wd => Self::Caesar8cMostro,
             Self::Caesar8cMostro => Self::Brubaker4wd,
         }
     }
@@ -160,9 +160,9 @@ impl ChampionshipCarClass {
     pub const fn cycle_prev(self) -> Self {
         match self {
             Self::Brubaker4wd => Self::Caesar8cMostro,
-            Self::CarrozellaCSeries => Self::Brubaker4wd,
-            Self::TrautenbergModelJ => Self::CarrozellaCSeries,
-            Self::Caesar8cMostro => Self::TrautenbergModelJ,
+            Self::CarrozellaCOtto4wd => Self::Brubaker4wd,
+            Self::TrautenbergRacer4wd => Self::CarrozellaCOtto4wd,
+            Self::Caesar8cMostro => Self::TrautenbergRacer4wd,
         }
     }
 }
@@ -352,6 +352,7 @@ pub struct RacingChampionshipState {
     pub track_origin_xz: [f32; 2],
     pub track_yaw: f32,
     pub checkpoints_xz: [[f32; 2]; CHAMPIONSHIP_CHECKPOINTS_PER_LAP],
+    pub(crate) course_target: Option<[f32; 2]>,
     pub current_lap: u32,
     pub checkpoint_index: usize,
     pub checkpoints_passed: u32,
@@ -369,7 +370,9 @@ pub struct RacingChampionshipState {
 
 impl Default for RacingChampionshipState {
     fn default() -> Self {
-        Self::new([0.0, 0.0, 0.0], 0.0)
+        // Only an explicit championship launch should opt a session in.
+        // The same default is used on startup and when loading standalone Fairplay.
+        Self::at_start([0.0; 3], 0.0, false)
     }
 }
 
@@ -377,6 +380,10 @@ impl RacingChampionshipState {
     /// Create a new Lost Heaven Grand Prix Championship anchored at `(start_pos, start_yaw)`
     /// in [`ChampionshipPhase::PreRaceSetup`].
     pub fn new(start_pos: [f32; 3], start_yaw: f32) -> Self {
+        Self::at_start(start_pos, start_yaw, true)
+    }
+
+    fn at_start(start_pos: [f32; 3], start_yaw: f32, active: bool) -> Self {
         let origin_xz = [finite_or_zero(start_pos[0]), finite_or_zero(start_pos[2])];
         let yaw = finite_or_zero(start_yaw);
         let checkpoints_xz =
@@ -390,7 +397,7 @@ impl RacingChampionshipState {
         let distance_to_checkpoint_m = dist_xz(origin_xz, checkpoints_xz[0]);
 
         Self {
-            active: true,
+            active,
             phase: ChampionshipPhase::PreRaceSetup,
             difficulty: ChampionshipDifficulty::Normal,
             car_class: ChampionshipCarClass::Brubaker4wd,
@@ -398,6 +405,7 @@ impl RacingChampionshipState {
             track_origin_xz: origin_xz,
             track_yaw: yaw,
             checkpoints_xz,
+            course_target: None,
             current_lap: 1,
             checkpoint_index: 0,
             checkpoints_passed: 0,
@@ -448,6 +456,7 @@ impl RacingChampionshipState {
         self.track_origin_xz = origin_xz;
         self.track_yaw = yaw;
         self.checkpoints_xz = build_round_checkpoints(origin_xz, yaw, spec.reversed);
+        self.course_target = None;
         self.current_lap = 1;
         self.checkpoint_index = 0;
         self.checkpoints_passed = 0;
@@ -630,7 +639,7 @@ impl RacingChampionshipState {
             );
         }
 
-        // Order all 4 competitors by finishing progress descending (player wins ties on index).
+        // Synthetic tests rank the competitors by progress only.
         let mut order: [(usize, f32); CHAMPIONSHIP_COMPETITOR_COUNT] = [
             (0, player_progress),
             (1, finite_or_zero(self.rival_progress[0])),
@@ -639,7 +648,13 @@ impl RacingChampionshipState {
         ];
         order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        for (rank_zero, &(comp_idx, _)) in order.iter().enumerate() {
+        self.assign_round_points(order.map(|(i, _)| i));
+    }
+
+    /// The live circuit records finishing order at the line. Distances
+    /// travelled by opponents on their cool-down lap never affect points.
+    pub(crate) fn assign_round_points(&mut self, order: [usize; CHAMPIONSHIP_COMPETITOR_COUNT]) {
+        for (rank_zero, &comp_idx) in order.iter().enumerate() {
             let place = (rank_zero + 1) as u32;
             let pts = race_points_for_place(place);
             let comp = &mut self.competitors[comp_idx];
@@ -733,7 +748,9 @@ impl RacingChampionshipState {
         if !self.active || self.phase != ChampionshipPhase::Racing {
             return None;
         }
-        Some(self.checkpoints_xz[self.checkpoint_index % CHAMPIONSHIP_CHECKPOINTS_PER_LAP])
+        self.course_target.or_else(|| {
+            Some(self.checkpoints_xz[self.checkpoint_index % CHAMPIONSHIP_CHECKPOINTS_PER_LAP])
+        })
     }
 
     /// World-space `[x, z]` positions of the 3 AI race rivals.
@@ -920,8 +937,8 @@ mod tests {
 
         let expected_cars = [
             ChampionshipCarClass::Brubaker4wd,
-            ChampionshipCarClass::CarrozellaCSeries,
-            ChampionshipCarClass::TrautenbergModelJ,
+            ChampionshipCarClass::CarrozellaCOtto4wd,
+            ChampionshipCarClass::TrautenbergRacer4wd,
             ChampionshipCarClass::Caesar8cMostro,
         ];
         for expected in expected_cars {

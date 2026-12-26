@@ -68,14 +68,8 @@ impl LoadedVisualResources {
         let source_owner = self
             .objects
             .managed()
-            .vertex_bindings()
-            .iter()
-            .find(|b| {
-                b.level == source_key
-                    && b.state == crate::managed_visual_resources::BindingState::Installed
-            })
-            .ok_or(LoadedVisualError::InvalidGeometry)?
-            .owner;
+            .installed_vertex_owner(source_key)
+            .ok_or(LoadedVisualError::InvalidGeometry)?;
         let configuration = self
             .objects
             .managed()

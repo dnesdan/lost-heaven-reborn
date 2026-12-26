@@ -216,13 +216,21 @@ impl MafiaBitmapFont {
                 if let Some(&mark) = self.metrics.glyphs.get(accent_idx) {
                     let accent_x =
                         cursor_x + h * self.metrics.width_scale * (base.width - mark.width) * 0.5;
+                    // GlyphLine::append in menu_text_drawing uses the high bit
+                    // for a raised mark above capitals. The baseline and advance
+                    // of the underlying letter stay unchanged.
+                    let lift = if packed & 0x8000 != 0 && base.width >= 0.001 {
+                        h * 0.12
+                    } else {
+                        0.0
+                    };
                     self.draw_glyph(
                         canvas,
                         canvas_w,
                         canvas_h,
                         mark,
                         accent_x,
-                        cursor_y + baseline_y,
+                        cursor_y + baseline_y - lift,
                         h,
                         color,
                     );
@@ -1002,6 +1010,27 @@ mod tests {
             "expected drop shadow pixel, got {:?}",
             &canvas[sh_idx..sh_idx + 4]
         );
+    }
+
+    #[test]
+    fn capital_accent_flag_lifts_only_the_bitmap_mark_and_preserves_advance() {
+        let mut font = synthetic_font();
+        let render = |font: &MafiaBitmapFont| {
+            let mut canvas = vec![0u8; 40 * 40 * 4];
+            font.draw_text_rgba8(&mut canvas, 40, 40, 4.0, 8.0, 25.0, [255; 4], false, "ÁA");
+            canvas
+        };
+        let ordinary = render(&font);
+        let width = font.measure_width_px("ÁA", 25.0);
+        font.language_map[0xc1] |= 0x8000;
+        let raised = render(&font);
+        let alpha = |image: &[u8], x: usize, y: usize| image[(y * 40 + x) * 4 + 3];
+        assert_eq!(alpha(&ordinary, 9, 5), 0);
+        assert_eq!(alpha(&raised, 9, 4), 0);
+        assert_eq!(alpha(&raised, 9, 5), 255);
+        assert_eq!(alpha(&raised, 20, 5), 0);
+        assert_eq!(&raised[16 * 40 * 4..], &ordinary[16 * 40 * 4..]);
+        assert_eq!(font.measure_width_px("ÁA", 25.0), width);
     }
 
     #[test]

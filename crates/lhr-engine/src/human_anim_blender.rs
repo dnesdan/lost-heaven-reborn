@@ -44,6 +44,7 @@ pub enum HumanLocomotionKind {
     StrafeLeft,
     StrafeRight,
     CarDriver,
+    FormulaDriver,
     CarPassenger,
     HitReaction,
     Death,
@@ -99,6 +100,8 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
     match key.loco {
         // AutoRidicStativ.i3d / AutoRidicVolant.i3d
         HumanLocomotionKind::CarDriver => (0x00f6, 0x00f9),
+        // FormuleStativ.i3d / FormuleVolant.i3d
+        HumanLocomotionKind::FormulaDriver => (0x00f7, 0x00fa),
         // AutoSpolStativ.i3d / AutoRidicStativ.i3d
         HumanLocomotionKind::CarPassenger => (0x00f8, 0x00f6),
         // zasah Sm bricho.i3d / zasah Sm rameno FR.i3d
@@ -138,6 +141,7 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
                 HumanLocomotionKind::StrafeLeft => 0x000b,
                 HumanLocomotionKind::StrafeRight => 0x000c,
                 HumanLocomotionKind::CarDriver
+                | HumanLocomotionKind::FormulaDriver
                 | HumanLocomotionKind::CarPassenger
                 | HumanLocomotionKind::HitReaction
                 | HumanLocomotionKind::Death
@@ -190,6 +194,7 @@ pub fn nominal_speed_mps(loco: HumanLocomotionKind) -> f32 {
         HumanLocomotionKind::StrafeLeft | HumanLocomotionKind::StrafeRight => 1.65,
         HumanLocomotionKind::Idle
         | HumanLocomotionKind::CarDriver
+        | HumanLocomotionKind::FormulaDriver
         | HumanLocomotionKind::CarPassenger
         | HumanLocomotionKind::HitReaction
         | HumanLocomotionKind::Death
@@ -520,7 +525,7 @@ mod tests {
         HumanWeaponStance::Smg,
     ];
 
-    const ALL_LOCOS: [HumanLocomotionKind; 15] = [
+    const ALL_LOCOS: [HumanLocomotionKind; 16] = [
         HumanLocomotionKind::Idle,
         HumanLocomotionKind::Walk,
         HumanLocomotionKind::Run,
@@ -528,6 +533,7 @@ mod tests {
         HumanLocomotionKind::StrafeLeft,
         HumanLocomotionKind::StrafeRight,
         HumanLocomotionKind::CarDriver,
+        HumanLocomotionKind::FormulaDriver,
         HumanLocomotionKind::CarPassenger,
         HumanLocomotionKind::HitReaction,
         HumanLocomotionKind::Death,
@@ -552,6 +558,13 @@ mod tests {
             assert_eq!(
                 catalog_codes_for(HumanAnimKey::new(stance, HumanLocomotionKind::CarDriver)),
                 (0x00f6, 0x00f9)
+            );
+            assert_eq!(
+                catalog_codes_for(HumanAnimKey::new(
+                    stance,
+                    HumanLocomotionKind::FormulaDriver
+                )),
+                (0x00f7, 0x00fa)
             );
             assert_eq!(
                 catalog_codes_for(HumanAnimKey::new(stance, HumanLocomotionKind::CarPassenger)),
@@ -652,7 +665,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked_pairs, 90);
+        assert_eq!(checked_pairs, 96);
 
         // Verify authentic Mafia 1 crouch banks (0x2000 unarmed, 0x4000 pistol, 0x8000 SMG)
         // and Jump / Lockpick / AlertAim / Firing action codes.

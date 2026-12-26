@@ -44,7 +44,7 @@ struct StreamObjectDescriptor {
     visual_scale: Option<[f32; 3]>,
 }
 
-struct StreamBlockDescriptor {
+pub(super) struct StreamBlockDescriptor {
     center_x: f32,
     center_z: f32,
     radius: f32,
@@ -226,24 +226,14 @@ fn descriptors_from_parsed_cache(parsed: &lhr_assets::CityCache) -> Vec<StreamBl
 }
 
 impl MissionLoadSession {
-    fn try_parse_installed_cache(&self, expected_blocks: usize) -> Option<lhr_assets::CityCache> {
+    fn installed_base_block_descriptors(&self) -> Option<Vec<StreamBlockDescriptor>> {
         let mission_bytes = self.open_mission_name.as_deref()?;
         let mission = std::str::from_utf8(mission_bytes).ok()?;
         let path = Self::open_cache_path(mission);
         let bytes = self.installation.read_optional(&path).ok()??;
         let parsed = lhr_assets::parse_city_cache(&bytes).ok()?;
-        (parsed.parts.len() == expected_blocks).then_some(parsed)
-    }
-
-    /// Resolve streaming block descriptors from the mission's `cache.bin` in
-    /// `self.installation` when available and aligned with `self.base_cache`,
-    /// falling back to the staged `self.base_cache` records otherwise.
-    fn resolve_base_block_descriptors(&self) -> Vec<StreamBlockDescriptor> {
-        let expected_blocks = self.base_cache.blocks().len();
-        if let Some(parsed) = self.try_parse_installed_cache(expected_blocks) {
-            return descriptors_from_parsed_cache(&parsed);
-        }
-        descriptors_from_staged_cache(self.base_cache.blocks(), self.base_cache.model_sets())
+        (parsed.parts.len() == self.base_cache.blocks().len())
+            .then(|| descriptors_from_parsed_cache(&parsed))
     }
 
     /// Unlink and release every `FrameKey` in `frames` from the back. On any
@@ -327,7 +317,19 @@ impl MissionLoadSession {
         max_radius: f32,
         max_blocks: Option<usize>,
     ) -> Result<BaseBlocksStreamReport, String> {
-        let blocks = self.resolve_base_block_descriptors();
+        // Installation assets are stable for an open mission. Only cache a
+        // successful, aligned decode. On a missing or invalid source, use
+        // live staged placements for this tick and retry on the next one.
+        if self.base_block_descriptors.is_none() {
+            self.base_block_descriptors = self.installed_base_block_descriptors();
+        }
+        let blocks = match &self.base_block_descriptors {
+            Some(blocks) => blocks,
+            None => &descriptors_from_staged_cache(
+                self.base_cache.blocks(),
+                self.base_cache.model_sets(),
+            ),
+        };
         let mut report = BaseBlocksStreamReport::default();
         let outer_radius = max_radius * BASE_BLOCKS_HYSTERESIS_FACTOR;
 
@@ -857,6 +859,100 @@ mod tests {
             &mut renderer,
         );
         assert_eq!(result, Ok(OpenResult::Opened));
+    }
+
+    fn single_block(x: f32) -> Vec<u8> {
+        build_cache_bin(&[("district", [x, 0.0], 1.0, &[])])
+    }
+
+    fn open_one_block(tag: &str) -> (TempInstallation, MissionLoadSession) {
+        let fixture = TempInstallation::new(tag);
+        fixture.write("missions/synthetic/scene.4ds", &four_ds(&[sector_frame()]));
+        fixture.write("missions/synthetic/scene2.bin", &scene2_empty());
+        fixture.write("missions/synthetic/cache.bin", &single_block(100.0));
+        let mut session = fixture.session();
+        open_synthetic(&mut session);
+        (fixture, session)
+    }
+
+    #[test]
+    fn installed_placements_are_lazy_and_scoped_to_one_cache_open() {
+        let (fixture, mut session) = open_one_block("reopen");
+        let path = "missions/synthetic/cache.bin";
+        assert!(session
+            .tick_base_blocks_in_session([f32::NAN; 3], 1.0)
+            .is_err());
+        assert!(session.base_block_descriptors.is_none());
+
+        // The first admitted tick resolves the placements. A probe and
+        // rejected calls must not replace that open's geometry.
+        fixture.write(path, &single_block(200.0));
+        session
+            .tick_base_blocks_in_session_bounded([0.0; 3], 1.0, Some(0))
+            .unwrap();
+        fixture.write(path, &single_block(300.0));
+        assert_eq!(session.probe_cache_bin_for_open("synthetic"), Ok(true));
+        assert!(session.set_open_mission_name("").is_err());
+        assert!(session.open_cache_bin_for_open("").is_err());
+        let activate = |s: &mut MissionLoadSession, x| {
+            let report = s.tick_base_blocks_in_session([x, 0.0, 0.0], 1.0).unwrap();
+            assert_eq!(report.blocks_activated, 1);
+            s.release_base_blocks_host().unwrap();
+        };
+        activate(&mut session, 200.0);
+
+        // Neither the mission name nor the number of blocks changed.
+        assert_eq!(session.open_cache_bin_for_open("synthetic"), Ok(true));
+        assert!(session.base_block_descriptors.is_none());
+        activate(&mut session, 300.0);
+        fixture.write("missions/other/cache.bin", &single_block(400.0));
+        session.set_open_mission_name("other").unwrap();
+        activate(&mut session, 400.0);
+        session.close_previous_for_open().unwrap();
+        assert!(session.base_block_descriptors.is_none());
+        session.discard_terminal().unwrap();
+    }
+
+    #[test]
+    fn unavailable_or_misaligned_sources_retry_after_staged_fallback() {
+        let (fixture, mut session) = open_one_block("fallback");
+        let path = "missions/synthetic/cache.bin";
+        std::fs::remove_file(fixture.0.join(path)).unwrap();
+        for replacement in [None, Some(vec![0]), Some(build_cache_bin(&[]))] {
+            if let Some(bytes) = replacement {
+                fixture.write(path, &bytes);
+            }
+            // Staged block coordinates are zero in this intake.
+            let report = session.tick_base_blocks_in_session([0.0; 3], 1.0).unwrap();
+            assert_eq!(report.blocks_activated, 1);
+            assert!(session.base_block_descriptors.is_none());
+            session.release_base_blocks_host().unwrap();
+        }
+        fixture.write(path, &single_block(100.0));
+        let report = session
+            .tick_base_blocks_in_session([100.0, 0.0, 0.0], 1.0)
+            .unwrap();
+        assert_eq!(report.blocks_activated, 1);
+        assert!(session.base_block_descriptors.is_some());
+        session.discard_terminal().unwrap();
+        assert!(session.base_block_descriptors.is_none());
+    }
+
+    #[test]
+    fn failed_reopen_drops_geometry_but_preserves_the_base_cache_error_prefix() {
+        let (fixture, mut session) = open_one_block("failed-reopen");
+        session.tick_base_blocks_in_session([0.0; 3], 1.0).unwrap();
+        assert!(session.base_block_descriptors.is_some());
+        assert!(session.open_cache_bin_for_open("..").is_err());
+        assert!(session.base_cache.is_open());
+        assert!(session.base_block_descriptors.is_none());
+        session.tick_base_blocks_in_session([0.0; 3], 1.0).unwrap();
+        assert!(session.base_block_descriptors.is_some());
+        fixture.write("missions/synthetic/cache.bin", b"bad");
+        assert_eq!(session.open_cache_bin_for_open("synthetic"), Ok(false));
+        assert!(!session.base_cache.is_open());
+        assert!(session.base_block_descriptors.is_none());
+        session.discard_terminal().unwrap();
     }
 
     #[test]

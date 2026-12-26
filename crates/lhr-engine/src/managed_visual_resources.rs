@@ -101,6 +101,55 @@ pub struct VertexBinding {
     pub owner: VertexOwnerKey,
     pub state: BindingState,
 }
+/// Level slots and binding positions are both stable, but storage may be
+/// allocated out of order or skipped. Keep diagnostics in admission order
+/// and read the actual binding state on every lookup, including after free.
+#[derive(Default)]
+struct VertexBindings {
+    records: Vec<VertexBinding>,
+    by_level: Vec<Option<usize>>,
+}
+impl VertexBindings {
+    fn position(&self, level: MeshLevelKey) -> Option<usize> {
+        let slot = level.slot().checked_sub(1)? as usize;
+        let position = self.by_level.get(slot).copied().flatten()?;
+        (self.records[position].level == level).then_some(position)
+    }
+
+    /// Called only after the visual owner has accepted this level and chain.
+    fn pending(
+        &mut self,
+        level: MeshLevelKey,
+        managers: &mut BufferManagers,
+    ) -> Result<&mut VertexBinding, ManagedError> {
+        if let Some(position) = self.position(level) {
+            let binding = &mut self.records[position];
+            if binding.state != BindingState::Pending {
+                return Err(ManagedError::BindingMismatch);
+            }
+            return Ok(binding);
+        }
+        self.records
+            .try_reserve(1)
+            .map_err(|_| ManagedError::HostAllocation)?;
+        let slot = level.slot() as usize;
+        if self.by_level.len() < slot {
+            self.by_level
+                .try_reserve(slot - self.by_level.len())
+                .map_err(|_| ManagedError::HostAllocation)?;
+            self.by_level.resize(slot, None);
+        }
+        let owner = managers.create_vertex_owner()?;
+        let position = self.records.len();
+        self.records.push(VertexBinding {
+            level,
+            owner,
+            state: BindingState::Pending,
+        });
+        self.by_level[slot - 1] = Some(position);
+        Ok(&mut self.records[position])
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Façade-local visual token for a typed manager identity, never a graphics ID.
 pub struct IndexBufferToken {
@@ -117,7 +166,7 @@ pub struct ManagedVisualResources {
     resources: VisualResources,
     managers: BufferManagers,
     indices: Vec<IndexBinding>,
-    vertices: Vec<VertexBinding>,
+    vertices: VertexBindings,
     index_tokens: Vec<IndexBufferToken>,
     vertex_tokens: Vec<VertexBufferToken>,
     poisoned: bool,
@@ -128,7 +177,7 @@ impl ManagedVisualResources {
             resources: VisualResources::new()?,
             managers: BufferManagers::new()?,
             indices: Vec::new(),
-            vertices: Vec::new(),
+            vertices: VertexBindings::default(),
             index_tokens: Vec::new(),
             vertex_tokens: Vec::new(),
             poisoned: false,
@@ -144,7 +193,11 @@ impl ManagedVisualResources {
         &self.indices
     }
     pub fn vertex_bindings(&self) -> &[VertexBinding] {
-        &self.vertices
+        &self.vertices.records
+    }
+    pub(crate) fn installed_vertex_owner(&self, level: MeshLevelKey) -> Option<VertexOwnerKey> {
+        let binding = &self.vertices.records[self.vertices.position(level)?];
+        (binding.state == BindingState::Installed).then_some(binding.owner)
     }
     pub fn index_tokens(&self) -> &[IndexBufferToken] {
         &self.index_tokens
@@ -337,24 +390,10 @@ impl ManagedVisualResources {
         }
         self.resources
             .check_mesh_level_storage_intake(level, head)?;
-        Self::reserve(&mut self.vertices)?;
         Self::reserve(&mut self.vertex_tokens)?;
         let token = Self::next_token(self.vertex_tokens.len())?;
-        let position = if let Some(i) = self.vertices.iter().position(|b| b.level == level) {
-            if self.vertices[i].state != BindingState::Pending {
-                return Err(ManagedError::BindingMismatch.into());
-            }
-            i
-        } else {
-            let owner = self.managers.create_vertex_owner()?;
-            self.vertices.push(VertexBinding {
-                level,
-                owner,
-                state: BindingState::Pending,
-            });
-            self.vertices.len() - 1
-        };
-        let owner = self.vertices[position].owner;
+        let binding = self.vertices.pending(level, &mut self.managers)?;
+        let owner = binding.owner;
         let result = self.managers.allocate_vertex(owner, request, backend);
         let allocated = match manager_result(result) {
             Ok(v) => v,
@@ -393,7 +432,7 @@ impl ManagedVisualResources {
                 },
                 head,
             )?;
-            self.vertices[position].state = BindingState::Installed;
+            binding.state = BindingState::Installed;
             Ok(())
         })();
         if let Err(e) = result {
@@ -547,7 +586,7 @@ fn active_descriptor(
 struct BridgeBackend<'a, B: ManagedVisualBackend + ?Sized> {
     managers: &'a mut BufferManagers,
     indices: &'a mut [IndexBinding],
-    vertices: &'a mut [VertexBinding],
+    vertices: &'a mut VertexBindings,
     index_tokens: &'a [IndexBufferToken],
     vertex_tokens: &'a [VertexBufferToken],
     backend: &'a mut B,
@@ -641,13 +680,14 @@ impl<B: ManagedVisualBackend + ?Sized> VisualResourceBackend for BridgeBackend<'
         level: MeshLevelKey,
         descriptor: CompleteVertexBuffer,
     ) -> Result<(), Self::Error> {
-        let Some(binding) = self.vertices.iter_mut().find(|b| b.level == level) else {
+        let Some(position) = self.vertices.position(level) else {
             return if descriptor == CompleteVertexBuffer::default() {
                 Ok(())
             } else {
                 Err(ManagedError::BindingMismatch.into())
             };
         };
+        let binding = &mut self.vertices.records[position];
         if binding.state == BindingState::Pending && descriptor == CompleteVertexBuffer::default() {
             let owner = self.managers.vertex_owner(binding.owner)?;
             return if owner.lease == OwnerLease::Vacant && owner.descriptor == Descriptor::default()
@@ -1541,6 +1581,35 @@ mod tests {
         assert!(b.graphics.is_empty());
     }
     #[test]
+    fn vertex_owner_lookup_follows_live_bindings_instead_of_level_order() {
+        let mut r = ManagedVisualResources::new().unwrap();
+        let mut b = Backend::default();
+        let first = r.create_mesh_level().unwrap();
+        let bare = r.create_mesh_level().unwrap();
+        let last = r.create_mesh_level().unwrap();
+        let foreign = ManagedVisualResources::new()
+            .unwrap()
+            .create_mesh_level()
+            .unwrap();
+        for level in [last, first] {
+            assert!(r
+                .allocate_level_vertices(level, 3, request(3), None, &mut b)
+                .unwrap());
+        }
+        let last_owner = r.vertex_bindings()[0].owner;
+        let first_owner = r.vertex_bindings()[1].owner;
+        assert_eq!(r.installed_vertex_owner(last), Some(last_owner));
+        assert_eq!(r.installed_vertex_owner(first), Some(first_owner));
+        assert_eq!(r.installed_vertex_owner(bare), None);
+        assert_eq!(r.installed_vertex_owner(foreign), None);
+        r.release_mesh_level(last, &mut b).unwrap();
+        assert_eq!(r.installed_vertex_owner(last), None);
+        assert_eq!(r.installed_vertex_owner(first), Some(first_owner));
+        r.release_mesh_level(first, &mut b).unwrap();
+        r.release_mesh_level(bare, &mut b).unwrap();
+        assert!(b.allocations.is_empty());
+    }
+    #[test]
     fn two_levels_share_graphics_and_reused_vertex_format_does_not_become_a_new_search_key() {
         let mut r = ManagedVisualResources::new().unwrap();
         let mut b = Backend::default();
@@ -1668,7 +1737,7 @@ mod tests {
         assert_eq!(r.vertex_bindings()[0].state, BindingState::Installed);
         assert_eq!(
             r.managers()
-                .vertex_owner(r.vertices[0].owner)
+                .vertex_owner(r.vertex_bindings()[0].owner)
                 .unwrap()
                 .lease,
             OwnerLease::Freed
@@ -1722,6 +1791,7 @@ mod tests {
             .unwrap());
         assert!(!r.is_poisoned());
         let owner = r.vertex_bindings()[0].owner;
+        assert_eq!(r.installed_vertex_owner(level), None);
         assert_eq!(
             r.managers().vertex_owner(owner).unwrap().lease,
             OwnerLease::Vacant
@@ -1742,6 +1812,7 @@ mod tests {
             .allocate_level_vertices(level, 3, request(3), Some(head), &mut b)
             .unwrap());
         assert_eq!(r.vertex_bindings()[0].owner, owner);
+        assert_eq!(r.installed_vertex_owner(level), Some(owner));
         assert_eq!(
             r.resources().face_group(head).unwrap().owner,
             Some(vr::FaceGroupOwner::MeshLevel(level))

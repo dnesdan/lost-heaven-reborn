@@ -238,7 +238,7 @@ pub struct VehicleDriveParams {
     /// Axle wheelbase in meters (derived from front/rear axle positions or
     /// bounding length).
     pub wheelbase_m: f32,
-    /// Top forward speed in `m/s` (`C_Vehicle::max_speed` / `top_gear_speed`).
+    /// Forward redline limit in m/s, derived from the live top gear.
     pub max_forward_speed_mps: f32,
     /// Top reverse speed magnitude in `m/s` (positive).
     pub max_reverse_speed_mps: f32,
@@ -607,10 +607,13 @@ impl VehicleDriveParams {
             };
         }
 
-        // Top speed (m/s): prefer `max_speed`, else `top_gear_speed`, else compute from top gear.
-        let top_speed = read_f32(VEH_OFF_MAX_SPEED)
+        // Use the physical limit from wheel circumference, final gear and
+        // engine rotations (mafia-re 2a0d9f5 game/vehicles/C_Vehicle.cpp:2892).
+        // The separate max_speed field can still contain the constructor's
+        // 35 km/h value after tuning. It is not a suitable drivetrain limiter.
+        let top_speed = read_f32(VEH_OFF_TOP_GEAR_SPEED)
             .filter(|&s| (6.0..=90.0).contains(&s))
-            .or_else(|| read_f32(VEH_OFF_TOP_GEAR_SPEED).filter(|&s| (6.0..=90.0).contains(&s)));
+            .or_else(|| read_f32(VEH_OFF_MAX_SPEED).filter(|&s| (6.0..=90.0).contains(&s)));
         if let Some(s) = top_speed {
             params.max_forward_speed_mps = s;
         } else if loaded_ratios > 0 {
@@ -1487,6 +1490,7 @@ pub struct GameplaySoundPaths {
     pub car_door: Option<String>,
     pub siren: Option<String>,
     pub glass_shatter: Option<String>,
+    pub vehicle_explosion: Option<String>,
 }
 
 impl GameplaySoundPaths {
@@ -1502,11 +1506,12 @@ impl GameplaySoundPaths {
             GameplayAudioSlot::CarDoor => self.car_door.as_deref(),
             GameplayAudioSlot::Siren => self.siren.as_deref(),
             GameplayAudioSlot::GlassShatter => self.glass_shatter.as_deref(),
+            GameplayAudioSlot::VehicleExplosion => self.vehicle_explosion.as_deref(),
         }
     }
 
-    /// Iterate all 9 gameplay audio slots with their selected optional WAV paths.
-    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 9] {
+    /// Iterate gameplay audio slots with their selected optional WAV paths.
+    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 10] {
         [
             (GameplayAudioSlot::Engine, self.engine.as_deref()),
             (GameplayAudioSlot::Skid, self.skid.as_deref()),
@@ -1519,6 +1524,10 @@ impl GameplaySoundPaths {
             (
                 GameplayAudioSlot::GlassShatter,
                 self.glass_shatter.as_deref(),
+            ),
+            (
+                GameplayAudioSlot::VehicleExplosion,
+                self.vehicle_explosion.as_deref(),
             ),
         ]
     }
@@ -1753,6 +1762,9 @@ pub fn select_authentic_gameplay_sound_paths_from_catalog(
         car_door,
         siren,
         glass_shatter,
+        // The local sounds.dat row for CAR_EXPLOSION_SOUND (0xb7) has a
+        // single file. Keep this optional like the other retail one-shots.
+        vehicle_explosion: find_preferred(&["sounds/cardeath.wav"]),
     }
 }
 
@@ -1823,6 +1835,7 @@ pub enum GameplayAudioSlot {
     CarDoor,
     Siren,
     GlassShatter,
+    VehicleExplosion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1930,6 +1943,8 @@ pub struct AudioSyncReport {
     pub car_door_synced: bool,
     pub siren_synced: bool,
     pub glass_shatter_synced: bool,
+    /// Position consumed from the session when a vehicle blast was played.
+    pub vehicle_explosion_pos: Option<[f32; 3]>,
 }
 
 /// Default master music volume multiplier (`0.0..=1.0`).
@@ -2025,6 +2040,7 @@ pub struct GameplayAudioBridge {
     car_door_slot: Option<BoundSoundSlot>,
     siren_slot: Option<BoundSoundSlot>,
     glass_shatter_slot: Option<BoundSoundSlot>,
+    vehicle_explosion_slot: Option<BoundSoundSlot>,
     pending_gunshot: bool,
     pending_car_door: bool,
     pending_glass_shatter: bool,
@@ -2072,6 +2088,7 @@ impl Default for GameplayAudioBridge {
             car_door_slot: None,
             siren_slot: None,
             glass_shatter_slot: None,
+            vehicle_explosion_slot: None,
             pending_gunshot: false,
             pending_car_door: false,
             pending_glass_shatter: false,
@@ -2197,6 +2214,7 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::CarDoor => self.car_door_slot.as_ref(),
             GameplayAudioSlot::Siren => self.siren_slot.as_ref(),
             GameplayAudioSlot::GlassShatter => self.glass_shatter_slot.as_ref(),
+            GameplayAudioSlot::VehicleExplosion => self.vehicle_explosion_slot.as_ref(),
         }
     }
 
@@ -2211,6 +2229,7 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::CarDoor => &mut self.car_door_slot,
             GameplayAudioSlot::Siren => &mut self.siren_slot,
             GameplayAudioSlot::GlassShatter => &mut self.glass_shatter_slot,
+            GameplayAudioSlot::VehicleExplosion => &mut self.vehicle_explosion_slot,
         }
     }
 
@@ -2790,9 +2809,14 @@ impl GameplayAudioBridge {
                 | GameplayAudioSlot::Horn
                 | GameplayAudioSlot::Siren
         );
+        let range = match slot {
+            // Point-source range read from the same sounds.dat row as the WAV.
+            GameplayAudioSlot::VehicleExplosion => [35.0, 120.0, 0.4, 0.4],
+            _ => [4.0, 60.0, 0.3, 0.2],
+        };
         let config_res = audio
             .set_sound_kind(&id, SoundKind::Point)
-            .and_then(|()| audio.set_sound_range(&id, [4.0, 60.0, 0.3, 0.2]))
+            .and_then(|()| audio.set_sound_range(&id, range))
             .and_then(|()| audio.set_sound_looping(&id, looping))
             .and_then(|()| audio.set_sound_volume(&id, 0.0));
         if let Err(error) = config_res {
@@ -3373,9 +3397,23 @@ pub fn sync_gameplay_audio(
     bridge: &mut GameplayAudioBridge,
     report: &AudioCueInput,
 ) -> Result<AudioSyncReport, String> {
-    let cues = bridge.evaluate_cues(report);
+    let cues = if session.gameplay_tick_state().player_vehicle_disabled() {
+        bridge.evaluate_cues(&AudioCueInput {
+            engine_running: false,
+            horn_pressed: false,
+            ..report.clone()
+        })
+    } else {
+        bridge.evaluate_cues(report)
+    };
     let (listener_pos, listener_right, listener_sector) = resolve_listener_pose(session, report);
 
+    // Both the session and the interactive host synchronize this listener.
+    // Only the bridge with the explicit explosion slot owns the event.
+    let vehicle_explosion = bridge
+        .vehicle_explosion_slot
+        .as_ref()
+        .and_then(|_| session.take_vehicle_explosion_audio_trigger());
     let audio = session.audio();
     audio
         .set_listener(listener_pos, listener_right, listener_sector)
@@ -3460,6 +3498,16 @@ pub fn sync_gameplay_audio(
         None,
         report.player_pos,
     );
+    let vehicle_explosion_pos = vehicle_explosion.filter(|&pos| {
+        sync_oneshot_slot(
+            audio,
+            &mut bridge.vehicle_explosion_slot,
+            true,
+            clamp01(report.master_volume) * clamp01(bridge.sfx_volume),
+            None,
+            pos,
+        )
+    });
 
     Ok(AudioSyncReport {
         cues,
@@ -3476,6 +3524,7 @@ pub fn sync_gameplay_audio(
         car_door_synced,
         siren_synced,
         glass_shatter_synced,
+        vehicle_explosion_pos,
     })
 }
 
@@ -3502,6 +3551,7 @@ pub fn release_gameplay_audio_bridge(
         &mut bridge.car_door_slot,
         &mut bridge.siren_slot,
         &mut bridge.glass_shatter_slot,
+        &mut bridge.vehicle_explosion_slot,
     ] {
         if let Some(bound) = slot_opt.take() {
             if !bound.owned && audio.owns(bound.handle) {
@@ -3553,7 +3603,7 @@ pub fn release_gameplay_audio_bridge(
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mission_load_session::MissionOwnedCounts;
     use crate::native_precision::Pc24PrecisionState;
@@ -3563,7 +3613,7 @@ mod tests {
 
     static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    fn make_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    pub(crate) fn make_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         let data_bytes = (samples.len() * 2) as u32;
         let riff_size = 36 + data_bytes;
         let byte_rate = sample_rate * 2;
@@ -3937,6 +3987,26 @@ mod tests {
         assert!((extracted.max_forward_speed_mps - 44.0).abs() < 1e-3);
         assert!((extracted.steer_max_slow_rad - 0.50).abs() < 1e-4);
         assert!((extracted.steer_max_fast_rad - 0.18).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tuned_gearbox_can_shift_past_the_constructor_speed() {
+        let mut raw = vec![0; 0x2000];
+        write_f32(&mut raw, VEH_OFF_MAX_SPEED, 35.0 / 3.6);
+        write_f32(&mut raw, VEH_OFF_TOP_GEAR_SPEED, 46.0);
+        let params = VehicleDriveParams::from_vehicle_bytes(&raw);
+        assert_eq!(params.max_forward_speed_mps, 46.0);
+        let mut drive = VehicleDriveState::default();
+        for _ in 0..1200 {
+            step_vehicle_drive(&mut drive, &params, 1.0, 0.0, false, 0.0, 0.016);
+        }
+        assert!(drive.gear > 1, "failed to upshift: {drive:?}");
+        assert!(drive.speed_mps > 15.0 && drive.speed_mps <= 46.0);
+        write_f32(&mut raw, VEH_OFF_TOP_GEAR_SPEED, f32::NAN);
+        assert_eq!(
+            VehicleDriveParams::from_vehicle_bytes(&raw).max_forward_speed_mps,
+            35.0 / 3.6
+        );
     }
 
     #[test]
@@ -4907,7 +4977,8 @@ mod tests {
             selected.path_for(GameplayAudioSlot::GlassShatter),
             Some("sounds/glass_1.wav")
         );
-        assert_eq!(selected.iter_slots().len(), 9);
+        assert_eq!(selected.iter_slots().len(), 10);
+        assert_eq!(selected.path_for(GameplayAudioSlot::VehicleExplosion), None);
 
         let czech_selected = select_authentic_gameplay_sound_paths_from_catalog(&[
             "sounds/01_sklo_cut.wav".into(),

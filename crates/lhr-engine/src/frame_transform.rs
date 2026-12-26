@@ -212,6 +212,9 @@ struct Visit {
 #[derive(Debug, Default)]
 pub struct I3dFrameGraph {
     nodes: Vec<Node>,
+    // Bindings are installed only at insertion. Keep their stable keys in node
+    // order, including retired nodes, and always read the actual slots.
+    binding_owners: Vec<FrameKey>,
     world_path: Vec<FrameKey>,
     visits: Vec<Visit>,
     targets: TargetRegistry,
@@ -1954,16 +1957,20 @@ impl I3dFrameGraph {
                 self.index(linked)?;
             }
         }
-        // Native removes only the first owner/occurrence. Never turn remaining
-        // raw dangling pointers into apparently usable stable graph identities.
+        // Native removes only the first occurrence and clears 0x4000 even
+        // when other links remain. Only a registry miss rules them out.
         let mut incoming = 0usize;
-        for (index, target) in self.nodes.iter().enumerate() {
-            if target.alive && target.state.kind == FrameKind::Target {
+        if self.targets.first_owner(key).is_some() {
+            for (index, target) in self.nodes.iter().enumerate() {
+                if !target.alive || target.state.kind != FrameKind::Target {
+                    continue;
+                }
                 let target_key = FrameKey((index + 1) as u32);
-                if target_key != key {
-                    if let Ok(state) = self.targets.state(target_key) {
-                        incoming += state.frames().iter().filter(|&&frame| frame == key).count();
-                    }
+                if target_key == key {
+                    continue;
+                }
+                if let Ok(state) = self.targets.state(target_key) {
+                    incoming += state.frames().iter().filter(|&&frame| frame == key).count();
                 }
             }
         }
@@ -1976,15 +1983,12 @@ impl I3dFrameGraph {
         }
         if node.state.kind == FrameKind::Joint {
             let joint = node.joint.as_ref().unwrap();
-            for (index, target) in self.nodes.iter().enumerate() {
-                if let Some(binding) = &target.binding {
-                    for (slot, &linked) in binding.joints.iter().enumerate() {
-                        if linked == Some(key)
-                            && (joint.singlemesh != Some(FrameKey((index + 1) as u32))
-                                || joint.index as usize != slot)
-                        {
-                            return Err(FrameError::UnsupportedDestruction(key));
-                        }
+            for (owner, binding) in self.singlemesh_bindings() {
+                for (slot, &linked) in binding.joints.iter().enumerate() {
+                    if linked == Some(key)
+                        && (joint.singlemesh != Some(owner) || joint.index as usize != slot)
+                    {
+                        return Err(FrameError::UnsupportedDestruction(key));
                     }
                 }
             }
@@ -2745,12 +2749,22 @@ impl I3dFrameGraph {
         invalidation: SinglemeshInvalidationState,
         mesh_present: bool,
     ) -> Result<FrameKey, FrameError> {
+        self.binding_owners
+            .try_reserve(1)
+            .map_err(|_| FrameError::AllocationOverflow)?;
         let key = self.insert_singlemesh_invalidation_target(state, invalidation)?;
         self.node_mut(key)?.binding = Some(I3dSinglemeshBinding {
             mesh_present,
             ..Default::default()
         });
+        self.binding_owners.push(key);
         Ok(key)
+    }
+    fn singlemesh_bindings(&self) -> impl Iterator<Item = (FrameKey, &I3dSinglemeshBinding)> {
+        self.binding_owners.iter().filter_map(move |&key| {
+            let node = &self.nodes[(key.0 - 1) as usize];
+            Some((key, node.binding.as_ref()?))
+        })
     }
     pub fn singlemesh_binding(&self, key: FrameKey) -> Result<&I3dSinglemeshBinding, FrameError> {
         self.node(key)?
@@ -3186,17 +3200,18 @@ impl I3dFrameGraph {
         Ok(self.links(key)?.child_count)
     }
     pub fn storage_bytes(&self) -> Result<usize, FrameError> {
+        let index_bytes = self
+            .binding_owners
+            .capacity()
+            .checked_mul(std::mem::size_of::<FrameKey>())
+            .ok_or(FrameError::AllocationOverflow)?;
         let binding_bytes = self
-            .nodes
-            .iter()
-            .try_fold(0usize, |total, node| {
-                let bytes = match &node.binding {
-                    Some(binding) => binding
-                        .joints
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<Option<FrameKey>>())?,
-                    None => 0,
-                };
+            .singlemesh_bindings()
+            .try_fold(index_bytes, |total, (_, binding)| {
+                let bytes = binding
+                    .joints
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Option<FrameKey>>())?;
                 total.checked_add(bytes)
             })
             .ok_or(FrameError::AllocationOverflow)?;
@@ -5295,6 +5310,77 @@ mod tests {
         assert_eq!(graph.singlemesh_binding(mesh).unwrap().joints(), &[None]);
         graph.destroy_base(mesh).unwrap();
         graph.destroy(joint).unwrap();
+    }
+
+    #[test]
+    fn destruction_checks_incoming_targets_even_after_membership_is_cleared() {
+        let mut graph = I3dFrameGraph::default();
+        let child = graph.insert(I3dFrameState::dummy()).unwrap();
+        let first = graph.insert(I3dFrameState::target()).unwrap();
+        let second = graph.insert(I3dFrameState::target()).unwrap();
+        graph.link_to(child, Some(second)).unwrap();
+        for owner in [second, first] {
+            graph
+                .register_target(
+                    owner,
+                    I3dTargetState::from_parsed_fields(0, &[1], &[child]).unwrap(),
+                )
+                .unwrap();
+        }
+        let rejected = Err(FrameError::UnsupportedDestruction(child));
+        assert_eq!(graph.destroy_frame(child), rejected);
+        graph.destroy_frame(first).unwrap();
+        assert_eq!(graph.state(child).unwrap().flags & 0x4000, 0);
+        let before = *graph.state(child).unwrap();
+        assert_eq!(graph.destroy_frame(child), rejected);
+        assert_eq!(*graph.state(child).unwrap(), before);
+        assert_eq!(graph.links(child).unwrap().parent, Some(second));
+        assert_eq!(graph.target_state(second).unwrap().frames(), &[child]);
+        graph.change_flags(child, 0, 0x4000).unwrap();
+        graph.destroy_frame(child).unwrap();
+        assert!(graph.target_state(second).unwrap().frames().is_empty());
+        graph.destroy_frame(second).unwrap();
+    }
+
+    #[test]
+    fn destruction_checks_joint_slots_before_the_outgoing_binding() {
+        let mut graph = I3dFrameGraph::default();
+        let invalidation = SinglemeshInvalidationState { joints_changed: 0 };
+        let unbound = graph
+            .insert_singlemesh_invalidation_target(I3dFrameState::mesh(), invalidation)
+            .unwrap();
+        let joint = graph.insert(I3dFrameState::joint()).unwrap();
+        graph
+            .assign_joint_singlemesh_target(joint, Some(unbound))
+            .unwrap();
+        let missing = Err(FrameError::SinglemeshBindingUnavailable(unbound));
+        assert_eq!(graph.destroy_frame(joint), missing);
+
+        let owner = graph
+            .insert_singlemesh_binding(I3dFrameState::mesh(), invalidation, true)
+            .unwrap();
+        graph.link_to(joint, Some(owner)).unwrap();
+        graph.d_build_binding(owner).unwrap();
+        let bytes = graph.storage_bytes().unwrap();
+        graph
+            .assign_joint_singlemesh_target(joint, Some(unbound))
+            .unwrap();
+        assert_eq!(
+            graph.destroy_frame(joint),
+            Err(FrameError::UnsupportedDestruction(joint))
+        );
+        assert_eq!(
+            graph.singlemesh_binding(owner).unwrap().joints(),
+            &[Some(joint)]
+        );
+        assert_eq!(graph.links(joint).unwrap().parent, Some(owner));
+        graph.destroy_derived(owner).unwrap();
+        assert_eq!(graph.destroy_frame(joint), missing);
+        graph.destroy_base(owner).unwrap();
+        assert_eq!(graph.destroy_frame(joint), missing);
+        graph.assign_joint_singlemesh_target(joint, None).unwrap();
+        graph.destroy_frame(joint).unwrap();
+        assert_eq!(graph.storage_bytes().unwrap(), bytes);
     }
 
     #[test]

@@ -6,12 +6,13 @@
 use crate::presentation_material::{source_ccw_cull_front_face, SourceIndexOrder};
 use crate::{
     frame_transform::{FrameKey, FrameKind},
+    loaded_visual_resources::CpuTexturePixels,
     model_loading::ModelArena,
 };
 use lhr_render::{Mesh, Scene, Texture, Vertex};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{btree_map, BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
 };
 
 pub const CAR_INSPECTION_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -46,7 +47,7 @@ fn word(bytes: &[u8], offset: usize) -> Result<f32, String> {
     value
         .is_finite()
         .then_some(value)
-        .ok_or("Nonfinite CPU vertex".into())
+        .ok_or_else(|| "Nonfinite CPU vertex".into())
 }
 struct InspectionAlpha<'a> {
     mask: Option<&'a lhr_assets::Texture>,
@@ -93,6 +94,139 @@ impl<'a> InspectionAlpha<'a> {
             || if self.keyed { color[3] } else { 255 },
             |mask| mask.rgba[index * 4],
         )
+    }
+}
+/// An image is independent of the live material's tint, opacity and fade.
+/// Those are evaluated for every draw, even when its pixels are unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ImageKey {
+    source: Option<usize>,
+    repeat: [bool; 2],
+    lit: bool,
+    keyed: bool,
+}
+#[derive(Clone)]
+struct InspectionImage {
+    // Reserve the allocation identity in ImageKey without retaining decoded
+    // data. A reload or a copy-on-write mutation cannot reuse the address.
+    _source: Option<Weak<CpuTexturePixels>>,
+    texture: Arc<Texture>,
+    omitted_mask: bool,
+}
+/// Only the last snapshot's admitted images stay resident between calls.
+#[derive(Default)]
+pub(crate) struct InspectionImages(BTreeMap<ImageKey, InspectionImage>);
+impl std::fmt::Debug for InspectionImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("InspectionImages")
+            .field(&self.0.len())
+            .finish()
+    }
+}
+type ImageSlot<'a> = btree_map::VacantEntry<'a, ImageKey, InspectionImage>;
+enum SelectedImage<'a> {
+    Current(&'a InspectionImage),
+    Previous(ImageSlot<'a>, &'a InspectionImage),
+    New {
+        slot: ImageSlot<'a>,
+        pixels: Option<&'a Arc<CpuTexturePixels>>,
+        alpha: InspectionAlpha<'a>,
+    },
+}
+impl SelectedImage<'_> {
+    fn omitted_mask(&self) -> bool {
+        match self {
+            Self::Current(image) | Self::Previous(_, image) => image.omitted_mask,
+            Self::New { alpha, .. } => alpha.omitted,
+        }
+    }
+
+    /// Each distinct image counts against this snapshot's budget exactly
+    /// once, whether its storage came from this frame or the previous one.
+    fn admit(self, bytes: &mut usize) -> Result<Arc<Texture>, String> {
+        let image: &InspectionImage = match self {
+            Self::Current(image) => image,
+            Self::Previous(slot, image) => {
+                charge(bytes, image.texture.rgba.len())?;
+                slot.insert(image.clone())
+            }
+            Self::New {
+                slot,
+                pixels,
+                alpha,
+            } => {
+                let (width, height, source) = match pixels {
+                    Some(pixels) => {
+                        let color = &pixels.color;
+                        (color.width, color.height, color.rgba.as_slice())
+                    }
+                    None => (1, 1, &[255, 255, 255, 255][..]),
+                };
+                let size = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or("Car texture size overflow")?;
+                if source.len() != size || width == 0 || height == 0 {
+                    return Err("Car CPU texture is incomplete".into());
+                }
+                charge(bytes, size)?;
+                let mut rgba = Vec::new();
+                rgba.try_reserve_exact(size)
+                    .map_err(|_| "Car texture allocation unavailable")?;
+                rgba.extend_from_slice(source);
+                let key = *slot.key();
+                if !key.lit && !alpha.keyed {
+                    for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        pixel[3] = alpha.alpha(index, pixel);
+                    }
+                }
+                slot.insert(InspectionImage {
+                    _source: pixels.map(Arc::downgrade),
+                    texture: Arc::new(Texture {
+                        width,
+                        height,
+                        rgba,
+                        repeat: key.repeat,
+                    }),
+                    omitted_mask: alpha.omitted,
+                })
+            }
+        };
+        Ok(Arc::clone(&image.texture))
+    }
+}
+impl InspectionImages {
+    /// Validate optional masks at the original point before material policy.
+    /// Rescanning a mask is unnecessary for the same immutable generation.
+    fn select<'a>(
+        &'a mut self,
+        previous: &'a Self,
+        pixels: Option<&'a Arc<CpuTexturePixels>>,
+        flags: u32,
+        lit: bool,
+        keyed: bool,
+    ) -> Result<SelectedImage<'a>, String> {
+        let key = ImageKey {
+            source: pixels.map(|source| Arc::as_ptr(source) as usize),
+            repeat: [flags & 0x10000 == 0, flags & 0x20000 == 0],
+            lit,
+            keyed,
+        };
+        match self.0.entry(key) {
+            btree_map::Entry::Occupied(entry) => Ok(SelectedImage::Current(entry.into_mut())),
+            btree_map::Entry::Vacant(slot) => match previous.0.get(&key) {
+                Some(image) => Ok(SelectedImage::Previous(slot, image)),
+                None => Ok(SelectedImage::New {
+                    slot,
+                    pixels,
+                    alpha: InspectionAlpha::select(
+                        pixels.map(|source| &source.color),
+                        pixels.and_then(|source| source.alpha.as_ref()),
+                        keyed,
+                    )?,
+                }),
+            },
+        }
     }
 }
 /// Captures live buffer data and current world transforms without constructing
@@ -186,7 +320,9 @@ fn snapshot_arena_tree_inner(
     view: Option<crate::inspection_lod::InspectionLodView>,
     camera: Option<crate::frame_camera::CameraKey>,
 ) -> Result<CarInspectionScene, String> {
-    arena.presentation_lighting.borrow_mut().prune();
+    let presentation = arena.presentation_lighting.get_mut();
+    presentation.prune();
+    let previous_images = std::mem::take(&mut presentation.color_images);
     let mut lod_culled_meshes = 0;
     let mut pending: Vec<_> = roots.iter().copied().rev().collect();
     let mut seen = BTreeSet::new();
@@ -412,7 +548,7 @@ fn snapshot_arena_tree_inner(
     let mut lighting = Vec::new();
     let mut reflections = Vec::new();
     let mut atlas_textures = BTreeMap::<(usize, u64), Arc<Texture>>::new();
-    let mut textures = BTreeMap::<(u64, u32), Arc<Texture>>::new();
+    let mut textures = InspectionImages::default();
     let mut omitted = 0usize;
     let mut unsupported_alpha_masks = 0usize;
     for (
@@ -567,10 +703,17 @@ fn snapshot_arena_tree_inner(
             let material = group.material;
             let flags = material.map_or(0, |m| m.flags);
             let has_texture = flags & 0x40000 != 0 && group.texture.is_some();
-            let effective_texture = has_texture.then_some(group.texture).flatten();
-            let alpha = InspectionAlpha::select(
-                effective_texture,
-                has_texture.then_some(group.texture_alpha).flatten(),
+            let pixels = group
+                .texture_identity
+                .filter(|_| has_texture)
+                .map(|key| resources.inspection_texture_pixels(key))
+                .transpose()
+                .map_err(|e| format!("Live material geometry frame {frame:?}: {e:?}"))?;
+            let image = textures.select(
+                &previous_images,
+                pixels,
+                flags,
+                lit,
                 has_texture && group.inspection_rgba8_color_key,
             )?;
             let mut policy = if let Some(material) = material {
@@ -677,11 +820,11 @@ fn snapshot_arena_tree_inner(
                     }
                 }
             }
-            if alpha.omitted {
+            if image.omitted_mask() {
                 unsupported_alpha_masks += 1;
             }
             if !lit
-                && (alpha.omitted
+                && (image.omitted_mask()
                     || material.is_some_and(|m| m.env_texture.is_some())
                     || (!billboard && material.is_some_and(|m| m.emissive != [0.; 3]))
                     || flags & (0x80000 | 0x01000000) != 0)
@@ -693,49 +836,7 @@ fn snapshot_arena_tree_inner(
             {
                 return Err("Car material or UV offset is nonfinite".into());
             }
-            let key = (
-                if has_texture {
-                    group.texture_identity.map_or(0, |key| key.0)
-                } else {
-                    0
-                },
-                (flags & 0x30000) | if lit { 0x80000000 } else { 0 },
-            );
-            let texture = if let Some(texture) = textures.get(&key) {
-                texture.clone()
-            } else {
-                let (width, height, source) = match effective_texture {
-                    Some(texture) => (texture.width, texture.height, texture.rgba.as_slice()),
-                    None => (1, 1, &[255, 255, 255, 255][..]),
-                };
-                let size = (width as usize)
-                    .checked_mul(height as usize)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or("Car texture size overflow")?;
-                if source.len() != size || width == 0 || height == 0 {
-                    return Err("Car CPU texture is incomplete".into());
-                }
-                charge(&mut bytes, size)?;
-                let mut rgba = Vec::new();
-                rgba.try_reserve_exact(size)
-                    .map_err(|_| "Car texture allocation unavailable")?;
-                for (index, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
-                    rgba.extend_from_slice(&pixel[..3]);
-                    rgba.push(if lit {
-                        pixel[3]
-                    } else {
-                        alpha.alpha(index, pixel)
-                    });
-                }
-                let texture = Arc::new(Texture {
-                    width,
-                    height,
-                    rgba,
-                    repeat: [flags & 0x10000 == 0, flags & 0x20000 == 0],
-                });
-                textures.insert(key, texture.clone());
-                texture
-            };
+            let texture = image.admit(&mut bytes)?;
             let mut vertices = Vec::new();
             vertices
                 .try_reserve_exact(vertex_count)
@@ -1020,20 +1121,9 @@ fn snapshot_arena_tree_inner(
             sanitized_rgb[2].min(1.0) * 0.34,
             1.0,
         ];
-        let white_key = (0u64, 0u32);
-        let texture = if let Some(texture) = textures.get(&white_key) {
-            texture.clone()
-        } else {
-            charge(&mut bytes, 4)?;
-            let texture = Arc::new(Texture {
-                width: 1,
-                height: 1,
-                rgba: vec![255, 255, 255, 255],
-                repeat: [true, true],
-            });
-            textures.insert(white_key, texture.clone());
-            texture
-        };
+        let texture = textures
+            .select(&previous_images, None, 0, false, false)?
+            .admit(&mut bytes)?;
         let policy = lhr_render::RenderMaterial::Original(lhr_render::OriginalMaterial {
             color: base_rgb,
             alpha: lhr_render::AlphaMode::Opaque,
@@ -1056,6 +1146,7 @@ fn snapshot_arena_tree_inner(
         });
         materialized_mirrors += 1;
     }
+    arena.presentation_lighting.get_mut().color_images = textures;
     Ok(CarInspectionScene {
         scene: Scene { meshes },
         draw_frames,
@@ -1307,6 +1398,135 @@ fn no_dynamic_lm_lights(arena: &ModelArena, frame: FrameKey) -> Result<bool, Str
 mod tests {
     use super::*;
     #[test]
+    fn vertex_word_preserves_valid_bits_and_rejects_malformed_input() {
+        for value in [0.0, -0.0, f32::from_bits(1), f32::MIN, f32::MAX] {
+            let mut input = vec![0xff];
+            input.extend_from_slice(&value.to_le_bytes());
+            assert_eq!(word(&input, 1).unwrap().to_bits(), value.to_bits());
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                word(&value.to_le_bytes(), 0).unwrap_err(),
+                "Nonfinite CPU vertex"
+            );
+        }
+        assert_eq!(word(&[0; 3], 0).unwrap_err(), "Incomplete CPU vertex");
+        assert_eq!(word(&[], usize::MAX).unwrap_err(), "Vertex offset overflow");
+    }
+
+    fn image_pixel(rgba: [u8; 4]) -> lhr_assets::Texture {
+        lhr_assets::Texture {
+            width: 1,
+            height: 1,
+            rgba: rgba.to_vec(),
+        }
+    }
+
+    #[test]
+    fn inspection_images_share_exact_variants_and_charge_each_snapshot() {
+        let pixels = Arc::new(CpuTexturePixels {
+            color: image_pixel([1, 2, 3, 17]),
+            alpha: None,
+        });
+        let mut previous = InspectionImages::default();
+        let mut first = Vec::new();
+        for frame in 0..2 {
+            let mut current = InspectionImages::default();
+            let mut bytes = 0;
+            for (index, (flags, lit, keyed, alpha, repeat)) in [
+                (0, false, false, 255, [true, true]),
+                (0x10000, false, false, 255, [false, true]),
+                (0x20000, false, false, 255, [true, false]),
+                (0, true, false, 17, [true, true]),
+                (0, false, true, 17, [true, true]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let texture = current
+                    .select(&previous, Some(&pixels), flags, lit, keyed)
+                    .unwrap()
+                    .admit(&mut bytes)
+                    .unwrap();
+                assert_eq!(texture.rgba, [1, 2, 3, alpha]);
+                assert_eq!(texture.repeat, repeat);
+                let shared = current
+                    .select(&previous, Some(&pixels), flags | 0x80000, lit, keyed)
+                    .unwrap()
+                    .admit(&mut bytes)
+                    .unwrap();
+                assert!(Arc::ptr_eq(&texture, &shared));
+                if frame == 0 {
+                    first.push(texture);
+                } else {
+                    assert!(Arc::ptr_eq(&first[index], &texture));
+                }
+                assert_eq!(bytes, (index + 1) * 4);
+            }
+            previous = current;
+        }
+        let mut current = InspectionImages::default();
+        let mut full = CAR_INSPECTION_MAX_BYTES - 3;
+        let result = current
+            .select(&previous, Some(&pixels), 0, false, false)
+            .unwrap()
+            .admit(&mut full);
+        assert!(
+            matches!(result, Err(error) if error == "Car inspection exceeds the geometry/texture budget")
+        );
+        assert_eq!(full, CAR_INSPECTION_MAX_BYTES - 3);
+        assert!(current.0.is_empty());
+    }
+
+    #[test]
+    fn inspection_images_follow_color_and_mask_mutation_without_changing_old_draws() {
+        let mut pixels = Arc::new(CpuTexturePixels {
+            color: image_pixel([4, 5, 6, 12]),
+            alpha: Some(image_pixel([71, 71, 71, 255])),
+        });
+        let mut previous = InspectionImages::default();
+        let mut capture = |pixels: &Arc<CpuTexturePixels>| {
+            let mut current = InspectionImages::default();
+            let selected = current
+                .select(&previous, Some(pixels), 0, false, true)
+                .unwrap();
+            let omitted = selected.omitted_mask();
+            let texture = selected.admit(&mut 0).unwrap();
+            previous = current;
+            (texture, omitted)
+        };
+        let (initial, omitted) = capture(&pixels);
+        assert!(!omitted);
+        assert_eq!(initial.rgba, [4, 5, 6, 71]);
+        Arc::make_mut(&mut pixels).color.rgba[1] = 92;
+        let (changed, omitted) = capture(&pixels);
+        assert!(!omitted);
+        assert!(!Arc::ptr_eq(&initial, &changed));
+        assert_eq!(changed.rgba, [4, 92, 6, 71]);
+        Arc::make_mut(&mut pixels).alpha = Some(image_pixel([100, 100, 100, 0]));
+        let (masked, omitted) = capture(&pixels);
+        assert!(!omitted);
+        assert_eq!(masked.rgba, [4, 92, 6, 100]);
+        Arc::make_mut(&mut pixels).alpha.as_mut().unwrap().rgba[2] = 0;
+        let (opaque, omitted) = capture(&pixels);
+        assert!(omitted);
+        assert_eq!(opaque.rgba, [4, 92, 6, 255]);
+        let (again, omitted) = capture(&pixels);
+        assert!(omitted);
+        assert!(Arc::ptr_eq(&opaque, &again));
+        assert_eq!(initial.rgba, [4, 5, 6, 71]);
+        Arc::make_mut(&mut pixels)
+            .alpha
+            .as_mut()
+            .unwrap()
+            .rgba
+            .clear();
+        let mut current = InspectionImages::default();
+        let result = current.select(&previous, Some(&pixels), 0, false, true);
+        assert!(matches!(result, Err(error) if error == "Car alpha image extent is unavailable"));
+    }
+
+    #[test]
     fn live_singlemesh_draw_uses_owned_deformed_vertices_after_joint_update() {
         let path = std::env::temp_dir().join(format!(
             "lhr-inspection-skin-{}-{}",
@@ -1484,6 +1704,10 @@ mod tests {
                         },
                     )
                     .unwrap();
+                    assert!(Arc::ptr_eq(
+                        unfaded.scene.meshes[0].texture.as_ref().unwrap(),
+                        faded.scene.meshes[0].texture.as_ref().unwrap(),
+                    ));
                     for (snapshot, fade) in [(&unfaded, 1.), (&faded, 0.5)] {
                         assert_eq!(snapshot.scene.meshes.len(), 2);
                         let first_alpha = if order[0] == 0 { 0.5 } else { 1. };
@@ -1545,7 +1769,7 @@ mod tests {
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         bmp[54..57].fill(255);
-        std::fs::write(path.join("maps/white.bmp"), bmp).unwrap();
+        std::fs::write(path.join("maps/white.bmp"), &bmp).unwrap();
         let material = |flags, opacity| lhr_assets::Material {
             flags,
             ambient: [0.; 3],
@@ -1593,7 +1817,9 @@ mod tests {
         let scene = arena.construct_scene_owner_prefix().unwrap();
         let model = arena.create_model().unwrap();
         arena.scene_add_frame(scene, model.root()).unwrap();
-        arena.load_parsed_into_model(model, source).unwrap();
+        arena
+            .load_parsed_into_model(model, Arc::clone(&source))
+            .unwrap();
         arena
             .load_plain_visual_resources(model, &installation)
             .unwrap();
@@ -1624,7 +1850,52 @@ mod tests {
             (AlphaMode::Blend, MaterialQueue::Transparent)
         );
         assert_eq!(snapshot.omitted_material_effects, 0);
+        let texture = snapshot.scene.meshes[0].texture.as_ref().unwrap();
+        let repeated = snapshot_car_arena(&mut arena, model.root()).unwrap();
+        assert_eq!(snapshot.budgeted_bytes, repeated.budgeted_bytes);
+        assert!(repeated
+            .scene
+            .meshes
+            .iter()
+            .all(|draw| Arc::ptr_eq(texture, draw.texture.as_ref().unwrap())));
+        let owner = arena.loaded_visual_resources().unwrap();
+        let object = arena
+            .frame_object_resources(snapshot.draw_frames[0])
+            .unwrap()
+            .unwrap();
+        let view = owner.inspection_mesh(object, 2).unwrap().unwrap();
+        let key = view.groups[0].texture_identity.unwrap();
+        let decoded = Arc::downgrade(owner.inspection_texture_pixels(key).unwrap());
+        drop(view);
         arena.close(model).unwrap();
+        assert!(decoded.upgrade().is_none());
+        assert!(arena
+            .loaded_visual_resources()
+            .unwrap()
+            .cpu_texture(key)
+            .is_err());
+        // The same path and model can acquire new contents while a previous
+        // snapshot still owns its immutable renderer image.
+        bmp[54..57].copy_from_slice(&[30, 20, 10]);
+        std::fs::write(path.join("maps/white.bmp"), bmp).unwrap();
+        arena.load_parsed_into_model(model, source).unwrap();
+        arena
+            .load_plain_visual_resources(model, &installation)
+            .unwrap();
+        let reloaded = snapshot_car_arena(&mut arena, model.root()).unwrap();
+        let next = reloaded.scene.meshes[0].texture.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(texture, next));
+        assert_eq!(texture.rgba, [255; 4]);
+        assert_eq!(next.rgba, [10, 20, 30, 255]);
+        let next = Arc::downgrade(next);
+        drop(reloaded);
+        arena.close(model).unwrap();
+        assert!(snapshot_arena_tree(&mut arena, model.root())
+            .unwrap()
+            .scene
+            .meshes
+            .is_empty());
+        assert!(next.upgrade().is_none());
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -1781,6 +2052,14 @@ mod tests {
         }
         let repeated = snapshot_car_arena(&mut arena, model.root()).unwrap();
         assert_eq!(arena.light_random_state().state(), 3357800067);
+        assert!(!Arc::ptr_eq(
+            first.scene.meshes[0].texture.as_ref().unwrap(),
+            second.scene.meshes[0].texture.as_ref().unwrap(),
+        ));
+        assert!(Arc::ptr_eq(
+            second.scene.meshes[0].texture.as_ref().unwrap(),
+            repeated.scene.meshes[0].texture.as_ref().unwrap(),
+        ));
         assert_eq!(
             repeated.scene.meshes[0].texture.as_ref().unwrap().rgba,
             [0, 0, 255, 255]

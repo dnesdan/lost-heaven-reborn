@@ -232,6 +232,7 @@ pub mod program_patch;
 pub mod program_zero_parameters;
 pub mod projector_pass;
 pub mod pumper_actor;
+mod race_course;
 pub mod race_opponent;
 pub mod racecam;
 pub mod racing_championship;

@@ -13,6 +13,8 @@
 //!   with incremental GPU draw synchronization and zero-leak disposal on exit.
 #![forbid(unsafe_code)]
 
+#[path = "live_gameplay_host/race_capture.rs"]
+mod race_capture;
 #[path = "session_visual_environment.rs"]
 pub(crate) mod session_visual_environment;
 
@@ -2379,6 +2381,19 @@ fn boot_mission_session_inner(
     };
     let initial_player_yaw = session.gameplay_tick_state().player_yaw;
     session.enable_mise01_mission(mission, initial_player_pos, initial_player_yaw);
+    session.prepare_live_race()?;
+    let (initial_player_pos, has_player_actor) =
+        if session.gameplay_tick_state().race_course_stats().is_some() {
+            (
+                session
+                    .gameplay_tick_state()
+                    .initial_spawn_pos
+                    .unwrap_or(initial_player_pos),
+                true,
+            )
+        } else {
+            (initial_player_pos, has_player_actor)
+        };
 
     Ok(BootInfo {
         initial_streamed_blocks: initial_stream.blocks_activated,
@@ -3077,9 +3092,15 @@ fn execute_scripted_capture(
         }
     }
     if config.script == ScriptedAction::ChampionshipShowcase {
-        session.enable_racing_championship();
-        session.championship_confirm_or_advance();
+        session.enable_racing_championship()?;
+        session.championship_confirm_or_advance()?;
     }
+    let race_driver = matches!(
+        config.script,
+        ScriptedAction::AutodromRace | ScriptedAction::ChampionshipShowcase
+    )
+    .then(|| race_capture::CaptureDriver::from_grid(session))
+    .transpose()?;
     let mut scripted_audio_bridge = GameplayAudioBridge::default();
     let mut scripted_native_voices: Vec<(f32, String)> = Vec::new();
     let mut scripted_audio_scratch: Vec<f32> = Vec::new();
@@ -3091,7 +3112,8 @@ fn execute_scripted_capture(
     let mut captured_paths = Vec::new();
     let mut summary = TickSummary {
         player_pos: boot_info.initial_player_pos,
-        in_car: config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
+        in_car: session.gameplay_tick_state().in_car.is_some()
+            || config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
         ..TickSummary::default()
     };
 
@@ -3150,7 +3172,15 @@ fn execute_scripted_capture(
             }
             summary.tick_count = u64::from(completed_tick);
         } else {
-            let mut input = config.script.input_for_tick(tick_idx, summary.in_car);
+            let mut input = if let Some(driver) = &race_driver {
+                if tick_idx == 0 {
+                    GameplayInputState::default()
+                } else {
+                    driver.input(session, summary.player_pos)
+                }
+            } else {
+                config.script.input_for_tick(tick_idx, summary.in_car)
+            };
             if config.script == ScriptedAction::CityShowcase
                 && input.toggle_headlights
                 && session.headlights_active()
@@ -3369,6 +3399,9 @@ fn execute_scripted_capture(
     }
 
     let tick_state = session.gameplay_tick_state();
+    if let Some((gates, meters, rivals, driven)) = tick_state.race_course_stats() {
+        println!("Race course: gates={gates} length_m={meters:.1} rivals={rivals} progress_m={driven:.1}");
+    }
     if tick_state.autodrom_race.active {
         println!(
             "Autodrom race summary: lap={}/{} position={}/4 checkpoints_passed={} finished={}",
@@ -3395,12 +3428,16 @@ fn execute_scripted_capture(
     }
     if tick_state.police_tier() > 0 || tick_state.is_busted() {
         println!(
-            "Police pursuit summary: tier={} arrest_progress={:.2} busted={} roadblock={:?} prompt={:?}",
+            "Police pursuit summary: tier={} arrest_progress={:.2} busted={} roadblock={:?} prompt={:?} pursuers={} officers={} dismounted={} siren={}",
             tick_state.police_tier(),
             tick_state.police_arrest_progress(),
             tick_state.is_busted(),
             tick_state.police_roadblock_pos(),
             tick_state.police_prompt(),
+            tick_state.police_pursuers().count(),
+            tick_state.police_officer_count(),
+            tick_state.patrol_officer_count(),
+            tick_state.police_siren_active(),
         );
     }
     if tick_state.mise02a_taxi.active {
@@ -3882,6 +3919,19 @@ impl LiveGameplaySessionController {
             HostMessagePumpMode::NotPumpedOneShotWindow,
         )?;
 
+        // Resolve the save and its live owners before rebinding the surface.
+        // On error the caller can continue using the original menu swapchain.
+        let restored = if let Some(snapshot) = &config.pending_binary_save {
+            session.apply_binary_save_snapshot(snapshot)
+        } else if config.championship_mode {
+            session.enable_racing_championship()
+        } else {
+            Ok(())
+        };
+        if let Err(error) = restored {
+            teardown_session(&mut session)?;
+            return Err(format!("gameplay setup failed: {error}"));
+        }
         let mut text_db = None;
         let mut hud_assets = None;
         let mut host_audio_bridge = GameplayAudioBridge::default();
@@ -3980,7 +4030,14 @@ impl LiveGameplaySessionController {
             tick_state
                 .audio_bridge
                 .set_volume_levels(options.music_volume, options.sfx_volume);
-            tick_state.speed_limiter_enabled = options.speed_limiter_default;
+            if config
+                .pending_binary_save
+                .as_ref()
+                .and_then(|save| save.car)
+                .is_none()
+            {
+                tick_state.speed_limiter_enabled = options.speed_limiter_default;
+            }
             tick_state.rain_effects_enabled = options.rain_effects_enabled;
         }
 
@@ -4002,10 +4059,7 @@ impl LiveGameplaySessionController {
         let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
         let _has_player_actor = bundle.boot_info.has_player_actor;
         let boot_scene_camera = bundle.boot_info.scene_camera;
-        let championship_requested = config.championship_mode
-            || config.pending_binary_save.as_ref().is_some_and(|snap| {
-                snap.championship_active || snap.mission_name.eq_ignore_ascii_case("championship")
-            });
+        let championship_requested = bundle.session.gameplay_tick_state().championship.active;
         let cutscene = if championship_requested {
             CutsceneTimelineState::for_scene("")
         } else {
@@ -4027,12 +4081,6 @@ impl LiveGameplaySessionController {
                 }
             }
         }
-        if championship_requested {
-            bundle.session.enable_racing_championship();
-        }
-        if let Some(ref snapshot) = config.pending_binary_save {
-            bundle.session.apply_binary_save_snapshot(snapshot);
-        }
         let next_chapter_voice_index = usize::from(!bundle.chapter_voice_tracks.is_empty());
         let (init_player_pos, init_player_yaw, init_in_car) =
             if let Some(ref snapshot) = config.pending_binary_save {
@@ -4050,7 +4098,8 @@ impl LiveGameplaySessionController {
                 (
                     bundle.boot_info.initial_player_pos,
                     bundle.session.gameplay_tick_state().player_yaw,
-                    config.mission.eq_ignore_ascii_case(FREERIDE_MISSION) || championship_requested,
+                    bundle.session.gameplay_tick_state().in_car.is_some()
+                        || config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
                 )
             };
         let summary = TickSummary {
@@ -4231,50 +4280,27 @@ impl LiveGameplaySessionController {
             0,
             &snapshot,
         );
-        let legacy_res = save_profile::save_slot(&save_dir, 1, &profile);
-        match (binary_res, legacy_res) {
-            (Ok(bin_path), Ok(legacy_path)) => {
-                println!(
-                    "Saved binary savegame snapshot to {} (legacy mirror: {})",
-                    bin_path.display(),
-                    legacy_path.display()
-                );
-                self.session
-                    .gameplay_tick_state_mut()
-                    .combat
-                    .set_toast("Hra uložena (Slot 1)", 2500);
+        // Loading gives the binary slot priority. Never announce success or
+        // overwrite its mirror after a failed primary write.
+        let toast = match binary_res {
+            Ok(path) => {
+                if let Err(error) = save_profile::save_slot(&save_dir, 1, &profile) {
+                    eprintln!(
+                        "Saved {} but could not update the legacy mirror: {error}",
+                        path.display()
+                    );
+                }
+                "Hra uložena (Slot 1)"
             }
-            (Ok(bin_path), Err(legacy_err)) => {
-                eprintln!(
-                    "Note: legacy .lhrsave mirror skipped after binary save {}: {legacy_err}",
-                    bin_path.display()
-                );
-                self.session
-                    .gameplay_tick_state_mut()
-                    .combat
-                    .set_toast("Hra uložena (Slot 1)", 2500);
+            Err(error) => {
+                eprintln!("Failed to save game to Slot 1: {error}");
+                "Chyba uložení"
             }
-            (Err(bin_err), Ok(legacy_path)) => {
-                eprintln!(
-                    "Note: binary savegame mafia{:03}.000 failed ({bin_err}); saved legacy mirror {}",
-                    self.config.active_profile_number,
-                    legacy_path.display()
-                );
-                self.session
-                    .gameplay_tick_state_mut()
-                    .combat
-                    .set_toast("Hra uložena (Slot 1)", 2500);
-            }
-            (Err(bin_err), Err(legacy_err)) => {
-                eprintln!(
-                    "Failed to save game to Slot 1 (binary: {bin_err}; legacy: {legacy_err})"
-                );
-                self.session
-                    .gameplay_tick_state_mut()
-                    .combat
-                    .set_toast("Chyba uložení", 2500);
-            }
-        }
+        };
+        self.session
+            .gameplay_tick_state_mut()
+            .combat
+            .set_toast(toast, 2500);
     }
 
     fn apply_and_save_options(&mut self) {
@@ -4359,7 +4385,10 @@ impl LiveGameplaySessionController {
             }
             return GameplayKeyOutcome::Continue;
         }
-        if handle_full_map_key(
+        let championship_modal_open = self.session.gameplay_tick_state().championship_modal_open();
+        if championship_modal_open {
+            self.full_map_open = false;
+        } else if handle_full_map_key(
             &mut self.full_map_open,
             self.pause_menu_open,
             code,
@@ -4407,42 +4436,34 @@ impl LiveGameplaySessionController {
             }
             return GameplayKeyOutcome::Continue;
         }
-        let championship_modal_open = {
-            let champ = &self.session.gameplay_tick_state().championship;
-            champ.active
-                && champ.phase != lhr_engine::racing_championship::ChampionshipPhase::Racing
-        };
-        if championship_modal_open
-            && !self.pause_menu_open
-            && !self.options_menu_open
-            && !self.full_map_open
-            && state == ElementState::Pressed
-            && !repeat
-            && !is_synthetic
-        {
-            match code {
-                KeyCode::ArrowLeft | KeyCode::KeyA => {
-                    self.session.championship_cycle_car(-1);
-                    return GameplayKeyOutcome::Continue;
+        if championship_modal_open && !self.pause_menu_open && !self.options_menu_open {
+            if state == ElementState::Pressed && !repeat && !is_synthetic {
+                let action = match code {
+                    KeyCode::ArrowLeft | KeyCode::KeyA => self.session.championship_cycle_car(-1),
+                    KeyCode::ArrowRight | KeyCode::KeyD => self.session.championship_cycle_car(1),
+                    KeyCode::ArrowUp | KeyCode::KeyW => {
+                        self.session.championship_cycle_difficulty(-1);
+                        Ok(())
+                    }
+                    KeyCode::ArrowDown | KeyCode::KeyS => {
+                        self.session.championship_cycle_difficulty(1);
+                        Ok(())
+                    }
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        self.session.championship_confirm_or_advance()
+                    }
+                    KeyCode::F12 => {
+                        let _ = self.input.on_key(code, state, repeat, is_synthetic);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(error) = action {
+                    eprintln!("race setup failed: {error}");
+                    self.pending_pause_action = Some(PauseMenuAction::ReturnToMainMenu);
                 }
-                KeyCode::ArrowRight | KeyCode::KeyD => {
-                    self.session.championship_cycle_car(1);
-                    return GameplayKeyOutcome::Continue;
-                }
-                KeyCode::ArrowUp | KeyCode::KeyW => {
-                    self.session.championship_cycle_difficulty(-1);
-                    return GameplayKeyOutcome::Continue;
-                }
-                KeyCode::ArrowDown | KeyCode::KeyS => {
-                    self.session.championship_cycle_difficulty(1);
-                    return GameplayKeyOutcome::Continue;
-                }
-                KeyCode::Enter | KeyCode::NumpadEnter => {
-                    self.session.championship_confirm_or_advance();
-                    return GameplayKeyOutcome::Continue;
-                }
-                _ => {}
             }
+            return GameplayKeyOutcome::Continue;
         }
         if handle_next_chapter_enter_key(
             self.session.next_campaign_transition_target(),
@@ -4626,6 +4647,10 @@ impl LiveGameplaySessionController {
                         .map_err(|error| format!("tick_gameplay failed: {error}"))?;
                     self.summary = TickSummary::from_report(&report);
                     self.has_ticked = true;
+                    if self.session.gameplay_tick_state().championship_modal_open() {
+                        self.full_map_open = false;
+                        self.input.on_focus_lost();
+                    }
 
                     if report.in_car != prev_in_car {
                         self.host_audio_bridge.trigger_car_door();
@@ -4639,7 +4664,7 @@ impl LiveGameplaySessionController {
                     let (siren_needed, car_rpm_norm, current_mise01_phase) = {
                         let tick_state = self.session.gameplay_tick_state();
                         (
-                            tick_state.police.siren_active(),
+                            tick_state.police_siren_active(),
                             tick_state.car_rpm.clamp(0.0, 1.0),
                             tick_state.mise01.active.then_some(tick_state.mise01.phase),
                         )

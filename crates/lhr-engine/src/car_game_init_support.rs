@@ -98,20 +98,72 @@ pub fn car_game_init_support<B: CarGameInitSupportBackend>(
         _ => Err(CarGameInitUnavailable::Dependency { entry }),
     }
 }
+/// Apply the same driving parameters and energy tuning used by SetActualLevel
+/// to the live vehicle. The session mixer owns its own sounds, so this path
+/// explicitly uses InitCar without INITCARF_SOUNDS. It does not install or
+/// claim the original sector-sound callbacks.
+/// mafia-re 2a0d9f5 game/vehicles/C_car.cpp:928-946,1040-1044.
+pub(crate) fn apply_session_driving_level<B>(
+    backend: &mut B,
+    memory: VehicleComponentTailMemory<'_>,
+    stack: u32,
+    index: u32,
+) -> Result<bool, String>
+where
+    B: CarGameInitSupportBackend + VehicleSourceParametersBackend,
+    B::Error: std::fmt::Debug,
+{
+    let vehicle = memory.vehicle_address();
+    let mut call = GameInit {
+        backend,
+        memory,
+        car: vehicle.wrapping_sub(0x70),
+        stack,
+    };
+    let failed = |e| format!("vehicle tuning level {index}: {e:?}");
+    if !call.has_level(index).map_err(failed)? {
+        return Ok(false);
+    }
+    let source = call.level_source(index).map_err(failed)?;
+    if !car_apply_level_source_parameters(call.backend, call.memory.reborrow(), vehicle, source, 0)
+        .map_err(|e| format!("apply vehicle tuning level {index}: {e:?}"))?
+    {
+        return Ok(false);
+    }
+    call.publish_level(index).map_err(failed)?;
+    Ok(true)
+}
+
 impl<B: CarGameInitSupportBackend> GameInit<'_, B> {
     pub(super) fn support_effect(&mut self, effect: CarGameInitSupportEffect) -> Out<B, u32> {
         self.backend
             .car_game_init_support_effect(self.memory.reborrow(), effect)
             .map_err(CarGameInitUnavailable::Effect)
     }
-    fn set_actual_level(&mut self, index: u32) -> Out<B, u32> {
+    fn has_level(&mut self, index: u32) -> Out<B, bool> {
         let begin = self.read(self.car + 0x21b4)?;
         if begin == 0 {
-            return Ok(0);
+            return Ok(false);
         }
         let end = self.read(self.car + 0x21b8)?;
         let count = (end.wrapping_sub(begin) as i32) / 0x113c;
-        if index >= count as u32 {
+        Ok(index < count as u32)
+    }
+
+    fn level_source(&mut self, index: u32) -> Out<B, u32> {
+        let offset = index.wrapping_mul(0x113c);
+        let begin = self.read(self.car + 0x21b4)?;
+        let weight = Self::subtract(self.float(self.car + 0x4e8)?, 1.0)?;
+        self.put(
+            begin.wrapping_add(offset).wrapping_add(0x1c),
+            weight.to_bits(),
+        )?;
+        let begin = self.read(self.car + 0x21b4)?;
+        Ok(begin.wrapping_add(offset))
+    }
+
+    fn set_actual_level(&mut self, index: u32) -> Out<B, u32> {
+        if !self.has_level(index)? {
             return Ok(0);
         }
         let vehicle = self.car.wrapping_add(0x70);
@@ -121,15 +173,7 @@ impl<B: CarGameInitSupportBackend> GameInit<'_, B> {
             entry: 0x4eb5e0,
             vehicle,
         })?;
-        let offset = index.wrapping_mul(0x113c);
-        let begin = self.read(self.car + 0x21b4)?;
-        let weight = Self::subtract(self.float(self.car + 0x4e8)?, 1.0)?;
-        self.put(
-            begin.wrapping_add(offset).wrapping_add(0x1c),
-            weight.to_bits(),
-        )?;
-        let begin = self.read(self.car + 0x21b4)?;
-        let source = begin.wrapping_add(offset);
+        let source = self.level_source(index)?;
         self.call(0x41ea83, &[source, 2])?;
         let initialized = self.support_effect(CarGameInitSupportEffect::ApplySourceParameters {
             vehicle,
@@ -145,6 +189,12 @@ impl<B: CarGameInitSupportBackend> GameInit<'_, B> {
         if !initialized {
             return Ok(0);
         }
+        self.publish_level(index)?;
+        Ok(1)
+    }
+
+    fn publish_level(&mut self, index: u32) -> Out<B, ()> {
+        let offset = index.wrapping_mul(0x113c);
         let begin = self.read(self.car + 0x21b4)?;
         let preserved = self.float(self.car + 0x20c4)?;
         self.copy(
@@ -159,8 +209,7 @@ impl<B: CarGameInitSupportBackend> GameInit<'_, B> {
             Self::multiply(self.float(self.car + 0x664)?, self.float(self.car + 0x620)?)?;
         let ratio = Self::divide(numerator, denominator)?;
         self.put(self.car + 0x21ac, index)?;
-        self.put(self.car + 0x20e0, ratio.to_bits())?;
-        Ok(1)
+        self.put(self.car + 0x20e0, ratio.to_bits())
     }
     fn shadow_car_on(&mut self, enabled: bool) -> Out<B, ()> {
         let current = self.byte(self.car + 0x207c)? != 0;

@@ -32,6 +32,7 @@ mod support;
 pub use dependencies::{
     using_object_add_object, vehicle_game_init_small_dependency, VehicleGameInitSmallDependency,
 };
+pub(crate) use support::apply_session_driving_level;
 pub use support::{car_game_init_support, CarGameInitSupportBackend, CarGameInitSupportEffect};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

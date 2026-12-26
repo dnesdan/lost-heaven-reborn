@@ -578,6 +578,8 @@ pub struct MissionLoadSession {
     navigation: SessionNavigation,
     roads: SessionRoads,
     base_cache: CityBaseCache,
+    /// Immutable placement data resolved on the first streaming tick of this open.
+    base_block_descriptors: Option<Vec<base_blocks_stream::StreamBlockDescriptor>>,
     police_init: PoliceGameInitState,
     traffic_flags: TrafficGameFlags,
     traffic_ratios: crate::traffic_generator::TrafficGeneratorRatios,
@@ -1195,6 +1197,7 @@ impl MissionLoadSession {
             // (mafia-re: `C_cache_base_block base_cache` at 0x63d268), so the
             // constructor-retained `unknown_20` starts as zero at boot.
             base_cache: CityBaseCache::new(0),
+            base_block_descriptors: None,
             // Native police/traffic statics start cleared; `Init` stores
             // into them after `Open`. No teardown: pure scalar state.
             police_init: PoliceGameInitState::default(),
@@ -1646,13 +1649,15 @@ impl MissionLoadSession {
                     .construction(scene)
                     .and_then(|construction| construction.viewport_projection)
                     .ok_or("mission snapshot canonical viewport unavailable")?;
-                crate::scene_render::snapshot_scene(
+                let mut snapshot = crate::scene_render::snapshot_scene(
                     &mut session.arena,
                     scene,
                     viewport,
                     target,
                     number,
-                )
+                )?;
+                session.shade_vehicle_wrecks(&mut snapshot);
+                Ok(snapshot)
             },
         )
     }
@@ -1836,6 +1841,9 @@ impl MissionLoadSession {
     pub fn set_open_mission_name(&mut self, mission: &str) -> Result<(), String> {
         self.open_terminal_guard()?;
         Self::validate_open_mission_name(mission)?;
+        if self.open_mission_name.as_deref() != Some(mission.as_bytes()) {
+            self.base_block_descriptors = None;
+        }
         self.open_mission_name = Some(mission.as_bytes().to_vec());
         Ok(())
     }
@@ -1977,6 +1985,11 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    fn close_base_cache(&mut self) {
+        self.base_cache.close();
+        self.base_block_descriptors = None;
+    }
+
     /// `ClosePrevious` over the live owners: explicit teardown of the
     /// previous navigation, roads and base-cache prefix so a restart
     /// repeats from zero. This covers the session-owned prefix only; the
@@ -1994,7 +2007,7 @@ impl MissionLoadSession {
         self.roads
             .destroy()
             .map_err(|cause| format!("roads teardown: {cause:?}"))?;
-        let _report = self.base_cache.close();
+        self.close_base_cache();
         Ok(())
     }
 
@@ -2370,6 +2383,9 @@ impl MissionLoadSession {
     pub fn open_cache_bin_for_open(&mut self, mission: &str) -> Result<bool, String> {
         self.open_terminal_guard()?;
         Self::validate_open_mission_name(mission)?;
+        // A fresh OpenCache must never reuse the previous source, even if the
+        // mission name and block count are unchanged or the read now fails.
+        self.base_block_descriptors = None;
         let path = Self::open_cache_path(mission);
         let bytes = self
             .installation
@@ -2383,7 +2399,7 @@ impl MissionLoadSession {
             // Staged non-Ok (partial outcome or intake error): close to zero
             // and continue as the empty branch like the void native call.
             _ => {
-                self.base_cache.close();
+                self.close_base_cache();
                 Ok(false)
             }
         }
@@ -3935,7 +3951,7 @@ impl MissionLoadSession {
         self.roads.destroy().map_err(MissionDiscardCause::Roads)?;
         // Native base-cache `Close` runs inside mission teardown; the report
         // counts what the scene owner must still unlink and release.
-        let _base_cache_close = self.base_cache.close();
+        self.close_base_cache();
         self.discard.phase = MissionDiscardPhase::Scene;
         if let Some(scene) = self.scene().map_err(MissionDiscardCause::SceneOwner)? {
             let registered = self.driver.scenes().contains(&scene);

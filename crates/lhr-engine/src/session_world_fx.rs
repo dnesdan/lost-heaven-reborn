@@ -12,6 +12,7 @@ use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey};
 use crate::grenade_explosions::ThrowableKind;
 use crate::mission_load_session::{GameTickReport, MissionLoadSession};
+use crate::model_loading::ModelKey;
 use crate::scene_ownership::SectorKey;
 use glam::Vec3;
 use lhr_render::{
@@ -440,6 +441,74 @@ fn push_light_capped(lights: &mut Vec<DynamicLight>, light: DynamicLight) {
     }
 }
 
+/// Host beacon effect. Both render passes read the same simulation clock and
+/// live car frames. No model lights, materials or ambient traffic are mutated.
+fn for_each_police_beacon(
+    session: &MissionLoadSession,
+    camera: [f32; 3],
+    mut emit: impl FnMut([f32; 3], [f32; 3]),
+) {
+    let gs = session.gameplay_tick_state();
+    if !gs.police.siren_active() || gs.combat.game_over {
+        return;
+    }
+    let arena = session.arena();
+    let patrols = gs.police_pursuers().map(|c| c.frame);
+    for frame in patrols.chain(gs.police_roadblock_frames()) {
+        let Ok(state) = arena.state(frame) else {
+            continue;
+        };
+        if !crate::frame_transform::frame_is_on_flag(state.flags) || gs.vehicle_disabled(frame) {
+            continue;
+        }
+        let m = if frm_wmat_valid(state.flags) {
+            state.world.elements
+        } else {
+            state.local.elements
+        };
+        let pos = [m[12], m[13], m[14]];
+        let dir = [m[8], m[9], m[10]];
+        if !is_finite_vec3(pos) || !is_finite_vec3(dir) || dist_sq_3d(pos, camera) > 110.0 * 110.0 {
+            continue;
+        }
+        let red = (gs.elapsed_ms / 200 + u64::from(frame.0)) & 1 == 0;
+        let (lamp, side, color) = if red {
+            (b"LIGHTLI09", -0.32, [1.0, 0.05, 0.025])
+        } else {
+            (b"LIGHTLI10", 0.32, [0.07, 0.29, 1.0])
+        };
+        // Some cruisers carry paired light frames directly under the root.
+        // Models without these markers use a roof-mounted glow.
+        let local = arena
+            .model(ModelKey(frame))
+            .ok()
+            .and_then(|model| {
+                model.frames.iter().find_map(|&child| {
+                    let name = arena.frame_name_or_empty(child).ok()?;
+                    let name = name
+                        .split(|&c| c == 0)
+                        .next()?
+                        .rsplit(|&c| c == b'.')
+                        .next()?;
+                    if !name.eq_ignore_ascii_case(lamp)
+                        || arena.links(child).ok()?.parent != Some(frame)
+                    {
+                        return None;
+                    }
+                    arena
+                        .frame_local_position(child)
+                        .ok()
+                        .filter(|p| is_finite_vec3(*p))
+                })
+            })
+            .unwrap_or([side, 1.88, 0.0]);
+        let (forward, right) = horizontal_basis_from_dir_pc(dir);
+        let mut light = add_scaled(add_scaled(pos, right, local[0]), forward, local[2]);
+        light[1] += local[1] + 0.08;
+        emit(reflect_z(light), color);
+    }
+}
+
 /// Build prioritized dynamic world-space point & spot lights in GPU RH space
 /// (`[x, y, -z]`), capped cleanly at [`MAX_DYNAMIC_LIGHTS`] (`8`).
 ///
@@ -447,8 +516,9 @@ fn push_light_capped(lights: &mut Vec<DynamicLight>, light: DynamicLight) {
 /// 1. Active `NewExplosion` flash lights
 /// 2. Gunfire muzzle flash
 /// 3. Player vehicle headlights (left & right spots when in car & headlights active)
-/// 4. Active burning Molotov fire zones (main pools prioritized over small scatter fires)
-/// 5. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera)
+/// 4. Burning engines and Molotov fire zones (main pools before scatter fires)
+/// 5. Active police beacons
+/// 6. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera)
 pub fn build_session_dynamic_lights(
     session: &MissionLoadSession,
     summary: &GameplayTickSummary,
@@ -500,7 +570,11 @@ pub fn build_session_dynamic_lights(
 
     // 3. Player vehicle headlights (left & right forward spots).
     let headlights_active = session.headlights_active();
-    if lights.len() < MAX_DYNAMIC_LIGHTS && gs.in_car.is_some() && headlights_active {
+    if lights.len() < MAX_DYNAMIC_LIGHTS
+        && gs.in_car.is_some()
+        && !gs.player_vehicle_disabled()
+        && headlights_active
+    {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
         let aim_pc = Vec3::new(fwd_pc[0], -0.14, fwd_pc[2])
@@ -530,6 +604,23 @@ pub fn build_session_dynamic_lights(
                 ),
             );
         }
+    }
+
+    // Engine fires remain in world space even after the player has escaped.
+    for (pos, ms) in gs.vehicle_engine_fires() {
+        if lights.len() >= MAX_DYNAMIC_LIGHTS {
+            break;
+        }
+        let flicker = 0.94 + 0.06 * (safe_time * 11.0 + pos[0]).sin();
+        push_light_capped(
+            &mut lights,
+            DynamicLight::point(
+                reflect_z([pos[0], pos[1] + 0.42, pos[2]]),
+                7.5,
+                [1.0, 0.37, 0.09],
+                1.8 * engine_fire_intensity(ms) * flicker,
+            ),
+        );
     }
 
     // 4. Active burning Molotov fire zones (prioritizing main pools `!is_small_fire`).
@@ -567,14 +658,24 @@ pub fn build_session_dynamic_lights(
         }
     }
 
-    // 5. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera).
+    // 5. Police beacons work in daylight too.
+    if lights.len() < MAX_DYNAMIC_LIGHTS {
+        for_each_police_beacon(session, summary.camera_pos, |pos, color| {
+            push_light_capped(&mut lights, DynamicLight::point(pos, 7.5, color, 2.2));
+        });
+    }
+
+    // 6. Nearby night traffic car headlights (up to 2 nearest within 45 m of camera).
     if lights.len() < MAX_DYNAMIC_LIGHTS && headlights_active {
         let cam_pc = sanitize_vec3(summary.camera_pos);
         let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
         let mut nearest: [Option<(f32, usize)>; MAX_TRAFFIC_HEADLIGHT_CARS] = [None; 2];
 
         for (idx, car) in gs.city_tick.traffic_cars.iter().enumerate() {
-            if !is_finite_vec3(car.pos) || !is_finite_vec3(car.dir) {
+            if gs.vehicle_disabled(car.frame)
+                || !is_finite_vec3(car.pos)
+                || !is_finite_vec3(car.dir)
+            {
                 continue;
             }
             let horiz_len_sq = car.dir[0] * car.dir[0] + car.dir[2] * car.dir[2];
@@ -680,6 +781,21 @@ pub fn build_session_world_fx(
     let gs = session.gameplay_tick_state();
     let safe_time = sanitize_seconds(preview_seconds);
     let cam = derive_camera_basis_rh(summary);
+    for_each_police_beacon(session, summary.camera_pos, |pos, [r, g, b]| {
+        for (size, alpha) in [(0.23, 1.0), (0.83, 0.64)] {
+            batch.push_billboard(
+                pos,
+                cam.right,
+                cam.up,
+                size,
+                size,
+                [r, g, b, alpha],
+                WorldFxKind::Glow,
+                WorldFxBlend::Additive,
+                0.0,
+            );
+        }
+    });
     // Keep upright fire tongues vertical unless looking nearly straight down.
     let flame_up = if cam.fwd[1].abs() < 0.85 {
         [0.0, 1.0, 0.0]
@@ -769,19 +885,31 @@ pub fn build_session_world_fx(
         }
     }
 
-    // 2. Active burning Molotov fire zones & scatter flames.
-    for fz in &gs.grenade_explosions.fire_zones {
-        let intensity = fz.intensity();
-        if intensity <= 0.01 || !is_finite_vec3(fz.pos) {
+    // 2. Share the flame renderer without creating a gameplay Molotov pool
+    // beneath the engine or applying continuous damage to the escaping driver.
+    let engines = gs
+        .vehicle_engine_fires()
+        .map(|(pos, ms)| (pos, 0.98, engine_fire_intensity(ms), false, pos[2] * 0.3));
+    let pools = gs.grenade_explosions.fire_zones.iter().map(|fz| {
+        (
+            fz.pos,
+            fz.radius_m,
+            fz.intensity(),
+            fz.is_small_fire,
+            fz.flicker_phase,
+        )
+    });
+    for (pos, radius_m, intensity, small, phase) in engines.chain(pools) {
+        if intensity <= 0.01 || !is_finite_vec3(pos) {
             continue;
         }
-        let radius = if fz.radius_m.is_finite() {
-            fz.radius_m.clamp(0.25, 8.0)
+        let radius = if radius_m.is_finite() {
+            radius_m.clamp(0.25, 8.0)
         } else {
             1.5
         };
-        let center_rh = reflect_z(fz.pos);
-        let flicker_phase = sanitize_finite(fz.flicker_phase) + safe_time * 7.5;
+        let center_rh = reflect_z(pos);
+        let flicker_phase = sanitize_finite(phase) + safe_time * 7.5;
 
         // Ground radial fire glow.
         batch.push_billboard(
@@ -797,19 +925,19 @@ pub fn build_session_world_fx(
         );
 
         // 3 (small fire) or 5 (main pool) staggered flickering 3D flame tongues.
-        let tongue_count: usize = if fz.is_small_fire { 3 } else { 5 };
+        let tongue_count: usize = if small { 3 } else { 5 };
         for i in 0..tongue_count {
             let fi = i as f32;
             let (ox, oz) = if i == 0 {
                 (0.0, 0.0)
             } else {
                 let ring_count = (tongue_count - 1) as f32;
-                let ang = (fi - 1.0) * (TAU / ring_count) + sanitize_finite(fz.flicker_phase);
+                let ang = (fi - 1.0) * (TAU / ring_count) + sanitize_finite(phase);
                 let dist = radius * (0.36 + 0.22 * ((i % 2) as f32));
                 (ang.cos() * dist, ang.sin() * dist)
             };
             let osc = 0.82 + 0.26 * (flicker_phase + fi * 1.45).sin();
-            let base_h = if fz.is_small_fire { 0.48 } else { 0.78 };
+            let base_h = if small { 0.48 } else { 0.78 };
             let scale_i = if i == 0 { 1.15 } else { 0.88 };
             let half_h = (base_h * osc * scale_i).clamp(0.22, 1.6);
             let half_w = (half_h * 0.62).clamp(0.18, 1.1);
@@ -836,11 +964,10 @@ pub fn build_session_world_fx(
         }
 
         // Rising dark smoke plume above main burning pools.
-        if !fz.is_small_fire {
+        if !small {
             for k in 0..2 {
                 let fk = k as f32;
-                let rise = (safe_time * 0.55 + sanitize_finite(fz.flicker_phase) * 0.17 + fk * 0.5)
-                    .fract();
+                let rise = (safe_time * 0.55 + sanitize_finite(phase) * 0.17 + fk * 0.5).fract();
                 let sway = (safe_time * 1.5 + fk * 2.3).sin() * 0.25 * rise;
                 let smoke_r = 0.55 + rise * 0.65;
                 let smoke_a = (0.42 * intensity * (1.0 - rise * 0.75)).clamp(0.0, 0.55);
@@ -1071,7 +1198,7 @@ pub fn build_session_world_fx(
     }
 
     // 6. Vehicle engine-damage smoke & exhaust smoke when driving.
-    if gs.in_car.is_some() {
+    if gs.in_car.is_some() && !gs.player_vehicle_disabled() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
 
@@ -1173,7 +1300,13 @@ pub fn build_session_world_fx(
     // 7b. Active traffic car shadows within `85 m` (`phase = 1.0`, aligned to `car.dir`).
     let max_traffic_sq = MAX_TRAFFIC_SHADOW_DIST_M * MAX_TRAFFIC_SHADOW_DIST_M;
     let car_sun_off = sun_shadow_offset_xz(sun_dir_pc, 0.45);
-    for car in &gs.city_tick.traffic_cars {
+    for car in gs
+        .city_tick
+        .traffic_cars
+        .iter()
+        .map(crate::mission_load_session::collision_response::MovingCar::from)
+        .chain(gs.race_opponents())
+    {
         if !is_finite_vec3(car.pos) {
             continue;
         }
@@ -1387,6 +1520,11 @@ pub fn build_session_world_fx(
     );
 
     batch
+}
+
+fn engine_fire_intensity(remaining_ms: u32) -> f32 {
+    let duration = crate::combat_gameplay::VEHICLE_ESCAPE_MS as f32;
+    1.0 - 0.45 * (remaining_ms as f32 / duration).clamp(0.0, 1.0)
 }
 
 /// Derive and upload this frame's dynamic point/spot lights and Z-buffered 3D

@@ -39,6 +39,11 @@ pub const VEHICLE_DEFAULT_HALF_WIDTH_M: f32 = 0.85;
 pub const VEHICLE_DEFAULT_HALF_LENGTH_M: f32 = 2.05;
 /// Maximum upward curb/ground step a driven vehicle may climb (meters).
 pub const MAX_VEHICLE_CURB_STEP_M: f32 = 0.28;
+/// Host collision sampling in metres. A 16 ms tick up to 46 m/s fits in
+/// one step. Longer ticks follow the road grade without raising the curb
+/// limit or turning a discontinuity into a traversable slope.
+const VEHICLE_SUBSTEP_M: f32 = 0.75;
+const MAX_VEHICLE_SUBSTEPS: usize = 8;
 
 /// Knee and torso horizontal sweep heights above foot `y` (meters).
 const FOOT_RAY_HEIGHTS_M: [f32; 2] = [0.55, 1.25];
@@ -89,12 +94,22 @@ pub struct VehicleCollisionResolution {
     pub hit_wall: bool,
     pub hit_curb: bool,
     pub hit_traffic: bool,
+    /// Vehicle that removed the most longitudinal speed, independently
+    /// of the strongest wall/curb impact reported for the player's chassis.
+    pub vehicle_contact: Option<VehicleContact>,
     pub impact_intensity: f32,
     /// Outward horizontal contact normal in world XZ pointing away from the
     /// struck obstacle toward the player vehicle (inward crush direction).
     pub impact_normal_xz: Option<[f32; 2]>,
     /// Approximate 3D world-space contact point on the obstacle/hull (if any).
     pub impact_point: Option<[f32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleContact {
+    pub frame: FrameKey,
+    pub point: [f32; 3],
+    pub speed_loss_mps: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +131,7 @@ struct WallSweepHit {
 struct TrafficSeparation {
     push_xz: [f32; 2],
     closing_speed_mps: f32,
-    head_on: f32,
+    contact: VehicleContact,
     impact_normal_xz: [f32; 2],
     impact_point_xz: [f32; 2],
 }
@@ -988,6 +1003,28 @@ fn test_obb_overlap_2d(
     Some((best_axis, flush_pc24(min_overlap)))
 }
 
+/// Live OBB inputs shared by traffic, racers and stationary obstacles.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MovingCar {
+    pub frame: FrameKey,
+    pub car_actor: Option<ActorReferenceId>,
+    pub pos: [f32; 3],
+    pub dir: [f32; 3],
+    pub speed_mps: f32,
+}
+
+impl From<&ActiveTrafficCarState> for MovingCar {
+    fn from(car: &ActiveTrafficCarState) -> Self {
+        Self {
+            frame: car.frame,
+            car_actor: car.car_actor,
+            pos: car.pos,
+            dir: car.dir,
+            speed_mps: car.speed_mps,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_traffic_car_collisions(
     cand_pos: [f32; 3],
@@ -996,13 +1033,10 @@ fn resolve_traffic_car_collisions(
     speed_mps: f32,
     half_width: f32,
     half_length: f32,
-    traffic_cars: &[ActiveTrafficCarState],
+    traffic_cars: impl Iterator<Item = MovingCar>,
     player_car_actor: Option<ActorReferenceId>,
     player_car_frame: Option<FrameKey>,
 ) -> Option<TrafficSeparation> {
-    if traffic_cars.is_empty() {
-        return None;
-    }
     let travel_dir = if speed_mps < 0.0 {
         [flush_pc24(-fwd[0]), flush_pc24(-fwd[1])]
     } else {
@@ -1015,9 +1049,8 @@ fn resolve_traffic_car_collisions(
     ];
 
     let mut pos_xz = [cand_pos[0], cand_pos[2]];
-    let mut hit_any = false;
+    let mut contact: Option<VehicleContact> = None;
     let mut max_closing = 0.0_f32;
-    let mut max_head_on = 0.0_f32;
     let mut best_normal_xz = fallback_sep;
     let mut best_point_xz = pos_xz;
 
@@ -1057,8 +1090,6 @@ fn resolve_traffic_car_collisions(
             TRAFFIC_CAR_HALF_WIDTH_M,
             fallback_sep,
         ) {
-            let first_hit = !hit_any;
-            hit_any = true;
             let push = overlap + VEHICLE_SKIN_WIDTH_M;
             pos_xz[0] = flush_pc24(pos_xz[0] + sep_normal[0] * push);
             pos_xz[1] = flush_pc24(pos_xz[1] + sep_normal[1] * push);
@@ -1075,27 +1106,34 @@ fn resolve_traffic_car_collisions(
             ];
             let head_on = (-dot2(travel_dir, sep_normal)).clamp(0.0, 1.0);
             let normal_closing = (-dot2(rel_vel, sep_normal)).max(0.0);
-            let scrape_floor = speed_mps.abs() * (0.15 + 0.35 * head_on);
-            let closing = normal_closing.max(scrape_floor);
-
-            if head_on > max_head_on {
-                max_head_on = head_on;
+            // A car ahead is moving too. Remove only the component that
+            // closes the gap. A shared cruising speed must not be treated
+            // as an impact with a stationary wall, even in a tight bend.
+            let loss = (normal_closing * head_on).min(speed_mps.abs());
+            // Tangential rubbing can produce sparks without braking the car.
+            let rubbing = (rel_vel[0].abs() + rel_vel[1].abs()) * 0.1 * (1.0 - head_on);
+            let closing = normal_closing.max(rubbing);
+            let support = obb_support_radius_xz(sep_normal, fwd, right, half_length, half_width);
+            let point = flush_vec3([
+                pos_xz[0] - sep_normal[0] * support,
+                cand_pos[1] + 0.60,
+                pos_xz[1] - sep_normal[1] * support,
+            ]);
+            // A glancing scrape may supply the loudest effect, but cannot
+            // transfer another car's impulse to the wrong frame.
+            if contact.is_none_or(|hit| loss > hit.speed_loss_mps) {
+                contact = Some(VehicleContact {
+                    frame: traffic.frame,
+                    point,
+                    speed_loss_mps: flush_pc24(loss),
+                });
             }
-            if first_hit || closing >= max_closing {
+            if closing >= max_closing {
                 max_closing = closing;
                 best_normal_xz = sep_normal;
-                let support =
-                    obb_support_radius_xz(sep_normal, fwd, right, half_length, half_width);
-                best_point_xz = [
-                    flush_pc24(pos_xz[0] - sep_normal[0] * support),
-                    flush_pc24(pos_xz[1] - sep_normal[1] * support),
-                ];
+                best_point_xz = [point[0], point[2]];
             }
         }
-    }
-
-    if !hit_any {
-        return None;
     }
 
     Some(TrafficSeparation {
@@ -1104,7 +1142,7 @@ fn resolve_traffic_car_collisions(
             flush_pc24(pos_xz[1] - cand_pos[2]),
         ],
         closing_speed_mps: flush_pc24(max_closing),
-        head_on: flush_pc24(max_head_on),
+        contact: contact?,
         impact_normal_xz: best_normal_xz,
         impact_point_xz: best_point_xz,
     })
@@ -1162,9 +1200,126 @@ pub fn resolve_vehicle_move(
     player_car_actor: Option<ActorReferenceId>,
     player_car_frame: Option<FrameKey>,
 ) -> VehicleCollisionResolution {
+    resolve_vehicle_move_against(
+        collision,
+        cur_pos,
+        desired_pos,
+        yaw_rad,
+        speed_mps,
+        half_width_m,
+        half_length_m,
+        traffic_cars.iter().map(MovingCar::from),
+        player_car_actor,
+        player_car_frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_vehicle_move_against(
+    collision: &GameCollision,
+    cur_pos: [f32; 3],
+    desired_pos: [f32; 3],
+    yaw_rad: f32,
+    speed_mps: f32,
+    half_width_m: f32,
+    half_length_m: f32,
+    traffic_cars: impl Iterator<Item = MovingCar> + Clone,
+    player_car_actor: Option<ActorReferenceId>,
+    player_car_frame: Option<FrameKey>,
+) -> VehicleCollisionResolution {
     let cur = flush_vec3(cur_pos);
     let desired = flush_vec3(desired_pos);
     let speed = flush_pc24(speed_mps);
+    let dx = desired[0] - cur[0];
+    let dz = desired[2] - cur[2];
+    let steps = (((dx * dx + dz * dz).sqrt() / VEHICLE_SUBSTEP_M).ceil() as usize)
+        .clamp(1, MAX_VEHICLE_SUBSTEPS);
+    let mut result = VehicleCollisionResolution {
+        pos: cur,
+        adjusted_speed_mps: speed,
+        ..Default::default()
+    };
+    for i in 1..=steps {
+        // Use the original endpoint on an unobstructed path. After a
+        // glancing hit keep only the remaining per-step displacement.
+        let next = if result.hit_wall || result.hit_curb || result.hit_traffic {
+            [
+                result.pos[0] + dx / steps as f32,
+                result.pos[1],
+                result.pos[2] + dz / steps as f32,
+            ]
+        } else if i == steps {
+            desired
+        } else {
+            let t = i as f32 / steps as f32;
+            [cur[0] + dx * t, result.pos[1], cur[2] + dz * t]
+        };
+        let step = resolve_vehicle_substep(
+            collision,
+            result.pos,
+            flush_vec3(next),
+            yaw_rad,
+            speed,
+            half_width_m,
+            half_length_m,
+            traffic_cars.clone(),
+            player_car_actor,
+            player_car_frame,
+        );
+        if steps == 1 {
+            return step;
+        }
+        result.pos = step.pos;
+        if !step.hit_wall && !step.hit_curb && !step.hit_traffic {
+            continue;
+        }
+        result.hit_wall |= step.hit_wall;
+        result.hit_curb |= step.hit_curb;
+        result.hit_traffic |= step.hit_traffic;
+        if let Some(contact) = step.vehicle_contact {
+            if result
+                .vehicle_contact
+                .is_none_or(|prior| contact.speed_loss_mps > prior.speed_loss_mps)
+            {
+                result.vehicle_contact = Some(contact);
+            }
+        }
+        if step.impact_intensity >= result.impact_intensity {
+            result.impact_intensity = step.impact_intensity;
+            result.impact_normal_xz = step.impact_normal_xz;
+            result.impact_point = step.impact_point;
+        }
+        // The substeps sample one movement. Do not multiply damping each
+        // time the same wall is sampled, or advance through a stopped car.
+        if step.adjusted_speed_mps * speed.signum() <= result.adjusted_speed_mps.abs() {
+            result.adjusted_speed_mps = step.adjusted_speed_mps;
+        }
+        // A purely lateral separation leaves the rest of the forward
+        // motion available. A closing bumper contact blocks that path.
+        if step
+            .vehicle_contact
+            .is_some_and(|hit| hit.speed_loss_mps > 0.0)
+            || step.adjusted_speed_mps * speed <= 0.0
+        {
+            break;
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_vehicle_substep(
+    collision: &GameCollision,
+    cur: [f32; 3],
+    desired: [f32; 3],
+    yaw_rad: f32,
+    speed: f32,
+    half_width_m: f32,
+    half_length_m: f32,
+    traffic_cars: impl Iterator<Item = MovingCar> + Clone,
+    player_car_actor: Option<ActorReferenceId>,
+    player_car_frame: Option<FrameKey>,
+) -> VehicleCollisionResolution {
     let half_w = if half_width_m.is_finite() && half_width_m >= 0.2 {
         half_width_m.min(4.0)
     } else {
@@ -1191,7 +1346,7 @@ pub fn resolve_vehicle_move(
 
     let mut hit_wall = false;
     let mut hit_curb = false;
-    let mut hit_traffic = false;
+    let mut vehicle_contact = None;
     let mut max_head_on = 0.0_f32;
     let mut max_closing_speed = 0.0_f32;
     let mut best_impact_normal_xz: Option<[f32; 2]> = None;
@@ -1303,20 +1458,17 @@ pub fn resolve_vehicle_move(
             speed,
             half_w,
             half_l,
-            traffic_cars,
+            traffic_cars.clone(),
             player_car_actor,
             player_car_frame,
         ) {
-            hit_traffic = true;
+            vehicle_contact = Some(mid_sep.contact);
             pushed_xz = [
                 flush_pc24(mid_pos[0] + mid_sep.push_xz[0]),
                 flush_pc24(mid_pos[2] + mid_sep.push_xz[1]),
             ];
             cand_pos[0] = pushed_xz[0];
             cand_pos[2] = pushed_xz[1];
-            if mid_sep.head_on > max_head_on {
-                max_head_on = mid_sep.head_on;
-            }
             if best_impact_normal_xz.is_none() || mid_sep.closing_speed_mps >= max_closing_speed {
                 max_closing_speed = mid_sep.closing_speed_mps;
                 best_impact_normal_xz = Some(mid_sep.impact_normal_xz);
@@ -1340,14 +1492,13 @@ pub fn resolve_vehicle_move(
         player_car_actor,
         player_car_frame,
     ) {
-        hit_traffic = true;
+        if vehicle_contact.is_none_or(|hit| sep.contact.speed_loss_mps > hit.speed_loss_mps) {
+            vehicle_contact = Some(sep.contact);
+        }
         pushed_xz = [
             flush_pc24(cand_pos[0] + sep.push_xz[0]),
             flush_pc24(cand_pos[2] + sep.push_xz[1]),
         ];
-        if sep.head_on > max_head_on {
-            max_head_on = sep.head_on;
-        }
         if best_impact_normal_xz.is_none() || sep.closing_speed_mps >= max_closing_speed {
             max_closing_speed = sep.closing_speed_mps;
             best_impact_normal_xz = Some(sep.impact_normal_xz);
@@ -1359,6 +1510,7 @@ pub fn resolve_vehicle_move(
         }
     }
 
+    let hit_traffic = vehicle_contact.is_some();
     if hit_traffic {
         // Re-verify that traffic separation (from midpoint or endpoint) never
         // shoves the player car through a static wall or clips into a high curb.
@@ -1397,10 +1549,18 @@ pub fn resolve_vehicle_move(
     }
 
     let any_hit = hit_wall || hit_curb || hit_traffic;
-    let adjusted_speed_mps = if any_hit {
+    let static_speed = if hit_wall || hit_curb {
         adjust_vehicle_speed(speed, max_head_on)
     } else {
         speed
+    };
+    let adjusted_speed_mps = if static_speed.signum() == speed.signum() {
+        let traffic_speed_loss = vehicle_contact.map_or(0.0, |hit| hit.speed_loss_mps);
+        let available = (speed.abs() - traffic_speed_loss).max(0.0);
+        flush_pc24(speed.signum() * static_speed.abs().min(available))
+    } else {
+        // Preserve the rebound already produced by a static wall.
+        static_speed
     };
     let impact_intensity = if any_hit {
         flush_pc24((max_closing_speed / IMPACT_MAX_SPEED_MPS).clamp(0.0, 1.0))
@@ -1414,6 +1574,7 @@ pub fn resolve_vehicle_move(
         hit_wall,
         hit_curb,
         hit_traffic,
+        vehicle_contact,
         impact_intensity,
         impact_normal_xz: best_impact_normal_xz,
         impact_point: best_impact_point,
@@ -1441,10 +1602,9 @@ impl MissionLoadSession {
     }
 
     /// Resolve the player's driven vehicle movement against this session's
-    /// static [`GameCollision`] level and live [`super::city_tick::CityTickState`]
-    /// traffic cars.
+    /// static level, live traffic, racers, parked wrecks and roadblocks.
     pub(crate) fn resolve_session_vehicle_move(
-        &self,
+        &mut self,
         cur_pos: [f32; 3],
         desired_pos: [f32; 3],
         yaw_rad: f32,
@@ -1452,7 +1612,22 @@ impl MissionLoadSession {
         car_actor: ActorReferenceId,
         car_frame: FrameKey,
     ) -> VehicleCollisionResolution {
-        resolve_vehicle_move(
+        // Dedicated cruisers have no traffic actor. Read the actual world
+        // transform of each model, even after it has become a wreck.
+        let roadblocks: Vec<_> = self
+            .gameplay_tick
+            .police_roadblock_frames()
+            .filter_map(|frame| {
+                Some(MovingCar {
+                    frame,
+                    car_actor: None,
+                    pos: self.arena.frame_world_position(frame).ok()?,
+                    dir: self.arena.frame_world_direction(frame).ok()?,
+                    speed_mps: 0.0,
+                })
+            })
+            .collect();
+        resolve_vehicle_move_against(
             &self.collision,
             cur_pos,
             desired_pos,
@@ -1460,7 +1635,18 @@ impl MissionLoadSession {
             speed_mps,
             VEHICLE_DEFAULT_HALF_WIDTH_M,
             VEHICLE_DEFAULT_HALF_LENGTH_M,
-            &self.gameplay_tick.city_tick.traffic_cars,
+            self.gameplay_tick
+                .city_tick
+                .traffic_cars
+                .iter()
+                .map(MovingCar::from)
+                .chain(self.gameplay_tick.race_opponents())
+                .chain(self.parked_collision_cars())
+                .chain(roadblocks.iter().copied())
+                .filter(|car| {
+                    self.arena.frame(car.frame).is_ok()
+                        && self.arena.graph.frame_is_on(car.frame).unwrap_or(false)
+                }),
             Some(car_actor),
             Some(car_frame),
         )
@@ -1734,8 +1920,7 @@ mod tests {
         assert!((car.pos[2] - 3.0).abs() < 1e-4);
     }
 
-    #[test]
-    fn head_on_wall_stops_vehicle_before_clipping() {
+    pub(in crate::mission_load_session) fn wall_at_five() -> GameCollision {
         let mut tris = Vec::new();
         tris.extend_from_slice(&flat_ground_tris(0.0));
         // Vertical wall at z = 5.0 facing -Z (outward normal = [0, 0, -1]).
@@ -1746,8 +1931,12 @@ mod tests {
             [10.0, 0.0, 5.0],
             [0.0, 0.0, -1.0],
         ));
-        let collision = build_test_collision(&tris);
+        build_test_collision(&tris)
+    }
 
+    #[test]
+    fn head_on_wall_stops_vehicle_before_clipping() {
+        let collision = wall_at_five();
         let res = resolve_vehicle_move(
             &collision,
             [0.0, 0.0, 2.0],
@@ -1911,6 +2100,95 @@ mod tests {
     }
 
     #[test]
+    fn fast_steps_follow_a_continuous_grade_but_stop_on_a_sharp_rise() {
+        let grade = build_test_collision(&make_quad_tris(
+            [-8.0, -0.5, -2.0],
+            [-8.0, 3.0, 12.0],
+            [8.0, 3.0, 12.0],
+            [8.0, -0.5, -2.0],
+            [0.0, 1.0, -0.25],
+        ));
+        let drive = |collision: &GameCollision, speed: f32, dt: f32| {
+            resolve_vehicle_move(
+                collision,
+                [0.0; 3],
+                [0.0, 0.0, speed * dt],
+                0.0,
+                speed,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                &[],
+                None,
+                None,
+            )
+        };
+        for speed in [37.0, 40.0, 41.0] {
+            for dt in [0.016, 0.040, 0.083] {
+                let result = drive(&grade, speed, dt);
+                assert!(!result.hit_wall && !result.hit_curb, "{result:?}");
+                assert_eq!(result.adjusted_speed_mps, speed);
+                assert_eq!(result.impact_intensity, 0.0);
+                assert_eq!(result.pos[2], speed * dt);
+                assert!((result.pos[1] - speed * dt * 0.25).abs() < 1e-4);
+            }
+        }
+
+        // A step only 30 cm high must still stop the car, even when the
+        // far end of this tick would be back down at the original height.
+        let mut ledge = flat_ground_tris(0.0).to_vec();
+        ledge.extend(make_quad_tris(
+            [-5.0, 0.30, 0.8],
+            [-5.0, 0.30, 2.0],
+            [5.0, 0.30, 2.0],
+            [5.0, 0.30, 0.8],
+            [0.0, 1.0, 0.0],
+        ));
+        let result = drive(&build_test_collision(&ledge), 40.0, 0.083);
+        assert!(result.hit_curb && result.pos[2] <= 0.81, "{result:?}");
+        assert!(result.adjusted_speed_mps <= 0.0);
+        assert!(result.vehicle_contact.is_none());
+    }
+
+    #[test]
+    fn rival_contact_keeps_the_struck_frame_and_its_relative_speed() {
+        let collision = build_test_collision(&flat_ground_tris(0.0));
+        let rival = MovingCar {
+            frame: FrameKey(91),
+            car_actor: Some(ActorReferenceId::from_existing(31)),
+            pos: [0.0, 0.0, 5.0],
+            dir: [0.0, 0.0, 1.0],
+            speed_mps: 27.0,
+        };
+        let adjacent = MovingCar {
+            frame: FrameKey(92),
+            car_actor: None,
+            pos: [1.8, 0.0, 2.9],
+            speed_mps: 0.0,
+            ..rival
+        };
+        for cars in [[rival, adjacent], [adjacent, rival]] {
+            let result = resolve_vehicle_move_against(
+                &collision,
+                [0.0; 3],
+                [0.0, 0.0, 2.8],
+                0.0,
+                35.0,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                cars.into_iter(),
+                None,
+                None,
+            );
+            let hit = result.vehicle_contact.unwrap();
+            assert_eq!(hit.frame, rival.frame);
+            assert_eq!(hit.speed_loss_mps, 8.0);
+            assert_eq!(result.adjusted_speed_mps, 27.0);
+            assert_eq!(result.impact_point, Some(hit.point));
+            assert!(result.pos[2] < 0.91);
+        }
+    }
+
+    #[test]
     fn traffic_car_bumper_collision_separates_and_skips_player_own_car() {
         let collision = build_test_collision(&flat_ground_tris(0.0));
         let player_actor = ActorReferenceId::from_existing(77);
@@ -1933,6 +2211,7 @@ mod tests {
             Some(player_frame),
         );
         assert!(!self_only.hit_traffic);
+        assert!(self_only.vehicle_contact.is_none());
         assert!((self_only.pos[2] - 0.8).abs() < 1e-4);
 
         // Rear-ending `other_car` at z = 4.0 must push player back outside combined length 4.10 m.
@@ -1949,6 +2228,7 @@ mod tests {
             Some(player_frame),
         );
         assert!(hit.hit_traffic);
+        assert_eq!(hit.vehicle_contact.unwrap().frame, FrameKey(880));
         assert!(
             4.0 - hit.pos[2] >= VEHICLE_DEFAULT_HALF_LENGTH_M + TRAFFIC_CAR_HALF_LENGTH_M,
             "vehicles still overlapping after separation: pos={:?}",
@@ -1960,6 +2240,31 @@ mod tests {
             hit.impact_intensity
         );
         assert_eq!(hit.adjusted_speed_mps, 0.0);
+    }
+
+    #[test]
+    fn bumper_contact_only_removes_the_closing_speed() {
+        let collision = build_test_collision(&flat_ground_tris(0.0));
+        for (speed, expected) in [(31., 31.), (36., 31.), (29., 29.), (-9., 0.)] {
+            let other = dummy_traffic_car(12, None, [0., 0., 4.], [0., 0., 1.], speed);
+            let hit = resolve_vehicle_move(
+                &collision,
+                [0., 0., -0.5],
+                [0., 0., 0.6],
+                0.,
+                31.,
+                VEHICLE_DEFAULT_HALF_WIDTH_M,
+                VEHICLE_DEFAULT_HALF_LENGTH_M,
+                &[other],
+                None,
+                None,
+            );
+            assert!(hit.hit_traffic);
+            assert!((hit.adjusted_speed_mps - expected).abs() < 1e-4);
+            if speed >= 31. {
+                assert_eq!(hit.impact_intensity, 0.);
+            }
+        }
     }
 
     #[test]
@@ -2181,6 +2486,8 @@ mod tests {
             None,
         );
         assert!(scrape.hit_traffic);
+        assert_eq!(scrape.vehicle_contact.unwrap().frame, FrameKey(12));
+        assert!((scrape.pos[2] - 1.0).abs() < 1e-4);
         assert!(
             1.4 - scrape.pos[0] >= VEHICLE_DEFAULT_HALF_WIDTH_M + TRAFFIC_CAR_HALF_WIDTH_M,
             "expected lateral separation on sideswipe: {:?}",

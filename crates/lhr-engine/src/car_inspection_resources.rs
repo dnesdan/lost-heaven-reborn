@@ -31,6 +31,12 @@ pub struct CpuInspectionMesh<'a> {
     pub groups: Vec<CpuInspectionGroup<'a>>,
 }
 impl LoadedVisualResources {
+    pub(crate) fn inspection_texture_pixels(
+        &self,
+        texture: TextureKey,
+    ) -> Result<&Arc<CpuTexturePixels>> {
+        Ok(&self.cpu_texture_entry(texture)?.pixels)
+    }
     pub(crate) fn set_material_driver_time(&mut self, time: i32) -> Result<()> {
         self.objects.set_material_driver_time(time)?;
         Ok(())
@@ -164,16 +170,7 @@ impl LoadedVisualResources {
             return Err(LoadedVisualError::Backend("inspection draw quota"));
         }
         let mut vertices = level.vertex_buffer;
-        let mut vertex_owner = self
-            .objects
-            .managed()
-            .vertex_bindings()
-            .iter()
-            .find(|b| {
-                b.level == level_key
-                    && b.state == crate::managed_visual_resources::BindingState::Installed
-            })
-            .map(|b| b.owner);
+        let mut vertex_owner = self.objects.managed().installed_vertex_owner(level_key);
         let mut vertex_count = level.num_vertices;
         let mut vertex_stride = 32;
         let mut expected = (0x112, 6);
@@ -346,14 +343,15 @@ impl LoadedVisualResources {
             } else {
                 None
             };
-            let texture = texture_key.map(|key| self.cpu_texture(key)).transpose()?;
-            let owned_texture = texture_key.and_then(|key| self.backend.textures.get(&key.0));
+            let owned_texture = texture_key
+                .map(|key| self.cpu_texture_entry(key))
+                .transpose()?;
             groups.push(CpuInspectionGroup {
                 index_bytes,
                 material,
                 material_key: group.material,
-                texture,
-                texture_alpha: owned_texture.and_then(|texture| texture.alpha.as_ref()),
+                texture: owned_texture.map(|texture| &texture.pixels.color),
+                texture_alpha: owned_texture.and_then(|texture| texture.pixels.alpha.as_ref()),
                 texture_flags: owned_texture.map_or(0, |texture| texture.flags),
                 inspection_rgba8_color_key: owned_texture
                     .is_some_and(|texture| texture.inspection_rgba8_color_key),

@@ -110,12 +110,18 @@ struct CpuGraphics {
     /// Host write generation for rebuilding derived saved-lighting geometry.
     revision: u64,
 }
+/// One decoded image generation. Presentation keeps a weak identity for the
+/// pair, so replacing either image (including via Arc::make_mut) invalidates it.
+#[derive(Clone, Debug)]
+pub(crate) struct CpuTexturePixels {
+    pub(crate) color: lhr_assets::Texture,
+    pub(crate) alpha: Option<lhr_assets::Texture>,
+}
 #[derive(Debug)]
 struct CpuTexture {
     asset_key: String,
     references: u32,
-    color: lhr_assets::Texture,
-    alpha: Option<lhr_assets::Texture>,
+    pixels: Arc<CpuTexturePixels>,
     /// Observed Texture+30 mask0x10e only, consumed by Material::SetTexture.
     /// Other Create75f50 fields/bits are not represented by CPU storage.
     flags: u32,
@@ -193,7 +199,9 @@ impl CpuVisualStorage {
     pub fn decoded_texture_bytes(&self) -> usize {
         self.textures
             .values()
-            .map(|t| t.color.rgba.len() + t.alpha.as_ref().map_or(0, |a| a.rgba.len()))
+            .map(|t| {
+                t.pixels.color.rgba.len() + t.pixels.alpha.as_ref().map_or(0, |a| a.rgba.len())
+            })
             .sum()
     }
     pub fn texture_references(&self, key: TextureKey) -> Option<u32> {
@@ -295,8 +303,8 @@ impl CpuVisualStorage {
         let existing = self.textures.iter().find_map(|(&id, current)| {
             (current.asset_key == asset_key
                 && current.request_flags == request_flags
-                && same_image(&current.color, &color)
-                && match (&current.alpha, &alpha) {
+                && same_image(&current.pixels.color, &color)
+                && match (&current.pixels.alpha, &alpha) {
                     (None, None) => true,
                     (Some(a), Some(b)) => same_image(a, b),
                     _ => false,
@@ -313,8 +321,7 @@ impl CpuVisualStorage {
             CpuTexture {
                 asset_key,
                 references: 1,
-                color,
-                alpha,
+                pixels: Arc::new(CpuTexturePixels { color, alpha }),
                 flags: flags & 0x10e,
                 request_flags,
                 inspection_rgba8_color_key: false,
@@ -951,10 +958,12 @@ impl LoadedVisualResources {
         self.backend.release_texture(texture)
     }
     pub fn cpu_texture(&self, texture: TextureKey) -> Result<&lhr_assets::Texture> {
+        Ok(&self.cpu_texture_entry(texture)?.pixels.color)
+    }
+    fn cpu_texture_entry(&self, texture: TextureKey) -> Result<&CpuTexture> {
         self.backend
             .textures
             .get(&texture.0)
-            .map(|texture| &texture.color)
             .ok_or(LoadedVisualError::Backend("unknown CPU texture"))
     }
     pub fn lightmap_atlas_statistics(&self) -> crate::i3d_object::lightmap_atlas::AtlasStatistics {
@@ -2116,7 +2125,7 @@ mod tests {
                 4,
             )
             .unwrap();
-        let actual = storage.textures[&key.0].alpha.as_ref().unwrap();
+        let actual = storage.textures[&key.0].pixels.alpha.as_ref().unwrap();
         assert_eq!((actual.width, actual.height), (16, 16));
         for y in 0..16 {
             for x in 0..16 {
@@ -2125,7 +2134,7 @@ mod tests {
                 assert_eq!(actual.rgba[offset + 1], if x < 8 { 1 } else { 3 });
             }
         }
-        assert_eq!(storage.textures[&key.0].color.rgba, color.rgba);
+        assert_eq!(storage.textures[&key.0].pixels.color.rgba, color.rgba);
         let hit = storage
             .admit_texture_with_flags("MAPS/LIGHT.BMP|ALPHA.BMP", color, Some(alpha), 0x1384, 4)
             .unwrap();

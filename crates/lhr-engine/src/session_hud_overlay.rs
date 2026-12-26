@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+mod race;
+
 use crate::actor_world::{ActorSource, ActorVtable};
 use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey};
@@ -250,6 +252,8 @@ pub struct CreditsOverlay {
 /// 1930s Lost Heaven Grand Prix Racing Championship HUD & modal overlay state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChampionshipHudOverlay {
+    /// Live timing and position. Standings are series points, not race order.
+    pub progress: Option<ChampionshipProgress>,
     pub phase_label: String,
     pub round_label: String,
     pub difficulty_label: String,
@@ -260,6 +264,15 @@ pub struct ChampionshipHudOverlay {
     pub standings: Vec<(String, u32, String)>,
     pub show_modal: bool,
     pub footer_hint: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChampionshipProgress {
+    pub round: usize,
+    pub lap: u32,
+    pub laps: u32,
+    pub position: u32,
+    pub lap_ms: u32,
 }
 
 fn format_championship_lap_ms(ms: Option<u32>) -> String {
@@ -470,6 +483,10 @@ pub struct LiveHudTelemetry {
     pub busted: bool,
     /// Optional 1930s Lost Heaven Grand Prix Racing Championship HUD strip & setup/standings/podium modal.
     pub championship_hud: Option<ChampionshipHudOverlay>,
+    /// Closed circuit centerline in world [x, z] coordinates, when available.
+    pub race_route: Option<Vec<[f32; 2]>>,
+    /// Time left to exit the burning vehicle, provided by the damage owner.
+    pub vehicle_fire_warning_ms: Option<u32>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -542,6 +559,8 @@ impl Default for LiveHudTelemetry {
             arrest_progress: 0.0,
             busted: false,
             championship_hud: None,
+            race_route: None,
+            vehicle_fire_warning_ms: None,
         }
     }
 }
@@ -1271,7 +1290,9 @@ pub fn telemetry_from_session_with_text(
 
     let next_transition_target = session.next_campaign_transition_target();
 
-    let chapter_banner = if next_transition_target.is_some() {
+    let chapter_banner = if tick_state.championship.active {
+        None
+    } else if next_transition_target.is_some() {
         Some("MISE SPLNĚNA — STISKNI ENTER PRO DALŠÍ KAPITOLU".to_string())
     } else if tick_state.elapsed_ms < 4000 {
         let lookup_name = if !tick_state.active_mission_name.is_empty() {
@@ -1401,15 +1422,12 @@ pub fn telemetry_from_session_with_text(
             }
         };
 
-        if let Some(obj) = champ.objective_text() {
-            objective_text = Some(obj);
-        }
-        objective_distance_m = (champ.phase
-            == crate::racing_championship::ChampionshipPhase::Racing)
-            .then_some(champ.distance_to_checkpoint_m);
-        if mission_banner.is_none() {
-            mission_banner = champ.active_banner().map(str::to_string);
-        }
+        // The championship owns the circuit, its contacts and timed messages.
+        // A story chapter sharing the scene must not supply a second target.
+        objective_text = None;
+        objective_distance_m = (!show_modal).then_some(champ.distance_to_checkpoint_m);
+        mission_banner = champ.active_banner().map(str::to_string);
+        traffic_blips.clear();
         if let Some(cp) = champ.next_checkpoint_xz() {
             if cp[0].is_finite() && cp[1].is_finite() {
                 traffic_blips.push(RadarBlip {
@@ -1428,6 +1446,13 @@ pub fn telemetry_from_session_with_text(
         }
 
         Some(ChampionshipHudOverlay {
+            progress: (!show_modal).then_some(ChampionshipProgress {
+                round: champ.round_index + 1,
+                lap: champ.current_lap.min(spec.laps),
+                laps: spec.laps,
+                position: champ.live_position,
+                lap_ms: champ.current_lap_ms,
+            }),
             phase_label,
             round_label,
             difficulty_label,
@@ -1442,6 +1467,20 @@ pub fn telemetry_from_session_with_text(
         None
     };
 
+    if tick_state.race_retry_available()
+        && !combat.game_over
+        && tick_state.vehicle_fire_warning_ms().is_none()
+        && mission_banner.is_none()
+    {
+        mission_banner = Some(
+            if tick_state.autodrom_race.finished {
+                "K POSTUPU MUSÍŠ VYHRÁT — [R] OPAKOVAT ZÁVOD"
+            } else {
+                "POŠKOZENÝ VŮZ — [R] OPAKOVAT ZÁVOD"
+            }
+            .into(),
+        );
+    }
     let mut telemetry = LiveHudTelemetry {
         health,
         max_health,
@@ -1465,8 +1504,8 @@ pub fn telemetry_from_session_with_text(
         fps_or_tick: tick,
         police_alert,
         police_progress,
-        weapon_label,
-        weapon_ammo,
+        weapon_label: weapon_label.filter(|_| championship_hud.is_none()),
+        weapon_ammo: weapon_ammo.filter(|_| championship_hud.is_none()),
         weapon_holstered: tick_state.weapons.holstered,
         headlights_on,
         is_night_mission: false,
@@ -1514,6 +1553,8 @@ pub fn telemetry_from_session_with_text(
         arrest_progress,
         busted,
         championship_hud,
+        race_route: tick_state.race_route(),
+        vehicle_fire_warning_ms: tick_state.vehicle_fire_warning_ms(),
     };
 
     if !tick_state.grenade_explosions.projectiles.is_empty()
@@ -1583,7 +1624,7 @@ pub fn build_hud_overlay_vertices(
     if viewport[0] == 0 || viewport[1] == 0 {
         return Vec::new();
     }
-    let layout = HudLayout::for_viewport(viewport[0], viewport[1]);
+    let layout = HudLayout::for_telemetry(viewport[0], viewport[1], telemetry);
     let w = viewport[0] as f32;
     let h = viewport[1] as f32;
     let mut quads = Vec::with_capacity(96);
@@ -2547,7 +2588,7 @@ pub fn composite_hud_rgba8_with_assets(
         return;
     }
 
-    let layout = HudLayout::for_viewport(width, height);
+    let layout = HudLayout::for_telemetry(width, height, telemetry);
     let mut canvas = Canvas {
         rgba: &mut rgba[..byte_len],
         width: width as i32,
@@ -2594,13 +2635,19 @@ pub fn composite_hud_rgba8_with_assets(
     }
     draw_damage_flash(&mut canvas, telemetry);
     draw_blood_splash(&mut canvas, &layout, telemetry);
-    draw_radar_widget(&mut canvas, &layout, telemetry, assets);
-    draw_cash_badge(&mut canvas, &layout, telemetry, assets);
-    draw_health_card(&mut canvas, &layout, telemetry, assets);
-    draw_weapon_card(&mut canvas, &layout, telemetry, assets);
-    draw_crouch_stance_badge(&mut canvas, &layout, telemetry, assets);
-    draw_aim_crosshair(&mut canvas, &layout, telemetry);
-    if telemetry.in_car {
+    let championship = telemetry.championship_hud.as_ref();
+    let in_setup = championship.is_some_and(|c| c.show_modal);
+    if !in_setup {
+        draw_radar_widget(&mut canvas, &layout, telemetry, assets);
+    }
+    if championship.is_none() {
+        draw_cash_badge(&mut canvas, &layout, telemetry, assets);
+        draw_health_card(&mut canvas, &layout, telemetry, assets);
+        draw_weapon_card(&mut canvas, &layout, telemetry, assets);
+        draw_crouch_stance_badge(&mut canvas, &layout, telemetry, assets);
+        draw_aim_crosshair(&mut canvas, &layout, telemetry);
+    }
+    if telemetry.in_car && !in_setup {
         draw_speedometer_dial(&mut canvas, &layout, telemetry, assets);
         draw_headlights_pill(&mut canvas, &layout, telemetry, assets);
         draw_speed_limiter_pill(&mut canvas, &layout, telemetry, assets);
@@ -2608,13 +2655,42 @@ pub fn composite_hud_rgba8_with_assets(
             draw_vehicle_gauges(&mut canvas, &layout, telemetry, assets);
         }
     }
-    draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
-    draw_police_pursuit_overlay(&mut canvas, &layout, telemetry, assets);
-    if let Some(ref champ) = telemetry.championship_hud {
+    if let Some(champ) = championship {
         if !champ.show_modal {
-            draw_championship_racing_strip(&mut canvas, &layout, telemetry, champ, assets);
+            race::draw_strip(&mut canvas, &layout, telemetry, champ, assets);
         }
+    } else {
+        draw_session_messages(&mut canvas, &layout, telemetry, assets);
     }
+    draw_cutscene_fade_overlay(&mut canvas, telemetry);
+    if let Some(ref selector) = telemetry.scene_selector {
+        draw_scene_selector_overlay(&mut canvas, selector, assets);
+    } else if let Some(ref options) = telemetry.options_menu {
+        draw_pause_menu_overlay(&mut canvas, options, assets);
+    } else if let Some(ref pause) = telemetry.pause_menu {
+        draw_pause_menu_overlay(&mut canvas, pause, assets);
+    } else if let Some(champ) = championship.filter(|c| c.show_modal) {
+        draw_championship_modal_overlay(&mut canvas, champ, assets);
+        draw_status_toast(&mut canvas, &layout, telemetry, assets);
+    } else if telemetry.full_map_open {
+        if telemetry.race_route.is_some() {
+            race::draw_map(&mut canvas, &layout, telemetry, true);
+        } else if championship.is_none() {
+            draw_full_city_map_overlay(&mut canvas, telemetry, assets);
+        }
+    } else if telemetry.game_over || telemetry.busted {
+        draw_game_over_banner(&mut canvas, &layout, telemetry.busted, assets);
+    }
+}
+
+fn draw_session_messages(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    draw_police_alert_badge(canvas, layout, telemetry, assets);
+    draw_police_pursuit_overlay(canvas, layout, telemetry, assets);
     let active_mission_banner = telemetry
         .mission_banner
         .as_deref()
@@ -2626,9 +2702,9 @@ pub fn composite_hud_rgba8_with_assets(
         .map(clean_hud_localized_text)
         .filter(|s| !s.is_empty());
     if active_mission_banner.is_some() {
-        draw_mission_banner(&mut canvas, &layout, telemetry, assets);
+        draw_mission_banner(canvas, layout, telemetry, assets);
     } else if active_chapter_banner.is_some() {
-        draw_chapter_banner(&mut canvas, &layout, telemetry, assets);
+        draw_chapter_banner(canvas, layout, telemetry, assets);
     }
     let active_police_prompt = (!telemetry.busted)
         .then(|| {
@@ -2658,28 +2734,16 @@ pub fn composite_hud_rgba8_with_assets(
                         || (p_lower.starts_with("policie") && toast_lower.starts_with("policie"))
                 })
         });
-    if !toast_duplicates_banner {
-        draw_status_toast(&mut canvas, &layout, telemetry, assets);
+    if let Some(ms) = telemetry.vehicle_fire_warning_ms {
+        race::draw_fire_warning(canvas, layout, telemetry, ms, assets);
+    } else if !toast_duplicates_banner {
+        draw_status_toast(canvas, layout, telemetry, assets);
     }
-    draw_tram_riding_badge(&mut canvas, &layout, telemetry, assets);
-    draw_lockpick_progress_bar(&mut canvas, &layout, telemetry, assets);
-    draw_interaction_prompt(&mut canvas, &layout, telemetry, assets);
-    draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
-    draw_objective_card(&mut canvas, &layout, telemetry, assets);
-    draw_cutscene_fade_overlay(&mut canvas, telemetry);
-    if let Some(ref selector) = telemetry.scene_selector {
-        draw_scene_selector_overlay(&mut canvas, selector, assets);
-    } else if let Some(ref options) = telemetry.options_menu {
-        draw_pause_menu_overlay(&mut canvas, options, assets);
-    } else if let Some(ref pause) = telemetry.pause_menu {
-        draw_pause_menu_overlay(&mut canvas, pause, assets);
-    } else if let Some(champ) = telemetry.championship_hud.as_ref().filter(|c| c.show_modal) {
-        draw_championship_modal_overlay(&mut canvas, champ, assets);
-    } else if telemetry.full_map_open {
-        draw_full_city_map_overlay(&mut canvas, telemetry, assets);
-    } else if telemetry.game_over || telemetry.busted {
-        draw_game_over_banner(&mut canvas, &layout, telemetry.busted, assets);
-    }
+    draw_tram_riding_badge(canvas, layout, telemetry, assets);
+    draw_lockpick_progress_bar(canvas, layout, telemetry, assets);
+    draw_interaction_prompt(canvas, layout, telemetry, assets);
+    draw_subtitle_bar(canvas, layout, telemetry, assets);
+    draw_objective_card(canvas, layout, telemetry, assets);
 }
 
 /// Load a PNG from `png_path`, alpha-composite the 1930s Mafia HUD onto its
@@ -2808,11 +2872,29 @@ struct HudLayout {
 }
 
 impl HudLayout {
+    fn for_telemetry(width: u32, height: u32, telemetry: &LiveHudTelemetry) -> Self {
+        if telemetry.championship_hud.is_none() {
+            return Self::for_viewport(width, height);
+        }
+        let sc = race::scale(width as f32, height as f32);
+        let mut layout = Self::at_scale(width, height, sc);
+        layout.radar_outer_r = 76.0 * sc;
+        layout.radar_inner_r = 71.0 * sc;
+        layout.radar_cx = 16.0 * sc + layout.radar_outer_r;
+        layout.radar_cy = layout.radar_cx;
+        layout
+    }
+
     fn for_viewport(width: u32, height: u32) -> Self {
         let w = width as f32;
         let h = height as f32;
         let scale = (w / 360.0).min(h / 260.0).clamp(0.14, 1.0);
+        Self::at_scale(width, height, scale)
+    }
 
+    fn at_scale(width: u32, height: u32, scale: f32) -> Self {
+        let w = width as f32;
+        let h = height as f32;
         // Top-left 112x112 circular radar at scale = 1.0 (radius 56, margin 16).
         let radar_outer_r = (56.0 * scale).max(4.0);
         let radar_bezel = (5.5 * scale).max(1.2);
@@ -3611,6 +3693,12 @@ fn draw_radar_widget(
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
+    if race::draw_map(canvas, layout, telemetry, false) {
+        return;
+    }
+    // Missing course geometry still permits a local contact radar, never city streets.
+    let assets =
+        assets.filter(|_| telemetry.championship_hud.is_none() && telemetry.race_route.is_none());
     let cx = layout.radar_cx;
     let cy = layout.radar_cy;
     let r_out = layout.radar_outer_r;
@@ -4355,6 +4443,7 @@ fn draw_speedometer_dial(
     let r_out = layout.speedo_outer_r;
     let r_in = layout.speedo_inner_r;
     let sc = layout.scale;
+    let px = sc.round().max(1.0) as i32;
 
     // Real Mafia 1 speedometer (`maps/2int.tga` day / `maps/2intnoc.tga` night).
     let dial_tex = assets.and_then(|a| {
@@ -4370,10 +4459,10 @@ fn draw_speedometer_dial(
         let dw = (r_out * 2.0).round().max(1.0) as i32;
         let dh = dw;
         let dial_src = if dial.width >= 256 && dial.height >= 256 {
-            // In Mafia 1's 256x256 `2int.tga`/`2intnoc.tga`, the top-left holds
-            // the pocket stopwatch and the main round speedometer dial occupies
-            // the right-hand 180x180 region starting at x=76.
-            [76, 0, 180, 180]
+            // Same UV bounds as IndicatorsState's tachometr_ciselnik_verts.
+            // 180 is the instrument's layout size. The atlas cell is only
+            // 160 texels wide, with other dials immediately left and below it.
+            [95, 2, 160, 160]
         } else {
             [0, 0, dial.width, dial.height]
         };
@@ -4388,12 +4477,20 @@ fn draw_speedometer_dial(
             0.96,
         );
 
-        // Authentic Mafia 1 needle (`g_indicators.cpp:54`): sweeps 207°..306° over 0..240 km/h.
-        let speed_t = (sanitize_non_negative(telemetry.speed_kmh) / 240.0).clamp(0.0, 1.0);
-        let angle = (207.0_f32 + speed_t * (306.0_f32 - 207.0_f32)).to_radians();
-        let (dx, dy) = dial_dir(angle);
-        let tail = [cx - dx * 9.0 * sc, cy - dy * 9.0 * sc];
-        let tip = [cx + dx * (r_in - 9.0 * sc), cy + dy * (r_in - 9.0 * sc)];
+        // Use the same pivot and full sweep as the scene instruments.
+        let unit = dw as f32 / 180.0;
+        let def = &crate::indicators::TACHOMETER_DEF_SPEED;
+        let cx = dx0 as f32 + def.x * unit;
+        let cy = dy0 as f32 + def.y * unit;
+        let needle = crate::indicators::compute_needle_corners(
+            def,
+            sanitize_non_negative(telemetry.speed_kmh),
+            [dx0 as f32, dy0 as f32],
+            [unit; 2],
+        );
+        let midpoint = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let tail = midpoint(needle.tail_left, needle.tail_right);
+        let tip = midpoint(needle.tip_left, needle.tip_right);
         let tail_r = (2.2 * sc).max(0.8);
         let tip_r = (0.8 * sc).max(0.4);
         let needle_col = if telemetry.is_night_mission {
@@ -4418,17 +4515,22 @@ fn draw_speedometer_dial(
             let font = hud_font(assets);
             // Draw only the compact gear letter (`1`, `2`, `3`, `R`, `N`) cleanly inside
             // the small center window of the dial — never overlap the `225 240` markings.
-            let gear_h = (11.0 * sc).clamp(8.5, 13.0);
+            let gear_h = (14.0 * unit).max(7.0);
             let gear_str = format_gear_badge(telemetry.car_gear);
-            let gw = measure_hud_text(gear_str, font, gear_h, 1);
+            let gw = measure_hud_text(gear_str, font, gear_h, px);
             let gx = cx - gw * 0.5;
-            let gy = cy + 9.0 * sc;
+            let glyph_h = if font.is_some() {
+                gear_h
+            } else {
+                (7 * px) as f32
+            };
+            let gy = dy0 as f32 + 70.0 * unit - glyph_h * 0.5;
             let gear_col = if telemetry.car_gear < 0 {
                 COL_CRIMSON_BRIGHT
             } else {
                 COL_BRASS_HIGHLIGHT
             };
-            canvas.draw_hud_text(gx, gy, gear_str, font, gear_h, 1, gear_col, true);
+            canvas.draw_hud_text(gx, gy, gear_str, font, gear_h, px, gear_col, true);
 
             // Sleek Czech `KM/H` readout pill cleanly to the left of the dial (no overlap).
             let vw = canvas.width as f32;
@@ -4436,26 +4538,39 @@ fn draw_speedometer_dial(
             let pill_w = (84.0 * sc).min((vw * 0.26).max(12.0)).max(8.0);
             let pill_h = (20.0 * sc).min((vh * 0.14).max(6.0)).max(4.0);
             let gap = (8.0 * sc).max(2.0);
-            let px = (cx - r_out - gap - pill_w).clamp(0.0, (vw - pill_w).max(0.0));
+            let pill_x = (cx - r_out - gap - pill_w).clamp(0.0, (vw - pill_w).max(0.0));
             let py = (cy + 16.0 * sc).clamp(0.0, (vh - pill_h).max(0.0));
 
-            canvas.fill_rect(px + 1.5 * sc, py + 1.5 * sc, pill_w, pill_h, [0, 0, 0, 120]);
-            canvas.fill_rect(px, py, pill_w, pill_h, COL_PANEL_BG);
-            canvas.stroke_rect(px, py, pill_w, pill_h, (1.3 * sc).max(1.0), COL_BRASS_OUTER);
+            canvas.fill_rect(
+                pill_x + 1.5 * sc,
+                py + 1.5 * sc,
+                pill_w,
+                pill_h,
+                [0, 0, 0, 120],
+            );
+            canvas.fill_rect(pill_x, py, pill_w, pill_h, COL_PANEL_BG);
+            canvas.stroke_rect(
+                pill_x,
+                py,
+                pill_w,
+                pill_h,
+                (1.3 * sc).max(1.0),
+                COL_BRASS_OUTER,
+            );
 
             let kmh_val = sanitize_non_negative(telemetry.speed_kmh)
                 .round()
                 .clamp(0.0, 999.0) as u32;
             let speed_str = format!("{kmh_val} KM/H");
-            let line_h = (11.5 * sc).clamp(8.5, 13.5);
-            let sw = measure_hud_text(&speed_str, font, line_h, 1);
-            let sx = px + (pill_w - sw) * 0.5;
+            let line_h = (11.5 * sc).max(8.5);
+            let sw = measure_hud_text(&speed_str, font, line_h, px);
+            let sx = pill_x + (pill_w - sw) * 0.5;
             let sy = if font.is_some() {
                 py + (pill_h - line_h) * 0.5
             } else {
-                py + (pill_h - 7.0) * 0.5
+                py + (pill_h - (7 * px) as f32) * 0.5
             };
-            canvas.draw_hud_text(sx, sy, &speed_str, font, line_h, 1, COL_IVORY_BRIGHT, true);
+            canvas.draw_hud_text(sx, sy, &speed_str, font, line_h, px, COL_IVORY_BRIGHT, true);
         }
         return;
     }
@@ -4567,10 +4682,10 @@ fn draw_speedometer_dial(
         let num_r = r_in - 17.5 * sc;
         for (norm, label) in labels {
             let (dx, dy) = dial_dir(dial_angle_for_norm(norm));
-            let lw = text_width_px(label, 1) as f32;
+            let lw = text_width_px(label, px) as f32;
             let tx = (cx + dx * num_r - lw * 0.5).round() as i32;
-            let ty = (cy + dy * num_r - 3.5).round() as i32;
-            canvas.draw_text(tx, ty, label, 1, COL_CREAM_MUTED, true);
+            let ty = (cy + dy * num_r - 3.5 * px as f32).round() as i32;
+            canvas.draw_text(tx, ty, label, px, COL_CREAM_MUTED, true);
         }
     }
 
@@ -4591,21 +4706,21 @@ fn draw_speedometer_dial(
 
     if sc >= 0.55 {
         let gear_str = format_gear_badge(telemetry.car_gear);
-        let gw = text_width_px(gear_str, 1) as f32;
+        let gw = text_width_px(gear_str, px) as f32;
         let gx = (cx - gw * 0.5).round() as i32;
-        let gy = (badge_y + (badge_h - 7.0) * 0.5).round() as i32;
+        let gy = (badge_y + (badge_h - (7 * px) as f32) * 0.5).round() as i32;
         let gear_col = if telemetry.car_gear < 0 {
             COL_CRIMSON_BRIGHT
         } else {
             COL_BRASS_HIGHLIGHT
         };
-        canvas.draw_text(gx, gy, gear_str, 1, gear_col, true);
+        canvas.draw_text(gx, gy, gear_str, px, gear_col, true);
 
         let speed_str = format_speed_readout(telemetry.speed_kmh, telemetry.speedometer_mph);
-        let sw = text_width_px(&speed_str, 1) as f32;
+        let sw = text_width_px(&speed_str, px) as f32;
         let sx = (cx - sw * 0.5).round() as i32;
         let sy = (badge_y + badge_h + 5.0 * sc).round() as i32;
-        canvas.draw_text(sx, sy, &speed_str, 1, COL_IVORY_BRIGHT, true);
+        canvas.draw_text(sx, sy, &speed_str, px, COL_IVORY_BRIGHT, true);
     }
 
     // Anti-aliased tapered crimson speedometer needle (drawn above markings).
@@ -4890,6 +5005,9 @@ fn objective_card_geometry(
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
 ) -> Option<ObjectiveCardGeometry> {
+    if telemetry.championship_hud.is_some() {
+        return None;
+    }
     let raw = telemetry.objective_text.as_deref()?;
     let mut cleaned = clean_hud_localized_text(raw);
     if cleaned.is_empty() {
@@ -5673,91 +5791,6 @@ fn draw_police_pursuit_overlay(
     }
 }
 
-/// Compact top-center 1930s Grand Prix racing strip rendered during active
-/// Lost Heaven Racing Championship laps.
-fn draw_championship_racing_strip(
-    canvas: &mut Canvas<'_>,
-    layout: &HudLayout,
-    telemetry: &LiveHudTelemetry,
-    champ: &ChampionshipHudOverlay,
-    assets: Option<&MafiaHudAssets>,
-) {
-    if canvas.width <= 0 || canvas.height <= 0 {
-        return;
-    }
-    let w = canvas.width as f32;
-    let h = canvas.height as f32;
-    let sc = layout.scale;
-    let margin = (14.0 * sc).max(2.0);
-    let top_y = police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
-        .map_or(margin, |g| g.y + g.h + (6.0 * sc).max(2.0));
-
-    let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
-    let corridor_w = (w - 2.0 * radar_right).max(w * 0.50);
-    let strip_w = (440.0 * sc)
-        .min(corridor_w)
-        .min((w - 2.0 * margin).max(14.0))
-        .max(14.0);
-    let strip_h = (42.0 * sc).min((h * 0.22).max(10.0)).max(10.0);
-    let x = ((w - strip_w) * 0.5).clamp(0.0, (w - strip_w).max(0.0));
-    let y = top_y.clamp(0.0, (h - strip_h).max(0.0));
-
-    canvas.fill_rect(x + 2.0 * sc, y + 2.5 * sc, strip_w, strip_h, [0, 0, 0, 145]);
-    canvas.fill_rect(x, y, strip_w, strip_h, [26, 14, 12, 232]);
-    let border_t = (1.6 * sc).max(1.0);
-    canvas.stroke_rect(x, y, strip_w, strip_h, border_t, COL_BRASS_HIGHLIGHT);
-    if strip_w > 14.0 && strip_h > 12.0 {
-        let inset = border_t + (1.2 * sc).max(0.8);
-        canvas.stroke_rect(
-            x + inset,
-            y + inset,
-            (strip_w - 2.0 * inset).max(1.0),
-            (strip_h - 2.0 * inset).max(1.0),
-            (0.8 * sc).max(0.6),
-            COL_CRIMSON,
-        );
-    }
-
-    if sc >= 0.45 {
-        let font = hud_font(assets);
-        let top_h = (12.0 * sc).clamp(8.5, 14.0);
-        let bot_h = (10.5 * sc).clamp(8.0, 12.5);
-        let inner_w = (strip_w - (18.0 * sc).max(6.0)).max(8.0);
-        let max_chars = ((inner_w / 6.0).floor() as usize).max(10);
-
-        let line1_raw = format!("{}  |  {}", champ.round_label, champ.phase_label);
-        let line1 = truncate_with_ellipsis(&clean_hud_localized_text(&line1_raw), max_chars);
-        let w1 = measure_hud_text(&line1, font, top_h, 1);
-        canvas.draw_hud_text(
-            x + (strip_w - w1) * 0.5,
-            y + (4.5 * sc).max(1.5),
-            &line1,
-            font,
-            top_h,
-            1,
-            COL_BRASS_HIGHLIGHT,
-            true,
-        );
-
-        let line2_raw = format!(
-            "VŮZ: {}  |  OBTÍŽNOST: {}  |  NEJ. KOLO: {}",
-            champ.car_label, champ.difficulty_label, champ.best_lap_label
-        );
-        let line2 = truncate_with_ellipsis(&clean_hud_localized_text(&line2_raw), max_chars);
-        let w2 = measure_hud_text(&line2, font, bot_h, 1);
-        canvas.draw_hud_text(
-            x + (strip_w - w2) * 0.5,
-            y + strip_h * 0.52,
-            &line2,
-            font,
-            bot_h,
-            1,
-            COL_IVORY,
-            true,
-        );
-    }
-}
-
 /// 1930s parchment/crimson **Velká cena Lost Heaven** championship modal
 /// rendered during `PreRaceSetup`, `RoundStandings`, and `PodiumFinish`.
 fn draw_championship_modal_overlay(
@@ -5770,7 +5803,7 @@ fn draw_championship_modal_overlay(
     }
     let w = canvas.width as f32;
     let h = canvas.height as f32;
-    let sc = (w / 960.0).min(h / 640.0).clamp(0.20, 1.15);
+    let sc = (w / 800.0).min(h / 600.0).clamp(0.20, 3.6);
     let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
 
     // 1. Dark cinema scrim.
@@ -5863,12 +5896,14 @@ fn draw_championship_modal_overlay(
     let m_font = menu_font(assets);
     let h_font = hud_font(assets);
     let inner_w = (modal_w - 2.0 * pad_x).max(12.0);
-    let max_body_chars = ((inner_w / 6.0).floor() as usize).max(12);
+    let px = sc.floor().max(1.0) as i32;
+    let fallback_h = (7 * px) as f32;
+    let max_body_chars = ((inner_w / (6 * px) as f32).floor() as usize).max(12);
 
     // Header title + phase subtitle.
     let title = "VELKÁ CENA LOST HEAVEN";
-    let title_h = (22.0 * sc).clamp(11.0, 28.0);
-    let title_scale = if modal_w >= 420.0 { 2 } else { 1 };
+    let title_h = (24.0 * sc).max(11.0);
+    let title_scale = (2.0 * sc).round().max(1.0) as i32;
     let tw = measure_hud_text(title, t_font, title_h, title_scale);
     canvas.draw_hud_text(
         x + (modal_w - tw) * 0.5,
@@ -5880,19 +5915,19 @@ fn draw_championship_modal_overlay(
         COL_BRASS_HIGHLIGHT,
         true,
     );
-    let sub_h = (12.0 * sc).clamp(8.5, 14.5);
+    let sub_h = (14.0 * sc).max(8.5);
     let phase_clean = truncate_with_ellipsis(
         &clean_hud_localized_text(&champ.phase_label),
         max_body_chars,
     );
-    let pw = measure_hud_text(&phase_clean, h_font, sub_h, 1);
+    let pw = measure_hud_text(&phase_clean, h_font, sub_h, px);
     canvas.draw_hud_text(
         x + (modal_w - pw) * 0.5,
         y + header_h - sub_h - (6.0 * sc).max(2.0),
         &phase_clean,
         h_font,
         sub_h,
-        1,
+        px,
         COL_IVORY_BRIGHT,
         true,
     );
@@ -5915,16 +5950,20 @@ fn draw_championship_modal_overlay(
                 (1.5 * sc).max(1.0),
                 COL_BRASS_HIGHLIGHT,
             );
-            let rib_text_h = (13.5 * sc).clamp(9.0, 16.0);
-            let rw = measure_hud_text(&trophy, m_font, rib_text_h, 1);
-            let glyph_h = if m_font.is_some() { rib_text_h } else { 7.0 };
+            let rib_text_h = (14.0 * sc).max(9.0);
+            let rw = measure_hud_text(&trophy, m_font, rib_text_h, px);
+            let glyph_h = if m_font.is_some() {
+                rib_text_h
+            } else {
+                fallback_h
+            };
             canvas.draw_hud_text(
                 x + (modal_w - rw) * 0.5,
                 cur_y + (rib_h - glyph_h) * 0.5,
                 &trophy,
                 m_font,
                 rib_text_h,
-                1,
+                px,
                 COL_BRASS_HIGHLIGHT,
                 true,
             );
@@ -5945,7 +5984,7 @@ fn draw_championship_modal_overlay(
         (1.0 * sc).max(0.8),
         COL_PARCHMENT_BORDER_INNER,
     );
-    let info_line_h = (13.0 * sc).clamp(8.5, 15.5);
+    let info_line_h = (14.0 * sc).max(8.5);
     let round_line = truncate_with_ellipsis(
         &clean_hud_localized_text(&champ.round_label),
         max_body_chars,
@@ -5956,7 +5995,7 @@ fn draw_championship_modal_overlay(
         &round_line,
         m_font,
         info_line_h,
-        1,
+        px,
         [124, 18, 14, 255],
         false,
     );
@@ -5971,8 +6010,8 @@ fn draw_championship_modal_overlay(
         cur_y + info_h * 0.52,
         &setup_line,
         h_font,
-        (12.0 * sc).clamp(8.5, 14.0),
-        1,
+        (13.0 * sc).max(8.5),
+        px,
         COL_PARCHMENT_INK,
         false,
     );
@@ -5983,27 +6022,28 @@ fn draw_championship_modal_overlay(
     if !champ.standings.is_empty() && avail_table_h >= 16.0 {
         let header_row_h = (20.0 * sc).min(avail_table_h * 0.28).max(8.0);
         canvas.fill_rect(x + pad_x, cur_y, inner_w, header_row_h, [92, 62, 34, 215]);
-        let col_h = (11.5 * sc).clamp(8.0, 13.5);
-        let col_ty = cur_y + (header_row_h - if h_font.is_some() { col_h } else { 7.0 }) * 0.5;
+        let col_h = (12.0 * sc).max(8.0);
+        let col_ty =
+            cur_y + (header_row_h - if h_font.is_some() { col_h } else { fallback_h }) * 0.5;
         canvas.draw_hud_text(
             x + pad_x + (10.0 * sc).max(3.0),
             col_ty,
             "POŘ.  JEZDEC",
             h_font,
             col_h,
-            1,
+            px,
             COL_IVORY_BRIGHT,
             true,
         );
         let right_hdr = "BODY   NEJ. KOLO";
-        let rhw = measure_hud_text(right_hdr, h_font, col_h, 1);
+        let rhw = measure_hud_text(right_hdr, h_font, col_h, px);
         canvas.draw_hud_text(
             (x + pad_x + inner_w - rhw - (10.0 * sc).max(3.0)).max(x + pad_x),
             col_ty,
             right_hdr,
             h_font,
             col_h,
-            1,
+            px,
             COL_IVORY_BRIGHT,
             true,
         );
@@ -6012,7 +6052,7 @@ fn draw_championship_modal_overlay(
         let rows_to_show = champ.standings.len().min(4);
         let rem_h = (footer_y - cur_y - (6.0 * sc).max(2.0)).max(8.0);
         let row_h = (rem_h / rows_to_show as f32).clamp(10.0, (32.0 * sc).max(12.0));
-        let row_font_h = (13.0 * sc).clamp(8.5, 15.0);
+        let row_font_h = (15.0 * sc).max(8.5);
         for (idx, (name, pts, best_lap)) in champ.standings.iter().take(rows_to_show).enumerate() {
             let ry = cur_y + idx as f32 * row_h;
             if ry + row_h > footer_y {
@@ -6042,7 +6082,11 @@ fn draw_championship_modal_overlay(
             } else {
                 COL_PARCHMENT_INK
             };
-            let glyph_h = if h_font.is_some() { row_font_h } else { 7.0 };
+            let glyph_h = if h_font.is_some() {
+                row_font_h
+            } else {
+                fallback_h
+            };
             let rty = ry + ((row_h - 2.0).max(4.0) - glyph_h) * 0.5;
             let left_txt = truncate_with_ellipsis(
                 &format!("{}.  {}", idx + 1, clean_hud_localized_text(name)),
@@ -6054,19 +6098,19 @@ fn draw_championship_modal_overlay(
                 &left_txt,
                 h_font,
                 row_font_h,
-                1,
+                px,
                 text_col,
                 is_tommy,
             );
             let right_txt = format!("{pts:>2} b.   {best_lap}");
-            let rtw = measure_hud_text(&right_txt, h_font, row_font_h, 1);
+            let rtw = measure_hud_text(&right_txt, h_font, row_font_h, px);
             canvas.draw_hud_text(
                 (x + pad_x + inner_w - rtw - (10.0 * sc).max(3.0)).max(x + pad_x),
                 rty,
                 &right_txt,
                 h_font,
                 row_font_h,
-                1,
+                px,
                 text_col,
                 is_tommy,
             );
@@ -6079,16 +6123,16 @@ fn draw_championship_modal_overlay(
         max_body_chars,
     );
     if !footer_clean.is_empty() {
-        let fh = (11.5 * sc).clamp(8.0, 14.0);
-        let fw = measure_hud_text(&footer_clean, h_font, fh, 1);
-        let glyph_h = if h_font.is_some() { fh } else { 7.0 };
+        let fh = (13.0 * sc).max(8.0);
+        let fw = measure_hud_text(&footer_clean, h_font, fh, px);
+        let glyph_h = if h_font.is_some() { fh } else { fallback_h };
         canvas.draw_hud_text(
             x + (modal_w - fw) * 0.5,
             footer_y + (footer_h - glyph_h) * 0.5,
             &footer_clean,
             h_font,
             fh,
-            1,
+            px,
             COL_PARCHMENT_MUTED_INK,
             false,
         );
@@ -6101,6 +6145,9 @@ fn weapon_card_geometry(
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
 ) -> Option<WeaponCardGeometry> {
+    if telemetry.championship_hud.is_some() {
+        return None;
+    }
     let raw = telemetry.weapon_label.as_deref()?;
     let cleaned = clean_hud_localized_text(raw);
     if cleaned.is_empty() || width == 0 || height == 0 {
@@ -6546,7 +6593,7 @@ fn draw_headlights_pill(
         }
 
         let font = hud_font(assets);
-        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let line_h = (11.5 * sc).max(8.5);
         let label = if font.is_some() { "SVĚTLA" } else { "SVETLA" };
         let tx = bulb_cx + bulb_r + (5.0 * sc).max(2.0);
         let ty = if font.is_some() {
@@ -6604,7 +6651,7 @@ fn draw_speed_limiter_pill(
 
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let line_h = (11.5 * sc).max(8.5);
         let label = "OMEZOVAČ 60";
         let tx = dot_cx + dot_r + (5.0 * sc).max(2.0);
         let ty = if font.is_some() {
@@ -6687,7 +6734,7 @@ fn draw_vehicle_gauges(
     ];
 
     let font = hud_font(assets);
-    let line_h = (9.5 * sc).clamp(7.5, 11.0);
+    let line_h = (9.5 * sc).max(7.5);
 
     for (idx, (label, frac, fill_col)) in rows.iter().enumerate() {
         let ry = y + pad_y + (idx as f32) * (row_h + row_gap);
@@ -6836,15 +6883,12 @@ fn top_center_status_bottom(
         }
     }
 
-    if let Some(ref champ) = telemetry.championship_hud {
-        if !champ.show_modal {
-            let margin = (14.0 * sc).max(2.0);
-            let strip_top = badge_geom.as_ref().map_or(margin, |g| g.y + g.h + gap);
-            let strip_h = (42.0 * sc).min((h * 0.22).max(10.0)).max(10.0);
-            let y = strip_top.clamp(0.0, (h - strip_h).max(0.0));
-            let strip_bottom = y + strip_h;
-            bottom = Some(bottom.map_or(strip_bottom, |b| b.max(strip_bottom)));
-        }
+    if telemetry
+        .championship_hud
+        .as_ref()
+        .is_some_and(|c| !c.show_modal)
+    {
+        return Some(race::strip_bottom(layout));
     }
 
     bottom
@@ -6913,6 +6957,15 @@ fn draw_status_toast(
         }
     }
 
+    // The setup/results panel takes the middle 70% of a normal viewport.
+    // Keep timed save feedback in the free space above its heading.
+    if telemetry
+        .championship_hud
+        .as_ref()
+        .is_some_and(|c| c.show_modal)
+    {
+        y = ((h * 0.15 - pill_h) * 0.5).max(0.0);
+    }
     canvas.fill_rect(x + 2.0 * sc, y + 2.0 * sc, pill_w, pill_h, [0, 0, 0, 128]);
     canvas.fill_rect(x, y, pill_w, pill_h, COL_TOAST_MAHOGANY);
     let border_t = (1.4 * sc).max(1.0);
@@ -11661,6 +11714,8 @@ mod tests {
             arrest_progress: 0.0,
             busted: false,
             championship_hud: None,
+            race_route: None,
+            vehicle_fire_warning_ms: None,
         }
     }
 
@@ -12850,7 +12905,7 @@ mod tests {
         }
     }
 
-    fn synthetic_hud_assets() -> MafiaHudAssets {
+    pub(super) fn synthetic_hud_assets() -> MafiaHudAssets {
         let font = synthetic_czech_bitmap_font();
         MafiaHudAssets {
             int_hud: Some(make_solid_texture(16, 16, [180, 150, 90, 255])),
@@ -15169,6 +15224,7 @@ mod tests {
             in_car: true,
             speed_kmh: 142.0,
             championship_hud: Some(ChampionshipHudOverlay {
+                progress: None,
                 phase_label: "KOLO 2/3  |  POZICE 1/4".into(),
                 round_label: "ZÁVOD 1/3: Autodrom — Klasický okruh (3 KOL)".into(),
                 difficulty_label: "Střední (1.00x)".into(),
@@ -15187,6 +15243,7 @@ mod tests {
 
         let podium_modal_tel = LiveHudTelemetry {
             championship_hud: Some(ChampionshipHudOverlay {
+                progress: None,
                 phase_label: "KONEČNÉ POŘADÍ — STUPNĚ VÍTĚZŮ".into(),
                 round_label: "ZÁVOD 3/3: Velká cena Lost Heaven (Finále) (5 KOL)".into(),
                 difficulty_label: "Těžká (1.18x)".into(),
@@ -15203,6 +15260,14 @@ mod tests {
         composite_hud_rgba8_with_assets(&mut rgba_modal, w, h, &podium_modal_tel, Some(&assets));
         assert!(count_nonzero_alpha(&rgba_modal, w, 300, 140, 980, 580) > 100_000);
 
+        let mut save_error = podium_modal_tel.clone();
+        save_error.status_toast = Some("Chyba uložení".into());
+        let mut with_error = vec![0; rgba_modal.len()];
+        composite_hud_rgba8_with_assets(&mut with_error, w, h, &save_error, Some(&assets));
+        let header_start = (w * (h * 15 / 100) * 4) as usize;
+        assert_ne!(&with_error[..header_start], &rgba_modal[..header_start]);
+        assert_eq!(&with_error[header_start..], &rgba_modal[header_start..]);
+
         // 5. Tiny/degenerate viewports + NaN/Inf arrest_progress must never panic.
         let mut edge_tel = arrest_low;
         edge_tel.arrest_progress = f32::NAN;
@@ -15212,6 +15277,7 @@ mod tests {
             &busted_tel,
             &racing_strip_tel,
             &podium_modal_tel,
+            &save_error,
         ] {
             for (vw, vh) in [(0u32, 0u32), (1, 1), (8, 8), (32, 24), (64, 64), (320, 200)] {
                 let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];

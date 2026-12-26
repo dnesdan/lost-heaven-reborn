@@ -23,6 +23,7 @@ impl std::fmt::Debug for AtlasImage {
 #[derive(Debug, Default)]
 pub(crate) struct PresentationLighting {
     atlases: BTreeMap<usize, AtlasImage>,
+    pub(crate) color_images: crate::car_inspection::InspectionImages,
 }
 impl PresentationLighting {
     pub(crate) fn prune(&mut self) {

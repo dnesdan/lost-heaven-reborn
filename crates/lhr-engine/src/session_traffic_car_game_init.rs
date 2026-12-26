@@ -745,7 +745,7 @@ impl MissionLoadSession {
         Ok(true)
     }
 
-    fn sanitize_missing_traffic_light_projector_properties(
+    pub(super) fn sanitize_missing_traffic_light_projector_properties(
         &mut self,
         model: ModelKey,
     ) -> Result<(), String> {
@@ -826,7 +826,7 @@ impl MissionLoadSession {
         Ok(candidates[idx].clone())
     }
 
-    fn traffic_car_spawn_driver_model(
+    pub(super) fn traffic_car_spawn_driver_model(
         &mut self,
         scene: SceneKey,
         car_frame: FrameKey,
@@ -1053,7 +1053,10 @@ impl MissionLoadSession {
         Ok(())
     }
 
-    fn traffic_car_release_model_frame(&mut self, frame: FrameKey) -> Result<(), String> {
+    pub(super) fn traffic_car_release_model_frame(
+        &mut self,
+        frame: FrameKey,
+    ) -> Result<(), String> {
         if self
             .arena
             .state(frame)

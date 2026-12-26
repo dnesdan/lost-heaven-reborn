@@ -160,6 +160,7 @@ fn interpolate_loop_xz(
 pub struct AutodromRaceState {
     pub active: bool,
     pub checkpoints_xz: [[f32; 2]; AUTODROM_CHECKPOINTS_PER_LAP],
+    pub(crate) course_target: Option<[f32; 2]>,
     pub current_lap: u32,
     pub checkpoint_index: usize,
     pub checkpoints_passed: u32,
@@ -209,6 +210,7 @@ impl AutodromRaceState {
         Self {
             active: true,
             checkpoints_xz,
+            course_target: None,
             current_lap: 1,
             checkpoint_index: 0,
             checkpoints_passed: 0,
@@ -369,7 +371,9 @@ impl AutodromRaceState {
         if !self.active || self.finished {
             return None;
         }
-        Some(self.checkpoints_xz[self.checkpoint_index % AUTODROM_CHECKPOINTS_PER_LAP])
+        self.course_target.or_else(|| {
+            Some(self.checkpoints_xz[self.checkpoint_index % AUTODROM_CHECKPOINTS_PER_LAP])
+        })
     }
 
     /// World-space `[x, z]` positions of the 3 AI race rivals.

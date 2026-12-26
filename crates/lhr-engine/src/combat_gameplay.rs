@@ -535,6 +535,17 @@ impl HostileAiTracker {
         player_alive: bool,
         out_events: &mut Vec<HostileFireEvent>,
     ) {
+        self.tick_into_filtered(dt_ms, player_pos, player_alive, out_events, |_| true);
+    }
+
+    fn tick_into_filtered(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_alive: bool,
+        out_events: &mut Vec<HostileFireEvent>,
+        mut can_fire: impl FnMut(&HostileCombatant) -> bool,
+    ) {
         self.blood_splash_ms = self.blood_splash_ms.saturating_sub(dt_ms);
         self.shooters.retain(|s| s.health > 0);
 
@@ -561,7 +572,7 @@ impl HostileAiTracker {
                 continue;
             }
             let dist_m = dist_sq.sqrt();
-            if dist_m > HOSTILE_ACQUISITION_RANGE_M {
+            if dist_m > HOSTILE_ACQUISITION_RANGE_M || !can_fire(&self.shooters[idx]) {
                 self.shooters[idx].alerted = false;
                 continue;
             }
@@ -604,8 +615,20 @@ impl HostileAiTracker {
         player_pos: [f32; 3],
         player_alive: bool,
     ) -> Vec<HostileFireEvent> {
+        self.tick_filtered(dt_ms, player_pos, player_alive, |_| true)
+    }
+
+    /// Keep disarmed or occluded combatants targetable. They hold their fire
+    /// timers and consume no random rolls until permitted to engage again.
+    pub fn tick_filtered(
+        &mut self,
+        dt_ms: u32,
+        player_pos: [f32; 3],
+        player_alive: bool,
+        can_fire: impl FnMut(&HostileCombatant) -> bool,
+    ) -> Vec<HostileFireEvent> {
         let mut events = Vec::new();
-        self.tick_into(dt_ms, player_pos, player_alive, &mut events);
+        self.tick_into_filtered(dt_ms, player_pos, player_alive, &mut events, can_fire);
         events
     }
 }
@@ -620,6 +643,39 @@ pub const MORELLO_CAR_DAMAGE: f32 = 6.0;
 pub const MORELLO_PLAYER_DAMAGE: i32 = 8;
 /// Splash damage applied to the player if their vehicle is destroyed while inside.
 pub const CAR_DESTROYED_PLAYER_SPLASH_DAMAGE: i32 = 15;
+
+/// A live mission owns the car's fire timer and deals occupant damage on
+/// detonation. Standalone combat simulations have no vehicle tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombatVehicle {
+    OnFoot,
+    Standalone,
+    Live,
+}
+
+/// Host gameplay timing. This is a fixed escape window, not a reconstruction
+/// of the original engine's failure delay.
+pub const VEHICLE_ESCAPE_MS: u32 = 5_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VehicleCondition {
+    #[default]
+    Running,
+    Burning {
+        remaining_ms: u32,
+    },
+    Wreck,
+}
+
+impl From<bool> for CombatVehicle {
+    fn from(in_car: bool) -> Self {
+        if in_car {
+            Self::Standalone
+        } else {
+            Self::OnFoot
+        }
+    }
+}
 
 /// Persistent player & vehicle combat state.
 #[derive(Clone, Debug, PartialEq)]
@@ -791,10 +847,8 @@ impl CombatState {
         healed
     }
 
-    /// Apply damage to the player's vehicle, clamping hull integrity to `>= 0.0`.
-    /// When the car reaches `0.0` while the player is inside, splashes damage to
-    /// the player and triggers `game_over`.
-    pub fn apply_car_damage(&mut self, amount: f32, player_in_car: bool) {
+    /// Only standalone combat resolves a destroyed vehicle immediately.
+    pub fn apply_car_damage(&mut self, amount: f32, vehicle: impl Into<CombatVehicle>) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
@@ -804,7 +858,7 @@ impl CombatState {
             0.0
         };
         self.car_health = (current - amount).clamp(0.0, DEFAULT_CAR_HEALTH);
-        if self.car_health <= 0.0 && player_in_car {
+        if self.car_health <= 0.0 && vehicle.into() == CombatVehicle::Standalone {
             self.apply_player_damage(CAR_DESTROYED_PLAYER_SPLASH_DAMAGE);
             self.game_over = true;
         }
@@ -893,7 +947,7 @@ impl CombatState {
         dt_ms: u32,
         player_xz: [f32; 2],
         player_yaw: f32,
-        in_car: bool,
+        vehicle: impl Into<CombatVehicle>,
         fire_requested: bool,
         reload_requested: bool,
         active_slot: usize,
@@ -1038,8 +1092,9 @@ impl CombatState {
                         if self.morello_fire_timer_ms >= MORELLO_BURST_INTERVAL_MS {
                             self.morello_fire_timer_ms %= MORELLO_BURST_INTERVAL_MS;
                             output.hostile_burst_fired = true;
-                            if in_car {
-                                self.apply_car_damage(MORELLO_CAR_DAMAGE, true);
+                            let vehicle = vehicle.into();
+                            if vehicle != CombatVehicle::OnFoot {
+                                self.apply_car_damage(MORELLO_CAR_DAMAGE, vehicle);
                             } else {
                                 self.apply_player_damage(MORELLO_PLAYER_DAMAGE);
                             }
@@ -1350,6 +1405,31 @@ mod tests {
         assert!(out_done.reload_completed);
         assert!(out_done.shot_fired);
         assert!(!combat.is_reloading());
+    }
+
+    #[test]
+    fn milestone45_live_morello_burst_leaves_the_escape_window_to_the_vehicle_tick() {
+        let mut combat = CombatState {
+            car_health: 4.0,
+            ..CombatState::default()
+        };
+        let result = combat.step_combat(
+            1400,
+            [0.0, 0.0],
+            0.0,
+            CombatVehicle::Live,
+            false,
+            false,
+            SLOT_COLT_1911,
+            false,
+            false,
+            &mut [],
+            Some([0.0, 15.0]),
+        );
+        assert!(result.hostile_burst_fired);
+        assert_eq!(combat.car_health, 0.0);
+        assert_eq!(combat.player_health, 100);
+        assert!(!result.became_game_over && !combat.game_over);
     }
 
     #[test]
@@ -1837,6 +1917,31 @@ mod tests {
         assert!(combat.game_over);
         assert_eq!(combat.heal_player(50), 0);
         assert_eq!(combat.player_health, 0);
+    }
+
+    #[test]
+    fn hostile_ai_filtered_fire_preserves_targets_cadence_and_other_shooters() {
+        let mut tracker = HostileAiTracker::new();
+        let officer = HostileCombatant::new(1, [1.0, 0.0, 0.0], 85);
+        let guard = HostileCombatant::new(2, [0.0, 0.0, 4.0], 65);
+        assert!(tracker.register_shooter(officer));
+        assert!(tracker.register_shooter(guard));
+        let mut only_guard = HostileAiTracker::new();
+        assert!(only_guard.register_shooter(guard));
+        let events = tracker.tick_filtered(2000, [0.0; 3], true, |s| s.id != officer.id);
+        assert_eq!(events, only_guard.tick(2000, [0.0; 3], true));
+        assert_eq!(events.len(), 1);
+        assert_eq!(tracker.shooters()[0], officer);
+        assert_eq!(tracker.shooters()[1], only_guard.shooters()[0]);
+        assert!(tracker.update_shooter_pos(officer.id, officer.pos, 42));
+        assert!(tracker.tick(1000, [0.0; 3], true).is_empty());
+        assert_eq!(
+            tracker.tick(100, [0.0; 3], true)[0].shooter_pos,
+            officer.pos
+        );
+        assert_eq!(tracker.shooters()[0].health, 42);
+        tracker.tick_filtered(100, [0.0; 3], true, |_| false);
+        assert!(tracker.shooters().iter().all(|s| !s.alerted));
     }
 
     #[test]

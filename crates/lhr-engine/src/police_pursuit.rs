@@ -1,4 +1,6 @@
-//! Authentic 3-tier Mafia 1 (2002) police pursuit state machine (`C_shvestky` / `PolicePursuitState`).
+//! Host gameplay rules for the three police alert tiers. The session owns
+//! road navigation, live officers and presentation. The thresholds and
+//! timings here are gameplay tuning, without original-function credit.
 //!
 //! Pure `#![forbid(unsafe_code)]` gameplay module modeling Lost Heaven's three escalation tiers:
 //! 1. **Tier 1 (`PoliceTier::Ticket` / Pokuta)**: triggered by sustained speeding (`> 50 km/h`)
@@ -63,7 +65,7 @@ pub const PROMPT_SHOOTOUT: &str = "POLICIE — STŘELBA A ZÁTARASY!";
 /// Authentic Czech HUD prompt once Tommy has been busted.
 pub const PROMPT_BUSTED: &str = "ZATČEN!";
 
-/// Authentic 3-tier Lost Heaven Police pursuit escalation level.
+/// Escalation level used by the live session, HUD and savegame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum PoliceTier {
@@ -206,6 +208,16 @@ impl PolicePursuitState {
 
     /// Advance the 3-tier police pursuit state machine by one frame.
     pub fn tick(&mut self, input: PolicePursuitInput) -> PolicePursuitEvent {
+        self.tick_with_patrol_distance(input, None)
+    }
+
+    /// An occupied cruiser can keep a pursuit alive. Only an officer on
+    /// foot can make an arrest, and only while the player is stationary.
+    pub(crate) fn tick_with_patrol_distance(
+        &mut self,
+        input: PolicePursuitInput,
+        patrol_distance_m: Option<f32>,
+    ) -> PolicePursuitEvent {
         let mut event = PolicePursuitEvent::default();
 
         if !input.enabled || self.busted {
@@ -217,6 +229,10 @@ impl PolicePursuitState {
         let nearest_officer_dist_m = input
             .nearest_officer_dist_m
             .filter(|d| d.is_finite() && *d >= 0.0);
+        let nearest_response_m = nearest_officer_dist_m
+            .into_iter()
+            .chain(patrol_distance_m.filter(|d| d.is_finite() && *d >= 0.0))
+            .reduce(f32::min);
 
         self.cooldown_ms = self.cooldown_ms.saturating_sub(dt_ms);
 
@@ -351,7 +367,7 @@ impl PolicePursuitState {
                 }
 
                 let evading =
-                    nearest_officer_dist_m.is_none_or(|dist| dist > ARREST_EVASION_DISTANCE_M);
+                    nearest_response_m.is_none_or(|dist| dist > ARREST_EVASION_DISTANCE_M);
                 if evading {
                     self.wanted_time_ms = self.wanted_time_ms.saturating_sub(dt_ms);
                     if self.wanted_time_ms == 0 {
@@ -365,7 +381,7 @@ impl PolicePursuitState {
             }
             PoliceTier::Shootout => {
                 let evading =
-                    nearest_officer_dist_m.is_none_or(|dist| dist > SHOOTOUT_EVASION_DISTANCE_M);
+                    nearest_response_m.is_none_or(|dist| dist > SHOOTOUT_EVASION_DISTANCE_M);
                 if evading {
                     self.wanted_time_ms = self.wanted_time_ms.saturating_sub(dt_ms);
                     if self.wanted_time_ms == 0 {
@@ -651,6 +667,30 @@ mod tests {
         assert!(!police.is_busted());
         assert_eq!(police.tier(), PoliceTier::Clear);
         assert_eq!(police.arrest_progress(), 0.0);
+    }
+
+    #[test]
+    fn occupied_cruiser_keeps_contact_but_cannot_arrest_from_the_driver_seat() {
+        let mut police = PolicePursuitState::new();
+        police.restore_from_save(PoliceTier::Arrest.as_u8(), 0.25);
+        let stopped = base_input(ARREST_FILL_DURATION_MS);
+        let ev = police.tick_with_patrol_distance(stopped, Some(2.0));
+        assert!(!ev.busted);
+        assert_eq!(police.arrest_progress(), 0.0);
+        assert_eq!(police.wanted_remaining_ms(), ARREST_EVASION_DURATION_MS);
+        let mut running = stopped;
+        running.in_car = false;
+        running.nearest_officer_dist_m = Some(2.0);
+        running.speed_kmh = 14.0;
+        assert!(!police.tick_with_patrol_distance(running, Some(6.0)).busted);
+        assert_eq!(police.arrest_progress(), 0.0);
+        police.tick_with_patrol_distance(stopped, Some(f32::NAN));
+        assert_eq!(
+            police.wanted_remaining_ms(),
+            ARREST_EVASION_DURATION_MS - ARREST_FILL_DURATION_MS
+        );
+        running.speed_kmh = 0.0;
+        assert!(police.tick_with_patrol_distance(running, None).busted);
     }
 
     #[test]

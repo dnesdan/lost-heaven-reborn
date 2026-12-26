@@ -892,7 +892,7 @@ fn wheel_roll_quat(angle_rad: f32) -> SQuat {
     }
 }
 
-fn save_frame_state_once(
+pub(super) fn save_frame_state_once(
     arena: &ModelArena,
     saved_frames: &mut Vec<SavedFrameState>,
     frame: FrameKey,
@@ -1002,7 +1002,11 @@ fn resolve_anchor_position(
     [0.0, 0.0, 0.0]
 }
 
-fn query_ground_height_bounded(collision: &GameCollision, pos: [f32; 3], max_delta: f32) -> f32 {
+pub(super) fn query_ground_height_bounded(
+    collision: &GameCollision,
+    pos: [f32; 3],
+    max_delta: f32,
+) -> f32 {
     let base_y = flush_pc24(pos[1]);
     if !collision.loaded_level() {
         return base_y;
@@ -1208,6 +1212,18 @@ fn resolve_player_car_frame(session: &MissionLoadSession) -> Option<FrameKey> {
 /// in [`CityTickState::saved_frames`] and cleanly restored by
 /// [`release_city_tick_state`].
 fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickState) -> usize {
+    // A burning car may have been parked since it was last lit. Extinguish
+    // the cached lamps even when that root is no longer in the active set.
+    state.lit_car_headlights.retain(|(car, lamps)| {
+        if !session.gameplay_tick.vehicle_disabled(*car) {
+            return true;
+        }
+        for &lamp in lamps {
+            let _ = session.arena.set_frame_on(lamp, 0);
+            let _ = session.arena.update_frame(lamp);
+        }
+        false
+    });
     let want_lights = state
         .headlights_override
         .unwrap_or_else(|| session.game_inline.night_mission());
@@ -1250,6 +1266,9 @@ fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickS
 
     let mut total_lit = 0usize;
     for car_frame in car_roots {
+        if session.gameplay_tick.vehicle_disabled(car_frame) {
+            continue;
+        }
         let light_frames = if let Some((_, cached)) = state
             .lit_car_headlights
             .iter()
@@ -1296,7 +1315,7 @@ fn tick_night_headlights(session: &mut MissionLoadSession, state: &mut CityTickS
 // Road-network traversal helpers (`RoadNetwork`: `S_road_crossing` + `S_road_node`)
 // ---------------------------------------------------------------------------
 
-fn road_point_position(net: &RoadNetwork, id: u16) -> Option<[f32; 3]> {
+pub(super) fn road_point_position(net: &RoadNetwork, id: u16) -> Option<[f32; 3]> {
     if id == ROAD_INVALID_NODE {
         return None;
     }
@@ -1347,7 +1366,7 @@ fn push_unique_neighbor(out: &mut Vec<u16>, candidate: u16) {
     }
 }
 
-fn road_next_neighbors(net: &RoadNetwork, current: u16, prev: u16) -> Vec<u16> {
+pub(super) fn road_next_neighbors(net: &RoadNetwork, current: u16, prev: u16) -> Vec<u16> {
     let mut forward = Vec::new();
     let mut fallback_prev = false;
 
@@ -1612,7 +1631,7 @@ fn select_traffic_spawn_candidate(
         .or(fallback_any)
 }
 
-fn compute_segment_pose(
+pub(super) fn compute_segment_pose(
     p_from: [f32; 3],
     p_to: [f32; 3],
     progress: f32,
@@ -1701,6 +1720,9 @@ fn tick_traffic_cars(
             let candidates = collect_candidate_road_segments(net, anchor_pos);
             if !candidates.is_empty() {
                 let mut cand_cursor = 0usize;
+                let reserved_patrol = (pool_len > TRAFFIC_MAX_ACTIVE_CARS)
+                    .then(|| session.patrol_pool_reservation(state))
+                    .flatten();
 
                 for (pool_idx, elem) in session
                     .traffic_car_statics
@@ -1710,6 +1732,14 @@ fn tick_traffic_cars(
                 {
                     if state.traffic_cars.len() + to_spawn.len() >= TRAFFIC_MAX_ACTIVE_CARS {
                         break;
+                    }
+                    // Leave the pool (and saved pool indices) untouched. If
+                    // the first eligible cruiser was already seen, ordinary
+                    // traffic gets the final slot in its original order.
+                    if state.traffic_cars.len() + to_spawn.len() + 1 == TRAFFIC_MAX_ACTIVE_CARS
+                        && reserved_patrol.is_some_and(|index| pool_idx < index)
+                    {
+                        continue;
                     }
                     if state
                         .traffic_cars
@@ -1731,7 +1761,9 @@ fn tick_traffic_cars(
                     let Some(frame) = elem.frame else {
                         continue;
                     };
-                    if session.arena.frame(frame).is_err() {
+                    if session.arena.frame(frame).is_err()
+                        || session.gameplay_tick.vehicle_disabled(frame)
+                    {
                         continue;
                     }
 
@@ -1825,6 +1857,10 @@ fn tick_traffic_cars(
     let mut moved_count = 0usize;
 
     for (idx, car) in state.traffic_cars.iter_mut().enumerate() {
+        if session.gameplay_tick.vehicle_disabled(car.frame) {
+            car.speed_mps = 0.0;
+            continue;
+        }
         let old_pos = car.pos;
         let step: f32;
 
@@ -1860,6 +1896,9 @@ fn tick_traffic_cars(
                 }
                 let _ = session.arena.set_frame_on(car.frame, 1);
             }
+        } else if let Some(travel) = session.drive_patrol_car(car, idx, &snapshots, dt_sec) {
+            // Use this same car's actor, wheel, driver and collision state.
+            step = travel;
         } else {
             let (my_pos, my_dir) = snapshots[idx];
             let horiz = sanitize_direction([my_dir[0], 0.0, my_dir[2]]);

@@ -12,6 +12,7 @@
 //! wrap and delete only on exact zero. Only positive counts <=i32::MAX admitted.
 //! Explicit allocator effects are required. Host slots are not native object
 //! allocations; Drop cannot invoke the required allocator cleanup.
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
 macro_rules! key {
@@ -95,6 +96,9 @@ pub struct CStrings {
     identity: u64,
     strings: Vec<Option<CStr>>,
     reps: Vec<Option<CRep>>,
+    // Cache comparisons allocate short-lived reps. Their slots stay retired
+    // for stale keys, so use a separate membership index for live tokens.
+    live_allocations: HashSet<StringAllocation>,
     poisoned: bool,
 }
 impl CStrings {
@@ -106,13 +110,15 @@ impl CStrings {
             identity,
             strings: Vec::new(),
             reps: Vec::new(),
+            live_allocations: HashSet::new(),
             poisoned: false,
         })
     }
     /// Scalar-allocation admission guard shared with managed-record adoption.
     pub(crate) fn owns_allocation(&self, raw: u64) -> bool {
-        self.reps.iter().flatten().any(|r| r.allocation.0 == raw)
+        self.live_allocations.contains(&StringAllocation(raw))
     }
+    // Consumers observe allocation order, including when a freed token is reused.
     pub(crate) fn allocation_tokens(&self) -> impl Iterator<Item = u64> + '_ {
         self.reps.iter().flatten().map(|r| r.allocation.0)
     }
@@ -217,47 +223,7 @@ impl CStrings {
     ) -> Result<Option<CRepKey>, StringOperationError<B::Error>> {
         self.available()?;
         let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        let size = u32::try_from(len)
-            .ok()
-            .filter(|n| *n <= i32::MAX as u32 - 9)
-            .ok_or(StringError::InvalidExtent)?;
-        let slot = Self::reserve(&mut self.reps)?;
-        let mut content = Vec::new();
-        content
-            .try_reserve(len)
-            .map_err(|_| StringError::HostAllocation)?;
-        content.extend_from_slice(&bytes[..len]);
-        let allocation = match backend.allocate_string(size + 9) {
-            Ok(v) => v,
-            Err(e) => {
-                self.poisoned = true;
-                return Err(StringOperationError::Backend(e));
-            }
-        };
-        let Some(allocation) = allocation else {
-            return Ok(None);
-        };
-        if allocation.0 == 0
-            || self
-                .reps
-                .iter()
-                .flatten()
-                .any(|r| r.allocation == allocation)
-        {
-            self.poisoned = true;
-            return Err(StringError::InvalidAllocation.into());
-        }
-        self.reps.push(Some(CRep {
-            references: 1,
-            external_references: u32::from(external),
-            size,
-            bytes: content,
-            allocation,
-        }));
-        Ok(Some(CRepKey {
-            arena: self.identity,
-            slot,
-        }))
+        self.allocate_concat_rep(&bytes[..len], &[], external, backend)
     }
     /// LS3DF RVA 0x6fe20. Evidenced name C_rep::C_rep (mafia-re
     /// common/C_str.h:18-25): copies the bytes, stores the size, sets ref 1
@@ -290,6 +256,9 @@ impl CStrings {
             .filter(|n| *n <= i32::MAX as u32 - 9)
             .ok_or(StringError::InvalidExtent)?;
         let slot = Self::reserve(&mut self.reps)?;
+        self.live_allocations
+            .try_reserve(1)
+            .map_err(|_| StringError::HostAllocation)?;
         let mut content = Vec::new();
         content
             .try_reserve(total)
@@ -306,13 +275,7 @@ impl CStrings {
         let Some(allocation) = allocation else {
             return Ok(None);
         };
-        if allocation.0 == 0
-            || self
-                .reps
-                .iter()
-                .flatten()
-                .any(|r| r.allocation == allocation)
-        {
+        if allocation.0 == 0 || !self.live_allocations.insert(allocation) {
             self.poisoned = true;
             return Err(StringError::InvalidAllocation.into());
         }
@@ -363,11 +326,19 @@ impl CStrings {
         if r.references != 0 {
             return Ok(());
         }
-        let allocation = r.allocation;
+        self.free_rep(key, backend)
+    }
+    fn free_rep<B: CStrBackend + ?Sized>(
+        &mut self,
+        key: CRepKey,
+        backend: &mut B,
+    ) -> Result<(), StringOperationError<B::Error>> {
+        let allocation = self.rep(key)?.allocation;
         if let Err(e) = backend.free_string(allocation) {
             self.poisoned = true;
             return Err(StringOperationError::Backend(e));
         }
+        self.live_allocations.remove(&allocation);
         self.reps[(key.slot - 1) as usize] = None;
         Ok(())
     }
@@ -417,13 +388,7 @@ impl CStrings {
         if held {
             return Err(StringError::ReferenceOwned.into());
         }
-        let allocation = self.rep(key)?.allocation;
-        if let Err(e) = backend.free_string(allocation) {
-            self.poisoned = true;
-            return Err(StringOperationError::Backend(e));
-        }
-        self.reps[(key.slot - 1) as usize] = None;
-        Ok(())
+        self.free_rep(key, backend)
     }
     /// Host fresh-copy adapter, retaining a separate C_str-owned rep reference.
     pub fn copy_string(&mut self, source: CStrKey) -> Result<CStrKey, StringError> {
@@ -652,6 +617,8 @@ mod tests {
         next: u64,
         live: BTreeMap<u64, u32>,
         nulls: usize,
+        invalid_token: Option<u64>,
+        fail_free: bool,
     }
 
     impl TestBackend {
@@ -660,6 +627,8 @@ mod tests {
                 next: 1,
                 live: BTreeMap::new(),
                 nulls: 0,
+                invalid_token: None,
+                fail_free: false,
             }
         }
     }
@@ -671,15 +640,100 @@ mod tests {
                 self.nulls -= 1;
                 return Ok(None);
             }
+            if let Some(raw) = self.invalid_token.take() {
+                return Ok(Some(StringAllocation(raw)));
+            }
             let allocation = StringAllocation(self.next);
             self.next += 1;
             assert!(self.live.insert(allocation.0, bytes).is_none());
             Ok(Some(allocation))
         }
         fn free_string(&mut self, allocation: StringAllocation) -> Result<(), Self::Error> {
+            if self.fail_free {
+                return Err("free failed");
+            }
             assert!(self.live.remove(&allocation.0).is_some());
             Ok(())
         }
+    }
+
+    #[test]
+    fn token_reuse_keeps_slot_order_and_stale_keys_retired() {
+        let mut strings = CStrings::new().unwrap();
+        let mut backend = TestBackend::new();
+        let first = strings.create_rep(b"a", &mut backend).unwrap().unwrap();
+        let second = strings.create_rep(b"b", &mut backend).unwrap().unwrap();
+        strings.retain_rep(first).unwrap();
+        strings.release_rep(first, &mut backend).unwrap();
+        assert!(strings.owns_allocation(1));
+        strings.release_rep(first, &mut backend).unwrap();
+        assert!(!strings.owns_allocation(1));
+
+        backend.next = 1;
+        let reused = strings
+            .create_concat_rep(b"c", b"d", &mut backend)
+            .unwrap()
+            .unwrap();
+        assert_eq!(strings.rep(first), Err(StringError::UnknownRep(first)));
+        assert!(strings.owns_allocation(1));
+        assert_eq!(strings.allocation_tokens().collect::<Vec<_>>(), [2, 1]);
+        strings.delete_rep(reused, &mut backend).unwrap();
+        assert!(!strings.owns_allocation(1));
+        assert_eq!(strings.allocation_tokens().collect::<Vec<_>>(), [2]);
+
+        backend.next = 1;
+        let key = strings.create_null().unwrap();
+        strings.assign(key, Some(b"e"), &mut backend).unwrap();
+        backend.nulls = 1;
+        strings.assign(key, Some(b"f"), &mut backend).unwrap();
+        assert!(!strings.owns_allocation(1));
+        strings.release_rep(second, &mut backend).unwrap();
+        assert!(strings.live_allocations.is_empty());
+        assert!(backend.live.is_empty());
+    }
+
+    #[test]
+    fn zero_or_duplicate_token_poisons_without_publishing_a_rep() {
+        for invalid in [0, 1] {
+            let mut strings = CStrings::new().unwrap();
+            let mut backend = TestBackend::new();
+            let key = strings.create_null().unwrap();
+            strings.assign(key, Some(b"old"), &mut backend).unwrap();
+            let old = strings.string(key).unwrap().rep;
+            backend.invalid_token = Some(invalid);
+            assert_eq!(
+                strings.assign(key, Some(b"replace"), &mut backend),
+                Err(StringOperationError::State(StringError::InvalidAllocation))
+            );
+            assert!(strings.is_poisoned());
+            assert_eq!(strings.string(key).unwrap().rep, old);
+            assert_eq!(strings.string(key).unwrap().pending, None);
+            assert!(!strings.owns_allocation(0));
+            assert!(strings.owns_allocation(1));
+            assert_eq!(strings.allocation_tokens().collect::<Vec<_>>(), [1]);
+        }
+    }
+
+    #[test]
+    fn failed_free_preserves_index_and_pending_replacement() {
+        let mut strings = CStrings::new().unwrap();
+        let mut backend = TestBackend::new();
+        let key = strings.create_null().unwrap();
+        strings.assign(key, Some(b"old"), &mut backend).unwrap();
+        let old = strings.string(key).unwrap().rep.unwrap();
+        backend.fail_free = true;
+        assert_eq!(
+            strings.assign(key, Some(b"new"), &mut backend),
+            Err(StringOperationError::Backend("free failed"))
+        );
+        assert!(strings.is_poisoned());
+        let owner = strings.string(key).unwrap();
+        assert_eq!(owner.rep, Some(old));
+        assert_eq!(strings.rep(old).unwrap().references, 0);
+        assert_eq!(strings.rep(owner.pending.unwrap()).unwrap().bytes, b"new");
+        assert!(strings.owns_allocation(1));
+        assert!(strings.owns_allocation(2));
+        assert_eq!(strings.allocation_tokens().collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

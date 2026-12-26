@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+mod race;
+pub(crate) use race::SavedRace;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,8 +35,9 @@ pub const BINARY_WEAPON_SLOTS: usize = 6;
 pub const LHRG_MAGIC: [u8; 4] = *b"LHRG";
 /// Legacy v1 format version of the `"LHRG"` game-state blob (still supported on decode).
 pub const LHRG_VERSION_V1: u32 = 1;
-/// Current format version of the `"LHRG"` game-state blob (adds `championship_active`).
-pub const LHRG_VERSION: u32 = 2;
+/// v2 adds `championship_active`. v3 appends tagged, size-delimited extensions.
+pub const LHRG_VERSION_V2: u32 = 2;
+pub const LHRG_VERSION: u32 = 3;
 
 const ACTOR_PLAYER_MAGIC: [u8; 4] = *b"LHRP";
 const ACTOR_CAR_MAGIC: [u8; 4] = *b"LHRC";
@@ -45,6 +49,11 @@ const MAX_MISSION_NAME_BYTES: usize = 256;
 const MAX_COMPLETED_MISSIONS: usize = 256;
 const MAX_BINARY_ENEMIES: usize = 256;
 const MAX_BINARY_HOSTILES: usize = 256;
+const MAX_BINARY_VEHICLES: usize = 256;
+const MAX_VEHICLE_NAME: usize = 512;
+const MAX_VEHICLE_PARTS: usize = 32;
+pub(crate) const MAX_SAVED_DENTS: usize = 16;
+const MAX_EXTENSIONS: usize = 32;
 
 /// Serialized player actor state (`ACTOR_PLAYER` record).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,6 +79,50 @@ pub struct BinaryCarState {
     pub speed_mps: f32,
     pub headlights_on: bool,
     pub speed_limiter_on: bool,
+}
+
+/// Index into a mission's actor lists or traffic pool. Live arena keys and
+/// actor incarnations must never cross the save boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryVehicleSlot {
+    Primary(u32),
+    Static(u32),
+    Active(u32),
+    Traffic(u32),
+}
+
+/// Host deformation inputs only. The mesh remains installation-owned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BinaryVehicleDent {
+    pub local_point: [f32; 3],
+    pub local_inward: [f32; 3],
+    pub intensity: f32,
+    pub seed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BinaryVehicleDamage {
+    pub slot: BinaryVehicleSlot,
+    /// Opaque source names can be in a non-UTF8 code page.
+    pub frame_name: Vec<u8>,
+    /// Model identity is independent of the shared traffic_element root label.
+    pub model_name: Vec<u8>,
+    pub tracked: bool,
+    pub unlocked: bool,
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub health: f32,
+    pub fuel: f32,
+    pub condition: crate::combat_gameplay::VehicleCondition,
+    pub punctured: [bool; 4],
+    pub missing_parts: Vec<Vec<u8>>,
+    pub dents: Vec<BinaryVehicleDent>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinarySaveExtensions {
+    pub vehicles: Vec<BinaryVehicleDamage>,
+    pub(crate) race: Option<SavedRace>,
 }
 
 /// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
@@ -113,6 +166,7 @@ pub struct BinarySaveSnapshot {
     pub car: Option<BinaryCarState>,
     pub enemies: Vec<BinaryEnemyState>,
     pub standalone_hostiles: Vec<BinaryStandaloneHostileState>,
+    pub extensions: BinarySaveExtensions,
 }
 
 /// Validate profile number (`0..MAX_PROFILES`) and return `savegame/mafiaNNN.sav`.
@@ -218,6 +272,11 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
         check_finite(car.speed_mps, "car.speed_mps")?;
     }
 
+    validate_vehicle_damage(&snapshot.extensions.vehicles)?;
+    if let Some(race) = &snapshot.extensions.race {
+        race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
+    }
+
     // Enemies validation
     if snapshot.enemies.len() > MAX_BINARY_ENEMIES {
         return Err(format!(
@@ -244,6 +303,53 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
         check_finite(hostile.health, "hostile.health")?;
     }
 
+    Ok(())
+}
+
+fn validate_vehicle_damage(vehicles: &[BinaryVehicleDamage]) -> Result<(), String> {
+    use crate::combat_gameplay::{VehicleCondition, VEHICLE_ESCAPE_MS};
+
+    if vehicles.len() > MAX_BINARY_VEHICLES || vehicles.iter().filter(|v| v.tracked).count() > 1 {
+        return Err("invalid vehicle count or multiple tracked vehicles".into());
+    }
+    let mut slots = std::collections::HashSet::new();
+    for v in vehicles {
+        if !slots.insert(v.slot)
+            || v.frame_name.len() > MAX_VEHICLE_NAME
+            || v.model_name.len() > MAX_VEHICLE_NAME
+            || (matches!(v.slot, BinaryVehicleSlot::Traffic(_)) && v.model_name.is_empty())
+            || v.missing_parts.len() > MAX_VEHICLE_PARTS
+            || v.missing_parts
+                .iter()
+                .any(|name| name.is_empty() || name.len() > MAX_VEHICLE_NAME)
+            || v.dents.len() > MAX_SAVED_DENTS
+        {
+            return Err("invalid or duplicate saved vehicle record".into());
+        }
+        check_finite_vec3(v.pos, "vehicle.pos")?;
+        check_finite(v.yaw, "vehicle.yaw")?;
+        let valid_condition = match v.condition {
+            VehicleCondition::Running => v.health > 0.0,
+            VehicleCondition::Burning { remaining_ms } => {
+                v.health == 0.0 && (1..=VEHICLE_ESCAPE_MS).contains(&remaining_ms)
+            }
+            VehicleCondition::Wreck => v.health == 0.0,
+        };
+        if !valid_condition || !(0.0..=100.0).contains(&v.health) || !(0.0..=1.0).contains(&v.fuel)
+        {
+            return Err("invalid saved vehicle condition".into());
+        }
+        for dent in &v.dents {
+            check_finite_vec3(dent.local_point, "dent.local_point")?;
+            check_finite_vec3(dent.local_inward, "dent.local_inward")?;
+            if !(0.0..=1.0).contains(&dent.intensity)
+                || dent.local_point.iter().any(|v| v.abs() > 100.0)
+                || dent.local_inward.iter().any(|v| v.abs() > 1.01)
+            {
+                return Err("invalid vehicle dent".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -427,8 +533,198 @@ fn encode_lhrg_blob(snapshot: &BinarySaveSnapshot) -> Vec<u8> {
         write_str(&mut buf, mission);
     }
     write_bool(&mut buf, snapshot.championship_active);
+    encode_extensions(&mut buf, &snapshot.extensions);
     pad_to_4(&mut buf);
     buf
+}
+
+/// Extension contents are host-owned. Keep the existing outer blob alignment.
+/// A future version of a known section uses a different tag (e.g. VEH2).
+fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
+    let count_at = buf.len();
+    write_u32(buf, 0);
+    let mut count = 0u32;
+    let mut section = |tag: &[u8; 4], payload: &[u8]| {
+        buf.extend_from_slice(tag);
+        write_u32(buf, payload.len() as u32);
+        buf.extend_from_slice(payload);
+        count += 1;
+    };
+    if !extensions.vehicles.is_empty() {
+        section(b"VEH1", &encode_vehicles(&extensions.vehicles));
+    }
+    if let Some(race) = &extensions.race {
+        section(b"RAC1", &race.encode());
+    }
+    buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+}
+
+fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
+    let count = g.read_u32("extensions.count")? as usize;
+    if count > MAX_EXTENSIONS {
+        return Err("too many save extensions".into());
+    }
+    let mut extensions = BinarySaveExtensions::default();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..count {
+        let tag = g.read_bytes(4, "extension.tag")?;
+        if !seen.insert(tag) {
+            return Err("duplicate save extension".into());
+        }
+        let len = g.read_u32("extension.len")? as usize;
+        let payload = g.read_bytes(len, "extension.payload")?;
+        if tag == b"VEH1" {
+            extensions.vehicles = decode_vehicles(payload)?;
+        } else if tag == b"RAC1" {
+            extensions.race = Some(SavedRace::decode(payload)?);
+        }
+    }
+    Ok(extensions)
+}
+
+fn encode_vehicles(vehicles: &[BinaryVehicleDamage]) -> Vec<u8> {
+    use crate::combat_gameplay::VehicleCondition;
+    let mut buf = Vec::new();
+    write_u32(&mut buf, vehicles.len() as u32);
+    for v in vehicles {
+        let (source, index) = match v.slot {
+            BinaryVehicleSlot::Primary(i) => (0, i),
+            BinaryVehicleSlot::Static(i) => (1, i),
+            BinaryVehicleSlot::Active(i) => (2, i),
+            BinaryVehicleSlot::Traffic(i) => (3, i),
+        };
+        write_u8(&mut buf, source);
+        write_u32(&mut buf, index);
+        write_u32(&mut buf, v.frame_name.len() as u32);
+        buf.extend_from_slice(&v.frame_name);
+        write_u32(&mut buf, v.model_name.len() as u32);
+        buf.extend_from_slice(&v.model_name);
+        write_bool(&mut buf, v.tracked);
+        write_bool(&mut buf, v.unlocked);
+        for val in v.pos.into_iter().chain([v.yaw, v.health, v.fuel]) {
+            write_f32(&mut buf, val);
+        }
+        match v.condition {
+            VehicleCondition::Running => write_u8(&mut buf, 0),
+            VehicleCondition::Burning { remaining_ms } => {
+                write_u8(&mut buf, 1);
+                write_u32(&mut buf, remaining_ms);
+            }
+            VehicleCondition::Wreck => write_u8(&mut buf, 2),
+        }
+        for punctured in v.punctured {
+            write_bool(&mut buf, punctured);
+        }
+        write_u32(&mut buf, v.missing_parts.len() as u32);
+        for name in &v.missing_parts {
+            write_u32(&mut buf, name.len() as u32);
+            buf.extend_from_slice(name);
+        }
+        write_u32(&mut buf, v.dents.len() as u32);
+        for dent in &v.dents {
+            for val in dent.local_point.into_iter().chain(dent.local_inward) {
+                write_f32(&mut buf, val);
+            }
+            write_f32(&mut buf, dent.intensity);
+            write_u32(&mut buf, dent.seed);
+        }
+    }
+    buf
+}
+
+fn decode_vehicles(bytes: &[u8]) -> Result<Vec<BinaryVehicleDamage>, String> {
+    use crate::combat_gameplay::VehicleCondition;
+    fn name(c: &mut Cursor<'_>) -> Result<Vec<u8>, String> {
+        let len = c.read_u32("vehicle.name.len")? as usize;
+        if len > MAX_VEHICLE_NAME {
+            return Err("saved vehicle name too long".into());
+        }
+        Ok(c.read_bytes(len, "vehicle.name")?.to_vec())
+    }
+    fn vector(c: &mut Cursor<'_>) -> Result<[f32; 3], String> {
+        Ok([
+            c.read_finite_f32("vehicle.x")?,
+            c.read_finite_f32("vehicle.y")?,
+            c.read_finite_f32("vehicle.z")?,
+        ])
+    }
+    let mut c = Cursor::new(bytes);
+    let count = c.read_u32("vehicles.count")? as usize;
+    if count > MAX_BINARY_VEHICLES {
+        return Err("too many saved vehicles".into());
+    }
+    let mut vehicles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let source = c.read_u8("vehicle.source")?;
+        let index = c.read_u32("vehicle.index")?;
+        let slot = match source {
+            0 => BinaryVehicleSlot::Primary(index),
+            1 => BinaryVehicleSlot::Static(index),
+            2 => BinaryVehicleSlot::Active(index),
+            3 => BinaryVehicleSlot::Traffic(index),
+            _ => return Err("invalid vehicle source".into()),
+        };
+        let frame_name = name(&mut c)?;
+        let model_name = name(&mut c)?;
+        let tracked = c.read_bool("vehicle.tracked")?;
+        let unlocked = c.read_bool("vehicle.unlocked")?;
+        let pos = vector(&mut c)?;
+        let yaw = c.read_finite_f32("vehicle.yaw")?;
+        let health = c.read_finite_f32("vehicle.health")?;
+        let fuel = c.read_finite_f32("vehicle.fuel")?;
+        let condition = match c.read_u8("vehicle.condition")? {
+            0 => VehicleCondition::Running,
+            1 => VehicleCondition::Burning {
+                remaining_ms: c.read_u32("vehicle.remaining_ms")?,
+            },
+            2 => VehicleCondition::Wreck,
+            _ => return Err("invalid vehicle condition".into()),
+        };
+        let mut punctured = [false; 4];
+        for flag in &mut punctured {
+            *flag = c.read_bool("vehicle.punctured")?;
+        }
+        let parts = c.read_u32("vehicle.parts")? as usize;
+        if parts > MAX_VEHICLE_PARTS {
+            return Err("too many missing vehicle parts".into());
+        }
+        let mut missing_parts = Vec::with_capacity(parts);
+        for _ in 0..parts {
+            missing_parts.push(name(&mut c)?);
+        }
+        let impacts = c.read_u32("vehicle.dents")? as usize;
+        if impacts > MAX_SAVED_DENTS {
+            return Err("too many saved vehicle dents".into());
+        }
+        let mut dents = Vec::with_capacity(impacts);
+        for _ in 0..impacts {
+            dents.push(BinaryVehicleDent {
+                local_point: vector(&mut c)?,
+                local_inward: vector(&mut c)?,
+                intensity: c.read_finite_f32("vehicle.intensity")?,
+                seed: c.read_u32("vehicle.seed")?,
+            });
+        }
+        vehicles.push(BinaryVehicleDamage {
+            slot,
+            frame_name,
+            model_name,
+            tracked,
+            unlocked,
+            pos,
+            yaw,
+            health,
+            fuel,
+            condition,
+            punctured,
+            missing_parts,
+            dents,
+        });
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in vehicle section".into());
+    }
+    Ok(vehicles)
 }
 
 fn encode_player_blob(player: &BinaryPlayerState) -> Vec<u8> {
@@ -700,7 +996,7 @@ fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Serialize `snapshot` into the encrypted binary Mafia 1 savegame format (`GStream`,
 /// `SaveGameFileHead` with `SAVEGAME_HEAD_MAGIC` `"GvaS"`, `SaveGameInfo`, `SaveGameGameHead`,
-/// `"LHRG"` v1 blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
+/// `"LHRG"` blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
 /// using an atomic temp-file + rename, and update the companion `mafiaNNN.sav` profile header.
 pub fn save_binary_slot(
     save_dir: &Path,
@@ -935,14 +1231,14 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
         return Err("invalid SaveGameGameHead section size".into());
     }
 
-    // 3. Parse `"LHRG"` v1 game-state blob.
+    // 3. Parse the host game-state blob.
     let lhrg_bytes = c.read_bytes(game_blob_len, "LHRG game-state blob")?;
     let mut g = Cursor::new(lhrg_bytes);
     if g.read_bytes(4, "LHRG.magic")? != LHRG_MAGIC {
         return Err("missing LHRG game-state magic".into());
     }
     let lhrg_ver = g.read_u32("LHRG.version")?;
-    if lhrg_ver != LHRG_VERSION_V1 && lhrg_ver != LHRG_VERSION {
+    if !(LHRG_VERSION_V1..=LHRG_VERSION).contains(&lhrg_ver) {
         return Err(format!(
             "unsupported LHRG version {lhrg_ver} (expected {LHRG_VERSION_V1}..={LHRG_VERSION})"
         ));
@@ -986,10 +1282,15 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
     for _ in 0..completed_count {
         completed_missions.push(g.read_str(MAX_MISSION_NAME_BYTES, "LHRG.completed_mission")?);
     }
-    let championship_active = if lhrg_ver >= LHRG_VERSION {
+    let championship_active = if lhrg_ver >= LHRG_VERSION_V2 {
         g.read_bool("LHRG.championship_active")?
     } else {
         mission_name.trim().eq_ignore_ascii_case("championship")
+    };
+    let extensions = if lhrg_ver >= 3 {
+        decode_extensions(&mut g)?
+    } else {
+        BinarySaveExtensions::default()
     };
     if g.remaining() > 3 {
         return Err(format!(
@@ -1093,6 +1394,7 @@ pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, St
         car,
         enemies,
         standalone_hostiles,
+        extensions,
     };
     validate_snapshot(&snapshot)?;
     Ok(snapshot)
@@ -1118,6 +1420,7 @@ mod tests {
 
     fn rich_snapshot() -> BinarySaveSnapshot {
         BinarySaveSnapshot {
+            extensions: BinarySaveExtensions::default(),
             mission_name: "EXTREME".to_string(),
             elapsed_ms: 123_456,
             chapter_phase: 2,
@@ -1179,6 +1482,109 @@ mod tests {
                 pos: [130.5, 3.0, -250.25],
                 health: 75.0,
             }],
+        }
+    }
+
+    #[test]
+    fn milestone45_extensions_skip_unknown_sections_and_reject_invalid_vehicles() {
+        use crate::combat_gameplay::{VehicleCondition, VEHICLE_ESCAPE_MS};
+
+        let vehicle = BinaryVehicleDamage {
+            slot: BinaryVehicleSlot::Traffic(7),
+            frame_name: vec![0x80, b'T'],
+            model_name: b"test-car.4ds".to_vec(),
+            tracked: true,
+            unlocked: true,
+            pos: [1.0, 3.0, -2.0],
+            yaw: 2.0,
+            health: 0.0,
+            fuel: 0.75,
+            condition: VehicleCondition::Burning { remaining_ms: 123 },
+            punctured: [true, false, false, false],
+            missing_parts: vec![b"WHL1".to_vec()],
+            dents: vec![BinaryVehicleDent {
+                local_point: [0.1, 0.0, -1.0],
+                local_inward: [0.0, 0.0, 1.0],
+                intensity: 0.75,
+                seed: 3,
+            }],
+        };
+        let mut extensions = BinarySaveExtensions::default();
+        extensions.vehicles.push(vehicle.clone());
+        let mut encoded = Vec::new();
+        encode_extensions(&mut encoded, &extensions);
+        assert_eq!(&encoded[4..8], b"VEH1");
+        let mut future = Vec::new();
+        write_u32(&mut future, 2);
+        future.extend_from_slice(b"NEW1");
+        write_u32(&mut future, 3);
+        future.extend_from_slice(&[1, 2, 3]);
+        future.extend_from_slice(&encoded[4..]);
+        assert_eq!(
+            decode_extensions(&mut Cursor::new(&future)).unwrap(),
+            extensions
+        );
+        // A valid first section, followed by another copy of that tag.
+        future.truncate(4);
+        future.extend_from_slice(&encoded[4..]);
+        future.extend_from_slice(&encoded[4..]);
+        assert!(decode_extensions(&mut Cursor::new(&future))
+            .unwrap_err()
+            .contains("duplicate"));
+        for n in 0..encoded.len() {
+            assert!(decode_extensions(&mut Cursor::new(&encoded[..n])).is_err());
+        }
+        encoded[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_extensions(&mut Cursor::new(&encoded)).is_err());
+        assert!(decode_extensions(&mut Cursor::new(&u32::MAX.to_le_bytes())).is_err());
+        for remaining_ms in [0, VEHICLE_ESCAPE_MS + 1] {
+            extensions.vehicles[0].condition = VehicleCondition::Burning { remaining_ms };
+            assert!(validate_vehicle_damage(&extensions.vehicles).is_err());
+        }
+        extensions.vehicles[0] = vehicle.clone();
+        extensions.vehicles[0].model_name.clear();
+        assert!(validate_vehicle_damage(&extensions.vehicles).is_err());
+        extensions.vehicles[0] = vehicle.clone();
+        extensions.vehicles[0].health = 1.0;
+        assert!(validate_vehicle_damage(&extensions.vehicles).is_err());
+        extensions.vehicles[0] = vehicle.clone();
+        extensions.vehicles[0].dents[0].intensity = f32::NAN;
+        assert!(validate_vehicle_damage(&extensions.vehicles).is_err());
+        assert!(validate_vehicle_damage(&[vehicle.clone(), vehicle]).is_err());
+    }
+
+    #[test]
+    fn milestone45_legacy_lhrg_versions_keep_actor_alignment_and_no_extensions() {
+        let dir = unique_test_dir("legacy_vehicle");
+        let mut snapshot = rich_snapshot();
+        let without_flag = encode_lhrg_blob(&snapshot);
+        snapshot.championship_active = true;
+        let with_flag = encode_lhrg_blob(&snapshot);
+        let flag = with_flag
+            .iter()
+            .zip(&without_flag)
+            .position(|(a, b)| a != b)
+            .unwrap();
+        let path = save_binary_slot(&dir, 0, "Tommy", 0, &snapshot).unwrap();
+        let bytes = fs::read(path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let payload = decode_gstream(SAVEGAME_MAGIC, &bytes).unwrap();
+        let header_at = SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES;
+        let blob_at = header_at + SAVEGAME_GAME_HEAD_BYTES;
+        let mut game = SaveGameGameHead::from_bytes(&payload[header_at..blob_at]).unwrap();
+        let actors = &payload[blob_at + game.size as usize..];
+        for version in [LHRG_VERSION_V1, LHRG_VERSION_V2] {
+            let mut blob = with_flag[..flag + usize::from(version >= LHRG_VERSION_V2)].to_vec();
+            blob[4..8].copy_from_slice(&version.to_le_bytes());
+            pad_to_4(&mut blob);
+            game.size = blob.len() as u32;
+            let mut legacy = payload[..header_at].to_vec();
+            legacy.extend_from_slice(&game.to_bytes());
+            legacy.extend_from_slice(&blob);
+            legacy.extend_from_slice(actors);
+            let bytes = encode_gstream(SAVEGAME_MAGIC, &legacy);
+            snapshot.championship_active = version >= LHRG_VERSION_V2;
+            assert_eq!(decode_binary_savegame_bytes(&bytes).unwrap(), snapshot);
         }
     }
 

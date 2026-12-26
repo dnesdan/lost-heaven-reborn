@@ -540,6 +540,48 @@ impl MissionLoadSession {
         Ok(())
     }
 
+    /// The constructor uses -1 until a level table has been applied.
+    pub fn car_driving_level(&self, actor: ActorReferenceId) -> Option<u32> {
+        let car = self.loader.as_ref()?.content.actors.world.car(actor).ok()?;
+        read_vehicle_word(car, VEH_OFF_CAR_ACTUAL_LEVEL).filter(|level| *level != u32::MAX)
+    }
+
+    /// Select a loaded driving setup. Out-of-range levels leave the car alone.
+    /// The actor owns the converted table and the source of all drive reads.
+    pub fn select_car_driving_level(
+        &mut self,
+        actor: ActorReferenceId,
+        index: u32,
+    ) -> Result<bool, String> {
+        let world = &mut self
+            .loader
+            .as_mut()
+            .ok_or("missing car owner")?
+            .content
+            .actors
+            .world;
+        let (car, services) = world
+            .car_and_services_mut(actor)
+            .map_err(|e| format!("select tuning for {actor:?}: {e:?}"))?;
+        let mut scratch = VehicleComponentTailScratch {
+            address: CAR_GAME_INIT_SCRATCH,
+            bytes: [0; VEHICLE_INIT_STACK_BYTES],
+        };
+        let memory = car
+            .vehicle_state_mut()
+            .and_then(|v| v.car_live_memory(&mut scratch))
+            .ok_or("tuning requires an initialized vehicle")?;
+        services.with_precision(|services| {
+            let mut backend = services.init_backend(&mut self.arena, Some(&self.installation));
+            crate::vehicle_init::apply_session_driving_level(
+                &mut backend,
+                memory,
+                CAR_LEVEL_TABLE_STACK,
+                index,
+            )
+        })
+    }
+
     /// GAME `0x41ed00` `C_car::GameInit` / `0x4c17c0` `C_Vehicle::GameInit` over
     /// this session's live actor world, arena, `gifCollision`, `C_using_object`,
     /// `shadow_temp` / `live_car_shadow_items`, `live_lightness`, `CarDatabase`,
@@ -604,6 +646,7 @@ impl MissionLoadSession {
         // 2. Load `tables\vehicles.bin` tuning levels via `InstallationLevelTableHost`
         // (`C_car::LoadLevelTables` `0x41e270`).
         let mut level_tables_loaded = false;
+        let mut level_count = 0;
         {
             let world = &mut self.loader.as_mut().unwrap().content.actors.world;
             if let Ok((car, services)) = world.car_and_services_mut(actor) {
@@ -623,9 +666,16 @@ impl MissionLoadSession {
                             host.load_level_tables(memory, car_addr, CAR_LEVEL_TABLE_STACK)
                         })?;
                         level_tables_loaded = summary.loaded;
+                        level_count = summary.records;
                     }
                 }
             }
+        }
+
+        // Both traffic and player cars select the first installed level.
+        // Without selection the generic constructor can cap even a racer at 35 km/h.
+        if level_count > 0 && !self.select_car_driving_level(actor, 0)? {
+            return Err(format!("car {actor:?} rejected its installed base level"));
         }
 
         // Refresh frame world matrix & vehicle matrix/pose state (`C_Vehicle::GameInit`).

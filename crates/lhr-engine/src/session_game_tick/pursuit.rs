@@ -1,0 +1,2046 @@
+//! Host controller for active police patrols. The car remains in city traffic
+//! and on its current road segment. Combat owns each dismounted officer.
+//!
+//! The action, chase and siren lifetimes follow the boundaries in
+//! mafia-re 2a0d9f5 game/ai/jp_ai_prislusnici.cpp:1132-1201,36-49.
+//! The road search, driving and dismount tuning are host gameplay choices.
+//! Distances and velocities use finite f32 metres and seconds in the session
+//! precision scope. Route refresh deadlines use integer simulation time.
+#![forbid(unsafe_code)]
+
+use super::*;
+use crate::combat_gameplay::HostileCombatant;
+use crate::game_collision::GameCollision;
+use crate::mission_load_session::city_tick::{
+    compute_segment_pose, query_ground_height_bounded, road_next_neighbors, road_point_position,
+    ActiveTrafficCarState,
+};
+use crate::mission_load_session::collision_response::{
+    resolve_on_foot_move, VehicleCollisionResolution, PLAYER_COLLISION_RADIUS_M,
+};
+use crate::police_pursuit::{PoliceTier, POLICE_HOSTILE_ID_BASE};
+use crate::road_network::{RoadNetwork, ROAD_INVALID_NODE, ROAD_ZONE_BIT};
+use glam::Vec3;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+const MAX_PATROLS: usize = 2;
+const FIRST_PATROL_OFFICER: u32 = POLICE_HOSTILE_ID_BASE + 2;
+const END_PATROL_OFFICERS: u32 = FIRST_PATROL_OFFICER + MAX_PATROLS as u32 * 2;
+const MAX_DISPATCH_DISTANCE: f32 = 200.0;
+const MAX_FOOT_APPROACH: f32 = 44.0;
+const OFFICER_HEALTH: i32 = 85;
+const STOPPED_MPS: f32 = 0.45;
+
+fn is_roadblock_officer(id: u32) -> bool {
+    (POLICE_HOSTILE_ID_BASE..FIRST_PATROL_OFFICER).contains(&id)
+}
+
+pub(super) fn is_patrol_officer(id: u32) -> bool {
+    (FIRST_PATROL_OFFICER..END_PATROL_OFFICERS).contains(&id)
+}
+
+pub(super) fn is_police_officer(id: u32) -> bool {
+    is_roadblock_officer(id) || is_patrol_officer(id)
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    Vec3::from_array(a).distance(Vec3::from_array(b))
+}
+
+/// A missing police model must not produce an invisible arrest or attack.
+pub(super) fn officer_present(
+    arena: &ModelArena,
+    visuals: &[HostileVisualBinding],
+    id: u32,
+) -> bool {
+    visuals.iter().any(|binding| {
+        binding.hostile_id == id
+            && !binding.defeated
+            && arena.graph.frame_is_on(binding.frame).unwrap_or(false)
+    })
+}
+
+pub(super) fn visible(collision: &GameCollision, mut from: [f32; 3], mut to: [f32; 3]) -> bool {
+    from[1] += 1.35;
+    to[1] += 1.35;
+    raycast_static_fraction_in_collision(collision, from, to).is_none_or(|f| f >= 0.99)
+}
+
+/// Traffic renames every root to "traffic_element". Check the live pool
+/// and car model before considering a named, non-pooled scene cruiser.
+fn police_model(name: &[u8]) -> bool {
+    let name = trim_nul_bytes(name);
+    let name = name
+        .rsplit(|c| matches!(c, b'/' | b'\\'))
+        .next()
+        .unwrap_or_default();
+    let stem = name.split(|&c| c == b'.').next().unwrap_or_default();
+    let base = stem
+        .split(|c| c.is_ascii_digit() || *c == b'_')
+        .next()
+        .unwrap_or_default();
+    [b"POLI".as_slice(), b"POLCAD", b"POLIMFOR", b"POLIMTUD"]
+        .iter()
+        .any(|model| base.eq_ignore_ascii_case(model))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoadGoal {
+    from: u16,
+    to: u16,
+    length: f32,
+    along: f32,
+    pos: Vec3,
+    direction: Vec3,
+}
+
+impl RoadGoal {
+    /// A long street may have no intermediate nodes. Project onto its actual
+    /// centreline so a cruiser can reverse or pull over midway down the block.
+    fn projections(net: &RoadNetwork, target: Vec3) -> impl Iterator<Item = Self> + '_ {
+        let crossings = (0..net.nodes.len().min(ROAD_ZONE_BIT as usize)).map(|i| i as u16);
+        let links =
+            (0..net.links.len().min(ROAD_ZONE_BIT as usize - 1)).map(|i| ROAD_ZONE_BIT | i as u16);
+        crossings.chain(links).flat_map(move |from| {
+            let origin = road_point_position(net, from).map(Vec3::from_array);
+            road_next_neighbors(net, from, ROAD_INVALID_NODE)
+                .into_iter()
+                .filter_map(move |to| {
+                    let origin = origin?;
+                    let end = Vec3::from_array(road_point_position(net, to)?);
+                    let delta = end - origin;
+                    let length = delta.length();
+                    if !length.is_finite() || delta.x.hypot(delta.z) < 0.05 {
+                        return None;
+                    }
+                    let direction = delta / length;
+                    let along = (target - origin).dot(direction).clamp(0.0, length);
+                    let pos = origin + direction * along;
+                    pos.is_finite().then_some(Self {
+                        from,
+                        to,
+                        length,
+                        along,
+                        pos,
+                        direction,
+                    })
+                })
+        })
+    }
+
+    fn progress_on(&self, from: u16, to: u16) -> Option<f32> {
+        if (from, to) == (self.from, self.to) {
+            Some(self.along)
+        } else if (from, to) == (self.to, self.from) {
+            Some(self.length - self.along)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RoadStep {
+    next: u16,
+    metres: f32,
+}
+
+/// One shortest-path tree back to the moving target, shared by all patrols.
+/// Follow adjacent road points (including intermediate links) at every turn.
+/// The two ends of the target segment have different costs to the pull-over point.
+#[derive(Clone, Debug, PartialEq)]
+struct Route {
+    target: Vec3,
+    refresh_at_ms: u64,
+    goal: RoadGoal,
+    steps: HashMap<u16, RoadStep>,
+}
+
+impl Route {
+    fn plan(net: &RoadNetwork, target: Vec3, now_ms: u64) -> Option<Self> {
+        // Walk the reversed adjacency when searching from the destination.
+        // Incomplete or asymmetric lane tables must never create a new turn.
+        let mut incoming = HashMap::<u16, Vec<(u16, f32)>>::new();
+        let goal = RoadGoal::projections(net, target)
+            .inspect(|edge| {
+                incoming
+                    .entry(edge.to)
+                    .or_default()
+                    .push((edge.from, edge.length));
+            })
+            .min_by(|a, b| {
+                a.pos
+                    .distance_squared(target)
+                    .total_cmp(&b.pos.distance_squared(target))
+            })?;
+        let mut steps = HashMap::new();
+        // Non-negative, finite f32 distances have the same order as their
+        // unsigned bits. Node ID breaks exact ties deterministically.
+        let mut queue = BinaryHeap::new();
+        for (start, next, metres) in [
+            (goal.from, goal.to, goal.along),
+            (goal.to, goal.from, goal.length - goal.along),
+        ] {
+            if metres > 0.0
+                && !incoming
+                    .get(&next)
+                    .is_some_and(|edges| edges.iter().any(|e| e.0 == start))
+            {
+                continue;
+            }
+            steps.insert(start, RoadStep { next, metres });
+            queue.push(Reverse((metres.to_bits(), start)));
+        }
+        while let Some(Reverse((bits, current))) = queue.pop() {
+            let cost = f32::from_bits(bits);
+            if cost > steps[&current].metres {
+                continue;
+            }
+            for &(neighbor, len) in incoming.get(&current).into_iter().flatten() {
+                let metres = cost + len;
+                if !metres.is_finite()
+                    || steps
+                        .get(&neighbor)
+                        .is_some_and(|step| step.metres <= metres)
+                {
+                    continue;
+                }
+                steps.insert(
+                    neighbor,
+                    RoadStep {
+                        next: current,
+                        metres,
+                    },
+                );
+                queue.push(Reverse((metres.to_bits(), neighbor)));
+            }
+        }
+        Some(Self {
+            target,
+            refresh_at_ms: now_ms.saturating_add(250),
+            goal,
+            steps,
+        })
+    }
+
+    /// Signed route distance. Negative means the short way is back along
+    /// this same segment, not a jump to another road near the player.
+    fn remaining(&self, net: &RoadNetwork, car: &ActiveTrafficCarState) -> Option<f32> {
+        let can_reverse =
+            || road_next_neighbors(net, car.to_id, ROAD_INVALID_NODE).contains(&car.from_id);
+        if let Some(along) = self.goal.progress_on(car.from_id, car.to_id) {
+            if along >= car.seg_progress || can_reverse() {
+                return Some(along - car.seg_progress);
+            }
+        }
+        let forward = self
+            .steps
+            .get(&car.to_id)
+            .map(|s| car.seg_length - car.seg_progress + s.metres);
+        if let Some(step) = self.steps.get(&car.from_id) {
+            let reverse = car.seg_progress + step.metres;
+            if forward.is_none_or(|d| reverse < d) && can_reverse() {
+                return Some(-reverse);
+            }
+        }
+        forward
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PlayerMotion {
+    pos: [f32; 3],
+    velocity: Vec3,
+    driving: bool,
+}
+
+impl PlayerMotion {
+    fn target(self) -> Vec3 {
+        Vec3::from_array(self.pos) + self.velocity.clamp_length_max(32.0) * 0.65
+    }
+
+    fn fleeing(self) -> bool {
+        self.driving
+            && self.velocity.length() * 3.6 >= crate::police_pursuit::STOP_SPEED_THRESHOLD_KMH
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Occupant {
+    Absent,
+    Seated(i32),
+    OnFoot,
+    Defeated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HiddenSeat {
+    frame: FrameReferenceId,
+    was_on: bool,
+}
+
+impl HiddenSeat {
+    fn hide(arena: &mut ModelArena, key: FrameKey) -> Option<Self> {
+        let was_on = arena.graph.frame_is_on(key).ok()?;
+        arena.set_frame_on(key, 0).ok()?;
+        Some(Self {
+            frame: arena.lookup_reference(key),
+            was_on,
+        })
+    }
+
+    fn restore(self, arena: &mut ModelArena) {
+        let key = FrameKey(self.frame.identity());
+        if arena.lookup_reference(key) == self.frame && arena.frame(key).is_ok() {
+            let _ = arena.set_frame_on(key, u32::from(self.was_on));
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Patrol {
+    frame: FrameReferenceId,
+    actor: Option<ActorReferenceId>,
+    pool_index: usize,
+    lane: f32,
+    arrived: bool,
+    crew: [Occupant; 2],
+    hidden_seats: [Option<HiddenSeat>; 2],
+}
+
+impl Patrol {
+    fn matches(&self, car: &ActiveTrafficCarState) -> bool {
+        self.frame.identity() == car.frame.0
+            && self.actor == car.car_actor
+            && self.pool_index == car.pool_index
+    }
+
+    fn has_driver(&self) -> bool {
+        matches!(self.crew[0], Occupant::Seated(_)) && !self.crew.contains(&Occupant::OnFoot)
+    }
+
+    fn restore_seat(&mut self, arena: &mut ModelArena, seat: usize) {
+        if let Some(hidden) = self.hidden_seats[seat].take() {
+            hidden.restore(arena);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct PolicePatrols {
+    cars: [Option<Patrol>; MAX_PATROLS],
+    /// Losing a cruiser leaves its dismounted officers under combat control.
+    /// Keep their models hidden until the whole response is released.
+    retired_seats: Vec<HiddenSeat>,
+    route: Option<Route>,
+    player: PlayerMotion,
+}
+
+impl GameplaySessionState {
+    pub(crate) fn police_roadblock_frames(&self) -> impl Iterator<Item = FrameKey> + '_ {
+        self.police_roadblock_models.iter().map(|m| m.root())
+    }
+
+    /// Read directly from the live traffic owner, including a stopped unit
+    /// while its crew is on foot.
+    pub fn police_pursuers(&self) -> impl Iterator<Item = &ActiveTrafficCarState> {
+        self.city_tick.traffic_cars.iter().filter(|car| {
+            self.police_patrols
+                .cars
+                .iter()
+                .flatten()
+                .any(|patrol| patrol.matches(car))
+                && !self.vehicle_disabled(car.frame)
+                && !(self.in_car.is_some() && self.in_car == car.car_actor)
+        })
+    }
+
+    pub fn police_officer_count(&self) -> usize {
+        self.hostile_ai
+            .shooters()
+            .iter()
+            .filter(|s| is_police_officer(s.id) && s.health > 0)
+            .count()
+    }
+
+    pub fn patrol_officer_count(&self) -> usize {
+        self.hostile_ai
+            .shooters()
+            .iter()
+            .filter(|s| is_patrol_officer(s.id) && s.health > 0)
+            .count()
+    }
+
+    /// World sirens require a live response, even if a save restored a
+    /// wanted tier before any cars or roadblocks have been acquired.
+    pub fn police_siren_active(&self) -> bool {
+        self.police.siren_active()
+            && !self.combat.game_over
+            && (self
+                .police_pursuers()
+                .any(|car| distance(car.pos, self.police_patrols.player.pos) < 110.0)
+                || (self
+                    .police_roadblock_frames()
+                    .any(|frame| !self.vehicle_disabled(frame))
+                    && self
+                        .police_roadblock_pos
+                        .is_some_and(|p| distance(p, self.police_patrols.player.pos) < 110.0)))
+    }
+}
+
+impl MissionLoadSession {
+    /// Prefer a clear stretch of road ahead, using the road heading rather
+    /// than the player's facing when they are standing off the street.
+    pub(super) fn roadblock_pose(&self, player: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let yaw = wrap_angle(finite_or_zero(self.gameplay_tick.player_yaw));
+        let forward = Vec3::from_array(direction_from_yaw(yaw));
+        let origin = Vec3::from_array(player);
+        let probe = origin + forward * 55.0;
+        let Some(net) = self.roads.network() else {
+            return Some((probe.to_array(), yaw));
+        };
+        let mut best = f32::INFINITY;
+        let mut pose = None;
+        for road in RoadGoal::projections(net, probe) {
+            // A long block can cross the entire search area without a node
+            // in range. Sample along the same edge if its closest point is
+            // too near the player or occupied by live traffic.
+            for offset in [0.0, -10.0, 10.0, -25.0, 25.0, -45.0, 45.0] {
+                let along = (road.along + offset).clamp(0.0, road.length);
+                let point = road.pos + road.direction * (along - road.along);
+                let delta = point - origin;
+                let score = point.distance_squared(probe);
+                if score >= best
+                    || delta.dot(forward) <= 0.0
+                    || !(45.0..=80.0).contains(&delta.x.hypot(delta.z))
+                    || self
+                        .gameplay_tick
+                        .city_tick
+                        .traffic_cars
+                        .iter()
+                        .any(|c| point.distance_squared(Vec3::from_array(c.pos)) < 7.0 * 7.0)
+                {
+                    continue;
+                }
+                let dir = if road.direction.dot(forward) < 0.0 {
+                    -road.direction
+                } else {
+                    road.direction
+                };
+                best = score;
+                pose = Some((point.to_array(), yaw_from_direction(dir.to_array())));
+            }
+        }
+        pose
+    }
+
+    pub(super) fn police_enabled(&self) -> bool {
+        let gt = &self.gameplay_tick;
+        gt.race_grid.is_none()
+            && !gt.championship.active
+            && !gt.autodrom_race.active
+            && !gt.campaign_chapter.active
+            && !gt.campaign_chapter.extreme.active
+            && !gt.active_mission_name.eq_ignore_ascii_case("EXTREME")
+            && !gt
+                .active_mission_name
+                .eq_ignore_ascii_case("mise06-autodrom")
+            && (!self.freeride_selection_adopted || self.freeride.police_density > 0.0)
+    }
+
+    pub(super) fn disable_police_response(&mut self) {
+        if self.has_police_response() {
+            self.release_police_roadblocks();
+        }
+        self.gameplay_tick.police.reset();
+        self.gameplay_tick.police_alert = PoliceAlertKind::None;
+        self.gameplay_tick.police_progress = 0.0;
+    }
+
+    fn has_police_response(&self) -> bool {
+        let gt = &self.gameplay_tick;
+        gt.police_patrols.cars.iter().any(Option::is_some)
+            || !gt.police_patrols.retired_seats.is_empty()
+            || gt.police_patrols.route.is_some()
+            || gt.police_patrols.player != PlayerMotion::default()
+            || gt.police_roadblock_pos.is_some()
+            || !gt.police_roadblock_models.is_empty()
+            || gt
+                .hostile_ai
+                .shooters()
+                .iter()
+                .any(|s| is_police_officer(s.id))
+            || gt
+                .hostile_visuals
+                .iter()
+                .any(|b| is_police_officer(b.hostile_id))
+    }
+
+    pub(super) fn restore_police_officer_allowed(&self, id: u32) -> bool {
+        if !is_police_officer(id) {
+            return true;
+        }
+        match self.gameplay_tick.police.tier() {
+            PoliceTier::Shootout => true,
+            PoliceTier::Arrest => is_patrol_officer(id),
+            _ => false,
+        }
+    }
+
+    fn eligible_police_car(&self, car: &ActiveTrafficCarState) -> bool {
+        let gt = &self.gameplay_tick;
+        if gt.vehicle_disabled(car.frame)
+            || (gt.in_car.is_some() && gt.in_car == car.car_actor)
+            || !car.pos.iter().all(|v| v.is_finite())
+            || self.arena.frame(car.frame).is_err()
+            || gt
+                .city_tick
+                .commandeered_traffic_cars
+                .iter()
+                .any(|&(idx, _, frame)| idx == car.pool_index || frame == car.frame)
+        {
+            return false;
+        }
+        let pool = self
+            .traffic_car_statics
+            .v_elems_external
+            .get(car.pool_index);
+        if let Some(elem) = pool {
+            if elem.frame != Some(car.frame)
+                || elem.car != car.car_actor
+                || elem.taken_over
+                || elem.driver_out
+                || elem.swapped
+                || !elem.active
+                || self.traffic_car_statics.scipni_vcil
+                || !self.arena.graph.frame_is_on(car.frame).unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        self.is_police_car_model(car.frame, car.car_actor, pool)
+    }
+
+    fn is_police_car_model(
+        &self,
+        frame: FrameKey,
+        actor: Option<ActorReferenceId>,
+        pool: Option<&crate::traffic_car_actor::TrafficCarElement>,
+    ) -> bool {
+        if let Some(actor) = actor {
+            if self.resolve_live_actor_frame(actor) != Some(frame) {
+                return false;
+            }
+            if self
+                .loader
+                .as_ref()
+                .and_then(|loader| loader.content.actors.world.car(actor).ok())
+                .and_then(|car| car.model_name())
+                .is_some_and(police_model)
+            {
+                return true;
+            }
+        }
+        if pool.is_some_and(|e| e.police) {
+            return true;
+        }
+        self.arena
+            .model_file_name_or_empty(ModelKey(frame))
+            .is_ok_and(police_model)
+            || (pool.is_none() && police_model(actor_frame_name(&self.arena, frame)))
+    }
+
+    /// City activation owns the pool order and the actual road placement.
+    /// Reserve its last free slot only if the active cars lack a patrol.
+    pub(in crate::mission_load_session) fn patrol_pool_reservation(
+        &self,
+        city: &CityTickState,
+    ) -> Option<usize> {
+        let gt = &self.gameplay_tick;
+        if !self.police_enabled()
+            || city.traffic_cars.iter().enumerate().any(|(i, car)| {
+                !(i == 0 && gt.mise01.active && gt.mise01.pursuer_active)
+                    && self.eligible_police_car(car)
+            })
+        {
+            return None;
+        }
+        self.traffic_car_statics
+            .v_elems_external
+            .iter()
+            .enumerate()
+            .find_map(|(index, elem)| {
+                let frame = elem.frame?;
+                (!elem.taken_over
+                    && !elem.driver_out
+                    && !elem.swapped
+                    && (gt.in_car.is_none() || gt.in_car != elem.car)
+                    && !gt.vehicle_disabled(frame)
+                    && self.arena.frame(frame).is_ok()
+                    && !city.traffic_cars.iter().any(|car| car.pool_index == index)
+                    && !city
+                        .commandeered_traffic_cars
+                        .iter()
+                        .any(|&(i, _, f)| i == index || f == frame)
+                    && self.is_police_car_model(frame, elem.car, Some(elem)))
+                .then_some(index)
+            })
+    }
+
+    pub(super) fn nearest_police_officer(&self, player: [f32; 3]) -> Option<f32> {
+        self.gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .filter(|s| is_police_officer(s.id) && s.health > 0)
+            .filter(|s| {
+                (s.pos[1] - player[1]).abs() <= 2.5
+                    && officer_present(&self.arena, &self.gameplay_tick.hostile_visuals, s.id)
+                    && visible(&self.collision, s.pos, player)
+            })
+            .map(|s| distance(s.pos, player))
+            .filter(|d| d.is_finite())
+            .reduce(f32::min)
+    }
+
+    pub(super) fn nearest_patrol_car(&self, player: [f32; 3]) -> Option<f32> {
+        let gt = &self.gameplay_tick;
+        if !gt.police.siren_active() {
+            return None;
+        }
+        gt.police_pursuers()
+            .filter(|car| {
+                self.eligible_police_car(car)
+                    && gt
+                        .police_patrols
+                        .cars
+                        .iter()
+                        .flatten()
+                        .find(|patrol| patrol.matches(car))
+                        .is_some_and(Patrol::has_driver)
+            })
+            .map(|car| distance(car.pos, player))
+            .filter(|d| d.is_finite())
+            .reduce(f32::min)
+    }
+
+    pub(super) fn rammed_police(&self, collision: Option<VehicleCollisionResolution>) -> bool {
+        let Some(hit) = collision.and_then(|c| c.vehicle_contact) else {
+            return false;
+        };
+        let gt = &self.gameplay_tick;
+        if hit.speed_loss_mps <= 3.5
+            || gt.vehicle_disabled(hit.frame)
+            || !self.arena.graph.frame_is_on(hit.frame).unwrap_or(false)
+        {
+            return false;
+        }
+        gt.police_roadblock_frames().any(|frame| frame == hit.frame)
+            || gt
+                .city_tick
+                .traffic_cars
+                .iter()
+                .any(|car| car.frame == hit.frame && self.eligible_police_car(car))
+    }
+
+    /// Traffic crew meshes belong to the pool. Once its car is taken, keep
+    /// both seats empty even when ending the response or restoring a save.
+    /// The city owner restores their original visibility at session teardown.
+    pub(super) fn hide_taken_traffic_seats(&mut self) {
+        let city = &mut self.gameplay_tick.city_tick;
+        for &(index, actor, frame) in &city.commandeered_traffic_cars {
+            let Some(elem) = self.traffic_car_statics.v_elems_external.get(index) else {
+                continue;
+            };
+            if elem.frame != Some(frame) || elem.car != Some(actor) {
+                continue;
+            }
+            for key in [elem.driver_model, elem.passenger_model]
+                .into_iter()
+                .flatten()
+            {
+                if self.arena.graph.frame_is_on(key).unwrap_or(false) {
+                    city_tick::save_frame_state_once(&self.arena, &mut city.saved_frames, key);
+                    let _ = self.arena.set_frame_on(key, 0);
+                }
+            }
+        }
+    }
+
+    /// A save can restore officers on foot and the disabled pool cars, but
+    /// contains no reusable patrol claims. Never put a second crew inside
+    /// those wrecks. Leave ordinary running traffic under the city owner.
+    pub(super) fn hide_restored_patrol_seats(&mut self) {
+        self.hide_taken_traffic_seats();
+        if self.gameplay_tick.patrol_officer_count() == 0 {
+            return;
+        }
+        for elem in &self.traffic_car_statics.v_elems_external {
+            let Some(frame) = elem.frame else { continue };
+            if !self.gameplay_tick.vehicle_disabled(frame)
+                || !self.is_police_car_model(frame, elem.car, Some(elem))
+            {
+                continue;
+            }
+            for key in [elem.driver_model, elem.passenger_model]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(seat) = HiddenSeat::hide(&mut self.arena, key) {
+                    self.gameplay_tick.police_patrols.retired_seats.push(seat);
+                }
+            }
+        }
+    }
+
+    pub(super) fn release_patrol_cars(&mut self) {
+        let response = std::mem::take(&mut self.gameplay_tick.police_patrols);
+        for mut patrol in response.cars.into_iter().flatten() {
+            patrol.restore_seat(&mut self.arena, 0);
+            patrol.restore_seat(&mut self.arena, 1);
+            // Give control back on the actual current edge, with the same
+            // pool identity. The ambient driver's cruising speed is untouched.
+            if let Some(car) = self
+                .gameplay_tick
+                .city_tick
+                .traffic_cars
+                .iter_mut()
+                .find(|c| patrol.matches(c) && self.arena.lookup_reference(c.frame) == patrol.frame)
+            {
+                car.lane_offset_m = patrol.lane;
+            }
+        }
+        // A pool element can have been claimed more than once. Restore
+        // the oldest owner last, including seats that began switched off.
+        for seat in response.retired_seats.into_iter().rev() {
+            seat.restore(&mut self.arena);
+        }
+        self.hide_taken_traffic_seats();
+    }
+
+    pub(super) fn update_police_response(&mut self, pos: [f32; 3], dt_ms: u32) {
+        self.hide_taken_traffic_seats();
+        if !self.gameplay_tick.police.siren_active() || self.gameplay_tick.combat.game_over {
+            if self.has_police_response() {
+                self.release_police_roadblocks();
+            }
+            return;
+        }
+
+        let mut response = std::mem::take(&mut self.gameplay_tick.police_patrols);
+        let gt = &self.gameplay_tick;
+        let driving = gt.in_car.is_some();
+        let velocity = if driving {
+            Vec3::from_array(direction_from_yaw(gt.player_yaw)) * finite_or_zero(gt.car_speed_mps)
+        } else if !response.player.driving && dt_ms > 0 {
+            let delta = Vec3::from_array(pos) - Vec3::from_array(response.player.pos);
+            let velocity = Vec3::new(delta.x, 0.0, delta.z) * (1_000.0 / dt_ms as f32);
+            if velocity.length_squared() <= 6.0 * 6.0 {
+                velocity
+            } else {
+                Vec3::ZERO
+            }
+        } else {
+            Vec3::ZERO
+        };
+        response.player = PlayerMotion {
+            pos,
+            velocity,
+            driving,
+        };
+
+        // Preserve claims across traffic vector reordering. The player and
+        // Morello's mission chase always retain ownership of their own car.
+        let mut candidates: Vec<_> = gt
+            .city_tick
+            .traffic_cars
+            .iter()
+            .enumerate()
+            .filter(|(index, car)| {
+                !(*index == 0 && gt.mise01.active && gt.mise01.pursuer_active)
+                    && self.eligible_police_car(car)
+            })
+            .map(|(_, c)| c)
+            .collect();
+        let target = response.player.target();
+        let network = self.roads.network();
+        if candidates.is_empty() {
+            response.route = None;
+        } else if response.route.as_ref().is_none_or(|r| {
+            r.target.distance_squared(target) > 16.0
+                || (gt.elapsed_ms >= r.refresh_at_ms && r.target.distance_squared(target) > 0.25)
+        }) {
+            response.route = network.and_then(|net| Route::plan(net, target, gt.elapsed_ms));
+        }
+        let route = response.route.as_ref().zip(network);
+        let route_length = |car: &ActiveTrafficCarState| {
+            route
+                .and_then(|(route, net)| route.remaining(net, car))
+                .map_or(f32::INFINITY, f32::abs)
+        };
+        candidates.retain(|car| {
+            route_length(car).is_finite()
+                || (distance(car.pos, pos) <= 9.0 && car.speed_mps.abs() <= STOPPED_MPS)
+                || response
+                    .cars
+                    .iter()
+                    .flatten()
+                    .any(|p| p.matches(car) && !p.has_driver())
+        });
+        candidates.sort_by(|a, b| route_length(a).total_cmp(&route_length(b)));
+        for unit in &mut response.cars {
+            if unit.as_ref().is_some_and(|p| {
+                !candidates
+                    .iter()
+                    .any(|c| p.matches(c) && self.arena.lookup_reference(c.frame) == p.frame)
+            }) {
+                if let Some(old) = unit.take() {
+                    response
+                        .retired_seats
+                        .extend(old.hidden_seats.into_iter().flatten());
+                }
+            }
+        }
+        let limit = if gt.police.tier() == PoliceTier::Shootout {
+            MAX_PATROLS
+        } else {
+            1
+        };
+        for car in candidates {
+            if distance(car.pos, pos) > MAX_DISPATCH_DISTANCE
+                || response.cars.iter().flatten().any(|p| p.matches(car))
+            {
+                continue;
+            }
+            // A restored or dismounted officer whose car was lost remains
+            // on foot. Do not assign their identity to a replacement crew.
+            let Some((_, unit)) =
+                response.cars[..limit]
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(slot, unit)| {
+                        let first = FIRST_PATROL_OFFICER + (*slot * 2) as u32;
+                        unit.is_none()
+                            && !gt
+                                .hostile_ai
+                                .shooters()
+                                .iter()
+                                .any(|s| (first..first + 2).contains(&s.id) && s.health > 0)
+                    })
+            else {
+                break;
+            };
+            let passenger = self
+                .traffic_car_statics
+                .v_elems_external
+                .get(car.pool_index)
+                .and_then(|e| e.passenger_model)
+                .is_some();
+            *unit = Some(Patrol {
+                frame: self.arena.lookup_reference(car.frame),
+                actor: car.car_actor,
+                pool_index: car.pool_index,
+                lane: car.lane_offset_m,
+                arrived: false,
+                crew: [
+                    Occupant::Seated(OFFICER_HEALTH),
+                    if passenger {
+                        Occupant::Seated(OFFICER_HEALTH)
+                    } else {
+                        Occupant::Absent
+                    },
+                ],
+                hidden_seats: [None; 2],
+            });
+        }
+
+        self.update_patrol_crews(&mut response, dt_ms);
+        self.gameplay_tick.police_patrols = response;
+    }
+
+    fn move_patrol_officer(
+        &mut self,
+        officer: HostileCombatant,
+        player: PlayerMotion,
+        side: Vec3,
+        door: Option<[f32; 3]>,
+        dt_ms: u32,
+    ) {
+        let (goal, hold) = if let Some(door) = door {
+            (Vec3::from_array(door), 0.25)
+        } else {
+            let hold = if self.gameplay_tick.police.tier() == PoliceTier::Shootout {
+                9.0
+            } else if player.driving {
+                2.4
+            } else {
+                1.35
+            };
+            (Vec3::from_array(player.pos) + side * 0.95, hold)
+        };
+        let delta = goal - Vec3::from_array(officer.pos);
+        let delta = Vec3::new(delta.x, 0.0, delta.z);
+        let step = (delta.length() - hold).clamp(0.0, 4.1 * dt_ms as f32 * 0.001);
+        if step > 0.0 {
+            let desired = Vec3::from_array(officer.pos) + delta.normalize_or_zero() * step;
+            let moved = resolve_on_foot_move(
+                &self.collision,
+                officer.pos,
+                desired.to_array(),
+                PLAYER_COLLISION_RADIUS_M,
+            );
+            self.gameplay_tick
+                .hostile_ai
+                .update_shooter_pos_only(officer.id, moved.pos);
+        }
+    }
+
+    fn update_patrol_crews(&mut self, response: &mut PolicePatrols, dt_ms: u32) {
+        let player = response.player;
+        for (slot, unit) in response.cars.iter_mut().enumerate() {
+            let Some(patrol) = unit else {
+                // A save carries combatants but no reusable car handles.
+                for seat in 0..2 {
+                    let id = FIRST_PATROL_OFFICER + (slot * 2 + seat) as u32;
+                    if let Some(officer) = self
+                        .gameplay_tick
+                        .hostile_ai
+                        .shooters()
+                        .iter()
+                        .find(|s| s.id == id && s.health > 0)
+                        .copied()
+                    {
+                        let side = if seat == 0 { Vec3::NEG_X } else { Vec3::X };
+                        self.move_patrol_officer(officer, player, side, None, dt_ms);
+                    }
+                }
+                continue;
+            };
+            let Some(car) = self
+                .gameplay_tick
+                .city_tick
+                .traffic_cars
+                .iter()
+                .find(|car| patrol.matches(car))
+            else {
+                continue;
+            };
+            let pos = Vec3::from_array(car.pos);
+            let dir = Vec3::from_array(car.dir);
+            let right = Vec3::new(dir.z, 0.0, -dir.x).normalize_or_zero();
+            let gap = distance(car.pos, player.pos);
+            let deploy = !player.fleeing()
+                && car.speed_mps.abs() <= STOPPED_MPS
+                && (gap <= 9.0 || (patrol.arrived && gap <= MAX_FOOT_APPROACH))
+                && (car.pos[1] - player.pos[1]).abs() <= 3.0;
+            let return_to_car = player.fleeing() || gap > MAX_FOOT_APPROACH + 8.0;
+            let seats = self
+                .traffic_car_statics
+                .v_elems_external
+                .get(patrol.pool_index)
+                .map_or([None; 2], |e| [e.driver_model, e.passenger_model]);
+            for (seat, seated_model) in seats.into_iter().enumerate() {
+                if patrol.crew[seat] != Occupant::OnFoot
+                    && !(deploy && matches!(patrol.crew[seat], Occupant::Seated(_)))
+                {
+                    continue;
+                }
+                let id = FIRST_PATROL_OFFICER + (slot * 2 + seat) as u32;
+                let side = if seat == 0 { -1.0 } else { 1.0 };
+                let mut door = (pos + right * (1.45 * side)).to_array();
+                if deploy || return_to_car {
+                    door[1] = self.query_ground_height(door);
+                }
+                let officer = self
+                    .gameplay_tick
+                    .hostile_ai
+                    .shooters()
+                    .iter()
+                    .find(|s| s.id == id && s.health > 0)
+                    .copied();
+                if let Some(officer) = officer {
+                    // Never overwrite the combat owner's health.
+                    patrol.crew[seat] = Occupant::OnFoot;
+                    if return_to_car && distance(door, officer.pos) < 0.65 {
+                        patrol.crew[seat] = Occupant::Seated(officer.health);
+                        patrol.restore_seat(&mut self.arena, seat);
+                        self.release_police_officers(|who| who == id);
+                        continue;
+                    }
+                    let goal = if return_to_car { Some(door) } else { None };
+                    self.move_patrol_officer(officer, player, right * side, goal, dt_ms);
+                } else if patrol.crew[seat] == Occupant::OnFoot {
+                    patrol.crew[seat] = Occupant::Defeated;
+                } else if let Occupant::Seated(health) = patrol.crew[seat] {
+                    if deploy
+                        && self
+                            .gameplay_tick
+                            .hostile_ai
+                            .register_shooter(HostileCombatant::new(id, door, health))
+                    {
+                        patrol.crew[seat] = Occupant::OnFoot;
+                    }
+                }
+
+                if patrol.crew[seat] == Occupant::OnFoot && patrol.hidden_seats[seat].is_none() {
+                    patrol.hidden_seats[seat] =
+                        seated_model.and_then(|key| HiddenSeat::hide(&mut self.arena, key));
+                }
+            }
+        }
+    }
+
+    /// The caller performs the normal traffic transform, actor and wheel
+    /// update exactly once. No vehicle changes ownership or gets repositioned
+    /// at dispatch. A disconnected route leaves the city driver in control.
+    pub(in crate::mission_load_session) fn drive_patrol_car(
+        &mut self,
+        car: &mut ActiveTrafficCarState,
+        index: usize,
+        others: &[([f32; 3], [f32; 3])],
+        dt: f32,
+    ) -> Option<f32> {
+        let gt = &mut self.gameplay_tick;
+        let response = &mut gt.police_patrols;
+        let patrol = response
+            .cars
+            .iter_mut()
+            .flatten()
+            .find(|p| p.matches(car) && p.frame == self.arena.lookup_reference(car.frame))?;
+        if !patrol.has_driver() {
+            car.speed_mps = 0.0;
+            return Some(0.0);
+        }
+        let net = self.roads.network()?;
+        let route = response.route.as_ref()?;
+        let target = response.player;
+        let remaining = route.remaining(net, car)?;
+        if !remaining.is_finite() || car.seg_length <= 0.05 {
+            return None;
+        }
+        let speed = finite_or_zero(car.speed_mps).max(0.0);
+        let player_gap = distance(car.pos, target.pos);
+        let stand_off = if target.driving { 5.2 } else { 4.0 };
+        let pull_over = !target.fleeing() && player_gap <= stand_off + 0.2;
+        let reverse = remaining < -0.5 && !pull_over;
+        if reverse && speed <= STOPPED_MPS {
+            std::mem::swap(&mut car.from_id, &mut car.to_id);
+            car.seg_progress = car.seg_length - car.seg_progress;
+            // Keep the current world position when changing heading, then
+            // merge into the other lane as the car starts moving again.
+            car.lane_offset_m = -car.lane_offset_m;
+        }
+
+        let start = road_point_position(net, car.from_id)?;
+        let end = road_point_position(net, car.to_id)?;
+        let (_, along) = compute_segment_pose(start, end, 0.0, car.seg_length, 0.0);
+        let yaw = yaw_from_direction(car.dir);
+        let turn = wrap_angle(yaw_from_direction(along) - yaw);
+        let steering = yaw + turn.clamp(-2.8 * dt, 2.8 * dt);
+        let mut travel_cap = if reverse {
+            -remaining
+        } else {
+            remaining.max(0.0)
+        };
+        let stopping = pull_over || (reverse && speed > STOPPED_MPS) || turn.abs() > 1.1;
+        let mut cruise = if stopping {
+            0.0
+        } else {
+            25.0_f32.min(13.0 + target.velocity.length())
+        };
+        let fwd = Vec3::new(along[0], 0.0, along[2]).normalize_or_zero();
+        let right = Vec3::new(fwd.z, 0.0, -fwd.x);
+        let origin = Vec3::from_array(car.pos);
+        let to_player = Vec3::from_array(target.pos) - origin;
+        let ahead = to_player.dot(fwd);
+        if to_player.y.abs() < 2.5 && ahead >= 0.0 && to_player.dot(right).abs() < 2.4 {
+            let lead = target.velocity.dot(fwd).max(0.0);
+            let gap = (ahead - stand_off).max(0.0);
+            cruise = cruise.min(lead + gap * 1.1);
+            travel_cap = travel_cap.min(gap + lead * dt);
+        }
+
+        // Match a slower vehicle's spacing. The traffic snapshot is also
+        // used by every ambient driver this frame, including oncoming cars.
+        for (i, (pos, _)) in others.iter().enumerate() {
+            if index == i {
+                continue;
+            }
+            let delta = Vec3::from_array(*pos) - origin;
+            let ahead = delta.dot(fwd);
+            if delta.y.abs() < 2.5 && ahead > 0.25 && delta.dot(right).abs() < 2.05 {
+                let gap = (ahead - 4.4).max(0.0);
+                travel_cap = travel_cap.min(gap);
+                cruise = cruise.min(gap * 1.9);
+            }
+        }
+        // On a one-way street the pull-over point may be reachable only
+        // from our current end. No successor exists beyond the goal.
+        let next = route.steps.get(&car.to_id).map_or(car.from_id, |s| s.next);
+        let next_pos = road_point_position(net, next)?;
+        let next_length = distance(end, next_pos);
+        let (_, next_dir) = compute_segment_pose(end, next_pos, 0.0, next_length, 0.0);
+        let alignment = along[0] * next_dir[0] + along[2] * next_dir[2];
+        let corner = alignment < 0.96 && route.goal.progress_on(car.from_id, car.to_id).is_none();
+        if corner {
+            let corner_speed = 4.0 + 5.0 * alignment.max(0.0);
+            let approach = (car.seg_length - car.seg_progress - 6.0).max(0.0);
+            cruise = cruise.min((corner_speed * corner_speed + 20.0 * approach).sqrt());
+        }
+        let available = (travel_cap - 0.05).max(0.0);
+        cruise = cruise.min((2.0 * 10.0 * available).sqrt());
+        car.speed_mps = (speed + (cruise - speed).clamp(-14.0 * dt, 6.0 * dt)).max(0.0);
+        let step = (car.speed_mps * dt)
+            .min(travel_cap)
+            .min((car.seg_length - car.seg_progress).max(0.0));
+        car.dir = sanitize_direction([steering.sin(), along[1], steering.cos()]);
+        patrol.arrived = pull_over || remaining.abs() < 0.6 || (available < 0.1 && !reverse);
+        car.seg_progress += step;
+        let left = car.seg_length - car.seg_progress;
+        let lane = if corner {
+            patrol.lane * (left / 6.0).clamp(0.0, 1.0)
+        } else {
+            patrol.lane
+        };
+        car.lane_offset_m += (lane - car.lane_offset_m).clamp(-3.2 * dt, 3.2 * dt);
+        let (mut pos, _) = compute_segment_pose(
+            start,
+            end,
+            car.seg_progress,
+            car.seg_length,
+            car.lane_offset_m,
+        );
+        pos[1] = query_ground_height_bounded(&self.collision, pos, 2.5);
+        car.pos = pos;
+
+        if left <= 0.001
+            && (!corner || car.lane_offset_m.abs() < 0.01)
+            && !reverse
+            && remaining > step + 0.001
+            && next_length > 0.05
+        {
+            car.from_id = car.to_id;
+            car.to_id = next;
+            car.seg_progress = 0.0;
+            car.seg_length = next_length;
+        }
+        Some(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        four_ds_with_material, mesh_frame_bytes, open_gameplay_test_session, spawn_dummy_actor,
+        TestFixture,
+    };
+    use super::*;
+    use crate::mission_load_session::MissionOwnedCounts;
+    use crate::road_network::{
+        encode_road_network, RoadLink, RoadNode, ROAD_LANE_FLAG_OFFSET, ROAD_LINK_ENDPOINT_OFFSET,
+        ROAD_LINK_SIZE, ROAD_NODE_SIZE,
+    };
+    use crate::session_world_fx::{
+        build_session_dynamic_lights, build_session_world_fx, GameplayTickSummary,
+    };
+    use crate::traffic_car_actor::{driver::AiDriver, TrafficCarElement};
+    use lhr_render::WorldFxKind;
+
+    fn point(bytes: &mut [u8], x: f32, z: f32) {
+        for (out, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([x, 0.0, z]) {
+            out.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn crossing(x: f32, z: f32, edges: &[u16]) -> RoadNode {
+        let mut node = RoadNode {
+            bytes: [0xff; ROAD_NODE_SIZE],
+        };
+        point(&mut node.bytes, x, z);
+        for (lane, &edge) in edges.iter().enumerate() {
+            let at = ROAD_LANE_FLAG_OFFSET + lane * 2;
+            node.bytes[at..at + 2].copy_from_slice(&edge.to_le_bytes());
+            node.set_lane_terminal(lane, edge);
+        }
+        node
+    }
+
+    fn link(x: f32, z: f32, endpoints: [u16; 2]) -> RoadLink {
+        let mut link = RoadLink {
+            bytes: [0xff; ROAD_LINK_SIZE],
+        };
+        point(&mut link.bytes, x, z);
+        for (out, endpoint) in link.bytes[ROAD_LINK_ENDPOINT_OFFSET..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(endpoints)
+        {
+            out.copy_from_slice(&endpoint.to_le_bytes());
+        }
+        link
+    }
+
+    fn streets() -> RoadNetwork {
+        // South and east branches have intermediate points. The north
+        // branch continues straight, with a disconnected side street at x=60.
+        RoadNetwork {
+            nodes: vec![
+                crossing(0.0, -60.0, &[ROAD_ZONE_BIT]),
+                crossing(0.0, 0.0, &[ROAD_ZONE_BIT, ROAD_ZONE_BIT | 1, 3]),
+                crossing(120.0, 0.0, &[ROAD_ZONE_BIT | 1]),
+                crossing(0.0, 100.0, &[1]),
+                crossing(60.0, 30.0, &[5]),
+                crossing(60.0, 90.0, &[4]),
+            ],
+            links: vec![link(0.0, -20.0, [0, 1]), link(20.0, 0.0, [1, 2])],
+        }
+    }
+
+    fn car_state(net: &RoadNetwork, from: u16, to: u16, progress: f32) -> ActiveTrafficCarState {
+        let a = road_point_position(net, from).unwrap();
+        let b = road_point_position(net, to).unwrap();
+        let length = distance(a, b);
+        let (pos, dir) = compute_segment_pose(a, b, progress, length, 1.75);
+        ActiveTrafficCarState {
+            frame: FrameKey(0),
+            pool_index: 0,
+            car_actor: None,
+            from_id: from,
+            to_id: to,
+            pos,
+            dir,
+            seg_progress: progress,
+            seg_length: length,
+            speed_mps: 0.0,
+            target_speed_mps: 9.0,
+            lane_offset_m: 1.75,
+            wheel_spin_rad: 0.0,
+            wheel_frames: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pursuit_projects_between_crossings_and_follows_only_connected_roads() {
+        let mut net = streets();
+        let target = Vec3::new(47.0, 0.0, 8.0);
+        let route = Route::plan(&net, target, 10).unwrap();
+        assert_eq!(route.goal.pos, Vec3::new(47.0, 0.0, 0.0));
+        assert_eq!(route.steps[&0].next, ROAD_ZONE_BIT);
+        assert_eq!(route.steps[&ROAD_ZONE_BIT].next, 1);
+        assert_eq!(route.steps[&1].next, ROAD_ZONE_BIT | 1);
+        assert!(!route.steps.contains_key(&4));
+        assert_eq!(
+            route.remaining(&net, &car_state(&net, 0, ROAD_ZONE_BIT, 31.0)),
+            Some(76.0)
+        );
+        assert_eq!(
+            route.remaining(&net, &car_state(&net, ROAD_ZONE_BIT | 1, 2, 55.0)),
+            Some(-28.0)
+        );
+        assert!(route.remaining(&net, &car_state(&net, 4, 5, 0.0)).is_none());
+        let north = Route::plan(&net, Vec3::new(2.0, 0.0, 38.0), 261).unwrap();
+        assert_eq!(north.steps[&1].next, 3);
+        assert_eq!(north.refresh_at_ms, 511);
+
+        // A lane points north from 1 to 3, with no return path.
+        net.nodes[3] = crossing(0.0, 100.0, &[99]);
+        let one_way = Route::plan(&net, target, 0).unwrap();
+        assert!(!one_way.steps.contains_key(&3));
+        assert!(one_way
+            .remaining(&net, &car_state(&net, 1, 3, 10.0))
+            .is_none());
+        assert!(Route::plan(&net, Vec3::NAN, 0).is_none());
+        assert!(Route::plan(&RoadNetwork::default(), target, 0).is_none());
+    }
+
+    #[test]
+    fn pursuit_identifies_police_car_models_without_civilian_substrings() {
+        for name in [
+            b"POLI".as_slice(),
+            b"Models\\polcad00.4ds",
+            b"polimfor10.i3d",
+            b"polimtud\0",
+            b"poli_cruiser01",
+        ] {
+            assert!(police_model(name));
+        }
+        for name in [
+            b"POLICEMAN01.4ds".as_slice(),
+            b"trf_car_driver1",
+            b"taxi_police",
+            b"traffic_element",
+            b"napoli00.4ds",
+        ] {
+            assert!(!police_model(name));
+        }
+    }
+
+    fn fixture(tag: &str) -> TestFixture {
+        let fixture = TestFixture::new(tag);
+        fixture.write("missions/mise01/road.bin", &encode_road_network(&streets()));
+        let part = |name: &[u8], pos| {
+            mesh_frame_bytes(
+                0,
+                pos,
+                name,
+                &[[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]],
+                &[[0, 1, 2]],
+                None,
+            )
+        };
+        let officer = four_ds_with_material(&[part(b"base", [0.0; 3])]);
+        fixture.write("Models/Policeman01.4ds", &officer);
+        fixture.write(
+            "Models/poli00.4ds",
+            &four_ds_with_material(&[
+                part(b"body", [0.0; 3]),
+                part(b"BUMPER", [0.0, 0.3, 1.8]),
+                part(b"WINDOW_F", [0.0, 1.1, 0.7]),
+                part(b"WHL0", [-0.8, 0.35, 1.2]),
+                part(b"LIGHTLI09", [-0.54, 1.19, 0.63]),
+                part(b"LIGHTLI10", [0.53, 1.19, 0.63]),
+            ]),
+        );
+        fixture
+    }
+
+    fn pooled_car(
+        session: &mut MissionLoadSession,
+        scene: SceneKey,
+        car: ActiveTrafficCarState,
+        police: bool,
+    ) -> FrameKey {
+        let sector = session.arena.scene_primary_sector(scene).unwrap().frame();
+        let actor = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .create_mission_actor_for_test(4);
+        let frame = session.arena.create_dummy_frame().unwrap();
+        session
+            .arena
+            .set_frame_name(frame, Some(b"traffic_element"))
+            .unwrap();
+        session.arena.link_frame(frame, Some(sector), 0).unwrap();
+        session.arena.set_frame_position(frame, car.pos).unwrap();
+        session
+            .arena
+            .set_frame_direction(frame, car.dir, 0.0)
+            .unwrap();
+        session.arena.set_frame_on(frame, 1).unwrap();
+        session.arena.update_frame(frame).unwrap();
+        let base = session
+            .loader
+            .as_mut()
+            .unwrap()
+            .content
+            .actors
+            .world
+            .base_state_mut_for_test(actor);
+        base.frame = Some(session.arena.lookup_reference(frame));
+        base.set_own_frame(true);
+        base.set_pos(car.pos);
+        base.set_dir(car.dir);
+        add_to_pool(session, actor, frame, car, police)
+    }
+
+    fn add_to_pool(
+        session: &mut MissionLoadSession,
+        actor: ActorReferenceId,
+        frame: FrameKey,
+        mut car: ActiveTrafficCarState,
+        police: bool,
+    ) -> FrameKey {
+        let mut driver = AiDriver::new();
+        driver.set_car(Some(actor), [1.8, 1.5, 4.2], [0.0; 3]);
+        let mut seat = || {
+            let model = session.arena.create_model().unwrap();
+            session
+                .arena
+                .link_frame(model.root(), Some(frame), 0)
+                .unwrap();
+            session.arena.set_frame_on(model.root(), 1).unwrap();
+            model.root()
+        };
+        let pool = &mut session.traffic_car_statics.v_elems_external;
+        car.pool_index = pool.len();
+        pool.push(TrafficCarElement {
+            active: true,
+            frame: Some(frame),
+            car: Some(actor),
+            driver: Some(driver),
+            driver_model: police.then(&mut seat),
+            passenger_model: police.then(&mut seat),
+            police,
+            ..TrafficCarElement::default()
+        });
+        car.frame = frame;
+        car.car_actor = Some(actor);
+        session.gameplay_tick.city_tick.traffic_cars.push(car);
+        frame
+    }
+
+    fn close(mut session: MissionLoadSession) {
+        session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn city_reserves_only_the_last_slot_for_a_late_eligible_patrol() {
+        for (tag, density, early, last) in [
+            ("late-patrol", 1.0, false, 33),
+            ("no-patrol", 0.0, false, 31),
+            ("early-patrol", 1.0, true, 31),
+        ] {
+            let f = fixture(tag);
+            let (mut s, scene, _) = open_gameplay_test_session(&f);
+            let net = streets();
+            s.freeride_selection_adopted = true;
+            s.freeride.police_density = density;
+            s.traffic_car_statics.dame_slofika_vcil = false;
+            s.traffic_car_statics.scipni_vcil = false;
+            for i in 0..34 {
+                let police = i >= 32 || (early && i == 2);
+                let frame = pooled_car(&mut s, scene, car_state(&net, 1, 3, 6.0), police);
+                s.arena.set_frame_on(frame, 0).unwrap();
+                let elem = &mut s.traffic_car_statics.v_elems_external[i];
+                elem.active = false;
+                elem.driver_out = i == 32;
+            }
+            s.gameplay_tick.city_tick.traffic_cars.clear();
+            let mut city = CityTickState::default();
+            city_tick::tick_city_actors(&mut s, &mut city, 16).unwrap();
+            let indices: Vec<_> = city.traffic_cars.iter().map(|car| car.pool_index).collect();
+            assert_eq!(indices, (0..31).chain([last]).collect::<Vec<_>>(), "{tag}");
+            for car in &city.traffic_cars {
+                assert_eq!(
+                    s.traffic_car_statics.v_elems_external[car.pool_index].frame,
+                    Some(car.frame)
+                );
+            }
+            assert!(s.patrol_pool_reservation(&city).is_none());
+            s.gameplay_tick.city_tick = city;
+            close(s);
+        }
+    }
+
+    #[test]
+    fn hitting_a_wreck_does_not_damage_or_report_a_nearer_cruiser() {
+        use crate::combat_gameplay::{VehicleCondition, VEHICLE_ESCAPE_MS};
+        use crate::grenade_explosions::ExplosionEvent;
+
+        let f = fixture("wreck-next-to-patrol");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let net = streets();
+        let car = car_state(&net, 1, 3, 5.0);
+        let pos = car.pos;
+        let wreck = pooled_car(&mut s, scene, car, false);
+        let mut blast = vec![ExplosionEvent {
+            pos,
+            radius: 2.0,
+            power: 100.0,
+            is_fire: false,
+        }];
+        let away = [0.0, 0.0, -30.0];
+        s.tick_vehicle_damage(16, away, &mut blast);
+        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, away, &mut Vec::new());
+        assert_eq!(
+            s.gameplay_tick.vehicle_condition(wreck),
+            VehicleCondition::Wreck
+        );
+
+        // The officer's car is nearer to the impact point than the wreck's
+        // centre, but there is a 10 cm gap between the two adjacent lanes.
+        let mut adjacent = car_state(&net, 1, 3, 2.9);
+        adjacent.pos[0] += 1.8;
+        let other_pos = adjacent.pos;
+        let patrol = pooled_car(&mut s, scene, adjacent, true);
+        let start = [pos[0], pos[1], 0.0];
+        let (actor, own) = spawn_dummy_actor(&mut s, scene, 4, start, [0.0, 0.0, 1.0]);
+        let hit =
+            s.resolve_session_vehicle_move(start, [pos[0], pos[1], 1.2], 0.0, 10.0, actor, own);
+        let contact = hit.vehicle_contact.unwrap();
+        assert_eq!(contact.frame, wreck);
+        assert!(distance(contact.point, other_pos) < distance(contact.point, pos));
+        assert!(!s.rammed_police(Some(hit)));
+        s.damage_vehicle_at_impact(contact, 10.0);
+        assert_eq!(s.gameplay_tick.vehicle_health(patrol), 100.0);
+        assert_eq!(
+            s.gameplay_tick.vehicle_condition(wreck),
+            VehicleCondition::Wreck
+        );
+        close(s);
+    }
+
+    #[test]
+    fn roadblock_models_block_on_contact_burn_and_release_with_their_parts() {
+        use crate::combat_gameplay::{VehicleCondition, VEHICLE_ESCAPE_MS};
+        use crate::grenade_explosions::ExplosionEvent;
+
+        let f = fixture("solid-roadblock");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let sector = s.arena.scene_primary_sector(scene).unwrap().frame();
+        let (actor, own) = spawn_dummy_actor(&mut s, scene, 4, [0.0; 3], [0.0, 0.0, 1.0]);
+        let player = [0.0, 0.0, 8.0];
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Shootout.as_u8(), 1.0);
+        s.spawn_police_roadblock(Some(sector), player);
+        let center = s.gameplay_tick.police_roadblock_pos().unwrap();
+        let frames: Vec<_> = s.gameplay_tick.police_roadblock_frames().collect();
+        assert_eq!(frames.len(), 2);
+        let cars = s.live_vehicle_frames();
+        assert!(frames.iter().all(|key| cars.contains(key)));
+        s.gameplay_tick.car_speed_mps = 14.0;
+        let drive = |session: &mut MissionLoadSession, x, from, to| {
+            session.resolve_session_vehicle_move(
+                [x, 0.0, center[2] + from],
+                [x, 0.0, center[2] + to],
+                0.0,
+                14.0,
+                actor,
+                own,
+            )
+        };
+        // In the old six-metre radius, but clear of both rotated hulls.
+        let clear = drive(&mut s, center[0] + 5.9, -1.0, 0.0);
+        assert!(!clear.hit_traffic && !s.rammed_police(Some(clear)));
+        assert!(!s.rammed_police(None));
+        for &frame in &frames {
+            let pos = s.arena.frame_world_position(frame).unwrap();
+            let hit = drive(&mut s, pos[0], -4.5, -2.5);
+            assert_eq!(hit.vehicle_contact.unwrap().frame, frame);
+            assert!(hit.adjusted_speed_mps < 3.5 && hit.pos[2] < center[2] - 2.5);
+            assert!(s.rammed_police(Some(hit)));
+        }
+        let root = frames[0];
+        let [x, y, z] = s.arena.frame_world_position(root).unwrap();
+        let start = [x, y + 0.1, z - 5.0];
+        let end = [x, y + 0.1, z + 5.0];
+        let shot = s.first_shot_obstruction(&cars, start, end).unwrap();
+        assert_eq!(shot.vehicle, Some(root));
+        assert_eq!(s.gameplay_tick.vehicle_health(root), 100.0);
+        s.damage_vehicle_on_shot(root, start, shot.point, 12.0);
+        assert_eq!(s.gameplay_tick.vehicle_health(root), 88.0);
+        let mut events = vec![ExplosionEvent {
+            pos: [x, y, z],
+            radius: 2.0,
+            power: 100.0,
+            is_fire: false,
+        }];
+        s.tick_vehicle_damage(16, player, &mut events);
+        assert_eq!(
+            s.gameplay_tick.vehicle_condition(root),
+            VehicleCondition::Burning {
+                remaining_ms: VEHICLE_ESCAPE_MS
+            }
+        );
+        assert_eq!(s.gameplay_tick.vehicle_health(frames[1]), 100.0);
+        events.clear();
+        s.tick_vehicle_damage(VEHICLE_ESCAPE_MS, player, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            s.gameplay_tick.vehicle_condition(root),
+            VehicleCondition::Wreck
+        );
+        assert!(s.gameplay_tick.detached_vehicle_part_count() > 0);
+        assert!(s.gameplay_tick.punctured_wheels_for_car(root)[0]);
+        assert!(!s.gameplay_tick.shattered_glass_frames.is_empty());
+        let wreck = drive(&mut s, x, -4.5, -2.5);
+        assert_eq!(wreck.vehicle_contact.unwrap().frame, root);
+        assert!(!s.rammed_police(Some(wreck)));
+        assert_eq!(
+            s.first_shot_obstruction(&cars, start, end).unwrap().vehicle,
+            Some(root)
+        );
+        s.release_police_roadblocks();
+        assert!(frames.iter().all(|&key| s.arena.frame(key).is_err()));
+        assert!(!drive(&mut s, x, -4.5, -2.5).hit_traffic);
+        assert!(s.first_shot_obstruction(&cars, start, end).is_none());
+        assert_eq!(s.gameplay_tick.detached_vehicle_part_count(), 0);
+        assert!(s.gameplay_tick.shattered_glass_frames.is_empty());
+        assert!(!s
+            .gameplay_tick
+            .punctured_wheels_by_car
+            .contains_key(&root.0));
+        assert_eq!(
+            s.gameplay_tick.vehicle_condition(root),
+            VehicleCondition::Running
+        );
+        close(s);
+    }
+
+    #[test]
+    fn pursuit_turns_at_crossing_dismounts_and_restores_without_duplicate_crew() {
+        let f = fixture("pursuit-crossing");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let player_pos = [47.0, 0.0, 8.0];
+        let (player, _) = spawn_dummy_actor(&mut s, scene, 2, player_pos, [0.0, 0.0, 1.0]);
+        s.game_inline.set_player(Some(player));
+        s.tick_gameplay(16, &GameplayInputState::default()).unwrap();
+        let net = streets();
+        let police = car_state(&net, 0, ROAD_ZONE_BIT, 29.0);
+        let mut previous = police.pos;
+        let frame = pooled_car(&mut s, scene, police, true);
+        let civilian = car_state(&net, 4, 5, 5.0);
+        let civilian_origin = civilian.pos;
+        let civilian_frame = pooled_car(&mut s, scene, civilian, false);
+        let elem = &s.traffic_car_statics.v_elems_external[0];
+        let seats = [elem.driver_model.unwrap(), elem.passenger_model.unwrap()];
+        let actor = elem.car.unwrap();
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        let mut traversed = Vec::new();
+        for _ in 0..350 {
+            s.tick_gameplay(50, &GameplayInputState::default()).unwrap();
+            let gt = &s.gameplay_tick;
+            let unit = gt.police_pursuers().next().expect("reachable cruiser");
+            assert_eq!(unit.frame, frame);
+            assert!(
+                distance(unit.pos, previous) < 1.0,
+                "car jumped from {previous:?} to {:?}",
+                unit.pos
+            );
+            previous = unit.pos;
+            if traversed.last() != Some(&unit.to_id) {
+                traversed.push(unit.to_id);
+            }
+            assert!(gt.police_siren_active() && gt.audio_bridge.siren_active());
+            assert_eq!(s.arena.frame_local_position(frame).unwrap(), unit.pos);
+            assert_eq!(
+                s.loader
+                    .as_ref()
+                    .unwrap()
+                    .content
+                    .actors
+                    .world
+                    .state(actor)
+                    .unwrap()
+                    .pos(),
+                unit.pos
+            );
+            assert_eq!(
+                s.traffic_car_statics.v_elems_external[0]
+                    .driver
+                    .as_ref()
+                    .unwrap()
+                    .prev_pos,
+                unit.pos
+            );
+            if gt.patrol_officer_count() > 0 {
+                assert_eq!(unit.speed_mps, 0.0);
+                assert!(distance(unit.pos, player_pos) < 11.0);
+                break;
+            }
+        }
+        assert_eq!(traversed, [ROAD_ZONE_BIT, 1, ROAD_ZONE_BIT | 1, 2]);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        assert!(seats
+            .iter()
+            .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+        assert_eq!(s.gameplay_tick.hostile_visuals.len(), 2);
+        let civilian = s
+            .gameplay_tick
+            .city_tick
+            .traffic_cars
+            .iter()
+            .find(|c| c.frame == civilian_frame)
+            .unwrap();
+        assert!((civilian.pos[0] - civilian_origin[0]).abs() <= 3.51);
+        assert!(civilian.pos[2] >= 30.0 && civilian.pos[2] <= 90.0);
+        let start = s.gameplay_tick.hostile_ai.shooters()[0];
+        assert!(s
+            .gameplay_tick
+            .hostile_ai
+            .update_shooter_pos(start.id, start.pos, 37));
+        for _ in 0..25 {
+            s.tick_gameplay(50, &GameplayInputState::default()).unwrap();
+        }
+        let officer = s
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .find(|p| p.id == start.id)
+            .unwrap();
+        assert!(distance(officer.pos, player_pos) < distance(start.pos, player_pos));
+        assert_eq!(officer.health, 37);
+        assert_eq!(officer.shots_fired, 0);
+        assert_eq!(s.gameplay_tick.combat.player_health, 100);
+
+        let snapshot = s.capture_binary_save_snapshot("freeride", &[]);
+        s.apply_binary_save_snapshot(&snapshot).unwrap();
+        assert_eq!(s.gameplay_tick.police_pursuers().count(), 0);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        assert!(!s.gameplay_tick.police_siren_active());
+        assert!(seats
+            .iter()
+            .all(|&seat| s.arena.graph.frame_is_on(seat).unwrap()));
+        s.tick_gameplay(16, &GameplayInputState::default()).unwrap();
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        assert!(s
+            .gameplay_tick
+            .hostile_ai
+            .shooters()
+            .iter()
+            .any(|o| o.id == start.id && o.health == 37));
+        s.freeride_selection_adopted = true;
+        s.freeride.police_density = 0.0;
+        s.apply_binary_save_snapshot(&snapshot).unwrap();
+        s.tick_gameplay(16, &GameplayInputState::default()).unwrap();
+        assert_eq!(s.gameplay_tick.police.tier(), PoliceTier::Clear);
+        assert_eq!(s.gameplay_tick.police_officer_count(), 0);
+        assert!(s.gameplay_tick.hostile_visuals.is_empty());
+        assert!(!s.gameplay_tick.audio_bridge.siren_active());
+        close(s);
+    }
+
+    #[test]
+    fn pursuit_reroutes_and_reboards_without_reviving_a_defeated_officer() {
+        let f = fixture("pursuit-reboard");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let net = streets();
+        let car = car_state(&net, 1, 3, 5.0);
+        let frame = pooled_car(&mut s, scene, car, true);
+        let elem = &s.traffic_car_statics.v_elems_external[0];
+        let seats = [elem.driver_model.unwrap(), elem.passenger_model.unwrap()];
+        let (player_car, _) = spawn_dummy_actor(&mut s, scene, 4, [0.0, 0.0, 8.0], [0.0, 0.0, 1.0]);
+        let gt = &mut s.gameplay_tick;
+        gt.police.restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.update_police_response([0.0, 0.0, 8.0], 16);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        let first = s.gameplay_tick.hostile_ai.shooters()[0];
+        s.gameplay_tick
+            .hostile_ai
+            .update_shooter_pos(first.id, first.pos, 42);
+        s.gameplay_tick.hostile_ai.remove_shooter(first.id + 1);
+        s.gameplay_tick.in_car = Some(player_car);
+        s.gameplay_tick.car_speed_mps = 12.0;
+        s.gameplay_tick.player_yaw = 0.0;
+        s.update_police_response([0.0, 0.0, 20.0], 16);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 0);
+        let patrols = &s.gameplay_tick.police_patrols;
+        assert_eq!(
+            patrols.cars[0].as_ref().unwrap().crew,
+            [Occupant::Seated(42), Occupant::Defeated]
+        );
+        assert!(s.arena.graph.frame_is_on(seats[0]).unwrap());
+        assert!(!s.arena.graph.frame_is_on(seats[1]).unwrap());
+        let target = patrols.route.as_ref().unwrap().goal.pos;
+        assert!((target.z - 27.8).abs() < 0.01);
+        s.gameplay_tick.car_speed_mps = 0.0;
+        s.update_police_response([0.0, 0.0, 9.0], 16);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 1);
+        assert_eq!(s.gameplay_tick.hostile_ai.shooters()[0].health, 42);
+        s.gameplay_tick.in_car = None;
+        let hit = s.resolve_session_vehicle_move(
+            [1.75, 0.0, 0.0],
+            [1.75, 0.0, 1.2],
+            0.0,
+            10.0,
+            player_car,
+            s.resolve_live_actor_frame(player_car).unwrap(),
+        );
+        let contact = hit.vehicle_contact.unwrap();
+        assert_eq!(contact.frame, frame);
+        assert!(s.rammed_police(Some(hit)));
+        for _ in 0..5 {
+            s.damage_vehicle_at_impact(contact, 10.0);
+        }
+        s.tick_vehicle_damage(16, [0.0, 0.0, 9.0], &mut Vec::new());
+        assert!(s.gameplay_tick.vehicle_disabled(frame));
+        s.update_police_response([0.0, 0.0, 9.0], 16);
+        assert_eq!(s.gameplay_tick.police_pursuers().count(), 0);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 1);
+        assert!(!s.gameplay_tick.police_siren_active());
+        assert!(seats
+            .iter()
+            .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+        s.update_police_response([0.0, 0.0, 60.0], 16);
+        assert_eq!(s.gameplay_tick.hostile_ai.shooters()[0].health, 42);
+        assert!(seats
+            .iter()
+            .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+        s.disable_police_response();
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 0);
+        assert!(seats
+            .iter()
+            .all(|&seat| s.arena.graph.frame_is_on(seat).unwrap()));
+        close(s);
+    }
+
+    #[test]
+    fn passenger_cannot_drive_from_the_right_seat_after_losing_the_driver() {
+        let f = fixture("pursuit-no-driver");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let net = streets();
+        pooled_car(&mut s, scene, car_state(&net, 1, 3, 5.0), true);
+        let (player_car, _) = spawn_dummy_actor(&mut s, scene, 4, [0.0, 0.0, 8.0], [0.0, 0.0, 1.0]);
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.update_police_response([0.0, 0.0, 8.0], 16);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        s.gameplay_tick
+            .hostile_ai
+            .remove_shooter(FIRST_PATROL_OFFICER);
+        s.gameplay_tick.in_car = Some(player_car);
+        s.gameplay_tick.car_speed_mps = 12.0;
+        s.update_police_response([0.0, 0.0, 20.0], 16);
+        let patrol = s.gameplay_tick.police_patrols.cars[0].as_ref().unwrap();
+        assert!(matches!(
+            patrol.crew,
+            [Occupant::Defeated, Occupant::Seated(_)]
+        ));
+        let mut car = s.gameplay_tick.city_tick.traffic_cars[0].clone();
+        car.speed_mps = 2.0;
+        assert_eq!(s.drive_patrol_car(&mut car, 0, &[], 0.05), Some(0.0));
+        assert_eq!(car.speed_mps, 0.0);
+        close(s);
+    }
+
+    #[test]
+    fn taking_a_running_patrol_keeps_both_seats_clear_after_loading_and_standing_down() {
+        let f = fixture("pursuit-taken");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let (player, player_frame) =
+            spawn_dummy_actor(&mut s, scene, 2, [0.0, 0.0, 8.0], [0.0, 0.0, 1.0]);
+        s.game_inline.set_player(Some(player));
+        s.tick_gameplay(16, &GameplayInputState::default()).unwrap();
+        let net = streets();
+        let car = car_state(&net, 1, 3, 5.0);
+        // A saved traffic slot needs an actual model identity in addition to
+        // the pool's generic frame name. A dummy must never be accepted here.
+        let (actor, frame, _) = super::super::tests::spawn_model_actor(
+            &mut s,
+            scene,
+            4,
+            "Models/poli00.4ds",
+            car.pos,
+            car.dir,
+        );
+        s.arena
+            .set_frame_name(frame, Some(b"traffic_element"))
+            .unwrap();
+        add_to_pool(&mut s, actor, frame, car, true);
+        let elem = &s.traffic_car_statics.v_elems_external[0];
+        let seats = [elem.driver_model.unwrap(), elem.passenger_model.unwrap()];
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.update_police_response([0.0, 0.0, 8.0], 16);
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        s.board_car_immediately(actor, frame, Some(player), player_frame)
+            .unwrap();
+        s.update_police_response([0.0, 0.0, 8.0], 16);
+        let save = s.capture_binary_save_snapshot("freeride", &[]);
+        assert!(save
+            .extensions
+            .vehicles
+            .iter()
+            .any(|v| v.tracked && !v.model_name.is_empty()));
+        for _ in 0..2 {
+            s.apply_binary_save_snapshot(&save).unwrap();
+            assert_eq!(s.gameplay_tick.in_car, Some(actor));
+            assert!(!s.gameplay_tick.vehicle_disabled(frame));
+            assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+            assert!(seats
+                .iter()
+                .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+            s.disable_police_response();
+            assert_eq!(s.gameplay_tick.patrol_officer_count(), 0);
+            assert!(seats
+                .iter()
+                .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+        }
+        s.release_gameplay_tick_host().unwrap();
+        assert!(seats
+            .iter()
+            .all(|&seat| s.arena.graph.frame_is_on(seat).unwrap()));
+        // The scene owns this fixture's car, unlike a pool-created model.
+        // Retire only the two seat models allocated by add_to_pool.
+        s.traffic_car_statics.v_elems_external.clear();
+        for seat in seats {
+            s.arena.link_frame(seat, None, 0).unwrap();
+            s.arena.release(seat).unwrap();
+        }
+        let result = s.discard_terminal();
+        assert_eq!(result, Ok(()), "{:?}", s.discard_failure());
+        assert_eq!(s.owned_counts().unwrap(), MissionOwnedCounts::default());
+    }
+
+    #[test]
+    fn restored_disabled_patrol_has_no_second_crew_and_releases_original_visibility() {
+        use super::super::tests::spawn_model_actor;
+        use crate::grenade_explosions::ExplosionEvent;
+
+        let f = fixture("restored-patrol-seats");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let dir = [0.0, 0.0, 1.0];
+        let (player, _) = spawn_dummy_actor(&mut s, scene, 2, [0.0; 3], dir);
+        s.game_inline.set_player(Some(player));
+        let pos = [0.0, 0.0, 12.0];
+        let (actor, frame, _) = spawn_model_actor(&mut s, scene, 4, "Models/poli00.4ds", pos, dir);
+        let seats = [1, 0].map(|on| {
+            let seat = s.arena.create_model().unwrap().root();
+            s.arena.link_frame(seat, Some(frame), 0).unwrap();
+            s.arena.set_frame_on(seat, on).unwrap();
+            seat
+        });
+        s.traffic_car_statics
+            .v_elems_external
+            .push(TrafficCarElement {
+                frame: Some(frame),
+                car: Some(actor),
+                driver_model: Some(seats[0]),
+                passenger_model: Some(seats[1]),
+                police: true,
+                ..Default::default()
+            });
+        s.tick_vehicle_damage(
+            16,
+            [0.0; 3],
+            &mut vec![ExplosionEvent {
+                pos,
+                radius: 2.0,
+                power: 100.0,
+                is_fire: false,
+            }],
+        );
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.gameplay_tick
+            .hostile_ai
+            .register_shooter(HostileCombatant::new(
+                FIRST_PATROL_OFFICER,
+                [1.0, 0.0, 8.0],
+                42,
+            ));
+        let save = s.capture_binary_save_snapshot("freeride", &[]);
+        for _ in 0..2 {
+            s.apply_binary_save_snapshot(&save).unwrap();
+            assert!(s.gameplay_tick.vehicle_disabled(frame));
+            assert_eq!(s.gameplay_tick.patrol_officer_count(), 1);
+            assert!(seats
+                .iter()
+                .all(|&seat| !s.arena.graph.frame_is_on(seat).unwrap()));
+        }
+        s.disable_police_response();
+        assert!(s.arena.graph.frame_is_on(seats[0]).unwrap());
+        assert!(!s.arena.graph.frame_is_on(seats[1]).unwrap());
+        s.traffic_car_statics.v_elems_external.clear();
+        for seat in seats {
+            s.arena.link_frame(seat, None, 0).unwrap();
+            s.arena.release(seat).unwrap();
+        }
+        close(s);
+    }
+
+    #[test]
+    fn pursuit_beacons_follow_live_car_frames_and_cleanup_keeps_non_police() {
+        let f = fixture("pursuit-beacons");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let primary = s.arena.scene_primary_sector(scene).unwrap().frame();
+        let car = car_state(&streets(), 1, 3, 5.0);
+        let frame = pooled_car(&mut s, scene, car, true);
+        let player = [0.0, 0.0, 8.0];
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Arrest.as_u8(), 1.0);
+        s.gameplay_tick.city_tick.headlights_override = Some(false);
+        s.update_police_response(player, 16);
+        let summary = GameplayTickSummary {
+            camera_pos: [0.0, 2.0, 2.0],
+            player_pos: player,
+            camera_target: player,
+            ..Default::default()
+        };
+        let lights = build_session_dynamic_lights(&s, &summary, 0.0);
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].position[2], -5.0);
+        let fx = build_session_world_fx(&s, &summary, 0.0);
+        assert_eq!(
+            fx.quads
+                .iter()
+                .filter(|q| q.kind == WorldFxKind::Glow)
+                .count(),
+            2
+        );
+        s.gameplay_tick.elapsed_ms += 200;
+        let next = build_session_dynamic_lights(&s, &summary, 0.0);
+        assert_ne!(next[0].color, lights[0].color);
+        assert_ne!(next[0].position, lights[0].position);
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Shootout.as_u8(), 1.0);
+        // A save can retain a wounded officer before the 3D block is rebuilt.
+        let wounded = HostileCombatant::new(POLICE_HOSTILE_ID_BASE, [2.0, 0.0, 50.0], 38);
+        s.gameplay_tick.hostile_ai.register_shooter(wounded);
+        s.spawn_police_roadblock(Some(primary), player);
+        assert!(s.gameplay_tick.hostile_ai.shooters().contains(&wounded));
+        assert_eq!(s.gameplay_tick.police_roadblock_frames().count(), 2);
+        assert_eq!(
+            s.gameplay_tick.police_roadblock_pos(),
+            Some([0.0, 0.0, 63.0])
+        );
+        assert_eq!(s.gameplay_tick.patrol_officer_count(), 2);
+        assert_eq!(s.gameplay_tick.police_officer_count(), 4);
+        let lights = build_session_dynamic_lights(&s, &summary, 0.0);
+        assert_eq!(lights.len(), 3);
+        assert!(lights[1..]
+            .iter()
+            .all(|l| (l.position[1] - 1.27).abs() < 0.01));
+        s.gameplay_tick
+            .hostile_ai
+            .register_shooter(HostileCombatant::new(77, [25.0, 0.0, 0.0], 91));
+        s.disable_police_response();
+        s.disable_police_response();
+        assert_eq!(s.gameplay_tick.hostile_ai.shooters().len(), 1);
+        assert_eq!(s.gameplay_tick.hostile_ai.shooters()[0].id, 77);
+        assert!(s.arena.frame(frame).is_ok());
+        assert!(build_session_dynamic_lights(&s, &summary, 0.0).is_empty());
+        assert!(!build_session_world_fx(&s, &summary, 0.0)
+            .quads
+            .iter()
+            .any(|q| q.kind == WorldFxKind::Glow));
+        close(s);
+    }
+
+    #[test]
+    fn pursuit_rejects_player_car_and_missing_roadblock_models() {
+        let f = TestFixture::new("pursuit-no-model");
+        let (mut s, scene, _) = open_gameplay_test_session(&f);
+        let primary = s.arena.scene_primary_sector(scene).unwrap().frame();
+        let car = car_state(&streets(), 1, 3, 5.0);
+        let frame = pooled_car(&mut s, scene, car, true);
+        let actor = s.gameplay_tick.city_tick.traffic_cars[0].car_actor.unwrap();
+        s.gameplay_tick
+            .police
+            .restore_from_save(PoliceTier::Shootout.as_u8(), 1.0);
+        s.gameplay_tick.in_car = Some(actor);
+        s.update_police_response([0.0, 0.0, 5.0], 16);
+        assert_eq!(s.gameplay_tick.police_pursuers().count(), 0);
+        s.gameplay_tick.in_car = None;
+        s.gameplay_tick
+            .city_tick
+            .commandeered_traffic_cars
+            .push((0, actor, frame));
+        s.spawn_police_roadblock(Some(primary), [0.0; 3]);
+        s.update_police_response([0.0, 0.0, 5.0], 16);
+        assert!(s.gameplay_tick.police_roadblock_pos().is_none());
+        assert!(!s.gameplay_tick.police.roadblock_active());
+        assert_eq!(s.gameplay_tick.police_officer_count(), 0);
+        assert!(!s.gameplay_tick.police_siren_active());
+        s.gameplay_tick.city_tick.commandeered_traffic_cars.clear();
+        close(s);
+    }
+}
