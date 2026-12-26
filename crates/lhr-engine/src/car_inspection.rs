@@ -22,6 +22,8 @@ pub struct CarInspectionScene {
     /// Canonical frame identity for each materialized GPU draw.
     pub draw_frames: Vec<FrameKey>,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    /// Per-draw Fresnel environment reflection `(strength, rgb_tint)` parallel to `scene.meshes`.
+    pub reflections: Vec<(f32, [f32; 3])>,
     pub visited_frames: usize,
     pub visible_meshes: usize,
     pub omitted_material_effects: usize,
@@ -189,6 +191,7 @@ fn snapshot_arena_tree_inner(
     let mut pending: Vec<_> = roots.iter().copied().rev().collect();
     let mut seen = BTreeSet::new();
     let mut frames = Vec::new();
+    let mut mirror_frames = Vec::new();
     while let Some(frame) = pending.pop() {
         if !seen.insert(frame.0) || seen.len() > 65536 {
             return Err("Car inspection hierarchy is cyclic or exceeds its frame budget".into());
@@ -380,13 +383,21 @@ fn snapshot_arena_tree_inner(
                 null_colors,
                 billboard_colors,
             ));
+        } else if arena
+            .frame(frame)
+            .map_err(|e| e.to_string())?
+            .mirror
+            .is_some()
+        {
+            mirror_frames.push(frame);
         }
     }
-    if frames.is_empty() {
+    if frames.is_empty() && mirror_frames.is_empty() {
         return Ok(CarInspectionScene {
             scene: Scene { meshes: Vec::new() },
             draw_frames: Vec::new(),
             lighting: Vec::new(),
+            reflections: Vec::new(),
             visited_frames: seen.len(),
             visible_meshes: 0,
             omitted_material_effects: 0,
@@ -399,6 +410,7 @@ fn snapshot_arena_tree_inner(
     let mut meshes = Vec::new();
     let mut draw_frames = Vec::new();
     let mut lighting = Vec::new();
+    let mut reflections = Vec::new();
     let mut atlas_textures = BTreeMap::<(usize, u64), Arc<Texture>>::new();
     let mut textures = BTreeMap::<(u64, u32), Arc<Texture>>::new();
     let mut omitted = 0usize;
@@ -903,7 +915,19 @@ fn snapshot_arena_tree_inner(
                     }
                 }
             };
+            let reflection = match material {
+                Some(m) if m.env_texture.is_some() || (m.flags & (0x80000 | 0x01000000)) != 0 => {
+                    let strength = if m.env_alpha.is_finite() {
+                        m.env_alpha.clamp(0.18, 0.72)
+                    } else {
+                        0.35
+                    };
+                    (strength, [1.0, 1.0, 1.0])
+                }
+                _ => (0.0, [1.0, 1.0, 1.0]),
+            };
             lighting.push(saved_lighting);
+            reflections.push(reflection);
             draw_frames.push(*frame);
             meshes.push(Mesh {
                 material: policy,
@@ -913,17 +937,152 @@ fn snapshot_arena_tree_inner(
             });
         }
     }
+    let mut materialized_mirrors = 0usize;
+    for frame in mirror_frames {
+        if meshes.len() >= CAR_INSPECTION_MAX_DRAWS {
+            break;
+        }
+        let Some(mirror) = arena
+            .frame(frame)
+            .map_err(|e| e.to_string())?
+            .mirror
+            .clone()
+        else {
+            continue;
+        };
+        if mirror.verts.len() < 3 || mirror.faces.is_empty() {
+            continue;
+        }
+        if !mirror
+            .verts
+            .iter()
+            .all(|v| v.iter().copied().all(f32::is_finite))
+            || !mirror.faces.iter().all(|f| {
+                f.iter()
+                    .copied()
+                    .all(|idx| (idx as usize) < mirror.verts.len())
+            })
+        {
+            continue;
+        }
+        let Ok(world) = arena.world_matrix(frame) else {
+            continue;
+        };
+        let mut vertices = Vec::with_capacity(mirror.verts.len());
+        let mut sum = [0.0_f64; 3];
+        let mut valid = true;
+        for &point in &mirror.verts {
+            let Ok([x, y, z]) = world.try_transform_point(point) else {
+                valid = false;
+                break;
+            };
+            let pos = [x, y, -z];
+            if !pos.into_iter().all(f32::is_finite) {
+                valid = false;
+                break;
+            }
+            sum[0] += f64::from(pos[0]);
+            sum[1] += f64::from(pos[1]);
+            sum[2] += f64::from(pos[2]);
+            vertices.push(Vertex {
+                position: pos,
+                uv: [0.0, 0.0],
+            });
+        }
+        if !valid || vertices.len() < 3 {
+            continue;
+        }
+        let inv_n = 1.0 / (vertices.len() as f64);
+        let center = [
+            (sum[0] * inv_n) as f32,
+            (sum[1] * inv_n) as f32,
+            (sum[2] * inv_n) as f32,
+        ];
+        if !center.into_iter().all(f32::is_finite) {
+            continue;
+        }
+        let mut indices = Vec::with_capacity(mirror.faces.len() * 3);
+        for face in &mirror.faces {
+            indices.push(face[0] as u32);
+            indices.push(face[1] as u32);
+            indices.push(face[2] as u32);
+        }
+        let geom_bytes = vertices
+            .len()
+            .checked_mul(std::mem::size_of::<Vertex>())
+            .and_then(|n| indices.len().checked_mul(4).and_then(|i| n.checked_add(i)))
+            .ok_or("Mirror geometry size overflow")?;
+        charge(&mut bytes, geom_bytes)?;
+        let sanitized_rgb = sanitize_mirror_rgb(mirror.color);
+        let base_rgb = [
+            sanitized_rgb[0].min(1.0) * 0.28,
+            sanitized_rgb[1].min(1.0) * 0.30,
+            sanitized_rgb[2].min(1.0) * 0.34,
+            1.0,
+        ];
+        let white_key = (0u64, 0u32);
+        let texture = if let Some(texture) = textures.get(&white_key) {
+            texture.clone()
+        } else {
+            charge(&mut bytes, 4)?;
+            let texture = Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 255, 255, 255],
+                repeat: [true, true],
+            });
+            textures.insert(white_key, texture.clone());
+            texture
+        };
+        let policy = lhr_render::RenderMaterial::Original(lhr_render::OriginalMaterial {
+            color: base_rgb,
+            alpha: lhr_render::AlphaMode::Opaque,
+            queue: lhr_render::MaterialQueue::Opaque,
+            has_texture: false,
+            color_key_reference: 0,
+            two_sided: true,
+            front_face: source_ccw_cull_front_face(SourceIndexOrder::Retained),
+            visual_z_bias: false,
+            sort_center: center,
+        });
+        lighting.push(None);
+        reflections.push((0.88, sanitized_rgb));
+        draw_frames.push(frame);
+        meshes.push(Mesh {
+            material: policy,
+            vertices,
+            indices,
+            texture: Some(texture),
+        });
+        materialized_mirrors += 1;
+    }
     Ok(CarInspectionScene {
         scene: Scene { meshes },
         draw_frames,
         lighting,
+        reflections,
         visited_frames: seen.len(),
-        visible_meshes: frames.len(),
+        visible_meshes: frames.len() + materialized_mirrors,
         omitted_material_effects: omitted,
         unsupported_alpha_masks,
         budgeted_bytes: bytes,
         lod_culled_meshes,
     })
+}
+
+fn sanitize_mirror_rgb(raw: [f32; 3]) -> [f32; 3] {
+    let cleaned = raw.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
+    });
+    if cleaned[0].max(cleaned[1]).max(cleaned[2]) <= 0.001 {
+        [0.92, 0.96, 1.0]
+    } else {
+        cleaned
+    }
 }
 
 fn prepare_null_colors(
@@ -1694,6 +1853,108 @@ mod tests {
             ],
             [0, 255]
         );
+    }
+
+    #[test]
+    fn mirror_frames_and_env_materials_emit_parallel_reflections() {
+        use crate::model_loading::tests::frame;
+        use lhr_render::{AlphaMode, RenderMaterial};
+
+        let path = std::env::temp_dir().join(format!(
+            "lhr-mirror-refl-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir(&path).unwrap();
+
+        let mut mirror_frame = frame(1, None, [2.0, 3.0, 4.0]);
+        mirror_frame.visual = Some(8);
+        mirror_frame.render_flags = 0x10;
+        mirror_frame.logic_flags = 0x00;
+        mirror_frame.mirror = Some(lhr_assets::MirrorRecord {
+            bbox_min: [-1.0, -1.0, 0.0],
+            bbox_max: [1.0, 1.0, 0.0],
+            bsphere_pos: [0.0; 3],
+            bsphere_radius: 1.5,
+            view_box: [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ],
+            color: [0.85, 0.90, 1.0],
+            range: 50.0,
+            vertices: vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            faces: vec![[0, 1, 2]],
+        });
+
+        let mut chrome_visual = frame(1, None, [0.0, 0.0, 0.0]);
+        chrome_visual.visual = Some(0);
+        chrome_visual.render_flags = 0;
+        chrome_visual.logic_flags = 0;
+        chrome_visual.lods.push(lhr_assets::Lod {
+            distance: 0.0,
+            uv_only: None,
+            vertices: [[-1., -1., -0.5], [1., -1., 0.5], [0., 1., 0.25]]
+                .map(|position| lhr_assets::Vertex {
+                    position,
+                    normal: [0., 0., -1.],
+                    uv: [0.; 2],
+                })
+                .to_vec(),
+            groups: vec![lhr_assets::FaceGroup {
+                material: 0,
+                indices: vec![0, 1, 2],
+            }],
+        });
+
+        let source = Arc::new(lhr_assets::Model {
+            materials: vec![lhr_assets::Material {
+                flags: 0x80040,
+                ambient: [0.; 3],
+                diffuse: [1.; 3],
+                texture: String::new(),
+                emission: [0.; 3],
+                opacity: 1.0,
+                alpha_texture: None,
+                reflection: Some(0.55),
+                environment_texture: None,
+                animation: None,
+            }],
+            frames: vec![mirror_frame, chrome_visual],
+        });
+
+        let installation = lhr_assets::Installation::open(&path).unwrap();
+        let mut arena = ModelArena::default();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let model = arena.create_model().unwrap();
+        arena.scene_add_frame(scene, model.root()).unwrap();
+        arena.load_parsed_into_model(model, source).unwrap();
+        arena
+            .load_plain_visual_resources(model, &installation)
+            .unwrap();
+
+        let snapshot = snapshot_arena_tree(&mut arena, model.root()).unwrap();
+        assert_eq!(snapshot.scene.meshes.len(), 2);
+        assert_eq!(snapshot.reflections.len(), snapshot.scene.meshes.len());
+
+        // Chrome/env material draw emits clamped env reflection with white tint.
+        assert!((snapshot.reflections[0].0 - 0.55).abs() < 1e-3);
+        assert_eq!(snapshot.reflections[0].1, [1.0, 1.0, 1.0]);
+
+        // MIRR mirror draw emits Opaque, two_sided=true, Z-reflected mesh, and reflection (0.88, color).
+        assert_eq!(snapshot.reflections[1].0, 0.88);
+        assert_eq!(snapshot.reflections[1].1, [0.85, 0.90, 1.0]);
+        let RenderMaterial::Original(mirror_mat) = snapshot.scene.meshes[1].material else {
+            panic!("expected Original material for mirror mesh");
+        };
+        assert_eq!(mirror_mat.alpha, AlphaMode::Opaque);
+        assert!(mirror_mat.two_sided);
+        // Vertex 0: local [-1, -1, 0] + world [2, 3, 4] -> PC [1, 2, 4] -> RH [1, 2, -4].
+        assert_eq!(
+            snapshot.scene.meshes[1].vertices[0].position,
+            [1.0, 2.0, -4.0]
+        );
+
+        arena.close(model).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
 

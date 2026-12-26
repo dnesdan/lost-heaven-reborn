@@ -63,6 +63,12 @@ impl<B: RuntimeBackend, W: RuntimeLookupWorld> RuntimeBackend for LookupRuntimeB
     fn game_clock(&self) -> Option<crate::game_housekeeping::GameClockSource> {
         self.effects.game_clock()
     }
+    fn supports_cutscene_and_dialog_effects(&self) -> bool {
+        self.effects.supports_cutscene_and_dialog_effects()
+    }
+    fn cutscene_is_playing(&self) -> bool {
+        self.effects.cutscene_is_playing()
+    }
     fn effect(
         &mut self,
         fields: RuntimeView<'_>,

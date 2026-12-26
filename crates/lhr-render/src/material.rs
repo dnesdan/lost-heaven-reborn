@@ -51,6 +51,9 @@ pub struct OriginalMaterial {
     /// Presentation-space world bounds center, used for view-depth ordering.
     pub sort_center: [f32; 3],
 }
+/// Default reflection parameters: white tint, zero reflection strength.
+pub(crate) const DEFAULT_REFLECTION_PARAMETERS: [f32; 4] = [1., 1., 1., 0.];
+
 impl RenderMaterial {
     pub(crate) fn valid(self) -> bool {
         match self {
@@ -78,12 +81,13 @@ impl RenderMaterial {
             Self::Legacy => false,
         }
     }
-    pub(crate) fn parameters(self) -> [f32; 8] {
+    pub(crate) fn parameters(self) -> [f32; 12] {
+        let r = DEFAULT_REFLECTION_PARAMETERS;
         match self {
-            Self::Legacy => [1., 1., 1., 1., -1., 0., 0., 0.],
-            Self::OriginalNull { color, .. } => {
-                [color[0], color[1], color[2], color[3], -1., 0., 0., 0.]
-            }
+            Self::Legacy => [1., 1., 1., 1., -1., 0., 0., 0., r[0], r[1], r[2], r[3]],
+            Self::OriginalNull { color, .. } => [
+                color[0], color[1], color[2], color[3], -1., 0., 0., 0., r[0], r[1], r[2], r[3],
+            ],
             Self::Original(m) => {
                 let cutoff = match m.alpha {
                     AlphaMode::Opaque => -1.,
@@ -91,7 +95,8 @@ impl RenderMaterial {
                     AlphaMode::Blend | AlphaMode::Additive => 1. / 255.,
                 };
                 [
-                    m.color[0], m.color[1], m.color[2], m.color[3], cutoff, 0., 0., 0.,
+                    m.color[0], m.color[1], m.color[2], m.color[3], cutoff, 0., 0., 0., r[0], r[1],
+                    r[2], r[3],
                 ]
             }
         }

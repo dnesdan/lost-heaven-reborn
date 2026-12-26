@@ -474,7 +474,7 @@ impl MenuUi {
     }
 }
 /// Host admission subset for pointer/keyboard focus: admits all playable
-/// Main Menu items (`Tutorial`, `NewGame`, `LoadGame`, `FreeRide`,
+/// Main Menu items (`Tutorial`, `NewGame`, `LoadGame`, `FreeRide`, `Racing`,
 /// `Carcyclopedia`, `Options`, `Credits`, `Profile`, `Quit`); Free Ride Extreme
 /// (`990106`) stays gated until unlocked via [`MenuUi::set_extreme_enabled`],
 /// matching native `GM_MainMenu::OnCreate` gating.
@@ -485,6 +485,7 @@ fn enabled(id: u32) -> bool {
             | main_menu::MAINMENU_ITEM_NEW_GAME
             | main_menu::MAINMENU_ITEM_LOAD_GAME
             | main_menu::MAINMENU_ITEM_FREE_RIDE
+            | main_menu::MAINMENU_ITEM_RACING
             | main_menu::MAINMENU_ITEM_CARCYCLOPEDIA
             | main_menu::MAINMENU_ITEM_OPTIONS
             | main_menu::MAINMENU_ITEM_CREDITS
@@ -2659,6 +2660,7 @@ mod tests {
             main_menu::MAINMENU_ITEM_NEW_GAME,
             main_menu::MAINMENU_ITEM_LOAD_GAME,
             main_menu::MAINMENU_ITEM_FREE_RIDE,
+            main_menu::MAINMENU_ITEM_RACING,
             main_menu::MAINMENU_ITEM_CARCYCLOPEDIA,
             main_menu::MAINMENU_ITEM_OPTIONS,
             main_menu::MAINMENU_ITEM_CREDITS,

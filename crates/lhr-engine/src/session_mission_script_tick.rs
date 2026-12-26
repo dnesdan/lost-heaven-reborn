@@ -62,11 +62,53 @@ pub const PER_ACTOR_SCRIPT_DISPATCH_BUDGET: usize = 4_096;
 /// vectors so long gameplay sessions never grow unboundedly.
 const MAX_SCRIPT_LOG_CAP: usize = 128;
 
+/// Maximum queued cutscene/dialogue script commands retained on
+/// [`MissionScriptTickState::pending_cutscene_commands`].
+const MAX_PENDING_CUTSCENE_COMMANDS: usize = 64;
+
 fn push_capped<T>(vec: &mut Vec<T>, item: T) {
     if vec.len() >= MAX_SCRIPT_LOG_CAP {
         vec.remove(0);
     }
     vec.push(item);
+}
+
+fn push_cutscene_command(
+    queue: &mut std::collections::VecDeque<CutsceneScriptCommand>,
+    cmd: CutsceneScriptCommand,
+) {
+    if queue.len() >= MAX_PENDING_CUTSCENE_COMMANDS {
+        queue.pop_front();
+    }
+    queue.push_back(cmd);
+}
+
+/// Cutscene and dialogue camera commands emitted by live mission scripts for
+/// the gameplay tick host to apply onto the session's cutscene/dialogue owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutsceneScriptCommand {
+    Clear,
+    AddActor {
+        actor: ActorReferenceId,
+        name: String,
+    },
+    Load {
+        name: String,
+    },
+    LoadFull {
+        name: String,
+    },
+    Unload,
+    DialogBegin {
+        left_actor: Option<ActorReferenceId>,
+        right_actor: Option<ActorReferenceId>,
+        raw: [i32; 2],
+    },
+    DialogEnd,
+    DialogCamSwitch {
+        actor: Option<ActorReferenceId>,
+        mode: i32,
+    },
 }
 
 /// One actor's embedded script that reached an unimplemented VM opcode or
@@ -184,6 +226,10 @@ pub struct MissionScriptTickState {
     pub emitted_particles: Vec<(i32, Option<FrameReferenceId>, i32)>,
     /// Recorded forced car seatings `(human, car, seat)` from `HUMAN_FORCE_SETTOCAR` (`106`).
     pub forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
+    /// Queued cutscene and dialogue script commands awaiting consumption by the host.
+    pub pending_cutscene_commands: std::collections::VecDeque<CutsceneScriptCommand>,
+    /// Host-maintained flag polled by `RECWAITFOREND` (`46`) while a cutscene is playing.
+    pub cutscene_playing_flag: bool,
 }
 
 impl MissionScriptTickState {
@@ -313,6 +359,8 @@ struct ScriptEffectCollectors {
     human_can_die: Vec<(Option<ActorReferenceId>, bool)>,
     emitted_particles: Vec<(i32, Option<FrameReferenceId>, i32)>,
     forced_car_seats: Vec<(ActorReferenceId, Option<ActorReferenceId>, i32)>,
+    pending_cutscene_commands: std::collections::VecDeque<CutsceneScriptCommand>,
+    cutscene_playing_flag: bool,
 }
 
 impl ScriptEffectCollectors {
@@ -347,6 +395,8 @@ impl ScriptEffectCollectors {
             human_can_die: std::mem::take(&mut state.human_can_die),
             emitted_particles: std::mem::take(&mut state.emitted_particles),
             forced_car_seats: std::mem::take(&mut state.forced_car_seats),
+            pending_cutscene_commands: std::mem::take(&mut state.pending_cutscene_commands),
+            cutscene_playing_flag: state.cutscene_playing_flag,
         }
     }
 
@@ -376,6 +426,8 @@ impl ScriptEffectCollectors {
         state.human_can_die = self.human_can_die;
         state.emitted_particles = self.emitted_particles;
         state.forced_car_seats = self.forced_car_seats;
+        state.pending_cutscene_commands = self.pending_cutscene_commands;
+        state.cutscene_playing_flag = self.cutscene_playing_flag;
     }
 }
 
@@ -410,6 +462,14 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
 
     fn game_clock(&self) -> Option<crate::game_housekeeping::GameClockSource> {
         Some(self.game.game_clock())
+    }
+
+    fn supports_cutscene_and_dialog_effects(&self) -> bool {
+        true
+    }
+
+    fn cutscene_is_playing(&self) -> bool {
+        self.collectors.cutscene_playing_flag
     }
 
     fn effect(
@@ -1030,6 +1090,75 @@ impl RuntimeBackend for LiveScriptProgramEffects<'_> {
                         );
                     }
                 }
+            }
+            RecClear => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Clear,
+                );
+            }
+            RecAddActor {
+                actor,
+                name,
+                name_len,
+            } => {
+                let n = (name_len as usize).min(name.len());
+                let name = String::from_utf8_lossy(&name[..n]).into_owned();
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::AddActor { actor, name },
+                );
+            }
+            RecLoad { name, name_len } => {
+                let n = (name_len as usize).min(name.len());
+                let name = String::from_utf8_lossy(&name[..n]).into_owned();
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Load { name },
+                );
+                self.collectors.cutscene_playing_flag = true;
+            }
+            RecLoadFull { name, name_len } => {
+                let n = (name_len as usize).min(name.len());
+                let name = String::from_utf8_lossy(&name[..n]).into_owned();
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::LoadFull { name },
+                );
+                self.collectors.cutscene_playing_flag = true;
+            }
+            RecUnload => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::Unload,
+                );
+                self.collectors.cutscene_playing_flag = false;
+            }
+            DialogBegin {
+                left_actor,
+                right_actor,
+                raw,
+            } => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogBegin {
+                        left_actor,
+                        right_actor,
+                        raw,
+                    },
+                );
+            }
+            DialogEnd => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogEnd,
+                );
+            }
+            DialogCamSwitch { actor, mode } => {
+                push_cutscene_command(
+                    &mut self.collectors.pending_cutscene_commands,
+                    CutsceneScriptCommand::DialogCamSwitch { actor, mode },
+                );
             }
             // Exhaustive storage-only list matching `SessionProgramEffects`.
             AllocateWorkingSource(_)
@@ -3340,6 +3469,264 @@ mod tests {
         );
 
         // 7. Zero-leak teardown across all 44 MissionOwnedCounts fields.
+        release_mission_script_tick_state(&mut session, &mut script_state);
+        assert_eq!(script_state, MissionScriptTickState::default());
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m41_cutscene_and_dialog_script_commands_wait_and_teardown_clean() {
+        assert!(
+            std::mem::size_of::<RuntimeEffect>() <= 80,
+            "RuntimeEffect exceeded 80 bytes: {}",
+            std::mem::size_of::<RuntimeEffect>()
+        );
+
+        let fixture = ScriptTestFixture::new("m41-cutscene-dialog");
+        let mut body = Vec::new();
+
+        body.extend(entity_actor_chunks(
+            b"tommy",
+            b"tommy_prog",
+            b"commandblock 1\ncommandblock 0",
+        ));
+        body.extend(entity_actor_chunks(
+            b"paulie",
+            b"paulie_prog",
+            b"commandblock 1\ncommandblock 0",
+        ));
+
+        let cut_script = concat!(
+            "commandblock 1\n",
+            "dim_act 2\n",
+            "findactor 0, \"tommy\"\n",
+            "findactor 1, \"paulie\"\n",
+            "recclear\n",
+            "recaddactor 0, \"hum0\"\n",
+            "recloadfull \"intro.rep\"\n",
+            "recwaitforend\n",
+            "commandblock 1\n",
+            "recunload\n",
+            "recload \"partial.rep\"\n",
+            "recwaitforend\n",
+            "commandblock 1\n",
+            "recunload\n",
+            "dialog_begin 0, 1\n",
+            "dialog_camswitch 1, 2\n",
+            "dialog_end\n",
+            "end",
+        );
+        body.extend(detector_actor_chunk(
+            b"det_cutscene",
+            b"det_cutscene_prog",
+            cut_script.as_bytes(),
+        ));
+
+        fixture.write_mission(
+            "mise01",
+            &four_ds(&[
+                dummy_frame(b"det_cutscene"),
+                dummy_frame_at(b"tommy_pos", [0.0, 0.0, 0.0]),
+                dummy_frame_at(b"paulie_pos", [2.0, 0.0, 0.0]),
+            ]),
+            &scene2(&body),
+        );
+
+        let (mut session, _scene) = open_test_mission(&fixture, "mise01");
+        let (tommy, paulie, det_actor) = {
+            let world = &session.loader().unwrap().content.actors.world;
+            let mut entities = world
+                .owned_actor_references()
+                .filter(|&a| world.entity(a).is_ok());
+            let t = entities.next().unwrap();
+            let p = entities.next().unwrap();
+            let d = world
+                .owned_actor_references()
+                .find(|&a| world.detector(a).is_ok())
+                .unwrap();
+            (t, p, d)
+        };
+
+        let mut script_state = MissionScriptTickState::new();
+        assert!(
+            !script_state.cutscene_playing_flag,
+            "cutscene_playing_flag must start false to prove same-tick RECLOADFULL -> RECWAITFOREND park"
+        );
+
+        // Tick 1: executes RECCLEAR -> RECADDACTOR -> RECLOADFULL (which sets
+        // cutscene_playing_flag = true on the same tick), then blocks on RECWAITFOREND.
+        let r1 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r1.total_isolated_actors, 0);
+        assert!(
+            script_state.frontiers.is_empty(),
+            "unexpected frontiers: {:?}",
+            script_state.frontiers
+        );
+        assert!(script_state.cutscene_playing_flag);
+
+        let queued_1: Vec<CutsceneScriptCommand> =
+            script_state.pending_cutscene_commands.drain(..).collect();
+        assert_eq!(
+            queued_1,
+            vec![
+                CutsceneScriptCommand::Clear,
+                CutsceneScriptCommand::AddActor {
+                    actor: tommy,
+                    name: "hum0".to_string(),
+                },
+                CutsceneScriptCommand::LoadFull {
+                    name: "intro.rep".to_string(),
+                },
+            ]
+        );
+        let pc_while_waiting = {
+            let world = &session.loader().unwrap().content.actors.world;
+            world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .program_counter()
+        };
+
+        // Tick 2: still blocked while cutscene_playing_flag == true.
+        let r2 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r2.total_isolated_actors, 0);
+        assert!(script_state.pending_cutscene_commands.is_empty());
+        let pc_still_waiting = {
+            let world = &session.loader().unwrap().content.actors.world;
+            world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .program_counter()
+        };
+        assert_eq!(
+            pc_still_waiting, pc_while_waiting,
+            "RECWAITFOREND must stay parked while cutscene_playing_flag == true"
+        );
+
+        // Clear cutscene_playing_flag: Tick 3 unblocks RECWAITFOREND (ending its
+        // wait tick with continuation == 0), then Tick 4 enters `commandblock 1`,
+        // runs RECUNLOAD -> RECLOAD (which sets cutscene_playing_flag = true on
+        // the same tick) and parks immediately on the second RECWAITFOREND.
+        script_state.cutscene_playing_flag = false;
+        let r3 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r3.total_isolated_actors, 0);
+        assert!(script_state.frontiers.is_empty());
+        assert!(!script_state.cutscene_playing_flag);
+        assert!(script_state.pending_cutscene_commands.is_empty());
+
+        let r3b = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r3b.total_isolated_actors, 0);
+        assert!(script_state.frontiers.is_empty());
+        assert!(
+            script_state.cutscene_playing_flag,
+            "RECLOAD must set cutscene_playing_flag = true immediately on the same tick"
+        );
+        let queued_2: Vec<CutsceneScriptCommand> =
+            script_state.pending_cutscene_commands.drain(..).collect();
+        assert_eq!(
+            queued_2,
+            vec![
+                CutsceneScriptCommand::Unload,
+                CutsceneScriptCommand::Load {
+                    name: "partial.rep".to_string(),
+                },
+            ]
+        );
+        let pc_waiting_partial = {
+            let world = &session.loader().unwrap().content.actors.world;
+            world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .program_counter()
+        };
+
+        // Tick 4: still blocked on RECLOAD's RECWAITFOREND while cutscene_playing_flag == true.
+        let r4 = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+        assert_eq!(r4.total_isolated_actors, 0);
+        assert!(script_state.pending_cutscene_commands.is_empty());
+        let pc_still_waiting_partial = {
+            let world = &session.loader().unwrap().content.actors.world;
+            world
+                .detector(det_actor)
+                .unwrap()
+                .program()
+                .unwrap()
+                .runtime()
+                .unwrap()
+                .fields
+                .program_counter()
+        };
+        assert_eq!(
+            pc_still_waiting_partial, pc_waiting_partial,
+            "RECWAITFOREND after RECLOAD must stay parked while cutscene_playing_flag == true"
+        );
+
+        // Clear cutscene_playing_flag: subsequent ticks advance past RECWAITFOREND through
+        // RECUNLOAD (clears flag), DIALOG_BEGIN, DIALOG_CAMSWITCH, DIALOG_END, and END.
+        script_state.cutscene_playing_flag = false;
+        for _ in 0..8 {
+            let r = tick_mission_scripts_in_gameplay(&mut session, &mut script_state, 16).unwrap();
+            assert_eq!(r.total_isolated_actors, 0);
+            assert!(script_state.frontiers.is_empty());
+        }
+        assert!(!script_state.cutscene_playing_flag);
+
+        let queued_3: Vec<CutsceneScriptCommand> =
+            script_state.pending_cutscene_commands.drain(..).collect();
+        assert_eq!(
+            queued_3,
+            vec![
+                CutsceneScriptCommand::Unload,
+                CutsceneScriptCommand::DialogBegin {
+                    left_actor: Some(tommy),
+                    right_actor: Some(paulie),
+                    raw: [0, 1],
+                },
+                CutsceneScriptCommand::DialogCamSwitch {
+                    actor: Some(paulie),
+                    mode: 2,
+                },
+                CutsceneScriptCommand::DialogEnd,
+            ]
+        );
+
+        // Verify pending_cutscene_commands cap (64 entries).
+        for i in 0..80 {
+            push_cutscene_command(
+                &mut script_state.pending_cutscene_commands,
+                CutsceneScriptCommand::Load {
+                    name: format!("c{i}.rep"),
+                },
+            );
+        }
+        assert_eq!(script_state.pending_cutscene_commands.len(), 64);
+        assert_eq!(
+            script_state.pending_cutscene_commands.front(),
+            Some(&CutsceneScriptCommand::Load {
+                name: "c16.rep".to_string()
+            })
+        );
+
+        // Zero-leak teardown across all 61 MissionOwnedCounts fields.
         release_mission_script_tick_state(&mut session, &mut script_state);
         assert_eq!(script_state, MissionScriptTickState::default());
         session.discard_terminal().unwrap();

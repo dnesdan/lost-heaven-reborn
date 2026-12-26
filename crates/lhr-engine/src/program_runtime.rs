@@ -1380,6 +1380,39 @@ pub enum RuntimeEffect {
         car: Option<ActorReferenceId>,
         seat: i32,
     },
+    /// Clear queued cutscene recording actor bindings (`RECCLEAR` 42).
+    RecClear,
+    /// Queue an actor binding for the next `RECLOAD` (`RECADDACTOR` 43).
+    RecAddActor {
+        actor: ActorReferenceId,
+        name: [u8; 48],
+        name_len: u8,
+    },
+    /// Load a partial actor recording file (`RECLOAD` 44).
+    RecLoad {
+        name: [u8; 48],
+        name_len: u8,
+    },
+    /// Load and start a full cutscene recording (`RECLOADFULL` 45).
+    RecLoadFull {
+        name: [u8; 48],
+        name_len: u8,
+    },
+    /// Stop and unload the active cutscene recording (`RECUNLOAD` 47).
+    RecUnload,
+    /// Begin a dialogue camera session (`DIALOG_BEGIN` 78).
+    DialogBegin {
+        left_actor: Option<ActorReferenceId>,
+        right_actor: Option<ActorReferenceId>,
+        raw: [i32; 2],
+    },
+    /// End the active dialogue camera session (`DIALOG_END` 79).
+    DialogEnd,
+    /// Switch dialogue camera focus/mode (`DIALOG_CAMSWITCH` 80).
+    DialogCamSwitch {
+        actor: Option<ActorReferenceId>,
+        mode: i32,
+    },
 }
 /// Required external allocation boundary, borrowing actual fields at the call.
 /// The runtime itself owns actual Rust allocations and performs release only
@@ -1433,6 +1466,15 @@ pub trait RuntimeBackend {
     /// reached time operations refuse rather than invent program-local time.
     fn game_clock(&self) -> Option<GameClockSource> {
         None
+    }
+    /// Whether this backend owns cutscene (`RECCLEAR`..`RECUNLOAD`) and
+    /// dialogue camera (`DIALOG_BEGIN`..`DIALOG_CAMSWITCH`) effect staging.
+    fn supports_cutscene_and_dialog_effects(&self) -> bool {
+        false
+    }
+    /// Whether a cutscene recording is currently playing (polled by `RECWAITFOREND`).
+    fn cutscene_is_playing(&self) -> bool {
+        false
     }
     fn set_traffic_sector_sound(&mut self, _name: &[u8]) -> Result<(), RuntimeError> {
         Err(RuntimeError::Domain(
@@ -5529,10 +5571,50 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     }
                 }
             }
-            78..=80 => {
-                // Dialogue camera commands have decoded arguments but no live
-                // dialogue camera owner yet.
-                return Err(RuntimeError::UnsupportedCommand(opcode));
+            78 => {
+                // DIALOG_BEGIN (78): begin dialogue camera between two actor registers.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                let [p0, p1] = self.pair_ints(state)?;
+                let left_actor = if p0 >= 0 && (*self.actor_count as i32) > p0 {
+                    self.actor_register(p0)
+                } else {
+                    None
+                };
+                let right_actor = if p1 >= 0 && (*self.actor_count as i32) > p1 {
+                    self.actor_register(p1)
+                } else {
+                    None
+                };
+                self.effect(
+                    state,
+                    RuntimeEffect::DialogBegin {
+                        left_actor,
+                        right_actor,
+                        raw: [p0, p1],
+                    },
+                )?;
+            }
+            79 => {
+                // DIALOG_END (79): end active dialogue camera.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                self.effect(state, RuntimeEffect::DialogEnd)?;
+            }
+            80 => {
+                // DIALOG_CAMSWITCH (80): switch dialogue camera focus/mode.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                let [actor_reg, mode] = self.pair_ints(state)?;
+                let actor = if actor_reg >= 0 && (*self.actor_count as i32) > actor_reg {
+                    self.actor_register(actor_reg)
+                } else {
+                    None
+                };
+                self.effect(state, RuntimeEffect::DialogCamSwitch { actor, mode })?;
             }
             132 => {
                 // HUMAN_TALK (mafia-re C_program.cpp:5230-5252):
@@ -6696,12 +6778,87 @@ impl<B: RuntimeBackend> Process<'_, B> {
                     },
                 )?;
             }
-            45 => {
-                // Remaining MISE01 command: recloadfull (45).
-                // Its parameters decode, but cutscene replay ownership is not
-                // reconstructed, so execution stops here instead of advancing
-                // as a no-op success.
-                return Err(RuntimeError::UnsupportedCommand(opcode));
+            42 => {
+                // RECCLEAR (42): clear queued cutscene actor bindings.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                self.effect(state, RuntimeEffect::RecClear)?;
+            }
+            43 => {
+                // RECADDACTOR (43): queue actor register + record name for RECLOAD.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                let param = self
+                    .instructions
+                    .active()
+                    .get(state.program_counter as usize)
+                    .and_then(|instruction| instruction.parameter.as_ref())
+                    .and_then(InstructionParameter::name_parameter)
+                    .ok_or(RuntimeError::Domain(
+                        "current recaddactor parameter unavailable",
+                    ))?;
+                let register = param.register().ok_or(RuntimeError::Domain(
+                    "current recaddactor register unavailable",
+                ))?;
+                let raw_name = param.name().unwrap_or(b"");
+                let mut name = [0u8; 48];
+                let copy_len = raw_name.len().min(48);
+                name[..copy_len].copy_from_slice(&raw_name[..copy_len]);
+                if register >= 0 && (*self.actor_count as i32) > register {
+                    if let Some(actor) = self.actor_register(register) {
+                        self.effect(
+                            state,
+                            RuntimeEffect::RecAddActor {
+                                actor,
+                                name,
+                                name_len: copy_len as u8,
+                            },
+                        )?;
+                    }
+                }
+            }
+            44 | 45 => {
+                // RECLOAD (44) / RECLOADFULL (45): load a cutscene recording file.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                let FlowParameter::QuotedName(Some(raw_name)) = self.flow_payload(state)? else {
+                    return Err(RuntimeError::Domain("current recload filename unavailable"));
+                };
+                let mut name = [0u8; 48];
+                let copy_len = raw_name.len().min(48);
+                name[..copy_len].copy_from_slice(&raw_name[..copy_len]);
+                let effect = if opcode == 44 {
+                    RuntimeEffect::RecLoad {
+                        name,
+                        name_len: copy_len as u8,
+                    }
+                } else {
+                    RuntimeEffect::RecLoadFull {
+                        name,
+                        name_len: copy_len as u8,
+                    }
+                };
+                self.effect(state, effect)?;
+            }
+            46 => {
+                // RECWAITFOREND (46): yield current tick while cutscene playback is active.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                if self.backend.cutscene_is_playing() {
+                    state.continuation = 0;
+                    advance = Advance::Stay;
+                }
+            }
+            47 => {
+                // RECUNLOAD (47): stop and unload the active cutscene recording.
+                if !self.backend.supports_cutscene_and_dialog_effects() {
+                    return Err(RuntimeError::UnsupportedCommand(opcode));
+                }
+                self.effect(state, RuntimeEffect::RecUnload)?;
             }
             82 => {
                 // HUMAN_LOOKTOACTOR (mafia-re C_program.cpp:4197):

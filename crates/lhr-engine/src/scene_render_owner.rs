@@ -52,6 +52,7 @@ pub struct CanonicalSceneState {
     precision: crate::native_precision::Pc24PrecisionState,
     closed: bool,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    pub reflections: Vec<(f32, [f32; 3])>,
     cleanup_failure: Option<String>,
     // Keep startup data through automatic dropping of every source field too.
     startup_patches: Option<crate::program_patch::ProgramPatchLease>,
@@ -132,6 +133,7 @@ pub struct CanonicalSceneSnapshot {
     pub frame: SceneRenderFrame,
     pub draw_frames: Vec<crate::frame_transform::FrameKey>,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
+    pub reflections: Vec<(f32, [f32; 3])>,
 }
 impl CanonicalSceneOwner {
     pub fn open(
@@ -186,6 +188,7 @@ impl CanonicalSceneOwner {
             precision: Default::default(),
             closed: false,
             lighting: Vec::new(),
+            reflections: Vec::new(),
             cleanup_failure: None,
         };
         state
@@ -445,6 +448,7 @@ impl CanonicalSceneState {
             },
         )?;
         self.lighting = std::mem::take(&mut snapshot.lighting);
+        self.reflections = snapshot.reflections.clone();
         Ok(snapshot)
     }
     pub fn upload_lighting(&self, renderer: &mut lhr_render::Renderer) -> Result<(), String> {
@@ -453,6 +457,13 @@ impl CanonicalSceneState {
                 renderer.set_mesh_lighting(i, lighting)?;
             } else {
                 renderer.clear_mesh_lighting(i)?;
+            }
+        }
+        for (i, &(strength, tint)) in self.reflections.iter().enumerate() {
+            if strength.is_finite() && strength > 0.001 {
+                renderer.set_mesh_reflection(i, strength.clamp(0.0, 1.0), tint)?;
+            } else {
+                renderer.clear_mesh_reflection(i)?;
             }
         }
         Ok(())
@@ -571,6 +582,7 @@ impl CanonicalSceneState {
                     ));
                 }
                 o.lighting.clear();
+                o.reflections.clear();
                 o.startup_patches = None;
                 o.closed = true;
                 Ok(())
@@ -640,23 +652,48 @@ pub fn snapshot_scene(
             )?,
         )
     };
-    let world_frames: Vec<_> = visible.main.iter().chain(&visible.near).copied().collect();
+    let mirror_frames: Vec<_> = arena
+        .scene_mirrors(scene)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .copied()
+        .filter(|&f| {
+            !visible.main.contains(&f)
+                && !visible.near.contains(&f)
+                && arena.graph.frame_is_on(f).unwrap_or(false)
+                && match arena.get_sector(f).ok().flatten() {
+                    Some(sector) => arena
+                        .sector(sector)
+                        .is_ok_and(|s| s.sector_flags & crate::scene_visibility::VISIBLE != 0),
+                    None => draw_backdrop,
+                }
+        })
+        .collect();
+    let world_frames: Vec<_> = visible
+        .main
+        .iter()
+        .chain(&visible.near)
+        .chain(&mirror_frames)
+        .copied()
+        .collect();
     let mut world_snapshot = crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
         arena,
         &world_frames,
         view,
         camera,
     )?;
-    let (scene_meshes, draw_frames, lighting, backdrop_draws, world_offset) =
+    let (scene_meshes, draw_frames, lighting, reflections, backdrop_draws, world_offset) =
         if let Some(mut bg) = backdrop_snapshot {
             let bg_count = bg.draw_frames.len();
             bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
             bg.draw_frames.append(&mut world_snapshot.draw_frames);
             bg.lighting.append(&mut world_snapshot.lighting);
+            bg.reflections.append(&mut world_snapshot.reflections);
             (
                 bg.scene,
                 bg.draw_frames,
                 bg.lighting,
+                bg.reflections,
                 (0..bg_count).collect::<Vec<_>>(),
                 bg_count,
             )
@@ -665,20 +702,25 @@ pub fn snapshot_scene(
                 world_snapshot.scene,
                 world_snapshot.draw_frames,
                 world_snapshot.lighting,
+                world_snapshot.reflections,
                 Vec::new(),
                 0usize,
             )
         };
-    let world_indices = |members: &[crate::frame_transform::FrameKey]| {
+    let world_indices = |members: &[crate::frame_transform::FrameKey]| -> Vec<usize> {
         draw_frames[world_offset..]
             .iter()
             .enumerate()
             .filter_map(|(i, f)| members.contains(f).then_some(world_offset + i))
             .collect()
     };
+    let mut main_draws: Vec<usize> = world_indices(&visible.main);
+    if !mirror_frames.is_empty() {
+        main_draws.extend(world_indices(&mirror_frames));
+    }
     let draws = ScenePassDraws {
         backdrop: backdrop_draws,
-        main: world_indices(&visible.main),
+        main: main_draws,
         near: world_indices(&visible.near),
     };
     let (_, frame) = camera_frame(arena, scene, viewport, draws)?;
@@ -687,6 +729,7 @@ pub fn snapshot_scene(
         frame,
         draw_frames,
         lighting,
+        reflections,
     })
 }
 
@@ -719,6 +762,7 @@ mod cleanup_tests {
             precision: Default::default(),
             closed: false,
             lighting: Vec::new(),
+            reflections: Vec::new(),
             cleanup_failure: None,
         };
         state

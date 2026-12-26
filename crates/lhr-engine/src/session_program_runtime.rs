@@ -400,7 +400,15 @@ impl RuntimeBackend for SessionProgramEffects<'_> {
             | HumanCanDie { .. }
             | HumanLookToActor { .. }
             | EmitParticle { .. }
-            | HumanForceSetToCar { .. } => {}
+            | HumanForceSetToCar { .. }
+            | RecClear
+            | RecAddActor { .. }
+            | RecLoad { .. }
+            | RecLoadFull { .. }
+            | RecUnload
+            | DialogBegin { .. }
+            | DialogEnd
+            | DialogCamSwitch { .. } => {}
             SetMissionNumber(n) => {
                 self.mission_counters.set_mission_number(n);
             }

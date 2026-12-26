@@ -139,6 +139,25 @@ impl FreerideEconomyState {
             .and_then(|(msg, remaining_ms)| (*remaining_ms > 0).then_some(msg.as_str()))
     }
 
+    /// Set a transient localized Czech economy/police status toast for `duration_ms`.
+    pub fn set_toast(&mut self, msg: impl Into<String>, duration_ms: u32) {
+        if duration_ms == 0 {
+            self.toast = None;
+        } else {
+            self.toast = Some((msg.into(), duration_ms));
+        }
+    }
+
+    /// Apply a fine event emitted by [`crate::police_pursuit::PolicePursuitState`]
+    /// without double-charging through the legacy inline police rules.
+    pub fn record_police_fine(&mut self, fine_deducted_usd: i32, toast: Option<&str>) {
+        let deduction = fine_deducted_usd.max(0);
+        self.cash_usd = (self.cash_usd - deduction).max(0);
+        self.fines_paid = self.fines_paid.saturating_add(1);
+        self.police_fine_cooldown_ms = POLICE_FINE_COOLDOWN_MS;
+        self.set_toast(toast.unwrap_or("Pokuta zaplacena (-$20)"), 2800);
+    }
+
     /// Localized Czech objective banner text for the active taxi fare phase.
     pub fn objective_text(&self) -> Option<&'static str> {
         if !self.active {
@@ -211,19 +230,15 @@ impl FreerideEconomyState {
         }
     }
 
-    /// Advance Freeride economy timers, police fine/escalation rules, and the
-    /// taxi passenger pickup/dropoff loop for one frame tick.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tick(
+    /// Advance Freeride economy timers and the taxi passenger pickup/dropoff loop
+    /// without invoking legacy inline police fine deductions (used when
+    /// [`crate::police_pursuit::PolicePursuitState`] is the sole police authority).
+    pub fn tick_taxi_only(
         &mut self,
         dt_ms: u32,
         player_xz: [f32; 2],
         player_yaw: f32,
         in_car: bool,
-        speed_kmh: f32,
-        shot_fired: bool,
-        police_alert: &mut PoliceAlertKind,
-        police_progress: &mut f32,
     ) -> FreerideTickOutput {
         let mut output = FreerideTickOutput::default();
 
@@ -236,17 +251,19 @@ impl FreerideEconomyState {
         }
         self.police_fine_cooldown_ms = self.police_fine_cooldown_ms.saturating_sub(dt_ms);
 
-        // Police fines and Wanted escalation apply in both Freeride and story missions.
-        self.tick_police_fines_and_escalation(
-            speed_kmh,
-            shot_fired,
-            police_alert,
-            police_progress,
-            &mut output,
-        );
+        self.tick_taxi_loop(player_xz, player_yaw, in_car, &mut output);
+        output
+    }
 
+    fn tick_taxi_loop(
+        &mut self,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        in_car: bool,
+        output: &mut FreerideTickOutput,
+    ) {
         if !self.active {
-            return output;
+            return;
         }
 
         if in_car {
@@ -288,7 +305,44 @@ impl FreerideEconomyState {
         } else if self.taxi_phase != TaxiFarePhase::Idle {
             self.distance_to_waypoint_m = distance_xz(player_xz, self.waypoint_xz);
         }
+    }
 
+    /// Advance Freeride economy timers, police fine/escalation rules, and the
+    /// taxi passenger pickup/dropoff loop for one frame tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        dt_ms: u32,
+        player_xz: [f32; 2],
+        player_yaw: f32,
+        in_car: bool,
+        speed_kmh: f32,
+        shot_fired: bool,
+        police_alert: &mut PoliceAlertKind,
+        police_progress: &mut f32,
+    ) -> FreerideTickOutput {
+        let mut output = FreerideTickOutput::default();
+
+        // Decay toast and police fine cooldown.
+        if let Some((_, remaining)) = &mut self.toast {
+            *remaining = remaining.saturating_sub(dt_ms);
+            if *remaining == 0 {
+                self.toast = None;
+            }
+        }
+        self.police_fine_cooldown_ms = self.police_fine_cooldown_ms.saturating_sub(dt_ms);
+
+        // Legacy police fine/escalation hook retained for standalone `FreerideEconomyState`
+        // callers; live gameplay uses [`Self::tick_taxi_only`] with `PolicePursuitState`.
+        self.tick_police_fines_and_escalation(
+            speed_kmh,
+            shot_fired,
+            police_alert,
+            police_progress,
+            &mut output,
+        );
+
+        self.tick_taxi_loop(player_xz, player_yaw, in_car, &mut output);
         output
     }
 }

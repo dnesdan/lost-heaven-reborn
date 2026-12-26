@@ -7,24 +7,28 @@ The original executable and reverse-engineering tools are not runtime inputs.
 The live application (Vulkan on Linux, Metal on macOS, and Vulkan by default on
 Windows or Direct3D 12 via `WGPU_BACKEND=dx12`) runs the Czech Main Menu (`00menu`), all **79/79
 retail PC Mafia scenes** (100% of `a1.dta` + `a8.dta`), the playable 20-chapter
-campaign (`MISE01` -> `MISE20-GALERY` -> `fmv konec`), all 5 Freeride presets,
-5-challenge Freeride Extreme, and the 3D Carcyclopedia (`autosalon`) with
-`zero_leaks=true` on teardown. The `--freeride-start-probe` and
-`--mission-load-probe` commands documented further below remain intact as strict
-native startup/frontier diagnostic harnesses.
+campaign (`MISE01` -> `MISE20-GALERY` -> `fmv konec`) with native `A7.dta` `.rep`
+in-engine cutscenes, all 5 Freeride presets with 3-tier `C_shvestky` police,
+all **19/19** authentic Czech Freeride Extreme challenges, the 3-race **Lost
+Heaven Grand Prix Racing Championship**, the 3D Carcyclopedia (`autosalon`),
+and primary `GStream`-encrypted binary mid-mission actor-state saves
+(`savegame/mafiaNNN.NNN`) with `zero_leaks=true` on teardown. The
+`--freeride-start-probe` and `--mission-load-probe` commands documented further
+below remain intact as strict native startup/frontier diagnostic harnesses.
 
 ## Live gameplay, controls & showcase scripts
 
 Launch the original Czech Main Menu or jump straight into any retail scene:
 
 ```sh
-# Original Czech Main Menu (Nová hra, Volná jízda, Scene Selector, Options, Credits, Profile, Carcyclopedia)
+# Original Czech Main Menu (Nová hra, Volná jízda, Závodní šampionát, Scene Selector, Options, Credits, Profile, Carcyclopedia)
 ./scripts/run.sh --root /path/to/Mafia
 
 # Direct live gameplay (on Windows, defaults to Vulkan; set WGPU_BACKEND=dx12 for Direct3D 12)
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission MISE01
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission freeride
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission EXTREME
+./scripts/run.sh --play-mission --root /path/to/Mafia --mission championship
 ./scripts/run.sh --play-mission --root /path/to/Mafia --mission autosalon
 ```
 
@@ -40,26 +44,35 @@ Launch the original Czech Main Menu or jump straight into any retail scene:
 - **Combat, throwables & Medkits:** `1` Colt 1911, `2` Thompson 1928, `3` Pump
   Shotgun, `4` Baseball Bat, `5` Molotov Cocktail, `6` Frag Grenade, `Q`
   holster/draw (unarmed punch when holstered), `F` / `LMB` fire/swing/throw,
-  `R` reload, `G` use nearby Medkit (`+50 HP`).
-- **Camera, map & menus:** `RMB` hold or `F4` lock for Mouse-Look, arrow keys
-  orbit camera, `C` cycle chase/far/hood camera, `Tab` / `M` toggle full-screen
-  Lost Heaven City Map, `F12` save screenshot with HUD, `Enter` advance to the
-  next chapter after completion, `Esc` toggle Pause Menu.
+  `R` reload (or retry on the Tier 2 `"ZATČEN"` police bust screen), `G` use
+  nearby Medkit (`+50 HP`).
+- **Camera, map, cutscenes & menus:** `RMB` hold or `F4` lock for Mouse-Look,
+  arrow keys orbit camera, `C` cycle chase/far/hood camera, `Tab` / `M` toggle
+  full-screen Lost Heaven City Map, `F12` save screenshot with HUD, `Enter`
+  advance to the next chapter after completion, `Esc` skip active `.rep`
+  cutscenes or toggle the Pause Menu (*Uložit hru* writes primary
+  `GStream`-encrypted binary mid-mission actor-state saves to
+  `savegame/mafiaNNN.NNN` with `SaveGameFileHead` `"GvaS"`).
 - **Czech Main Menu:** `1` / *Nová hra* (`MISE01`), `2` / `F` / *Volná jízda*
-  (active Freeride preset), `3` / `S` (79-scene Scene Selector), `4` / `N`
-  (cycle Freeride preset), `5` / `L` / *Nahrát hru* (load Slot 1), `6` / `O` /
-  *Nastavení* (Options submenu), `7` / `T` / *Výuka* (`TUTORIAL`), `8` / `X` /
-  *Extrémní jízda* (`EXTREME`), `C` / `9` (scrolling **Credits** from
-  `tables/credits.def`, 234 entries), `P` / `0` (**Profile selector**
-  `GM_ProfileSelect` with `GStream`-encrypted `savegame/mafiaNNN.sav` /
-  `mafiaNNN.000`), *Encyklopedie aut* (`autosalon` 3D Carcyclopedia:
-  `Left`/`Right` or `A`/`D` browse cars, `Up`/`Down` zoom, `R` toggle `"NGon02"`
-  turntable rotation, `Esc` return).
+  (active Freeride preset), `3` / `S` (Scene Selector across all 79 verified
+  scenes + `"championship"`), `4` / `N` (cycle Freeride preset), `5` / `L` /
+  *Nahrát hru* (load primary binary mid-mission save `savegame/mafiaNNN.NNN`
+  directly without `.lhrsave`), `6` / `O` / *Nastavení* (Options submenu), `7` /
+  `T` / *Výuka* (`TUTORIAL`), `8` / `X` / *Extrémní jízda* (`EXTREME` — all
+  19/19 authentic Czech challenges & prototype unlocks), `G` / *Závodní šampionát*
+  (3-race **Lost Heaven Grand Prix Racing Championship**: `Left`/`Right` cycle
+  car class, `Up`/`Down` cycle difficulty, `Enter` start/advance round), `C` /
+  `9` (scrolling **Credits** from `tables/credits.def`, 234 entries), `P` / `0`
+  (**Profile selector** `GM_ProfileSelect` with `GStream`-encrypted
+  `savegame/mafiaNNN.sav` profiles), *Encyklopedie aut* (`autosalon` 3D
+  Carcyclopedia: `Left`/`Right` or `A`/`D` browse cars, `Up`/`Down` zoom, `R`
+  toggle `"NGon02"` turntable rotation, `Esc` return).
 
 ### Headless `--gameplay-script` showcases
 
 Deterministic scripted captures (Vulkan on Linux, Metal on macOS, and Vulkan or
-`WGPU_BACKEND=dx12` on Windows) verify rendering, 3D GPU World FX, audio
+`WGPU_BACKEND=dx12` on Windows) verify rendering, 3D GPU World FX, 3D projected
+shadows, 3D vehicle deformation & glass shattering, audio
 (`--gameplay-audio-out`), and `zero_leaks=true` disposal:
 
 ```sh
@@ -74,14 +87,22 @@ Deterministic scripted captures (Vulkan on Linux, Metal on macOS, and Vulkan or
 # M38 3D Carcyclopedia showroom showcase (live .4ds vehicle on NGon02 turntable + parchment specs)
 ./scripts/run.sh --gameplay-capture carcyclopedia.png --root /path/to/Mafia --mission autosalon \
   --gameplay-script carcyclopedia-showcase --gameplay-ticks 120
+
+# M43 Lost Heaven Grand Prix Racing Championship showcase (3-race championship, standings & lap timer)
+./scripts/run.sh --gameplay-capture championship.png --root /path/to/Mafia --mission mise06-autodrom \
+  --gameplay-script championship-showcase --gameplay-ticks 240
+
+# M43 3-tier C_shvestky police pursuit showcase (Ticket -> Arrest -> Shootout & 3D roadblocks)
+./scripts/run.sh --gameplay-capture police.png --root /path/to/Mafia --mission freeride \
+  --gameplay-script police-showcase --gameplay-ticks 240
 ```
 
 Supported `--gameplay-script` values: `idle`, `walk-forward`, `drive-forward`,
 `drive-turn-right`, `board-and-drive`, `city-showcase`, `mise01-playthrough`,
 `freeride-taxi`, `combat-showcase`, `locomotion-showcase`, `autodrom-race`,
 `taxi-shift`, `weapon-showcase`, `morello-party`, `parnik-mission`,
-`molotov-showcase`, `gallery-finale`, `combat-mechanics-showcase`, and
-`carcyclopedia-showcase`.
+`molotov-showcase`, `gallery-finale`, `combat-mechanics-showcase`,
+`carcyclopedia-showcase`, `championship-showcase`, and `police-showcase`.
 
 ## Installation asset check
 
@@ -963,9 +984,12 @@ These commands follow the current CLI and dependency configuration. Initial
 native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS Build
 Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
 MISE01 CPU `--mission-load-probe` (`3183` objects / `293` actors,
-`PrefixComplete`), and headless captures. Subsequent Milestones 22–40 verified
-native Windows Direct3D 12 interactive gameplay, Czech Main Menu, 79/79 retail
-scenes, CPAL audio / WAV export, and `zero_leaks=true` teardown.
+`PrefixComplete`), and headless captures. Subsequent Milestones 22–43 verified
+native Windows Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) interactive gameplay,
+Czech Main Menu, 79/79 retail scenes, live `.rep` cutscenes, 3D shadows &
+deformation, 3-tier police, 19/19 Extreme challenges, Racing Championship,
+primary binary mid-mission saves, CPAL audio / WAV export, and `zero_leaks=true`
+teardown.
 `cargo +1.99.1 test --workspace --locked` runs the Rust tests, but does not
 replace all checks in `scripts/test.sh`.
 

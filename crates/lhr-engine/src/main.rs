@@ -2817,6 +2817,7 @@ pub const VERIFIED_SCENES: &[(&str, &str)] = &[
     ("freeitaly", "Volná jízda — Malá Itálie"),
     ("freekrajina", "Volná jízda — Venkov (Den)"),
     ("freekrajinanoc", "Volná jízda — Venkov (Noc)"),
+    ("championship", "Závodní šampionát — Velká cena Lost Heaven"),
 ];
 
 /// Freeride location/time-of-day presets cycled via `4` / `N` in the Czech Main Menu.
@@ -2833,6 +2834,7 @@ pub const FREERIDE_PRESETS: &[(&str, &str)] = &[
 enum MenuGameplayLaunch {
     NewGameMise01,
     FreeRide,
+    RacingChampionship,
     CustomMission(String),
 }
 
@@ -2841,8 +2843,20 @@ impl MenuGameplayLaunch {
         match self {
             Self::NewGameMise01 => "MISE01",
             Self::FreeRide => lhr_engine::mission_load_session::FREERIDE_MISSION,
+            Self::RacingChampionship => "mise06-autodrom",
+            Self::CustomMission(name) if name.eq_ignore_ascii_case("championship") => {
+                "mise06-autodrom"
+            }
             Self::CustomMission(name) => name.as_str(),
         }
+    }
+
+    fn is_racing_championship(&self) -> bool {
+        matches!(self, Self::RacingChampionship)
+            || matches!(
+                self,
+                Self::CustomMission(name) if name.eq_ignore_ascii_case("championship")
+            )
     }
 
     fn resolved_with_freeride_preset(self, preset_index: usize) -> Self {
@@ -2872,6 +2886,7 @@ impl MenuGameplayLaunch {
             live_gameplay_host::InteractiveGameplayConfig::new(root, self.mission_name());
         config.viewport = viewport;
         config.linear_filtering = linear_filtering;
+        config.championship_mode = self.is_racing_championship();
         if matches!(self, Self::FreeRide)
             || self
                 .mission_name()
@@ -2947,6 +2962,10 @@ fn resolve_menu_shell_transition(
         ) => MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
             "EXTREME".to_string(),
         )),
+        (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Racing))
+        | (MenuShellPhase::MainMenu, MenuShellInput::ShortcutKey(KeyCode::KeyG)) => {
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::RacingChampionship)
+        }
         (MenuShellPhase::MainMenu, MenuShellInput::ActivateAction(menu::Action::Intro)) => {
             MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::CustomMission(
                 "intro".to_string(),
@@ -3168,7 +3187,13 @@ fn handle_scene_selector_key(
         KeyCode::Enter | KeyCode::NumpadEnter => {
             let (scene_id, _) = VERIFIED_SCENES[*selected_index % VERIFIED_SCENES.len()];
             *open = false;
-            SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::CustomMission(scene_id.to_string()))
+            if scene_id.eq_ignore_ascii_case("championship") {
+                SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::RacingChampionship)
+            } else {
+                SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::CustomMission(
+                    scene_id.to_string(),
+                ))
+            }
         }
         KeyCode::Escape | KeyCode::Digit3 => {
             *open = false;
@@ -4374,6 +4399,44 @@ impl MainShellApp {
 
     fn load_saved_game_slot_1(&mut self, event_loop: &ActiveEventLoop) {
         let save_dir = lhr_engine::save_profile::default_save_dir();
+        let binary_exists =
+            lhr_engine::binary_savegame::binary_slot_path(&save_dir, self.active_profile_number, 0)
+                .is_ok_and(|path| path.exists());
+        if binary_exists {
+            match lhr_engine::binary_savegame::load_binary_slot(
+                &save_dir,
+                self.active_profile_number,
+                0,
+            ) {
+                Ok(snapshot) => {
+                    println!(
+                        "Loaded binary savegame slot 0 (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
+                        self.active_profile_number,
+                        snapshot.mission_name,
+                        snapshot.player.health,
+                        snapshot.player.max_health,
+                        snapshot.cash_usd,
+                        snapshot.police_tier,
+                    );
+                    let launch = if snapshot.championship_active
+                        || snapshot.mission_name.eq_ignore_ascii_case("championship")
+                    {
+                        MenuGameplayLaunch::RacingChampionship
+                    } else {
+                        MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
+                    };
+                    self.start_live_gameplay_with_binary_save(event_loop, launch, Some(snapshot));
+                    return;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Nepodařilo se načíst binární uloženou hru (mafia{:03}.000): {error}; zůstávám v hlavním menu",
+                        self.active_profile_number
+                    );
+                    return;
+                }
+            }
+        }
         match lhr_engine::save_profile::load_slot(&save_dir, 1) {
             Ok(Some(profile)) => {
                 println!("Loaded saved profile: {}", profile.summary_label());
@@ -4400,6 +4463,15 @@ impl MainShellApp {
     }
 
     fn start_live_gameplay(&mut self, event_loop: &ActiveEventLoop, launch: MenuGameplayLaunch) {
+        self.start_live_gameplay_with_binary_save(event_loop, launch, None);
+    }
+
+    fn start_live_gameplay_with_binary_save(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        launch: MenuGameplayLaunch,
+        pending_binary_save: Option<lhr_engine::binary_savegame::BinarySaveSnapshot>,
+    ) {
         let launch = launch.resolved_with_freeride_preset(self.freeride_preset_index);
         let Some(root) = self.app.options.root.clone() else {
             eprintln!("Cannot start live gameplay without --root installation directory");
@@ -4437,6 +4509,7 @@ impl MainShellApp {
             launch.build_config(root, [width, height], self.app.options.linear);
         gameplay_config.active_profile_number = self.active_profile_number;
         gameplay_config.active_profile_name = self.active_profile_name.clone();
+        gameplay_config.pending_binary_save = pending_binary_save;
         let Some(adapter) = self.app.adapter.as_ref() else {
             self.app.fail(event_loop, "Graphics adapter unavailable");
             return;
@@ -5059,6 +5132,7 @@ impl ApplicationHandler for MainShellApp {
                             KeyCode::Digit1
                             | KeyCode::KeyF
                             | KeyCode::Digit2
+                            | KeyCode::KeyG
                             | KeyCode::KeyL
                             | KeyCode::Digit5
                             | KeyCode::KeyO
@@ -6021,8 +6095,15 @@ fn run() -> Result<(), String> {
             .root
             .clone()
             .ok_or("--play-mission requires --root")?;
-        let mission = options.mission.clone().unwrap_or_else(|| "MISE01".into());
+        let raw_mission = options.mission.clone().unwrap_or_else(|| "MISE01".into());
+        let is_championship = raw_mission.eq_ignore_ascii_case("championship");
+        let mission = if is_championship {
+            "mise06-autodrom".to_string()
+        } else {
+            raw_mission
+        };
         let mut cfg = live_gameplay_host::InteractiveGameplayConfig::new(root, mission);
+        cfg.championship_mode = is_championship;
         cfg.freeride_selection = options.freeride_selection;
         cfg.linear_filtering = options.linear;
         return live_gameplay_host::run_interactive_gameplay_window(cfg);
@@ -7732,10 +7813,11 @@ mod menu_live_gameplay_state_machine_tests {
 
     #[test]
     fn scene_selector_and_freeride_presets_cover_all_verified_scenes() {
-        assert_eq!(VERIFIED_SCENES.len(), 79);
+        assert_eq!(VERIFIED_SCENES.len(), 80);
         assert_eq!(VERIFIED_SCENES[0].0, "MISE01");
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "TUTORIAL"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "EXTREME"));
+        assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "championship"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "02NORMANCELA"));
         assert!(VERIFIED_SCENES.iter().any(|(id, _)| *id == "intermezzo4"));
         assert!(VERIFIED_SCENES
@@ -7758,7 +7840,11 @@ mod menu_live_gameplay_state_machine_tests {
             .iter()
             .map(|(id, _)| id.to_ascii_lowercase())
             .collect();
-        assert_eq!(unique.len(), 79, "all 79 verified scene IDs must be unique");
+        assert_eq!(
+            unique.len(),
+            80,
+            "all 80 verified scene/mode IDs must be unique"
+        );
         for (scene_id, _) in VERIFIED_SCENES {
             let launch = MenuGameplayLaunch::CustomMission((*scene_id).to_string());
             let cfg = launch.build_config(PathBuf::from("game"), [1280, 720], false);
@@ -7766,6 +7852,10 @@ mod menu_live_gameplay_state_machine_tests {
                 cfg.validate().is_ok(),
                 "verified scene '{scene_id}' must pass config validation"
             );
+            if *scene_id == "championship" {
+                assert_eq!(cfg.mission, "mise06-autodrom");
+                assert!(cfg.championship_mode);
+            }
         }
 
         // Scene selector toggle, navigation wrap, launch, and Esc close.
@@ -7782,12 +7872,21 @@ mod menu_live_gameplay_state_machine_tests {
         assert!(open);
         assert_eq!(idx, 0);
 
-        // ArrowUp wraps 0 -> 17 ("freekrajinanoc").
+        // ArrowUp wraps 0 -> last ("championship").
         assert_eq!(
             handle_scene_selector_key(&mut open, &mut idx, KeyCode::ArrowUp),
             SceneSelectorKeyOutcome::RefreshOverlay
         );
         assert_eq!(idx, VERIFIED_SCENES.len() - 1);
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::Enter),
+            SceneSelectorKeyOutcome::Launch(MenuGameplayLaunch::RacingChampionship)
+        );
+        assert!(!open);
+        assert_eq!(
+            handle_scene_selector_key(&mut open, &mut idx, KeyCode::KeyS),
+            SceneSelectorKeyOutcome::RefreshOverlay
+        );
 
         // ArrowDown wraps back to 0 ("MISE01"), then 1 ("00menu").
         assert_eq!(
@@ -7803,10 +7902,32 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_scene_selector_overlay(idx);
         assert_eq!(overlay.title, "Výběr scény / mise");
-        assert_eq!(overlay.items.len(), 79);
+        assert_eq!(overlay.items.len(), 80);
         assert_eq!(overlay.selected_index, 1);
 
-        // Verify Tutorial, Freeride Extreme, Intro, and Carcyclopedia Main Menu actions.
+        // Verify Tutorial, Freeride Extreme, Racing Championship, Intro, and Carcyclopedia Main Menu actions.
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ActivateAction(menu::Action::Racing)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::RacingChampionship)
+        );
+        assert_eq!(
+            resolve_menu_shell_transition(
+                &MenuShellPhase::MainMenu,
+                MenuShellInput::ShortcutKey(KeyCode::KeyG)
+            ),
+            MenuShellTransition::EnterLiveGameplay(MenuGameplayLaunch::RacingChampionship)
+        );
+        let champ_cfg = MenuGameplayLaunch::RacingChampionship.build_config(
+            PathBuf::from("game"),
+            [1280, 720],
+            false,
+        );
+        assert_eq!(champ_cfg.mission, "mise06-autodrom");
+        assert!(champ_cfg.championship_mode);
+        assert!(champ_cfg.validate().is_ok());
         assert_eq!(
             resolve_menu_shell_transition(
                 &MenuShellPhase::MainMenu,

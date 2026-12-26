@@ -1007,6 +1007,18 @@ pub trait CutsceneHost {
         record_type: i32,
         record_offset: usize,
     );
+    /// Calls `C_actor::PlayRecord(scaled_time)` with the raw record slice.
+    fn actor_play_record_bytes(
+        &mut self,
+        actor: ActorId,
+        scaled_time: u32,
+        rec_time: i32,
+        rec_type: i32,
+        rec_offset: usize,
+        _bytes: &[u8],
+    ) {
+        self.actor_play_record(actor, scaled_time, rec_time, rec_type, rec_offset);
+    }
     /// Calls `C_actor::PlayStep(time)`.
     fn actor_play_step(&mut self, actor: ActorId, time: u32);
     /// Calls `C_actor::RecordKey(scaled_time)`. Returns `-1` if no key was recorded.
@@ -1560,11 +1572,14 @@ impl CutsceneRecorder {
             .map(|e| (e.in_data, e.records, e.actor))
             .collect();
         for (in_data, rec_handle, actor) in entries {
-            if !in_data {
-                if let Some(h) = rec_handle {
+            if let Some(h) = rec_handle {
+                if !in_data {
                     if let Some(rec) = self.records_mut(h) {
                         rec.reset();
                     }
+                }
+                if let Some(slot) = self.records_pool.get_mut(h) {
+                    *slot = None;
                 }
             }
             if let Some(a) = actor {
@@ -1572,7 +1587,11 @@ impl CutsceneRecorder {
                     if let Some(rec) = self.records_mut(ah) {
                         rec.block_data.clear();
                     }
+                    if let Some(slot) = self.records_pool.get_mut(ah) {
+                        *slot = None;
+                    }
                 }
+                host.set_actor_records_handle(a, None);
             }
         }
         self.recording.actors.clear();
@@ -1594,12 +1613,23 @@ impl CutsceneRecorder {
         {
             let entry = self.recording.actors.remove(pos);
             if drop_records {
-                if !entry.in_data {
-                    if let Some(h) = entry.records {
+                if let Some(h) = entry.records {
+                    if !entry.in_data {
                         if let Some(rec) = self.records_mut(h) {
                             rec.reset();
                         }
                     }
+                    if let Some(slot) = self.records_pool.get_mut(h) {
+                        *slot = None;
+                    }
+                }
+                host.set_actor_records_handle(actor, None);
+            }
+        }
+        if drop_records {
+            if let Some(h) = host.actor_records_handle(actor) {
+                if let Some(slot) = self.records_pool.get_mut(h) {
+                    *slot = None;
                 }
                 host.set_actor_records_handle(actor, None);
             }
@@ -1628,6 +1658,7 @@ impl CutsceneRecorder {
             for actor in recorded {
                 self.remove_actor_internal(actor, true, host);
             }
+            self.clear_recording(host);
         } else {
             let played = self.actors.clone();
             for actor in played {
@@ -1655,6 +1686,7 @@ impl CutsceneRecorder {
             self.recorded_actors.clear();
             self.clear_recording(host);
         }
+        self.records_pool.clear();
     }
 
     /// Internal `C_cutscene_recording::AddEntry` helper (`C_recorder.cpp:2271-2308`).
@@ -1742,6 +1774,42 @@ impl CutsceneRecorder {
         } else {
             host.movie_pause();
         }
+    }
+
+    /// Advances `cur_time` and `scaled_time` while in `CUTSCENE_PLAY`,
+    /// evaluating `speed_keys` when enabled and non-empty.
+    pub fn advance_time_ms(&mut self, dt_ms: u32) {
+        if self.state != CUTSCENE_PLAY {
+            return;
+        }
+        if self.speed_keys_on && !self.speed_keys.keys.is_empty() {
+            let cur_t = self.cur_time.max(0) as u32;
+            let last = self.speed_keys.keys.len() - 1;
+            if self.speed_keys.cur_key > last {
+                self.speed_keys.cur_key = last;
+            }
+            if self.speed_keys.keys[self.speed_keys.cur_key].time > cur_t {
+                self.speed_keys.cur_key = 0;
+            }
+            while self.speed_keys.cur_key < last
+                && self.speed_keys.keys[self.speed_keys.cur_key + 1].time <= cur_t
+            {
+                self.speed_keys.cur_key += 1;
+            }
+            let key = self.speed_keys.keys[self.speed_keys.cur_key];
+            if key.time <= cur_t && key.speed.is_finite() {
+                self.time_speed = key.speed.clamp(0.05, 8.0);
+            }
+        }
+        self.time_speed = if self.time_speed.is_finite() {
+            self.time_speed.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
+        let dt_i32 = dt_ms.min(i32::MAX as u32) as i32;
+        self.cur_time = self.cur_time.saturating_add(dt_i32);
+        let scaled_delta = ((dt_ms as f32) * self.time_speed).round().max(0.0) as u32;
+        self.scaled_time = self.scaled_time.saturating_add(scaled_delta);
     }
 
     /// `C_recorder::Tick` (`0x199610` / VA `0x599610`, `C_recorder.cpp:535-882`).
@@ -2149,6 +2217,28 @@ impl CutsceneRecorder {
 
         self.prev_state = self.state as i32;
 
+        // Partial `rec_load` cutscenes have no camera track (`CUTSCENE_END_FOV`);
+        // transition cleanly to `CUTSCENE_IDLE` once all bound actors' active
+        // records have reached their end so `RECWAITFOREND` terminates cleanly.
+        if self.state == CUTSCENE_PLAY && self.camera.keys.is_empty() && !self.actors.is_empty() {
+            let mut has_bound_records = false;
+            let mut all_ended = true;
+            for &actor in &self.actors {
+                if let Some(handle) = host.actor_records_handle(actor) {
+                    if let Some(rec) = self.records(handle) {
+                        has_bound_records = true;
+                        if rec.ended == 0 {
+                            all_ended = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_bound_records && all_ended {
+                self.set_state(CUTSCENE_IDLE, host);
+            }
+        }
+
         // 6. Dubbing, subtitles, and morphs tracks (one item per tick once scaled_time reaches it).
         let dabing_idx = self.dabing.next as usize;
         if dabing_idx < self.dabing.items.len() {
@@ -2244,16 +2334,18 @@ impl CutsceneRecorder {
                         (Some(rt), Some(rtype)) if scaled_t >= i64::from(rt) => {
                             rec.cur = Some(next_off);
                             let mut progressed = false;
-                            if i64::from(rt) < i64::from(rec.last_key_time)
-                                && (0..4).contains(&rtype)
-                            {
+                            let mut rec_size_usize = 0usize;
+                            if (0..4).contains(&rtype) {
                                 let rec_size = rec.record_sizes[rtype as usize];
                                 if rec_size > 0 {
-                                    if let Some(advanced) = next_off.checked_add(rec_size as usize)
-                                    {
-                                        if advanced <= rec.block_data.len() {
-                                            rec.next = Some(advanced);
-                                            progressed = true;
+                                    rec_size_usize = rec_size as usize;
+                                    if i64::from(rt) < i64::from(rec.last_key_time) {
+                                        if let Some(advanced) = next_off.checked_add(rec_size_usize)
+                                        {
+                                            if advanced <= rec.block_data.len() {
+                                                rec.next = Some(advanced);
+                                                progressed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2265,7 +2357,11 @@ impl CutsceneRecorder {
                                 }
                             }
                             let reached_last = i64::from(rt) >= i64::from(rec.last_key_time);
-                            Some((rt, rtype, next_off, reached_last, progressed))
+                            let end = next_off
+                                .checked_add(rec_size_usize)
+                                .unwrap_or(rec.block_data.len())
+                                .min(rec.block_data.len());
+                            Some((rt, rtype, next_off, end, reached_last, progressed))
                         }
                         _ => None,
                     }
@@ -2275,8 +2371,25 @@ impl CutsceneRecorder {
             };
 
             match step_info {
-                Some((rt, rtype, cur_off, reached_last, progressed)) => {
-                    host.actor_play_record(actor, self.scaled_time, rt, rtype, cur_off);
+                Some((rt, rtype, cur_off, end, reached_last, progressed)) => {
+                    let bytes: &[u8] = self
+                        .records(handle)
+                        .and_then(|rec| {
+                            if cur_off <= end && end <= rec.block_data.len() {
+                                Some(&rec.block_data[cur_off..end])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(&[]);
+                    host.actor_play_record_bytes(
+                        actor,
+                        self.scaled_time,
+                        rt,
+                        rtype,
+                        cur_off,
+                        bytes,
+                    );
                     if reached_last || !progressed {
                         break;
                     }
@@ -2409,6 +2522,7 @@ impl CutsceneRecorder {
             None => return false,
         };
 
+        self.release_anims(host);
         self.clear_recording(host);
         self.remove_actors_internal(host);
 
@@ -2655,6 +2769,12 @@ impl CutsceneRecorder {
         self.speed_keys.cur_key = 0;
         self.overlay.cur_key = 0;
 
+        self.dabing.items.clear();
+        self.dabing.next = 0;
+        self.subtitles.items.clear();
+        self.subtitles.next = 0;
+        self.morphs.items.clear();
+        self.morphs.next = 0;
         if tracks_size > 0 {
             let _ = self.load_tracks(tracks_slice);
         }
@@ -3011,6 +3131,11 @@ impl CutsceneRecorder {
         }
 
         self.recording.rec_clear();
+        self.cur_time = 0;
+        self.scaled_time = 0;
+        self.time_speed = 1.0;
+        self.closed = false;
+        self.set_state(CUTSCENE_IDLE, host);
         self.set_state(CUTSCENE_PLAY, host);
         true
     }
@@ -4508,5 +4633,396 @@ mod tests {
         host.skip_frames = 7;
         rec.stop(&mut host);
         assert_eq!(host.skip_frames, 7);
+    }
+
+    #[test]
+    fn m41_actor_play_record_bytes_and_advance_time_ms() {
+        struct BytesCaptureHost {
+            inner: MockHost,
+            captured: Vec<(ActorId, u32, i32, i32, usize, Vec<u8>)>,
+        }
+        impl CutsceneHost for BytesCaptureHost {
+            fn mission_actors(&self) -> Vec<ActorId> {
+                self.inner.mission_actors()
+            }
+            fn actor_type(&self, actor: ActorId) -> Option<i32> {
+                self.inner.actor_type(actor)
+            }
+            fn actor_frame(&self, actor: ActorId) -> Option<FrameId> {
+                self.inner.actor_frame(actor)
+            }
+            fn actor_frame_name(&self, actor: ActorId) -> Option<String> {
+                self.inner.actor_frame_name(actor)
+            }
+            fn actor_frame_transform(&self, actor: ActorId) -> (Vec3, Quat) {
+                self.inner.actor_frame_transform(actor)
+            }
+            fn actor_flags(&self, actor: ActorId) -> u32 {
+                self.inner.actor_flags(actor)
+            }
+            fn set_actor_flags(&mut self, actor: ActorId, flags: u32) {
+                self.inner.set_actor_flags(actor, flags);
+            }
+            fn set_actor_cutscene_play(&mut self, actor: ActorId, on: bool) {
+                self.inner.set_actor_cutscene_play(actor, on);
+            }
+            fn set_actor_cutscene_record(&mut self, actor: ActorId, on: bool) {
+                self.inner.set_actor_cutscene_record(actor, on);
+            }
+            fn update_actor_cutscene_flags(&mut self, actor: ActorId) {
+                self.inner.update_actor_cutscene_flags(actor);
+            }
+            fn actor_records_handle(&self, actor: ActorId) -> Option<RecordHandle> {
+                self.inner.actor_records_handle(actor)
+            }
+            fn set_actor_records_handle(&mut self, actor: ActorId, handle: Option<RecordHandle>) {
+                self.inner.set_actor_records_handle(actor, handle);
+            }
+            fn actor_play_record(
+                &mut self,
+                actor: ActorId,
+                scaled_time: u32,
+                record_time: i32,
+                record_type: i32,
+                record_offset: usize,
+            ) {
+                self.inner.actor_play_record(
+                    actor,
+                    scaled_time,
+                    record_time,
+                    record_type,
+                    record_offset,
+                );
+            }
+            fn actor_play_record_bytes(
+                &mut self,
+                actor: ActorId,
+                scaled_time: u32,
+                rec_time: i32,
+                rec_type: i32,
+                rec_offset: usize,
+                bytes: &[u8],
+            ) {
+                self.captured.push((
+                    actor,
+                    scaled_time,
+                    rec_time,
+                    rec_type,
+                    rec_offset,
+                    bytes.to_vec(),
+                ));
+                self.actor_play_record(actor, scaled_time, rec_time, rec_type, rec_offset);
+            }
+            fn actor_play_step(&mut self, actor: ActorId, time: u32) {
+                self.inner.actor_play_step(actor, time);
+            }
+            fn actor_record_key(&mut self, actor: ActorId, scaled_time: u32) -> i32 {
+                self.inner.actor_record_key(actor, scaled_time)
+            }
+            fn set_model_pose_blend(&mut self, actor: ActorId, weight: f32) {
+                self.inner.set_model_pose_blend(actor, weight);
+            }
+            fn apply_active_camera(&mut self, pos: Vec3, dir: Vec3, roll: f32, fov: f32) {
+                self.inner.apply_active_camera(pos, dir, roll, fov);
+            }
+            fn set_active_camera_range(&mut self, near: f32, far: f32) {
+                self.inner.set_active_camera_range(near, far);
+            }
+            fn set_overlay_texture(&mut self, texture: Option<&str>, opaque: bool, reload: bool) {
+                self.inner.set_overlay_texture(texture, opaque, reload);
+            }
+            fn set_overlay_fade(&mut self, fade: f32, color: u32) {
+                self.inner.set_overlay_fade(fade, color);
+            }
+            fn global_program_run(&mut self, name: &str) {
+                self.inner.global_program_run(name);
+            }
+            fn set_sound_frame_on(&mut self, frame_name: &str, on: bool) {
+                self.inner.set_sound_frame_on(frame_name, on);
+            }
+            fn dabing_cutscene(&mut self, item: &CutsceneDabingItem) {
+                self.inner.dabing_cutscene(item);
+            }
+            fn subtitles_add_cutscene(&mut self, item: &CutsceneSubtitleItem) {
+                self.inner.subtitles_add_cutscene(item);
+            }
+            fn dabing_cutscene_morph(&mut self, item: &CutsceneMorphItem, scaled_time: u32) {
+                self.inner.dabing_cutscene_morph(item, scaled_time);
+            }
+            fn dabing_update_frames(&mut self) {
+                self.inner.dabing_update_frames();
+            }
+            fn dabing_stop(&mut self, chanel: i32) {
+                self.inner.dabing_stop(chanel);
+            }
+            fn dabing_set_model(&mut self, chanel: i32, frame: Option<FrameId>) {
+                self.inner.dabing_set_model(chanel, frame);
+            }
+            fn dabing_speak(&mut self, chanel: i32, speech: u32, with_subtitle: bool, kind: u32) {
+                self.inner.dabing_speak(chanel, speech, with_subtitle, kind);
+            }
+            fn open_animation_set(&mut self, path: &str, options: u32) -> Option<AnimSetId> {
+                self.inner.open_animation_set(path, options)
+            }
+            fn release_animation_set(&mut self, anim_set: AnimSetId) {
+                self.inner.release_animation_set(anim_set);
+            }
+            fn read_dta_file(&self, name: &str) -> Option<Vec<u8>> {
+                self.inner.read_dta_file(name)
+            }
+            fn read_tck_file(&self, name: &str) -> Option<Vec<u8>> {
+                self.inner.read_tck_file(name)
+            }
+            fn get_skip_frames(&self) -> i32 {
+                self.inner.get_skip_frames()
+            }
+            fn set_skip_frames(&mut self, frames: i32) {
+                self.inner.set_skip_frames(frames);
+            }
+            fn entity_block(&mut self, block: bool, reset: bool) {
+                self.inner.entity_block(block, reset);
+            }
+            fn subtitles_clear(&mut self) {
+                self.inner.subtitles_clear();
+            }
+            fn indicators_add_flags(&mut self, flags: u32) {
+                self.inner.indicators_add_flags(flags);
+            }
+            fn set_w_buffer(&mut self, enabled: bool) {
+                self.inner.set_w_buffer(enabled);
+            }
+            fn parhelia_set_center(&mut self, centered: bool) {
+                self.inner.parhelia_set_center(centered);
+            }
+            fn has_movie(&self) -> bool {
+                self.inner.has_movie()
+            }
+            fn movie_stop(&mut self) {
+                self.inner.movie_stop();
+            }
+            fn movie_pause(&mut self) {
+                self.inner.movie_pause();
+            }
+            fn movie_play(&mut self) {
+                self.inner.movie_play();
+            }
+            fn movie_get_current_pos(&self) -> u32 {
+                self.inner.movie_get_current_pos()
+            }
+            fn movie_set_current_pos(&mut self, pos_us: u32) {
+                self.inner.movie_set_current_pos(pos_us);
+            }
+            fn movie_get_event(&mut self) -> bool {
+                self.inner.movie_get_event()
+            }
+        }
+
+        let mut rec = CutsceneRecorder::new();
+        let mut host = BytesCaptureHost {
+            inner: MockHost::default(),
+            captured: Vec::new(),
+        };
+        host.inner
+            .actors
+            .insert(7, MockActor::new(ACTOR_HUMAN, 70, "tommy"));
+        rec.add_actor(7, 12, 16, 0, &mut host).unwrap();
+        let h = host.inner.actors[&7].records.unwrap();
+        rec.records_mut(h).unwrap().block_data = build_record_block(&[
+            (10, 1, &[0xAA, 0xBB, 0xCC, 0xDD]),
+            (25, 2, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        ]);
+        rec.records_mut(h).unwrap().last_key_time = 25;
+        rec.rewind_actor(7, &host);
+
+        // advance_time_ms is a no-op outside CUTSCENE_PLAY.
+        rec.advance_time_ms(50);
+        assert_eq!((rec.cur_time, rec.scaled_time), (0, 0));
+
+        // Enable CUTSCENE_PLAY with speed keys (0ms -> 0.5x, 20ms -> 2.0x, 40ms -> 100.0 clamped to 8.0).
+        rec.state = CUTSCENE_PLAY;
+        rec.speed_keys.keys = vec![
+            CutsceneSpeedKey {
+                time: 0,
+                scaled_time: 0,
+                speed: 0.5,
+            },
+            CutsceneSpeedKey {
+                time: 20,
+                scaled_time: 10,
+                speed: 2.0,
+            },
+            CutsceneSpeedKey {
+                time: 40,
+                scaled_time: 50,
+                speed: 100.0,
+            },
+        ];
+        rec.advance_time_ms(20);
+        assert_eq!(rec.time_speed, 0.5);
+        assert_eq!((rec.cur_time, rec.scaled_time), (20, 10));
+
+        rec.play_actor(7, 20, &mut host);
+        assert_eq!(host.captured.len(), 1);
+        assert_eq!(host.captured[0].2, 10);
+        assert_eq!(host.captured[0].3, 1);
+        assert_eq!(host.captured[0].5.len(), 12);
+        assert_eq!(&host.captured[0].5[8..12], &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        rec.advance_time_ms(20);
+        assert_eq!(rec.time_speed, 2.0);
+        assert_eq!((rec.cur_time, rec.scaled_time), (40, 50));
+
+        rec.play_actor(7, 20, &mut host);
+        assert_eq!(host.captured.len(), 2);
+        assert_eq!(host.captured[1].2, 25);
+        assert_eq!(host.captured[1].3, 2);
+        assert_eq!(host.captured[1].5.len(), 16);
+        assert_eq!(&host.captured[1].5[8..16], &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Speed key >= 8.0 clamps safely to 8.0.
+        rec.advance_time_ms(10);
+        assert_eq!(rec.time_speed, 8.0);
+        assert_eq!((rec.cur_time, rec.scaled_time), (50, 130));
+    }
+
+    #[test]
+    fn partial_rec_load_resets_timing_and_finishes_to_idle() {
+        let mut rec = CutsceneRecorder::new();
+        let mut host = MockHost::default();
+        host.actors
+            .insert(20, MockActor::new(ACTOR_CAR, 50, "taxi"));
+
+        let rep = build_rep_file(
+            &[],
+            &[(
+                "taxi",
+                "car0",
+                [8, 12, 16, 20],
+                0,
+                300,
+                ACTOR_CAR,
+                build_record_block(&[(100, 0, &[]), (300, 0, &[])]),
+            )],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        host.dta_files
+            .insert("records\\partial.rep".to_string(), rep);
+
+        // Pre-dirty timing and closed state to prove `rec_load` resets them cleanly.
+        rec.cur_time = 9999;
+        rec.scaled_time = 8888;
+        rec.time_speed = 2.5;
+        rec.closed = true;
+
+        assert!(rec.rec_add_actor("car0", Some(20)));
+        assert!(rec.rec_load("records\\partial.rep", &mut host));
+        assert_eq!(rec.state, CUTSCENE_PLAY);
+        assert_eq!(rec.cur_time, 0);
+        assert_eq!(rec.scaled_time, 0);
+        assert_eq!(rec.time_speed, 1.0);
+        assert!(!rec.closed);
+        assert!(rec.camera.keys.is_empty());
+
+        // Mid-way tick (t = 150 < 300): still playing.
+        rec.advance_time_ms(150);
+        rec.tick(150, &mut host);
+        assert_eq!(rec.state, CUTSCENE_PLAY);
+
+        // Final tick (t = 300 >= 300): actor record ends and recorder transitions to CUTSCENE_IDLE.
+        rec.advance_time_ms(150);
+        rec.tick(150, &mut host);
+        assert_eq!(rec.state, CUTSCENE_IDLE);
+        assert!(!host.actors[&20].cutscene_play);
+    }
+
+    #[test]
+    fn rec_load_full_reuse_releases_anims_clears_tracks_and_none_pool_slots() {
+        let mut rec = CutsceneRecorder::new();
+        let mut host = MockHost::default();
+        host.actors
+            .insert(1, MockActor::new(ACTOR_HUMAN, 10, "tommy"));
+        host.valid_anims.insert("anims\\walk.i3d".to_string(), 77);
+
+        let mut tracks_buf =
+            vec![0u8; TRACKS_HEAD_SIZE + DABING_ITEM_SIZE + SUBTITLE_ITEM_SIZE + MORPH_ITEM_SIZE];
+        tracks_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        tracks_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        tracks_buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let rep_a = build_rep_file(
+            &[(0, "walk.i3d")],
+            &[
+                (
+                    "<none>",
+                    "ghost0",
+                    [8, 12, 16, 20],
+                    0,
+                    200,
+                    ACTOR_ACTOR,
+                    build_record_block(&[(0, 0, &[])]),
+                ),
+                (
+                    "tommy",
+                    "hum0",
+                    [8, 12, 16, 20],
+                    0,
+                    200,
+                    ACTOR_HUMAN,
+                    build_record_block(&[(0, 0, &[])]),
+                ),
+            ],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &tracks_buf,
+        );
+        let rep_b = build_rep_file(
+            &[],
+            &[(
+                "tommy",
+                "hum0",
+                [8, 12, 16, 20],
+                0,
+                200,
+                ACTOR_HUMAN,
+                build_record_block(&[(0, 0, &[])]),
+            )],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        host.dta_files.insert("records\\a.rep".to_string(), rep_a);
+        host.dta_files.insert("records\\b.rep".to_string(), rep_b);
+
+        assert!(rec.rec_load_full("records\\a.rep", &mut host));
+        assert_eq!(rec.dabing.items.len(), 1);
+        assert_eq!(rec.subtitles.items.len(), 1);
+        assert_eq!(rec.morphs.items.len(), 1);
+        assert_eq!(rec.records_pool.iter().flatten().count(), 2); // <none> + tommy
+        assert_eq!(rec.anims.len(), 1);
+
+        // Reuse recorder directly with a trackless `.rep` without an intervening `rec_unload`.
+        assert!(rec.rec_load_full("records\\b.rep", &mut host));
+        assert_eq!(host.released_anims, vec![77]);
+        assert!(rec.dabing.items.is_empty());
+        assert_eq!(rec.dabing.next, 0);
+        assert!(rec.subtitles.items.is_empty());
+        assert_eq!(rec.subtitles.next, 0);
+        assert!(rec.morphs.items.is_empty());
+        assert_eq!(rec.morphs.next, 0);
+        // Only tommy's new slot should be occupied; previous `<none>` slot must not leak.
+        assert_eq!(rec.records_pool.iter().flatten().count(), 1);
     }
 }

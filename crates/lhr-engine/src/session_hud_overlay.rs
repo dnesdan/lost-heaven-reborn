@@ -247,6 +247,33 @@ pub struct CreditsOverlay {
     pub footer_hint: String,
 }
 
+/// 1930s Lost Heaven Grand Prix Racing Championship HUD & modal overlay state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChampionshipHudOverlay {
+    pub phase_label: String,
+    pub round_label: String,
+    pub difficulty_label: String,
+    pub car_label: String,
+    pub best_lap_label: String,
+    pub trophy_banner: Option<String>,
+    /// Sorted standings rows `(driver_name, total_points, formatted_best_lap)`.
+    pub standings: Vec<(String, u32, String)>,
+    pub show_modal: bool,
+    pub footer_hint: String,
+}
+
+fn format_championship_lap_ms(ms: Option<u32>) -> String {
+    match ms {
+        Some(total_ms) => {
+            let mins = total_ms / 60_000;
+            let secs = (total_ms % 60_000) / 1_000;
+            let hundredths = (total_ms % 1_000) / 10;
+            format!("{mins:02}:{secs:02}.{hundredths:02}")
+        }
+        None => "--:--.--".to_string(),
+    }
+}
+
 /// Screen-projected thrown Molotov cocktail or Frag Grenade projectile for HUD FX rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ThrownProjectileHudFx {
@@ -381,6 +408,10 @@ pub struct LiveHudTelemetry {
     /// `true` during in-engine cutscenes to render 1930s widescreen cinema black
     /// letterbox bars while suppressing combat/driving HUD widgets.
     pub cutscene_letterbox: bool,
+    /// Full-screen cutscene fade overlay alpha (`0.0..=1.0`, from `C_recorder` overlay track).
+    pub cutscene_fade_alpha: f32,
+    /// Full-screen cutscene fade overlay RGB color (`0x00RRGGBB` / `0xAARRGGBB`).
+    pub cutscene_fade_color: u32,
     /// Atmospheric rain streak intensity (`0.0..=1.0`, rendered when `> 0.01`).
     pub rain_intensity: f32,
     /// Vehicle exhaust smoke wisp alpha (`0.0..=1.0`, rendered when `in_car && > 0.01`).
@@ -429,6 +460,16 @@ pub struct LiveHudTelemetry {
     pub carcyclopedia: Option<CarcyclopediaHudCard>,
     /// Optional 1930s Mafia parchment/noir Credits screen (`tables/credits.def`).
     pub credits_screen: Option<CreditsOverlay>,
+    /// Active 3-tier Lost Heaven Police pursuit tier (`0=Clear, 1=Ticket, 2=Arrest, 3=Shootout`).
+    pub police_tier: u8,
+    /// Active localized Czech police prompt pill (e.g. `"POLICIE — ZASTAVTE A ZAPLAŤTE POKUTU ($20)"`).
+    pub police_prompt: Option<String>,
+    /// Normalized Tier 2 arrest meter progress (`0.0..=1.0`, rendered when `> 0.01`).
+    pub arrest_progress: f32,
+    /// `true` when Tommy has been busted (`"ZATČEN"` banner instead of `"KONEC HRY"`).
+    pub busted: bool,
+    /// Optional 1930s Lost Heaven Grand Prix Racing Championship HUD strip & setup/standings/podium modal.
+    pub championship_hud: Option<ChampionshipHudOverlay>,
 }
 
 impl Default for LiveHudTelemetry {
@@ -473,6 +514,8 @@ impl Default for LiveHudTelemetry {
             game_over: false,
             status_toast: None,
             cutscene_letterbox: false,
+            cutscene_fade_alpha: 0.0,
+            cutscene_fade_color: 0,
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
@@ -494,6 +537,11 @@ impl Default for LiveHudTelemetry {
             suppress_2d_world_fx: false,
             carcyclopedia: None,
             credits_screen: None,
+            police_tier: 0,
+            police_prompt: None,
+            arrest_progress: 0.0,
+            busted: false,
+            championship_hud: None,
         }
     }
 }
@@ -992,12 +1040,20 @@ pub fn telemetry_from_session_with_text(
     }
 
     let game_state = session.game_state();
-    let mut subtitle_text = resolve_staged_subtitle(game_state.subtitles(), text_db);
+    let tick_state = session.gameplay_tick_state();
+    let cutscene_host = &tick_state.cutscene_host;
+    let mut subtitle_text = cutscene_host
+        .active_subtitle_id
+        .and_then(|id| text_db.and_then(|db| db.lookup_hud_text(id)))
+        .or_else(|| resolve_staged_subtitle(game_state.subtitles(), text_db));
     let mut objective_text = resolve_staged_objective(game_state.objectives(), text_db);
     let mut objective_distance_m = None;
     let mut mission_banner = None;
 
-    let tick_state = session.gameplay_tick_state();
+    let cutscene_letterbox = cutscene_host.is_playing() || cutscene_host.dialog_active;
+    let cutscene_fade_alpha = sanitize_unit(cutscene_host.overlay_fade_alpha);
+    let cutscene_fade_color = cutscene_host.overlay_fade_color;
+
     let active_weapon = tick_state.weapons.active();
     let headlights_on = session.headlights_active();
     let police_alert = tick_state.police_alert;
@@ -1034,7 +1090,7 @@ pub fn telemetry_from_session_with_text(
         }
     }
 
-    if tick_state.autodrom_race.active {
+    if tick_state.autodrom_race.active && !tick_state.championship.active {
         let race = &tick_state.autodrom_race;
         if let Some(obj) = race.objective_text() {
             objective_text = Some(obj);
@@ -1271,6 +1327,121 @@ pub fn telemetry_from_session_with_text(
     let weapon_ammo = (active_weapon.mag_size > 0 || active_weapon.is_throwable)
         .then_some((active_weapon.loaded, active_weapon.reserve));
 
+    let police_tier = tick_state.police_tier();
+    let police_prompt = tick_state.police_prompt().map(str::to_string);
+    let arrest_progress = sanitize_unit(tick_state.police_arrest_progress());
+    let busted = tick_state.is_busted();
+    if let Some(roadblock_pos) = tick_state.police_roadblock_pos() {
+        if roadblock_pos[0].is_finite() && roadblock_pos[2].is_finite() {
+            traffic_blips.push(RadarBlip {
+                world_xz: [roadblock_pos[0], roadblock_pos[2]],
+                kind: RadarBlipKind::Pursuer,
+            });
+        }
+    }
+
+    let championship_hud = if tick_state.championship.active {
+        let champ = &tick_state.championship;
+        let spec = champ.current_round_spec();
+        let show_modal = champ.phase != crate::racing_championship::ChampionshipPhase::Racing;
+        let phase_label = match champ.phase {
+            crate::racing_championship::ChampionshipPhase::PreRaceSetup => {
+                "PŘÍPRAVA ZÁVODU".to_string()
+            }
+            crate::racing_championship::ChampionshipPhase::Racing => format!(
+                "KOLO {}/{}  |  POZICE {}/{}",
+                champ.current_lap.min(spec.laps),
+                spec.laps,
+                champ.live_position,
+                crate::racing_championship::CHAMPIONSHIP_COMPETITOR_COUNT
+            ),
+            crate::racing_championship::ChampionshipPhase::RoundStandings => format!(
+                "POŘADÍ PO ZÁVODĚ {}/{}",
+                champ.round_index + 1,
+                crate::racing_championship::CHAMPIONSHIP_ROUND_COUNT
+            ),
+            crate::racing_championship::ChampionshipPhase::PodiumFinish => {
+                "KONEČNÉ POŘADÍ — STUPNĚ VÍTĚZŮ".to_string()
+            }
+        };
+        let round_label = format!(
+            "ZÁVOD {}/{}: {} ({} KOL)",
+            champ.round_index + 1,
+            crate::racing_championship::CHAMPIONSHIP_ROUND_COUNT,
+            spec.czech_name,
+            spec.laps
+        );
+        let difficulty_label = champ.difficulty.czech_name().to_string();
+        let car_label = champ.car_class.czech_name().to_string();
+        let best_lap_label = format_championship_lap_ms(champ.best_lap_ms);
+        let trophy_banner = champ.podium_trophy().map(str::to_string);
+        let standings = champ
+            .standings()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.name,
+                    row.points,
+                    format_championship_lap_ms(row.best_lap_ms),
+                )
+            })
+            .collect();
+        let footer_hint = match champ.phase {
+            crate::racing_championship::ChampionshipPhase::PreRaceSetup => {
+                "[<- / ->] Vůz   [Nahoru / Dolů] Obtížnost   [Enter] Start".to_string()
+            }
+            crate::racing_championship::ChampionshipPhase::Racing => {
+                "Velká cena Lost Heaven".to_string()
+            }
+            crate::racing_championship::ChampionshipPhase::RoundStandings => {
+                "[Enter] Další závod šampionátu".to_string()
+            }
+            crate::racing_championship::ChampionshipPhase::PodiumFinish => {
+                "[Enter] Nový šampionát   [Esc] Menu".to_string()
+            }
+        };
+
+        if let Some(obj) = champ.objective_text() {
+            objective_text = Some(obj);
+        }
+        objective_distance_m = (champ.phase
+            == crate::racing_championship::ChampionshipPhase::Racing)
+            .then_some(champ.distance_to_checkpoint_m);
+        if mission_banner.is_none() {
+            mission_banner = champ.active_banner().map(str::to_string);
+        }
+        if let Some(cp) = champ.next_checkpoint_xz() {
+            if cp[0].is_finite() && cp[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: cp,
+                    kind: RadarBlipKind::Objective,
+                });
+            }
+        }
+        for &rival in champ.rival_positions_xz() {
+            if rival[0].is_finite() && rival[1].is_finite() {
+                traffic_blips.push(RadarBlip {
+                    world_xz: rival,
+                    kind: RadarBlipKind::Pursuer,
+                });
+            }
+        }
+
+        Some(ChampionshipHudOverlay {
+            phase_label,
+            round_label,
+            difficulty_label,
+            car_label,
+            best_lap_label,
+            trophy_banner,
+            standings,
+            show_modal,
+            footer_hint,
+        })
+    } else {
+        None
+    };
+
     let mut telemetry = LiveHudTelemetry {
         health,
         max_health,
@@ -1312,9 +1483,11 @@ pub fn telemetry_from_session_with_text(
         muzzle_flash_alpha: combat.muzzle_flash_alpha(),
         damage_flash_alpha: combat.damage_flash_alpha(),
         reloading: combat.is_reloading(),
-        game_over: combat.game_over,
+        game_over: combat.game_over || busted,
         status_toast,
-        cutscene_letterbox: false,
+        cutscene_letterbox,
+        cutscene_fade_alpha,
+        cutscene_fade_color,
         rain_intensity: 0.0,
         exhaust_smoke_alpha: 0.0,
         particle_tick: 0,
@@ -1336,6 +1509,11 @@ pub fn telemetry_from_session_with_text(
         suppress_2d_world_fx: false,
         carcyclopedia: None,
         credits_screen: None,
+        police_tier,
+        police_prompt,
+        arrest_progress,
+        busted,
+        championship_hud,
     };
 
     if !tick_state.grenade_explosions.projectiles.is_empty()
@@ -2395,6 +2573,7 @@ pub fn composite_hud_rgba8_with_assets(
 
     if telemetry.cutscene_letterbox {
         draw_cutscene_letterbox(&mut canvas, &layout, telemetry, assets);
+        draw_cutscene_fade_overlay(&mut canvas, telemetry);
         if let Some(ref selector) = telemetry.scene_selector {
             draw_scene_selector_overlay(&mut canvas, selector, assets);
         } else if let Some(ref options) = telemetry.options_menu {
@@ -2430,6 +2609,12 @@ pub fn composite_hud_rgba8_with_assets(
         }
     }
     draw_police_alert_badge(&mut canvas, &layout, telemetry, assets);
+    draw_police_pursuit_overlay(&mut canvas, &layout, telemetry, assets);
+    if let Some(ref champ) = telemetry.championship_hud {
+        if !champ.show_modal {
+            draw_championship_racing_strip(&mut canvas, &layout, telemetry, champ, assets);
+        }
+    }
     let active_mission_banner = telemetry
         .mission_banner
         .as_deref()
@@ -2445,6 +2630,15 @@ pub fn composite_hud_rgba8_with_assets(
     } else if active_chapter_banner.is_some() {
         draw_chapter_banner(&mut canvas, &layout, telemetry, assets);
     }
+    let active_police_prompt = (!telemetry.busted)
+        .then(|| {
+            telemetry
+                .police_prompt
+                .as_deref()
+                .map(clean_hud_localized_text)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
     let toast_duplicates_banner = telemetry
         .status_toast
         .as_deref()
@@ -2458,6 +2652,11 @@ pub fn composite_hud_rgba8_with_assets(
                 || active_chapter_banner
                     .as_deref()
                     .is_some_and(|b| b.to_lowercase() == toast_lower)
+                || active_police_prompt.as_deref().is_some_and(|p| {
+                    let p_lower = p.to_lowercase();
+                    p_lower == toast_lower
+                        || (p_lower.starts_with("policie") && toast_lower.starts_with("policie"))
+                })
         });
     if !toast_duplicates_banner {
         draw_status_toast(&mut canvas, &layout, telemetry, assets);
@@ -2467,16 +2666,19 @@ pub fn composite_hud_rgba8_with_assets(
     draw_interaction_prompt(&mut canvas, &layout, telemetry, assets);
     draw_subtitle_bar(&mut canvas, &layout, telemetry, assets);
     draw_objective_card(&mut canvas, &layout, telemetry, assets);
+    draw_cutscene_fade_overlay(&mut canvas, telemetry);
     if let Some(ref selector) = telemetry.scene_selector {
         draw_scene_selector_overlay(&mut canvas, selector, assets);
     } else if let Some(ref options) = telemetry.options_menu {
         draw_pause_menu_overlay(&mut canvas, options, assets);
     } else if let Some(ref pause) = telemetry.pause_menu {
         draw_pause_menu_overlay(&mut canvas, pause, assets);
+    } else if let Some(champ) = telemetry.championship_hud.as_ref().filter(|c| c.show_modal) {
+        draw_championship_modal_overlay(&mut canvas, champ, assets);
     } else if telemetry.full_map_open {
         draw_full_city_map_overlay(&mut canvas, telemetry, assets);
-    } else if telemetry.game_over {
-        draw_game_over_banner(&mut canvas, &layout, assets);
+    } else if telemetry.game_over || telemetry.busted {
+        draw_game_over_banner(&mut canvas, &layout, telemetry.busted, assets);
     }
 }
 
@@ -4744,6 +4946,28 @@ fn objective_card_geometry(
     })
 }
 
+fn draw_cutscene_fade_overlay(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
+    let alpha = sanitize_unit(telemetry.cutscene_fade_alpha);
+    if alpha <= 0.004 {
+        return;
+    }
+    let color = telemetry.cutscene_fade_color;
+    let r = ((color >> 16) & 0xff) as u8;
+    let g = ((color >> 8) & 0xff) as u8;
+    let b = (color & 0xff) as u8;
+    let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return;
+    }
+    canvas.fill_rect(
+        0.0,
+        0.0,
+        canvas.width as f32,
+        canvas.height as f32,
+        [r, g, b, a],
+    );
+}
+
 fn draw_cutscene_letterbox(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
@@ -5288,6 +5512,586 @@ fn draw_police_alert_badge(
         }
         let hi_h = (1.5 * sc).max(1.0).min(geom.bar_h * 0.4);
         canvas.fill_rect(geom.bar_x, geom.bar_y, fill_w, hi_h, [255, 255, 255, 58]);
+    }
+}
+
+/// Draw crisp crimson-blue brass-framed police prompt pill (Tier 1/2/3) and
+/// prominent `"ZATČENÍ..."` Tier 2 arrest progress bar cleanly below the
+/// top-center police badge.
+fn draw_police_pursuit_overlay(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 || telemetry.busted {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let gap = (6.0 * sc).max(2.0);
+    let badge_bottom =
+        police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap);
+    let mut next_y = badge_bottom;
+    let siren_flip = (telemetry.fps_or_tick / 10).is_multiple_of(2);
+
+    // 1. Police prompt pill (e.g. "POLICIE — ZASTAVTE A ZAPLAŤTE POKUTU ($20)").
+    if let Some(prompt_raw) = telemetry.police_prompt.as_deref() {
+        let prompt = clean_hud_localized_text(prompt_raw);
+        if !prompt.is_empty() {
+            let font = hud_font(assets);
+            let line_h = (12.5 * sc).clamp(8.5, 14.5);
+            let pad_x = (14.0 * sc).max(4.0);
+            let pad_y = (6.0 * sc).max(2.0);
+            let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
+            let max_pill_w = ((w - 2.0 * radar_right).max(w * 0.52))
+                .min((w - (12.0 * sc).max(4.0)).max(12.0))
+                .max(12.0);
+            let inner_w = (max_pill_w - 2.0 * pad_x).max(6.0);
+            let max_chars = ((inner_w / 6.0).floor() as usize).max(8);
+            let label = truncate_with_ellipsis(&prompt, max_chars);
+            let tw = measure_hud_text(&label, font, line_h, 1);
+            let pill_w = (tw + 2.0 * pad_x + (12.0 * sc).max(4.0))
+                .clamp((48.0 * sc).min(max_pill_w), max_pill_w);
+            let pill_h = (line_h + 2.0 * pad_y).min((h * 0.16).max(6.0)).max(6.0);
+            let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
+            let y = next_y.clamp(0.0, (h - pill_h).max(0.0));
+
+            let bg_col = if telemetry.police_tier >= 3 {
+                [56, 12, 18, 238]
+            } else if telemetry.police_tier == 2 {
+                [24, 18, 46, 236]
+            } else {
+                COL_POLICE_NAVY_BG
+            };
+            canvas.fill_rect(x + 2.0 * sc, y + 2.0 * sc, pill_w, pill_h, [0, 0, 0, 145]);
+            canvas.fill_rect(x, y, pill_w, pill_h, bg_col);
+            let border_t = (1.6 * sc).max(1.0);
+            canvas.stroke_rect(x, y, pill_w, pill_h, border_t, COL_BRASS_HIGHLIGHT);
+
+            // Flanking crimson & police-blue vertical accent strips.
+            let accent_w = (3.5 * sc).max(1.5).min((pill_w * 0.12).max(1.0));
+            let inner_h = (pill_h - 2.0 * border_t).max(1.0);
+            let (left_col, right_col) = if siren_flip {
+                (COL_POLICE_SIREN_RED, COL_POLICE_SIREN_BLUE)
+            } else {
+                (COL_POLICE_SIREN_BLUE, COL_POLICE_SIREN_RED)
+            };
+            canvas.fill_rect(x + border_t, y + border_t, accent_w, inner_h, left_col);
+            canvas.fill_rect(
+                (x + pill_w - border_t - accent_w).max(x),
+                y + border_t,
+                accent_w,
+                inner_h,
+                right_col,
+            );
+
+            if sc >= 0.45 {
+                let tx = x + (pill_w - tw) * 0.5;
+                let glyph_h = if font.is_some() { line_h } else { 7.0 };
+                let ty = y + (pill_h - glyph_h) * 0.5;
+                let text_col = if telemetry.police_tier >= 2 {
+                    COL_IVORY_BRIGHT
+                } else {
+                    COL_BRASS_HIGHLIGHT
+                };
+                canvas.draw_hud_text(tx, ty, &label, font, line_h, 1, text_col, true);
+            }
+            next_y = y + pill_h + gap;
+        }
+    }
+
+    // 2. Prominent Tier 2 "ZATČENÍ..." crimson/blue progress bar when arrest_progress > 0.01.
+    let arrest = sanitize_unit(telemetry.arrest_progress);
+    if arrest > 0.01 {
+        let box_w = (240.0 * sc)
+            .min((w * 0.62).max(16.0))
+            .min((w - (12.0 * sc).max(4.0)).max(12.0))
+            .max(12.0);
+        let box_h = (34.0 * sc).min((h * 0.20).max(8.0)).max(8.0);
+        let x = ((w - box_w) * 0.5).clamp(0.0, (w - box_w).max(0.0));
+        let y = next_y.clamp(0.0, (h - box_h).max(0.0));
+        let pad_x = (10.0 * sc).max(2.0);
+        let pad_y = (5.0 * sc).max(1.5);
+
+        canvas.fill_rect(x + 2.0 * sc, y + 2.5 * sc, box_w, box_h, [0, 0, 0, 155]);
+        canvas.fill_rect(x, y, box_w, box_h, [34, 12, 24, 240]);
+        let border_t = (1.8 * sc).max(1.0);
+        canvas.stroke_rect(x, y, box_w, box_h, border_t, COL_CRIMSON_BRIGHT);
+        if box_w > 12.0 && box_h > 10.0 {
+            canvas.stroke_rect(
+                x + border_t,
+                y + border_t,
+                (box_w - 2.0 * border_t).max(1.0),
+                (box_h - 2.0 * border_t).max(1.0),
+                (0.9 * sc).max(0.6),
+                COL_BRASS_HIGHLIGHT,
+            );
+        }
+
+        if sc >= 0.45 {
+            let font = hud_font(assets);
+            let label = "ZATČENÍ...";
+            let line_h = (12.0 * sc).clamp(8.5, 14.0);
+            let tw = measure_hud_text(label, font, line_h, 1);
+            let tx = x + (box_w - tw) * 0.5;
+            let ty = y + (pad_y * 0.65).max(1.0);
+            canvas.draw_hud_text(tx, ty, label, font, line_h, 1, COL_IVORY_BRIGHT, true);
+        }
+
+        let bar_x = (x + pad_x).min(x + box_w);
+        let bar_w = (box_w - 2.0 * pad_x).max(2.0);
+        let bar_h = (9.0 * sc).max(2.5).min((box_h * 0.36).max(2.0));
+        let bar_y = (y + box_h - pad_y - bar_h).clamp(y + 1.0, (y + box_h - bar_h).max(y));
+        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_PANEL_RECESS);
+        canvas.stroke_rect(
+            bar_x - 1.0,
+            bar_y - 1.0,
+            bar_w + 2.0,
+            bar_h + 2.0,
+            1.0,
+            COL_BRASS_OUTER,
+        );
+
+        let fill_w = (bar_w * arrest).max(1.0);
+        let ix0 = bar_x.floor() as i32;
+        let ix1 = (bar_x + fill_w).ceil() as i32;
+        let scroll = (telemetry.fps_or_tick / 2) % 14;
+        for px in ix0..ix1 {
+            let local = ((px - ix0).max(0) as u64 + scroll) % 14;
+            let stripe_col = if local < 7 {
+                COL_POLICE_SIREN_RED
+            } else {
+                COL_POLICE_SIREN_BLUE
+            };
+            canvas.fill_rect(px as f32, bar_y, 1.0, bar_h, stripe_col);
+        }
+        let hi_h = (2.0 * sc).max(1.0).min(bar_h * 0.4);
+        canvas.fill_rect(bar_x, bar_y, fill_w, hi_h, [255, 255, 255, 76]);
+    }
+}
+
+/// Compact top-center 1930s Grand Prix racing strip rendered during active
+/// Lost Heaven Racing Championship laps.
+fn draw_championship_racing_strip(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    champ: &ChampionshipHudOverlay,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = layout.scale;
+    let margin = (14.0 * sc).max(2.0);
+    let top_y = police_alert_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
+        .map_or(margin, |g| g.y + g.h + (6.0 * sc).max(2.0));
+
+    let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
+    let corridor_w = (w - 2.0 * radar_right).max(w * 0.50);
+    let strip_w = (440.0 * sc)
+        .min(corridor_w)
+        .min((w - 2.0 * margin).max(14.0))
+        .max(14.0);
+    let strip_h = (42.0 * sc).min((h * 0.22).max(10.0)).max(10.0);
+    let x = ((w - strip_w) * 0.5).clamp(0.0, (w - strip_w).max(0.0));
+    let y = top_y.clamp(0.0, (h - strip_h).max(0.0));
+
+    canvas.fill_rect(x + 2.0 * sc, y + 2.5 * sc, strip_w, strip_h, [0, 0, 0, 145]);
+    canvas.fill_rect(x, y, strip_w, strip_h, [26, 14, 12, 232]);
+    let border_t = (1.6 * sc).max(1.0);
+    canvas.stroke_rect(x, y, strip_w, strip_h, border_t, COL_BRASS_HIGHLIGHT);
+    if strip_w > 14.0 && strip_h > 12.0 {
+        let inset = border_t + (1.2 * sc).max(0.8);
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            (strip_w - 2.0 * inset).max(1.0),
+            (strip_h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.6),
+            COL_CRIMSON,
+        );
+    }
+
+    if sc >= 0.45 {
+        let font = hud_font(assets);
+        let top_h = (12.0 * sc).clamp(8.5, 14.0);
+        let bot_h = (10.5 * sc).clamp(8.0, 12.5);
+        let inner_w = (strip_w - (18.0 * sc).max(6.0)).max(8.0);
+        let max_chars = ((inner_w / 6.0).floor() as usize).max(10);
+
+        let line1_raw = format!("{}  |  {}", champ.round_label, champ.phase_label);
+        let line1 = truncate_with_ellipsis(&clean_hud_localized_text(&line1_raw), max_chars);
+        let w1 = measure_hud_text(&line1, font, top_h, 1);
+        canvas.draw_hud_text(
+            x + (strip_w - w1) * 0.5,
+            y + (4.5 * sc).max(1.5),
+            &line1,
+            font,
+            top_h,
+            1,
+            COL_BRASS_HIGHLIGHT,
+            true,
+        );
+
+        let line2_raw = format!(
+            "VŮZ: {}  |  OBTÍŽNOST: {}  |  NEJ. KOLO: {}",
+            champ.car_label, champ.difficulty_label, champ.best_lap_label
+        );
+        let line2 = truncate_with_ellipsis(&clean_hud_localized_text(&line2_raw), max_chars);
+        let w2 = measure_hud_text(&line2, font, bot_h, 1);
+        canvas.draw_hud_text(
+            x + (strip_w - w2) * 0.5,
+            y + strip_h * 0.52,
+            &line2,
+            font,
+            bot_h,
+            1,
+            COL_IVORY,
+            true,
+        );
+    }
+}
+
+/// 1930s parchment/crimson **Velká cena Lost Heaven** championship modal
+/// rendered during `PreRaceSetup`, `RoundStandings`, and `PodiumFinish`.
+fn draw_championship_modal_overlay(
+    canvas: &mut Canvas<'_>,
+    champ: &ChampionshipHudOverlay,
+    assets: Option<&MafiaHudAssets>,
+) {
+    if canvas.width <= 0 || canvas.height <= 0 {
+        return;
+    }
+    let w = canvas.width as f32;
+    let h = canvas.height as f32;
+    let sc = (w / 960.0).min(h / 640.0).clamp(0.20, 1.15);
+    let paper_tex = assets.and_then(|a| a.menu_paper.as_ref());
+
+    // 1. Dark cinema scrim.
+    canvas.fill_rect(0.0, 0.0, w, h, COL_MODAL_SCRIM);
+
+    // 2. Centered 1930s parchment panel.
+    let modal_w = (580.0 * sc).min((w * 0.90).max(20.0)).max(16.0);
+    let modal_h = (420.0 * sc).min((h * 0.88).max(20.0)).max(16.0);
+    let x = ((w - modal_w) * 0.5).clamp(0.0, (w - modal_w).max(0.0));
+    let y = ((h - modal_h) * 0.5).clamp(0.0, (h - modal_h).max(0.0));
+    let pad_x = (22.0 * sc).max(4.0);
+
+    canvas.fill_rect(x + 6.0 * sc, y + 7.0 * sc, modal_w, modal_h, [0, 0, 0, 180]);
+    canvas.fill_rect(x, y, modal_w, modal_h, COL_PARCHMENT_BG);
+    if let Some(paper) = paper_tex {
+        blit_texture_region(
+            canvas.rgba,
+            canvas.width as u32,
+            canvas.height as u32,
+            paper,
+            [0, 0, paper.width, paper.height],
+            [
+                x.round() as i32,
+                y.round() as i32,
+                modal_w.round().max(1.0) as i32,
+                modal_h.round().max(1.0) as i32,
+            ],
+            false,
+            0.94,
+        );
+    }
+
+    // 3. Crimson Art Deco header bar.
+    let header_h = (64.0 * sc).min(modal_h * 0.24).max(8.0);
+    canvas.fill_rect(x, y, modal_w, header_h, COL_PARCHMENT_HEADER_BG);
+
+    // Double sepia/brass Art Deco borders + corner squares.
+    let outer_t = (2.4 * sc.clamp(0.65, 1.2)).max(1.0);
+    canvas.stroke_rect(x, y, modal_w, modal_h, outer_t, COL_PARCHMENT_BORDER_OUTER);
+    if modal_w > 18.0 && modal_h > 18.0 {
+        let inset = outer_t + (3.2 * sc.clamp(0.65, 1.2)).max(1.5);
+        canvas.stroke_rect(
+            x + inset,
+            y + inset,
+            (modal_w - 2.0 * inset).max(1.0),
+            (modal_h - 2.0 * inset).max(1.0),
+            (1.2 * sc.clamp(0.65, 1.2)).max(0.8),
+            COL_BRASS_OUTER,
+        );
+        let cs = (5.0 * sc.clamp(0.65, 1.2)).max(2.0);
+        canvas.fill_rect(x + inset, y + inset, cs, cs, COL_BRASS_HIGHLIGHT);
+        canvas.fill_rect(
+            (x + modal_w - inset - cs).max(x),
+            y + inset,
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            x + inset,
+            (y + modal_h - inset - cs).max(y),
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+        canvas.fill_rect(
+            (x + modal_w - inset - cs).max(x),
+            (y + modal_h - inset - cs).max(y),
+            cs,
+            cs,
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    let footer_h = (34.0 * sc).min(modal_h * 0.16).max(6.0);
+    let footer_y = (y + modal_h - footer_h).max(y + header_h);
+    canvas.fill_rect(
+        x + pad_x,
+        footer_y,
+        (modal_w - 2.0 * pad_x).max(1.0),
+        (1.2 * sc).max(0.8),
+        COL_PARCHMENT_BORDER_INNER,
+    );
+
+    if sc < 0.35 {
+        return;
+    }
+
+    let t_font = title_font(assets);
+    let m_font = menu_font(assets);
+    let h_font = hud_font(assets);
+    let inner_w = (modal_w - 2.0 * pad_x).max(12.0);
+    let max_body_chars = ((inner_w / 6.0).floor() as usize).max(12);
+
+    // Header title + phase subtitle.
+    let title = "VELKÁ CENA LOST HEAVEN";
+    let title_h = (22.0 * sc).clamp(11.0, 28.0);
+    let title_scale = if modal_w >= 420.0 { 2 } else { 1 };
+    let tw = measure_hud_text(title, t_font, title_h, title_scale);
+    canvas.draw_hud_text(
+        x + (modal_w - tw) * 0.5,
+        y + (8.0 * sc).max(2.0),
+        title,
+        t_font,
+        title_h,
+        title_scale,
+        COL_BRASS_HIGHLIGHT,
+        true,
+    );
+    let sub_h = (12.0 * sc).clamp(8.5, 14.5);
+    let phase_clean = truncate_with_ellipsis(
+        &clean_hud_localized_text(&champ.phase_label),
+        max_body_chars,
+    );
+    let pw = measure_hud_text(&phase_clean, h_font, sub_h, 1);
+    canvas.draw_hud_text(
+        x + (modal_w - pw) * 0.5,
+        y + header_h - sub_h - (6.0 * sc).max(2.0),
+        &phase_clean,
+        h_font,
+        sub_h,
+        1,
+        COL_IVORY_BRIGHT,
+        true,
+    );
+
+    let mut cur_y = y + header_h + (12.0 * sc).max(3.0);
+
+    // Optional gold/crimson trophy ribbon on PodiumFinish.
+    if let Some(ref trophy_raw) = champ.trophy_banner {
+        let trophy = truncate_with_ellipsis(&clean_hud_localized_text(trophy_raw), max_body_chars);
+        if !trophy.is_empty() {
+            let rib_h = (34.0 * sc)
+                .min((footer_y - cur_y).max(8.0) * 0.30)
+                .max(10.0);
+            canvas.fill_rect(x + pad_x, cur_y, inner_w, rib_h, COL_CRIMSON);
+            canvas.stroke_rect(
+                x + pad_x,
+                cur_y,
+                inner_w,
+                rib_h,
+                (1.5 * sc).max(1.0),
+                COL_BRASS_HIGHLIGHT,
+            );
+            let rib_text_h = (13.5 * sc).clamp(9.0, 16.0);
+            let rw = measure_hud_text(&trophy, m_font, rib_text_h, 1);
+            let glyph_h = if m_font.is_some() { rib_text_h } else { 7.0 };
+            canvas.draw_hud_text(
+                x + (modal_w - rw) * 0.5,
+                cur_y + (rib_h - glyph_h) * 0.5,
+                &trophy,
+                m_font,
+                rib_text_h,
+                1,
+                COL_BRASS_HIGHLIGHT,
+                true,
+            );
+            cur_y += rib_h + (10.0 * sc).max(3.0);
+        }
+    }
+
+    // Round / Car / Difficulty info strip.
+    let info_h = (58.0 * sc)
+        .min((footer_y - cur_y).max(12.0) * 0.42)
+        .max(12.0);
+    canvas.fill_rect(x + pad_x, cur_y, inner_w, info_h, [206, 184, 146, 210]);
+    canvas.stroke_rect(
+        x + pad_x,
+        cur_y,
+        inner_w,
+        info_h,
+        (1.0 * sc).max(0.8),
+        COL_PARCHMENT_BORDER_INNER,
+    );
+    let info_line_h = (13.0 * sc).clamp(8.5, 15.5);
+    let round_line = truncate_with_ellipsis(
+        &clean_hud_localized_text(&champ.round_label),
+        max_body_chars,
+    );
+    canvas.draw_hud_text(
+        x + pad_x + (10.0 * sc).max(3.0),
+        cur_y + (6.0 * sc).max(2.0),
+        &round_line,
+        m_font,
+        info_line_h,
+        1,
+        [124, 18, 14, 255],
+        false,
+    );
+    let setup_line_raw = format!(
+        "VŮZ: < {} >   |   OBTÍŽNOST: < {} >",
+        champ.car_label, champ.difficulty_label
+    );
+    let setup_line =
+        truncate_with_ellipsis(&clean_hud_localized_text(&setup_line_raw), max_body_chars);
+    canvas.draw_hud_text(
+        x + pad_x + (10.0 * sc).max(3.0),
+        cur_y + info_h * 0.52,
+        &setup_line,
+        h_font,
+        (12.0 * sc).clamp(8.5, 14.0),
+        1,
+        COL_PARCHMENT_INK,
+        false,
+    );
+    cur_y += info_h + (10.0 * sc).max(3.0);
+
+    // 4-driver standings / starting grid table.
+    let avail_table_h = (footer_y - cur_y - (8.0 * sc).max(2.0)).max(0.0);
+    if !champ.standings.is_empty() && avail_table_h >= 16.0 {
+        let header_row_h = (20.0 * sc).min(avail_table_h * 0.28).max(8.0);
+        canvas.fill_rect(x + pad_x, cur_y, inner_w, header_row_h, [92, 62, 34, 215]);
+        let col_h = (11.5 * sc).clamp(8.0, 13.5);
+        let col_ty = cur_y + (header_row_h - if h_font.is_some() { col_h } else { 7.0 }) * 0.5;
+        canvas.draw_hud_text(
+            x + pad_x + (10.0 * sc).max(3.0),
+            col_ty,
+            "POŘ.  JEZDEC",
+            h_font,
+            col_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
+        let right_hdr = "BODY   NEJ. KOLO";
+        let rhw = measure_hud_text(right_hdr, h_font, col_h, 1);
+        canvas.draw_hud_text(
+            (x + pad_x + inner_w - rhw - (10.0 * sc).max(3.0)).max(x + pad_x),
+            col_ty,
+            right_hdr,
+            h_font,
+            col_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
+        cur_y += header_row_h + (2.0 * sc).max(1.0);
+
+        let rows_to_show = champ.standings.len().min(4);
+        let rem_h = (footer_y - cur_y - (6.0 * sc).max(2.0)).max(8.0);
+        let row_h = (rem_h / rows_to_show as f32).clamp(10.0, (32.0 * sc).max(12.0));
+        let row_font_h = (13.0 * sc).clamp(8.5, 15.0);
+        for (idx, (name, pts, best_lap)) in champ.standings.iter().take(rows_to_show).enumerate() {
+            let ry = cur_y + idx as f32 * row_h;
+            if ry + row_h > footer_y {
+                break;
+            }
+            let is_tommy = name.to_ascii_lowercase().contains("tommy");
+            let row_bg = if is_tommy {
+                [144, 26, 20, 224]
+            } else if idx % 2 == 0 {
+                [214, 194, 158, 190]
+            } else {
+                [198, 176, 138, 185]
+            };
+            canvas.fill_rect(x + pad_x, ry, inner_w, (row_h - 2.0).max(4.0), row_bg);
+            if is_tommy {
+                canvas.stroke_rect(
+                    x + pad_x,
+                    ry,
+                    inner_w,
+                    (row_h - 2.0).max(4.0),
+                    1.0,
+                    COL_BRASS_HIGHLIGHT,
+                );
+            }
+            let text_col = if is_tommy {
+                COL_IVORY_BRIGHT
+            } else {
+                COL_PARCHMENT_INK
+            };
+            let glyph_h = if h_font.is_some() { row_font_h } else { 7.0 };
+            let rty = ry + ((row_h - 2.0).max(4.0) - glyph_h) * 0.5;
+            let left_txt = truncate_with_ellipsis(
+                &format!("{}.  {}", idx + 1, clean_hud_localized_text(name)),
+                (max_body_chars * 2 / 3).max(8),
+            );
+            canvas.draw_hud_text(
+                x + pad_x + (10.0 * sc).max(3.0),
+                rty,
+                &left_txt,
+                h_font,
+                row_font_h,
+                1,
+                text_col,
+                is_tommy,
+            );
+            let right_txt = format!("{pts:>2} b.   {best_lap}");
+            let rtw = measure_hud_text(&right_txt, h_font, row_font_h, 1);
+            canvas.draw_hud_text(
+                (x + pad_x + inner_w - rtw - (10.0 * sc).max(3.0)).max(x + pad_x),
+                rty,
+                &right_txt,
+                h_font,
+                row_font_h,
+                1,
+                text_col,
+                is_tommy,
+            );
+        }
+    }
+
+    // Footer control hint.
+    let footer_clean = truncate_with_ellipsis(
+        &clean_hud_localized_text(&champ.footer_hint),
+        max_body_chars,
+    );
+    if !footer_clean.is_empty() {
+        let fh = (11.5 * sc).clamp(8.0, 14.0);
+        let fw = measure_hud_text(&footer_clean, h_font, fh, 1);
+        let glyph_h = if h_font.is_some() { fh } else { 7.0 };
+        canvas.draw_hud_text(
+            x + (modal_w - fw) * 0.5,
+            footer_y + (footer_h - glyph_h) * 0.5,
+            &footer_clean,
+            h_font,
+            fh,
+            1,
+            COL_PARCHMENT_MUTED_INK,
+            false,
+        );
     }
 }
 
@@ -5987,6 +6791,65 @@ fn draw_cash_badge(
     }
 }
 
+/// Compute the lowest occupied Y coordinate among top-center status widgets
+/// (police alert badge, police pursuit prompt + arrest bar, and championship
+/// racing strip) so banners, toasts, and tram badges stack cleanly underneath
+/// without overlapping.
+fn top_center_status_bottom(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+) -> Option<f32> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let h = height as f32;
+    let sc = layout.scale;
+    let gap = (6.0 * sc).max(2.0);
+    let badge_geom = police_alert_geometry(width, height, layout, telemetry);
+    let mut bottom = badge_geom.as_ref().map(|g| g.y + g.h);
+
+    if !telemetry.busted {
+        let mut next_y = badge_geom
+            .as_ref()
+            .map_or((16.0 * sc).max(2.0), |g| g.y + g.h + gap);
+        if telemetry
+            .police_prompt
+            .as_deref()
+            .map(clean_hud_localized_text)
+            .is_some_and(|p| !p.is_empty())
+        {
+            let line_h = (12.5 * sc).clamp(8.5, 14.5);
+            let pad_y = (6.0 * sc).max(2.0);
+            let pill_h = (line_h + 2.0 * pad_y).min((h * 0.16).max(6.0)).max(6.0);
+            let y = next_y.clamp(0.0, (h - pill_h).max(0.0));
+            let pill_bottom = y + pill_h;
+            bottom = Some(bottom.map_or(pill_bottom, |b| b.max(pill_bottom)));
+            next_y = pill_bottom + gap;
+        }
+        if sanitize_unit(telemetry.arrest_progress) > 0.01 {
+            let box_h = (34.0 * sc).min((h * 0.20).max(8.0)).max(8.0);
+            let y = next_y.clamp(0.0, (h - box_h).max(0.0));
+            let box_bottom = y + box_h;
+            bottom = Some(bottom.map_or(box_bottom, |b| b.max(box_bottom)));
+        }
+    }
+
+    if let Some(ref champ) = telemetry.championship_hud {
+        if !champ.show_modal {
+            let margin = (14.0 * sc).max(2.0);
+            let strip_top = badge_geom.as_ref().map_or(margin, |g| g.y + g.h + gap);
+            let strip_h = (42.0 * sc).min((h * 0.22).max(10.0)).max(10.0);
+            let y = strip_top.clamp(0.0, (h - strip_h).max(0.0));
+            let strip_bottom = y + strip_h;
+            bottom = Some(bottom.map_or(strip_bottom, |b| b.max(strip_bottom)));
+        }
+    }
+
+    bottom
+}
+
 /// Centered top status toast pill (dark mahogany + gold trim + warm cream text).
 fn draw_status_toast(
     canvas: &mut Canvas<'_>,
@@ -6026,6 +6889,14 @@ fn draw_status_toast(
         .max(8.0);
     let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
     let mut y = (78.0 * sc).clamp(0.0, (h - pill_h).max(0.0));
+    if let Some(top_bottom) =
+        top_center_status_bottom(canvas.width as u32, canvas.height as u32, layout, telemetry)
+    {
+        let below_status = top_bottom + (6.0 * sc).max(2.0);
+        if below_status > y {
+            y = below_status.clamp(0.0, (h - pill_h).max(0.0));
+        }
+    }
     if let Some(banner) =
         mission_banner_geometry(canvas.width as u32, canvas.height as u32, layout, telemetry)
     {
@@ -7245,10 +8116,11 @@ fn draw_damage_flash(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetry) {
     }
 }
 
-/// Dramatic 1930s Mafia dark-vignette `"KONEC HRY"` Game Over banner.
+/// Dramatic 1930s Mafia dark-vignette `"KONEC HRY"` Game Over or `"ZATČEN"` Busted banner.
 fn draw_game_over_banner(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
+    busted: bool,
     assets: Option<&MafiaHudAssets>,
 ) {
     if canvas.width <= 0 || canvas.height <= 0 {
@@ -7258,15 +8130,20 @@ fn draw_game_over_banner(
     let h = canvas.height as f32;
     let sc = layout.scale;
 
-    // Dramatic dark-crimson translucent scrim over the viewport.
-    canvas.fill_rect(0.0, 0.0, w, h, [10, 5, 5, 162]);
+    // Dramatic dark-crimson (or police navy-crimson when busted) translucent scrim.
+    let scrim_col = if busted {
+        [8, 10, 22, 168]
+    } else {
+        [10, 5, 5, 162]
+    };
+    canvas.fill_rect(0.0, 0.0, w, h, scrim_col);
 
     let banner_w = (380.0 * sc).min((w * 0.86).max(16.0)).max(10.0);
     let banner_h = (98.0 * sc).min((h * 0.44).max(12.0)).max(8.0);
     let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
     let y = ((h - banner_h) * 0.5).clamp(0.0, (h - banner_h).max(0.0));
 
-    // Drop shadow + deep crimson-mahogany banner body.
+    // Drop shadow + deep crimson-mahogany (or police navy) banner body.
     canvas.fill_rect(
         x + 3.0 * sc,
         y + 3.5 * sc,
@@ -7274,7 +8151,12 @@ fn draw_game_over_banner(
         banner_h,
         [0, 0, 0, 175],
     );
-    canvas.fill_rect(x, y, banner_w, banner_h, COL_MISSION_BANNER_BG);
+    let body_bg = if busted {
+        COL_POLICE_NAVY_WANTED_BG
+    } else {
+        COL_MISSION_BANNER_BG
+    };
+    canvas.fill_rect(x, y, banner_w, banner_h, body_bg);
 
     let outer_t = (2.0 * sc).max(1.0);
     canvas.stroke_rect(x, y, banner_w, banner_h, outer_t, COL_BRASS_OUTER);
@@ -7283,13 +8165,12 @@ fn draw_game_over_banner(
         let inset = outer_t + (2.5 * sc).max(1.0);
         let inner_w = (banner_w - 2.0 * inset).max(1.0);
         let inner_h = (banner_h - 2.0 * inset).max(1.0);
-        canvas.fill_rect(
-            x + inset,
-            y + inset,
-            inner_w,
-            inner_h,
-            COL_MISSION_BANNER_INNER,
-        );
+        let inner_bg = if busted {
+            [36, 14, 34, 228]
+        } else {
+            COL_MISSION_BANNER_INNER
+        };
+        canvas.fill_rect(x + inset, y + inset, inner_w, inner_h, inner_bg);
         canvas.stroke_rect(
             x + inset,
             y + inset,
@@ -7316,7 +8197,7 @@ fn draw_game_over_banner(
     if sc >= 0.40 {
         let t_font = title_font(assets);
         let h_font = hud_font(assets);
-        let title = "KONEC HRY";
+        let title = if busted { "ZATČEN" } else { "KONEC HRY" };
         let subtitle = "STISKNI R PRO RESTART";
 
         let title_scale = if canvas.width >= 960 {
@@ -7435,11 +8316,12 @@ fn mission_banner_geometry(
     let banner_h = (text_block_h + 2.0 * pad_y).min((h * 0.24).max(10.0));
 
     let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
-    let base_y = if let Some(pol) = police_alert_geometry(width, height, layout, telemetry) {
-        pol.y + pol.h + (8.0 * sc).max(2.0)
-    } else {
-        margin
-    };
+    let base_y =
+        if let Some(top_bottom) = top_center_status_bottom(width, height, layout, telemetry) {
+            top_bottom + (8.0 * sc).max(2.0)
+        } else {
+            margin
+        };
     let y = base_y.clamp(0.0, (h - banner_h).max(0.0));
 
     Some(MissionBannerGeometry {
@@ -7628,8 +8510,8 @@ fn chapter_banner_geometry(
     let x = ((w - banner_w) * 0.5).clamp(0.0, (w - banner_w).max(0.0));
     let base_y = if let Some(mb) = mission_banner_geometry(width, height, layout, telemetry) {
         mb.y + mb.h + (8.0 * sc).max(2.0)
-    } else if let Some(pol) = police_alert_geometry(width, height, layout, telemetry) {
-        pol.y + pol.h + (8.0 * sc).max(2.0)
+    } else if let Some(top_bottom) = top_center_status_bottom(width, height, layout, telemetry) {
+        top_bottom + (8.0 * sc).max(2.0)
     } else {
         margin + (4.0 * sc).max(1.0)
     };
@@ -8102,8 +8984,8 @@ fn tram_badge_geometry(
     let x = ((w - badge_w) * 0.5).clamp(0.0, (w - badge_w).max(0.0));
 
     let mut y = (18.0 * sc).clamp(0.0, (h - badge_h).max(0.0));
-    if let Some(police) = police_alert_geometry(width, height, layout, telemetry) {
-        let below = police.y + police.h + (6.0 * sc).max(2.0);
+    if let Some(top_bottom) = top_center_status_bottom(width, height, layout, telemetry) {
+        let below = top_bottom + (6.0 * sc).max(2.0);
         if below > y {
             y = below.clamp(0.0, (h - badge_h).max(0.0));
         }
@@ -10751,6 +11633,8 @@ mod tests {
             game_over: false,
             status_toast: None,
             cutscene_letterbox: false,
+            cutscene_fade_alpha: 0.0,
+            cutscene_fade_color: 0,
             rain_intensity: 0.0,
             exhaust_smoke_alpha: 0.0,
             particle_tick: 0,
@@ -10772,6 +11656,11 @@ mod tests {
             suppress_2d_world_fx: false,
             carcyclopedia: None,
             credits_screen: None,
+            police_tier: 0,
+            police_prompt: None,
+            arrest_progress: 0.0,
+            busted: false,
+            championship_hud: None,
         }
     }
 
@@ -14194,6 +15083,185 @@ mod tests {
         assert_eq!(
             rgba_chapter_only, rgba_chapter_dup,
             "status_toast duplicating chapter_banner (case-insensitive) must be suppressed"
+        );
+    }
+
+    #[test]
+    fn milestone43_police_ticket_arrest_busted_and_championship_hud_overlays() {
+        let (w, h) = (1280u32, 720u32);
+        let assets = synthetic_hud_assets();
+
+        // 1. Tier 1 Ticket prompt pill renders cleanly below top-center police badge.
+        let mut base = LiveHudTelemetry {
+            police_alert: PoliceAlertKind::Speeding,
+            police_progress: 0.4,
+            police_tier: 1,
+            fps_or_tick: 24,
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_no_prompt = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_no_prompt, w, h, &base);
+
+        base.police_prompt = Some("POLICIE — ZASTAVTE A ZAPLAŤTE POKUTU ($20)".into());
+        let mut rgba_ticket = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_ticket, w, h, &base);
+        assert_ne!(
+            rgba_no_prompt, rgba_ticket,
+            "Tier 1 ticket prompt pill must paint visible pixels below the police badge"
+        );
+        assert!(
+            count_nonzero_alpha(&rgba_ticket, w, 340, 50, 940, 115) > 1_000,
+            "ticket prompt pill region must contain rendered pixels"
+        );
+
+        // 2. Tier 2 Arrest progress bar ("ZATČENÍ...") grows visibly with arrest_progress.
+        let mut arrest_low = LiveHudTelemetry {
+            police_alert: PoliceAlertKind::Wanted,
+            police_progress: 0.65,
+            police_tier: 2,
+            police_prompt: Some("ZATČENÍ...".into()),
+            arrest_progress: 0.25,
+            fps_or_tick: 40,
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_arrest_low = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_arrest_low, w, h, &arrest_low);
+
+        arrest_low.arrest_progress = 0.85;
+        let mut rgba_arrest_high = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_arrest_high, w, h, &arrest_low);
+        assert_ne!(
+            rgba_arrest_low, rgba_arrest_high,
+            "increasing arrest_progress must advance the ZATČENÍ progress bar"
+        );
+
+        // 3. Busted banner ("ZATČEN") renders distinct pixels from standard "KONEC HRY".
+        let dead_tel = LiveHudTelemetry {
+            game_over: true,
+            busted: false,
+            ..LiveHudTelemetry::default()
+        };
+        let busted_tel = LiveHudTelemetry {
+            game_over: true,
+            busted: true,
+            police_tier: 2,
+            arrest_progress: 1.0,
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_dead = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut rgba_busted = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_dead, w, h, &dead_tel);
+        composite_hud_rgba8(&mut rgba_busted, w, h, &busted_tel);
+        assert_ne!(
+            rgba_dead, rgba_busted,
+            "ZATČEN busted banner must differ visually from KONEC HRY"
+        );
+        assert!(count_nonzero_alpha(&rgba_busted, w, 400, 290, 880, 430) > 20_000);
+
+        // 4. Racing Championship racing strip + Standings/Podium parchment modal.
+        let standings = vec![
+            ("Tommy Angelo".to_string(), 30, "01:12.40".to_string()),
+            ("Martin Lichtenberg".to_string(), 24, "01:13.85".to_string()),
+            ("Mark Greenway".to_string(), 19, "01:15.10".to_string()),
+            ("David Vincent".to_string(), 15, "01:16.90".to_string()),
+        ];
+        let racing_strip_tel = LiveHudTelemetry {
+            in_car: true,
+            speed_kmh: 142.0,
+            championship_hud: Some(ChampionshipHudOverlay {
+                phase_label: "KOLO 2/3  |  POZICE 1/4".into(),
+                round_label: "ZÁVOD 1/3: Autodrom — Klasický okruh (3 KOL)".into(),
+                difficulty_label: "Střední (1.00x)".into(),
+                car_label: "Brubaker 4WD".into(),
+                best_lap_label: "01:12.40".into(),
+                trophy_banner: None,
+                standings: standings.clone(),
+                show_modal: false,
+                footer_hint: "Velká cena Lost Heaven".into(),
+            }),
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_strip = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba_strip, w, h, &racing_strip_tel, Some(&assets));
+        assert!(count_nonzero_alpha(&rgba_strip, w, 420, 10, 860, 75) > 5_000);
+
+        let podium_modal_tel = LiveHudTelemetry {
+            championship_hud: Some(ChampionshipHudOverlay {
+                phase_label: "KONEČNÉ POŘADÍ — STUPNĚ VÍTĚZŮ".into(),
+                round_label: "ZÁVOD 3/3: Velká cena Lost Heaven (Finále) (5 KOL)".into(),
+                difficulty_label: "Těžká (1.18x)".into(),
+                car_label: "Caesar 8C Mostro".into(),
+                best_lap_label: "01:08.15".into(),
+                trophy_banner: Some("ZLATÝ POHÁR — ŠAMPION VELKÉ CENY LOST HEAVEN!".into()),
+                standings,
+                show_modal: true,
+                footer_hint: "[Enter] Nový šampionát   [Esc] Menu".into(),
+            }),
+            ..LiveHudTelemetry::default()
+        };
+        let mut rgba_modal = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8_with_assets(&mut rgba_modal, w, h, &podium_modal_tel, Some(&assets));
+        assert!(count_nonzero_alpha(&rgba_modal, w, 300, 140, 980, 580) > 100_000);
+
+        // 5. Tiny/degenerate viewports + NaN/Inf arrest_progress must never panic.
+        let mut edge_tel = arrest_low;
+        edge_tel.arrest_progress = f32::NAN;
+        for tel in [
+            &base,
+            &edge_tel,
+            &busted_tel,
+            &racing_strip_tel,
+            &podium_modal_tel,
+        ] {
+            for (vw, vh) in [(0u32, 0u32), (1, 1), (8, 8), (32, 24), (64, 64), (320, 200)] {
+                let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+                composite_hud_rgba8_with_assets(&mut buf, vw, vh, tel, Some(&assets));
+                composite_hud_rgba8(&mut buf, vw, vh, tel);
+            }
+        }
+
+        // 6. B6: Banners offset cleanly below police pursuit overlay and championship strip,
+        //    and status_toast duplicating police_prompt is suppressed.
+        let layout = HudLayout::for_viewport(w, h);
+        let mut stacked_police = LiveHudTelemetry {
+            police_alert: PoliceAlertKind::Wanted,
+            police_progress: 0.8,
+            police_tier: 3,
+            police_prompt: Some("POLICIE — STŘELBA A ZÁTARASY!".into()),
+            mission_banner: Some("ZÁTĚŽOVÁ ZKOUŠKA".into()),
+            ..LiveHudTelemetry::default()
+        };
+        let top_bottom = top_center_status_bottom(w, h, &layout, &stacked_police)
+            .expect("top_center_status_bottom should be Some during Tier 3 police prompt");
+        let banner_geom = mission_banner_geometry(w, h, &layout, &stacked_police)
+            .expect("mission_banner_geometry expected");
+        assert!(
+            banner_geom.y >= top_bottom,
+            "mission_banner ({}) must stack cleanly below police pursuit overlay ({top_bottom})",
+            banner_geom.y
+        );
+
+        let mut rgba_no_dup = vec![0u8; (w as usize) * (h as usize) * 4];
+        stacked_police.mission_banner = None;
+        composite_hud_rgba8(&mut rgba_no_dup, w, h, &stacked_police);
+        stacked_police.status_toast = Some("POLICIE: STŘELBA — ZÁTARASY AKTIVNÍ!".into());
+        let mut rgba_with_dup = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut rgba_with_dup, w, h, &stacked_police);
+        assert_eq!(
+            rgba_no_dup, rgba_with_dup,
+            "status_toast duplicating active police_prompt must be suppressed"
+        );
+
+        let mut champ_banner_tel = racing_strip_tel.clone();
+        champ_banner_tel.mission_banner = Some("KOLO 2 / 3".into());
+        let strip_bottom = top_center_status_bottom(w, h, &layout, &champ_banner_tel)
+            .expect("top_center_status_bottom should account for championship strip");
+        let champ_banner_geom = mission_banner_geometry(w, h, &layout, &champ_banner_tel)
+            .expect("championship mission banner expected");
+        assert!(
+            champ_banner_geom.y >= strip_bottom,
+            "mission_banner ({}) must stack below championship racing strip ({strip_bottom})",
+            champ_banner_geom.y
         );
     }
 }

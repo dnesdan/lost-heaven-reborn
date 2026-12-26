@@ -90,6 +90,11 @@ pub struct VehicleCollisionResolution {
     pub hit_curb: bool,
     pub hit_traffic: bool,
     pub impact_intensity: f32,
+    /// Outward horizontal contact normal in world XZ pointing away from the
+    /// struck obstacle toward the player vehicle (inward crush direction).
+    pub impact_normal_xz: Option<[f32; 2]>,
+    /// Approximate 3D world-space contact point on the obstacle/hull (if any).
+    pub impact_point: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +109,7 @@ struct WallSweepHit {
     safe_dist: f32,
     normal_3d: [f32; 3],
     normal_xz: [f32; 2],
+    hit_point: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +117,8 @@ struct TrafficSeparation {
     push_xz: [f32; 2],
     closing_speed_mps: f32,
     head_on: f32,
+    impact_normal_xz: [f32; 2],
+    impact_point_xz: [f32; 2],
 }
 
 // ============================================================================
@@ -334,6 +342,7 @@ fn consider_circle_wall_hit(
                 safe_dist: flush_pc24(safe_dist),
                 normal_3d: hit.normal,
                 normal_xz,
+                hit_point: hit.point,
             });
         }
     }
@@ -638,6 +647,7 @@ fn consider_vehicle_wall_hit(
                 safe_dist: flush_pc24(safe_dist),
                 normal_3d: hit.normal,
                 normal_xz,
+                hit_point: hit.point,
             });
         }
     }
@@ -1008,6 +1018,8 @@ fn resolve_traffic_car_collisions(
     let mut hit_any = false;
     let mut max_closing = 0.0_f32;
     let mut max_head_on = 0.0_f32;
+    let mut best_normal_xz = fallback_sep;
+    let mut best_point_xz = pos_xz;
 
     for traffic in traffic_cars {
         if let Some(pframe) = player_car_frame {
@@ -1045,6 +1057,7 @@ fn resolve_traffic_car_collisions(
             TRAFFIC_CAR_HALF_WIDTH_M,
             fallback_sep,
         ) {
+            let first_hit = !hit_any;
             hit_any = true;
             let push = overlap + VEHICLE_SKIN_WIDTH_M;
             pos_xz[0] = flush_pc24(pos_xz[0] + sep_normal[0] * push);
@@ -1068,8 +1081,15 @@ fn resolve_traffic_car_collisions(
             if head_on > max_head_on {
                 max_head_on = head_on;
             }
-            if closing > max_closing {
+            if first_hit || closing >= max_closing {
                 max_closing = closing;
+                best_normal_xz = sep_normal;
+                let support =
+                    obb_support_radius_xz(sep_normal, fwd, right, half_length, half_width);
+                best_point_xz = [
+                    flush_pc24(pos_xz[0] - sep_normal[0] * support),
+                    flush_pc24(pos_xz[1] - sep_normal[1] * support),
+                ];
             }
         }
     }
@@ -1085,6 +1105,8 @@ fn resolve_traffic_car_collisions(
         ],
         closing_speed_mps: flush_pc24(max_closing),
         head_on: flush_pc24(max_head_on),
+        impact_normal_xz: best_normal_xz,
+        impact_point_xz: best_point_xz,
     })
 }
 
@@ -1172,6 +1194,8 @@ pub fn resolve_vehicle_move(
     let mut hit_traffic = false;
     let mut max_head_on = 0.0_f32;
     let mut max_closing_speed = 0.0_f32;
+    let mut best_impact_normal_xz: Option<[f32; 2]> = None;
+    let mut best_impact_point: Option<[f32; 3]> = None;
 
     // 1. Static level wall sweep + tangent slide & re-verification.
     let mut cand_xz = [desired[0], desired[2]];
@@ -1186,8 +1210,10 @@ pub fn resolve_vehicle_move(
                 max_head_on = wall_head_on;
             }
             let wall_closing = speed.abs() * wall_head_on.max(0.15);
-            if wall_closing > max_closing_speed {
+            if best_impact_normal_xz.is_none() || wall_closing >= max_closing_speed {
                 max_closing_speed = wall_closing;
+                best_impact_normal_xz = Some(wall_hit.normal_xz);
+                best_impact_point = Some(wall_hit.hit_point);
             }
 
             let contact = [
@@ -1242,8 +1268,15 @@ pub fn resolve_vehicle_move(
             max_head_on = curb_head_on;
         }
         let curb_closing = speed.abs() * curb_head_on.max(0.15);
-        if curb_closing > max_closing_speed {
+        if best_impact_normal_xz.is_none() || curb_closing >= max_closing_speed {
             max_closing_speed = curb_closing;
+            best_impact_normal_xz = Some(curb_normal);
+            let support = obb_support_radius_xz(curb_normal, fwd, right, half_l, half_w);
+            best_impact_point = Some(flush_vec3([
+                curb_pos[0] - curb_normal[0] * support,
+                cur[1] + 0.25,
+                curb_pos[2] - curb_normal[1] * support,
+            ]));
         }
         curb_pos
     } else {
@@ -1284,8 +1317,14 @@ pub fn resolve_vehicle_move(
             if mid_sep.head_on > max_head_on {
                 max_head_on = mid_sep.head_on;
             }
-            if mid_sep.closing_speed_mps > max_closing_speed {
+            if best_impact_normal_xz.is_none() || mid_sep.closing_speed_mps >= max_closing_speed {
                 max_closing_speed = mid_sep.closing_speed_mps;
+                best_impact_normal_xz = Some(mid_sep.impact_normal_xz);
+                best_impact_point = Some(flush_vec3([
+                    mid_sep.impact_point_xz[0],
+                    cand_pos[1] + 0.60,
+                    mid_sep.impact_point_xz[1],
+                ]));
             }
         }
     }
@@ -1309,8 +1348,14 @@ pub fn resolve_vehicle_move(
         if sep.head_on > max_head_on {
             max_head_on = sep.head_on;
         }
-        if sep.closing_speed_mps > max_closing_speed {
+        if best_impact_normal_xz.is_none() || sep.closing_speed_mps >= max_closing_speed {
             max_closing_speed = sep.closing_speed_mps;
+            best_impact_normal_xz = Some(sep.impact_normal_xz);
+            best_impact_point = Some(flush_vec3([
+                sep.impact_point_xz[0],
+                cand_pos[1] + 0.60,
+                sep.impact_point_xz[1],
+            ]));
         }
     }
 
@@ -1370,6 +1415,8 @@ pub fn resolve_vehicle_move(
         hit_curb,
         hit_traffic,
         impact_intensity,
+        impact_normal_xz: best_impact_normal_xz,
+        impact_point: best_impact_point,
     }
 }
 

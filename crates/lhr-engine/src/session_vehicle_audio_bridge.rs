@@ -1486,6 +1486,7 @@ pub struct GameplaySoundPaths {
     pub gunshot: Option<String>,
     pub car_door: Option<String>,
     pub siren: Option<String>,
+    pub glass_shatter: Option<String>,
 }
 
 impl GameplaySoundPaths {
@@ -1500,11 +1501,12 @@ impl GameplaySoundPaths {
             GameplayAudioSlot::Gunshot => self.gunshot.as_deref(),
             GameplayAudioSlot::CarDoor => self.car_door.as_deref(),
             GameplayAudioSlot::Siren => self.siren.as_deref(),
+            GameplayAudioSlot::GlassShatter => self.glass_shatter.as_deref(),
         }
     }
 
-    /// Iterate all 8 gameplay audio slots with their selected optional WAV paths.
-    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 8] {
+    /// Iterate all 9 gameplay audio slots with their selected optional WAV paths.
+    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 9] {
         [
             (GameplayAudioSlot::Engine, self.engine.as_deref()),
             (GameplayAudioSlot::Skid, self.skid.as_deref()),
@@ -1514,6 +1516,10 @@ impl GameplaySoundPaths {
             (GameplayAudioSlot::Gunshot, self.gunshot.as_deref()),
             (GameplayAudioSlot::CarDoor, self.car_door.as_deref()),
             (GameplayAudioSlot::Siren, self.siren.as_deref()),
+            (
+                GameplayAudioSlot::GlassShatter,
+                self.glass_shatter.as_deref(),
+            ),
         ]
     }
 }
@@ -1712,6 +1718,31 @@ pub fn select_authentic_gameplay_sound_paths_from_catalog(
         })
     });
 
+    let glass_shatter = find_preferred(&[
+        "sounds/glass_1.wav",
+        "sounds/glass1.wav",
+        "sounds/glass.wav",
+        "sounds/sklo1.wav",
+        "sounds/sklo.wav",
+    ])
+    .or_else(|| {
+        find_matching(&|base| {
+            !is_cutscene_foley_basename(base)
+                && (base.contains("glass")
+                    || base.contains("sklo")
+                    || base.contains("window")
+                    || base.contains("okno"))
+        })
+    })
+    .or_else(|| {
+        find_matching(&|base| {
+            base.contains("glass")
+                || base.contains("sklo")
+                || base.contains("window")
+                || base.contains("okno")
+        })
+    });
+
     GameplaySoundPaths {
         engine,
         skid,
@@ -1721,6 +1752,7 @@ pub fn select_authentic_gameplay_sound_paths_from_catalog(
         gunshot,
         car_door,
         siren,
+        glass_shatter,
     }
 }
 
@@ -1790,6 +1822,7 @@ pub enum GameplayAudioSlot {
     Gunshot,
     CarDoor,
     Siren,
+    GlassShatter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1876,6 +1909,8 @@ pub struct AudioCueSnapshot {
     pub car_door_gain: f32,
     pub siren_active: bool,
     pub siren_gain: f32,
+    pub glass_shatter_triggered: bool,
+    pub glass_shatter_gain: f32,
 }
 
 /// Observable result of [`sync_gameplay_audio`].
@@ -1894,6 +1929,7 @@ pub struct AudioSyncReport {
     pub gunshot_synced: bool,
     pub car_door_synced: bool,
     pub siren_synced: bool,
+    pub glass_shatter_synced: bool,
 }
 
 /// Default master music volume multiplier (`0.0..=1.0`).
@@ -1988,8 +2024,10 @@ pub struct GameplayAudioBridge {
     gunshot_slot: Option<BoundSoundSlot>,
     car_door_slot: Option<BoundSoundSlot>,
     siren_slot: Option<BoundSoundSlot>,
+    glass_shatter_slot: Option<BoundSoundSlot>,
     pending_gunshot: bool,
     pending_car_door: bool,
+    pending_glass_shatter: bool,
     siren_active: bool,
     music_pcm: Vec<f32>,
     music_cursor: usize,
@@ -2033,8 +2071,10 @@ impl Default for GameplayAudioBridge {
             gunshot_slot: None,
             car_door_slot: None,
             siren_slot: None,
+            glass_shatter_slot: None,
             pending_gunshot: false,
             pending_car_door: false,
+            pending_glass_shatter: false,
             siren_active: false,
             music_pcm: Vec::new(),
             music_cursor: 0,
@@ -2156,6 +2196,7 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Gunshot => self.gunshot_slot.as_ref(),
             GameplayAudioSlot::CarDoor => self.car_door_slot.as_ref(),
             GameplayAudioSlot::Siren => self.siren_slot.as_ref(),
+            GameplayAudioSlot::GlassShatter => self.glass_shatter_slot.as_ref(),
         }
     }
 
@@ -2169,6 +2210,7 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Gunshot => &mut self.gunshot_slot,
             GameplayAudioSlot::CarDoor => &mut self.car_door_slot,
             GameplayAudioSlot::Siren => &mut self.siren_slot,
+            GameplayAudioSlot::GlassShatter => &mut self.glass_shatter_slot,
         }
     }
 
@@ -2571,6 +2613,11 @@ impl GameplayAudioBridge {
     /// Queue a one-shot car door SFX (`sounds/t-door.wav`) for the next audio sync.
     pub fn trigger_car_door(&mut self) {
         self.pending_car_door = true;
+    }
+
+    /// Queue a one-shot glass-shatter SFX for the next audio sync.
+    pub fn trigger_glass_shatter(&mut self) {
+        self.pending_glass_shatter = true;
     }
 
     /// Enable or disable the looping police siren SFX (`sounds/sirene1.wav`).
@@ -3012,6 +3059,12 @@ impl GameplayAudioBridge {
         } else {
             0.0
         };
+        let glass_shatter_triggered = std::mem::take(&mut self.pending_glass_shatter);
+        let glass_shatter_gain = if glass_shatter_triggered {
+            (0.92 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         AudioCueSnapshot {
             engine_active,
@@ -3037,6 +3090,8 @@ impl GameplayAudioBridge {
             car_door_gain: flush_normal(car_door_gain),
             siren_active,
             siren_gain: flush_normal(siren_gain),
+            glass_shatter_triggered,
+            glass_shatter_gain: flush_normal(glass_shatter_gain),
         }
     }
 }
@@ -3052,6 +3107,12 @@ fn classify_source_name(name: &str) -> Option<GameplayAudioSlot> {
         Some(GameplayAudioSlot::Gunshot)
     } else if base.contains("t-door") || base.contains("cardoor") || base.starts_with("door0") {
         Some(GameplayAudioSlot::CarDoor)
+    } else if base.contains("glass")
+        || base.contains("sklo")
+        || base.contains("window")
+        || base.contains("okno")
+    {
+        Some(GameplayAudioSlot::GlassShatter)
     } else if base.contains("pneu")
         || base.contains("slip")
         || base.contains("skid")
@@ -3096,7 +3157,8 @@ fn discover_existing_session_sounds(audio: &RuntimeAudio, bridge: &mut GameplayA
         && bridge.footstep_slot.is_some()
         && bridge.gunshot_slot.is_some()
         && bridge.car_door_slot.is_some()
-        && bridge.siren_slot.is_some();
+        && bridge.siren_slot.is_some()
+        && bridge.glass_shatter_slot.is_some();
     if all_bound {
         return;
     }
@@ -3390,6 +3452,14 @@ pub fn sync_gameplay_audio(
         report.player_pos,
         report.player_velocity,
     );
+    let glass_shatter_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.glass_shatter_slot,
+        cues.glass_shatter_triggered,
+        cues.glass_shatter_gain,
+        None,
+        report.player_pos,
+    );
 
     Ok(AudioSyncReport {
         cues,
@@ -3405,6 +3475,7 @@ pub fn sync_gameplay_audio(
         gunshot_synced,
         car_door_synced,
         siren_synced,
+        glass_shatter_synced,
     })
 }
 
@@ -3430,6 +3501,7 @@ pub fn release_gameplay_audio_bridge(
         &mut bridge.gunshot_slot,
         &mut bridge.car_door_slot,
         &mut bridge.siren_slot,
+        &mut bridge.glass_shatter_slot,
     ] {
         if let Some(bound) = slot_opt.take() {
             if !bound.owned && audio.owns(bound.handle) {
@@ -4817,5 +4889,92 @@ mod tests {
         assert!(cues.skid_pitch.is_finite());
         assert!(cues.skid_gain.is_finite());
         assert!(cues.engine_pitch.is_finite());
+    }
+
+    #[test]
+    fn glass_shatter_sound_selection_and_oneshot_trigger_work_with_zero_leaks() {
+        // Reject cutscene foley (`02a_glass.wav`) in favor of clean A0.dta glass/sklo/window/okno WAVs.
+        let selected = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/02a_glass.wav".into(),
+            "sounds/glass_1.wav".into(),
+            "sounds/okno_break.wav".into(),
+        ]);
+        assert_eq!(
+            selected.glass_shatter.as_deref(),
+            Some("sounds/glass_1.wav")
+        );
+        assert_eq!(
+            selected.path_for(GameplayAudioSlot::GlassShatter),
+            Some("sounds/glass_1.wav")
+        );
+        assert_eq!(selected.iter_slots().len(), 9);
+
+        let czech_selected = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/01_sklo_cut.wav".into(),
+            "sounds/rozbite_sklo.wav".into(),
+        ]);
+        assert_eq!(
+            czech_selected.glass_shatter.as_deref(),
+            Some("sounds/rozbite_sklo.wav")
+        );
+
+        let window_selected = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/car_window_hit.wav".into(),
+        ]);
+        assert_eq!(
+            window_selected.glass_shatter.as_deref(),
+            Some("sounds/car_window_hit.wav")
+        );
+
+        // Safe fallback when only cutscene glass WAV exists.
+        let fallback =
+            select_authentic_gameplay_sound_paths_from_catalog(&["sounds/02a_glass.wav".into()]);
+        assert_eq!(
+            fallback.glass_shatter.as_deref(),
+            Some("sounds/02a_glass.wav")
+        );
+
+        // Attach GlassShatter WAV, trigger one-shot playback via sync_gameplay_audio, and release cleanly.
+        let fixture = TempAudioFixture::new("glass-shatter-trigger");
+        let wav = make_sine_wav(22_050, 1400.0, 100);
+        fixture.write("Sounds/glass_1.wav", &wav);
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::new(false),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        let attached =
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation);
+        assert_eq!(attached, 1);
+        assert!(bridge.has_slot(GameplayAudioSlot::GlassShatter));
+
+        // Idle frame: no glass shatter triggered.
+        let report_idle =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!report_idle.cues.glass_shatter_triggered);
+        assert!(!report_idle.glass_shatter_synced);
+
+        // Triggered frame: plays one-shot GlassShatter and clears pending flag on next frame.
+        bridge.trigger_glass_shatter();
+        let report_hit =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(report_hit.cues.glass_shatter_triggered);
+        assert!(report_hit.cues.glass_shatter_gain > 0.5);
+        assert!(report_hit.glass_shatter_synced);
+
+        let report_after =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!report_after.cues.glass_shatter_triggered);
+        assert!(!report_after.glass_shatter_synced);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
     }
 }

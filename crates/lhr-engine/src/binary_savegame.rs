@@ -1,0 +1,1363 @@
+//! Encrypted binary mid-mission actor-state save/load codec (`savegame/mafiaNNN.SSS`).
+//!
+//! Pure `#![forbid(unsafe_code)]` serializer/deserializer built on the retail
+//! [`crate::load_save_ui::GStream`] stream cipher and native Mafia 1 headers
+//! (`ProfileFileHead`, `SaveGameFileHead`, `SaveGameInfo`, `SaveGameGameHead`,
+//! `SaveGameActorHead`).
+//!
+//! Uses the authentic `SAVEGAME_HEAD_MAGIC` (`"GvaS"`) inside `SaveGameFileHead`
+//! (fixing the historical `SAVEGAME_MAGIC` mismatch) and 4-byte-aligns all payload
+//! records so stream cipher blocks stay synchronized whether decrypted whole or
+//! record-by-record via `GStream::read_adr`.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+use crate::load_save_ui::{
+    GStream, ProfileFileHead, SaveGameActorHead, SaveGameFileHead, SaveGameGameHead, SaveGameInfo,
+    ACTOR_CAR, ACTOR_ENTITY, ACTOR_PLAYER, FREERIDE_EXTREME, MAX_PROFILES, MAX_SAVE_ACTORS,
+    MAX_STREAM_RECORD_BYTES, PROFILE_MAGIC, PROFILE_NAME_LENGTH, PROFILE_SAVE_FILES,
+    PROFILE_VERSION, SAVEGAME_ACTOR_HEAD_BYTES, SAVEGAME_GAME_HEAD_BYTES, SAVEGAME_HEAD_BYTES,
+    SAVEGAME_HEAD_MAGIC, SAVEGAME_INFO_BYTES, SAVEGAME_MAGIC, SAVEGAME_VERSION, STREAM_HEAD_BYTES,
+};
+
+/// Number of player weapon slots serialized per binary snapshot.
+pub const BINARY_WEAPON_SLOTS: usize = 6;
+/// Magic tag for the extended Lost Heaven Reborn game-state blob (`"LHRG"`).
+pub const LHRG_MAGIC: [u8; 4] = *b"LHRG";
+/// Legacy v1 format version of the `"LHRG"` game-state blob (still supported on decode).
+pub const LHRG_VERSION_V1: u32 = 1;
+/// Current format version of the `"LHRG"` game-state blob (adds `championship_active`).
+pub const LHRG_VERSION: u32 = 2;
+
+const ACTOR_PLAYER_MAGIC: [u8; 4] = *b"LHRP";
+const ACTOR_CAR_MAGIC: [u8; 4] = *b"LHRC";
+const ACTOR_ENEMY_MAGIC: [u8; 4] = *b"LHRE";
+const ACTOR_HOSTILE_MAGIC: [u8; 4] = *b"LHRH";
+const ACTOR_BLOB_VERSION: u32 = 1;
+
+const MAX_MISSION_NAME_BYTES: usize = 256;
+const MAX_COMPLETED_MISSIONS: usize = 256;
+const MAX_BINARY_ENEMIES: usize = 256;
+const MAX_BINARY_HOSTILES: usize = 256;
+
+/// Serialized player actor state (`ACTOR_PLAYER` record).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BinaryPlayerState {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub health: i32,
+    pub max_health: i32,
+    pub active_slot: u8,
+    pub holstered: bool,
+    pub in_car: bool,
+    /// Six weapon slots storing `(loaded_ammo, reserve_ammo)`.
+    pub weapon_slots: [(u32, u32); BINARY_WEAPON_SLOTS],
+}
+
+/// Serialized player vehicle actor state (`ACTOR_CAR` record).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BinaryCarState {
+    pub pos: [f32; 3],
+    pub yaw: f32,
+    pub car_health: f32,
+    pub car_fuel: f32,
+    pub speed_mps: f32,
+    pub headlights_on: bool,
+    pub speed_limiter_on: bool,
+}
+
+/// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BinaryEnemyState {
+    pub index: u32,
+    pub anchor_xz: [f32; 2],
+    pub pos_xz: [f32; 2],
+    pub hp: f32,
+    pub max_hp: f32,
+    pub alive: bool,
+}
+
+/// Serialized standalone hostile actor state (e.g. armed police / freeride gangsters).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BinaryStandaloneHostileState {
+    pub hostile_id: u32,
+    pub pos: [f32; 3],
+    pub health: f32,
+}
+
+/// Complete mid-mission game + actor snapshot persisted to `savegame/mafiaNNN.SSS`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BinarySaveSnapshot {
+    pub mission_name: String,
+    pub elapsed_ms: u32,
+    pub chapter_phase: u8,
+    pub cash_usd: i32,
+    pub fares_completed: u32,
+    pub fines_paid: u32,
+    pub extreme_current_index: u32,
+    pub extreme_completed_mask: u32,
+    pub extreme_challenge_accepted: bool,
+    pub police_tier: u8,
+    pub police_progress: f32,
+    pub championship_active: bool,
+    pub championship_round: u32,
+    pub championship_points: [u32; 4],
+    pub completed_missions: Vec<String>,
+    pub player: BinaryPlayerState,
+    pub car: Option<BinaryCarState>,
+    pub enemies: Vec<BinaryEnemyState>,
+    pub standalone_hostiles: Vec<BinaryStandaloneHostileState>,
+}
+
+/// Validate profile number (`0..MAX_PROFILES`) and return `savegame/mafiaNNN.sav`.
+pub fn binary_profile_path(save_dir: &Path, profile_num: u32) -> Result<PathBuf, String> {
+    if (profile_num as usize) >= MAX_PROFILES {
+        return Err(format!(
+            "profile number {profile_num} out of bounds (expected 0..{MAX_PROFILES})"
+        ));
+    }
+    Ok(save_dir
+        .join("savegame")
+        .join(format!("mafia{profile_num:03}.sav")))
+}
+
+/// Validate profile (`0..MAX_PROFILES`) and slot (`0..PROFILE_SAVE_FILES`) and return
+/// `savegame/mafiaNNN.SSS`.
+pub fn binary_slot_path(save_dir: &Path, profile_num: u32, slot: u32) -> Result<PathBuf, String> {
+    if (profile_num as usize) >= MAX_PROFILES {
+        return Err(format!(
+            "profile number {profile_num} out of bounds (expected 0..{MAX_PROFILES})"
+        ));
+    }
+    if (slot as usize) >= PROFILE_SAVE_FILES {
+        return Err(format!(
+            "save slot {slot} out of bounds (expected 0..{PROFILE_SAVE_FILES})"
+        ));
+    }
+    Ok(save_dir
+        .join("savegame")
+        .join(format!("mafia{profile_num:03}.{slot:03}")))
+}
+
+fn check_finite(val: f32, field: &str) -> Result<f32, String> {
+    if val.is_finite() {
+        Ok(val)
+    } else {
+        Err(format!("non-finite float in '{field}'"))
+    }
+}
+
+fn check_finite_vec2(v: [f32; 2], field: &str) -> Result<(), String> {
+    check_finite(v[0], field)?;
+    check_finite(v[1], field)?;
+    Ok(())
+}
+
+fn check_finite_vec3(v: [f32; 3], field: &str) -> Result<(), String> {
+    check_finite(v[0], field)?;
+    check_finite(v[1], field)?;
+    check_finite(v[2], field)?;
+    Ok(())
+}
+
+fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
+    let trimmed = snapshot.mission_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MISSION_NAME_BYTES {
+        return Err(format!(
+            "invalid mission_name length ({}): expected 1..={MAX_MISSION_NAME_BYTES}",
+            trimmed.len()
+        ));
+    }
+    if snapshot.police_tier > 3 {
+        return Err(format!(
+            "invalid police_tier {} (expected 0..=3)",
+            snapshot.police_tier
+        ));
+    }
+    check_finite(snapshot.police_progress, "police_progress")?;
+    if !(0.0..=1.0).contains(&snapshot.police_progress) {
+        return Err(format!(
+            "police_progress {} out of range 0.0..=1.0",
+            snapshot.police_progress
+        ));
+    }
+    if snapshot.completed_missions.len() > MAX_COMPLETED_MISSIONS {
+        return Err(format!(
+            "completed_missions count {} exceeds {MAX_COMPLETED_MISSIONS}",
+            snapshot.completed_missions.len()
+        ));
+    }
+    for mission in &snapshot.completed_missions {
+        if mission.len() > MAX_MISSION_NAME_BYTES {
+            return Err("completed mission entry exceeds maximum length".into());
+        }
+    }
+
+    // Player validation
+    check_finite_vec3(snapshot.player.pos, "player.pos")?;
+    check_finite(snapshot.player.yaw, "player.yaw")?;
+    if snapshot.player.active_slot as usize >= BINARY_WEAPON_SLOTS {
+        return Err(format!(
+            "player.active_slot {} out of bounds (expected 0..{BINARY_WEAPON_SLOTS})",
+            snapshot.player.active_slot
+        ));
+    }
+
+    // Car validation
+    if let Some(car) = snapshot.car {
+        check_finite_vec3(car.pos, "car.pos")?;
+        check_finite(car.yaw, "car.yaw")?;
+        check_finite(car.car_health, "car.car_health")?;
+        check_finite(car.car_fuel, "car.car_fuel")?;
+        check_finite(car.speed_mps, "car.speed_mps")?;
+    }
+
+    // Enemies validation
+    if snapshot.enemies.len() > MAX_BINARY_ENEMIES {
+        return Err(format!(
+            "enemies count {} exceeds {MAX_BINARY_ENEMIES}",
+            snapshot.enemies.len()
+        ));
+    }
+    for enemy in &snapshot.enemies {
+        check_finite_vec2(enemy.anchor_xz, "enemy.anchor_xz")?;
+        check_finite_vec2(enemy.pos_xz, "enemy.pos_xz")?;
+        check_finite(enemy.hp, "enemy.hp")?;
+        check_finite(enemy.max_hp, "enemy.max_hp")?;
+    }
+
+    // Standalone hostiles validation
+    if snapshot.standalone_hostiles.len() > MAX_BINARY_HOSTILES {
+        return Err(format!(
+            "standalone_hostiles count {} exceeds {MAX_BINARY_HOSTILES}",
+            snapshot.standalone_hostiles.len()
+        ));
+    }
+    for hostile in &snapshot.standalone_hostiles {
+        check_finite_vec3(hostile.pos, "hostile.pos")?;
+        check_finite(hostile.health, "hostile.health")?;
+    }
+
+    Ok(())
+}
+
+fn pad_to_4(buf: &mut Vec<u8>) {
+    let rem = buf.len() % 4;
+    if rem != 0 {
+        buf.resize(buf.len() + (4 - rem), 0);
+    }
+}
+
+fn copy_c_str<const N: usize>(dst: &mut [u8; N], src: &str) {
+    dst.fill(0);
+    let bytes = src.as_bytes();
+    let len = bytes.len().min(N.saturating_sub(1));
+    dst[..len].copy_from_slice(&bytes[..len]);
+}
+
+fn write_u8(buf: &mut Vec<u8>, v: u8) {
+    buf.push(v);
+}
+
+fn write_bool(buf: &mut Vec<u8>, v: bool) {
+    buf.push(u8::from(v));
+}
+
+fn write_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_i32(buf: &mut Vec<u8>, v: i32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_f32(buf: &mut Vec<u8>, v: f32) {
+    buf.extend_from_slice(&v.to_bits().to_le_bytes());
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    write_u32(buf, bytes.len() as u32);
+    buf.extend_from_slice(bytes);
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.offset)
+    }
+
+    fn read_bytes(&mut self, len: usize, label: &str) -> Result<&'a [u8], String> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| format!("offset overflow reading '{label}'"))?;
+        let slice = self
+            .data
+            .get(self.offset..end)
+            .ok_or_else(|| format!("truncated savegame while reading '{label}'"))?;
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self, label: &str) -> Result<u8, String> {
+        Ok(self.read_bytes(1, label)?[0])
+    }
+
+    fn read_bool(&mut self, label: &str) -> Result<bool, String> {
+        match self.read_u8(label)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("invalid boolean byte {other} for '{label}'")),
+        }
+    }
+
+    fn read_u32(&mut self, label: &str) -> Result<u32, String> {
+        let b = self.read_bytes(4, label)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self, label: &str) -> Result<i32, String> {
+        Ok(self.read_u32(label)? as i32)
+    }
+
+    fn read_finite_f32(&mut self, label: &str) -> Result<f32, String> {
+        let bits = self.read_u32(label)?;
+        check_finite(f32::from_bits(bits), label)
+    }
+
+    fn read_str(&mut self, max_len: usize, label: &str) -> Result<String, String> {
+        let len = self.read_u32(label)? as usize;
+        if len > max_len {
+            return Err(format!(
+                "string '{label}' length {len} exceeds maximum {max_len}"
+            ));
+        }
+        let raw = self.read_bytes(len, label)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| format!("invalid UTF-8 in '{label}'"))
+    }
+}
+
+fn encode_gstream(magic: u32, plaintext: &[u8]) -> Vec<u8> {
+    let mut stream = GStream::new();
+    stream.set_params(magic, true, false);
+    let _ = stream.open_write();
+
+    let head = [magic, 0u32, 1u32, 0u32, 0u32, 0u32];
+    let mut encrypted = plaintext.to_vec();
+    stream.crypt_in_place(&mut encrypted);
+
+    let mut out = Vec::with_capacity(STREAM_HEAD_BYTES + encrypted.len());
+    for word in head {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&encrypted);
+    out
+}
+
+fn decode_gstream(expected_magic: u32, raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() < STREAM_HEAD_BYTES {
+        return Err(format!(
+            "savegame file truncated: {} bytes < {STREAM_HEAD_BYTES}-byte GStream header",
+            raw.len()
+        ));
+    }
+    if raw.len() > MAX_STREAM_RECORD_BYTES {
+        return Err(format!(
+            "savegame file too large: {} bytes > {MAX_STREAM_RECORD_BYTES}",
+            raw.len()
+        ));
+    }
+    if !(raw.len() - STREAM_HEAD_BYTES).is_multiple_of(4) {
+        return Err(format!(
+            "unaligned GStream payload length {} (expected multiple of 4)",
+            raw.len() - STREAM_HEAD_BYTES
+        ));
+    }
+    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if magic != expected_magic {
+        return Err(format!(
+            "wrong GStream magic 0x{magic:08x} (expected 0x{expected_magic:08x})"
+        ));
+    }
+    let mut stream = GStream::new();
+    stream.set_params(expected_magic, true, false);
+    let mut decrypted = raw[STREAM_HEAD_BYTES..].to_vec();
+    stream.decrypt_in_place(&mut decrypted);
+    Ok(decrypted)
+}
+
+fn encode_lhrg_blob(snapshot: &BinarySaveSnapshot) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(&LHRG_MAGIC);
+    write_u32(&mut buf, LHRG_VERSION);
+    write_str(&mut buf, snapshot.mission_name.trim());
+    write_u32(&mut buf, snapshot.elapsed_ms);
+    write_u8(&mut buf, snapshot.chapter_phase);
+    write_i32(&mut buf, snapshot.cash_usd);
+    write_u32(&mut buf, snapshot.fares_completed);
+    write_u32(&mut buf, snapshot.fines_paid);
+    write_u32(&mut buf, snapshot.extreme_current_index);
+    write_u32(&mut buf, snapshot.extreme_completed_mask);
+    write_bool(&mut buf, snapshot.extreme_challenge_accepted);
+    write_u8(&mut buf, snapshot.police_tier);
+    write_f32(&mut buf, snapshot.police_progress);
+    write_u32(&mut buf, snapshot.championship_round);
+    for pts in snapshot.championship_points {
+        write_u32(&mut buf, pts);
+    }
+    write_u32(&mut buf, snapshot.completed_missions.len() as u32);
+    for mission in &snapshot.completed_missions {
+        write_str(&mut buf, mission);
+    }
+    write_bool(&mut buf, snapshot.championship_active);
+    pad_to_4(&mut buf);
+    buf
+}
+
+fn encode_player_blob(player: &BinaryPlayerState) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(96);
+    buf.extend_from_slice(&ACTOR_PLAYER_MAGIC);
+    write_u32(&mut buf, ACTOR_BLOB_VERSION);
+    for c in player.pos {
+        write_f32(&mut buf, c);
+    }
+    write_f32(&mut buf, player.yaw);
+    write_i32(&mut buf, player.health);
+    write_i32(&mut buf, player.max_health);
+    write_u8(&mut buf, player.active_slot);
+    write_bool(&mut buf, player.holstered);
+    write_bool(&mut buf, player.in_car);
+    write_u8(&mut buf, 0);
+    for (loaded, reserve) in player.weapon_slots {
+        write_u32(&mut buf, loaded);
+        write_u32(&mut buf, reserve);
+    }
+    pad_to_4(&mut buf);
+    buf
+}
+
+fn encode_car_blob(car: &BinaryCarState) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(48);
+    buf.extend_from_slice(&ACTOR_CAR_MAGIC);
+    write_u32(&mut buf, ACTOR_BLOB_VERSION);
+    for c in car.pos {
+        write_f32(&mut buf, c);
+    }
+    write_f32(&mut buf, car.yaw);
+    write_f32(&mut buf, car.car_health);
+    write_f32(&mut buf, car.car_fuel);
+    write_f32(&mut buf, car.speed_mps);
+    write_bool(&mut buf, car.headlights_on);
+    write_bool(&mut buf, car.speed_limiter_on);
+    buf.extend_from_slice(&[0u8; 2]);
+    pad_to_4(&mut buf);
+    buf
+}
+
+fn encode_enemy_blob(enemy: &BinaryEnemyState) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(44);
+    buf.extend_from_slice(&ACTOR_ENEMY_MAGIC);
+    write_u32(&mut buf, ACTOR_BLOB_VERSION);
+    write_u32(&mut buf, enemy.index);
+    write_f32(&mut buf, enemy.anchor_xz[0]);
+    write_f32(&mut buf, enemy.anchor_xz[1]);
+    write_f32(&mut buf, enemy.pos_xz[0]);
+    write_f32(&mut buf, enemy.pos_xz[1]);
+    write_f32(&mut buf, enemy.hp);
+    write_f32(&mut buf, enemy.max_hp);
+    write_bool(&mut buf, enemy.alive);
+    buf.extend_from_slice(&[0u8; 3]);
+    pad_to_4(&mut buf);
+    buf
+}
+
+fn encode_hostile_blob(hostile: &BinaryStandaloneHostileState) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    buf.extend_from_slice(&ACTOR_HOSTILE_MAGIC);
+    write_u32(&mut buf, ACTOR_BLOB_VERSION);
+    write_u32(&mut buf, hostile.hostile_id);
+    for c in hostile.pos {
+        write_f32(&mut buf, c);
+    }
+    write_f32(&mut buf, hostile.health);
+    pad_to_4(&mut buf);
+    buf
+}
+
+fn decode_player_blob(bytes: &[u8]) -> Result<BinaryPlayerState, String> {
+    let mut c = Cursor::new(bytes);
+    if c.read_bytes(4, "player.magic")? != ACTOR_PLAYER_MAGIC {
+        return Err("invalid player actor magic".into());
+    }
+    let ver = c.read_u32("player.version")?;
+    if ver != ACTOR_BLOB_VERSION {
+        return Err(format!("unsupported player actor version {ver}"));
+    }
+    let pos = [
+        c.read_finite_f32("player.pos.x")?,
+        c.read_finite_f32("player.pos.y")?,
+        c.read_finite_f32("player.pos.z")?,
+    ];
+    let yaw = c.read_finite_f32("player.yaw")?;
+    let health = c.read_i32("player.health")?;
+    let max_health = c.read_i32("player.max_health")?;
+    let active_slot = c.read_u8("player.active_slot")?;
+    if active_slot as usize >= BINARY_WEAPON_SLOTS {
+        return Err(format!(
+            "player.active_slot {active_slot} out of bounds (expected 0..{BINARY_WEAPON_SLOTS})"
+        ));
+    }
+    let holstered = c.read_bool("player.holstered")?;
+    let in_car = c.read_bool("player.in_car")?;
+    let _pad = c.read_u8("player.pad")?;
+    let mut weapon_slots = [(0u32, 0u32); BINARY_WEAPON_SLOTS];
+    for slot in &mut weapon_slots {
+        let loaded = c.read_u32("player.weapon.loaded")?;
+        let reserve = c.read_u32("player.weapon.reserve")?;
+        *slot = (loaded, reserve);
+    }
+    Ok(BinaryPlayerState {
+        pos,
+        yaw,
+        health,
+        max_health,
+        active_slot,
+        holstered,
+        in_car,
+        weapon_slots,
+    })
+}
+
+fn decode_car_blob(bytes: &[u8]) -> Result<BinaryCarState, String> {
+    let mut c = Cursor::new(bytes);
+    if c.read_bytes(4, "car.magic")? != ACTOR_CAR_MAGIC {
+        return Err("invalid car actor magic".into());
+    }
+    let ver = c.read_u32("car.version")?;
+    if ver != ACTOR_BLOB_VERSION {
+        return Err(format!("unsupported car actor version {ver}"));
+    }
+    let pos = [
+        c.read_finite_f32("car.pos.x")?,
+        c.read_finite_f32("car.pos.y")?,
+        c.read_finite_f32("car.pos.z")?,
+    ];
+    let yaw = c.read_finite_f32("car.yaw")?;
+    let car_health = c.read_finite_f32("car.car_health")?;
+    let car_fuel = c.read_finite_f32("car.car_fuel")?;
+    let speed_mps = c.read_finite_f32("car.speed_mps")?;
+    let headlights_on = c.read_bool("car.headlights_on")?;
+    let speed_limiter_on = c.read_bool("car.speed_limiter_on")?;
+    let _ = c.read_bytes(2, "car.pad")?;
+    Ok(BinaryCarState {
+        pos,
+        yaw,
+        car_health,
+        car_fuel,
+        speed_mps,
+        headlights_on,
+        speed_limiter_on,
+    })
+}
+
+fn decode_enemy_blob(bytes: &[u8]) -> Result<BinaryEnemyState, String> {
+    let mut c = Cursor::new(bytes);
+    if c.read_bytes(4, "enemy.magic")? != ACTOR_ENEMY_MAGIC {
+        return Err("invalid enemy actor magic".into());
+    }
+    let ver = c.read_u32("enemy.version")?;
+    if ver != ACTOR_BLOB_VERSION {
+        return Err(format!("unsupported enemy actor version {ver}"));
+    }
+    let index = c.read_u32("enemy.index")?;
+    let anchor_xz = [
+        c.read_finite_f32("enemy.anchor_xz.x")?,
+        c.read_finite_f32("enemy.anchor_xz.z")?,
+    ];
+    let pos_xz = [
+        c.read_finite_f32("enemy.pos_xz.x")?,
+        c.read_finite_f32("enemy.pos_xz.z")?,
+    ];
+    let hp = c.read_finite_f32("enemy.hp")?;
+    let max_hp = c.read_finite_f32("enemy.max_hp")?;
+    let alive = c.read_bool("enemy.alive")?;
+    let _ = c.read_bytes(3, "enemy.pad")?;
+    Ok(BinaryEnemyState {
+        index,
+        anchor_xz,
+        pos_xz,
+        hp,
+        max_hp,
+        alive,
+    })
+}
+
+fn decode_hostile_blob(bytes: &[u8]) -> Result<BinaryStandaloneHostileState, String> {
+    let mut c = Cursor::new(bytes);
+    if c.read_bytes(4, "hostile.magic")? != ACTOR_HOSTILE_MAGIC {
+        return Err("invalid hostile actor magic".into());
+    }
+    let ver = c.read_u32("hostile.version")?;
+    if ver != ACTOR_BLOB_VERSION {
+        return Err(format!("unsupported hostile actor version {ver}"));
+    }
+    let hostile_id = c.read_u32("hostile.id")?;
+    let pos = [
+        c.read_finite_f32("hostile.pos.x")?,
+        c.read_finite_f32("hostile.pos.y")?,
+        c.read_finite_f32("hostile.pos.z")?,
+    ];
+    let health = c.read_finite_f32("hostile.health")?;
+    Ok(BinaryStandaloneHostileState {
+        hostile_id,
+        pos,
+        health,
+    })
+}
+
+fn push_actor_record(
+    out: &mut Vec<u8>,
+    name: &str,
+    model: &str,
+    actor_type: i32,
+    garage_slot: u32,
+    payload: &[u8],
+) {
+    let mut head = SaveGameActorHead {
+        actor_type,
+        size: payload.len() as u32,
+        garage_slot,
+        ..SaveGameActorHead::default()
+    };
+    copy_c_str(&mut head.name, name);
+    copy_c_str(&mut head.model, model);
+    out.extend_from_slice(&head.to_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| format!("invalid target path '{}'", target_path.display()))?;
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "failed to create savegame directory '{}': {err}",
+            parent.display()
+        )
+    })?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("save");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp_path, bytes).map_err(|err| {
+        format!(
+            "failed to write temporary savegame '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+
+    if let Err(rename_err) = fs::rename(&tmp_path, target_path) {
+        if target_path.exists() {
+            let _ = fs::remove_file(target_path);
+            if let Err(retry_err) = fs::rename(&tmp_path, target_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to replace savegame '{}': {retry_err}",
+                    target_path.display()
+                ));
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to move savegame into '{}': {rename_err}",
+                target_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Serialize `snapshot` into the encrypted binary Mafia 1 savegame format (`GStream`,
+/// `SaveGameFileHead` with `SAVEGAME_HEAD_MAGIC` `"GvaS"`, `SaveGameInfo`, `SaveGameGameHead`,
+/// `"LHRG"` v1 blob, and `SaveGameActorHead` records) at `save_dir/savegame/mafiaNNN.SSS`
+/// using an atomic temp-file + rename, and update the companion `mafiaNNN.sav` profile header.
+pub fn save_binary_slot(
+    save_dir: &Path,
+    profile_num: u32,
+    profile_name: &str,
+    slot: u32,
+    snapshot: &BinarySaveSnapshot,
+) -> Result<PathBuf, String> {
+    validate_snapshot(snapshot)?;
+    let prof_path = binary_profile_path(save_dir, profile_num)?;
+    let slot_path = binary_slot_path(save_dir, profile_num, slot)?;
+
+    // 1. Write / refresh companion encrypted ProfileFileHead (`mafiaNNN.sav`).
+    let mut prof_head = ProfileFileHead {
+        magic: PROFILE_MAGIC,
+        version: PROFILE_VERSION,
+        number: profile_num,
+        unknown_c: 0,
+        name: [0u8; 0x34],
+        freeride_enabled: FREERIDE_EXTREME,
+        freeride_cars: 0xffff_ffff,
+        unknown_4c: 0,
+        race_cars: 0xffff_ffff,
+    };
+    let effective_name = {
+        let trimmed = profile_name.trim();
+        if trimmed.is_empty() {
+            "Tommy"
+        } else {
+            trimmed
+        }
+    };
+    let name_bytes = effective_name.as_bytes();
+    let copy_len = name_bytes.len().min(PROFILE_NAME_LENGTH);
+    prof_head.name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    let prof_bytes = encode_gstream(PROFILE_MAGIC, &prof_head.to_bytes());
+    atomic_write_file(&prof_path, &prof_bytes)?;
+
+    // 2. Assemble plaintext savegame payload with 4-byte-aligned native headers & blobs.
+    let lhrg_blob = encode_lhrg_blob(snapshot);
+    let player_blob = encode_player_blob(&snapshot.player);
+    let car_blob = snapshot.car.as_ref().map(encode_car_blob);
+
+    let save_head = SaveGameFileHead {
+        magic: SAVEGAME_HEAD_MAGIC,
+        version: SAVEGAME_VERSION,
+        number: slot,
+        unknown_c: [0u8; 8],
+        mission_name_id: 5000 + slot,
+    };
+    let save_info = SaveGameInfo {
+        number: slot,
+        unknown_4: 0,
+        time: 0,
+        date: 0,
+        health: snapshot.player.health.clamp(0, 100) as u32,
+        play_time: snapshot.elapsed_ms,
+        unknown_18: 0,
+        steal_cars: 0,
+    };
+
+    let mut game_head = SaveGameGameHead {
+        size: lhrg_blob.len() as u32,
+        groups_size: 0,
+        follow_size: 0,
+        freeride_active: u32::from(
+            snapshot
+                .mission_name
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("free")
+                || snapshot.mission_name.trim().eq_ignore_ascii_case("EXTREME"),
+        ),
+        freeride_police_density: 1.0,
+        freeride_traffic_density: 1.0,
+        freeride_pedestrian_density: 1.0,
+        ..SaveGameGameHead::default()
+    };
+    copy_c_str(&mut game_head.mission, snapshot.mission_name.trim());
+
+    let mut plaintext = Vec::with_capacity(
+        SAVEGAME_HEAD_BYTES
+            + SAVEGAME_INFO_BYTES
+            + SAVEGAME_GAME_HEAD_BYTES
+            + lhrg_blob.len()
+            + 512,
+    );
+    plaintext.extend_from_slice(&save_head.to_bytes());
+    plaintext.extend_from_slice(&save_info.to_bytes());
+    plaintext.extend_from_slice(&game_head.to_bytes());
+    plaintext.extend_from_slice(&lhrg_blob);
+
+    // Emit actor records matching Mafia 1 save order (cars first, then player & entities).
+    if let Some(ref car_bytes) = car_blob {
+        push_actor_record(
+            &mut plaintext,
+            "player_car",
+            "car.4ds",
+            ACTOR_CAR,
+            0,
+            car_bytes,
+        );
+    }
+    push_actor_record(
+        &mut plaintext,
+        "tommy",
+        "tommy.4ds",
+        ACTOR_PLAYER,
+        u32::MAX,
+        &player_blob,
+    );
+    for enemy in &snapshot.enemies {
+        let blob = encode_enemy_blob(enemy);
+        let name = format!("chapter_enemy_{:03}", enemy.index);
+        push_actor_record(
+            &mut plaintext,
+            &name,
+            "enemy.4ds",
+            ACTOR_ENTITY,
+            u32::MAX,
+            &blob,
+        );
+    }
+    for hostile in &snapshot.standalone_hostiles {
+        let blob = encode_hostile_blob(hostile);
+        let name = format!("hostile_{}", hostile.hostile_id);
+        push_actor_record(
+            &mut plaintext,
+            &name,
+            "hostile.4ds",
+            ACTOR_ENTITY,
+            u32::MAX,
+            &blob,
+        );
+    }
+
+    if plaintext.len() + STREAM_HEAD_BYTES > MAX_STREAM_RECORD_BYTES {
+        return Err("serialized binary savegame exceeds MAX_STREAM_RECORD_BYTES".into());
+    }
+
+    let encrypted = encode_gstream(SAVEGAME_MAGIC, &plaintext);
+    atomic_write_file(&slot_path, &encrypted)?;
+    Ok(slot_path)
+}
+
+/// Inspect and validate the native encrypted headers of `savegame/mafiaNNN.SSS`
+/// without decoding actor payloads.
+pub fn inspect_binary_slot_header(
+    save_dir: &Path,
+    profile_num: u32,
+    slot: u32,
+) -> Result<(SaveGameFileHead, SaveGameInfo, SaveGameGameHead), String> {
+    let path = binary_slot_path(save_dir, profile_num, slot)?;
+    let raw = fs::read(&path)
+        .map_err(|err| format!("failed to read savegame '{}': {err}", path.display()))?;
+    let plaintext = decode_gstream(SAVEGAME_MAGIC, &raw)?;
+    let mut c = Cursor::new(&plaintext);
+
+    let sg_head =
+        SaveGameFileHead::from_bytes(c.read_bytes(SAVEGAME_HEAD_BYTES, "SaveGameFileHead")?)
+            .ok_or_else(|| "malformed SaveGameFileHead".to_string())?;
+    if sg_head.magic != SAVEGAME_HEAD_MAGIC {
+        return Err(format!(
+            "invalid SaveGameFileHead magic 0x{:08x} (expected SAVEGAME_HEAD_MAGIC 0x{SAVEGAME_HEAD_MAGIC:08x})",
+            sg_head.magic
+        ));
+    }
+    if sg_head.version != SAVEGAME_VERSION {
+        return Err(format!(
+            "unsupported SaveGameFileHead version 0x{:x} (expected 0x{SAVEGAME_VERSION:x})",
+            sg_head.version
+        ));
+    }
+    let sg_info = SaveGameInfo::from_bytes(c.read_bytes(SAVEGAME_INFO_BYTES, "SaveGameInfo")?)
+        .ok_or_else(|| "malformed SaveGameInfo".to_string())?;
+    let game_head =
+        SaveGameGameHead::from_bytes(c.read_bytes(SAVEGAME_GAME_HEAD_BYTES, "SaveGameGameHead")?)
+            .ok_or_else(|| "malformed SaveGameGameHead".to_string())?;
+    Ok((sg_head, sg_info, game_head))
+}
+
+/// Decrypt, validate, and deserialize a binary mid-mission savegame from
+/// `save_dir/savegame/mafiaNNN.SSS`.
+pub fn load_binary_slot(
+    save_dir: &Path,
+    profile_num: u32,
+    slot: u32,
+) -> Result<BinarySaveSnapshot, String> {
+    let path = binary_slot_path(save_dir, profile_num, slot)?;
+    let raw = fs::read(&path)
+        .map_err(|err| format!("failed to read savegame '{}': {err}", path.display()))?;
+    decode_binary_savegame_bytes(&raw)
+}
+
+/// Decode and strictly validate raw encrypted bytes of a `mafiaNNN.SSS` file.
+pub fn decode_binary_savegame_bytes(raw: &[u8]) -> Result<BinarySaveSnapshot, String> {
+    let plaintext = decode_gstream(SAVEGAME_MAGIC, raw)?;
+    let mut c = Cursor::new(&plaintext);
+
+    // 1. Validate native SaveGameFileHead (`SAVEGAME_HEAD_MAGIC` = "GvaS", `SAVEGAME_VERSION`).
+    let sg_head =
+        SaveGameFileHead::from_bytes(c.read_bytes(SAVEGAME_HEAD_BYTES, "SaveGameFileHead")?)
+            .ok_or_else(|| "malformed SaveGameFileHead".to_string())?;
+    if sg_head.magic != SAVEGAME_HEAD_MAGIC {
+        return Err(format!(
+            "invalid SaveGameFileHead magic 0x{:08x} (expected 0x{SAVEGAME_HEAD_MAGIC:08x})",
+            sg_head.magic
+        ));
+    }
+    if sg_head.version != SAVEGAME_VERSION {
+        return Err(format!(
+            "unsupported SaveGameFileHead version 0x{:x} (expected 0x{SAVEGAME_VERSION:x})",
+            sg_head.version
+        ));
+    }
+
+    // 2. Read SaveGameInfo & SaveGameGameHead.
+    let _sg_info = SaveGameInfo::from_bytes(c.read_bytes(SAVEGAME_INFO_BYTES, "SaveGameInfo")?)
+        .ok_or_else(|| "malformed SaveGameInfo".to_string())?;
+    let game_head =
+        SaveGameGameHead::from_bytes(c.read_bytes(SAVEGAME_GAME_HEAD_BYTES, "SaveGameGameHead")?)
+            .ok_or_else(|| "malformed SaveGameGameHead".to_string())?;
+
+    let game_blob_len = game_head.size as usize;
+    let groups_len = game_head.groups_size as usize;
+    let follow_len = game_head.follow_size as usize;
+    if game_blob_len == 0
+        || game_blob_len > MAX_STREAM_RECORD_BYTES
+        || groups_len > MAX_STREAM_RECORD_BYTES
+        || follow_len > MAX_STREAM_RECORD_BYTES
+    {
+        return Err("invalid SaveGameGameHead section size".into());
+    }
+
+    // 3. Parse `"LHRG"` v1 game-state blob.
+    let lhrg_bytes = c.read_bytes(game_blob_len, "LHRG game-state blob")?;
+    let mut g = Cursor::new(lhrg_bytes);
+    if g.read_bytes(4, "LHRG.magic")? != LHRG_MAGIC {
+        return Err("missing LHRG game-state magic".into());
+    }
+    let lhrg_ver = g.read_u32("LHRG.version")?;
+    if lhrg_ver != LHRG_VERSION_V1 && lhrg_ver != LHRG_VERSION {
+        return Err(format!(
+            "unsupported LHRG version {lhrg_ver} (expected {LHRG_VERSION_V1}..={LHRG_VERSION})"
+        ));
+    }
+    let mission_name = g.read_str(MAX_MISSION_NAME_BYTES, "LHRG.mission_name")?;
+    if mission_name.trim().is_empty() {
+        return Err("LHRG.mission_name must not be empty".into());
+    }
+    let elapsed_ms = g.read_u32("LHRG.elapsed_ms")?;
+    let chapter_phase = g.read_u8("LHRG.chapter_phase")?;
+    let cash_usd = g.read_i32("LHRG.cash_usd")?;
+    let fares_completed = g.read_u32("LHRG.fares_completed")?;
+    let fines_paid = g.read_u32("LHRG.fines_paid")?;
+    let extreme_current_index = g.read_u32("LHRG.extreme_current_index")?;
+    let extreme_completed_mask = g.read_u32("LHRG.extreme_completed_mask")?;
+    let extreme_challenge_accepted = g.read_bool("LHRG.extreme_challenge_accepted")?;
+    let police_tier = g.read_u8("LHRG.police_tier")?;
+    if police_tier > 3 {
+        return Err(format!("LHRG.police_tier {police_tier} out of range 0..=3"));
+    }
+    let police_progress = g.read_finite_f32("LHRG.police_progress")?;
+    if !(0.0..=1.0).contains(&police_progress) {
+        return Err(format!(
+            "LHRG.police_progress {police_progress} out of range 0.0..=1.0"
+        ));
+    }
+    let championship_round = g.read_u32("LHRG.championship_round")?;
+    let championship_points = [
+        g.read_u32("LHRG.championship_points[0]")?,
+        g.read_u32("LHRG.championship_points[1]")?,
+        g.read_u32("LHRG.championship_points[2]")?,
+        g.read_u32("LHRG.championship_points[3]")?,
+    ];
+    let completed_count = g.read_u32("LHRG.completed_missions.len")? as usize;
+    if completed_count > MAX_COMPLETED_MISSIONS {
+        return Err(format!(
+            "completed_missions count {completed_count} exceeds {MAX_COMPLETED_MISSIONS}"
+        ));
+    }
+    let mut completed_missions = Vec::with_capacity(completed_count);
+    for _ in 0..completed_count {
+        completed_missions.push(g.read_str(MAX_MISSION_NAME_BYTES, "LHRG.completed_mission")?);
+    }
+    let championship_active = if lhrg_ver >= LHRG_VERSION {
+        g.read_bool("LHRG.championship_active")?
+    } else {
+        mission_name.trim().eq_ignore_ascii_case("championship")
+    };
+    if g.remaining() > 3 {
+        return Err(format!(
+            "unexpected trailing bytes in LHRG payload ({} remaining)",
+            g.remaining()
+        ));
+    }
+
+    // Skip optional native AI groups / follow sections if present.
+    if groups_len > 0 {
+        let _ = c.read_bytes(groups_len, "ai_groups")?;
+    }
+    if follow_len > 0 {
+        let _ = c.read_bytes(follow_len, "ai_follow")?;
+    }
+
+    // 4. Parse SaveGameActorHead records until EOF (rejecting truncated trailing bytes).
+    let mut player: Option<BinaryPlayerState> = None;
+    let mut car: Option<BinaryCarState> = None;
+    let mut enemies: Vec<BinaryEnemyState> = Vec::new();
+    let mut standalone_hostiles: Vec<BinaryStandaloneHostileState> = Vec::new();
+
+    let mut actor_count = 0usize;
+    while c.remaining() > 0 {
+        actor_count += 1;
+        if actor_count > MAX_SAVE_ACTORS {
+            return Err(format!("actor record count exceeds {MAX_SAVE_ACTORS}"));
+        }
+        let actor_head = SaveGameActorHead::from_bytes(
+            c.read_bytes(SAVEGAME_ACTOR_HEAD_BYTES, "SaveGameActorHead")?,
+        )
+        .ok_or_else(|| "malformed SaveGameActorHead".to_string())?;
+        let payload_len = actor_head.size as usize;
+        if payload_len == 0 || payload_len > MAX_STREAM_RECORD_BYTES {
+            return Err(format!(
+                "invalid SaveGameActorHead payload size {payload_len}"
+            ));
+        }
+        let payload = c.read_bytes(payload_len, "actor payload")?;
+
+        match actor_head.actor_type {
+            ACTOR_PLAYER => {
+                if player.is_some() {
+                    return Err("duplicate ACTOR_PLAYER record in savegame".into());
+                }
+                player = Some(decode_player_blob(payload)?);
+            }
+            ACTOR_CAR => {
+                if car.is_some() {
+                    return Err("duplicate ACTOR_CAR record in savegame".into());
+                }
+                car = Some(decode_car_blob(payload)?);
+            }
+            ACTOR_ENTITY => {
+                if payload.len() < 4 {
+                    return Err("truncated ACTOR_ENTITY payload".into());
+                }
+                match &payload[0..4] {
+                    m if m == ACTOR_ENEMY_MAGIC => {
+                        if enemies.len() >= MAX_BINARY_ENEMIES {
+                            return Err(format!("enemy count exceeds {MAX_BINARY_ENEMIES}"));
+                        }
+                        enemies.push(decode_enemy_blob(payload)?);
+                    }
+                    m if m == ACTOR_HOSTILE_MAGIC => {
+                        if standalone_hostiles.len() >= MAX_BINARY_HOSTILES {
+                            return Err(format!(
+                                "standalone hostile count exceeds {MAX_BINARY_HOSTILES}"
+                            ));
+                        }
+                        standalone_hostiles.push(decode_hostile_blob(payload)?);
+                    }
+                    _ => return Err("unknown ACTOR_ENTITY payload magic".into()),
+                }
+            }
+            other => {
+                return Err(format!("unsupported SaveGameActorHead actor_type {other}"));
+            }
+        }
+    }
+
+    let player = player.ok_or_else(|| "missing required ACTOR_PLAYER record".to_string())?;
+
+    let snapshot = BinarySaveSnapshot {
+        mission_name,
+        elapsed_ms,
+        chapter_phase,
+        cash_usd,
+        fares_completed,
+        fines_paid,
+        extreme_current_index,
+        extreme_completed_mask,
+        extreme_challenge_accepted,
+        police_tier,
+        police_progress,
+        championship_active,
+        championship_round,
+        championship_points,
+        completed_missions,
+        player,
+        car,
+        enemies,
+        standalone_hostiles,
+    };
+    validate_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lhr_binary_savegame_test_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn rich_snapshot() -> BinarySaveSnapshot {
+        BinarySaveSnapshot {
+            mission_name: "EXTREME".to_string(),
+            elapsed_ms: 123_456,
+            chapter_phase: 2,
+            cash_usd: 1_840,
+            fares_completed: 7,
+            fines_paid: 3,
+            extreme_current_index: 11,
+            extreme_completed_mask: 0x0_07ff,
+            extreme_challenge_accepted: true,
+            police_tier: 3,
+            police_progress: 0.725,
+            championship_active: false,
+            championship_round: 2,
+            championship_points: [20, 16, 14, 10],
+            completed_missions: vec![
+                "TUTORIAL".to_string(),
+                "MISE01".to_string(),
+                "mise06-autodrom".to_string(),
+            ],
+            player: BinaryPlayerState {
+                pos: [142.25, 3.5, -288.75],
+                yaw: 1.75,
+                health: 84,
+                max_health: 100,
+                active_slot: 2,
+                holstered: false,
+                in_car: true,
+                weapon_slots: [(7, 28), (50, 150), (8, 24), (1, 0), (3, 0), (2, 0)],
+            },
+            car: Some(BinaryCarState {
+                pos: [142.25, 3.0, -288.75],
+                yaw: 1.75,
+                car_health: 88.5,
+                car_fuel: 63.25,
+                speed_mps: 19.5,
+                headlights_on: true,
+                speed_limiter_on: true,
+            }),
+            enemies: vec![
+                BinaryEnemyState {
+                    index: 0,
+                    anchor_xz: [150.0, -270.0],
+                    pos_xz: [151.25, -269.5],
+                    hp: 45.0,
+                    max_hp: 100.0,
+                    alive: true,
+                },
+                BinaryEnemyState {
+                    index: 1,
+                    anchor_xz: [160.0, -265.0],
+                    pos_xz: [160.0, -265.0],
+                    hp: 0.0,
+                    max_hp: 100.0,
+                    alive: false,
+                },
+            ],
+            standalone_hostiles: vec![BinaryStandaloneHostileState {
+                hostile_id: 300_001,
+                pos: [130.5, 3.0, -250.25],
+                health: 75.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn full_binary_save_and_load_round_trip_is_byte_exact() {
+        let dir = unique_test_dir("roundtrip");
+        let original = rich_snapshot();
+
+        let path = save_binary_slot(&dir, 0, "Tommy Angelo", 2, &original)
+            .expect("binary save should succeed");
+        assert!(path.exists());
+        assert_eq!(path, dir.join("savegame").join("mafia000.002"));
+        assert!(dir.join("savegame").join("mafia000.sav").exists());
+
+        let loaded = load_binary_slot(&dir, 0, 2).expect("binary load should succeed");
+        assert_eq!(loaded, original);
+
+        // Overwrite with an on-foot (no car) snapshot and verify atomic replacement.
+        let mut on_foot = original.clone();
+        on_foot.car = None;
+        on_foot.player.in_car = false;
+        on_foot.cash_usd = 2_500;
+        save_binary_slot(&dir, 0, "Tommy Angelo", 2, &on_foot)
+            .expect("atomic overwrite should succeed");
+        let reloaded = load_binary_slot(&dir, 0, 2).expect("reloaded snapshot");
+        assert_eq!(reloaded, on_foot);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_load_save_ui_header_compatibility_uses_savegame_head_magic() {
+        let dir = unique_test_dir("header_compat");
+        let snap = rich_snapshot();
+        let path = save_binary_slot(&dir, 1, "Salieri", 5, &snap).expect("save slot");
+
+        // Verify inspect_binary_slot_header sees exact SAVEGAME_HEAD_MAGIC ("GvaS") & version.
+        let (sg_head, sg_info, game_head) =
+            inspect_binary_slot_header(&dir, 1, 5).expect("header inspection");
+        assert_eq!(sg_head.magic, SAVEGAME_HEAD_MAGIC);
+        assert_eq!(sg_head.version, SAVEGAME_VERSION);
+        assert_eq!(sg_head.number, 5);
+        assert_eq!(sg_info.health, 84);
+        assert_eq!(sg_info.play_time, 123_456);
+        assert_eq!(game_head.mission_str(), "EXTREME");
+        assert_eq!(game_head.freeride_active, 1);
+
+        // Verify raw file starts with SAVEGAME_MAGIC ("SavG") and decrypts cleanly via GStream.
+        let raw = fs::read(&path).expect("read raw file");
+        let stream_magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        assert_eq!(stream_magic, SAVEGAME_MAGIC);
+
+        let mut stream = GStream::new();
+        stream.set_params(SAVEGAME_MAGIC, true, false);
+        let mut dec = raw[STREAM_HEAD_BYTES..].to_vec();
+        stream.decrypt_in_place(&mut dec);
+        let parsed_head = SaveGameFileHead::from_bytes(&dec[..SAVEGAME_HEAD_BYTES])
+            .expect("SaveGameFileHead::from_bytes");
+        assert_eq!(parsed_head.magic, SAVEGAME_HEAD_MAGIC);
+        assert_eq!(parsed_head.version, SAVEGAME_VERSION);
+
+        // Verify companion profile file decrypts cleanly into ProfileFileHead.
+        let prof_raw = fs::read(dir.join("savegame").join("mafia001.sav")).expect("read profile");
+        let prof_dec = decode_gstream(PROFILE_MAGIC, &prof_raw).expect("decrypt profile");
+        let prof_head = ProfileFileHead::from_bytes(&prof_dec).expect("ProfileFileHead");
+        assert_eq!(prof_head.magic, PROFILE_MAGIC);
+        assert_eq!(prof_head.version, PROFILE_VERSION);
+        assert_eq!(prof_head.number, 1);
+        assert_eq!(prof_head.name_str(), "Salieri");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_truncated_corrupted_wrong_magic_and_nan_inputs() {
+        let dir = unique_test_dir("rejects");
+        let snap = rich_snapshot();
+        let path = save_binary_slot(&dir, 0, "Tommy", 0, &snap).expect("save valid slot");
+        let valid_bytes = fs::read(&path).expect("read valid bytes");
+
+        // 1. Truncated header / payload rejected.
+        assert!(decode_binary_savegame_bytes(&valid_bytes[..10]).is_err());
+        assert!(decode_binary_savegame_bytes(&valid_bytes[..STREAM_HEAD_BYTES + 12]).is_err());
+        assert!(decode_binary_savegame_bytes(&valid_bytes[..valid_bytes.len() - 8]).is_err());
+
+        // 2. Wrong GStream magic rejected.
+        let mut bad_stream = valid_bytes.clone();
+        bad_stream[0..4].copy_from_slice(&PROFILE_MAGIC.to_le_bytes());
+        assert!(decode_binary_savegame_bytes(&bad_stream).is_err());
+
+        // 3. Wrong SaveGameFileHead magic (reproducing old SAVEGAME_MAGIC bug!) rejected.
+        let mut plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        plain[0..4].copy_from_slice(&SAVEGAME_MAGIC.to_le_bytes());
+        let bad_head_bytes = encode_gstream(SAVEGAME_MAGIC, &plain);
+        assert!(decode_binary_savegame_bytes(&bad_head_bytes).is_err());
+
+        // 4. Corrupted ciphertext rejected.
+        let mut corrupted = valid_bytes.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xff;
+        assert!(decode_binary_savegame_bytes(&corrupted).is_err());
+
+        // 5. Non-finite NaN/Inf rejected on both save and load!
+        let mut nan_snap = rich_snapshot();
+        nan_snap.player.pos[0] = f32::NAN;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 1, &nan_snap).is_err());
+
+        let mut inf_snap = rich_snapshot();
+        inf_snap.police_progress = f32::INFINITY;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 1, &inf_snap).is_err());
+
+        // Inject NaN directly into decrypted player.yaw in a forged stream and verify load rejects it.
+        let mut forged_plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        let lhrp_pos = forged_plain
+            .windows(4)
+            .position(|w| w == ACTOR_PLAYER_MAGIC)
+            .expect("LHRP magic present");
+        // yaw is at offset +4 (magic) +4 (ver) +12 (pos) = +20 from LHRP magic.
+        forged_plain[lhrp_pos + 20..lhrp_pos + 24]
+            .copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        let forged_bytes = encode_gstream(SAVEGAME_MAGIC, &forged_plain);
+        assert!(decode_binary_savegame_bytes(&forged_bytes).is_err());
+
+        // 6. Out-of-bounds profile/slot rejected.
+        assert!(save_binary_slot(&dir, MAX_PROFILES as u32, "Tommy", 0, &snap).is_err());
+        assert!(save_binary_slot(&dir, 0, "Tommy", PROFILE_SAVE_FILES as u32, &snap).is_err());
+
+        // 7. B9: active_slot >= BINARY_WEAPON_SLOTS rejected on both save and decode.
+        let mut bad_slot_snap = rich_snapshot();
+        bad_slot_snap.player.active_slot = BINARY_WEAPON_SLOTS as u8;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 1, &bad_slot_snap).is_err());
+
+        let mut forged_slot_plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        let lhrp_pos2 = forged_slot_plain
+            .windows(4)
+            .position(|w| w == ACTOR_PLAYER_MAGIC)
+            .expect("LHRP magic present");
+        // active_slot is at offset +4(magic)+4(ver)+12(pos)+4(yaw)+4(hp)+4(max_hp) = +32.
+        forged_slot_plain[lhrp_pos2 + 32] = BINARY_WEAPON_SLOTS as u8;
+        let forged_slot_bytes = encode_gstream(SAVEGAME_MAGIC, &forged_slot_plain);
+        assert!(decode_binary_savegame_bytes(&forged_slot_bytes).is_err());
+
+        // 8. B9: Unaligned GStream payload length rejected.
+        let mut unaligned = valid_bytes.clone();
+        unaligned.push(0xaa);
+        assert!(decode_binary_savegame_bytes(&unaligned).is_err());
+        let mut unaligned2 = valid_bytes.clone();
+        unaligned2.extend_from_slice(&[0xaa, 0xbb]);
+        assert!(decode_binary_savegame_bytes(&unaligned2).is_err());
+
+        // 9. B9: Excess trailing garbage inside LHRG payload (> 3 padding bytes) rejected.
+        let trailing_plain = decode_gstream(SAVEGAME_MAGIC, &valid_bytes).expect("decrypt");
+        let lhrg_off = SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES + SAVEGAME_GAME_HEAD_BYTES;
+        let old_game_head = SaveGameGameHead::from_bytes(
+            &trailing_plain[SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES..lhrg_off],
+        )
+        .expect("game head");
+        let old_lhrg_len = old_game_head.size as usize;
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&trailing_plain[..SAVEGAME_HEAD_BYTES + SAVEGAME_INFO_BYTES]);
+        let mut grown_head = old_game_head;
+        grown_head.size = (old_lhrg_len + 4) as u32;
+        rebuilt.extend_from_slice(&grown_head.to_bytes());
+        rebuilt.extend_from_slice(&trailing_plain[lhrg_off..lhrg_off + old_lhrg_len]);
+        rebuilt.extend_from_slice(&[0u8; 4]); // 4 extra bytes (> 3 allowed alignment padding)
+        rebuilt.extend_from_slice(&trailing_plain[lhrg_off + old_lhrg_len..]);
+        let trailing_bytes = encode_gstream(SAVEGAME_MAGIC, &rebuilt);
+        assert!(decode_binary_savegame_bytes(&trailing_bytes).is_err());
+
+        // 10. B1: championship_active round-trips accurately.
+        let mut champ_snap = rich_snapshot();
+        champ_snap.mission_name = "mise06-autodrom".to_string();
+        champ_snap.championship_active = true;
+        champ_snap.championship_round = 1;
+        save_binary_slot(&dir, 0, "Tommy", 3, &champ_snap).expect("save championship slot");
+        let loaded_champ = load_binary_slot(&dir, 0, 3).expect("load championship slot");
+        assert!(loaded_champ.championship_active);
+        assert_eq!(loaded_champ.championship_round, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

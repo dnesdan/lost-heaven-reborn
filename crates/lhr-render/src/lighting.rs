@@ -25,9 +25,14 @@ pub struct MeshLighting {
     pub atlas: Option<Arc<Texture>>,
     pub mode: LightingMode,
 }
-pub(super) fn parameters(material: RenderMaterial, lighting: [f32; 3]) -> [f32; 8] {
+pub(super) fn parameters(
+    material: RenderMaterial,
+    lighting: [f32; 3],
+    reflection: [f32; 4],
+) -> [f32; 12] {
     let mut parameters = material.parameters();
     parameters[5..8].copy_from_slice(&lighting);
+    parameters[8..12].copy_from_slice(&reflection);
     parameters
 }
 impl Renderer {
@@ -49,7 +54,11 @@ impl Renderer {
         self.queue.write_buffer(
             &draw.parameters_buffer,
             0,
-            bytemuck::cast_slice(&parameters(draw.policy, draw.lighting_parameters)),
+            bytemuck::cast_slice(&parameters(
+                draw.policy,
+                draw.lighting_parameters,
+                draw.reflection_parameters,
+            )),
         );
         Ok(())
     }
@@ -206,7 +215,11 @@ impl Renderer {
         self.queue.write_buffer(
             &draw.parameters_buffer,
             0,
-            bytemuck::cast_slice(&parameters(draw.policy, draw.lighting_parameters)),
+            bytemuck::cast_slice(&parameters(
+                draw.policy,
+                draw.lighting_parameters,
+                draw.reflection_parameters,
+            )),
         );
         self.lighting_materials
             .borrow_mut()

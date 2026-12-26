@@ -2003,11 +2003,11 @@ fn project_local_xz(origin_xz: [f32; 2], yaw_rad: f32, local_xz: [f32; 2]) -> [f
 }
 
 /// Total number of Freeride Extreme (`EXTREME`) sub-mission challenges in the rotation.
-pub const EXTREME_CHALLENGE_COUNT: usize = 5;
+pub const EXTREME_CHALLENGE_COUNT: usize = 19;
 /// Banner display duration (milliseconds) for Freeride Extreme challenge announcements and unlocks.
 const EXTREME_BANNER_DURATION_MS: u32 = 4000;
 
-/// The 5 authentic Lost Heaven Freeride Extreme (`EXTREME`) sub-mission challenges.
+/// All 19 authentic retail Lost Heaven Freeride Extreme (`EXTREME`) sub-mission challenges.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ExtremeChallengeKind {
     #[default]
@@ -2016,6 +2016,20 @@ pub enum ExtremeChallengeKind {
     SpeedBomb,
     DemonVan,
     OakwoodSnipers,
+    InvisibleMan,
+    SeaMonster,
+    ExplodingCeleste,
+    ZeppelinDrop,
+    PlanePursuit,
+    TelephoneBoothRace,
+    BombTruck,
+    GasLeak,
+    GangsterConvoy,
+    DocksideRampage,
+    BridgeJump,
+    ArmoredHeist,
+    MidnightAmbush,
+    LighthouseFinale,
 }
 
 /// Static specification for one Freeride Extreme (`EXTREME`) waving-man sub-mission.
@@ -2024,12 +2038,14 @@ pub struct ExtremeChallengeSpec {
     pub kind: ExtremeChallengeKind,
     pub index: usize,
     pub czech_name: &'static str,
+    pub district: &'static str,
     pub czech_objective: &'static str,
     pub czech_banner: &'static str,
     pub czech_waving_man_subtitle: &'static str,
     pub czech_active_subtitle: &'static str,
     pub czech_complete_subtitle: &'static str,
     pub prototype_car: &'static str,
+    pub prototype_model_id: &'static str,
     pub unlock_notice: &'static str,
     /// Waving-man radar beacon offset `[right_m, forward_m]` relative to spawn.
     pub beacon_offset_xz: [f32; 2],
@@ -2039,15 +2055,16 @@ pub struct ExtremeChallengeSpec {
     pub enemy_count: u8,
 }
 
-/// Ordered 5-challenge Lost Heaven Freeride Extreme (`EXTREME`) sub-mission rotation.
+/// Ordered 19-challenge Lost Heaven Freeride Extreme (`EXTREME`) sub-mission rotation.
 pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = [
     ExtremeChallengeSpec {
         kind: ExtremeChallengeKind::HarborAmbush,
         index: 0,
         czech_name: "Přepadení u přístavu",
+        district: "Works Quarter — Přístav",
         czech_objective:
             "Zlikviduj gangstery přepadávající skladiště u přístavu a vrať se k Lucasovi",
-        czech_banner: "EXTRÉMNÍ VÝZVA 1/5: PŘEPADENÍ U PŘÍSTAVU",
+        czech_banner: "EXTRÉMNÍ VÝZVA 1/19: PŘEPADENÍ U PŘÍSTAVU",
         czech_waving_man_subtitle:
             "Mávající muž: Hej, Tommy! U přístavního mola chystají gangsteři přepadení — zastav je!",
         czech_active_subtitle:
@@ -2055,6 +2072,7 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         czech_complete_subtitle:
             "Lucas Bertone: Parádní práce u přístavu! V garáži na tebe čeká Crazy Horse!",
         prototype_car: "Crazy Horse",
+        prototype_model_id: "fordhot",
         unlock_notice: "ODEMČEN PROTOTYP: Crazy Horse!",
         beacon_offset_xz: [4.0, 14.0],
         target_offset_xz: [2.0, 18.0],
@@ -2064,8 +2082,9 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         kind: ExtremeChallengeKind::UfoChase,
         index: 1,
         czech_name: "Sledování UFO",
+        district: "Central Island — Maják",
         czech_objective: "Sleduj létající talíř k majáku, zneškodni tajemnou ochranku a vrať se",
-        czech_banner: "EXTRÉMNÍ VÝZVA 2/5: SLEDOVÁNÍ UFO",
+        czech_banner: "EXTRÉMNÍ VÝZVA 2/19: SLEDOVÁNÍ UFO",
         czech_waving_man_subtitle:
             "Mávající muž: Nad Lost Heaven letí UFO! Sleduj světelný paprsek až k majáku!",
         czech_active_subtitle:
@@ -2073,6 +2092,7 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         czech_complete_subtitle:
             "Lucas Bertone: UFO zmizelo v mracích! Za odvahu máš v garáži Black Dragon 4WD!",
         prototype_car: "Black Dragon 4WD",
+        prototype_model_id: "blackdragon",
         unlock_notice: "ODEMČEN PROTOTYP: Black Dragon 4WD!",
         beacon_offset_xz: [-12.0, 16.0],
         target_offset_xz: [-6.0, 20.0],
@@ -2082,8 +2102,9 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         kind: ExtremeChallengeKind::SpeedBomb,
         index: 2,
         czech_name: "Rychlostní bomba",
+        district: "Downtown — Bulvár",
         czech_objective: "Projeď trasou s bombou v motoru, vyřaď blokádu a dovez vůz do cíle",
-        czech_banner: "EXTRÉMNÍ VÝZVA 3/5: RYCHLOSTNÍ BOMBA",
+        czech_banner: "EXTRÉMNÍ VÝZVA 3/19: RYCHLOSTNÍ BOMBA",
         czech_waving_man_subtitle:
             "Mávající muž: V tom autě je bomba — jak zpomalíš, vyletíš do povětří! Šlápni na plyn!",
         czech_active_subtitle:
@@ -2091,6 +2112,7 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         czech_complete_subtitle:
             "Lucas Bertone: Bomba zneškodněna na poslední vteřinu! Manta Prototype je tvůj!",
         prototype_car: "Manta Prototype",
+        prototype_model_id: "mantaprot",
         unlock_notice: "ODEMČEN PROTOTYP: Manta Prototype!",
         beacon_offset_xz: [14.0, 12.0],
         target_offset_xz: [8.0, 22.0],
@@ -2100,8 +2122,9 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         kind: ExtremeChallengeKind::DemonVan,
         index: 3,
         czech_name: "Démonická dodávka",
+        district: "Little Italy — Nábřeží",
         czech_objective: "Zastav šílenou dodávku na nábřeží, vyřaď posádku a unikni zpět",
-        czech_banner: "EXTRÉMNÍ VÝZVA 4/5: DÉMONICKÁ DODÁVKA",
+        czech_banner: "EXTRÉMNÍ VÝZVA 4/19: DÉMONICKÁ DODÁVKA",
         czech_waving_man_subtitle:
             "Mávající muž: Démonická dodávka řádí na nábřeží! Zastav ji, než smete celé město!",
         czech_active_subtitle:
@@ -2109,6 +2132,7 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         czech_complete_subtitle:
             "Lucas Bertone: Démonická dodávka je vyřízená! Odemkl se ti speciál Flower Power!",
         prototype_car: "Flower Power",
+        prototype_model_id: "flower",
         unlock_notice: "ODEMČEN PROTOTYP: Flower Power!",
         beacon_offset_xz: [-14.0, -10.0],
         target_offset_xz: [-6.0, 20.0],
@@ -2118,29 +2142,325 @@ pub const EXTREME_CHALLENGES: [ExtremeChallengeSpec; EXTREME_CHALLENGE_COUNT] = 
         kind: ExtremeChallengeKind::OakwoodSnipers,
         index: 4,
         czech_name: "Odstřelovači z Oakwoodu",
+        district: "Oakwood",
         czech_objective:
             "Vyčisti ulice Oakwoodu od všech odstřelovačů na střechách a vrať se vítězně",
-        czech_banner: "EXTRÉMNÍ VÝZVA 5/5: ODSTŘELOVAČI Z OAKWOODU",
+        czech_banner: "EXTRÉMNÍ VÝZVA 5/19: ODSTŘELOVAČI Z OAKWOODU",
         czech_waving_man_subtitle:
             "Mávající muž: V Oakwoodu se zabarikádovali odstřelovači! Sejmi je všechny, Tommy!",
         czech_active_subtitle:
             "Tommy: Střílejí z oken i ze střech — jdu po jednom, žádné slitování!",
         czech_complete_subtitle:
-            "Lucas Bertone: Všech pět extrémních výzev splněno! Poslední skvost HotRod je tvůj!",
+            "Lucas Bertone: Oakwood je zase bezpečný! V garáži už burácí tvůj HotRod!",
         prototype_car: "HotRod",
+        prototype_model_id: "hotrodp2",
         unlock_notice: "ODEMČEN PROTOTYP: HotRod!",
         beacon_offset_xz: [10.0, -12.0],
         target_offset_xz: [4.0, 22.0],
         enemy_count: 6,
     },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::InvisibleMan,
+        index: 5,
+        czech_name: "Neviditelný muž",
+        district: "Central Island — Divadlo",
+        czech_objective:
+            "Sleduj neviditelného běžce přes Central Island, vyřaď jeho komplice a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 6/19: NEVIDITELNÝ MUŽ",
+        czech_waving_man_subtitle:
+            "Mávající muž: Právě tu proběhl neviditelný chlap v klobouku! Drž se mu v patách!",
+        czech_active_subtitle:
+            "Tommy: Vidím jen klobouk a stopy na chodníku — a za rohem čeká jeho ochranka!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Neviditelný muž chycen! Odměnou je obrněný Black Metal 4WD!",
+        prototype_car: "Black Metal 4WD",
+        prototype_model_id: "blackmetal",
+        unlock_notice: "ODEMČEN PROTOTYP: Black Metal 4WD!",
+        beacon_offset_xz: [-8.0, 18.0],
+        target_offset_xz: [6.0, 18.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::SeaMonster,
+        index: 6,
+        czech_name: "Mořská příšera",
+        district: "Works Quarter — Molo",
+        czech_objective:
+            "Zachraň rukojmí u přístavního mola, zneškodni únosce a vrať se do garáže",
+        czech_banner: "EXTRÉMNÍ VÝZVA 7/19: MOŘSKÁ PŘÍŠERA",
+        czech_waving_man_subtitle:
+            "Mávající muž: U mola přivázali ženu ke sloupu — a z vody se vynořuje něco obrovského!",
+        czech_active_subtitle:
+            "Tommy: Musím rychle sundat ty chlapy na molu a rozvázat ji, než bude pozdě!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Hrdinská záchrana u vody! Do garáže přibyl Bob Mylan 4WD!",
+        prototype_car: "Bob Mylan 4WD",
+        prototype_model_id: "bobmylan",
+        unlock_notice: "ODEMČEN PROTOTYP: Bob Mylan 4WD!",
+        beacon_offset_xz: [15.0, 8.0],
+        target_offset_xz: [-5.0, 21.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::ExplodingCeleste,
+        index: 7,
+        czech_name: "Vybuchující Celeste",
+        district: "New Ark — Nemocnice",
+        czech_objective:
+            "Prokličkuj kolem zaminovaných aut v New Arku, zneškodni sabotéry a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 8/19: VYBUCHUJÍCÍ CELESTE",
+        czech_waving_man_subtitle:
+            "Mávající muž: Ulice kolem nemocnice jsou plné výbušnin! Proklouzni a zastav sabotéry!",
+        czech_active_subtitle:
+            "Tommy: Všude samé rány a dým — vyřídím pyrotechniky dřív, než srovnají čtvrť se zemí!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Sabotáži je konec! V garáži na tebe čeká dravý Bolt Thrower!",
+        prototype_car: "Bolt Thrower",
+        prototype_model_id: "boltthrower",
+        unlock_notice: "ODEMČEN PROTOTYP: Bolt Thrower!",
+        beacon_offset_xz: [-15.0, 6.0],
+        target_offset_xz: [9.0, 19.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::ZeppelinDrop,
+        index: 8,
+        czech_name: "Vzducholoď nad městem",
+        district: "Downtown — Mrakodrapy",
+        czech_objective:
+            "Dostaň se pod vzducholoď v Downtownu, zlikviduj výsadek a vrať se vítězně",
+        czech_banner: "EXTRÉMNÍ VÝZVA 9/19: VZDUCHOLOĎ NAD MĚSTEM",
+        czech_waving_man_subtitle:
+            "Mávající muž: Nad Downtownem krouží vzducholoď a shazuje sudy i ozbrojence!",
+        czech_active_subtitle:
+            "Tommy: Z nebe prší oheň — musím vyčistit náměstí a zajistit závodní kořist!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Skvělý kousek! Závodní klenot Caesar 8C Mostro je připravený!",
+        prototype_car: "Caesar 8C Mostro",
+        prototype_model_id: "caesar8c",
+        unlock_notice: "ODEMČEN PROTOTYP: Caesar 8C Mostro!",
+        beacon_offset_xz: [6.0, -16.0],
+        target_offset_xz: [-4.0, 23.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::PlanePursuit,
+        index: 9,
+        czech_name: "Pronásledování letadla",
+        district: "Central Island — Most",
+        czech_objective:
+            "Pronásleduj nízko letící dvouplošník přes město, vyřaď pozemní hlídku a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 10/19: PRONÁSLEDOVÁNÍ LETADLA",
+        czech_waving_man_subtitle:
+            "Mávající muž: Nad mostem letí pašerácké letadlo! Dožeň jeho pozemní doprovod!",
+        czech_active_subtitle:
+            "Tommy: Ten dvouplošník letí přímo nad střechami — postarám se o jeho hlídku na zemi!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Pašeráci jsou vyřízení! Odemkl se ti pekelný speciál Demoniac!",
+        prototype_car: "Demoniac",
+        prototype_model_id: "demoniac",
+        unlock_notice: "ODEMČEN PROTOTYP: Demoniac!",
+        beacon_offset_xz: [-11.0, -14.0],
+        target_offset_xz: [7.0, 20.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::TelephoneBoothRace,
+        index: 10,
+        czech_name: "Závod telefonních budek",
+        district: "Chinatown — Křižovatka",
+        czech_objective:
+            "Zvedni vyzvánějící budky v Chinatownu, přemůžeš léčku triád a vrať se zpět",
+        czech_banner: "EXTRÉMNÍ VÝZVA 11/19: ZÁVOD TELEFONNÍCH BUDEK",
+        czech_waving_man_subtitle:
+            "Mávající muž: V Chinatownu zvoní telefonní budky jedna za druhou — běž to zvednout!",
+        czech_active_subtitle:
+            "Tommy: Celý ten telefonát byla past — musím se prostřílet z křižovatky ven!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Stihl jsi všechny budky včas! V garáži parkuje Disorder 4WD!",
+        prototype_car: "Disorder 4WD",
+        prototype_model_id: "disorder",
+        unlock_notice: "ODEMČEN PROTOTYP: Disorder 4WD!",
+        beacon_offset_xz: [12.0, 15.0],
+        target_offset_xz: [-7.0, 18.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::BombTruck,
+        index: 11,
+        czech_name: "Nákladní auto s bombou",
+        district: "Hoboken — Skladiště",
+        czech_objective:
+            "Vyčisti cestu pro nákladní vůz s výbušninou v Hobokenu a vrať se do bezpečí",
+        czech_banner: "EXTRÉMNÍ VÝZVA 12/19: NÁKLADNÍ AUTO S BOMBOU",
+        czech_waving_man_subtitle:
+            "Mávající muž: V Hobokenu stojí náklaďák plný TNT — odstraň gangy blokující výjezd!",
+        czech_active_subtitle:
+            "Tommy: Jeden špatný náraz a půl Hobokenu zmizí — nejdřív musím vyčistit dvůr!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Náklad v bezpečí! Za nervy ze železa dostáváš Flame Spear 4WD!",
+        prototype_car: "Flame Spear 4WD",
+        prototype_model_id: "flamespear",
+        unlock_notice: "ODEMČEN PROTOTYP: Flame Spear 4WD!",
+        beacon_offset_xz: [-16.0, 12.0],
+        target_offset_xz: [5.0, 21.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::GasLeak,
+        index: 12,
+        czech_name: "Únik plynu",
+        district: "Works Quarter — Továrna",
+        czech_objective:
+            "Zastav žháře u továrny s unikajícím plynem ve Works Quarter a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 13/19: ÚNIK PLYNU",
+        czech_waving_man_subtitle:
+            "Mávající muž: Z potrubí uniká plyn a žháři chystají zapálit celou továrnu!",
+        czech_active_subtitle:
+            "Tommy: Cítím plyn až sem — musím vyřídit ty žháře dřív, než škrtnou sirkou!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Továrna zachráněna! Plamenný speciál Flamer už čeká v garáži!",
+        prototype_car: "Flamer",
+        prototype_model_id: "flamer00",
+        unlock_notice: "ODEMČEN PROTOTYP: Flamer!",
+        beacon_offset_xz: [16.0, -6.0],
+        target_offset_xz: [-8.0, 19.0],
+        enemy_count: 4,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::GangsterConvoy,
+        index: 13,
+        czech_name: "Gangsterský konvoj",
+        district: "Oak Hill — Serpentiny",
+        czech_objective:
+            "Přepadni ozbrojený konvoj v serpentinách Oak Hillu a dovez kořist zpět",
+        czech_banner: "EXTRÉMNÍ VÝZVA 14/19: GANGSTERSKÝ KONVOJ",
+        czech_waving_man_subtitle:
+            "Mávající muž: Do Oak Hillu míří těžce ozbrojený konvoj — přetrhni jim cestu!",
+        czech_active_subtitle:
+            "Tommy: Tři auta plná ozbrojenců na úzké silnici — perfektní místo na přepad!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Konvoj je rozprášený! Odměnou je terénní Hillbilly 5.1 FWD!",
+        prototype_car: "Hillbilly 5.1 FWD",
+        prototype_model_id: "hillbilly",
+        unlock_notice: "ODEMČEN PROTOTYP: Hillbilly 5.1 FWD!",
+        beacon_offset_xz: [-9.0, -16.0],
+        target_offset_xz: [4.0, 22.0],
+        enemy_count: 6,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::DocksideRampage,
+        index: 14,
+        czech_name: "Závod v docích",
+        district: "Works Quarter — Doky",
+        czech_objective:
+            "Probojuj se přes překladiště v docích, vyřaď stráže a vrať se k Lucasovi",
+        czech_banner: "EXTRÉMNÍ VÝZVA 15/19: ZÁVOD V DOCÍCH",
+        czech_waving_man_subtitle:
+            "Mávající muž: V docích drží pašeráci tajný prototyp pod zámkem — vyrvi jim ho!",
+        czech_active_subtitle:
+            "Tommy: Mezi bednami je plno hlídek — pročistím doky a vyzvednu klíčky!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Doky jsou tvoje! V garáži na tebe svítí Luciferion FWD!",
+        prototype_car: "Luciferion FWD",
+        prototype_model_id: "luciferion",
+        unlock_notice: "ODEMČEN PROTOTYP: Luciferion FWD!",
+        beacon_offset_xz: [8.0, 17.0],
+        target_offset_xz: [-3.0, 21.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::BridgeJump,
+        index: 15,
+        czech_name: "Skok přes most",
+        district: "Central Island — Giulianův most",
+        czech_objective:
+            "Proraz zátaras u Giulianova mostu, vyřaď hlídky a vrať se do garáže",
+        czech_banner: "EXTRÉMNÍ VÝZVA 16/19: SKOK PŘES MOST",
+        czech_waving_man_subtitle:
+            "Mávající muž: Na zvedacím mostě čeká rampa i ozbrojená blokáda — skoč přes ně!",
+        czech_active_subtitle:
+            "Tommy: Plný plyn na rampu a pak rychlá přestřelka na druhém břehu!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Neuvěřitelný skok! V garáži máš nejrychlejší taxík Manta Taxi FWD!",
+        prototype_car: "Manta Taxi FWD",
+        prototype_model_id: "mantataxi",
+        unlock_notice: "ODEMČEN PROTOTYP: Manta Taxi FWD!",
+        beacon_offset_xz: [-13.0, 14.0],
+        target_offset_xz: [6.0, 20.0],
+        enemy_count: 5,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::ArmoredHeist,
+        index: 16,
+        czech_name: "Přepadení obrněného vozu",
+        district: "Downtown — Banka",
+        czech_objective:
+            "Zastav obrněný transport před bankou v Downtownu, vyřaď eskortu a unikni",
+        czech_banner: "EXTRÉMNÍ VÝZVA 17/19: PŘEPADENÍ OBRNĚNÉHO VOZU",
+        czech_waving_man_subtitle:
+            "Mávající muž: Před bankou stojí obrněný transport — odstav eskortu a seber prototyp!",
+        czech_active_subtitle:
+            "Tommy: Těžká eskorta kolem trezorového vozu — granáty a Tommy gun to vyřeší!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Čistá práce před bankou! V garáži už stojí elegantní Masseur!",
+        prototype_car: "Masseur",
+        prototype_model_id: "masseur",
+        unlock_notice: "ODEMČEN PROTOTYP: Masseur!",
+        beacon_offset_xz: [13.0, -10.0],
+        target_offset_xz: [-6.0, 22.0],
+        enemy_count: 6,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::MidnightAmbush,
+        index: 17,
+        czech_name: "Půlnoční léčka",
+        district: "New Ark — Parkoviště",
+        czech_objective:
+            "Přežij noční přepadení na parkovišti v New Arku, vyřaď útočníky a vrať se",
+        czech_banner: "EXTRÉMNÍ VÝZVA 18/19: PŮLNOČNÍ LÉČKA",
+        czech_waving_man_subtitle:
+            "Mávající muž: Na patrovém parkovišti v New Arku číhá elitní komando — ukaž jim!",
+        czech_active_subtitle:
+            "Tommy: Obklíčili parkoviště ze všech stran — prostřílím si cestu zpět na ulici!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Ani škrábnutí! Odemkl se ti speciální taxík Masseur Taxi!",
+        prototype_car: "Masseur Taxi",
+        prototype_model_id: "masseurtaxi",
+        unlock_notice: "ODEMČEN PROTOTYP: Masseur Taxi!",
+        beacon_offset_xz: [-7.0, 15.0],
+        target_offset_xz: [8.0, 19.0],
+        enemy_count: 6,
+    },
+    ExtremeChallengeSpec {
+        kind: ExtremeChallengeKind::LighthouseFinale,
+        index: 18,
+        czech_name: "Finále u majáku",
+        district: "Oak Hill — Maják",
+        czech_objective:
+            "Poraz závěrečnou elitní gardu u majáku nad Lost Heaven a získej poslední prototyp",
+        czech_banner: "EXTRÉMNÍ VÝZVA 19/19: FINÁLE U MAJÁKU",
+        czech_waving_man_subtitle:
+            "Mávající muž: Poslední extrémní zkouška, Tommy! U majáku čeká celá elitní garda!",
+        czech_active_subtitle:
+            "Tommy: Devatenáctá a poslední výzva — smetu je ze skály a odjedu jako král města!",
+        czech_complete_subtitle:
+            "Lucas Bertone: Všech devatenáct extrémních výzev splněno! Poslední skvost Mutagen FWD je tvůj!",
+        prototype_car: "Mutagen FWD",
+        prototype_model_id: "mutagen",
+        unlock_notice: "ODEMČEN PROTOTYP: Mutagen FWD!",
+        beacon_offset_xz: [5.0, -15.0],
+        target_offset_xz: [0.0, 24.0],
+        enemy_count: 6,
+    },
 ];
 
-/// Zero-allocation runtime state for the 5-challenge Freeride Extreme (`EXTREME`) rotation.
+/// Zero-allocation runtime state for the 19-challenge Freeride Extreme (`EXTREME`) rotation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExtremeRotationState {
     pub active: bool,
     pub current_index: usize,
-    pub completed_mask: u8,
+    pub completed_mask: u32,
     pub unlocked_count: u8,
     pub start_yaw: f32,
     pub waving_man_beacon_xz: [f32; 2],
@@ -2163,17 +2483,17 @@ impl ExtremeRotationState {
         self.current_spec().map(|s| s.kind)
     }
 
-    /// Number of completed Extreme sub-missions (`0..=5`).
+    /// Number of completed Extreme sub-missions (`0..=19`).
     pub fn completed_count(&self) -> usize {
-        (self.completed_mask & 0x1f).count_ones() as usize
+        (self.completed_mask & 0x7_ffff).count_ones() as usize
     }
 
-    /// Whether challenge `index` (`0..5`) has been completed.
+    /// Whether challenge `index` (`0..19`) has been completed.
     pub fn is_completed(&self, index: usize) -> bool {
-        index < EXTREME_CHALLENGE_COUNT && (self.completed_mask & (1u8 << index)) != 0
+        index < EXTREME_CHALLENGE_COUNT && (self.completed_mask & (1u32 << index)) != 0
     }
 
-    /// Whether all 5 Freeride Extreme challenges have been completed.
+    /// Whether all 19 Freeride Extreme challenges have been completed.
     pub fn all_completed(&self) -> bool {
         self.completed_count() >= EXTREME_CHALLENGE_COUNT
     }
@@ -2501,7 +2821,7 @@ impl CampaignChapterState {
                     if self.extreme.active {
                         let idx = self.extreme.current_index.min(EXTREME_CHALLENGE_COUNT - 1);
                         let spec = &EXTREME_CHALLENGES[idx];
-                        let bit = 1u8 << idx;
+                        let bit = 1u32 << idx;
                         if (self.extreme.completed_mask & bit) == 0 {
                             self.extreme.completed_mask |= bit;
                             self.extreme.unlocked_count = self.extreme.completed_count() as u8;
@@ -2516,7 +2836,7 @@ impl CampaignChapterState {
                         } else {
                             self.phase = ChapterPhase::Complete;
                             self.distance_to_target_m = 0.0;
-                            self.extreme.active_banner = Some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
+                            self.extreme.active_banner = Some("VŠECH 19 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
                             self.extreme.banner_timer_ms = EXTREME_BANNER_DURATION_MS;
                         }
                     } else {
@@ -2835,7 +3155,7 @@ impl CampaignChapterState {
         self.descriptor().and_then(|d| d.next_scene_id)
     }
 
-    /// Active Freeride Extreme 5-challenge rotation state when playing `EXTREME`.
+    /// Active Freeride Extreme 19-challenge rotation state when playing `EXTREME`.
     pub fn extreme_state(&self) -> Option<&ExtremeRotationState> {
         (self.active && self.extreme.active).then_some(&self.extreme)
     }
@@ -2942,7 +3262,7 @@ impl CampaignChapterState {
                 return Some(banner);
             }
             return (self.phase == ChapterPhase::Complete)
-                .then_some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
+                .then_some("VŠECH 19 EXTRÉMNÍCH VÝZEV SPLNĚNO!");
         }
         (self.phase == ChapterPhase::Complete).then_some("KAPITOLA DOKONČENA!")
     }
@@ -3807,19 +4127,21 @@ mod tests {
     }
 
     #[test]
-    fn extreme_five_challenge_rotation_and_prototype_car_unlocks() {
+    fn extreme_nineteen_challenge_rotation_and_prototype_car_unlocks() {
         let mut ch = CampaignChapterState::for_mission("EXTREME", [10.0, 0.0, 20.0], 0.0);
         assert!(ch.active);
         let ext = ch.extreme_state().expect("EXTREME rotation must be active");
+        assert_eq!(EXTREME_CHALLENGE_COUNT, 19);
         assert_eq!(ext.current_index, 0);
         assert_eq!(ext.current_kind(), Some(ExtremeChallengeKind::HarborAmbush));
         assert!(!ext.challenge_accepted);
         assert_eq!(ext.completed_count(), 0);
+        assert_eq!(ext.completed_mask, 0u32);
         assert!(ext.unlocked_cars().is_empty());
         assert!(ext.waving_man_beacon_xz().is_some());
         assert_eq!(
             ch.mission_banner(),
-            Some("EXTRÉMNÍ VÝZVA 1/5: PŘEPADENÍ U PŘÍSTAVU")
+            Some("EXTRÉMNÍ VÝZVA 1/19: PŘEPADENÍ U PŘÍSTAVU")
         );
         assert!(ch
             .objective_text()
@@ -3827,45 +4149,55 @@ mod tests {
             .contains("Přepadení u přístavu"));
         assert!(ch.subtitle_text().unwrap().contains("Mávající muž"));
 
-        let expected_challenges = [
-            (
-                ExtremeChallengeKind::HarborAmbush,
-                "Přepadení u přístavu",
-                "Crazy Horse",
-                "ODEMČEN PROTOTYP: Crazy Horse!",
-            ),
-            (
-                ExtremeChallengeKind::UfoChase,
-                "Sledování UFO",
-                "Black Dragon 4WD",
-                "ODEMČEN PROTOTYP: Black Dragon 4WD!",
-            ),
-            (
-                ExtremeChallengeKind::SpeedBomb,
-                "Rychlostní bomba",
-                "Manta Prototype",
-                "ODEMČEN PROTOTYP: Manta Prototype!",
-            ),
-            (
-                ExtremeChallengeKind::DemonVan,
-                "Démonická dodávka",
-                "Flower Power",
-                "ODEMČEN PROTOTYP: Flower Power!",
-            ),
-            (
-                ExtremeChallengeKind::OakwoodSnipers,
-                "Odstřelovači z Oakwoodu",
-                "HotRod",
-                "ODEMČEN PROTOTYP: HotRod!",
-            ),
+        let expected_cars = [
+            "Crazy Horse",
+            "Black Dragon 4WD",
+            "Manta Prototype",
+            "Flower Power",
+            "HotRod",
+            "Black Metal 4WD",
+            "Bob Mylan 4WD",
+            "Bolt Thrower",
+            "Caesar 8C Mostro",
+            "Demoniac",
+            "Disorder 4WD",
+            "Flame Spear 4WD",
+            "Flamer",
+            "Hillbilly 5.1 FWD",
+            "Luciferion FWD",
+            "Manta Taxi FWD",
+            "Masseur",
+            "Masseur Taxi",
+            "Mutagen FWD",
         ];
+        assert_eq!(expected_cars.len(), EXTREME_CHALLENGE_COUNT);
 
-        for (idx, &(kind, czech_name, car, unlock_notice)) in expected_challenges.iter().enumerate()
-        {
+        // Verify metadata uniqueness and banner format across all 19 challenges.
+        let mut seen_models = std::collections::HashSet::new();
+        for (idx, spec) in EXTREME_CHALLENGES.iter().enumerate() {
+            assert_eq!(spec.index, idx);
+            assert_eq!(spec.prototype_car, expected_cars[idx]);
+            assert!(!spec.district.is_empty());
+            assert!(!spec.prototype_model_id.is_empty());
+            assert!(
+                seen_models.insert(spec.prototype_model_id),
+                "duplicate prototype_model_id: {}",
+                spec.prototype_model_id
+            );
+            let expected_prefix = format!("EXTRÉMNÍ VÝZVA {}/19: ", idx + 1);
+            assert!(
+                spec.czech_banner.starts_with(&expected_prefix),
+                "banner '{}' must start with '{expected_prefix}'",
+                spec.czech_banner
+            );
+        }
+
+        for (idx, &expected_car) in expected_cars.iter().enumerate() {
+            let spec = &EXTREME_CHALLENGES[idx];
             assert_eq!(ch.extreme.current_index, idx);
-            assert_eq!(ch.extreme.current_kind(), Some(kind));
+            assert_eq!(ch.extreme.current_kind(), Some(spec.kind));
             assert!(!ch.extreme.challenge_accepted);
-            assert!(ch.objective_text().unwrap().contains(czech_name));
+            assert!(ch.objective_text().unwrap().contains(spec.czech_name));
 
             // 1. Approach waving-man beacon to accept the Extreme sub-mission.
             let beacon = ch
@@ -3877,6 +4209,7 @@ mod tests {
             assert!(ch.extreme.challenge_accepted);
             assert_eq!(ch.extreme.waving_man_beacon_xz(), None);
             assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
+            assert_eq!(ch.mission_banner(), Some(spec.czech_banner));
 
             // 2. Reach combat/target zone to engage wave enemies.
             let target = ch.target_xz;
@@ -3890,40 +4223,33 @@ mod tests {
             assert_eq!(kills, alive);
             assert_eq!(ch.alive_enemy_count(), 0);
             assert_eq!(ch.phase, ChapterPhase::ReachExit);
-            assert!(ch.objective_text().unwrap().contains(car));
+            assert!(ch.objective_text().unwrap().contains(expected_car));
 
             // 4. Return to exit/garage point -> unlocks prototype bonus car and advances rotation.
             let exit = ch.exit_xz;
             ch.tick(100, [exit[0], 0.0, exit[1]]);
             assert!(ch.extreme.is_completed(idx));
             assert_eq!(ch.extreme.completed_count(), idx + 1);
-            assert_eq!(ch.extreme.last_unlocked_car, Some(car));
-            assert_eq!(ch.active_toast(), Some(unlock_notice));
+            assert_eq!(ch.extreme.completed_mask, (1u32 << (idx + 1)) - 1);
+            assert_eq!(ch.extreme.last_unlocked_car, Some(expected_car));
+            assert_eq!(ch.active_toast(), Some(spec.unlock_notice));
 
             if idx + 1 < EXTREME_CHALLENGE_COUNT {
                 assert_eq!(ch.phase, ChapterPhase::ActiveObjective);
                 assert_eq!(ch.extreme.current_index, idx + 1);
                 assert!(!ch.extreme.challenge_accepted);
-                assert_eq!(ch.mission_banner(), Some(unlock_notice));
+                assert_eq!(ch.mission_banner(), Some(spec.unlock_notice));
             } else {
                 assert_eq!(ch.phase, ChapterPhase::Complete);
                 assert!(ch.extreme.all_completed());
+                assert_eq!(ch.extreme.completed_mask, 0x7_ffff);
                 assert_eq!(
                     ch.mission_banner(),
-                    Some("VŠECH 5 EXTRÉMNÍCH VÝZEV SPLNĚNO!")
+                    Some("VŠECH 19 EXTRÉMNÍCH VÝZEV SPLNĚNO!")
                 );
             }
         }
 
-        assert_eq!(
-            ch.extreme.unlocked_cars(),
-            vec![
-                "Crazy Horse",
-                "Black Dragon 4WD",
-                "Manta Prototype",
-                "Flower Power",
-                "HotRod",
-            ]
-        );
+        assert_eq!(ch.extreme.unlocked_cars(), expected_cars.to_vec());
     }
 }

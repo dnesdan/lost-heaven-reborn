@@ -165,6 +165,7 @@ struct Draw {
     lighting_vertices: Vec<[f32; 6]>,
     lighting_material: Arc<GpuMaterial>,
     lighting_parameters: [f32; 3],
+    reflection_parameters: [f32; 4],
 }
 struct GpuMaterial {
     group: wgpu::BindGroup,
@@ -772,9 +773,57 @@ impl Renderer {
         self.queue.write_buffer(
             &draw.parameters_buffer,
             0,
-            bytemuck::cast_slice(&lighting::parameters(material, draw.lighting_parameters)),
+            bytemuck::cast_slice(&lighting::parameters(
+                material,
+                draw.lighting_parameters,
+                draw.reflection_parameters,
+            )),
         );
         draw.policy = material;
+        Ok(())
+    }
+    /// Set per-draw Fresnel environment reflection strength (`0.0..=1.0`) and RGB tint (`0.0..=2.0`).
+    /// Rejects nonfinite or out-of-range values without mutating existing state.
+    pub fn set_mesh_reflection(
+        &mut self,
+        index: usize,
+        strength: f32,
+        tint: [f32; 3],
+    ) -> Result<(), String> {
+        if !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || tint
+                .into_iter()
+                .any(|v| !v.is_finite() || !(0.0..=2.0).contains(&v))
+        {
+            return Err("Invalid mesh reflection strength or tint".into());
+        }
+        let draw = self.draws.get_mut(index).ok_or("Mesh index unavailable")?;
+        draw.reflection_parameters = [tint[0], tint[1], tint[2], strength];
+        self.queue.write_buffer(
+            &draw.parameters_buffer,
+            0,
+            bytemuck::cast_slice(&lighting::parameters(
+                draw.policy,
+                draw.lighting_parameters,
+                draw.reflection_parameters,
+            )),
+        );
+        Ok(())
+    }
+    /// Clear per-draw environment reflection back to default (`strength = 0.0`, white tint).
+    pub fn clear_mesh_reflection(&mut self, index: usize) -> Result<(), String> {
+        let draw = self.draws.get_mut(index).ok_or("Mesh index unavailable")?;
+        draw.reflection_parameters = material::DEFAULT_REFLECTION_PARAMETERS;
+        self.queue.write_buffer(
+            &draw.parameters_buffer,
+            0,
+            bytemuck::cast_slice(&lighting::parameters(
+                draw.policy,
+                draw.lighting_parameters,
+                draw.reflection_parameters,
+            )),
+        );
         Ok(())
     }
     /// Queue replacement vertices for an existing draw, preserving its topology and material.
@@ -1387,6 +1436,7 @@ fn upload_meshes(
             lighting_vertices,
             lighting_vertex,
             lighting_parameters: [0., 1., 1.],
+            reflection_parameters: material::DEFAULT_REFLECTION_PARAMETERS,
             ordered_raw_group,
             material,
             source: Arc::downgrade(tex),

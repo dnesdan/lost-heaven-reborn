@@ -1,6 +1,6 @@
 # Progress
 
-## Current state (Milestones 36–40)
+## Current state (Milestones 36–43)
 
 The standalone Rust engine is playable today on Vulkan / Direct3D 12
 (`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
@@ -23,16 +23,16 @@ with **zero stubs**.
   tram boarding/riding (`E`), authentic `INDF_THIEF` car lockpicking (`2.2s`,
   `0x00f5`), and live ambient permissive actor ticks (`C_seagull`,
   `C_airplane`, `C_bottle`, `C_dyn_object`).
-- **M38 (Full Czech Audio, Carcyclopedia, Extreme, Credits & Saves):** live
+- **M38 (Full Czech Audio, Carcyclopedia, Extreme, Credits & Profiles):** live
   Czech chapter voice-over dubbing across all 20 chapters from `A0.dta`
   (pure-Rust PCM WAV decoder + `0.45x` music ducking), full 37-track `AB.dta`
   `.ogg` soundtrack routing, authentic seamless `A0.dta` vehicle sound loops
   (`fordt_0.wav`/`pneu.wav`/`horn1.wav`/`gear1.wav`) with 4-gear RPM pitch
   modulation, interactive 3D Carcyclopedia (`autosalon` on `"NGon02"` turntable,
-  82–83 retail cars), 5-challenge Freeride Extreme rotation unlocking bonus
-  prototypes, scrolling `Credits` (`tables/credits.def`, 234 entries), Profile
-  selector (`GM_ProfileSelect`), and native `GStream`-encrypted
-  `savegame/mafiaNNN.sav` / `mafiaNNN.000` persistence.
+  82–83 retail cars), initial Freeride Extreme rotation (expanded to all 19/19
+  challenges in M43), scrolling `Credits` (`tables/credits.def`, 234 entries),
+  Profile selector (`GM_ProfileSelect`), and `GStream`-encrypted
+  `savegame/mafiaNNN.sav` profile persistence.
 - **M39–M40 (Live Native `scene2.bin` Script VM Execution):** 31 newly executed
   native opcodes (23 Base + 8 Entity — including `HUMAN_TALK` wired to live
   Czech dubbing, `DOOR_LOCK`/`DOOR_ENABLEUS`, `ENDOFMISSION`, `CHANGE_MISSION`,
@@ -40,13 +40,54 @@ with **zero stubs**.
   `ENEMY_*`, `HUMAN_CANDIE`, `HUMAN_FORCE_SETTOCAR`, `EMITPARTICLE`), slashing
   live frontiers across chapters (`MISE01` 0 frontiers, `freeride` 0 frontiers,
   `mise14-parnik` 64 -> <12, `MISE20-GALERY` 42 -> <6).
+- **M41 (Native `.rep` In-Engine Cutscenes & Script VM `REC*` / `DIALOG_*`):**
+  `session_cutscene_host.rs` + `CutsceneRecorder` wired live to `A7.dta`
+  (`records/*.rep`), driving Hermite camera splines, actor frame transforms,
+  `.5ds` animations, `dabing` Czech voice-overs, Czech subtitles, full-screen
+  fade overlays, and `Esc` skip with `zero_leaks=true`; **+9** live Script VM
+  opcodes (`RECCLEAR`, `RECADDACTOR`, `RECLOAD`, `RECLOADFULL`, `RECWAITFOREND`,
+  `RECUNLOAD`, `DIALOG_BEGIN`, `DIALOG_END`, `DIALOG_CAMSWITCH` with
+  over-the-shoulder dialog camera framing), bringing total newly executed live
+  VM opcodes in M39–M41 to **+40**.
+- **M42 (3D Projected Shadows, Car Deformation, Punctured Tires, Glass
+  Shattering, Facial Lip-Sync & Mirror/Fresnel Reflections):** Z-buffered 3D
+  projected ground contact shadows (`WorldFxKind::Shadow`) under player car,
+  traffic cars, trams, Tommy, pedestrians, and 3D hostile NPCs; real 3D vehicle
+  body vertex deformation on crashes (`LoadedVisualResources` -> `SceneGpuSync`
+  live GPU vertex updates, restored verbatim on retry/teardown), punctured tires
+  (droop, camber wobble, steering pull, 55% speed cap, rim-grinding sparks), and
+  3D glass shattering (hiding intact car/scene windows + tumbling 3D
+  `WorldFxKind::GlassShard` shards + `A0.dta` glass-shatter WAV SFX); live
+  `DabingOwner` (`tables/dat/*.dat`) facial morph / jaw lip-sync synchronized
+  with Czech voice-overs (`ModelArena::set_morph_weight`); and `MIRR` mirror
+  meshes + chrome/env Fresnel reflections (`set_mesh_reflection` in
+  `lhr-render`).
+- **M43 (Full 3-Tier Police, All 19 Freeride Extreme Challenges, Racing
+  Championship & Primary Binary Mid-Mission Saves):** full 3-tier `C_shvestky`
+  police system (`police_pursuit.rs`: Tier 1 *Pokuta* stop within 6 s for `$20`
+  or flee to escalate, Tier 2 *Zatčení* siren pursuit + `"ZATČENÍ..."` progress
+  bar -> `"ZATČEN"` bust screen with `R` retry, Tier 3 *Střelba & Zátarasy*
+  armed `Policeman` shooters + 3D police cruiser roadblocks spawned ahead on the
+  road network with zero-leak teardown); all **19/19** authentic retail Czech
+  Freeride Extreme challenges (`EXTREME`) with all 19 bonus prototype car
+  unlocks (`Crazy Horse`, `Black Dragon 4WD`, `Manta Prototype`, `Flower Power`,
+  `HotRod`, …, `Mutagen FWD`); playable 3-race **Lost Heaven Grand Prix Racing
+  Championship** (`racing_championship.rs`, selectable from Main Menu *Závodní
+  šampionát* / `G` or Scene Selector `"championship"` — 3 rounds incl. reverse
+  circuit & 5-lap finale, 3 difficulties, 4 car classes, authentic `10/8/7/5`
+  standings, lap records & podium); and primary encrypted binary mid-mission
+  actor-state saves (`binary_savegame.rs` -> `savegame/mafiaNNN.NNN` using
+  `GStream` + `SaveGameFileHead` `"GvaS"` + `SaveGameInfo` + `SaveGameGameHead`
+  + `SaveGameActorHead` records for player, 6 weapon slots, car, enemies,
+  Extreme, police, and championship, loaded directly on *Nahrát hru* without
+  needing `.lhrsave`).
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
-[COVERAGE](../COVERAGE.md)): executing 100% of unmodified `scene2.bin` chapter
-scripts and `C_recorder` `.rep` cutscenes without Rust campaign helpers,
-dynamic D3D8 shadow maps, planar mirrors, facial mesh morphs, binary-level
-retail mid-mission savegame actor restoration, and macOS/Linux interactive
-audio verification.
+[COVERAGE](../COVERAGE.md)): full native-script-only campaign execution without
+Rust host helpers, hardware planar mirror render-to-texture and dynamic D3D8
+shadow maps, binary cross-compatibility with arbitrary retail `Game.exe`
+mid-mission VM/script save snapshots, and macOS/Linux interactive audio
+verification.
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the

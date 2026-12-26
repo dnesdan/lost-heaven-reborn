@@ -50,11 +50,15 @@ use lhr_engine::{
     scene_ownership::SceneKey,
     scene_projection::SceneRenderBackend,
     scene_render::SceneSnapshotSequence,
+    session_cutscene_host::{
+        auto_discover_rep_for_mission, CutsceneCameraPose as HostCutsceneCameraPose,
+        SessionCutsceneHost,
+    },
     session_hud_overlay::{
         build_hud_overlay_mesh, build_hud_overlay_texture_with_assets,
         composite_hud_on_png_with_assets, load_localized_text_db, project_world_fx_with_camera,
         telemetry_from_session_with_text, CarcyclopediaHudCard, HudTextLookup, LiveHudTelemetry,
-        PauseMenuOverlay, PoliceAlertKind, RadarBlip, RadarBlipKind,
+        PauseMenuOverlay, RadarBlip, RadarBlipKind,
     },
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
@@ -826,13 +830,75 @@ fn apply_scene_camera_to_frame(
     }
 }
 
+fn scene_camera_from_cutscene_pose(
+    frame_name: &str,
+    pose: HostCutsceneCameraPose,
+) -> SceneCameraPose {
+    let fwd = glam::Vec3::from_array(pose.forward)
+        .try_normalize()
+        .unwrap_or(glam::Vec3::Z);
+    let base_up = if fwd.y.abs() < 0.99 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::Z
+    };
+    let right = base_up.cross(fwd).try_normalize().unwrap_or(glam::Vec3::X);
+    let ortho_up = fwd.cross(right).try_normalize().unwrap_or(glam::Vec3::Y);
+    let (sin_r, cos_r) = if pose.roll_rad.is_finite() {
+        pose.roll_rad.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let up = (ortho_up * cos_r + right * sin_r)
+        .try_normalize()
+        .unwrap_or(ortho_up);
+    let vfov = if pose.fov_rad.is_finite() && pose.fov_rad > 0.05 {
+        pose.fov_rad.clamp(0.2, 2.3)
+    } else {
+        50.0_f32.to_radians()
+    };
+    SceneCameraPose {
+        frame_name: frame_name.to_string(),
+        eye_pc: pose.eye,
+        forward_pc: fwd.to_array(),
+        up_pc: up.to_array(),
+        vertical_fov_radians: vfov,
+        near: 0.1,
+        far: 500.0,
+    }
+}
+
 fn resolve_scene_camera_for_snapshot(
     boot_camera: Option<&SceneCameraPose>,
     cutscene: Option<&CutsceneTimelineState>,
+    cutscene_host: Option<&SessionCutsceneHost>,
     snapshot: &mut lhr_engine::scene_render::CanonicalSceneSnapshot,
     viewport: [u32; 2],
     summary: &mut TickSummary,
 ) {
+    if let Some(pose) = cutscene_host.and_then(|ch| ch.active_camera_pose) {
+        let scene_pose = scene_camera_from_cutscene_pose("cutscene_rep_camera", pose);
+        apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
+        summary.camera_pos = scene_pose.eye_pc;
+        summary.camera_target = [
+            scene_pose.eye_pc[0] + scene_pose.forward_pc[0] * 10.0,
+            scene_pose.eye_pc[1] + scene_pose.forward_pc[1] * 10.0,
+            scene_pose.eye_pc[2] + scene_pose.forward_pc[2] * 10.0,
+        ];
+        return;
+    }
+    if let Some(pose) = cutscene_host.and_then(|ch| ch.dialog_camera_pose) {
+        let scene_pose = scene_camera_from_cutscene_pose("cutscene_dialog_camera", pose);
+        apply_scene_camera_to_frame(&scene_pose, viewport, &mut snapshot.frame);
+        summary.camera_pos = scene_pose.eye_pc;
+        summary.camera_target = [
+            scene_pose.eye_pc[0] + scene_pose.forward_pc[0] * 10.0,
+            scene_pose.eye_pc[1] + scene_pose.forward_pc[1] * 10.0,
+            scene_pose.eye_pc[2] + scene_pose.forward_pc[2] * 10.0,
+        ];
+        return;
+    }
+
     let chosen = boot_camera
         .filter(|pose| {
             pose_eye_is_near_room_bounds(pose, &snapshot.scene.meshes, &snapshot.frame.main.draws)
@@ -897,6 +963,8 @@ pub enum ScriptedAction {
     GalleryFinale,
     CombatMechanicsShowcase,
     CarcyclopediaShowcase,
+    ChampionshipShowcase,
+    PoliceShowcase,
 }
 
 impl ScriptedAction {
@@ -937,8 +1005,18 @@ impl ScriptedAction {
             | "carcyclopedia_showcase"
             | "carcyclopedia"
             | "autosalon" => Ok(Self::CarcyclopediaShowcase),
+            "championship-showcase"
+            | "championship_showcase"
+            | "championship"
+            | "grand-prix"
+            | "grand_prix" => Ok(Self::ChampionshipShowcase),
+            "police-showcase"
+            | "police_showcase"
+            | "police"
+            | "police-pursuit"
+            | "police_pursuit" => Ok(Self::PoliceShowcase),
             _ => Err(format!(
-                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party, parnik-mission, molotov-showcase, gallery-finale, combat-mechanics-showcase or carcyclopedia-showcase"
+                "Unknown gameplay script '{raw}'; expected idle, walk-forward, drive-forward, drive-turn-right, board-and-drive, city-showcase, mise01-playthrough, freeride-taxi, combat-showcase, locomotion-showcase, autodrom-race, taxi-shift, weapon-showcase, morello-party, parnik-mission, molotov-showcase, gallery-finale, combat-mechanics-showcase, carcyclopedia-showcase, championship-showcase or police-showcase"
             )),
         }
     }
@@ -1273,6 +1351,58 @@ impl ScriptedAction {
                 _ => GameplayInputState::default(),
             },
             Self::CarcyclopediaShowcase => GameplayInputState::default(),
+            Self::ChampionshipShowcase => {
+                // Racing Championship showcase: board car if not already seated, then
+                // accelerate hard down the first stretch of Autodrom Round 1.
+                if !in_car && tick_index.is_multiple_of(10) {
+                    GameplayInputState {
+                        enter_exit_car_pressed: true,
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    let (left, right) = if (90..112).contains(&tick_index) {
+                        (0.0, 0.22)
+                    } else if (130..150).contains(&tick_index) {
+                        (0.15, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    GameplayInputState {
+                        forward: 1.0,
+                        left,
+                        right,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
+            Self::PoliceShowcase => {
+                // Police pursuit showcase in freeride: exit car if seated, draw Thompson 1928,
+                // and fire bursts to trigger Tier 3 Shootout & 3D police roadblock!
+                if in_car && tick_index < 6 {
+                    GameplayInputState {
+                        enter_exit_car_pressed: tick_index == 0 || tick_index == 3,
+                        ..GameplayInputState::default()
+                    }
+                } else if tick_index < 10 {
+                    GameplayInputState {
+                        select_weapon_slot: (tick_index == 6).then_some(2),
+                        ..GameplayInputState::default()
+                    }
+                } else {
+                    let fire_weapon = matches!(tick_index, 12 | 16 | 20 | 24)
+                        || (tick_index >= 32 && tick_index.is_multiple_of(18));
+                    let forward = if (30..80).contains(&tick_index) {
+                        0.85
+                    } else {
+                        0.0
+                    };
+                    GameplayInputState {
+                        forward,
+                        fire_weapon,
+                        ..GameplayInputState::default()
+                    }
+                }
+            }
         }
     }
 }
@@ -1409,6 +1539,8 @@ pub struct InteractiveGameplayConfig {
     pub linear_filtering: bool,
     pub active_profile_number: u32,
     pub active_profile_name: String,
+    pub championship_mode: bool,
+    pub pending_binary_save: Option<lhr_engine::binary_savegame::BinarySaveSnapshot>,
 }
 
 impl InteractiveGameplayConfig {
@@ -1427,6 +1559,8 @@ impl InteractiveGameplayConfig {
             linear_filtering: false,
             active_profile_number,
             active_profile_name,
+            championship_mode: false,
+            pending_binary_save: None,
         }
     }
 
@@ -1830,6 +1964,7 @@ fn attach_installation_gameplay_sounds(
     attached
 }
 
+#[allow(dead_code)]
 fn encrypt_gstream_payload(magic: u32, payload: &[u8]) -> Vec<u8> {
     let mut stream = GStream::new();
     stream.set_params(magic, true, false);
@@ -1899,6 +2034,7 @@ pub fn load_active_profile(save_dir: &Path) -> Option<(u32, String)> {
 /// Mirror a valid native encrypted `savegame/mafiaNNN.sav` (`ProfileFileHead`)
 /// and `savegame/mafiaNNN.SSS` (`SaveGameFileHead` + `SaveGameInfo`) header via
 /// [`lhr_engine::load_save_ui::GStream`] alongside the text `.lhrsave` slot.
+#[allow(dead_code)]
 fn mirror_native_encrypted_save_headers(
     save_dir: &Path,
     profile: &GameSaveProfile,
@@ -2253,6 +2389,17 @@ fn boot_mission_session_inner(
     })
 }
 
+fn voice_track_stem(path: &str) -> Option<&str> {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = base
+        .strip_suffix(".wav")
+        .or_else(|| base.strip_suffix(".WAV"))
+        .or_else(|| base.rsplit_once('.').map(|(s, _)| s))
+        .unwrap_or(base)
+        .trim();
+    (!stem.is_empty()).then_some(stem)
+}
+
 /// Incremental GPU scene synchronizer over [`lhr_render::Renderer`].
 ///
 /// When the mesh topology/texture set is stable across frames, only modified
@@ -2270,6 +2417,7 @@ fn boot_mission_session_inner(
 struct SceneGpuSync {
     meshes: Vec<Mesh>,
     has_lighting: Vec<bool>,
+    reflections: Vec<(f32, [f32; 3])>,
     hud_overlay_viewport: Option<[u32; 2]>,
 }
 
@@ -2301,9 +2449,13 @@ impl SceneGpuSync {
         renderer: &mut Renderer,
         next_meshes: Vec<Mesh>,
         lighting: &[Option<MeshLighting>],
+        reflections: &[(f32, [f32; 3])],
     ) -> Result<(), String> {
         if lighting.len() != next_meshes.len() {
             return Err("Scene snapshot mesh count and lighting count differ".into());
+        }
+        if reflections.len() != next_meshes.len() {
+            return Err("Scene snapshot mesh count and reflection count differ".into());
         }
         let old_len = self.meshes.len();
         let next_len = next_meshes.len();
@@ -2312,8 +2464,14 @@ impl SceneGpuSync {
         let suffix = old_len - old_range.end;
         if !old_range.is_empty() || !new_range.is_empty() {
             renderer.replace_meshes(old_range.clone(), &next_meshes[new_range.clone()])?;
-            self.has_lighting
-                .splice(old_range, std::iter::repeat_n(false, new_range.len()));
+            self.has_lighting.splice(
+                old_range.clone(),
+                std::iter::repeat_n(false, new_range.len()),
+            );
+            self.reflections.splice(
+                old_range,
+                std::iter::repeat_n((0.0_f32, [1.0_f32, 1.0, 1.0]), new_range.len()),
+            );
         }
         for (index, mesh) in next_meshes.iter().enumerate().take(prefix) {
             let prev = &self.meshes[index];
@@ -2347,6 +2505,33 @@ impl SceneGpuSync {
                     self.has_lighting[index] = false;
                 }
                 None => {}
+            }
+        }
+        for (index, &(raw_strength, raw_tint)) in reflections.iter().enumerate() {
+            let normalized = if raw_strength.is_finite() && raw_strength > 0.001 {
+                let tint = raw_tint.map(|c| {
+                    if c.is_finite() {
+                        c.clamp(0.0, 2.0)
+                    } else {
+                        1.0
+                    }
+                });
+                (raw_strength.clamp(0.0, 1.0), tint)
+            } else {
+                (0.0, [1.0, 1.0, 1.0])
+            };
+            let prev = self.reflections[index];
+            let changed = (prev.0 - normalized.0).abs() > 1e-4
+                || (prev.1[0] - normalized.1[0]).abs() > 1e-4
+                || (prev.1[1] - normalized.1[1]).abs() > 1e-4
+                || (prev.1[2] - normalized.1[2]).abs() > 1e-4;
+            if changed {
+                if normalized.0 <= 0.001 {
+                    renderer.clear_mesh_reflection(index)?;
+                } else {
+                    renderer.set_mesh_reflection(index, normalized.0, normalized.1)?;
+                }
+                self.reflections[index] = normalized;
             }
         }
         self.meshes = next_meshes;
@@ -2558,6 +2743,7 @@ fn build_live_hud_telemetry(
     hud
 }
 
+#[allow(dead_code)]
 fn build_cutscene_hud_telemetry(
     cutscene: &CutsceneTimelineState,
     pause_menu: Option<PauseMenuOverlay>,
@@ -2565,6 +2751,31 @@ fn build_cutscene_hud_telemetry(
     LiveHudTelemetry {
         cutscene_letterbox: true,
         subtitle_text: cutscene.current_subtitle().map(str::to_string),
+        pause_menu,
+        ..LiveHudTelemetry::default()
+    }
+}
+
+fn build_cutscene_hud_telemetry_with_host(
+    session: &MissionLoadSession,
+    text_db: Option<&lhr_assets::TextDb>,
+    cutscene: &CutsceneTimelineState,
+    pause_menu: Option<PauseMenuOverlay>,
+) -> LiveHudTelemetry {
+    let ch = &session.gameplay_tick_state().cutscene_host;
+    let subtitle_text = ch
+        .active_subtitle_id
+        .and_then(|id| text_db.and_then(|db| db.lookup_hud_text(id)))
+        .or_else(|| cutscene.current_subtitle().map(str::to_string));
+    LiveHudTelemetry {
+        cutscene_letterbox: true,
+        cutscene_fade_alpha: if ch.overlay_fade_alpha.is_finite() {
+            ch.overlay_fade_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        cutscene_fade_color: ch.overlay_fade_color,
+        subtitle_text,
         pause_menu,
         ..LiveHudTelemetry::default()
     }
@@ -2648,6 +2859,26 @@ fn capture_frame_with_hud(
         resolve_scene_camera_for_snapshot(
             boot_scene_camera,
             Some(cutscene),
+            Some(&session.gameplay_tick_state().cutscene_host),
+            &mut snapshot,
+            viewport,
+            summary,
+        );
+    } else if session
+        .gameplay_tick_state()
+        .cutscene_host
+        .active_camera_pose
+        .is_some()
+        || session
+            .gameplay_tick_state()
+            .cutscene_host
+            .dialog_camera_pose
+            .is_some()
+    {
+        resolve_scene_camera_for_snapshot(
+            None,
+            None,
+            Some(&session.gameplay_tick_state().cutscene_host),
             &mut snapshot,
             viewport,
             summary,
@@ -2675,7 +2906,12 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("World FX and dynamic lights setup failed: {error}"))?;
-    gpu_sync.sync(renderer, snapshot.scene.meshes, &snapshot.lighting)?;
+    gpu_sync.sync(
+        renderer,
+        snapshot.scene.meshes,
+        &snapshot.lighting,
+        &snapshot.reflections,
+    )?;
     renderer
         .capture_scene_frame(viewport[0], viewport[1], &snapshot.frame, path)
         .map_err(|error| {
@@ -2693,7 +2929,7 @@ fn capture_frame_with_hud(
         composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
             .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
     } else if cutscene.active {
-        let telemetry = build_cutscene_hud_telemetry(cutscene, None);
+        let telemetry = build_cutscene_hud_telemetry_with_host(session, text_db, cutscene, None);
         composite_hud_on_png_with_assets(path, &telemetry, hud_assets)
             .map_err(|error| format!("HUD compositing on {} failed: {error}", path.display()))?;
     } else if !is_menu_or_cutscene_mission(mission_label) {
@@ -2817,6 +3053,16 @@ fn execute_scripted_capture(
     let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
     let _has_player_actor = boot_info.has_player_actor;
     let mut cutscene = CutsceneTimelineState::for_scene(&config.mission);
+    if cutscene.active
+        && config.script != ScriptedAction::ChampionshipShowcase
+        && !session.gameplay_tick_state().cutscene_host.is_playing()
+    {
+        if let Some(ref installation) = installation_opt {
+            if let Some(rep_path) = auto_discover_rep_for_mission(&config.mission, installation) {
+                let _ = session.try_start_rep_cutscene(&rep_path);
+            }
+        }
+    }
     let mut carcyclopedia = (is_carcyclopedia_mission(&config.mission)
         || config.script == ScriptedAction::CarcyclopediaShowcase)
         .then(|| {
@@ -2829,6 +3075,10 @@ fn execute_scripted_capture(
         if let Some(card) = cc.selected_card() {
             session.sync_carcyclopedia_car_model(&card.model_id, 0, cc.turntable_yaw);
         }
+    }
+    if config.script == ScriptedAction::ChampionshipShowcase {
+        session.enable_racing_championship();
+        session.championship_confirm_or_advance();
     }
     let mut scripted_audio_bridge = GameplayAudioBridge::default();
     let mut scripted_native_voices: Vec<(f32, String)> = Vec::new();
@@ -2863,9 +3113,39 @@ fn execute_scripted_capture(
             }
             summary.tick_count = u64::from(completed_tick);
         } else if use_scene_camera {
-            if cutscene.active {
-                if let Ok(animated) = session.tick_cutscene_animations(FIXED_TICK_MS) {
+            if cutscene.active || session.gameplay_tick_state().cutscene_host.is_playing() {
+                if let Ok(animated) = session.tick_cutscene_scene_frame(FIXED_TICK_MS) {
                     summary.mission_humans_animated = animated;
+                }
+                if config.audio_out_path.is_some() {
+                    if !scripted_audio_bridge.has_voice() {
+                        if let Some(ref installation) = installation_opt {
+                            while !scripted_audio_bridge.has_voice() {
+                                let Some(voice_path) = session.pop_cutscene_voice_path() else {
+                                    break;
+                                };
+                                if scripted_audio_bridge.play_voice_track(installation, &voice_path)
+                                {
+                                    if let Some(stem) = voice_track_stem(&voice_path) {
+                                        session.start_lip_sync_speech(stem);
+                                    }
+                                    let tick_time_s =
+                                        (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
+                                    scripted_native_voices.push((tick_time_s, voice_path));
+                                }
+                            }
+                        }
+                    }
+                    let frames = stereo_frames_for_ms(
+                        mafia_music::MUSIC_SAMPLE_RATE,
+                        FIXED_TICK_MS,
+                        &mut scripted_audio_remainder,
+                    );
+                    if frames > 0 && scripted_audio_bridge.has_voice() {
+                        scripted_audio_scratch.resize(frames * 2, 0.0);
+                        scripted_audio_scratch.fill(0.0);
+                        scripted_audio_bridge.mix_music_into(&mut scripted_audio_scratch);
+                    }
                 }
             }
             summary.tick_count = u64::from(completed_tick);
@@ -2888,11 +3168,26 @@ fn execute_scripted_capture(
                 if !scripted_audio_bridge.has_voice() {
                     if let Some(ref installation) = installation_opt {
                         while !scripted_audio_bridge.has_voice() {
+                            if let Some(voice_path) = session.pop_cutscene_voice_path() {
+                                if scripted_audio_bridge.play_voice_track(installation, &voice_path)
+                                {
+                                    if let Some(stem) = voice_track_stem(&voice_path) {
+                                        session.start_lip_sync_speech(stem);
+                                    }
+                                    let tick_time_s =
+                                        (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
+                                    scripted_native_voices.push((tick_time_s, voice_path));
+                                }
+                                continue;
+                            }
                             let Some(speech_id) = session.pop_staged_speech_id() else {
                                 break;
                             };
                             let voice_path = format!("sounds/{speech_id:08}.wav");
                             if scripted_audio_bridge.play_voice_track(installation, &voice_path) {
+                                if let Some(stem) = voice_track_stem(&voice_path) {
+                                    session.start_lip_sync_speech(stem);
+                                }
                                 let tick_time_s =
                                     (tick_idx as f32) * (FIXED_TICK_MS as f32) * 0.001;
                                 scripted_native_voices.push((tick_time_s, voice_path));
@@ -3082,6 +3377,30 @@ fn execute_scripted_capture(
             tick_state.autodrom_race.position,
             tick_state.autodrom_race.checkpoints_passed,
             tick_state.autodrom_race.finished,
+        );
+    }
+    if tick_state.championship.active {
+        let ch = &tick_state.championship;
+        println!(
+            "Racing championship summary: round={}/{} phase={:?} lap={}/{} position={}/4 car={} difficulty={}",
+            ch.round_index + 1,
+            lhr_engine::racing_championship::CHAMPIONSHIP_ROUND_COUNT,
+            ch.phase,
+            ch.current_lap,
+            ch.current_round_spec().laps,
+            ch.live_position,
+            ch.car_class.czech_name(),
+            ch.difficulty.czech_name(),
+        );
+    }
+    if tick_state.police_tier() > 0 || tick_state.is_busted() {
+        println!(
+            "Police pursuit summary: tier={} arrest_progress={:.2} busted={} roadblock={:?} prompt={:?}",
+            tick_state.police_tier(),
+            tick_state.police_arrest_progress(),
+            tick_state.is_busted(),
+            tick_state.police_roadblock_pos(),
+            tick_state.police_prompt(),
         );
     }
     if tick_state.mise02a_taxi.active {
@@ -3604,7 +3923,11 @@ impl LiveGameplaySessionController {
             chapter_voice_tracks =
                 mafia_music::chapter_voice_tracks_for_mission(&config.mission, &installation);
             if let Some(first_voice) = chapter_voice_tracks.first() {
-                let _ = host_audio_bridge.play_voice_track(&installation, first_voice);
+                if host_audio_bridge.play_voice_track(&installation, first_voice) {
+                    if let Some(stem) = voice_track_stem(first_voice) {
+                        session.start_lip_sync_speech(stem);
+                    }
+                }
             }
         } else if is_carcyclopedia_mission(&config.mission) {
             carcyclopedia = Some(CarcyclopediaHostState::load_for_installation(None, None));
@@ -3679,12 +4002,61 @@ impl LiveGameplaySessionController {
         let use_scene_camera = is_menu_or_cutscene_mission(&config.mission);
         let _has_player_actor = bundle.boot_info.has_player_actor;
         let boot_scene_camera = bundle.boot_info.scene_camera;
-        let cutscene = CutsceneTimelineState::for_scene(&config.mission);
+        let championship_requested = config.championship_mode
+            || config.pending_binary_save.as_ref().is_some_and(|snap| {
+                snap.championship_active || snap.mission_name.eq_ignore_ascii_case("championship")
+            });
+        let cutscene = if championship_requested {
+            CutsceneTimelineState::for_scene("")
+        } else {
+            CutsceneTimelineState::for_scene(&config.mission)
+        };
+        if cutscene.active
+            && !championship_requested
+            && !bundle
+                .session
+                .gameplay_tick_state()
+                .cutscene_host
+                .is_playing()
+        {
+            if let Ok(installation) = lhr_assets::Installation::open(&config.root) {
+                if let Some(rep_path) =
+                    auto_discover_rep_for_mission(&config.mission, &installation)
+                {
+                    let _ = bundle.session.try_start_rep_cutscene(&rep_path);
+                }
+            }
+        }
+        if championship_requested {
+            bundle.session.enable_racing_championship();
+        }
+        if let Some(ref snapshot) = config.pending_binary_save {
+            bundle.session.apply_binary_save_snapshot(snapshot);
+        }
         let next_chapter_voice_index = usize::from(!bundle.chapter_voice_tracks.is_empty());
+        let (init_player_pos, init_player_yaw, init_in_car) =
+            if let Some(ref snapshot) = config.pending_binary_save {
+                let tick_state = bundle.session.gameplay_tick_state();
+                (
+                    if snapshot.player.in_car {
+                        snapshot.car.map_or(snapshot.player.pos, |c| c.pos)
+                    } else {
+                        snapshot.player.pos
+                    },
+                    tick_state.player_yaw,
+                    tick_state.in_car.is_some(),
+                )
+            } else {
+                (
+                    bundle.boot_info.initial_player_pos,
+                    bundle.session.gameplay_tick_state().player_yaw,
+                    config.mission.eq_ignore_ascii_case(FREERIDE_MISSION) || championship_requested,
+                )
+            };
         let summary = TickSummary {
-            player_pos: bundle.boot_info.initial_player_pos,
-            player_yaw: bundle.session.gameplay_tick_state().player_yaw,
-            in_car: config.mission.eq_ignore_ascii_case(FREERIDE_MISSION),
+            player_pos: init_player_pos,
+            player_yaw: init_player_yaw,
+            in_car: init_in_car,
             ..TickSummary::default()
         };
         println!(
@@ -3849,27 +4221,54 @@ impl LiveGameplaySessionController {
         let profile =
             build_save_profile_from_session(&self.config.mission, &self.summary, &self.session, 1);
         let save_dir = save_profile::default_save_dir();
-        match save_profile::save_slot(&save_dir, 1, &profile) {
-            Ok(path) => {
-                if let Err(err) = mirror_native_encrypted_save_headers(
-                    &save_dir,
-                    &profile,
-                    self.config.active_profile_number,
-                    &self.config.active_profile_name,
-                ) {
-                    eprintln!(
-                        "Note: native mafia{:03}.sav/.000 header mirror skipped: {err}",
-                        self.config.active_profile_number
-                    );
-                }
-                println!("Saved game profile to {}", path.display());
+        let snapshot = self
+            .session
+            .capture_binary_save_snapshot(&self.config.mission, &profile.completed_missions);
+        let binary_res = lhr_engine::binary_savegame::save_binary_slot(
+            &save_dir,
+            self.config.active_profile_number,
+            &self.config.active_profile_name,
+            0,
+            &snapshot,
+        );
+        let legacy_res = save_profile::save_slot(&save_dir, 1, &profile);
+        match (binary_res, legacy_res) {
+            (Ok(bin_path), Ok(legacy_path)) => {
+                println!(
+                    "Saved binary savegame snapshot to {} (legacy mirror: {})",
+                    bin_path.display(),
+                    legacy_path.display()
+                );
                 self.session
                     .gameplay_tick_state_mut()
                     .combat
                     .set_toast("Hra uložena (Slot 1)", 2500);
             }
-            Err(error) => {
-                eprintln!("Failed to save game profile to Slot 1: {error}");
+            (Ok(bin_path), Err(legacy_err)) => {
+                eprintln!(
+                    "Note: legacy .lhrsave mirror skipped after binary save {}: {legacy_err}",
+                    bin_path.display()
+                );
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast("Hra uložena (Slot 1)", 2500);
+            }
+            (Err(bin_err), Ok(legacy_path)) => {
+                eprintln!(
+                    "Note: binary savegame mafia{:03}.000 failed ({bin_err}); saved legacy mirror {}",
+                    self.config.active_profile_number,
+                    legacy_path.display()
+                );
+                self.session
+                    .gameplay_tick_state_mut()
+                    .combat
+                    .set_toast("Hra uložena (Slot 1)", 2500);
+            }
+            (Err(bin_err), Err(legacy_err)) => {
+                eprintln!(
+                    "Failed to save game to Slot 1 (binary: {bin_err}; legacy: {legacy_err})"
+                );
                 self.session
                     .gameplay_tick_state_mut()
                     .combat
@@ -3970,6 +4369,22 @@ impl LiveGameplaySessionController {
         ) {
             return GameplayKeyOutcome::Continue;
         }
+        if code == KeyCode::Escape
+            && state == ElementState::Pressed
+            && !repeat
+            && !is_synthetic
+            && !self.pause_menu_open
+            && !self.options_menu_open
+            && !self.full_map_open
+            && self
+                .session
+                .gameplay_tick_state()
+                .cutscene_host
+                .is_playing()
+        {
+            self.session.skip_active_cutscene();
+            return GameplayKeyOutcome::Continue;
+        }
         let was_paused = self.pause_menu_open;
         let mut save_requested = false;
         if handle_pause_menu_key(
@@ -3991,6 +4406,43 @@ impl LiveGameplaySessionController {
                 self.accumulated_ms = 0;
             }
             return GameplayKeyOutcome::Continue;
+        }
+        let championship_modal_open = {
+            let champ = &self.session.gameplay_tick_state().championship;
+            champ.active
+                && champ.phase != lhr_engine::racing_championship::ChampionshipPhase::Racing
+        };
+        if championship_modal_open
+            && !self.pause_menu_open
+            && !self.options_menu_open
+            && !self.full_map_open
+            && state == ElementState::Pressed
+            && !repeat
+            && !is_synthetic
+        {
+            match code {
+                KeyCode::ArrowLeft | KeyCode::KeyA => {
+                    self.session.championship_cycle_car(-1);
+                    return GameplayKeyOutcome::Continue;
+                }
+                KeyCode::ArrowRight | KeyCode::KeyD => {
+                    self.session.championship_cycle_car(1);
+                    return GameplayKeyOutcome::Continue;
+                }
+                KeyCode::ArrowUp | KeyCode::KeyW => {
+                    self.session.championship_cycle_difficulty(-1);
+                    return GameplayKeyOutcome::Continue;
+                }
+                KeyCode::ArrowDown | KeyCode::KeyS => {
+                    self.session.championship_cycle_difficulty(1);
+                    return GameplayKeyOutcome::Continue;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    self.session.championship_confirm_or_advance();
+                    return GameplayKeyOutcome::Continue;
+                }
+                _ => {}
+            }
         }
         if handle_next_chapter_enter_key(
             self.session.next_campaign_transition_target(),
@@ -4128,9 +4580,37 @@ impl LiveGameplaySessionController {
                     self.has_ticked = true;
                     FIXED_TICK_MS
                 } else if self.use_scene_camera {
-                    if self.cutscene.active {
-                        if let Ok(animated) = self.session.tick_cutscene_animations(FIXED_TICK_MS) {
+                    if self.cutscene.active
+                        || self
+                            .session
+                            .gameplay_tick_state()
+                            .cutscene_host
+                            .is_playing()
+                    {
+                        if let Ok(animated) = self.session.tick_cutscene_scene_frame(FIXED_TICK_MS)
+                        {
                             self.summary.mission_humans_animated = animated;
+                        }
+                        if !self.host_audio_bridge.has_voice() {
+                            if let Some(first_voice_path) = self.session.pop_cutscene_voice_path() {
+                                if let Ok(installation) =
+                                    lhr_assets::Installation::open(&self.config.root)
+                                {
+                                    let mut next_path = Some(first_voice_path);
+                                    while let Some(voice_path) = next_path {
+                                        if self
+                                            .host_audio_bridge
+                                            .play_voice_track(&installation, &voice_path)
+                                        {
+                                            if let Some(stem) = voice_track_stem(&voice_path) {
+                                                self.session.start_lip_sync_speech(stem);
+                                            }
+                                            break;
+                                        }
+                                        next_path = self.session.pop_cutscene_voice_path();
+                                    }
+                                }
+                            }
                         }
                     }
                     self.summary.tick_count = self.summary.tick_count.saturating_add(1);
@@ -4153,10 +4633,13 @@ impl LiveGameplaySessionController {
                     if report.shots_fired > prev_shots_fired {
                         self.host_audio_bridge.trigger_gunshot();
                     }
+                    if self.session.take_glass_shatter_audio_trigger() {
+                        self.host_audio_bridge.trigger_glass_shatter();
+                    }
                     let (siren_needed, car_rpm_norm, current_mise01_phase) = {
                         let tick_state = self.session.gameplay_tick_state();
                         (
-                            !matches!(tick_state.police_alert, PoliceAlertKind::None),
+                            tick_state.police.siren_active(),
                             tick_state.car_rpm.clamp(0.0, 1.0),
                             tick_state.mise01.active.then_some(tick_state.mise01.phase),
                         )
@@ -4183,14 +4666,41 @@ impl LiveGameplaySessionController {
                             };
                             if let Some(idx) = voice_idx {
                                 if let Some(voice_path) = self.chapter_voice_tracks.get(idx) {
-                                    let _ = self
+                                    if self
                                         .host_audio_bridge
-                                        .play_voice_track(&installation, voice_path);
+                                        .play_voice_track(&installation, voice_path)
+                                    {
+                                        if let Some(stem) = voice_track_stem(voice_path) {
+                                            self.session.start_lip_sync_speech(stem);
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else {
                         let mut played_native_speech = false;
+                        if !self.host_audio_bridge.has_voice() {
+                            if let Some(first_voice_path) = self.session.pop_cutscene_voice_path() {
+                                if let Ok(installation) =
+                                    lhr_assets::Installation::open(&self.config.root)
+                                {
+                                    let mut next_path = Some(first_voice_path);
+                                    while let Some(voice_path) = next_path {
+                                        if self
+                                            .host_audio_bridge
+                                            .play_voice_track(&installation, &voice_path)
+                                        {
+                                            if let Some(stem) = voice_track_stem(&voice_path) {
+                                                self.session.start_lip_sync_speech(stem);
+                                            }
+                                            played_native_speech = true;
+                                            break;
+                                        }
+                                        next_path = self.session.pop_cutscene_voice_path();
+                                    }
+                                }
+                            }
+                        }
                         if !self.host_audio_bridge.has_voice() {
                             if let Some(first_speech_id) = self.session.pop_staged_speech_id() {
                                 if let Ok(installation) =
@@ -4203,6 +4713,9 @@ impl LiveGameplaySessionController {
                                             .host_audio_bridge
                                             .play_voice_track(&installation, &voice_path)
                                         {
+                                            if let Some(stem) = voice_track_stem(&voice_path) {
+                                                self.session.start_lip_sync_speech(stem);
+                                            }
                                             played_native_speech = true;
                                             break;
                                         }
@@ -4228,9 +4741,14 @@ impl LiveGameplaySessionController {
                                     let voice_path = self.chapter_voice_tracks
                                         [self.next_chapter_voice_index]
                                         .clone();
-                                    let _ = self
+                                    if self
                                         .host_audio_bridge
-                                        .play_voice_track(&installation, &voice_path);
+                                        .play_voice_track(&installation, &voice_path)
+                                    {
+                                        if let Some(stem) = voice_track_stem(&voice_path) {
+                                            self.session.start_lip_sync_speech(stem);
+                                        }
+                                    }
                                 }
                                 self.next_chapter_voice_index += 1;
                             }
@@ -4332,6 +4850,28 @@ impl LiveGameplaySessionController {
             resolve_scene_camera_for_snapshot(
                 self.boot_scene_camera.as_ref(),
                 Some(&self.cutscene),
+                Some(&self.session.gameplay_tick_state().cutscene_host),
+                &mut snapshot,
+                viewport,
+                &mut self.summary,
+            );
+        } else if self
+            .session
+            .gameplay_tick_state()
+            .cutscene_host
+            .active_camera_pose
+            .is_some()
+            || self
+                .session
+                .gameplay_tick_state()
+                .cutscene_host
+                .dialog_camera_pose
+                .is_some()
+        {
+            resolve_scene_camera_for_snapshot(
+                None,
+                None,
+                Some(&self.session.gameplay_tick_state().cutscene_host),
                 &mut snapshot,
                 viewport,
                 &mut self.summary,
@@ -4363,6 +4903,7 @@ impl LiveGameplaySessionController {
             &mut self.renderer,
             snapshot.scene.meshes,
             &snapshot.lighting,
+            &snapshot.reflections,
         )?;
         if let Some(cc) = self.carcyclopedia.as_ref() {
             let mut telemetry = LiveHudTelemetry {
@@ -4382,7 +4923,12 @@ impl LiveGameplaySessionController {
             let pause_menu = self
                 .pause_menu_open
                 .then(|| PauseMenuOverlay::czech_default(self.pause_selected));
-            let mut telemetry = build_cutscene_hud_telemetry(&self.cutscene, pause_menu);
+            let mut telemetry = build_cutscene_hud_telemetry_with_host(
+                &self.session,
+                self.text_db.as_ref(),
+                &self.cutscene,
+                pause_menu,
+            );
             if self.options_menu_open {
                 telemetry.options_menu = Some(self.build_options_menu_overlay());
             }
@@ -6175,6 +6721,7 @@ mod tests {
             &mut renderer,
             vec![make_tri(-0.8, [200, 40, 40]), make_tri(0.6, [40, 200, 40])],
             &[None, None],
+            &[],
         )
         .unwrap();
         sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
@@ -6190,14 +6737,20 @@ mod tests {
                 make_tri(0.6, [40, 200, 40]),
             ],
             &[None, None, None],
+            &[],
         )
         .unwrap();
         sync.sync_hud_overlay(&mut renderer, [128, 128], &telemetry, None)
             .unwrap();
 
         // Frame 3: scene shrinks to 1 mesh + viewport resizes to 160x120.
-        sync.sync(&mut renderer, vec![make_tri(-0.8, [200, 40, 40])], &[None])
-            .unwrap();
+        sync.sync(
+            &mut renderer,
+            vec![make_tri(-0.8, [200, 40, 40])],
+            &[None],
+            &[],
+        )
+        .unwrap();
         sync.sync_hud_overlay(&mut renderer, [160, 120], &telemetry, None)
             .unwrap();
         assert_eq!(sync.hud_overlay_viewport, Some([160, 120]));
@@ -7605,5 +8158,63 @@ mod tests {
         assert_eq!(decoded_info.health, 92);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn milestone43_championship_and_police_scripts_and_config_defaults() {
+        for alias in [
+            "championship-showcase",
+            "championship_showcase",
+            "championship",
+            "grand-prix",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::ChampionshipShowcase
+            );
+        }
+        for alias in [
+            "police-showcase",
+            "police_showcase",
+            "police",
+            "police-pursuit",
+        ] {
+            assert_eq!(
+                ScriptedAction::parse(alias).unwrap(),
+                ScriptedAction::PoliceShowcase
+            );
+        }
+
+        // ChampionshipShowcase drives forward in car and attempts to board if on foot.
+        assert!(
+            ScriptedAction::ChampionshipShowcase
+                .input_for_tick(0, false)
+                .enter_exit_car_pressed
+        );
+        let champ_drive = ScriptedAction::ChampionshipShowcase.input_for_tick(25, true);
+        assert!(champ_drive.forward > 0.5);
+
+        // PoliceShowcase exits car if seated, equips Thompson (slot 2), and fires bursts.
+        assert!(
+            ScriptedAction::PoliceShowcase
+                .input_for_tick(0, true)
+                .enter_exit_car_pressed
+        );
+        assert_eq!(
+            ScriptedAction::PoliceShowcase
+                .input_for_tick(6, false)
+                .select_weapon_slot,
+            Some(2)
+        );
+        assert!(
+            ScriptedAction::PoliceShowcase
+                .input_for_tick(12, false)
+                .fire_weapon
+        );
+
+        // InteractiveGameplayConfig defaults safely to championship_mode=false & pending_binary_save=None.
+        let cfg = InteractiveGameplayConfig::new(PathBuf::from("game"), "mise06-autodrom");
+        assert!(!cfg.championship_mode);
+        assert!(cfg.pending_binary_save.is_none());
     }
 }

@@ -158,6 +158,8 @@ pub enum WorldFxKind {
     MuzzleStar = 3,
     Tracer = 4,
     Solid = 5,
+    Shadow = 6,
+    GlassShard = 7,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -265,6 +267,55 @@ impl WorldFxBatch {
         });
     }
 
+    /// Push a ground-aligned 4-corner world quad centered at `center_rh`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_ground_quad(
+        &mut self,
+        center_rh: [f32; 3],
+        tangent_x_rh: [f32; 3],
+        tangent_z_rh: [f32; 3],
+        half_x: f32,
+        half_z: f32,
+        color: [f32; 4],
+        kind: WorldFxKind,
+        blend: WorldFxBlend,
+        phase: f32,
+    ) {
+        if !half_x.is_finite()
+            || !half_z.is_finite()
+            || half_x <= 0.0
+            || half_z <= 0.0
+            || !phase.is_finite()
+            || center_rh.iter().any(|v| !v.is_finite())
+            || tangent_x_rh.iter().any(|v| !v.is_finite())
+            || tangent_z_rh.iter().any(|v| !v.is_finite())
+            || color.iter().any(|v| !v.is_finite())
+        {
+            return;
+        }
+        let Some(tx) = Vec3::from_array(tangent_x_rh).try_normalize() else {
+            return;
+        };
+        let Some(tz) = Vec3::from_array(tangent_z_rh).try_normalize() else {
+            return;
+        };
+        let c = Vec3::from_array(center_rh);
+        let dx = tx * half_x;
+        let dz = tz * half_z;
+        self.quads.push(WorldFxQuad {
+            corners: [
+                (c - dx - dz).to_array(),
+                (c + dx - dz).to_array(),
+                (c + dx + dz).to_array(),
+                (c - dx + dz).to_array(),
+            ],
+            color,
+            kind,
+            blend,
+            phase,
+        });
+    }
+
     /// Push a camera-facing 3D tracer ribbon from `start` to `end`.
     pub fn push_beam(
         &mut self,
@@ -327,6 +378,7 @@ pub(crate) struct WorldFxGpu {
     vertex_capacity: usize,
     index_buffer: Option<wgpu::Buffer>,
     index_capacity: usize,
+    shadow_indices: Range<u32>,
     alpha_indices: Range<u32>,
     additive_indices: Range<u32>,
 }
@@ -410,12 +462,14 @@ impl WorldFxGpu {
             vertex_capacity: 0,
             index_buffer: None,
             index_capacity: 0,
+            shadow_indices: 0..0,
             alpha_indices: 0..0,
             additive_indices: 0..0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.shadow_indices = 0..0;
         self.alpha_indices = 0..0;
         self.additive_indices = 0..0;
     }
@@ -460,10 +514,14 @@ impl WorldFxGpu {
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             };
 
+        for quad in batch.quads.iter().filter(|q| q.kind == WorldFxKind::Shadow) {
+            emit(&mut vertices, &mut indices, quad);
+        }
+        let shadow_end = indices.len() as u32;
         for quad in batch
             .quads
             .iter()
-            .filter(|q| q.blend == WorldFxBlend::Alpha)
+            .filter(|q| q.kind != WorldFxKind::Shadow && q.blend == WorldFxBlend::Alpha)
         {
             emit(&mut vertices, &mut indices, quad);
         }
@@ -471,7 +529,7 @@ impl WorldFxGpu {
         for quad in batch
             .quads
             .iter()
-            .filter(|q| q.blend == WorldFxBlend::Additive)
+            .filter(|q| q.kind != WorldFxKind::Shadow && q.blend == WorldFxBlend::Additive)
         {
             emit(&mut vertices, &mut indices, quad);
         }
@@ -505,7 +563,8 @@ impl WorldFxGpu {
         if let Some(ib) = &self.index_buffer {
             queue.write_buffer(ib, 0, bytemuck::cast_slice(&indices));
         }
-        self.alpha_indices = 0..alpha_end;
+        self.shadow_indices = 0..shadow_end;
+        self.alpha_indices = shadow_end..alpha_end;
         self.additive_indices = alpha_end..additive_end;
         Ok(())
     }
@@ -515,7 +574,10 @@ impl WorldFxGpu {
         pass: &mut wgpu::RenderPass<'a>,
         camera_group: &'a wgpu::BindGroup,
     ) {
-        if self.alpha_indices.is_empty() && self.additive_indices.is_empty() {
+        if self.shadow_indices.is_empty()
+            && self.alpha_indices.is_empty()
+            && self.additive_indices.is_empty()
+        {
             return;
         }
         let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) else {
@@ -524,6 +586,10 @@ impl WorldFxGpu {
         pass.set_bind_group(0, camera_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+        if !self.shadow_indices.is_empty() {
+            pass.set_pipeline(&self.alpha_pipeline);
+            pass.draw_indexed(self.shadow_indices.clone(), 0, 0..1);
+        }
         if !self.alpha_indices.is_empty() {
             pass.set_pipeline(&self.alpha_pipeline);
             pass.draw_indexed(self.alpha_indices.clone(), 0, 0..1);
@@ -710,6 +776,82 @@ mod tests {
             quads: vec![WorldFxQuad::default(); MAX_WORLD_FX_QUADS + 1],
         };
         assert!(validate_world_fx_batch(&oversized).is_err());
+    }
+
+    #[test]
+    fn world_fx_ground_quad_and_new_kinds_validate_and_layout_corners() {
+        assert_eq!(WorldFxKind::Shadow as u32, 6);
+        assert_eq!(WorldFxKind::GlassShard as u32, 7);
+
+        let mut batch = WorldFxBatch::new();
+        batch.push_ground_quad(
+            [2.0, 0.05, -3.0],
+            [3.0, 0.0, 0.0],
+            [0.0, 0.0, -4.0],
+            1.5,
+            2.5,
+            [0.0, 0.0, 0.0, 0.7],
+            WorldFxKind::Shadow,
+            WorldFxBlend::Alpha,
+            1.0,
+        );
+        assert_eq!(batch.len(), 1);
+        let q = batch.quads[0];
+        assert_eq!(q.kind, WorldFxKind::Shadow);
+        assert_eq!(q.blend, WorldFxBlend::Alpha);
+        assert_eq!(q.phase, 1.0);
+        // Normalized tangents: tx = (1, 0, 0), tz = (0, 0, -1).
+        assert_eq!(q.corners[0], [0.5, 0.05, -0.5]);
+        assert_eq!(q.corners[1], [3.5, 0.05, -0.5]);
+        assert_eq!(q.corners[2], [3.5, 0.05, -5.5]);
+        assert_eq!(q.corners[3], [0.5, 0.05, -5.5]);
+
+        // Reject degenerate or nonfinite inputs without mutating batch.
+        batch.push_ground_quad(
+            [0.0, f32::NAN, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            1.0,
+            [0.0; 4],
+            WorldFxKind::Shadow,
+            WorldFxBlend::Alpha,
+            0.0,
+        );
+        batch.push_ground_quad(
+            [0.0; 3],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            1.0,
+            1.0,
+            [0.0; 4],
+            WorldFxKind::Shadow,
+            WorldFxBlend::Alpha,
+            0.0,
+        );
+        batch.push_ground_quad(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            1.0,
+            [0.0; 4],
+            WorldFxKind::Shadow,
+            WorldFxBlend::Alpha,
+            0.0,
+        );
+        batch.push_ground_quad(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            -0.5,
+            [0.0; 4],
+            WorldFxKind::GlassShard,
+            WorldFxBlend::Alpha,
+            f32::INFINITY,
+        );
+        assert_eq!(batch.len(), 1);
     }
 }
 
@@ -997,19 +1139,27 @@ mod gpu_tests {
             WorldFxKind::MuzzleStar,
             WorldFxKind::Tracer,
             WorldFxKind::Solid,
+            WorldFxKind::Shadow,
+            WorldFxKind::GlassShard,
         ]
         .into_iter()
         .enumerate()
         {
             all_fx.push_billboard(
-                [(i as f32 - 2.5) * 0.4, 0.0, 0.5],
+                [(i as f32 - 3.5) * 0.35, 0.0, 0.5],
                 [1.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0],
                 0.3,
                 0.3,
                 [1.0, 0.7, 0.3, 0.9],
                 kind,
-                if matches!(kind, WorldFxKind::Smoke | WorldFxKind::Solid) {
+                if matches!(
+                    kind,
+                    WorldFxKind::Smoke
+                        | WorldFxKind::Solid
+                        | WorldFxKind::Shadow
+                        | WorldFxKind::GlassShard
+                ) {
                     WorldFxBlend::Alpha
                 } else {
                     WorldFxBlend::Additive
@@ -1041,5 +1191,203 @@ mod gpu_tests {
             initial_frame
         );
         assert_eq!(renderer.readback(64, 64, &cam).unwrap(), initial_direct);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn shadow_darkens_floor_and_draws_before_non_shadow_alpha_and_additive_fx() {
+        let scene = Scene {
+            meshes: vec![quad_at_z([210, 210, 210, 255], 4.0, 0.0)],
+        };
+        let cam = test_camera();
+        let frame = scene_frame(&cam, vec![0], vec![]);
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut renderer = make_renderer(&scene, format);
+            let floor_only = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let floor_px = pixel_at(&floor_only, 64, 32, 32);
+            assert!(
+                floor_px[0].abs_diff(210) <= 2,
+                "unexpected floor pixel ({format:?}): {floor_px:?}"
+            );
+
+            // Human elliptical ground contact shadow (phase < 0.5) darkens the light floor.
+            let mut human_shadow = WorldFxBatch::new();
+            human_shadow.push_ground_quad(
+                [0.0, 0.0, 0.2],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0, 0.0, 0.75],
+                WorldFxKind::Shadow,
+                WorldFxBlend::Alpha,
+                0.0,
+            );
+            renderer.set_world_fx(&human_shadow).unwrap();
+            let human_img = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let human_center = pixel_at(&human_img, 64, 32, 32);
+            let human_corner = pixel_at(&human_img, 64, 4, 4);
+            assert!(
+                human_center[0] < floor_px[0] - 80,
+                "human shadow did not darken floor ({format:?}): floor={floor_px:?}, shadow={human_center:?}"
+            );
+            assert_eq!(
+                human_corner, floor_px,
+                "shadow leaked outside quad bounds ({format:?})"
+            );
+
+            // Vehicle rounded-rectangle ground contact shadow (phase >= 0.5) darkens broadly inside footprint.
+            let mut vehicle_shadow = WorldFxBatch::new();
+            vehicle_shadow.push_ground_quad(
+                [0.0, 0.0, 0.2],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.5,
+                1.5,
+                [0.0, 0.0, 0.0, 0.75],
+                WorldFxKind::Shadow,
+                WorldFxBlend::Alpha,
+                1.0,
+            );
+            renderer.set_world_fx(&vehicle_shadow).unwrap();
+            let vehicle_img = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let vehicle_center = pixel_at(&vehicle_img, 64, 32, 32);
+            let vehicle_mid = pixel_at(&vehicle_img, 64, 32, 22);
+            assert!(
+                vehicle_center[0] < floor_px[0] - 80 && vehicle_mid[0] < floor_px[0] - 70,
+                "vehicle shadow did not darken rounded-rect footprint ({format:?}): center={vehicle_center:?}, mid={vehicle_mid:?}"
+            );
+
+            // Even when Shadow is pushed AFTER non-shadow Alpha and Additive quads,
+            // WorldFxGpu partitions Shadow first so it never darkens foreground FX!
+            let mut layered = WorldFxBatch::new();
+            layered.push_billboard(
+                [0.0, 0.0, 0.6],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.0,
+                1.0,
+                [0.1, 0.9, 0.1, 1.0],
+                WorldFxKind::Solid,
+                WorldFxBlend::Alpha,
+                0.0,
+            );
+            layered.push_billboard(
+                [0.0, 0.0, 0.8],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.0,
+                1.0,
+                [1.0, 0.45, 0.05, 0.95],
+                WorldFxKind::Glow,
+                WorldFxBlend::Additive,
+                0.0,
+            );
+            layered.push_ground_quad(
+                [0.0, 0.0, 0.2],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.8,
+                1.8,
+                [0.0, 0.0, 0.0, 0.85],
+                WorldFxKind::Shadow,
+                WorldFxBlend::Alpha,
+                1.0,
+            );
+            renderer.set_world_fx(&layered).unwrap();
+            assert_eq!(renderer.world_fx.shadow_indices, 0..6);
+            assert_eq!(renderer.world_fx.alpha_indices, 6..12);
+            assert_eq!(renderer.world_fx.additive_indices, 12..18);
+
+            let layered_img = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let layered_center = pixel_at(&layered_img, 64, 32, 32);
+            // Foreground Solid green + Glow orange-yellow must remain bright, not darkened by Shadow.
+            assert!(
+                layered_center[0] > 180 && layered_center[1] > 220,
+                "shadow darkened foreground FX ({format:?}): center={layered_center:?}"
+            );
+
+            // Also verify Flame + Shadow (Shadow pushed after Flame) leaves Flame bright.
+            let mut flame_and_shadow = WorldFxBatch::new();
+            flame_and_shadow.push_billboard(
+                [0.0, 0.0, 0.5],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.4,
+                1.4,
+                [1.0, 0.55, 0.1, 1.0],
+                WorldFxKind::Flame,
+                WorldFxBlend::Additive,
+                0.5,
+            );
+            flame_and_shadow.push_ground_quad(
+                [0.0, 0.0, 0.2],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.8,
+                1.8,
+                [0.0, 0.0, 0.0, 0.85],
+                WorldFxKind::Shadow,
+                WorldFxBlend::Alpha,
+                1.0,
+            );
+            renderer.set_world_fx(&flame_and_shadow).unwrap();
+            let flame_img = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let flame_center = pixel_at(&flame_img, 64, 32, 32);
+            assert!(
+                flame_center[0] > 200 && flame_center[1] > 150,
+                "shadow darkened foreground Flame ({format:?}): center={flame_center:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn glass_shard_renders_sharp_bright_shards_across_rotations_without_nan() {
+        let scene = Scene {
+            meshes: vec![quad_at_z([12, 16, 24, 255], 4.0, 0.0)],
+        };
+        let cam = test_camera();
+        let frame = scene_frame(&cam, vec![0], vec![]);
+
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let mut renderer = make_renderer(&scene, format);
+            let bg_only = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+            let bg_px = pixel_at(&bg_only, 64, 32, 32);
+
+            for phase in [0.0f32, 0.7, 1.9, 3.4, 5.1] {
+                let mut shards = WorldFxBatch::new();
+                shards.push_billboard(
+                    [0.0, 0.0, 0.5],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    1.2,
+                    1.2,
+                    [0.72, 0.90, 1.0, 0.92],
+                    WorldFxKind::GlassShard,
+                    WorldFxBlend::Alpha,
+                    phase,
+                );
+                renderer.set_world_fx(&shards).unwrap();
+                let img = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+                let center = pixel_at(&img, 64, 32, 32);
+                let corner = pixel_at(&img, 64, 4, 4);
+                assert!(
+                    center[2] > 170 && center[1] > 150 && center[2] >= center[0],
+                    "glass shard center not icy cyan-white ({format:?}, phase={phase}): {center:?}"
+                );
+                assert_eq!(
+                    corner, bg_px,
+                    "glass shard leaked outside sharp polygon ({format:?}, phase={phase})"
+                );
+            }
+        }
     }
 }

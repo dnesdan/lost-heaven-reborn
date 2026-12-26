@@ -125,7 +125,7 @@ fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>
  return vec4<f32>(apply_dynamic_lights(input.world, normal, lit.rgb), lit.a);
 }
 
-struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32> };
+struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32>, reflection: vec4<f32> };
 @group(2) @binding(0) var<uniform> material: MaterialParameters;
 @group(3) @binding(0) var lighting_texture: texture_2d<f32>;
 @group(3) @binding(1) var lighting_sampler: sampler;
@@ -146,10 +146,39 @@ fn original_color(input: Output) -> vec4<f32> {
  return color;
 }
 
+fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+ let strength = material.reflection.w;
+ if strength <= 0.001 { return base_rgb; }
+ if lab.controls.x != 0.0 && lab.controls.w >= 2.0 { return base_rgb; }
+ let to_eye = lab.eye_time.xyz - world;
+ let to_eye_len = length(to_eye);
+ let v = select(vec3<f32>(0.0, 0.0, 1.0), to_eye / max(to_eye_len, 0.0001), to_eye_len > 0.0001);
+ let r = reflect(-v, normal);
+ let horizon = lab.fog_color_start.rgb;
+ let zenith = mix(vec3<f32>(0.24, 0.38, 0.58), horizon, 0.25);
+ let ground = vec3<f32>(0.14, 0.13, 0.12);
+ let up_t = clamp(r.y, 0.0, 1.0);
+ let down_t = clamp(-r.y, 0.0, 1.0);
+ let sky_env = mix(horizon, zenith, pow(up_t, 0.65));
+ let ground_env = mix(horizon * 0.55, ground, pow(down_t, 0.55));
+ let env_rgb = mix(ground_env, sky_env, smoothstep(-0.08, 0.08, r.y));
+ let sun_raw = lab.sun_direction_ambient.xyz;
+ let sun_len = length(sun_raw);
+ let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), sun_raw / max(sun_len, 0.0001), sun_len > 0.0001);
+ let sun_spec = pow(max(dot(r, sun_dir), 0.0), 28.0);
+ let sun_glint = lab.sun_color_intensity.rgb * (lab.sun_color_intensity.w * sun_spec * strength) * material.reflection.rgb;
+ let ndotv = clamp(dot(normal, v), 0.0, 1.0);
+ let fresnel = 0.25 + 0.75 * pow(1.0 - ndotv, 3.0);
+ let mix_factor = clamp(strength * fresnel, 0.0, 0.92);
+ let rgb = mix(base_rgb, env_rgb * material.reflection.rgb, mix_factor) + sun_glint;
+ return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
  let color = lab_color(input, original_color(input), normal);
- return vec4<f32>(apply_dynamic_lights(input.world, normal, color.rgb), color.a);
+ let lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ return vec4<f32>(apply_reflection(input.world, normal, lit), color.a);
 }
 
 // An sRGB attachment encodes shader RGB on write. Decode the original code
@@ -157,7 +186,8 @@ fn original_color(input: Output) -> vec4<f32> {
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
  let normal = lab_normal(input);
  let lit = lab_color(input, original_color(input), normal);
- let color = vec4<f32>(apply_dynamic_lights(input.world, normal, lit.rgb), lit.a);
+ let dynamic_lit = apply_dynamic_lights(input.world, normal, lit.rgb);
+ let color = vec4<f32>(apply_reflection(input.world, normal, dynamic_lit), lit.a);
  let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
  return vec4<f32>(rgb, color.a);
 }
@@ -247,8 +277,8 @@ struct WorldFxOutput {
    // Glow: hot radial core + softer outer halo.
    let r = length(p);
    let core = exp(-r * r * 3.5);
-   let halo = exp(-r * r * 1.4) * smoothstep(1.0, 0.15, r);
-   let mask = clamp(core * 0.85 + halo * 0.55, 0.0, 1.0) * smoothstep(1.0, 0.85, r);
+   let halo = exp(-r * r * 1.4) * (1.0 - smoothstep(0.15, 1.0, r));
+   let mask = clamp(core * 0.85 + halo * 0.55, 0.0, 1.0) * (1.0 - smoothstep(0.85, 1.0, r));
    rgb = mix(input.color.rgb, max(input.color.rgb, vec3<f32>(1.0, 0.96, 0.85)), core * 0.7);
    alpha = input.color.a * mask;
  } else if kind == 1u {
@@ -261,11 +291,11 @@ struct WorldFxOutput {
    let tongues = 0.82 + 0.18 * sin(input.uv.x * 12.566 + phase * 4.0 + y * 3.0) * y;
    let width = max(0.05, 0.88 * base_round * tip_taper * tongues);
    let d = abs(x) / width;
-   let shape = smoothstep(1.0, 0.15, d) * smoothstep(1.0, 0.78, y) * smoothstep(0.0, 0.12, y);
+   let shape = (1.0 - smoothstep(0.15, 1.0, d)) * (1.0 - smoothstep(0.78, 1.0, y)) * smoothstep(0.0, 0.12, y);
    let core_dist = length(vec2<f32>(x * 1.35, (y - 0.30) * 1.7));
    let core = exp(-core_dist * core_dist * 4.5);
    let edge_rgb = input.color.rgb * vec3<f32>(1.0, 0.45, 0.15);
-   let mid_rgb = mix(edge_rgb, input.color.rgb, smoothstep(1.0, 0.25, d) * (1.0 - y * 0.4));
+   let mid_rgb = mix(edge_rgb, input.color.rgb, (1.0 - smoothstep(0.25, 1.0, d)) * (1.0 - y * 0.4));
    rgb = mix(mid_rgb, vec3<f32>(1.0, 0.98, 0.82), clamp(core * 0.85, 0.0, 1.0));
    alpha = input.color.a * shape;
  } else if kind == 2u {
@@ -275,7 +305,7 @@ struct WorldFxOutput {
    let d2 = length(p - vec2<f32>(-0.28 * cos(phase + 2.1), 0.24 * sin(phase + 2.1))) / 0.54;
    let d3 = length(p - vec2<f32>(0.20 * cos(phase + 4.2), -0.24 * sin(phase + 4.2))) / 0.52;
    let d = min(min(d0, d1), min(d2, d3));
-   let puff = smoothstep(1.0, 0.18, d) * smoothstep(1.0, 0.75, length(p));
+   let puff = (1.0 - smoothstep(0.18, 1.0, d)) * (1.0 - smoothstep(0.75, 1.0, length(p)));
    let shade = 0.85 + 0.15 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0);
    rgb = input.color.rgb * shade;
    alpha = input.color.a * puff;
@@ -286,22 +316,22 @@ struct WorldFxOutput {
    let primary = pow(abs(cos(angle * 2.0)), 6.0);
    let secondary = pow(abs(cos(angle * 2.0 + 0.785398)), 8.0) * 0.65;
    let star_radius = 0.28 + 0.70 * max(primary, secondary);
-   let star = smoothstep(star_radius, star_radius * 0.25, r);
+   let star = 1.0 - smoothstep(star_radius * 0.25, star_radius, r);
    let core = exp(-r * r * 14.0);
-   let mask = clamp(max(star * 0.9, core), 0.0, 1.0) * smoothstep(1.0, 0.85, r);
+   let mask = clamp(max(star * 0.9, core), 0.0, 1.0) * (1.0 - smoothstep(0.85, 1.0, r));
    rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.98, 0.90), clamp(core * 0.9, 0.0, 1.0));
    alpha = input.color.a * mask;
  } else if kind == 4u {
    // Tracer: bright thin streak along UV.x with tapered ends and hot center core along UV.y.
    let along = input.uv.x;
    let across = abs(input.uv.y - 0.5) * 2.0;
-   let ends = smoothstep(0.0, 0.12, along) * smoothstep(1.0, 0.82, along);
+   let ends = smoothstep(0.0, 0.12, along) * (1.0 - smoothstep(0.82, 1.0, along));
    let core = exp(-across * across * 9.0);
-   let halo = smoothstep(1.0, 0.0, across);
+   let halo = 1.0 - smoothstep(0.0, 1.0, across);
    let mask = clamp((core * 0.85 + halo * 0.35) * ends, 0.0, 1.0);
    rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.98, 0.92), core * 0.75);
    alpha = input.color.a * mask;
- } else {
+ } else if kind == 5u {
    // Solid: crisp rounded capsule/silhouette for 3D tumbling casings, bottles, grenades.
    let q = abs(p) - vec2<f32>(0.55, 0.55);
    let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.35;
@@ -309,6 +339,37 @@ struct WorldFxOutput {
    let hl = exp(-length(p - vec2<f32>(-0.22, 0.28)) * 4.0) * 0.35;
    rgb = clamp(input.color.rgb * (0.85 + 0.15 * clamp(p.y * 0.5 + 0.5, 0.0, 1.0)) + vec3<f32>(hl), vec3<f32>(0.0), vec3<f32>(1.0));
    alpha = input.color.a * mask;
+ } else if kind == 6u {
+   // Shadow: projected soft ground contact shadow (vehicle rounded-rect when phase >= 0.5, elliptical human/object when phase < 0.5).
+   var mask = 0.0;
+   if phase >= 0.5 {
+     let d = length(max(abs(p) - vec2<f32>(0.58, 0.72), vec2<f32>(0.0)));
+     let quad_fade = 1.0 - smoothstep(0.90, 1.0, max(abs(p.x), abs(p.y)));
+     let core_weight = 0.85 + 0.15 * exp(-dot(p, p) * 1.5);
+     mask = (1.0 - smoothstep(0.04, 0.34, d)) * quad_fade * core_weight;
+   } else {
+     let r = length(p);
+     mask = exp(-dot(p, p) * 2.4) * (1.0 - smoothstep(0.20, 1.0, r));
+   }
+   rgb = input.color.rgb;
+   alpha = clamp(input.color.a * mask, 0.0, 0.85);
+ } else {
+   // GlassShard (kind == 7u): sharp asymmetric tumbling reflective glass shard with cyan-white specular glint.
+   let c = cos(phase);
+   let s = sin(phase);
+   let rp = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
+   let e0 = dot(rp, vec2<f32>(0.853, 0.522)) - 0.44;
+   let e1 = dot(rp, vec2<f32>(0.702, -0.712)) - 0.38;
+   let e2 = dot(rp, vec2<f32>(-0.821, 0.571)) - 0.36;
+   let e3 = dot(rp, vec2<f32>(-0.451, -0.893)) - 0.52;
+   let shard_sdf = max(max(e0, e1), max(e2, e3));
+   let mask = 1.0 - smoothstep(-0.04, 0.03, shard_sdf);
+   let diag = abs(rp.x * 0.72 + rp.y * 0.69 - 0.08 * sin(phase * 2.0));
+   let streak = exp(-diag * diag * 42.0);
+   let rim = smoothstep(-0.16, -0.01, shard_sdf) * 0.45;
+   let glint = clamp(streak * 0.90 + rim, 0.0, 1.0);
+   rgb = mix(input.color.rgb, vec3<f32>(1.0, 1.0, 1.0), glint);
+   alpha = clamp(input.color.a * mask * (0.72 + 0.28 * glint), 0.0, 1.0);
  }
  if alpha < 0.002 { discard; }
  var out_rgb = max(rgb, vec3<f32>(0.0));

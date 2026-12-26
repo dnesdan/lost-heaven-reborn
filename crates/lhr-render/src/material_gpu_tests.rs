@@ -309,3 +309,203 @@ fn visual_z_bias_portable_d32_policy_reorders_coplanar_pixels_and_resets_per_dra
         }
     }
 }
+
+#[test]
+fn material_parameters_pack_48_byte_reflection_defaults() {
+    let params = RenderMaterial::Legacy.parameters();
+    assert_eq!(params.len(), 12);
+    assert_eq!(std::mem::size_of_val(&params), 48);
+    assert_eq!(&params[8..12], &[1.0, 1.0, 1.0, 0.0]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+fn mesh_reflection_reflects_sky_and_sun_while_zero_strength_is_bit_identical() {
+    let instance = instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .expect("material reflection test needs Vulkan or Metal");
+
+    let dark_quad = || Mesh {
+        vertices: [
+            ([-2.0, -2.0, 0.0], [0.0, 1.0]),
+            ([2.0, -2.0, 0.0], [1.0, 1.0]),
+            ([2.0, 2.0, 0.0], [1.0, 0.0]),
+            ([-2.0, 2.0, 0.0], [0.0, 0.0]),
+        ]
+        .map(|(position, uv)| Vertex { position, uv })
+        .to_vec(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        texture: Some(texture([18, 18, 18, 255])),
+        material: RenderMaterial::Original(OriginalMaterial {
+            color: [1.0; 4],
+            alpha: AlphaMode::Opaque,
+            queue: MaterialQueue::Opaque,
+            has_texture: true,
+            color_key_reference: 0,
+            two_sided: true,
+            front_face: FrontFace::CounterClockwise,
+            visual_z_bias: false,
+            sort_center: [0.0; 3],
+        }),
+    };
+
+    let head_on = Camera {
+        eye: Vec3::new(0.0, 0.0, 3.0),
+        target: Vec3::ZERO,
+        up: Vec3::Y,
+        near: 0.1,
+        far: 100.0,
+        vertical_fov_radians: 50f32.to_radians(),
+    };
+    let grazing = Camera {
+        eye: Vec3::new(2.8, 0.0, 0.45),
+        target: Vec3::ZERO,
+        up: Vec3::Y,
+        near: 0.1,
+        far: 100.0,
+        vertical_fov_radians: 50f32.to_radians(),
+    };
+    let center_of = |rgba: &[u8]| -> [u8; 4] {
+        rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4]
+            .try_into()
+            .unwrap()
+    };
+
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ] {
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
+            &adapter,
+            &Scene {
+                meshes: vec![dark_quad()],
+            },
+            format,
+            false,
+        ))
+        .unwrap();
+
+        let baseline = renderer.readback(64, 64, &head_on).unwrap();
+        let base_px = center_of(&baseline);
+        assert!(
+            base_px[0].abs_diff(18) <= 2,
+            "unexpected dark baseline ({format:?}): {base_px:?}"
+        );
+
+        // strength == 0.0 must remain 100% bit-identical to default.
+        renderer
+            .set_mesh_reflection(0, 0.0, [1.0, 1.0, 1.0])
+            .unwrap();
+        assert_eq!(renderer.readback(64, 64, &head_on).unwrap(), baseline);
+
+        // Invalid reflection parameters are rejected without mutating state.
+        assert!(renderer.set_mesh_reflection(0, -0.1, [1.0; 3]).is_err());
+        assert!(renderer.set_mesh_reflection(0, 1.1, [1.0; 3]).is_err());
+        assert!(renderer.set_mesh_reflection(0, f32::NAN, [1.0; 3]).is_err());
+        assert!(renderer
+            .set_mesh_reflection(0, 0.5, [2.1, 1.0, 1.0])
+            .is_err());
+        assert!(renderer
+            .set_mesh_reflection(0, 0.5, [-0.1, 1.0, 1.0])
+            .is_err());
+        assert!(renderer
+            .set_mesh_reflection(0, 0.5, [f32::INFINITY, 1.0, 1.0])
+            .is_err());
+        assert!(renderer.set_mesh_reflection(99, 0.5, [1.0; 3]).is_err());
+        assert!(renderer.clear_mesh_reflection(99).is_err());
+        assert_eq!(renderer.readback(64, 64, &head_on).unwrap(), baseline);
+
+        // Reflective dark mirror picks up cool sky/horizon reflection even at normal incidence.
+        renderer
+            .set_mesh_reflection(0, 0.9, [1.0, 1.0, 1.0])
+            .unwrap();
+        let reflected = renderer.readback(64, 64, &head_on).unwrap();
+        let refl_px = center_of(&reflected);
+        assert!(
+            refl_px[2] > base_px[2] + 15 && refl_px[2] >= refl_px[0],
+            "mirror did not reflect cool horizon/sky ({format:?}): base={base_px:?}, refl={refl_px:?}"
+        );
+
+        // Fresnel grazing view reflects more strongly than head-on view (with sun disabled).
+        renderer
+            .set_lab_environment(
+                LabEnvironment {
+                    sun_intensity: 0.0,
+                    ..LabEnvironment::default()
+                },
+                head_on.eye.to_array(),
+                0.0,
+            )
+            .unwrap();
+        let head_no_sun = center_of(&renderer.readback(64, 64, &head_on).unwrap());
+        let grazing_no_sun = center_of(&renderer.readback(64, 64, &grazing).unwrap());
+        assert!(
+            grazing_no_sun[2] > head_no_sun[2] + 35,
+            "grazing Fresnel reflection was not stronger ({format:?}): head={head_no_sun:?}, grazing={grazing_no_sun:?}"
+        );
+
+        // Sun aligned with reflection vector R = (0, 0, 1) produces crisp bright sun specular glint.
+        renderer
+            .set_lab_environment(
+                LabEnvironment {
+                    sun_azimuth_degrees: 0.0,
+                    sun_elevation_degrees: 0.0,
+                    sun_intensity: 2.0,
+                    sun_color: [1.0, 0.95, 0.80],
+                    ..LabEnvironment::default()
+                },
+                head_on.eye.to_array(),
+                0.0,
+            )
+            .unwrap();
+        let sun_px = center_of(&renderer.readback(64, 64, &head_on).unwrap());
+        assert!(
+            sun_px[0] > head_no_sun[0] + 120 && sun_px[1] > head_no_sun[1] + 110,
+            "sun specular glint missing on mirror ({format:?}): no_sun={head_no_sun:?}, sun={sun_px:?}"
+        );
+
+        // Warm tint shifts reflection toward red/gold.
+        renderer
+            .set_mesh_reflection(0, 0.9, [1.6, 1.0, 0.3])
+            .unwrap();
+        let tinted_px = center_of(&renderer.readback(64, 64, &head_on).unwrap());
+        assert!(
+            tinted_px[0] > tinted_px[2] + 80,
+            "reflection tint not applied ({format:?}): {tinted_px:?}"
+        );
+
+        // Reflection is preserved across update_render_material, set_mesh_lighting, and clear_mesh_lighting.
+        let mat = dark_quad().material;
+        renderer.update_render_material(0, mat).unwrap();
+        assert_eq!(
+            center_of(&renderer.readback(64, 64, &head_on).unwrap()),
+            tinted_px
+        );
+        let lighting = MeshLighting {
+            uv2: vec![[0.5; 2]; 4],
+            colors: vec![[1.0; 4]; 4],
+            atlas: None,
+            mode: LightingMode::VertexColors { modulate_2x: false },
+        };
+        renderer.set_mesh_lighting(0, &lighting).unwrap();
+        assert_eq!(
+            center_of(&renderer.readback(64, 64, &head_on).unwrap()),
+            tinted_px
+        );
+        renderer.clear_mesh_lighting(0).unwrap();
+        assert_eq!(
+            center_of(&renderer.readback(64, 64, &head_on).unwrap()),
+            tinted_px
+        );
+
+        // Clearing reflection restores 100% bit-identical baseline.
+        renderer.clear_mesh_reflection(0).unwrap();
+        assert_eq!(renderer.readback(64, 64, &head_on).unwrap(), baseline);
+
+        // replace_meshes resets reflection back to default.
+        renderer.set_mesh_reflection(0, 0.9, [1.0; 3]).unwrap();
+        assert_ne!(renderer.readback(64, 64, &head_on).unwrap(), baseline);
+        renderer.replace_meshes(0..1, &[dark_quad()]).unwrap();
+        assert_eq!(renderer.readback(64, 64, &head_on).unwrap(), baseline);
+    }
+}
