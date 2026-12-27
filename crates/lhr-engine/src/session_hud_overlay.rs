@@ -47,6 +47,15 @@ pub enum RadarBlipKind {
     /// Hostile pursuer vehicle (e.g., Morello's gangster car),
     /// rendered as a bright pulsing/ringed crimson dot on the mini-radar.
     Pursuer,
+    /// Retail Lost Heaven gas station (`C_pumper`), rendered as a crisp
+    /// emerald-green diamond on both mini-radar and full city map.
+    GasStation,
+    /// Salieri's Bar courtyard garage, rendered as a steel-blue square on
+    /// both mini-radar and full city map.
+    Garage,
+    /// Yellow Pete's Gunshop (Hoboken Cinema basement), rendered as a
+    /// crimson-gold diamond on both mini-radar and full city map.
+    Gunshop,
 }
 
 /// Active 1930s Lost Heaven Police alert level rendered in the top-center HUD
@@ -178,6 +187,17 @@ pub fn resolve_staged_objective(
         })
 }
 
+/// Canonical 7-item Czech 1930s Mafia pause menu entries.
+pub const PAUSE_MENU_ITEMS: [&str; 7] = [
+    "Pokračovat",
+    "Uložit hru",
+    "Načíst hru",
+    "Nastavení",
+    "Restartovat misi",
+    "Hlavní menu",
+    "Konec",
+];
+
 /// 1930s Mafia pause menu modal overlay rendered centered over the HUD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PauseMenuOverlay {
@@ -188,15 +208,17 @@ pub struct PauseMenuOverlay {
 }
 
 impl PauseMenuOverlay {
+    /// Standard 7-item Czech 1930s Mafia pause menu labels.
+    pub fn default_pause_items() -> Vec<String> {
+        PAUSE_MENU_ITEMS
+            .iter()
+            .map(|&item| item.to_string())
+            .collect()
+    }
+
     /// Standard Czech 1930s Mafia pause menu with `selected_index` highlighted.
     pub fn czech_default(selected_index: usize) -> Self {
-        let items = vec![
-            "Pokračovat".to_string(),
-            "Uložit hru".to_string(),
-            "Restartovat misi".to_string(),
-            "Hlavní menu".to_string(),
-            "Konec".to_string(),
-        ];
+        let items = Self::default_pause_items();
         Self {
             title: "HRA POZASTAVENA".to_string(),
             selected_index: selected_index.min(items.len().saturating_sub(1)),
@@ -1519,6 +1541,38 @@ pub fn telemetry_from_session_with_text(
             });
         }
     }
+
+    let active_city_name = if !tick_state.active_mission_name.is_empty() {
+        tick_state.active_mission_name.as_str()
+    } else {
+        mission_label
+    };
+    if !tick_state.championship.active
+        && !tick_state.autodrom_race.active
+        && (economy.active || is_city_service_map(active_city_name))
+    {
+        for station in &crate::city_services::RETAIL_GAS_STATIONS {
+            traffic_blips.push(RadarBlip {
+                world_xz: [station.pos[0], station.pos[2]],
+                kind: RadarBlipKind::GasStation,
+            });
+        }
+        traffic_blips.push(RadarBlip {
+            world_xz: [
+                crate::city_services::SALIERI_GARAGE_ANCHOR[0],
+                crate::city_services::SALIERI_GARAGE_ANCHOR[2],
+            ],
+            kind: RadarBlipKind::Garage,
+        });
+        traffic_blips.push(RadarBlip {
+            world_xz: [
+                crate::city_services::YELLOW_PETE_ANCHOR[0],
+                crate::city_services::YELLOW_PETE_ANCHOR[2],
+            ],
+            kind: RadarBlipKind::Gunshop,
+        });
+    }
+
     let mut telemetry = LiveHudTelemetry {
         health,
         max_health,
@@ -1911,6 +1965,81 @@ pub fn build_hud_overlay_vertices(
                         dot_half * 2.0,
                         dot_half * 2.0,
                         rgba_u8_to_f32(COL_RADAR_PURSUER_CRIMSON),
+                    );
+                }
+                RadarBlipKind::GasStation => {
+                    let svc_half = (3.0 * layout.scale).max(1.2);
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        svc_half + (0.9 * layout.scale).max(0.5),
+                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
+                    );
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        svc_half,
+                        rgba_u8_to_f32(COL_RADAR_GAS_STATION_GREEN),
+                    );
+                }
+                RadarBlipKind::Garage => {
+                    let svc_half = (2.8 * layout.scale).max(1.2);
+                    let border_half = svc_half + (0.9 * layout.scale).max(0.5);
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - border_half,
+                        by - border_half,
+                        border_half * 2.0,
+                        border_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
+                    );
+                    push_rect_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx - svc_half,
+                        by - svc_half,
+                        svc_half * 2.0,
+                        svc_half * 2.0,
+                        rgba_u8_to_f32(COL_RADAR_GARAGE_BLUE),
+                    );
+                }
+                RadarBlipKind::Gunshop => {
+                    let svc_half = (3.1 * layout.scale).max(1.3);
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        svc_half + (0.9 * layout.scale).max(0.5),
+                        rgba_u8_to_f32(COL_RADAR_SERVICE_BORDER),
+                    );
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        svc_half,
+                        rgba_u8_to_f32(COL_RADAR_GUNSHOP_CRIMSON),
+                    );
+                    push_diamond_quad(
+                        &mut quads,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        (svc_half * 0.42).max(0.6),
+                        rgba_u8_to_f32(COL_RADAR_OBJECTIVE_GOLD),
                     );
                 }
             }
@@ -2927,6 +3056,49 @@ const COL_RADAR_PURSUER_CRIMSON: [u8; 4] = [238, 28, 28, 255];
 const COL_RADAR_PURSUER_RING: [u8; 4] = [255, 118, 96, 235];
 const COL_RADAR_HOSTILE_CRIMSON: [u8; 4] = [232, 26, 26, 255];
 const COL_RADAR_MEDKIT_EMERALD: [u8; 4] = [44, 232, 108, 255];
+const COL_RADAR_GAS_STATION_GREEN: [u8; 4] = [46, 204, 113, 255];
+const COL_RADAR_GARAGE_BLUE: [u8; 4] = [52, 152, 219, 255];
+const COL_RADAR_GUNSHOP_CRIMSON: [u8; 4] = [231, 76, 60, 255];
+const COL_RADAR_SERVICE_BORDER: [u8; 4] = [14, 12, 10, 235];
+
+/// Returns `true` when `mission_name` identifies an open Lost Heaven city map
+/// where retail gas stations, Salieri's Garage, and Yellow Pete's Gunshop
+/// should appear on the mini-radar and full city map.
+fn is_city_service_map(mission_name: &str) -> bool {
+    let lower = mission_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "freeride"
+            | "freeridenoc"
+            | "freeitaly"
+            | "extreme"
+            | "mesto"
+            | "city"
+            | "mise01"
+            | "mise02"
+            | "mise03"
+            | "mise04"
+            | "mise05"
+            | "mise07"
+            | "mise08"
+            | "mise09"
+            | "mise10"
+            | "mise11"
+            | "mise12"
+            | "mise13"
+            | "mise15"
+            | "mise17"
+            | "mise18"
+            | "mise19"
+            | "mise20"
+    ) {
+        return true;
+    }
+    lower.starts_with("free") || lower.ends_with("-mesto") || lower.contains("freeride")
+}
 const COL_MISSION_BANNER_BG: [u8; 4] = [84, 14, 14, 236];
 const COL_MISSION_BANNER_INNER: [u8; 4] = [56, 10, 10, 224];
 const COL_CHAPTER_BANNER_BG: [u8; 4] = [26, 15, 13, 238];
@@ -3700,6 +3872,53 @@ impl Canvas<'_> {
         }
     }
 
+    /// Anti-aliased axis-aligned square clipped strictly inside a circular region
+    /// (used for steel-blue garage blips on the mini-radar).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_square_clipped_aa(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        half_extent: f32,
+        color: [u8; 4],
+        clip_cx: f32,
+        clip_cy: f32,
+        clip_r: f32,
+    ) {
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !half_extent.is_finite()
+            || half_extent <= 0.0
+            || !clip_cx.is_finite()
+            || !clip_cy.is_finite()
+            || !clip_r.is_finite()
+            || clip_r <= 0.0
+        {
+            return;
+        }
+        let ix0 = ((cx - half_extent - 1.5).floor() as i32).max(0);
+        let iy0 = ((cy - half_extent - 1.5).floor() as i32).max(0);
+        let ix1 = ((cx + half_extent + 1.5).ceil() as i32).min(self.width);
+        let iy1 = ((cy + half_extent + 1.5).ceil() as i32).min(self.height);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let cdx = px - clip_cx;
+                let cdy = py - clip_cy;
+                let clip_cov = (clip_r + 0.5 - (cdx * cdx + cdy * cdy).sqrt()).clamp(0.0, 1.0);
+                if clip_cov <= 0.0 {
+                    continue;
+                }
+                let chebyshev = (px - cx).abs().max((py - cy).abs());
+                let cov = (half_extent + 0.5 - chebyshev).clamp(0.0, 1.0) * clip_cov;
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov);
+                }
+            }
+        }
+    }
+
     /// Render a crisp 5x7 ASCII bitmap string with a 1px dark drop shadow.
     fn draw_text(
         &mut self,
@@ -3965,6 +4184,78 @@ fn draw_radar_widget(
                         by,
                         tram_half,
                         COL_RADAR_TRAM_STEEL_BLUE,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                RadarBlipKind::GasStation => {
+                    let svc_half = (3.1 * sc).max(1.3);
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        svc_half + (1.0 * sc).max(0.6),
+                        COL_RADAR_SERVICE_BORDER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        svc_half,
+                        COL_RADAR_GAS_STATION_GREEN,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                RadarBlipKind::Garage => {
+                    let svc_half = (2.8 * sc).max(1.2);
+                    canvas.fill_square_clipped_aa(
+                        bx,
+                        by,
+                        svc_half + (1.0 * sc).max(0.6),
+                        COL_RADAR_SERVICE_BORDER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_square_clipped_aa(
+                        bx,
+                        by,
+                        svc_half,
+                        COL_RADAR_GARAGE_BLUE,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                }
+                RadarBlipKind::Gunshop => {
+                    let svc_half = (3.2 * sc).max(1.3);
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        svc_half + (1.0 * sc).max(0.6),
+                        COL_RADAR_SERVICE_BORDER,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        svc_half,
+                        COL_RADAR_GUNSHOP_CRIMSON,
+                        cx,
+                        cy,
+                        r_in,
+                    );
+                    canvas.fill_diamond_clipped_aa(
+                        bx,
+                        by,
+                        (svc_half * 0.42).max(0.6),
+                        COL_RADAR_OBJECTIVE_GOLD,
                         cx,
                         cy,
                         r_in,
@@ -7335,7 +7626,14 @@ pub fn draw_sniper_scope_overlay(rgba: &mut [u8], width: u32, height: u32) {
     let bezel_w = (min_dim * 0.012).clamp(1.5, 10.0);
     let r_bezel_outer = r_aperture + bezel_w;
     let r_vignette_inner = r_aperture * 0.86;
-    let r_vignette_span = (r_aperture - r_vignette_inner).max(1.0);
+    let r_vignette_inner_sq = r_vignette_inner * r_vignette_inner;
+    let r_aperture_sq = r_aperture * r_aperture;
+    let r_bezel_outer_sq = r_bezel_outer * r_bezel_outer;
+    let r_bezel_inner_end = r_aperture + bezel_w * 0.25;
+    let r_bezel_inner_end_sq = r_bezel_inner_end * r_bezel_inner_end;
+    let r_bezel_brass_end = r_aperture + bezel_w * 0.72;
+    let r_bezel_brass_end_sq = r_bezel_brass_end * r_bezel_brass_end;
+    let inv_vignette_sq_span = 1.0 / (r_aperture_sq - r_vignette_inner_sq).max(1.0);
 
     let matte_outer: [u8; 4] = [6, 6, 8, 255];
     let bezel_steel: [u8; 4] = [32, 30, 28, 255];
@@ -7350,27 +7648,27 @@ pub fn draw_sniper_scope_overlay(rgba: &mut [u8], width: u32, height: u32) {
         for x in 0..width {
             let dx = (x as f32 + 0.5) - cx;
             let dist_sq = dx * dx + dy2;
-            let idx = row_off + (x as usize) * 4;
-            if dist_sq <= r_vignette_inner * r_vignette_inner {
+            if dist_sq <= r_vignette_inner_sq {
                 // Preserve clear center optical aperture untouched.
                 continue;
             }
-            let dist = dist_sq.sqrt();
-            if dist >= r_bezel_outer {
+            let idx = row_off + (x as usize) * 4;
+            if dist_sq >= r_bezel_outer_sq {
                 buf[idx..idx + 4].copy_from_slice(&matte_outer);
-            } else if dist >= r_aperture {
-                let t = ((dist - r_aperture) / bezel_w).clamp(0.0, 1.0);
-                let col = if t < 0.25 {
+            } else if dist_sq >= r_aperture_sq {
+                let col = if dist_sq < r_bezel_inner_end_sq {
                     bezel_inner
-                } else if t < 0.72 {
+                } else if dist_sq < r_bezel_brass_end_sq {
                     bezel_brass
                 } else {
                     bezel_steel
                 };
                 buf[idx..idx + 4].copy_from_slice(&col);
             } else {
-                // Subtle optical edge vignette just inside the bezel rim.
-                let edge_t = ((dist - r_vignette_inner) / r_vignette_span).clamp(0.0, 1.0);
+                // Subtle optical edge vignette just inside the bezel rim using
+                // squared-distance ratio (zero per-pixel sqrt()).
+                let edge_t =
+                    ((dist_sq - r_vignette_inner_sq) * inv_vignette_sq_span).clamp(0.0, 1.0);
                 let dark_a = edge_t * edge_t * 0.52;
                 let keep = 1.0 - dark_a;
                 buf[idx] = ((buf[idx] as f32) * keep).round().clamp(0.0, 255.0) as u8;
@@ -11243,6 +11541,81 @@ fn draw_full_city_map_overlay(
                 );
                 canvas.fill_circle_aa(bx, by, pursuer_r, COL_RADAR_PURSUER_CRIMSON);
             }
+            RadarBlipKind::GasStation => {
+                let (bx, by) = map_point(blip.world_xz[0], blip.world_xz[1]);
+                let svc_half = (5.2 * msc).max(1.4);
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    svc_half + (1.4 * msc).max(0.7),
+                    COL_RADAR_SERVICE_BORDER,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    svc_half,
+                    COL_RADAR_GAS_STATION_GREEN,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+            }
+            RadarBlipKind::Garage => {
+                let (bx, by) = map_point(blip.world_xz[0], blip.world_xz[1]);
+                let svc_half = (4.8 * msc).max(1.3);
+                canvas.fill_square_clipped_aa(
+                    bx,
+                    by,
+                    svc_half + (1.4 * msc).max(0.7),
+                    COL_RADAR_SERVICE_BORDER,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_square_clipped_aa(
+                    bx,
+                    by,
+                    svc_half,
+                    COL_RADAR_GARAGE_BLUE,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+            }
+            RadarBlipKind::Gunshop => {
+                let (bx, by) = map_point(blip.world_xz[0], blip.world_xz[1]);
+                let svc_half = (5.4 * msc).max(1.4);
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    svc_half + (1.4 * msc).max(0.7),
+                    COL_RADAR_SERVICE_BORDER,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    svc_half,
+                    COL_RADAR_GUNSHOP_CRIMSON,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+                canvas.fill_diamond_clipped_aa(
+                    bx,
+                    by,
+                    (svc_half * 0.42).max(0.6),
+                    COL_RADAR_OBJECTIVE_GOLD,
+                    clip_cx,
+                    clip_cy,
+                    clip_r,
+                );
+            }
             _ => {}
         }
     }
@@ -13339,6 +13712,8 @@ mod tests {
             vec![
                 "Pokračovat",
                 "Uložit hru",
+                "Načíst hru",
+                "Nastavení",
                 "Restartovat misi",
                 "Hlavní menu",
                 "Konec"
@@ -14087,17 +14462,19 @@ mod tests {
     #[test]
     fn milestone27_pause_menu_czech_default_includes_ulozit_hru_at_index_1() {
         let pause = PauseMenuOverlay::czech_default(1);
-        assert_eq!(pause.items.len(), 5);
+        assert_eq!(pause.items.len(), 7);
         assert_eq!(pause.items[0], "Pokračovat");
         assert_eq!(pause.items[1], "Uložit hru");
-        assert_eq!(pause.items[2], "Restartovat misi");
-        assert_eq!(pause.items[3], "Hlavní menu");
-        assert_eq!(pause.items[4], "Konec");
+        assert_eq!(pause.items[2], "Načíst hru");
+        assert_eq!(pause.items[3], "Nastavení");
+        assert_eq!(pause.items[4], "Restartovat misi");
+        assert_eq!(pause.items[5], "Hlavní menu");
+        assert_eq!(pause.items[6], "Konec");
         assert_eq!(pause.selected_index, 1);
 
-        // Clamping beyond last index stays at index 4 ("Konec").
+        // Clamping beyond last index stays at index 6 ("Konec").
         let clamped = PauseMenuOverlay::czech_default(99);
-        assert_eq!(clamped.selected_index, 4);
+        assert_eq!(clamped.selected_index, 6);
     }
 
     #[test]
@@ -16229,5 +16606,215 @@ mod tests {
             let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
             composite_hud_rgba8(&mut buf, vw, vh, &stacked);
         }
+    }
+
+    #[test]
+    fn m51b_city_service_radar_blips_render_on_mini_radar_full_map_and_city_telemetry() {
+        let w = 1280u32;
+        let h = 720u32;
+
+        // 1. Place all 3 new city service blip kinds close to the player so they
+        //    appear inside the circular mini-radar and on the full city map.
+        let mut tel = LiveHudTelemetry {
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw_rad: 0.0,
+            traffic_blips: vec![
+                RadarBlip {
+                    world_xz: [30.0, 0.0],
+                    kind: RadarBlipKind::GasStation,
+                },
+                RadarBlip {
+                    world_xz: [-30.0, 0.0],
+                    kind: RadarBlipKind::Garage,
+                },
+                RadarBlip {
+                    world_xz: [0.0, 30.0],
+                    kind: RadarBlipKind::Gunshop,
+                },
+            ],
+            ..LiveHudTelemetry::default()
+        };
+
+        // Mini-radar GPU quads include the 3 service blips (baseline vs with blips).
+        let base_tel = LiveHudTelemetry::default();
+        let base_quads = build_hud_overlay_vertices(&base_tel, [w, h]);
+        let svc_quads = build_hud_overlay_vertices(&tel, [w, h]);
+        assert!(
+            svc_quads.len() >= base_quads.len() + 7,
+            "GPU overlay should emit quads for GasStation (2), Garage (2), Gunshop (3)"
+        );
+
+        // Mini-radar software compositor renders distinct emerald-green, steel-blue, and crimson pixels.
+        let mut mini_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut mini_rgba, w, h, &tel);
+        let has_color = |buf: &[u8], target: [u8; 3], tol: i32| -> bool {
+            buf.as_chunks::<4>().0.iter().any(|px| {
+                px[3] > 200
+                    && (px[0] as i32 - target[0] as i32).abs() <= tol
+                    && (px[1] as i32 - target[1] as i32).abs() <= tol
+                    && (px[2] as i32 - target[2] as i32).abs() <= tol
+            })
+        };
+        assert!(
+            has_color(&mini_rgba, [46, 204, 113], 24),
+            "mini-radar should render emerald-green GasStation blip"
+        );
+        assert!(
+            has_color(&mini_rgba, [52, 152, 219], 24),
+            "mini-radar should render steel-blue Garage blip"
+        );
+        assert!(
+            has_color(&mini_rgba, [231, 76, 60], 24),
+            "mini-radar should render crimson Gunshop blip"
+        );
+
+        // Full Lost Heaven city map renders all 3 city service blips distinctly as well
+        // (use authentic city-scale spacing so markers don't sit underneath Tommy's chevron).
+        tel.full_map_open = true;
+        tel.player_pos = [600.0, 0.0, 600.0];
+        tel.traffic_blips = vec![
+            RadarBlip {
+                world_xz: [-1200.0, -400.0],
+                kind: RadarBlipKind::GasStation,
+            },
+            RadarBlip {
+                world_xz: [-1768.0, 26.0],
+                kind: RadarBlipKind::Garage,
+            },
+            RadarBlip {
+                world_xz: [-158.0, -45.0],
+                kind: RadarBlipKind::Gunshop,
+            },
+        ];
+        let mut map_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut map_rgba, w, h, &tel);
+        assert!(
+            has_color(&map_rgba, [46, 204, 113], 24),
+            "full city map should render emerald-green GasStation blip"
+        );
+        assert!(
+            has_color(&map_rgba, [52, 152, 219], 24),
+            "full city map should render steel-blue Garage blip"
+        );
+        assert!(
+            has_color(&map_rgba, [231, 76, 60], 24),
+            "full city map should render crimson Gunshop blip"
+        );
+
+        // 2. telemetry_from_session_with_text appends all 5 retail city service blips
+        //    on open city maps (e.g. FREERIDE, EXTREME) and omits them on non-city maps.
+        let root = std::env::temp_dir().join(format!(
+            "lhr-hud-m51b-city-services-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let installation = lhr_assets::Installation::open(&root).unwrap();
+        let session = MissionLoadSession::new(
+            installation,
+            crate::native_precision::Pc24PrecisionState::new(false),
+        )
+        .unwrap();
+        let freeride_hud = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            "FREERIDE",
+            "CHASE",
+            1,
+        );
+        let gas_count = freeride_hud
+            .traffic_blips
+            .iter()
+            .filter(|b| b.kind == RadarBlipKind::GasStation)
+            .count();
+        let garage_count = freeride_hud
+            .traffic_blips
+            .iter()
+            .filter(|b| b.kind == RadarBlipKind::Garage)
+            .count();
+        let gunshop_count = freeride_hud
+            .traffic_blips
+            .iter()
+            .filter(|b| b.kind == RadarBlipKind::Gunshop)
+            .count();
+        assert_eq!(gas_count, crate::city_services::RETAIL_GAS_STATIONS.len());
+        assert_eq!(garage_count, 1);
+        assert_eq!(gunshop_count, 1);
+
+        let tutorial_hud = telemetry_from_session_with_text(
+            &session,
+            None,
+            false,
+            0.0,
+            0,
+            0.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            "TUTORIAL",
+            "CHASE",
+            1,
+        );
+        assert!(!tutorial_hud.traffic_blips.iter().any(|b| matches!(
+            b.kind,
+            RadarBlipKind::GasStation | RadarBlipKind::Garage | RadarBlipKind::Gunshop
+        )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m51b_fast_sniper_scope_overlay_preserves_bezel_vignette_and_reticle_without_sqrt() {
+        let w = 800u32;
+        let h = 450u32;
+        let mut rgba = vec![220u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        draw_sniper_scope_overlay(&mut rgba, w, h);
+
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        let min_dim = (w as f32).min(h as f32);
+        let r_aperture = 0.42 * min_dim;
+        let bezel_w = (min_dim * 0.012).clamp(1.5, 10.0);
+        let cy = h / 2;
+
+        // 1. Outside bezel -> opaque matte [6, 6, 8, 255].
+        assert_eq!(pixel(10, 10), [6, 6, 8, 255]);
+
+        // 2. Mid-bezel along +X (off horizontal hairline via +Y offset on 45° diagonal) -> brass [132, 108, 66, 255].
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        let r_brass_mid = r_aperture + bezel_w * 0.50;
+        let bx = ((w as f32) * 0.5 + r_brass_mid * diag) as u32;
+        let by = ((h as f32) * 0.5 - r_brass_mid * diag) as u32;
+        assert_eq!(
+            pixel(bx, by),
+            [132, 108, 66, 255],
+            "brass bezel ring should be rendered accurately using dist_sq"
+        );
+
+        // 3. Subtle optical vignette inside aperture rim is darker than clear center (220)
+        //    yet brighter than outer matte (6).
+        let r_vig_mid = r_aperture * 0.94;
+        let vx = ((w as f32) * 0.5 + r_vig_mid * diag) as u32;
+        let vy = ((h as f32) * 0.5 - r_vig_mid * diag) as u32;
+        let vig_r = pixel(vx, vy)[0];
+        assert!(
+            vig_r > 80 && vig_r < 215,
+            "vignette pixel should smoothly darken 220 -> (80..215), got {vig_r}"
+        );
+
+        // 4. Clear center aperture off hairlines stays untouched at 220.
+        let cx_off = (w / 2) + 35;
+        let cy_off = cy - 35;
+        assert_eq!(pixel(cx_off, cy_off), [220, 220, 220, 255]);
     }
 }

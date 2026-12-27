@@ -133,6 +133,12 @@ pub struct BinarySaveExtensions {
     pub unlocked_weapons_mask: u32,
     /// Retail `item_id` assigned to each of the 6 quick weapon slots (`ARS1`).
     pub slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS],
+    /// Per-weapon-item `(loaded, reserve)` ammo for all 15 `MAFIA_WEAPON_SPECS` entries (`AMO1`).
+    pub item_ammo: [Option<(u16, u16)>; 15],
+    /// Whether the active chapter's wall medkit has been consumed (`AMO1`).
+    pub medkit_used: bool,
+    /// Active `mise14-parnik` chapter phase (`0..=4`) (`AMO1`).
+    pub parnik_phase: u8,
 }
 
 /// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
@@ -301,6 +307,12 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
         }
     }
     validate_slot_weapon_ids(snapshot.extensions.slot_weapon_ids)?;
+    if snapshot.extensions.parnik_phase > 4 {
+        return Err(format!(
+            "invalid parnik_phase {} (expected 0..=4)",
+            snapshot.extensions.parnik_phase
+        ));
+    }
     if let Some(race) = &snapshot.extensions.race {
         race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
     }
@@ -604,6 +616,19 @@ fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
             &encode_arsenal(extensions.unlocked_weapons_mask, extensions.slot_weapon_ids),
         );
     }
+    if extensions.item_ammo.iter().any(Option::is_some)
+        || extensions.medkit_used
+        || extensions.parnik_phase != 0
+    {
+        section(
+            b"AMO1",
+            &encode_ammo_and_chapter_state(
+                extensions.item_ammo,
+                extensions.medkit_used,
+                extensions.parnik_phase,
+            ),
+        );
+    }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
 }
 
@@ -689,6 +714,53 @@ fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), Str
     Ok((mask, slot_ids))
 }
 
+fn encode_ammo_and_chapter_state(
+    item_ammo: [Option<(u16, u16)>; 15],
+    medkit_used: bool,
+    parnik_phase: u8,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(15 * 5 + 2);
+    for entry in item_ammo {
+        match entry {
+            Some((loaded, reserve)) => {
+                write_u8(&mut buf, 1);
+                write_u16(&mut buf, loaded);
+                write_u16(&mut buf, reserve);
+            }
+            None => write_u8(&mut buf, 0),
+        }
+    }
+    write_bool(&mut buf, medkit_used);
+    write_u8(&mut buf, parnik_phase);
+    buf
+}
+
+type DecodedAmmoAndChapterState = ([Option<(u16, u16)>; 15], bool, u8);
+
+fn decode_ammo_and_chapter_state(bytes: &[u8]) -> Result<DecodedAmmoAndChapterState, String> {
+    let mut c = Cursor::new(bytes);
+    let mut item_ammo = [None; 15];
+    for entry in &mut item_ammo {
+        let present = c.read_bool("amo1.item_ammo.present")?;
+        if present {
+            let loaded = c.read_u16("amo1.item_ammo.loaded")?;
+            let reserve = c.read_u16("amo1.item_ammo.reserve")?;
+            *entry = Some((loaded, reserve));
+        }
+    }
+    let medkit_used = c.read_bool("amo1.medkit_used")?;
+    let parnik_phase = c.read_u8("amo1.parnik_phase")?;
+    if parnik_phase > 4 {
+        return Err(format!(
+            "invalid parnik_phase {parnik_phase} in AMO1 (expected 0..=4)"
+        ));
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in AMO1 section".into());
+    }
+    Ok((item_ammo, medkit_used, parnik_phase))
+}
+
 fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
     let count = g.read_u32("extensions.count")? as usize;
     if count > MAX_EXTENSIONS {
@@ -720,6 +792,11 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
             let (mask, slot_ids) = decode_arsenal(payload)?;
             extensions.unlocked_weapons_mask = mask;
             extensions.slot_weapon_ids = slot_ids;
+        } else if tag == b"AMO1" {
+            let (item_ammo, medkit_used, parnik_phase) = decode_ammo_and_chapter_state(payload)?;
+            extensions.item_ammo = item_ammo;
+            extensions.medkit_used = medkit_used;
+            extensions.parnik_phase = parnik_phase;
         }
     }
     Ok(extensions)
@@ -2097,6 +2174,60 @@ mod tests {
             wrong_slot.extensions.slot_weapon_ids,
         );
         assert!(decode_arsenal(&wrong_slot_bytes).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m51b_amo1_extension_round_trip_omission_and_validation() {
+        let dir = unique_test_dir("m51b_amo1");
+
+        // 1. Default AMO1 fields are omitted from encoded extensions (zero overhead on legacy saves).
+        let default_ext = BinarySaveExtensions::default();
+        let mut default_bytes = Vec::new();
+        encode_extensions(&mut default_bytes, &default_ext);
+        assert_eq!(default_bytes, 0u32.to_le_bytes());
+        assert!(!default_bytes.windows(4).any(|w| w == b"AMO1"));
+
+        // 2. Non-default AMO1 round-trips byte-exact through full encrypted binary save/load.
+        let mut snap = rich_snapshot();
+        snap.extensions.item_ammo[0] = Some((7, 28));
+        snap.extensions.item_ammo[4] = Some((50, 200));
+        snap.extensions.item_ammo[14] = Some((5, 30));
+        snap.extensions.medkit_used = true;
+        snap.extensions.parnik_phase = 3;
+
+        let mut ext_bytes = Vec::new();
+        encode_extensions(&mut ext_bytes, &snap.extensions);
+        assert!(ext_bytes.windows(4).any(|w| w == b"AMO1"));
+
+        save_binary_slot(&dir, 0, "Tommy", 4, &snap).expect("save v3 with AMO1");
+        let loaded = load_binary_slot(&dir, 0, 4).expect("load v3 with AMO1");
+        assert_eq!(loaded, snap);
+        assert_eq!(loaded.extensions.item_ammo[0], Some((7, 28)));
+        assert_eq!(loaded.extensions.item_ammo[4], Some((50, 200)));
+        assert_eq!(loaded.extensions.item_ammo[14], Some((5, 30)));
+        assert_eq!(loaded.extensions.item_ammo[1], None);
+        assert!(loaded.extensions.medkit_used);
+        assert_eq!(loaded.extensions.parnik_phase, 3);
+
+        // 3. parnik_phase > 4 is rejected on both save and decode.
+        let mut bad_phase = snap.clone();
+        bad_phase.extensions.parnik_phase = 5;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 5, &bad_phase).is_err());
+
+        let bad_amo1 = encode_ammo_and_chapter_state([None; 15], false, 5);
+        assert!(decode_ammo_and_chapter_state(&bad_amo1).is_err());
+
+        // 4. Truncated and trailing AMO1 payloads are rejected cleanly.
+        let valid_amo1 = encode_ammo_and_chapter_state(snap.extensions.item_ammo, true, 4);
+        assert!(decode_ammo_and_chapter_state(&valid_amo1).is_ok());
+        for cut in 0..valid_amo1.len() {
+            assert!(decode_ammo_and_chapter_state(&valid_amo1[..cut]).is_err());
+        }
+        let mut trailing = valid_amo1.clone();
+        trailing.push(0);
+        assert!(decode_ammo_and_chapter_state(&trailing).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

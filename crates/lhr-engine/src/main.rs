@@ -4329,8 +4329,72 @@ impl MainShellApp {
     }
 
     fn load_saved_game_slot_1(&mut self, event_loop: &ActiveEventLoop) {
-        use lhr_engine::binary_savegame::gameplay::{load_slot_one, GameplaySave};
+        use lhr_engine::binary_savegame::{
+            binary_slot_path,
+            gameplay::{load_slot_one, GameplaySave},
+            load_binary_slot,
+        };
         let save_dir = lhr_engine::save_profile::default_save_dir();
+
+        // Pick the most recently modified available binary save slot among Slots 1..=3
+        // (native indices 0..=2), falling back to Slot 1 (including legacy text mirror).
+        let mut best_slot: Option<(u32, std::time::SystemTime)> = None;
+        for slot_idx in 0u32..3 {
+            if let Ok(path) = binary_slot_path(&save_dir, self.active_profile_number, slot_idx) {
+                if path.is_file() {
+                    let modified = std::fs::metadata(&path)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best_slot.is_none_or(|(_, prev)| modified > prev) {
+                        best_slot = Some((slot_idx, modified));
+                    }
+                }
+            }
+        }
+
+        if let Some((slot_idx, _)) = best_slot {
+            if slot_idx > 0 {
+                match load_binary_slot(&save_dir, self.active_profile_number, slot_idx).and_then(
+                    |snapshot| {
+                        snapshot.validate_gameplay_restore()?;
+                        Ok(snapshot)
+                    },
+                ) {
+                    Ok(snapshot) => {
+                        println!(
+                            "Loaded binary savegame slot {} (profile {}): mission='{}' hp={}/{} cash=${} police_tier={}",
+                            slot_idx,
+                            self.active_profile_number,
+                            snapshot.mission_name,
+                            snapshot.player.health,
+                            snapshot.player.max_health,
+                            snapshot.cash_usd,
+                            snapshot.police_tier,
+                        );
+                        let launch = if snapshot.restores_championship() {
+                            MenuGameplayLaunch::RacingChampionship
+                        } else {
+                            MenuGameplayLaunch::CustomMission(snapshot.mission_name.clone())
+                        };
+                        self.start_live_gameplay_with_state(
+                            event_loop,
+                            launch,
+                            Some(snapshot),
+                            None,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Nepodařilo se načíst uloženou hru ze Slotu {}: {error}; zkouším Slot 1",
+                            slot_idx + 1
+                        );
+                    }
+                }
+            }
+        }
+
         match load_slot_one(
             &save_dir,
             self.active_profile_number,
@@ -4367,7 +4431,7 @@ impl MainShellApp {
             }
             Ok(None) => {
                 println!(
-                    "Žádná uložená hra ve Slotu 1 ({}) — zůstávám v hlavním menu",
+                    "Žádná uložená hra ve Slotech 1–3 ({}) — zůstávám v hlavním menu",
                     save_dir.display()
                 );
             }

@@ -102,7 +102,21 @@ impl Playback {
             self.bridge.trigger_car_door();
         }
         if report.shots_fired > previous.shots_fired {
-            self.bridge.trigger_gunshot();
+            let item_id = session.gameplay_tick_state().weapons.active_item_id();
+            self.bridge.trigger_gunshot_for_item(item_id);
+        }
+        let (reload_started, crash_intensity) = {
+            let tick_state = session.gameplay_tick_state();
+            (
+                tick_state.reload_started_this_tick,
+                tick_state.crash_audio_intensity,
+            )
+        };
+        if reload_started {
+            self.bridge.trigger_reload();
+        }
+        if crash_intensity > 0.0 {
+            self.bridge.trigger_car_crash(crash_intensity);
         }
         if session.take_glass_shatter_audio_trigger() {
             self.bridge.trigger_glass_shatter();

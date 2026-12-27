@@ -1,4 +1,5 @@
 //! Bounded read-only PC 4DS v29 and BMP intake. Source coordinates and order are preserved.
+#![forbid(unsafe_code)]
 use std::{
     fmt, fs,
     path::{Path, PathBuf},

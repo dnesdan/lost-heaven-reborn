@@ -472,9 +472,11 @@ impl LoadingScreenDevice for HeadlessRenderer {
 }
 
 #[test]
-#[ignore = "requires retail Mafia installation via LHR_MAFIA_ROOT"]
+#[ignore = "requires retail Mafia installation via LHR_GAME_ROOT"]
 fn e2e_retail_scenes_boot_tick_and_zero_leaks() {
-    let mafia_root = std::env::var_os("LHR_MAFIA_ROOT")
+    let mafia_root = std::env::var_os("LHR_GAME_ROOT")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LHR_MAFIA_ROOT").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"F:\LH-Fresh-Start\game-data\hra"));
     assert!(

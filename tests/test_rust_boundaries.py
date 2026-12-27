@@ -140,7 +140,12 @@ class RepositoryTests(unittest.TestCase):
     def test_symlinks_are_refused_instead_of_reading_external_data(self):
         outside = self.write('outside.rs', 'unsafe {}')
         link = self.root / 'crates/demo/src/linked.rs'
-        link.symlink_to(outside)
+        try:
+            link.symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink privilege unavailable')
+            raise
         result, report, error = self.run_audit()
         self.assertEqual((result, report), (2, None))
         self.assertIn('symlink', error)

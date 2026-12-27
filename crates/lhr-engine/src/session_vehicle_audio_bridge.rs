@@ -23,6 +23,12 @@
 use std::f32::consts::{FRAC_PI_4, PI, SQRT_2, TAU};
 
 use crate::car_actor::CarActorState;
+use crate::combat_gameplay::{
+    GAMEITEM_BASEBALL_BAT, GAMEITEM_COLT_1911, GAMEITEM_COLT_DETECTIVE, GAMEITEM_CROWBAR,
+    GAMEITEM_KNIFE, GAMEITEM_KNUCKLEDUSTER, GAMEITEM_MOSIN_NAGANT, GAMEITEM_PUMP_SHOTGUN,
+    GAMEITEM_SAWED_OFF, GAMEITEM_SPRINGFIELD, GAMEITEM_SW_MODEL_10, GAMEITEM_SW_MODEL_27,
+    GAMEITEM_THOMPSON_1928,
+};
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
 use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
 use crate::mise01_mission::Mise01Phase;
@@ -1504,6 +1510,8 @@ pub struct GameplaySoundPaths {
     pub siren: Option<String>,
     pub glass_shatter: Option<String>,
     pub vehicle_explosion: Option<String>,
+    pub reload: Option<String>,
+    pub car_crash: Option<String>,
 }
 
 impl GameplaySoundPaths {
@@ -1520,11 +1528,13 @@ impl GameplaySoundPaths {
             GameplayAudioSlot::Siren => self.siren.as_deref(),
             GameplayAudioSlot::GlassShatter => self.glass_shatter.as_deref(),
             GameplayAudioSlot::VehicleExplosion => self.vehicle_explosion.as_deref(),
+            GameplayAudioSlot::Reload => self.reload.as_deref(),
+            GameplayAudioSlot::CarCrash => self.car_crash.as_deref(),
         }
     }
 
     /// Iterate gameplay audio slots with their selected optional WAV paths.
-    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 10] {
+    pub fn iter_slots(&self) -> [(GameplayAudioSlot, Option<&str>); 12] {
         [
             (GameplayAudioSlot::Engine, self.engine.as_deref()),
             (GameplayAudioSlot::Skid, self.skid.as_deref()),
@@ -1542,8 +1552,94 @@ impl GameplaySoundPaths {
                 GameplayAudioSlot::VehicleExplosion,
                 self.vehicle_explosion.as_deref(),
             ),
+            (GameplayAudioSlot::Reload, self.reload.as_deref()),
+            (GameplayAudioSlot::CarCrash, self.car_crash.as_deref()),
         ]
     }
+}
+
+/// Number of dedicated per-weapon gunshot WAV pool slots cached alongside the
+/// base Colt 1911 (`GameplayAudioSlot::Gunshot`) slot.
+const WEAPON_GUNSHOT_POOL_LEN: usize = 5;
+
+/// Weapon audio family used to route per-weapon gunshot WAVs and fallback
+/// pitch differentiation when a specific retail WAV is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeaponSoundFamily {
+    Colt1911,
+    ColtDetective,
+    Magnum,
+    Thompson,
+    Shotgun,
+    Rifle,
+    Melee,
+}
+
+impl WeaponSoundFamily {
+    /// Map a retail `predmety.def` `item_id` to its weapon gunshot audio family.
+    pub const fn from_item_id(item_id: u16) -> Self {
+        match item_id {
+            GAMEITEM_COLT_DETECTIVE | GAMEITEM_SW_MODEL_10 => Self::ColtDetective,
+            GAMEITEM_SW_MODEL_27 => Self::Magnum,
+            GAMEITEM_THOMPSON_1928 => Self::Thompson,
+            GAMEITEM_PUMP_SHOTGUN | GAMEITEM_SAWED_OFF => Self::Shotgun,
+            GAMEITEM_SPRINGFIELD | GAMEITEM_MOSIN_NAGANT => Self::Rifle,
+            GAMEITEM_KNUCKLEDUSTER | GAMEITEM_KNIFE | GAMEITEM_BASEBALL_BAT | GAMEITEM_CROWBAR => {
+                Self::Melee
+            }
+            _ => Self::Colt1911,
+        }
+    }
+
+    /// Pool index for weapon families that probe a dedicated retail `A0.dta` WAV.
+    const fn pool_index(self) -> Option<usize> {
+        match self {
+            Self::Thompson => Some(0),
+            Self::Shotgun => Some(1),
+            Self::Rifle => Some(2),
+            Self::Magnum => Some(3),
+            Self::Melee => Some(4),
+            Self::Colt1911 | Self::ColtDetective => None,
+        }
+    }
+
+    /// Retail `A0.dta` candidate WAV paths for this weapon family.
+    const fn retail_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Thompson => &["sounds/tommy_1.wav", "sounds/tommy.wav"],
+            Self::Shotgun => &[
+                "sounds/shotgun1.wav",
+                "sounds/shotgun.wav",
+                "sounds/brok.wav",
+            ],
+            Self::Rifle => &["sounds/mosin.wav", "sounds/spring.wav", "sounds/rifle.wav"],
+            Self::Magnum => &["sounds/magnum.wav", "sounds/sw27.wav"],
+            Self::Melee => &["sounds/melee.wav", "sounds/hit1.wav"],
+            Self::Colt1911 | Self::ColtDetective => &["sounds/colt_l.wav"],
+        }
+    }
+
+    /// Fallback playback pitch ratio applied to `colt_l.wav` when a dedicated
+    /// weapon WAV is not present in the archive, keeping every weapon audibly distinct.
+    pub const fn fallback_pitch(self) -> f32 {
+        match self {
+            Self::Colt1911 => 1.0,
+            Self::ColtDetective => 1.06,
+            Self::Magnum => 0.85,
+            Self::Thompson => 1.12,
+            Self::Shotgun => 0.68,
+            Self::Rifle => 0.78,
+            Self::Melee => 1.25,
+        }
+    }
+
+    const POOLED_FAMILIES: [Self; WEAPON_GUNSHOT_POOL_LEN] = [
+        Self::Thompson,
+        Self::Shotgun,
+        Self::Rifle,
+        Self::Magnum,
+        Self::Melee,
+    ];
 }
 
 fn is_cutscene_foley_basename(base: &str) -> bool {
@@ -1765,6 +1861,31 @@ pub fn select_authentic_gameplay_sound_paths_from_catalog(
         })
     });
 
+    let reload = find_preferred(&[
+        "sounds/c_reload.wav",
+        "sounds/reload.wav",
+        "sounds/t_reload.wav",
+        "sounds/s_reload.wav",
+        "sounds/colt_r.wav",
+        "sounds/r_colt.wav",
+    ])
+    .or_else(|| find_matching(&|base| !is_cutscene_foley_basename(base) && base.contains("reload")))
+    .or_else(|| find_matching(&|base| base.contains("reload")));
+
+    let car_crash = find_preferred(&[
+        "sounds/c1_1.wav",
+        "sounds/c2_1.wav",
+        "sounds/crash1.wav",
+        "sounds/crash.wav",
+    ])
+    .or_else(|| {
+        find_matching(&|base| {
+            !is_cutscene_foley_basename(base)
+                && (base.contains("crash") || base.starts_with("c1_") || base.starts_with("c2_"))
+        })
+    })
+    .or_else(|| find_matching(&|base| base.contains("crash")));
+
     GameplaySoundPaths {
         engine,
         skid,
@@ -1778,7 +1899,48 @@ pub fn select_authentic_gameplay_sound_paths_from_catalog(
         // The local sounds.dat row for CAR_EXPLOSION_SOUND (0xb7) has a
         // single file. Keep this optional like the other retail one-shots.
         vehicle_explosion: find_preferred(&["sounds/cardeath.wav"]),
+        reload,
+        car_crash,
     }
+}
+
+fn select_weapon_gunshot_paths_from_catalog(
+    asset_paths: &[String],
+) -> [Option<String>; WEAPON_GUNSHOT_POOL_LEN] {
+    let mut wavs: Vec<(String, String)> = asset_paths
+        .iter()
+        .filter_map(|raw| {
+            let norm = raw.replace('\\', "/");
+            let lower = norm.to_ascii_lowercase();
+            if lower.ends_with(".wav") {
+                Some((lower, norm))
+            } else {
+                None
+            }
+        })
+        .collect();
+    wavs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let find_preferred = |preferred: &[&str]| -> Option<String> {
+        for &target in preferred {
+            let target_base = target.rsplit('/').next().unwrap_or(target);
+            if let Some((_, orig)) = wavs
+                .iter()
+                .find(|(lower, _)| lower == target || lower.rsplit('/').next() == Some(target_base))
+            {
+                return Some(orig.clone());
+            }
+        }
+        None
+    };
+
+    let mut out: [Option<String>; WEAPON_GUNSHOT_POOL_LEN] = Default::default();
+    for family in WeaponSoundFamily::POOLED_FAMILIES {
+        if let Some(idx) = family.pool_index() {
+            out[idx] = find_preferred(family.retail_candidates());
+        }
+    }
+    out
 }
 
 /// Discover authentic seamless `A0.dta` vehicle, weapon, and footstep WAV paths
@@ -1849,6 +2011,8 @@ pub enum GameplayAudioSlot {
     Siren,
     GlassShatter,
     VehicleExplosion,
+    Reload,
+    CarCrash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1931,12 +2095,17 @@ pub struct AudioCueSnapshot {
     pub footstep_gain: f32,
     pub gunshot_triggered: bool,
     pub gunshot_gain: f32,
+    pub gunshot_pitch: f32,
     pub car_door_triggered: bool,
     pub car_door_gain: f32,
     pub siren_active: bool,
     pub siren_gain: f32,
     pub glass_shatter_triggered: bool,
     pub glass_shatter_gain: f32,
+    pub reload_triggered: bool,
+    pub reload_gain: f32,
+    pub car_crash_triggered: bool,
+    pub car_crash_gain: f32,
 }
 
 /// Observable result of [`sync_gameplay_audio`].
@@ -1956,6 +2125,8 @@ pub struct AudioSyncReport {
     pub car_door_synced: bool,
     pub siren_synced: bool,
     pub glass_shatter_synced: bool,
+    pub reload_synced: bool,
+    pub car_crash_synced: bool,
     /// Position consumed from the session when a vehicle blast was played.
     pub vehicle_explosion_pos: Option<[f32; 3]>,
 }
@@ -2183,9 +2354,16 @@ pub struct GameplayAudioBridge {
     siren_slot: Option<BoundSoundSlot>,
     glass_shatter_slot: Option<BoundSoundSlot>,
     vehicle_explosion_slot: Option<BoundSoundSlot>,
+    reload_slot: Option<BoundSoundSlot>,
+    car_crash_slot: Option<BoundSoundSlot>,
+    weapon_gunshot_slots: [Option<BoundSoundSlot>; WEAPON_GUNSHOT_POOL_LEN],
     pending_gunshot: bool,
+    pending_gunshot_item_id: u16,
+    active_gunshot_item_id: u16,
     pending_car_door: bool,
     pending_glass_shatter: bool,
+    pending_reload: bool,
+    pending_car_crash_intensity: Option<f32>,
     siren_active: bool,
     music_pcm: Vec<f32>,
     music_cursor: usize,
@@ -2237,9 +2415,16 @@ impl Default for GameplayAudioBridge {
             siren_slot: None,
             glass_shatter_slot: None,
             vehicle_explosion_slot: None,
+            reload_slot: None,
+            car_crash_slot: None,
+            weapon_gunshot_slots: [None, None, None, None, None],
             pending_gunshot: false,
+            pending_gunshot_item_id: GAMEITEM_COLT_1911,
+            active_gunshot_item_id: GAMEITEM_COLT_1911,
             pending_car_door: false,
             pending_glass_shatter: false,
+            pending_reload: false,
+            pending_car_crash_intensity: None,
             siren_active: false,
             music_pcm: Vec::new(),
             music_cursor: 0,
@@ -2417,6 +2602,8 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Siren => self.siren_slot.as_ref(),
             GameplayAudioSlot::GlassShatter => self.glass_shatter_slot.as_ref(),
             GameplayAudioSlot::VehicleExplosion => self.vehicle_explosion_slot.as_ref(),
+            GameplayAudioSlot::Reload => self.reload_slot.as_ref(),
+            GameplayAudioSlot::CarCrash => self.car_crash_slot.as_ref(),
         }
     }
 
@@ -2432,7 +2619,40 @@ impl GameplayAudioBridge {
             GameplayAudioSlot::Siren => &mut self.siren_slot,
             GameplayAudioSlot::GlassShatter => &mut self.glass_shatter_slot,
             GameplayAudioSlot::VehicleExplosion => &mut self.vehicle_explosion_slot,
+            GameplayAudioSlot::Reload => &mut self.reload_slot,
+            GameplayAudioSlot::CarCrash => &mut self.car_crash_slot,
         }
+    }
+
+    /// Whether a dedicated retail per-weapon gunshot WAV is cached for `item_id`.
+    pub fn has_weapon_gunshot_slot(&self, item_id: u16) -> bool {
+        WeaponSoundFamily::from_item_id(item_id)
+            .pool_index()
+            .is_some_and(|idx| self.weapon_gunshot_slots[idx].is_some())
+    }
+
+    /// Resolve the playback pitch ratio for `item_id`'s gunshot: `1.0` when a
+    /// dedicated retail WAV is cached for its weapon family, or the family's
+    /// pitch-differentiated fallback ratio when sharing `colt_l.wav`.
+    pub fn gunshot_pitch_for_item(&self, item_id: u16) -> f32 {
+        let family = WeaponSoundFamily::from_item_id(item_id);
+        if family
+            .pool_index()
+            .is_some_and(|idx| self.weapon_gunshot_slots[idx].is_some())
+        {
+            1.0
+        } else {
+            family.fallback_pitch()
+        }
+    }
+
+    fn weapon_slot_mut(
+        &mut self,
+        family: WeaponSoundFamily,
+    ) -> Option<&mut Option<BoundSoundSlot>> {
+        family
+            .pool_index()
+            .map(|idx| &mut self.weapon_gunshot_slots[idx])
     }
 
     /// Replace the looping background music buffer (interleaved stereo `f32` at
@@ -3016,8 +3236,36 @@ impl GameplayAudioBridge {
     }
 
     /// Queue a one-shot gunshot SFX (`sounds/colt_l.wav`) for the next audio sync.
+    /// Delegates to [`Self::trigger_gunshot_for_item`] with [`GAMEITEM_COLT_1911`].
     pub fn trigger_gunshot(&mut self) {
+        self.trigger_gunshot_for_item(GAMEITEM_COLT_1911);
+    }
+
+    /// Queue a one-shot per-weapon gunshot SFX for retail `predmety.def`
+    /// `item_id`, routing to a cached weapon-family WAV when present or falling
+    /// back to pitch-differentiated `colt_l.wav`.
+    pub fn trigger_gunshot_for_item(&mut self, item_id: u16) {
         self.pending_gunshot = true;
+        self.pending_gunshot_item_id = item_id;
+    }
+
+    /// Queue a one-shot weapon reload SFX for the next audio sync.
+    pub fn trigger_reload(&mut self) {
+        self.pending_reload = true;
+    }
+
+    /// Queue a one-shot car crash SFX for the next audio sync with impact
+    /// `intensity` clamped to `0.2..=1.0`, scaling gain proportionally.
+    pub fn trigger_car_crash(&mut self, intensity: f32) {
+        let clamped = if intensity.is_finite() {
+            intensity.clamp(0.2, 1.0)
+        } else {
+            0.2
+        };
+        self.pending_car_crash_intensity = Some(
+            self.pending_car_crash_intensity
+                .map_or(clamped, |prev| prev.max(clamped)),
+        );
     }
 
     /// Queue a one-shot car door SFX (`sounds/t-door.wav`) for the next audio sync.
@@ -3041,7 +3289,8 @@ impl GameplayAudioBridge {
     }
 
     /// Discover and attach authentic seamless `A0.dta` vehicle, weapon, and
-    /// footstep WAV loops from `installation` via [`select_authentic_gameplay_sound_paths`].
+    /// footstep WAV loops from `installation` via [`select_authentic_gameplay_sound_paths`],
+    /// plus per-weapon gunshot WAVs when present in the archive.
     ///
     /// Never fails if any optional sound is missing; returns the number of newly
     /// attached owned slots.
@@ -3050,7 +3299,10 @@ impl GameplayAudioBridge {
         audio: &RuntimeAudio,
         installation: &lhr_assets::Installation,
     ) -> usize {
-        let selected = select_authentic_gameplay_sound_paths(installation);
+        let Ok(asset_paths) = installation.asset_paths("sounds") else {
+            return 0;
+        };
+        let selected = select_authentic_gameplay_sound_paths_from_catalog(&asset_paths);
         let mut attached = 0usize;
         for (slot, maybe_path) in selected.iter_slots() {
             if self.has_slot(slot) {
@@ -3065,7 +3317,91 @@ impl GameplayAudioBridge {
                 }
             }
         }
+
+        let weapon_paths = select_weapon_gunshot_paths_from_catalog(&asset_paths);
+        for family in WeaponSoundFamily::POOLED_FAMILIES {
+            let Some(idx) = family.pool_index() else {
+                continue;
+            };
+            if self.weapon_gunshot_slots[idx].is_some() {
+                continue;
+            }
+            if let Some(path) = weapon_paths[idx].as_deref() {
+                if matches!(
+                    self.attach_owned_weapon_gunshot_from_installation(
+                        family,
+                        audio,
+                        installation,
+                        path,
+                    ),
+                    Ok(true)
+                ) {
+                    attached += 1;
+                }
+            }
+        }
         attached
+    }
+
+    fn attach_owned_weapon_gunshot_from_installation(
+        &mut self,
+        family: WeaponSoundFamily,
+        audio: &RuntimeAudio,
+        installation: &lhr_assets::Installation,
+        sound_path: &str,
+    ) -> Result<bool, String> {
+        let Some(idx) = family.pool_index() else {
+            return Ok(false);
+        };
+        let handle = self.allocate_bridge_handle(audio)?;
+        audio
+            .create_sound_at(handle)
+            .map_err(|error| format!("bridge create_sound_at({handle:#x}): {error}"))?;
+        let id = audio
+            .sound_id_from_handle(handle)
+            .map_err(|error| format!("bridge sound_id({handle:#x}): {error}"))?;
+
+        let open_result = audio.open_original_sound(handle, sound_path, 0, installation);
+        let opened = match open_result {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => {
+                let _ = audio.release_sound(&id);
+                return Err(format!("bridge open_original_sound({sound_path}): {error}"));
+            }
+        };
+        if !opened {
+            let _ = audio.release_sound(&id);
+            return Ok(false);
+        }
+
+        let config_res = audio
+            .set_sound_kind(&id, SoundKind::Point)
+            .and_then(|()| audio.set_sound_range(&id, [4.0, 60.0, 0.3, 0.2]))
+            .and_then(|()| audio.set_sound_looping(&id, false))
+            .and_then(|()| audio.set_sound_volume(&id, 0.0));
+        if let Err(error) = config_res {
+            let _ = audio.release_sound(&id);
+            return Err(format!("bridge configure sound({sound_path}): {error}"));
+        }
+
+        if let Some(existing) = self.weapon_gunshot_slots[idx].take() {
+            if existing.owned {
+                let _ = audio.set_sound_playback(&existing.id, false, false);
+                if audio.owns(existing.handle) {
+                    let _ = audio.release_sound(&existing.id);
+                }
+                self.owned_sounds
+                    .retain(|owned_id| owned_id != &existing.id);
+            }
+        }
+        self.owned_sounds.push(id.clone());
+        self.weapon_gunshot_slots[idx] = Some(BoundSoundSlot {
+            id,
+            handle,
+            owned: true,
+        });
+        Ok(true)
     }
 
     /// Optionally attach the canonical Mafia 1 WAV SFX clips (`colt_l.wav`,
@@ -3455,8 +3791,14 @@ impl GameplayAudioBridge {
             0.0
         };
 
-        // 6. Optional one-shot gunshot / car-door SFX and looping police siren.
+        // 6. Optional one-shot gunshot / reload / car-crash / car-door SFX and looping police siren.
         let gunshot_triggered = std::mem::take(&mut self.pending_gunshot);
+        let gunshot_pitch = if gunshot_triggered {
+            self.active_gunshot_item_id = self.pending_gunshot_item_id;
+            self.gunshot_pitch_for_item(self.active_gunshot_item_id)
+        } else {
+            1.0
+        };
         let gunshot_gain = if gunshot_triggered {
             (0.95 * master).clamp(0.0, 1.0)
         } else {
@@ -3477,6 +3819,24 @@ impl GameplayAudioBridge {
         let glass_shatter_triggered = std::mem::take(&mut self.pending_glass_shatter);
         let glass_shatter_gain = if glass_shatter_triggered {
             (0.92 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let reload_triggered = std::mem::take(&mut self.pending_reload);
+        let reload_gain = if reload_triggered {
+            (0.85 * master).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let car_crash_intensity = self.pending_car_crash_intensity.take();
+        let car_crash_triggered = car_crash_intensity.is_some();
+        let car_crash_gain = if let Some(intensity) = car_crash_intensity {
+            let clamped = if intensity.is_finite() {
+                intensity.clamp(0.2, 1.0)
+            } else {
+                0.2
+            };
+            (clamped * master).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -3501,12 +3861,17 @@ impl GameplayAudioBridge {
             footstep_gain: flush_normal(footstep_gain),
             gunshot_triggered,
             gunshot_gain: flush_normal(gunshot_gain),
+            gunshot_pitch: flush_normal(gunshot_pitch),
             car_door_triggered,
             car_door_gain: flush_normal(car_door_gain),
             siren_active,
             siren_gain: flush_normal(siren_gain),
             glass_shatter_triggered,
             glass_shatter_gain: flush_normal(glass_shatter_gain),
+            reload_triggered,
+            reload_gain: flush_normal(reload_gain),
+            car_crash_triggered,
+            car_crash_gain: flush_normal(car_crash_gain),
         }
     }
 }
@@ -3518,6 +3883,10 @@ fn classify_source_name(name: &str) -> Option<GameplayAudioSlot> {
         Some(GameplayAudioSlot::Horn)
     } else if base.contains("siren") {
         Some(GameplayAudioSlot::Siren)
+    } else if base.contains("reload") || base == "colt_r.wav" || base == "r_colt.wav" {
+        Some(GameplayAudioSlot::Reload)
+    } else if base.contains("crash") || base.starts_with("c1_") || base.starts_with("c2_") {
+        Some(GameplayAudioSlot::CarCrash)
     } else if base.contains("colt") || base.contains("revolver") || base.contains("gunshot") {
         Some(GameplayAudioSlot::Gunshot)
     } else if base.contains("t-door") || base.contains("cardoor") || base.starts_with("door0") {
@@ -3573,7 +3942,9 @@ fn discover_existing_session_sounds(audio: &RuntimeAudio, bridge: &mut GameplayA
         && bridge.gunshot_slot.is_some()
         && bridge.car_door_slot.is_some()
         && bridge.siren_slot.is_some()
-        && bridge.glass_shatter_slot.is_some();
+        && bridge.glass_shatter_slot.is_some()
+        && bridge.reload_slot.is_some()
+        && bridge.car_crash_slot.is_some();
     if all_bound {
         return;
     }
@@ -3860,14 +4231,32 @@ pub fn sync_gameplay_audio(
         .spatial_sources
         .gunshot_pos
         .unwrap_or(report.player_pos);
-    let gunshot_synced = sync_oneshot_slot(
-        audio,
-        &mut bridge.gunshot_slot,
-        cues.gunshot_triggered,
-        cues.gunshot_gain,
-        None,
-        gunshot_pos,
-    );
+    let gunshot_family = WeaponSoundFamily::from_item_id(bridge.active_gunshot_item_id);
+    let use_dedicated_weapon_slot = gunshot_family
+        .pool_index()
+        .is_some_and(|idx| bridge.weapon_gunshot_slots[idx].is_some());
+    let gunshot_synced = if use_dedicated_weapon_slot {
+        let slot = bridge
+            .weapon_slot_mut(gunshot_family)
+            .expect("pooled weapon family has slot");
+        sync_oneshot_slot(
+            audio,
+            slot,
+            cues.gunshot_triggered,
+            cues.gunshot_gain,
+            Some(cues.gunshot_pitch),
+            gunshot_pos,
+        )
+    } else {
+        sync_oneshot_slot(
+            audio,
+            &mut bridge.gunshot_slot,
+            cues.gunshot_triggered,
+            cues.gunshot_gain,
+            Some(cues.gunshot_pitch),
+            gunshot_pos,
+        )
+    };
     let car_door_synced = sync_oneshot_slot(
         audio,
         &mut bridge.car_door_slot,
@@ -3897,6 +4286,22 @@ pub fn sync_gameplay_audio(
         None,
         report.player_pos,
     );
+    let reload_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.reload_slot,
+        cues.reload_triggered,
+        cues.reload_gain,
+        None,
+        report.player_pos,
+    );
+    let car_crash_synced = sync_oneshot_slot(
+        audio,
+        &mut bridge.car_crash_slot,
+        cues.car_crash_triggered,
+        cues.car_crash_gain,
+        None,
+        report.player_pos,
+    );
     let vehicle_explosion_pos = vehicle_explosion.filter(|&pos| {
         sync_oneshot_slot(
             audio,
@@ -3923,6 +4328,8 @@ pub fn sync_gameplay_audio(
         car_door_synced,
         siren_synced,
         glass_shatter_synced,
+        reload_synced,
+        car_crash_synced,
         vehicle_explosion_pos,
     })
 }
@@ -3951,7 +4358,16 @@ pub fn release_gameplay_audio_bridge(
         &mut bridge.siren_slot,
         &mut bridge.glass_shatter_slot,
         &mut bridge.vehicle_explosion_slot,
+        &mut bridge.reload_slot,
+        &mut bridge.car_crash_slot,
     ] {
+        if let Some(bound) = slot_opt.take() {
+            if !bound.owned && audio.owns(bound.handle) {
+                let _ = audio.set_sound_playback(&bound.id, false, true);
+            }
+        }
+    }
+    for slot_opt in &mut bridge.weapon_gunshot_slots {
         if let Some(bound) = slot_opt.take() {
             if !bound.owned && audio.owns(bound.handle) {
                 let _ = audio.set_sound_playback(&bound.id, false, true);
@@ -5376,7 +5792,7 @@ pub(crate) mod tests {
             selected.path_for(GameplayAudioSlot::GlassShatter),
             Some("sounds/glass_1.wav")
         );
-        assert_eq!(selected.iter_slots().len(), 10);
+        assert_eq!(selected.iter_slots().len(), 12);
         assert_eq!(selected.path_for(GameplayAudioSlot::VehicleExplosion), None);
 
         let czech_selected = select_authentic_gameplay_sound_paths_from_catalog(&[
@@ -5645,6 +6061,228 @@ pub(crate) mod tests {
         assert!(report.gunshot_synced);
 
         release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn trigger_gunshot_for_item_differentiates_pitch_and_dedicated_weapon_samples() {
+        // 1. Fallback pitch differentiation when only `colt_l.wav` is present.
+        let fallback_fixture = TempAudioFixture::new("per-weapon-fallback");
+        fallback_fixture.write("Sounds/colt_l.wav", &make_sine_wav(22_050, 320.0, 120));
+
+        let installation = lhr_assets::Installation::open(&fallback_fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fallback_fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        assert_eq!(
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation),
+            1
+        );
+        assert!(bridge.has_slot(GameplayAudioSlot::Gunshot));
+        assert!(!bridge.has_weapon_gunshot_slot(GAMEITEM_THOMPSON_1928));
+
+        let expected_pitches = [
+            (GAMEITEM_COLT_1911, 1.00_f32),
+            (GAMEITEM_COLT_DETECTIVE, 1.06_f32),
+            (GAMEITEM_THOMPSON_1928, 1.12_f32),
+            (GAMEITEM_PUMP_SHOTGUN, 0.68_f32),
+            (GAMEITEM_SAWED_OFF, 0.68_f32),
+            (GAMEITEM_MOSIN_NAGANT, 0.78_f32),
+            (GAMEITEM_SPRINGFIELD, 0.78_f32),
+            (GAMEITEM_SW_MODEL_27, 0.85_f32),
+            (GAMEITEM_BASEBALL_BAT, 1.25_f32),
+            (999, 1.00_f32), // unknown item_id falls back cleanly without panicking
+        ];
+        for (item_id, expected_pitch) in expected_pitches {
+            bridge.trigger_gunshot_for_item(item_id);
+            let report =
+                sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+            assert!(report.cues.gunshot_triggered);
+            assert!(report.gunshot_synced);
+            assert!(
+                (report.cues.gunshot_pitch - expected_pitch).abs() < 1e-5,
+                "item_id {item_id}: expected pitch {expected_pitch}, got {}",
+                report.cues.gunshot_pitch
+            );
+            let gunshot_handle = bridge.gunshot_slot.as_ref().unwrap().handle;
+            let live_freq = session.audio().sound(gunshot_handle).unwrap().frequency;
+            assert!(
+                (live_freq - expected_pitch).abs() < 1e-5,
+                "item_id {item_id}: expected RuntimeAudio frequency {expected_pitch}, got {live_freq}"
+            );
+        }
+
+        // Backwards-compatible `trigger_gunshot()` delegates to Colt 1911 (1.0x pitch).
+        bridge.trigger_gunshot();
+        let colt_report =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(colt_report.cues.gunshot_triggered);
+        assert!((colt_report.cues.gunshot_pitch - 1.0).abs() < 1e-5);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+
+        // 2. Dedicated retail WAV pool when per-weapon WAVs exist in the archive.
+        let pool_fixture = TempAudioFixture::new("per-weapon-pool");
+        pool_fixture.write("Sounds/colt_l.wav", &make_sine_wav(22_050, 320.0, 100));
+        pool_fixture.write("Sounds/tommy_1.wav", &make_sine_wav(22_050, 440.0, 100));
+        pool_fixture.write("Sounds/shotgun1.wav", &make_sine_wav(22_050, 160.0, 100));
+        pool_fixture.write("Sounds/mosin.wav", &make_sine_wav(22_050, 220.0, 100));
+        pool_fixture.write("Sounds/magnum.wav", &make_sine_wav(22_050, 260.0, 100));
+        pool_fixture.write("Sounds/melee.wav", &make_sine_wav(22_050, 520.0, 100));
+
+        let pool_inst = lhr_assets::Installation::open(&pool_fixture.0).unwrap();
+        let mut pool_session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&pool_fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut pool_bridge = GameplayAudioBridge::default();
+        assert_eq!(
+            pool_bridge.attach_authentic_sounds_from_installation(pool_session.audio(), &pool_inst),
+            6
+        );
+        assert!(pool_bridge.has_weapon_gunshot_slot(GAMEITEM_THOMPSON_1928));
+        assert!(pool_bridge.has_weapon_gunshot_slot(GAMEITEM_PUMP_SHOTGUN));
+        assert!(pool_bridge.has_weapon_gunshot_slot(GAMEITEM_MOSIN_NAGANT));
+        assert!(pool_bridge.has_weapon_gunshot_slot(GAMEITEM_SW_MODEL_27));
+        assert!(pool_bridge.has_weapon_gunshot_slot(GAMEITEM_BASEBALL_BAT));
+
+        for item_id in [
+            GAMEITEM_COLT_1911,
+            GAMEITEM_THOMPSON_1928,
+            GAMEITEM_PUMP_SHOTGUN,
+            GAMEITEM_MOSIN_NAGANT,
+            GAMEITEM_SW_MODEL_27,
+            GAMEITEM_BASEBALL_BAT,
+        ] {
+            pool_bridge.trigger_gunshot_for_item(item_id);
+            let report = sync_gameplay_audio(
+                &mut pool_session,
+                &mut pool_bridge,
+                &AudioCueInput::default(),
+            )
+            .unwrap();
+            assert!(report.cues.gunshot_triggered);
+            assert!(report.gunshot_synced);
+            assert!(
+                (report.cues.gunshot_pitch - 1.0).abs() < 1e-5,
+                "dedicated WAV for item_id {item_id} should play at native 1.0 pitch"
+            );
+        }
+
+        release_gameplay_audio_bridge(&mut pool_session, &mut pool_bridge).unwrap();
+        assert_eq!(pool_bridge.owned_sound_count(), 0);
+        assert_eq!(
+            pool_session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn trigger_reload_and_car_crash_clamp_gain_and_release_cleanly() {
+        let selected = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/c_reload.wav".into(),
+            "sounds/c1_1.wav".into(),
+            "sounds/c2_1.wav".into(),
+        ]);
+        assert_eq!(
+            selected.path_for(GameplayAudioSlot::Reload),
+            Some("sounds/c_reload.wav")
+        );
+        assert_eq!(
+            selected.path_for(GameplayAudioSlot::CarCrash),
+            Some("sounds/c1_1.wav")
+        );
+
+        let fallback_selected = select_authentic_gameplay_sound_paths_from_catalog(&[
+            "sounds/colt_r.wav".into(),
+            "sounds/crash1.wav".into(),
+        ]);
+        assert_eq!(
+            fallback_selected.path_for(GameplayAudioSlot::Reload),
+            Some("sounds/colt_r.wav")
+        );
+        assert_eq!(
+            fallback_selected.path_for(GameplayAudioSlot::CarCrash),
+            Some("sounds/crash1.wav")
+        );
+
+        let fixture = TempAudioFixture::new("reload-and-crash");
+        fixture.write("Sounds/c_reload.wav", &make_sine_wav(22_050, 480.0, 120));
+        fixture.write("Sounds/c1_1.wav", &make_sine_wav(22_050, 140.0, 180));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_volume_levels(0.75, 1.0);
+        assert_eq!(
+            bridge.attach_authentic_sounds_from_installation(session.audio(), &installation),
+            2
+        );
+        assert!(bridge.has_slot(GameplayAudioSlot::Reload));
+        assert!(bridge.has_slot(GameplayAudioSlot::CarCrash));
+
+        // Idle frame: neither triggers.
+        let idle =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!idle.cues.reload_triggered);
+        assert!(!idle.reload_synced);
+        assert!(!idle.cues.car_crash_triggered);
+        assert!(!idle.car_crash_synced);
+
+        // Reload trigger fires once and clears.
+        bridge.trigger_reload();
+        let reload_rep =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(reload_rep.cues.reload_triggered);
+        assert!(reload_rep.cues.reload_gain.is_finite() && reload_rep.cues.reload_gain > 0.5);
+        assert!(reload_rep.reload_synced);
+
+        let after_reload =
+            sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+        assert!(!after_reload.cues.reload_triggered);
+        assert!(!after_reload.reload_synced);
+
+        // Car crash intensity clamping: low/NaN -> 0.2, mid -> 0.6, high/Inf -> 1.0.
+        let cases = [
+            (-5.0_f32, 0.2_f32),
+            (0.05_f32, 0.2_f32),
+            (f32::NAN, 0.2_f32),
+            (0.6_f32, 0.6_f32),
+            (3.5_f32, 1.0_f32),
+            (f32::INFINITY, 0.2_f32),
+        ];
+        for (raw_intensity, expected_gain) in cases {
+            bridge.trigger_car_crash(raw_intensity);
+            let crash_rep =
+                sync_gameplay_audio(&mut session, &mut bridge, &AudioCueInput::default()).unwrap();
+            assert!(crash_rep.cues.car_crash_triggered);
+            assert!(crash_rep.car_crash_synced);
+            assert!(crash_rep.cues.car_crash_gain.is_finite());
+            assert!(
+                (crash_rep.cues.car_crash_gain - expected_gain).abs() < 1e-5,
+                "raw intensity {raw_intensity}: expected gain {expected_gain}, got {}",
+                crash_rep.cues.car_crash_gain
+            );
+        }
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
+        assert_eq!(bridge.owned_sound_count(), 0);
         assert_eq!(
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()

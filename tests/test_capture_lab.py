@@ -36,11 +36,12 @@ class CaptureTests(unittest.TestCase):
         self.repo.mkdir()
         self.out = self.root / 'capture'
         self.git('init', '-q')
+        self.git('config', 'core.autocrlf', 'false')
         self.git('config', 'user.name', 'Synthetic Test')
         self.git('config', 'user.email', 'test@example.invalid')
         self.git('config', 'commit.gpgsign', 'false')
         (self.repo / 'scripts').mkdir()
-        (self.repo / 'scripts/run.sh').write_text('# synthetic test placeholder\n')
+        (self.repo / 'scripts/run.sh').write_text('# synthetic test placeholder\n', newline='\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'synthetic source')
         self.calls = []
@@ -102,7 +103,7 @@ class CaptureTests(unittest.TestCase):
     def test_dirty_source_is_refused_before_output_creation(self):
         for staged in (False, True):
             with self.subTest(staged=staged):
-                (self.repo / 'scripts/run.sh').write_text('# modified\n')
+                (self.repo / 'scripts/run.sh').write_text('# modified\n', newline='\n')
                 if staged:
                     self.git('add', '.')
                 with self.assertRaises(lab.CaptureError):
@@ -111,14 +112,14 @@ class CaptureTests(unittest.TestCase):
 
     def configure_clean_filter(self):
         self.git('config', 'filter.upper.clean', 'tr a-z A-Z')
-        (self.repo / '.gitattributes').write_text('scripts/run.sh filter=upper\n')
-        (self.repo / 'scripts/run.sh').write_text('# ORIGINAL SOURCE\n')
+        (self.repo / '.gitattributes').write_text('scripts/run.sh filter=upper\n', newline='\n')
+        (self.repo / 'scripts/run.sh').write_text('# ORIGINAL SOURCE\n', newline='\n')
         self.git('add', '.')
         self.git('commit', '-qm', 'synthetic clean filter')
 
     def test_clean_filter_cannot_hide_changed_raw_source(self):
         self.configure_clean_filter()
-        (self.repo / 'scripts/run.sh').write_text('# original source\n')
+        (self.repo / 'scripts/run.sh').write_text('# original source\n', newline='\n')
         self.assertEqual(self.git('status', '--porcelain=v1'), b'')
         with patch.object(lab, 'run_capture', self.render):
             with self.assertRaises(lab.CaptureError):
@@ -131,7 +132,7 @@ class CaptureTests(unittest.TestCase):
 
         def changed(*args):
             self.render(*args)
-            (self.repo / 'scripts/run.sh').write_text('# original source\n')
+            (self.repo / 'scripts/run.sh').write_text('# original source\n', newline='\n')
             self.assertEqual(self.git('status', '--porcelain=v1'), b'')
 
         with patch.object(lab, 'run_capture', changed):
@@ -141,7 +142,7 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue((self.out / 'courtyard.png').exists())
 
     def test_untracked_source_is_refused(self):
-        (self.repo / 'new.rs').write_text('fn main() {}\n')
+        (self.repo / 'new.rs').write_text('fn main() {}\n', newline='\n')
         with self.assertRaises(lab.CaptureError):
             self.capture()
         self.assertFalse(self.out.exists())

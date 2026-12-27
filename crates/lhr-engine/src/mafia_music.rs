@@ -8,10 +8,11 @@ use std::process::{Command, Stdio};
 
 use crate::mise01_mission::Mise01Phase;
 
-/// Maximum bounded in-memory soundtrack length in seconds.
+/// Maximum bounded in-memory soundtrack length in seconds (5 minutes).
 ///
-/// At 44,100 Hz stereo `f32`, 45 seconds uses at most `45 * 44_100 * 2 * 4` ≈ 15.8 MiB.
-pub const MAX_MUSIC_SECONDS: f32 = 45.0;
+/// At 44,100 Hz stereo `f32`, 300 seconds uses at most `300 * 44_100 * 2 * 4` ≈ 105.8 MiB,
+/// allowing full retail Mafia 1 soundtrack tracks to play without mid-track truncation.
+pub const MAX_MUSIC_SECONDS: f32 = 300.0;
 
 /// Minimum decode window accepted by [`decode_ogg_to_stereo_f32`].
 const MIN_MUSIC_SECONDS: f32 = 0.1;
@@ -1153,5 +1154,14 @@ mod tests {
         // Extreme delta values never panic or overflow.
         let _ = cycle_city_radio_track(Some(CITY_RADIO_TRACKS[0].0), isize::MIN);
         let _ = cycle_city_radio_track(None, isize::MAX);
+    }
+
+    #[test]
+    fn max_music_seconds_allows_full_length_five_minute_tracks() {
+        const _: () = assert!(MAX_MUSIC_SECONDS >= 300.0);
+        assert_eq!(clamp_music_seconds(300.0), 300.0);
+        assert_eq!(clamp_music_seconds(600.0), MAX_MUSIC_SECONDS);
+        assert_eq!(clamp_music_seconds(f32::NAN), MAX_MUSIC_SECONDS);
+        assert_eq!(clamp_music_seconds(0.01), MIN_MUSIC_SECONDS);
     }
 }

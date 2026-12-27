@@ -314,6 +314,82 @@ impl SalieriGarageState {
     }
 }
 
+/// Returns ordered candidate `.4ds` vehicle model paths for a stored Salieri's
+/// Garage ID or Freeride Extreme prototype `prototype_model_id` (e.g. `"fordhot"`,
+/// `"blackdragon"`, `"mantaprot"`, `"flamer00"`, `"bolt_ace"`).
+///
+/// Always deduplicates case-insensitively and ends with `"models/fordt00.4ds"` as
+/// a guaranteed retail fallback so callers can load a real 3D `.4ds` vehicle cleanly.
+pub fn spawn_model_candidates_for_garage_id(model_id: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(6);
+    let mut push_unique = |candidate: String| {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&candidate))
+        {
+            out.push(candidate);
+        }
+    };
+
+    let trimmed = model_id.trim().replace('\\', "/");
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_ascii_lowercase();
+        let without_prefix = lower.strip_prefix("models/").unwrap_or(&lower);
+        let stem = without_prefix
+            .strip_suffix(".4ds")
+            .unwrap_or(without_prefix)
+            .trim();
+
+        if !stem.is_empty() {
+            // Friendly alias mapping for common garage names alongside direct retail stems.
+            let mapped_stem = match stem {
+                "bolt_ace" | "boltace" | "bolt_ace_coupe" | "bolt_ace_fordor" => Some("fordt"),
+                "bolt_model_b" | "boltmodelb" => Some("forda"),
+                "bolt_v8" | "boltv8" => Some("fordv8"),
+                "schubert_six" | "schubertsix" => Some("chevrolet"),
+                "schubert_extra_six" => Some("chev00"),
+                "lassiter_v16" | "lassiterv16" => Some("cad_phaeton"),
+                "silver_fletcher" => Some("silver"),
+                "thor_810" => Some("cord"),
+                "celeste_marque" => Some("merc"),
+                "bruno_speedster" => Some("alfa"),
+                "trautenberg_model_j" => Some("duesenberg"),
+                "falconer" => Some("blackha"),
+                "guardian_terraplane" => Some("hudson"),
+                "ulver_airstream" => Some("chrysler"),
+                "wright_coupe" => Some("buick"),
+                _ => None,
+            };
+
+            let compact = stem.replace(['_', '-', ' '], "");
+            let stems: [&str; 3] = [
+                stem,
+                if compact != stem {
+                    compact.as_str()
+                } else {
+                    ""
+                },
+                mapped_stem.unwrap_or(""),
+            ];
+
+            for s in stems {
+                if s.is_empty() {
+                    continue;
+                }
+                if s.ends_with("00") {
+                    push_unique(format!("models/{s}.4ds"));
+                } else {
+                    push_unique(format!("models/{s}00.4ds"));
+                    push_unique(format!("models/{s}.4ds"));
+                }
+            }
+        }
+    }
+
+    push_unique("models/fordt00.4ds".to_string());
+    out
+}
+
 /// Returns `true` when `pos` is within [`YELLOW_PETE_INTERACT_RADIUS_M`] of
 /// [`YELLOW_PETE_ANCHOR`].
 pub fn is_near_yellow_pete(pos: [f32; 3]) -> bool {
@@ -636,5 +712,76 @@ mod tests {
         assert_eq!(shop.selected_index, 14);
         shop.close();
         assert!(!shop.modal_open);
+    }
+
+    #[test]
+    fn m51b_spawn_model_candidates_maps_all_19_extreme_prototypes_and_garage_ids() {
+        for challenge in &EXTREME_CHALLENGES {
+            let candidates = spawn_model_candidates_for_garage_id(challenge.prototype_model_id);
+            assert!(
+                !candidates.is_empty(),
+                "prototype '{}' must produce candidates",
+                challenge.prototype_model_id
+            );
+            let expected_first = if challenge.prototype_model_id.ends_with("00") {
+                format!("models/{}.4ds", challenge.prototype_model_id)
+            } else {
+                format!("models/{}00.4ds", challenge.prototype_model_id)
+            };
+            assert_eq!(
+                candidates[0], expected_first,
+                "first candidate for '{}' should match retail .4ds naming",
+                challenge.prototype_model_id
+            );
+            assert!(
+                candidates.iter().any(|c| c == "models/fordt00.4ds"),
+                "candidates for '{}' must include models/fordt00.4ds fallback",
+                challenge.prototype_model_id
+            );
+            // Deduplicated case-insensitively.
+            let mut uniq = std::collections::HashSet::new();
+            for c in &candidates {
+                assert!(
+                    uniq.insert(c.to_ascii_lowercase()),
+                    "duplicate candidate '{c}' for '{}'",
+                    challenge.prototype_model_id
+                );
+            }
+        }
+
+        // Standard garage car IDs & aliases.
+        let fordhot = spawn_model_candidates_for_garage_id("fordhot");
+        assert_eq!(
+            fordhot,
+            vec![
+                "models/fordhot00.4ds",
+                "models/fordhot.4ds",
+                "models/fordt00.4ds",
+            ]
+        );
+
+        let flamer = spawn_model_candidates_for_garage_id("flamer00");
+        assert_eq!(flamer, vec!["models/flamer00.4ds", "models/fordt00.4ds"]);
+
+        let bolt_ace = spawn_model_candidates_for_garage_id("bolt_ace");
+        assert!(bolt_ace.contains(&"models/bolt_ace00.4ds".to_string()));
+        assert!(bolt_ace.contains(&"models/fordt00.4ds".to_string()));
+
+        // Already-prefixed / mixed-case input normalizes cleanly.
+        let prefixed = spawn_model_candidates_for_garage_id("  MODELS\\MantaProt.4DS ");
+        assert_eq!(
+            prefixed,
+            vec![
+                "models/mantaprot00.4ds",
+                "models/mantaprot.4ds",
+                "models/fordt00.4ds",
+            ]
+        );
+
+        // Blank input still provides guaranteed retail fallback.
+        assert_eq!(
+            spawn_model_candidates_for_garage_id("   "),
+            vec!["models/fordt00.4ds"]
+        );
     }
 }

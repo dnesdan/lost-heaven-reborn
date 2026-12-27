@@ -957,8 +957,16 @@ pub struct GameplaySessionState {
     pub city_service_prompt: Option<String>,
     /// Salieri's Garage persistent vehicle roster & modal UI state.
     pub salieri_garage: crate::city_services::SalieriGarageState,
+    /// Currently spawned 3D vehicle model from Salieri's Garage (`F6`), released with zero leaks.
+    pub garage_spawned_car: Option<ModelKey>,
+    /// Display/model identifier of `garage_spawned_car`.
+    pub garage_spawned_car_name: Option<String>,
     /// Yellow Pete's Gunshop modal UI state.
     pub yellow_pete_gunshop: crate::city_services::YellowPeteGunshopState,
+    /// Transient per-tick flag set when a weapon reload begins on this tick.
+    pub reload_started_this_tick: bool,
+    /// Transient per-tick car crash audio intensity (`0.0` = no crash, `0.2..=1.0` on crash).
+    pub crash_audio_intensity: f32,
     /// World-space position of the nearest living-city traffic vehicle (for 3D audio).
     pub nearest_traffic_pos: Option<[f32; 3]>,
     /// World-space position of the nearest active tram/wagon (for 3D audio).
@@ -1099,7 +1107,11 @@ impl PartialEq for GameplaySessionState {
             sniper_saved_fov,
             city_service_prompt,
             salieri_garage,
+            garage_spawned_car,
+            garage_spawned_car_name,
             yellow_pete_gunshop,
+            reload_started_this_tick,
+            crash_audio_intensity,
             nearest_traffic_pos,
             nearest_tram_pos,
             pursuer_pos,
@@ -1209,7 +1221,11 @@ impl PartialEq for GameplaySessionState {
             && *sniper_saved_fov == other.sniper_saved_fov
             && *city_service_prompt == other.city_service_prompt
             && *salieri_garage == other.salieri_garage
+            && *garage_spawned_car == other.garage_spawned_car
+            && *garage_spawned_car_name == other.garage_spawned_car_name
             && *yellow_pete_gunshop == other.yellow_pete_gunshop
+            && *reload_started_this_tick == other.reload_started_this_tick
+            && *crash_audio_intensity == other.crash_audio_intensity
             && *nearest_traffic_pos == other.nearest_traffic_pos
             && *nearest_tram_pos == other.nearest_tram_pos
             && *pursuer_pos == other.pursuer_pos
@@ -1323,7 +1339,11 @@ impl Default for GameplaySessionState {
             sniper_saved_fov: None,
             city_service_prompt: None,
             salieri_garage: crate::city_services::SalieriGarageState::default(),
+            garage_spawned_car: None,
+            garage_spawned_car_name: None,
             yellow_pete_gunshop: crate::city_services::YellowPeteGunshopState::default(),
+            reload_started_this_tick: false,
+            crash_audio_intensity: 0.0,
             nearest_traffic_pos: None,
             nearest_tram_pos: None,
             pursuer_pos: None,
@@ -3005,6 +3025,13 @@ impl MissionLoadSession {
                 garage_cars: gt.salieri_garage.stored_cars.clone(),
                 unlocked_weapons_mask: gt.weapons.unlocked_weapons_mask,
                 slot_weapon_ids: gt.weapons.slot_item_ids,
+                item_ammo: gt.weapons.item_ammo,
+                medkit_used: gt.campaign_chapter.medkit_used,
+                parnik_phase: if gt.mise14_parnik.active {
+                    gt.mise14_parnik.phase as u8
+                } else {
+                    0
+                },
             },
             player,
             car,
@@ -3195,6 +3222,7 @@ impl MissionLoadSession {
         }
 
         // 2. Tear down transient & M42 visual state cleanly before overwriting actor/hostile tables.
+        self.release_garage_spawned_car();
         self.release_police_roadblocks();
         self.release_hostile_visuals();
         self.release_dropped_weapons();
@@ -3288,6 +3316,9 @@ impl MissionLoadSession {
                 dst.is_throwable = def.is_throwable;
                 dst.mag_size = def.mag_size;
             }
+        }
+        if snapshot.extensions.item_ammo.iter().any(Option::is_some) {
+            self.gameplay_tick.weapons.item_ammo = snapshot.extensions.item_ammo;
         }
         for idx in 0..self.gameplay_tick.weapons.slots.len() {
             let item_id = self.gameplay_tick.weapons.slot_item_ids[idx];
@@ -3498,6 +3529,16 @@ impl MissionLoadSession {
             }
         }
 
+        self.gameplay_tick.campaign_chapter.medkit_used = snapshot.extensions.medkit_used;
+        if self.gameplay_tick.mise14_parnik.active {
+            self.gameplay_tick.mise14_parnik.phase = match snapshot.extensions.parnik_phase {
+                1 => crate::campaign_missions::ParnikPhase::EliminateCouncilman,
+                2 => crate::campaign_missions::ParnikPhase::EscapeToBoat,
+                3 => crate::campaign_missions::ParnikPhase::MissionComplete,
+                _ => crate::campaign_missions::ParnikPhase::FindCouncilman,
+            };
+        }
+
         // Re-register living campaign chapter enemies into `hostile_ai`.
         let ground_y = finite_or_zero(snapshot.player.pos[1]);
         if self.gameplay_tick.campaign_chapter.active {
@@ -3673,6 +3714,127 @@ impl MissionLoadSession {
                 crate::combat_gameplay::HostileCombatant::new(officer_id, [ox, oy, oz], 85),
             );
         }
+    }
+
+    /// Cleanly unlink, close, and release any 3D vehicle spawned from Salieri's
+    /// Garage (`F6`) with zero leaks (never added to scene frame list).
+    pub fn release_garage_spawned_car(&mut self) {
+        let Some(model) = self.gameplay_tick.garage_spawned_car.take() else {
+            self.gameplay_tick.garage_spawned_car_name = None;
+            return;
+        };
+        self.gameplay_tick.garage_spawned_car_name = None;
+        let root = model.root();
+        let primary_sector = self
+            .scene()
+            .ok()
+            .flatten()
+            .and_then(|s| self.arena.scene_primary_sector(s).ok())
+            .map(|sector| sector.frame());
+        let player_actor = self.resolve_gameplay_player_actor();
+        if let Some(pframe) = self.resolve_gameplay_player_frame(player_actor) {
+            let parent_is_garage_car = self
+                .arena
+                .graph
+                .frame_parent_key(pframe)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| parent == root);
+            if parent_is_garage_car {
+                let restore_parent = self
+                    .gameplay_tick
+                    .player_pre_car_parent
+                    .take()
+                    .filter(|&p| self.arena.frame(p).is_ok())
+                    .or(primary_sector);
+                let _ = self.arena.link_frame(pframe, restore_parent, 0);
+                let _ = self.arena.set_frame_on(pframe, 1);
+                let _ = self.arena.update_frame(pframe);
+            }
+        }
+        if self.arena.frame(root).is_ok() {
+            let _ = self.arena.link_frame(root, None, 0);
+            if self
+                .arena
+                .state(root)
+                .is_ok_and(|st| st.kind == FrameKind::Model)
+            {
+                let _ = self.arena.close(model);
+            }
+            let _ = self.arena.release(root);
+        }
+    }
+
+    /// Spawn a real 3D vehicle from Salieri's Garage (`F6`) `4.5 m` in front of
+    /// Tommy, snapped to the ground and oriented along `player_yaw`, with zero leaks.
+    ///
+    /// Returns `Ok(true)` if a `.4ds` candidate opened and was placed, or `Ok(false)`
+    /// cleanly with zero leaks if no candidate model exists in the active installation.
+    pub fn spawn_garage_vehicle(&mut self, model_id: &str) -> Result<bool, String> {
+        self.release_garage_spawned_car();
+        let candidates = crate::city_services::spawn_model_candidates_for_garage_id(model_id);
+        let primary_sector = self
+            .scene()
+            .ok()
+            .flatten()
+            .and_then(|s| self.arena.scene_primary_sector(s).ok())
+            .map(|sector| sector.frame());
+        let player_actor = self.resolve_gameplay_player_actor();
+        let player_frame = self.resolve_gameplay_player_frame(player_actor);
+        let player_pos = player_frame
+            .and_then(|f| self.frame_world_or_local_pos(f))
+            .filter(|p| p.iter().all(|v| v.is_finite()))
+            .unwrap_or_else(|| flush_vec3(self.game_inline.player_pos()));
+        let player_yaw = wrap_angle(finite_or_zero(self.gameplay_tick.player_yaw));
+        let (sin_y, cos_y) = player_yaw.sin_cos();
+        let cx = flush_pc24(player_pos[0] + sin_y * 4.5);
+        let cz = flush_pc24(player_pos[2] + cos_y * 4.5);
+        let cy = self.query_ground_height([cx, player_pos[1], cz]);
+        let car_pos = [cx, cy, cz];
+        let car_dir = direction_from_yaw(player_yaw);
+
+        for cand in candidates {
+            if self
+                .installation
+                .read_optional(&cand)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                continue;
+            }
+            let model = self
+                .arena
+                .create_model()
+                .map_err(|err| format!("failed to allocate garage vehicle model: {err:?}"))?;
+            let input_name = weapon_open_input_name(&cand);
+            match self
+                .arena
+                .open_original_static_model(model, &self.installation, &input_name)
+            {
+                Ok(_content) => {
+                    let root = model.root();
+                    // CRITICAL ZERO-LEAK RULE: NEVER call `scene_add_frame`;
+                    // linking under `primary_sector` keeps frame refcount = 1.
+                    let _ = self.arena.link_frame(root, primary_sector, 0);
+                    let _ = self.arena.set_frame_position(root, car_pos);
+                    let _ = self.arena.set_frame_direction(root, car_dir, 0.0);
+                    let _ = self.arena.set_frame_on(root, 1);
+                    let _ = self.arena.update_frame(root);
+                    self.gameplay_tick.garage_spawned_car = Some(model);
+                    self.gameplay_tick.garage_spawned_car_name = Some(model_id.to_string());
+                    return Ok(true);
+                }
+                Err(mut failure) => {
+                    let _ = self
+                        .arena
+                        .transfer_shared_model_content(&mut failure.partial);
+                    let _ = self.arena.close(model);
+                    let _ = self.arena.release(model.root());
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Cleanly unlink, close, and release every host-spawned 3D police roadblock
@@ -4203,6 +4365,8 @@ impl MissionLoadSession {
         input: &GameplayInputState,
     ) -> Result<GameTickReport, String> {
         self.begin_mission_tick()?;
+        self.gameplay_tick.reload_started_this_tick = false;
+        self.gameplay_tick.crash_audio_intensity = 0.0;
         let clamped_ms = dt_ms.clamp(GAME_TICK_MIN_MS, GAME_TICK_MAX_MS);
         let dt_sec = clamped_ms as f32 * 0.001_f32;
 
@@ -4220,6 +4384,7 @@ impl MissionLoadSession {
         }
         if self.gameplay_tick.combat.game_over {
             if input.retry_game_over {
+                self.release_garage_spawned_car();
                 self.release_police_roadblocks();
                 self.release_hostile_visuals();
                 self.release_dropped_weapons();
@@ -4967,6 +5132,10 @@ impl MissionLoadSession {
                     .apply_car_damage(damage, crate::combat_gameplay::CombatVehicle::Live);
                 self.gameplay_tick.crash_shake_ms = 280;
                 self.gameplay_tick.crash_shake_intensity = (speed_drop / 12.0).clamp(0.15, 1.0);
+                self.gameplay_tick.crash_audio_intensity = self
+                    .gameplay_tick
+                    .crash_audio_intensity
+                    .max((speed_drop / 12.0).clamp(0.2, 1.0));
                 if damage >= 10.0 {
                     self.gameplay_tick.combat.set_toast("NÁRAZ!", 1200);
                 }
@@ -5209,6 +5378,9 @@ impl MissionLoadSession {
             // Live shooters resolve aim, cover, ammunition and damage in their own actions.
             None,
         );
+        if combat_out.reload_started {
+            self.gameplay_tick.reload_started_this_tick = true;
+        }
         self.apply_player_reload(&combat_out, input.fire_weapon)?;
 
         if combat_out.melee_swung && strike.is_none() {
@@ -10416,6 +10588,10 @@ impl MissionLoadSession {
         coll_res: Option<super::VehicleCollisionResolution>,
     ) {
         let intensity = (speed_drop / 12.0).clamp(0.15, 1.0);
+        self.gameplay_tick.crash_audio_intensity = self
+            .gameplay_tick
+            .crash_audio_intensity
+            .max((speed_drop / 12.0).clamp(0.2, 1.0));
         let yaw = self.gameplay_tick.player_yaw;
         let (sin_y, cos_y) = yaw.sin_cos();
         let fwd_xz = [sin_y, cos_y];
@@ -11475,6 +11651,7 @@ impl MissionLoadSession {
         crate::session_cutscene_host::release_session_cutscene_host(self);
 
         self.detach_carcyclopedia_car_model();
+        self.release_garage_spawned_car();
         self.detach_equipped_weapon_mesh()?;
         self.release_police_roadblocks();
         self.gameplay_tick.police.reset();
@@ -18791,6 +18968,73 @@ pub(super) mod tests {
 
         session.release_gameplay_tick_host().unwrap();
         assert!((session.arena.camera_fov(cam).unwrap().unwrap() - initial_fov).abs() < 1e-5);
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m47_m48_m49_amo1_save_roundtrip_and_garage_vehicle_spawn_zero_leaks() {
+        let fixture = TestFixture::new("m51d_amo1_garage");
+        let (mut session, scene, _cam) = open_gameplay_test_session(&fixture);
+        let (player, _) =
+            spawn_dummy_actor(&mut session, scene, 2, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        session.game_inline.set_player(Some(player));
+        session
+            .tick_gameplay(16, &GameplayInputState::default())
+            .unwrap();
+
+        // 1. Verify AMO1 (off-slot item_ammo + medkit_used + parnik_phase) round-trips
+        //    through capture_binary_save_snapshot -> save/load -> apply_binary_save_snapshot.
+        let off_slot_idx = crate::combat_gameplay::mafia_weapon_spec_index(
+            crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT,
+        )
+        .expect("Mosin-Nagant must have a valid weapon spec index");
+        session.gameplay_tick.weapons.item_ammo[off_slot_idx] = Some((4, 19));
+        session.gameplay_tick.campaign_chapter.medkit_used = true;
+        session.gameplay_tick.mise14_parnik.active = true;
+        session.gameplay_tick.mise14_parnik.phase =
+            crate::campaign_missions::ParnikPhase::EscapeToBoat;
+
+        let snap = session.capture_binary_save_snapshot("freeride", &[]);
+        assert_eq!(snap.extensions.item_ammo[off_slot_idx], Some((4, 19)));
+        assert!(snap.extensions.medkit_used);
+        assert_eq!(
+            snap.extensions.parnik_phase,
+            crate::campaign_missions::ParnikPhase::EscapeToBoat as u8
+        );
+
+        crate::binary_savegame::save_binary_slot(&fixture.0, 0, "Tommy", 2, &snap).unwrap();
+        let decoded = crate::binary_savegame::load_binary_slot(&fixture.0, 0, 2).unwrap();
+
+        // Reset in-memory state before applying decoded snapshot.
+        session.gameplay_tick.weapons.item_ammo = [None; 15];
+        session.gameplay_tick.campaign_chapter.medkit_used = false;
+        session.gameplay_tick.mise14_parnik.phase =
+            crate::campaign_missions::ParnikPhase::FindCouncilman;
+
+        session.apply_binary_save_snapshot(&decoded).unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().weapons.item_ammo[off_slot_idx],
+            Some((4, 19))
+        );
+        assert!(session.gameplay_tick_state().campaign_chapter.medkit_used);
+        assert_eq!(
+            session.gameplay_tick_state().mise14_parnik.phase,
+            crate::campaign_missions::ParnikPhase::EscapeToBoat
+        );
+
+        // 2. Verify spawn_garage_vehicle returns Ok(false) cleanly with zero leaks when models are absent.
+        assert!(!session.spawn_garage_vehicle("bolt_v8").unwrap());
+        assert!(session.gameplay_tick_state().garage_spawned_car.is_none());
+        assert!(session
+            .gameplay_tick_state()
+            .garage_spawned_car_name
+            .is_none());
+
+        session.release_gameplay_tick_host().unwrap();
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

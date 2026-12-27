@@ -2508,6 +2508,19 @@ struct SceneGpuSync {
     has_lighting: Vec<bool>,
     reflections: Vec<(f32, [f32; 3])>,
     hud_overlay_viewport: Option<[u32; 2]>,
+    hud_overlay_empty: bool,
+}
+
+fn hud_raster_viewport(viewport: [u32; 2]) -> [u32; 2] {
+    let w = viewport[0].max(1);
+    let h = viewport[1].max(1);
+    if h > 1080 {
+        let hud_h = 1080u32;
+        let hud_w = ((u64::from(w) * 1080) / u64::from(h)).max(1) as u32;
+        [hud_w, hud_h]
+    } else {
+        [w, h]
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2627,6 +2640,11 @@ impl SceneGpuSync {
         Ok(())
     }
 
+    fn hud_design(&self, fallback_viewport: [u32; 2]) -> [f32; 2] {
+        let vp = self.hud_overlay_viewport.unwrap_or(fallback_viewport);
+        [vp[0].max(1) as f32, vp[1].max(1) as f32]
+    }
+
     fn sync_hud_overlay_texture(
         &mut self,
         renderer: &mut Renderer,
@@ -2649,12 +2667,16 @@ impl SceneGpuSync {
                 self.hud_overlay_viewport = Some(viewport);
             }
         }
+        self.hud_overlay_empty = false;
         Ok(())
     }
 
     /// Synchronize the live fullscreen 1930s Mafia HUD overlay at the trailing
     /// draw slot (`self.meshes.len()`), updating its GPU texture in-place at
     /// steady viewport size and cleanly replacing it on window resize.
+    ///
+    /// Above 1080p, rasterizes at an aspect-preserving `hud_w × 1080` canvas
+    /// so GPU bilinear scaling keeps 4K crisp at 4× lower CPU & PCIe cost.
     fn sync_hud_overlay(
         &mut self,
         renderer: &mut Renderer,
@@ -2662,28 +2684,33 @@ impl SceneGpuSync {
         telemetry: &LiveHudTelemetry,
         hud_assets: Option<&MafiaHudAssets>,
     ) -> Result<(), String> {
+        let hud_vp = hud_raster_viewport(viewport);
         let texture =
-            build_hud_overlay_texture_with_assets(viewport[0], viewport[1], telemetry, hud_assets);
-        self.sync_hud_overlay_texture(renderer, viewport, texture)
+            build_hud_overlay_texture_with_assets(hud_vp[0], hud_vp[1], telemetry, hud_assets);
+        self.sync_hud_overlay_texture(renderer, hud_vp, texture)
     }
 
-    /// Synchronize a fully transparent HUD overlay (suppressing the in-game
+    /// Synchronize a fully transparent 1×1 HUD overlay (suppressing the in-game
     /// combat HUD on menu and cutscene scenes while preserving the trailing
     /// overlay draw slot so opening the `Esc` pause menu remains seamless).
+    /// Skips re-uploading on subsequent frames while already empty.
     fn sync_empty_hud_overlay(
         &mut self,
         renderer: &mut Renderer,
-        viewport: [u32; 2],
+        _viewport: [u32; 2],
     ) -> Result<(), String> {
-        let w = viewport[0].max(1);
-        let h = viewport[1].max(1);
+        if self.hud_overlay_empty && self.hud_overlay_viewport == Some([1, 1]) {
+            return Ok(());
+        }
         let texture = lhr_render::Texture {
-            width: w,
-            height: h,
-            rgba: vec![0u8; (w as usize).saturating_mul(h as usize).saturating_mul(4)],
+            width: 1,
+            height: 1,
+            rgba: vec![0u8, 0, 0, 0],
             repeat: [false, false],
         };
-        self.sync_hud_overlay_texture(renderer, viewport, texture)
+        self.sync_hud_overlay_texture(renderer, [1, 1], texture)?;
+        self.hud_overlay_empty = true;
+        Ok(())
     }
 }
 
@@ -3556,7 +3583,21 @@ fn handle_next_chapter_enter_key(
     true
 }
 
-const PAUSE_MENU_ITEM_COUNT: usize = 5;
+const PAUSE_MENU_ITEM_COUNT: usize = 7;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PauseMenuCommand {
+    None,
+    OpenSavePicker,
+    OpenLoadPicker,
+    OpenOptions,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveSlotPickerMode {
+    Save,
+    Load,
+}
 
 fn is_planar_reflection_mission(mission: &str) -> bool {
     let lower = mission.trim().to_ascii_lowercase();
@@ -3721,7 +3762,7 @@ fn handle_pause_menu_key(
     pause_menu_open: &mut bool,
     pause_selected: &mut usize,
     pending_pause_action: &mut Option<PauseMenuAction>,
-    save_requested: &mut bool,
+    pause_command: &mut PauseMenuCommand,
     input: &mut InteractiveInputTracker,
     code: KeyCode,
     state: ElementState,
@@ -3760,21 +3801,31 @@ fn handle_pause_menu_key(
             *pause_selected = (*pause_selected + 1) % PAUSE_MENU_ITEM_COUNT;
         }
         KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => {
-            let action = match *pause_selected {
+            match *pause_selected {
                 0 => {
                     *pause_menu_open = false;
-                    PauseMenuAction::Resume
+                    *pending_pause_action = Some(PauseMenuAction::Resume);
                 }
                 1 => {
-                    *pause_menu_open = false;
-                    *save_requested = true;
-                    PauseMenuAction::Resume
+                    *pause_command = PauseMenuCommand::OpenSavePicker;
                 }
-                2 => PauseMenuAction::RestartMission,
-                3 => PauseMenuAction::ReturnToMainMenu,
-                _ => PauseMenuAction::QuitApp,
-            };
-            *pending_pause_action = Some(action);
+                2 => {
+                    *pause_command = PauseMenuCommand::OpenLoadPicker;
+                }
+                3 => {
+                    *pause_menu_open = false;
+                    *pause_command = PauseMenuCommand::OpenOptions;
+                }
+                4 => {
+                    *pending_pause_action = Some(PauseMenuAction::RestartMission);
+                }
+                5 => {
+                    *pending_pause_action = Some(PauseMenuAction::ReturnToMainMenu);
+                }
+                _ => {
+                    *pending_pause_action = Some(PauseMenuAction::QuitApp);
+                }
+            }
         }
         _ => {}
     }
@@ -3886,6 +3937,8 @@ pub struct LiveGameplaySessionController {
     script_menu_error: Option<String>,
     failure_input_cleared: bool,
     pause_selected: usize,
+    save_slot_picker: Option<SaveSlotPickerMode>,
+    save_slot_picker_selected: usize,
     pending_pause_action: Option<PauseMenuAction>,
     options: GameOptions,
     options_menu_open: bool,
@@ -4147,6 +4200,8 @@ impl LiveGameplaySessionController {
             script_menu_error: None,
             failure_input_cleared: false,
             pause_selected: 0,
+            save_slot_picker: None,
+            save_slot_picker_selected: 0,
             pending_pause_action: None,
             options,
             options_menu_open: false,
@@ -4325,7 +4380,7 @@ impl LiveGameplaySessionController {
         })
     }
 
-    fn save_active_session_to_slot_1(&mut self) {
+    fn save_active_session_to_slot(&mut self, slot_one_based: u8) {
         if !can_save_session(&self.session) {
             self.session
                 .gameplay_tick_state_mut()
@@ -4333,30 +4388,138 @@ impl LiveGameplaySessionController {
                 .set_toast("V tuto chvíli nelze hru uložit", 2500);
             return;
         }
-        let profile =
-            build_save_profile_from_session(&self.config.mission, &self.summary, &self.session, 1);
+        let slot_one_based = slot_one_based.clamp(1, 3);
+        let profile = build_save_profile_from_session(
+            &self.config.mission,
+            &self.summary,
+            &self.session,
+            slot_one_based,
+        );
         let save_dir = save_profile::default_save_dir();
         let snapshot = self
             .session
             .capture_binary_save_snapshot(&self.config.mission, &profile.completed_missions);
-        let saved = lhr_engine::binary_savegame::gameplay::save_slot_one(
-            &save_dir,
-            self.config.active_profile_number,
-            &self.config.active_profile_name,
-            &snapshot,
-            &profile,
-        );
+        let saved = if slot_one_based == 1 {
+            lhr_engine::binary_savegame::gameplay::save_slot_one(
+                &save_dir,
+                self.config.active_profile_number,
+                &self.config.active_profile_name,
+                &snapshot,
+                &profile,
+            )
+        } else {
+            snapshot.validate_gameplay_restore().and_then(|()| {
+                lhr_engine::binary_savegame::save_binary_slot(
+                    &save_dir,
+                    self.config.active_profile_number,
+                    &self.config.active_profile_name,
+                    u32::from(slot_one_based - 1),
+                    &snapshot,
+                )
+                .map(|_| ())
+            })
+        };
         let toast = match saved {
-            Ok(()) => "Hra uložena (Slot 1)",
+            Ok(()) => format!("Hra uložena (Slot {slot_one_based})"),
             Err(error) => {
-                eprintln!("Failed to save game to Slot 1: {error}");
-                "Chyba uložení"
+                eprintln!("Failed to save game to Slot {slot_one_based}: {error}");
+                "Chyba uložení".to_string()
             }
         };
         self.session
             .gameplay_tick_state_mut()
             .combat
             .set_toast(toast, 2500);
+    }
+
+    fn load_active_session_from_slot(&mut self, slot_one_based: u8) {
+        let slot_one_based = slot_one_based.clamp(1, 3);
+        let save_dir = save_profile::default_save_dir();
+        let toast = if slot_one_based == 1 {
+            match lhr_engine::binary_savegame::gameplay::load_slot_one(
+                &save_dir,
+                self.config.active_profile_number,
+                &self.config.active_profile_name,
+            ) {
+                Ok(Some(lhr_engine::binary_savegame::gameplay::GameplaySave::Binary(snapshot))) => {
+                    match self.session.apply_binary_save_snapshot(&snapshot) {
+                        Ok(()) => "Hra načtena (Slot 1)".to_string(),
+                        Err(error) => {
+                            eprintln!("Failed to apply Slot 1 save: {error}");
+                            "Chyba načtení (Slot 1)".to_string()
+                        }
+                    }
+                }
+                Ok(Some(lhr_engine::binary_savegame::gameplay::GameplaySave::Text(profile))) => {
+                    match self.apply_saved_profile(&profile) {
+                        Ok(()) => "Hra načtena (Slot 1)".to_string(),
+                        Err(error) => {
+                            eprintln!("Failed to apply Slot 1 text save: {error}");
+                            "Chyba načtení (Slot 1)".to_string()
+                        }
+                    }
+                }
+                Ok(None) => "Slot 1 je prázdný".to_string(),
+                Err(error) => {
+                    eprintln!("Failed to load Slot 1: {error}");
+                    "Chyba načtení (Slot 1)".to_string()
+                }
+            }
+        } else {
+            let slot_idx = u32::from(slot_one_based - 1);
+            match lhr_engine::binary_savegame::binary_slot_path(
+                &save_dir,
+                self.config.active_profile_number,
+                slot_idx,
+            ) {
+                Ok(path) if !path.is_file() => format!("Slot {slot_one_based} je prázdný"),
+                Ok(_) => match lhr_engine::binary_savegame::load_binary_slot(
+                    &save_dir,
+                    self.config.active_profile_number,
+                    slot_idx,
+                )
+                .and_then(|snapshot| {
+                    snapshot.validate_gameplay_restore()?;
+                    self.session.apply_binary_save_snapshot(&snapshot)
+                }) {
+                    Ok(()) => format!("Hra načtena (Slot {slot_one_based})"),
+                    Err(error) => {
+                        eprintln!("Failed to load Slot {slot_one_based}: {error}");
+                        format!("Chyba načtení (Slot {slot_one_based})")
+                    }
+                },
+                Err(error) => {
+                    eprintln!("Failed to resolve Slot {slot_one_based} path: {error}");
+                    format!("Chyba načtení (Slot {slot_one_based})")
+                }
+            }
+        };
+        self.session
+            .gameplay_tick_state_mut()
+            .combat
+            .set_toast(toast, 2500);
+    }
+
+    fn build_pause_or_slot_picker_overlay(&self) -> PauseMenuOverlay {
+        if let Some(mode) = self.save_slot_picker {
+            let title = match mode {
+                SaveSlotPickerMode::Save => "ULOŽIT HRU",
+                SaveSlotPickerMode::Load => "NAČÍST HRU",
+            };
+            PauseMenuOverlay {
+                title: title.to_string(),
+                items: vec![
+                    "Slot 1".to_string(),
+                    "Slot 2".to_string(),
+                    "Slot 3".to_string(),
+                    "Zpět".to_string(),
+                ],
+                selected_index: self.save_slot_picker_selected.min(3),
+                footer_hint: "SIPKY: VYBER  |  ENTER: POTVRDIT  |  ESC: ZPET".to_string(),
+            }
+        } else {
+            PauseMenuOverlay::czech_default(self.pause_selected)
+        }
     }
 
     fn apply_and_save_options(&mut self) {
@@ -4647,11 +4810,26 @@ impl LiveGameplaySessionController {
                                                 );
                                         }
                                     }
-                                    SalieriGarageEntryKind::SpawnCar { display_name, .. } => {
-                                        tick_state.combat.set_toast(
-                                            format!("Vybrán vůz z garáže: {display_name}"),
-                                            2600,
-                                        );
+                                    SalieriGarageEntryKind::SpawnCar {
+                                        model_id,
+                                        display_name,
+                                        ..
+                                    } => {
+                                        let model_id = model_id.clone();
+                                        let display_name = display_name.clone();
+                                        let spawned = self
+                                            .session
+                                            .spawn_garage_vehicle(&model_id)
+                                            .unwrap_or(false);
+                                        let toast = if spawned {
+                                            format!("Přistaven vůz z garáže: {display_name}")
+                                        } else {
+                                            format!(
+                                                "Vůz {display_name} vybrán (model není v datech)"
+                                            )
+                                        };
+                                        let tick_state = self.session.gameplay_tick_state_mut();
+                                        tick_state.combat.set_toast(toast, 2600);
                                         tick_state.salieri_garage.close();
                                         self.last_redraw = Some(Instant::now());
                                         self.accumulated_ms = 0;
@@ -4751,23 +4929,75 @@ impl LiveGameplaySessionController {
             self.audio.bridge.discard_stopped_speech();
             return GameplayKeyOutcome::Continue;
         }
+        if let Some(mode) = self.save_slot_picker {
+            if state == ElementState::Released {
+                let _ = self.input.on_key(code, state, repeat, is_synthetic);
+                return GameplayKeyOutcome::Continue;
+            }
+            if is_synthetic {
+                return GameplayKeyOutcome::Continue;
+            }
+            match code {
+                KeyCode::Escape if !repeat => {
+                    self.save_slot_picker = None;
+                }
+                KeyCode::ArrowUp | KeyCode::KeyW => {
+                    self.save_slot_picker_selected = (self.save_slot_picker_selected + 3) % 4;
+                }
+                KeyCode::ArrowDown | KeyCode::KeyS => {
+                    self.save_slot_picker_selected = (self.save_slot_picker_selected + 1) % 4;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space if !repeat => {
+                    if self.save_slot_picker_selected < 3 {
+                        let slot = (self.save_slot_picker_selected + 1) as u8;
+                        match mode {
+                            SaveSlotPickerMode::Save => self.save_active_session_to_slot(slot),
+                            SaveSlotPickerMode::Load => self.load_active_session_from_slot(slot),
+                        }
+                        self.save_slot_picker = None;
+                        self.pause_menu_open = false;
+                        self.last_redraw = Some(Instant::now());
+                        self.accumulated_ms = 0;
+                    } else {
+                        self.save_slot_picker = None;
+                    }
+                }
+                _ => {}
+            }
+            return GameplayKeyOutcome::Continue;
+        }
         let was_paused = self.pause_menu_open;
-        let mut save_requested = false;
+        let mut pause_command = PauseMenuCommand::None;
         if handle_pause_menu_key(
             &mut self.pause_menu_open,
             &mut self.pause_selected,
             &mut self.pending_pause_action,
-            &mut save_requested,
+            &mut pause_command,
             &mut self.input,
             code,
             state,
             repeat,
             is_synthetic,
         ) {
-            if save_requested {
-                self.save_active_session_to_slot_1();
+            match pause_command {
+                PauseMenuCommand::None => {}
+                PauseMenuCommand::OpenSavePicker => {
+                    self.save_slot_picker = Some(SaveSlotPickerMode::Save);
+                    self.save_slot_picker_selected = 0;
+                }
+                PauseMenuCommand::OpenLoadPicker => {
+                    self.save_slot_picker = Some(SaveSlotPickerMode::Load);
+                    self.save_slot_picker_selected = 0;
+                }
+                PauseMenuCommand::OpenOptions => {
+                    self.save_slot_picker = None;
+                    self.options_menu_open = true;
+                    self.options_selected_index = 0;
+                    self.input.on_focus_lost();
+                }
             }
-            if was_paused && !self.pause_menu_open {
+            if was_paused && !self.pause_menu_open && !self.options_menu_open {
+                self.save_slot_picker = None;
                 self.last_redraw = Some(Instant::now());
                 self.accumulated_ms = 0;
             }
@@ -5157,7 +5387,7 @@ impl LiveGameplaySessionController {
         } else if self.cutscene.active {
             let pause_menu = self
                 .pause_menu_open
-                .then(|| PauseMenuOverlay::czech_default(self.pause_selected));
+                .then(|| self.build_pause_or_slot_picker_overlay());
             let mut telemetry = build_cutscene_hud_telemetry_with_host(
                 &self.session,
                 self.text_db.as_ref(),
@@ -5194,7 +5424,7 @@ impl LiveGameplaySessionController {
                 && !self.options_menu_open
                 && !city_service_modal_open;
             if self.pause_menu_open {
-                telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+                telemetry.pause_menu = Some(self.build_pause_or_slot_picker_overlay());
             } else {
                 let tick_state = self.session.gameplay_tick_state();
                 if tick_state.salieri_garage.modal_open {
@@ -5229,7 +5459,7 @@ impl LiveGameplaySessionController {
                 self.hud_assets.as_ref(),
             )?;
         }
-        let hud_design = [viewport[0] as f32, viewport[1] as f32];
+        let hud_design = self.gpu_sync.hud_design(viewport);
 
         // One rendered frame, even when it needed several fixed updates.
         // Never hide a blocking menu, or consume mission frames while paused.
@@ -6045,17 +6275,19 @@ mod tests {
         let mut open = false;
         let mut selected = 2usize;
         let mut pending: Option<PauseMenuAction> = None;
-        let mut save_requested = false;
+        let mut pause_command = PauseMenuCommand::None;
         let mut input = InteractiveInputTracker::default();
 
-        // Confirm PauseMenuOverlay::czech_default matches the 5-item layout.
+        // Confirm PauseMenuOverlay::czech_default matches the 7-item layout.
         let overlay = PauseMenuOverlay::czech_default(1);
         assert_eq!(overlay.items.len(), PAUSE_MENU_ITEM_COUNT);
         assert_eq!(overlay.items[0], "Pokračovat");
         assert_eq!(overlay.items[1], "Uložit hru");
-        assert_eq!(overlay.items[2], "Restartovat misi");
-        assert_eq!(overlay.items[3], "Hlavní menu");
-        assert_eq!(overlay.items[4], "Konec");
+        assert_eq!(overlay.items[2], "Načíst hru");
+        assert_eq!(overlay.items[3], "Nastavení");
+        assert_eq!(overlay.items[4], "Restartovat misi");
+        assert_eq!(overlay.items[5], "Hlavní menu");
+        assert_eq!(overlay.items[6], "Konec");
 
         // Hold W before pausing to verify pausing clears held movement inputs.
         assert!(!input.on_key(KeyCode::KeyW, ElementState::Pressed, false, false));
@@ -6066,7 +6298,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -6076,29 +6308,29 @@ mod tests {
         assert!(open);
         assert_eq!(selected, 0);
         assert_eq!(pending, None);
-        assert!(!save_requested);
+        assert_eq!(pause_command, PauseMenuCommand::None);
         assert_eq!(input.take_tick_input().forward, 0.0);
 
-        // ArrowUp wraps 0 -> 4 (Konec / QuitApp).
+        // ArrowUp wraps 0 -> 6 (Konec / QuitApp).
         assert!(handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::ArrowUp,
             ElementState::Pressed,
             false,
             false,
         ));
-        assert_eq!(selected, 4);
+        assert_eq!(selected, 6);
 
-        // Enter on 4 selects QuitApp.
+        // Enter on 6 selects QuitApp.
         assert!(handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Enter,
             ElementState::Pressed,
@@ -6106,15 +6338,15 @@ mod tests {
             false,
         ));
         assert_eq!(pending.take(), Some(PauseMenuAction::QuitApp));
-        assert!(!save_requested);
+        assert_eq!(pause_command, PauseMenuCommand::None);
 
-        // ArrowDown wraps 4 -> 0, then 0 -> 1 (Uložit hru), 1 -> 2 (Restartovat misi), 2 -> 3 (Hlavní menu).
-        for expected in [0, 1, 2, 3] {
+        // ArrowDown wraps 6 -> 0..=5 (Hlavní menu).
+        for expected in [0, 1, 2, 3, 4, 5] {
             handle_pause_menu_key(
                 &mut open,
                 &mut selected,
                 &mut pending,
-                &mut save_requested,
+                &mut pause_command,
                 &mut input,
                 KeyCode::ArrowDown,
                 ElementState::Pressed,
@@ -6127,7 +6359,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Space,
             ElementState::Pressed,
@@ -6135,26 +6367,26 @@ mod tests {
             false,
         );
         assert_eq!(pending.take(), Some(PauseMenuAction::ReturnToMainMenu));
-        assert!(!save_requested);
+        assert_eq!(pause_command, PauseMenuCommand::None);
 
-        // KeyW decrements 3 -> 2 (Restartovat misi), Enter selects RestartMission.
+        // KeyW decrements 5 -> 4 (Restartovat misi), Enter selects RestartMission.
         handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::KeyW,
             ElementState::Pressed,
             false,
             false,
         );
-        assert_eq!(selected, 2);
+        assert_eq!(selected, 4);
         handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Enter,
             ElementState::Pressed,
@@ -6162,14 +6394,84 @@ mod tests {
             false,
         );
         assert_eq!(pending.take(), Some(PauseMenuAction::RestartMission));
-        assert!(!save_requested);
 
-        // KeyW decrements 2 -> 1 (Uložit hru), Enter closes menu, flags save_requested, and resumes.
+        // KeyW decrements 4 -> 3 (Nastavení), Enter closes pause menu & requests OpenOptions.
         handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert_eq!(selected, 3);
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut pause_command,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(!open);
+        assert_eq!(pause_command, PauseMenuCommand::OpenOptions);
+        pause_command = PauseMenuCommand::None;
+
+        // Re-open with Esc (resets to 0), navigate to 2 (Načíst hru), Enter requests OpenLoadPicker.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut pause_command,
+            &mut input,
+            KeyCode::Escape,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        assert_eq!(selected, 0);
+        for expected in [1, 2] {
+            handle_pause_menu_key(
+                &mut open,
+                &mut selected,
+                &mut pending,
+                &mut pause_command,
+                &mut input,
+                KeyCode::ArrowDown,
+                ElementState::Pressed,
+                false,
+                false,
+            );
+            assert_eq!(selected, expected);
+        }
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut pause_command,
+            &mut input,
+            KeyCode::Enter,
+            ElementState::Pressed,
+            false,
+            false,
+        );
+        assert!(open);
+        assert_eq!(pause_command, PauseMenuCommand::OpenLoadPicker);
+        pause_command = PauseMenuCommand::None;
+
+        // KeyW decrements 2 -> 1 (Uložit hru), Enter requests OpenSavePicker.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut pause_command,
             &mut input,
             KeyCode::KeyW,
             ElementState::Pressed,
@@ -6181,37 +6483,35 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Enter,
-            ElementState::Pressed,
-            false,
-            false,
-        );
-        assert!(!open);
-        assert!(save_requested);
-        assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
-        save_requested = false;
-
-        // Re-open with Esc (resets to index 0 = Pokračovat), Enter closes menu & emits Resume.
-        handle_pause_menu_key(
-            &mut open,
-            &mut selected,
-            &mut pending,
-            &mut save_requested,
-            &mut input,
-            KeyCode::Escape,
             ElementState::Pressed,
             false,
             false,
         );
         assert!(open);
+        assert_eq!(pause_command, PauseMenuCommand::OpenSavePicker);
+        pause_command = PauseMenuCommand::None;
+
+        // KeyW decrements 1 -> 0 (Pokračovat), Enter closes menu & emits Resume.
+        handle_pause_menu_key(
+            &mut open,
+            &mut selected,
+            &mut pending,
+            &mut pause_command,
+            &mut input,
+            KeyCode::KeyW,
+            ElementState::Pressed,
+            false,
+            false,
+        );
         assert_eq!(selected, 0);
         handle_pause_menu_key(
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Enter,
             ElementState::Pressed,
@@ -6219,7 +6519,7 @@ mod tests {
             false,
         );
         assert!(!open);
-        assert!(!save_requested);
+        assert_eq!(pause_command, PauseMenuCommand::None);
         assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
 
         // Esc opens then Esc again closes & resumes.
@@ -6227,7 +6527,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -6239,7 +6539,7 @@ mod tests {
             &mut open,
             &mut selected,
             &mut pending,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -6247,7 +6547,7 @@ mod tests {
             false,
         );
         assert!(!open);
-        assert!(!save_requested);
+        assert_eq!(pause_command, PauseMenuCommand::None);
         assert_eq!(pending.take(), Some(PauseMenuAction::Resume));
     }
 
@@ -7068,7 +7368,6 @@ mod tests {
         let mut pause_menu_open = false;
         let mut pause_selected = 0usize;
         let mut pending_pause_action: Option<PauseMenuAction> = None;
-        let mut save_requested = false;
         let mut input = InteractiveInputTracker::default();
 
         // Tab opens full-screen city map.
@@ -7151,11 +7450,12 @@ mod tests {
             false,
             false,
         ));
+        let mut pause_command = PauseMenuCommand::None;
         assert!(handle_pause_menu_key(
             &mut pause_menu_open,
             &mut pause_selected,
             &mut pending_pause_action,
-            &mut save_requested,
+            &mut pause_command,
             &mut input,
             KeyCode::Escape,
             ElementState::Pressed,
@@ -7217,7 +7517,7 @@ mod tests {
         let pause = paused_hud
             .pause_menu
             .expect("pause overlay should be preserved in cutscene telemetry");
-        assert_eq!(pause.items.len(), 5);
+        assert_eq!(pause.items.len(), PAUSE_MENU_ITEM_COUNT);
         assert_eq!(pause.items[1], "Uložit hru");
 
         // Verify apply_saved_profile_to_session restores combat + economy + Czech toast.

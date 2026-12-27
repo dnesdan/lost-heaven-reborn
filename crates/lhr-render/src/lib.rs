@@ -1,4 +1,5 @@
 //! Small indexed textured renderer. Source coordinate conversion belongs to asset intake.
+#![forbid(unsafe_code)]
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::{
