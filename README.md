@@ -15,17 +15,33 @@ previous scene.
 
 - **Story.** The original `scene2.bin` programs drive objectives, checkpoints,
   failure and scene changes in 17 scenes across chapters 1, 2, 3, 6, 8 and
-  20. The engine executes those instructions against the live player,
-  vehicles, characters, detectors, doors and inventory. Follow the objective
-  and use the world. Enter confirms menu choices. A change of scene
-  requires the mission to reach its own transition.
-- **City and races.** Traffic, pedestrians, police pursuits, car damage and
-  engine fires operate in the same gameplay session. In the story,
-  Fairplay starts a five-lap race with twelve opponents. A direct start
-  at `mise06-autodrom` and the separate championship use three opponents.
+  20, including native `CARLIGHT` (193–197), `EMITPARTICLE`/`STOPPARTICLE`,
+  synchronous `CAR_EXPLOSION` with occupant death, `VECT_SET`/`COLL_TESTLINE`,
+  traffic visibility, door/office waypoint pathing, garage and inventory
+  chapter transitions, and repeated-time 5DS sampling. The engine executes
+  those instructions against the live player, vehicles, characters, detectors,
+  doors and inventory. Follow the objective and use the world. Enter confirms
+  menu choices. A change of scene requires the mission to reach its own
+  transition.
+- **City and races.** Traffic, pedestrians, active 3D police vehicle pursuits,
+  vehicle damage and destruction (preserved across saves), and engine fires
+  operate in the same gameplay session. Freeride includes city services
+  (Gas Station refueling `[G]` for `$25`, Salieri's Garage `F6` holding up to
+  25 stored cars plus 19 Extreme prototypes, and Yellow Pete's Gunshop `F7`
+  with the Freeride cash economy), the full 15-weapon `predmety.def` arsenal
+  with rifle stance (`0x0800`) and Mosin-Nagant telescopic scope (`Z`), and
+  14-track city radio switching (`N`/`B`). In the story, Fairplay starts a
+  five-lap race on the installed Autodrom circuit with 3D rivals (twelve
+  opponents). A direct start at `mise06-autodrom` and the separate championship
+  use three opponents.
 - **Presentation.** The wgpu renderer draws the installation's scenes and
-  animated models. The host plays recorded sequences, speech and effects
-  from local data. Language and asset availability depend on the installation.
+  animated models, with opt-in half-res planar mirror/water reflections
+  (bit-identical when disabled), depth-biased ground-projected headlight cones,
+  scorch decals, lensflares, `I3DLIGHT_LAYEREDFOG` height fog, MSAA 4× /
+  anisotropic filtering (1×/4×/16×) / draw-distance options (`LHR_OPTIONS_V2`),
+  and responsive 1080p/1440p/4K/ultrawide HUD scaling. The host plays recorded
+  sequences, speech, effects, and constant-power 3D stereo-panned audio from
+  local data. Language and asset availability depend on the installation.
 
 ## How to read the evidence
 
@@ -111,19 +127,23 @@ on Linux, Metal on macOS, and Vulkan by default on Windows (set
 | Move or drive, sprint, crouch | WASD, Shift, Ctrl |
 | Jump or use the handbrake | Space |
 | Interact, enter or leave a car, search a body | E |
-| Select a weapon family, draw or holster | 1–6, Q |
-| Fire or strike, reload | Left mouse button or F, R |
+| Select a weapon family, cycle weapons, draw or holster | 1–6, `[` / `]` or mouse wheel, Q |
+| Fire or strike, reload, sniper scope (Mosin-Nagant) | Left mouse button or F, R, Z |
 | Look around, lock mouse look, cycle camera | Hold right mouse button, F4, C |
 | Map, headlights, horn, speed limiter | Tab or M, L, H, F5 |
+| Gas station refuel (`$25`), Salieri's Garage, Yellow Pete's Gunshop | G, F6, F7 |
+| City radio next / previous track (14 tracks) | N, B |
 | Skip a recording, close the map or pause | Esc |
 | Retry after failure, capture a screenshot | R, F12 |
 
 Weapon selection depends on what the character holds. A scripted medicine
 cabinet, a shop or a vehicle can require a particular objective or a key.
 The pause menu can restart the scene or save a game. Rust saves use the
-`savegame/mafiaNNN.NNN` naming convention. Keep separate backups of original
-profiles and saves. Arbitrary original mid-mission snapshots remain outside
-the supported restore path.
+`savegame/mafiaNNN.NNN` naming convention with backwards-compatible binary
+save v3 extensions (`GAR1`/`ARS1`) and `LHR_SAVE_V2` (preserving vehicle
+damage/destruction, garage storage and arsenal state). Keep separate backups
+of original profiles and saves. Arbitrary original mid-mission snapshots
+remain outside the supported restore path.
 
 [Full setup, probe, and run commands](docs/RUNNING.md).
 

@@ -121,7 +121,7 @@ pub(super) struct LabUniform {
     fog_color_start: [f32; 4],
     fog: [f32; 4],
     viewport_wind: [f32; 4],
-    planar_reflection: [f32; 4],
+    pub(super) planar_reflection: [f32; 4],
     layered_fog_color_density: [f32; 4],
     layered_fog_heights_enabled: [f32; 4],
 }

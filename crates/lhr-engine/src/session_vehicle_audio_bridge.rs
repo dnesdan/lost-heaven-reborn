@@ -2498,7 +2498,12 @@ impl GameplayAudioBridge {
         max_seconds: f32,
     ) -> Result<bool, String> {
         let normalized = track_path.replace('\\', "/");
-        if self.music_track.as_deref() == Some(normalized.as_str()) && self.music_pcm.len() >= 2 {
+        if self
+            .music_track
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(&normalized))
+            && self.music_pcm.len() >= 2
+        {
             self.music_gain = clamp01(gain);
             return Ok(true);
         }
@@ -2842,7 +2847,7 @@ impl GameplayAudioBridge {
         for frame in stereo_out.as_chunks_mut::<2>().0 {
             let mut mix_l = 0.0_f32;
             let mut mix_r = 0.0_f32;
-            let voiced = voice_active;
+            let voiced = voice_active && (voice_pan_l > 1e-4 || voice_pan_r > 1e-4);
             let duck = if voiced { VOICE_MUSIC_DUCK } else { 1.0 };
             let mut background = [0.0_f32; 2];
 

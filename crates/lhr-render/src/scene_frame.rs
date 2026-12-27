@@ -130,18 +130,16 @@ impl Renderer {
                         contents: bytemuck::cast_slice(&vp.to_cols_array()),
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
+                let mut refl_lab =
+                    self.lab_uniform(refl_w, refl_h, is_main, false, Some(refl_eye), false);
+                if is_main {
+                    refl_lab.planar_reflection[3] = 1.0;
+                }
                 let env_buf = self
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("Planar reflection lab uniform"),
-                        contents: bytemuck::bytes_of(&self.lab_uniform(
-                            refl_w,
-                            refl_h,
-                            is_main,
-                            false,
-                            Some(refl_eye),
-                            false,
-                        )),
+                        contents: bytemuck::bytes_of(&refl_lab),
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                 let lights = if is_main {
@@ -251,6 +249,9 @@ impl Renderer {
                     }
                     for index in ordered {
                         let draw = &self.draws[index];
+                        if let RenderMaterial::Original(m) = draw.policy {
+                            refl_cull = (!m.two_sided).then_some(m.front_face);
+                        }
                         // Skip strongly reflective surfaces (water/mirrors) to prevent self-reflection.
                         if is_main && draw.reflection_parameters[3] > 0.5 {
                             continue;
@@ -276,7 +277,6 @@ impl Renderer {
                                 pass.set_vertex_buffer(1, draw.lighting_vertex.slice(..));
                             }
                             RenderMaterial::Original(m) => {
-                                refl_cull = (!m.two_sided).then_some(m.front_face);
                                 let mut key: PipelineKey = m.into();
                                 key.front_face = flip_front_face(key.front_face);
                                 pass.set_pipeline(&self.original_pipelines[&(key, is_main)]);

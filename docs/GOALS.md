@@ -11,10 +11,10 @@ interactive application and the tests.
 | --- | --- | --- |
 | First mission | New game, escape the pursuers, deliver the passengers, enter the next scene, fail and retry | Full interactive runs across supported platforms |
 | Story | Read the installed programs, carry the player and vehicles across scenes, respect locks, choices, failures and saves | All branches in a continuous campaign |
-| Freeride | Choose a preset, enter a vehicle, drive with traffic and police, exit, restart and close | Original menu ownership, all setup flags and remaining actor classes |
-| Racing | Start on the grid, run timed laps with opponents, verify win and loss, continue the story or the championship | Full driver and vehicle simulation equivalence |
-| Presentation | Inspect animation, lighting, camera, legibility, sound position and timing during play | Pixel and audio comparisons across hardware |
-| Persistence | Save, close and reload with nearby actors, player, car and progression intact | Arbitrary mid-mission snapshots produced by the original executable |
+| Freeride | Choose a preset, enter a vehicle, drive with traffic and active 3D police pursuit, use city services (gas stations, garage, gunshop) and radio, exit, restart and close | Original menu ownership, all setup flags and remaining actor classes |
+| Racing | Start on the installed Autodrom grid, run timed laps with 3D opponents, verify win and loss, continue the story or the championship | Full driver and vehicle simulation equivalence |
+| Presentation | Inspect animation, lighting, opt-in planar reflections, WorldFX projectors, height fog, 4K/ultrawide HUD scaling, 3D stereo panning and timing during play | Dynamic shadow maps and pixel/audio comparisons across hardware |
+| Persistence | Save, close and reload with nearby actors, player, car damage/destruction, garage/arsenal (`GAR1`/`ARS1`), options (`LHR_OPTIONS_V2`) and progression intact | Arbitrary mid-mission snapshots produced by the original executable |
 | Lifecycle | Repeat scene changes, retry, return to menu and quit with balanced owner counts | Long sessions and failure injection outside the tested paths |
 
 ## Script ownership
@@ -35,7 +35,9 @@ the previous progression helpers until the live dependencies are available.
 ## Evidence
 
 - Public tests use synthetic assets and deterministic inputs. Installed-data
-  tests are opt-in and keep files, saves, captures and traces out of Git.
+  tests (including the synthetic + opt-in retail E2E smoke harness in
+  `crates/lhr-engine/tests/e2e_smoke_harness.rs`) keep files, saves, captures
+  and traces out of Git.
 - Record where a test starts, whether it moves the player for setup, which
   recordings it skips, which checks actually ran and what state survived.
 - Evaluate the Rust application, the original runtime, the reference source

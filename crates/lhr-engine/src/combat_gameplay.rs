@@ -350,6 +350,13 @@ pub fn mafia_weapon_spec(item_id: u16) -> Option<&'static MafiaWeaponSpec> {
         .find(|spec| spec.item_id == item_id)
 }
 
+/// Returns the index (`0..15`) of `item_id` inside [`MAFIA_WEAPON_SPECS`].
+pub fn mafia_weapon_spec_index(item_id: u16) -> Option<usize> {
+    MAFIA_WEAPON_SPECS
+        .iter()
+        .position(|spec| spec.item_id == item_id)
+}
+
 /// 1-based hotkey weapon slot for the Colt 1911 pistol.
 pub const WEAPON_SLOT_COLT_1911: u8 = 1;
 /// 1-based hotkey weapon slot for the Thompson 1928 submachine gun.
@@ -556,6 +563,9 @@ pub struct WeaponLoadout {
     pub slots: [WeaponLoadoutSlot; WEAPON_SLOT_COUNT],
     pub slot_item_ids: [u16; WEAPON_SLOT_COUNT],
     pub unlocked_weapons_mask: u32,
+    /// Per-item `(loaded, reserve)` ammo indexed by [`MAFIA_WEAPON_SPECS`] position,
+    /// preserving remaining ammunition when cycling between same-slot weapons.
+    pub item_ammo: [Option<(u16, u16)>; 15],
     pub active_slot: usize,
     pub holstered: bool,
 }
@@ -609,6 +619,7 @@ impl Default for WeaponLoadout {
             ],
             slot_item_ids: DEFAULT_SLOT_ITEM_IDS,
             unlocked_weapons_mask: DEFAULT_UNLOCKED_WEAPONS_MASK,
+            item_ammo: [None; 15],
             active_slot: SLOT_COLT_1911,
             holstered: true,
         }
@@ -658,16 +669,29 @@ impl WeaponLoadout {
     /// (Pistol->0, SMG/Rifle->1, Shotgun->2, Melee->3, Molotov->4, Grenade->5),
     /// selects & draws it, and updates slot label/ammo/fire-rate metadata.
     pub fn equip_item_id(&mut self, item_id: u16, refill_ammo: bool) -> bool {
-        let Some(spec) = mafia_weapon_spec(item_id) else {
+        let Some(spec_idx) = mafia_weapon_spec_index(item_id) else {
             return false;
         };
+        let spec = &MAFIA_WEAPON_SPECS[spec_idx];
         let slot = spec.slot_index;
-        let changed_item = self.slot_item_ids[slot] != item_id;
+        let prev_item_id = self.slot_item_ids[slot];
+        let changed_item = prev_item_id != item_id;
+        if changed_item {
+            if let Some(prev_idx) = mafia_weapon_spec_index(prev_item_id) {
+                let prev_entry = &self.slots[slot];
+                self.item_ammo[prev_idx] = Some((
+                    prev_entry.loaded.min(u32::from(u16::MAX)) as u16,
+                    prev_entry.reserve.min(u32::from(u16::MAX)) as u16,
+                ));
+            }
+        }
+        let was_unlocked = self.is_weapon_unlocked(item_id);
         self.unlocked_weapons_mask |= weapon_unlock_bit(item_id);
         self.slot_item_ids[slot] = item_id;
         self.active_slot = slot;
         self.holstered = false;
 
+        let saved_ammo = self.item_ammo[spec_idx];
         let entry = &mut self.slots[slot];
         entry.label = spec.hud_label;
         entry.cooldown_ms = spec.cooldown_ms;
@@ -689,7 +713,11 @@ impl WeaponLoadout {
                 if refill_ammo {
                     entry.loaded = cap;
                 } else if changed_item {
-                    entry.loaded = spec.mag_size.min(cap);
+                    if let Some((saved_loaded, _)) = saved_ammo {
+                        entry.loaded = u32::from(saved_loaded).min(cap);
+                    } else if !was_unlocked || saved_ammo.is_none() {
+                        entry.loaded = spec.mag_size.min(cap);
+                    }
                 }
             }
             MafiaWeaponKind::Pistol
@@ -697,12 +725,27 @@ impl WeaponLoadout {
             | MafiaWeaponKind::Shotgun
             | MafiaWeaponKind::Rifle => {
                 entry.max_ammo = spec.mag_size.saturating_add(spec.max_reserve);
-                if refill_ammo || changed_item {
+                if refill_ammo {
+                    entry.loaded = spec.mag_size;
+                    entry.reserve = spec.max_reserve;
+                } else if changed_item {
+                    if let Some((saved_loaded, saved_reserve)) = saved_ammo {
+                        entry.loaded = u32::from(saved_loaded).min(spec.mag_size);
+                        entry.reserve = u32::from(saved_reserve).min(spec.max_reserve);
+                    } else {
+                        entry.loaded = spec.mag_size;
+                        entry.reserve = spec.max_reserve;
+                    }
+                } else if !was_unlocked && saved_ammo.is_none() {
                     entry.loaded = spec.mag_size;
                     entry.reserve = spec.max_reserve;
                 }
             }
         }
+        self.item_ammo[spec_idx] = Some((
+            entry.loaded.min(u32::from(u16::MAX)) as u16,
+            entry.reserve.min(u32::from(u16::MAX)) as u16,
+        ));
         true
     }
 
@@ -2556,5 +2599,42 @@ mod tests {
 
         // Invalid item ID returns false.
         assert!(!loadout.equip_item_id(999, true));
+    }
+
+    #[test]
+    fn cycling_same_slot_weapons_preserves_ammo_without_free_refill() {
+        let mut loadout = WeaponLoadout::default();
+
+        // Select Thompson (slot 1) and spend 3 rounds + 10 reserve.
+        assert!(loadout.select_and_draw(WEAPON_SLOT_THOMPSON_1928));
+        assert!(loadout.consume_one());
+        assert!(loadout.consume_one());
+        assert!(loadout.consume_one());
+        loadout.slots[SLOT_THOMPSON_1928].reserve = 140;
+        assert_eq!(loadout.active().loaded, 47);
+        assert_eq!(loadout.active().reserve, 140);
+
+        // Unlock & equip Mosin-Nagant (same slot 1) with full ammo, then fire 2 shots.
+        assert!(loadout.equip_item_id(GAMEITEM_MOSIN_NAGANT, true));
+        assert_eq!(loadout.active().loaded, 5);
+        assert_eq!(loadout.active().reserve, 30);
+        assert!(loadout.consume_one());
+        assert!(loadout.consume_one());
+        assert_eq!(loadout.active().loaded, 3);
+
+        // Switch back to Thompson without refill: must restore (47, 140), NOT (50, 200).
+        assert!(loadout.equip_item_id(GAMEITEM_THOMPSON_1928, false));
+        assert_eq!(loadout.active().loaded, 47);
+        assert_eq!(loadout.active().reserve, 140);
+
+        // Cycle back to Mosin-Nagant via equip_item_id(..., false): must restore (3, 30).
+        assert!(loadout.equip_item_id(GAMEITEM_MOSIN_NAGANT, false));
+        assert_eq!(loadout.active().loaded, 3);
+        assert_eq!(loadout.active().reserve, 30);
+
+        // Explicit refill_ammo == true refills Mosin-Nagant to (5, 30).
+        assert!(loadout.equip_item_id(GAMEITEM_MOSIN_NAGANT, true));
+        assert_eq!(loadout.active().loaded, 5);
+        assert_eq!(loadout.active().reserve, 30);
     }
 }

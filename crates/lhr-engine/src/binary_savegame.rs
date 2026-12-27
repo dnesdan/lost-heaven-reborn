@@ -289,11 +289,18 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
             snapshot.extensions.garage_cars.len()
         ));
     }
+    let mut seen_cars =
+        std::collections::HashSet::with_capacity(snapshot.extensions.garage_cars.len());
     for car_id in &snapshot.extensions.garage_cars {
-        if car_id.trim().is_empty() || car_id.len() > MAX_MISSION_NAME_BYTES {
+        let trimmed = car_id.trim();
+        if trimmed.is_empty() || car_id.len() > MAX_MISSION_NAME_BYTES {
             return Err("invalid garage_cars entry length".into());
         }
+        if !seen_cars.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!("duplicate garage_cars entry '{trimmed}'"));
+        }
     }
+    validate_slot_weapon_ids(snapshot.extensions.slot_weapon_ids)?;
     if let Some(race) = &snapshot.extensions.race {
         race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
     }
@@ -609,6 +616,26 @@ fn encode_garage_cars(cars: &[String]) -> Vec<u8> {
     buf
 }
 
+fn validate_slot_weapon_ids(slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS]) -> Result<(), String> {
+    for (slot_idx, &item_id) in slot_weapon_ids.iter().enumerate() {
+        if item_id == 0 {
+            continue;
+        }
+        let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(item_id) else {
+            return Err(format!(
+                "invalid slot_weapon_ids[{slot_idx}] item_id {item_id}"
+            ));
+        };
+        if spec.slot_index != slot_idx {
+            return Err(format!(
+                "slot_weapon_ids[{slot_idx}] item_id {item_id} belongs to slot {}",
+                spec.slot_index
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, String> {
     let mut c = Cursor::new(bytes);
     let count = c.read_u32("garage_cars.count")? as usize;
@@ -618,10 +645,15 @@ fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, String> {
         ));
     }
     let mut cars = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
     for _ in 0..count {
         let entry = c.read_str(MAX_MISSION_NAME_BYTES, "garage_cars.entry")?;
-        if entry.trim().is_empty() {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
             return Err("empty garage_cars entry".into());
+        }
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!("duplicate garage_cars entry '{trimmed}'"));
         }
         cars.push(entry);
     }
@@ -653,6 +685,7 @@ fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), Str
     if c.remaining() != 0 {
         return Err("trailing data in ARS1 section".into());
     }
+    validate_slot_weapon_ids(slot_ids)?;
     Ok((mask, slot_ids))
 }
 
@@ -2037,6 +2070,33 @@ mod tests {
         let mut bad_gar = Vec::new();
         write_u32(&mut bad_gar, (MAX_GARAGE_CARS + 1) as u32);
         assert!(decode_garage_cars(&bad_gar).is_err());
+
+        // Reject case-insensitive duplicate garage_cars on save and decode.
+        let mut dup_gar = snap.clone();
+        dup_gar.extensions.garage_cars = vec!["Bolt_Ace".to_string(), "bolt_ace".to_string()];
+        assert!(save_binary_slot(&dir, 0, "Tommy", 3, &dup_gar).is_err());
+        let dup_gar_bytes = encode_garage_cars(&dup_gar.extensions.garage_cars);
+        assert!(decode_garage_cars(&dup_gar_bytes).is_err());
+
+        // Reject unknown item_id or wrong-slot item_id in ARS1 slot_weapon_ids.
+        let mut bad_id = snap.clone();
+        bad_id.extensions.slot_weapon_ids[0] = 999;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 4, &bad_id).is_err());
+        let bad_id_bytes = encode_arsenal(
+            bad_id.extensions.unlocked_weapons_mask,
+            bad_id.extensions.slot_weapon_ids,
+        );
+        assert!(decode_arsenal(&bad_id_bytes).is_err());
+
+        let mut wrong_slot = snap.clone();
+        // Mosin-Nagant (14) belongs to slot 1, not slot 0.
+        wrong_slot.extensions.slot_weapon_ids[0] = crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT;
+        assert!(save_binary_slot(&dir, 0, "Tommy", 5, &wrong_slot).is_err());
+        let wrong_slot_bytes = encode_arsenal(
+            wrong_slot.extensions.unlocked_weapons_mask,
+            wrong_slot.extensions.slot_weapon_ids,
+        );
+        assert!(decode_arsenal(&wrong_slot_bytes).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

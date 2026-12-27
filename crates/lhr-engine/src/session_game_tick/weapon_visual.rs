@@ -251,8 +251,15 @@ impl MissionLoadSession {
                 .iter()
                 .position(|&item| item == Some(id))
         } else {
-            (0..weapons.slots.len())
-                .find(|&slot| weapon_models::weapon_slot_to_gameitem_id(slot) == usize::from(id))
+            weapons
+                .slot_item_ids
+                .iter()
+                .position(|&slot_id| slot_id == id)
+                .or_else(|| {
+                    (0..weapons.slots.len()).find(|&slot| {
+                        weapon_models::weapon_slot_to_gameitem_id(slot) == usize::from(id)
+                    })
+                })
         };
         let slide = if usize::from(id) == weapon_models::GAMEITEM_COLT_1911 {
             self.weapon_child(model, weapon_models::COLT_1911_SLIDE_FRAME_NAME.as_bytes())
@@ -347,8 +354,8 @@ impl MissionLoadSession {
             let weapons = &gt.weapons;
             let drawn = !weapons.holstered
                 && !(weapons.active().is_throwable && weapons.active().loaded == 0);
-            let id = weapon_models::weapon_slot_to_gameitem_id(weapons.active_slot);
-            (player_frame, drawn.then_some(id as u16))
+            let id = weapons.active_item_id();
+            (player_frame, drawn.then_some(id))
         };
         if owner.is_none() {
             self.ensure_weapon_models();
@@ -388,10 +395,41 @@ impl MissionLoadSession {
                 .into_iter()
                 .collect()
         } else {
-            weapon_models::resolve_weapon_model_candidates(
-                &self.gameplay_tick.weapon_visual.items,
-                self.gameplay_tick.weapons.active_slot,
-            )
+            let mut list: Vec<String> = Vec::new();
+            let item_usize = usize::from(item);
+            let items = &self.gameplay_tick.weapon_visual.items;
+            let entry = items
+                .get(item_usize)
+                .filter(|e| e.id == item_usize)
+                .or_else(|| items.iter().find(|e| e.id == item_usize))
+                .or_else(|| items.get(item_usize));
+            if let Some(entry) = entry {
+                if let Some(path) = weapon_models::normalize_model_asset_path(&entry.model_name) {
+                    if !list.iter().any(|c| c.eq_ignore_ascii_case(&path)) {
+                        list.push(path);
+                    }
+                }
+            }
+            if let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(item) {
+                if let Some(path) = weapon_models::normalize_model_asset_path(spec.model_4ds) {
+                    if !list.iter().any(|c| c.eq_ignore_ascii_case(&path)) {
+                        list.push(path);
+                    }
+                }
+            }
+            if item_usize
+                == weapon_models::weapon_slot_to_gameitem_id(self.gameplay_tick.weapons.active_slot)
+            {
+                for fallback in weapon_models::resolve_weapon_model_candidates(
+                    items,
+                    self.gameplay_tick.weapons.active_slot,
+                ) {
+                    if !list.iter().any(|c| c.eq_ignore_ascii_case(&fallback)) {
+                        list.push(fallback);
+                    }
+                }
+            }
+            list
         };
         let Some(root) = self.open_hand_model(&candidates, hand)? else {
             return Ok(());

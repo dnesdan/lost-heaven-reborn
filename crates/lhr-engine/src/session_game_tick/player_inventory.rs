@@ -137,6 +137,7 @@ impl LiveWeaponInventory {
             inventory_items: [None; 6],
             unlocked_weapons_mask: 0,
             slot_item_ids: [0; 6],
+            item_ammo: [None; 15],
             active_slot: 0,
             holstered: true,
         }

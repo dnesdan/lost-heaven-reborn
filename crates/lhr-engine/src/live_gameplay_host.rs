@@ -2863,8 +2863,8 @@ fn build_save_profile_from_session(
         cash_usd: tick_state.freeride_economy.cash_usd,
         fares_completed: tick_state.freeride_economy.fares_completed,
         completed_missions: Vec::new(),
-        garage_cars: Vec::new(),
-        unlocked_weapons_mask: 0,
+        garage_cars: tick_state.salieri_garage.stored_cars.clone(),
+        unlocked_weapons_mask: tick_state.weapons.unlocked_weapons_mask,
     }
 }
 
@@ -2894,6 +2894,14 @@ pub fn apply_saved_profile_to_session(
     };
     state.freeride_economy.cash_usd = profile.cash_usd;
     state.freeride_economy.fares_completed = profile.fares_completed;
+    state.salieri_garage.stored_cars = profile.garage_cars.clone();
+    state.salieri_garage.close();
+    state.salieri_garage.selected_index = 0;
+    state.yellow_pete_gunshop.close();
+    state.yellow_pete_gunshop.selected_index = 0;
+    if profile.unlocked_weapons_mask != 0 {
+        state.weapons.unlocked_weapons_mask = profile.unlocked_weapons_mask;
+    }
     state.combat.set_toast("Hra načtena (Slot 1)", 2500);
     Ok(())
 }
@@ -4423,6 +4431,11 @@ impl LiveGameplaySessionController {
             is_synthetic,
         );
         if options_result.consumed {
+            if !was_options_open && self.options_menu_open {
+                let tick_state = self.session.gameplay_tick_state_mut();
+                tick_state.salieri_garage.close();
+                tick_state.yellow_pete_gunshop.close();
+            }
             if options_result.changed_or_closed {
                 self.apply_and_save_options();
             }
@@ -4464,9 +4477,14 @@ impl LiveGameplaySessionController {
             return GameplayKeyOutcome::Continue;
         }
         let championship_modal_open = self.session.gameplay_tick_state().championship_modal_open();
+        let cutscene_playing = self
+            .session
+            .gameplay_tick_state()
+            .cutscene_host
+            .is_playing();
         // F6: Salieri's Garage modal; F7: Yellow Pete's Gunshop modal.
         if !self.pause_menu_open && !self.options_menu_open && !championship_modal_open {
-            if state == ElementState::Pressed && !repeat && !is_synthetic {
+            if !cutscene_playing && state == ElementState::Pressed && !repeat && !is_synthetic {
                 if code == KeyCode::F6 {
                     let tick_state = self.session.gameplay_tick_state_mut();
                     if tick_state.salieri_garage.modal_open {
@@ -4525,11 +4543,28 @@ impl LiveGameplaySessionController {
                             {
                                 match &entry.kind {
                                     SalieriGarageEntryKind::ParkCurrentCar => {
-                                        if tick_state.in_car.is_some() {
-                                            let car_id = format!(
-                                                "auto_{}",
-                                                tick_state.salieri_garage.stored_cars.len() + 1
-                                            );
+                                        if self.session.gameplay_tick_state().in_car.is_some() {
+                                            let active_name = self.session.active_car_model_name();
+                                            let tick_state = self.session.gameplay_tick_state_mut();
+                                            let car_id = active_name.unwrap_or_else(|| {
+                                                let mut n =
+                                                    tick_state.salieri_garage.stored_cars.len() + 1;
+                                                loop {
+                                                    let candidate = format!("vozu_{n}");
+                                                    if !tick_state
+                                                        .salieri_garage
+                                                        .stored_cars
+                                                        .iter()
+                                                        .any(|existing| {
+                                                            existing
+                                                                .eq_ignore_ascii_case(&candidate)
+                                                        })
+                                                    {
+                                                        break candidate;
+                                                    }
+                                                    n += 1;
+                                                }
+                                            });
                                             if tick_state.salieri_garage.park_car(&car_id) {
                                                 tick_state.combat.set_toast(
                                                     format!("Vůz zaparkován v garáži ({car_id})."),
@@ -4542,49 +4577,74 @@ impl LiveGameplaySessionController {
                                                 );
                                             }
                                         } else {
-                                            tick_state.combat.set_toast(
-                                                "Pro zaparkování musíš sedět ve vozidle.",
-                                                2400,
-                                            );
+                                            self.session
+                                                .gameplay_tick_state_mut()
+                                                .combat
+                                                .set_toast(
+                                                    "Pro zaparkování musíš sedět ve vozidle.",
+                                                    2400,
+                                                );
                                         }
                                     }
                                     SalieriGarageEntryKind::RepairCurrentCar => {
-                                        if tick_state.in_car.is_some() {
-                                            let charge = tick_state.freeride_economy.active;
-                                            if charge
-                                                && tick_state.freeride_economy.cash_usd
-                                                    < GARAGE_REPAIR_COST_USD
-                                            {
-                                                tick_state.combat.set_toast(
-                                                    format!(
-                                                        "Nedostatek peněz na opravu (${GARAGE_REPAIR_COST_USD})."
-                                                    ),
-                                                    2600,
-                                                );
+                                        if self.session.gameplay_tick_state().in_car.is_some() {
+                                            let needs_repair =
+                                                self.session.active_car_needs_repair();
+                                            if !needs_repair {
+                                                self.session
+                                                    .gameplay_tick_state_mut()
+                                                    .combat
+                                                    .set_toast(
+                                                        "Vůz je již v perfektním stavu.",
+                                                        2400,
+                                                    );
                                             } else {
-                                                if charge {
-                                                    tick_state.freeride_economy.cash_usd =
-                                                        tick_state
-                                                            .freeride_economy
-                                                            .cash_usd
-                                                            .saturating_sub(GARAGE_REPAIR_COST_USD);
-                                                }
-                                                tick_state.combat.car_health = 100.0;
-                                                tick_state.engine_smoke_alpha = 0.0;
-                                                let msg = if charge {
-                                                    format!(
-                                                        "Vůz opraven v Salieriho garáži (-${GARAGE_REPAIR_COST_USD})."
-                                                    )
+                                                let tick_state =
+                                                    self.session.gameplay_tick_state_mut();
+                                                let charge = tick_state.freeride_economy.active;
+                                                if charge
+                                                    && tick_state.freeride_economy.cash_usd
+                                                        < GARAGE_REPAIR_COST_USD
+                                                {
+                                                    tick_state.combat.set_toast(
+                                                        format!(
+                                                            "Nedostatek peněz na opravu (${GARAGE_REPAIR_COST_USD})."
+                                                        ),
+                                                        2600,
+                                                    );
                                                 } else {
-                                                    "Vůz opraven v Salieriho garáži.".to_string()
-                                                };
-                                                tick_state.combat.set_toast(msg, 2600);
+                                                    if charge {
+                                                        tick_state.freeride_economy.cash_usd =
+                                                            tick_state
+                                                                .freeride_economy
+                                                                .cash_usd
+                                                                .saturating_sub(
+                                                                    GARAGE_REPAIR_COST_USD,
+                                                                );
+                                                    }
+                                                    self.session.repair_active_car();
+                                                    let msg = if charge {
+                                                        format!(
+                                                            "Vůz opraven v Salieriho garáži (-${GARAGE_REPAIR_COST_USD})."
+                                                        )
+                                                    } else {
+                                                        "Vůz opraven v Salieriho garáži."
+                                                            .to_string()
+                                                    };
+                                                    self.session
+                                                        .gameplay_tick_state_mut()
+                                                        .combat
+                                                        .set_toast(msg, 2600);
+                                                }
                                             }
                                         } else {
-                                            tick_state.combat.set_toast(
-                                                "Pro opravu musíš sedět ve vozidle.",
-                                                2400,
-                                            );
+                                            self.session
+                                                .gameplay_tick_state_mut()
+                                                .combat
+                                                .set_toast(
+                                                    "Pro opravu musíš sedět ve vozidle.",
+                                                    2400,
+                                                );
                                         }
                                     }
                                     SalieriGarageEntryKind::SpawnCar { display_name, .. } => {
@@ -4648,8 +4708,13 @@ impl LiveGameplaySessionController {
                                 if !tick_state.weapons.active_has_scope() {
                                     tick_state.sniper_scope_active = false;
                                 }
+                                tick_state.combat.set_toast(outcome.toast, 2800);
+                                let _ = self
+                                    .session
+                                    .sync_gunshop_purchase_to_inventory(outcome.item_id);
+                            } else {
+                                tick_state.combat.set_toast(outcome.toast, 2800);
                             }
-                            tick_state.combat.set_toast(outcome.toast, 2800);
                         }
                         _ => {}
                     }

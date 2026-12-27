@@ -1602,8 +1602,8 @@ pub fn telemetry_from_session_with_text(
         championship_hud,
         race_route: tick_state.race_route(),
         vehicle_fire_warning_ms: tick_state.vehicle_fire_warning_ms(),
-        sniper_scope_active: false,
-        city_service_prompt: None,
+        sniper_scope_active: tick_state.sniper_scope_active,
+        city_service_prompt: tick_state.city_service_prompt.clone(),
     };
 
     if !tick_state.grenade_explosions.projectiles.is_empty()
@@ -2737,11 +2737,16 @@ pub fn composite_hud_rgba8_with_assets(
     }
     draw_damage_flash(&mut canvas, telemetry);
     draw_blood_splash(&mut canvas, &layout, telemetry);
-    if telemetry.sniper_scope_active && telemetry.pause_menu.is_none() && !telemetry.full_map_open {
-        draw_sniper_scope_overlay(canvas.rgba, width, height);
-    }
     let championship = telemetry.championship_hud.as_ref();
     let in_setup = championship.is_some_and(|c| c.show_modal);
+    if telemetry.sniper_scope_active
+        && !is_modal_or_map_open(telemetry)
+        && !telemetry.game_over
+        && !telemetry.busted
+        && !in_setup
+    {
+        draw_sniper_scope_overlay(canvas.rgba, width, height);
+    }
     if !in_setup {
         draw_radar_widget(&mut canvas, &layout, telemetry, assets);
     }
@@ -5358,11 +5363,7 @@ fn objective_card_geometry(
     telemetry: &LiveHudTelemetry,
     font: Option<&MafiaBitmapFont>,
 ) -> Option<ObjectiveCardGeometry> {
-    let mut geom = objectives::card_geometry(width, height, layout, telemetry, font)?;
-    if layout.safe_x > 0.0 {
-        geom.x = (geom.x - layout.safe_x).max(0.0);
-    }
-    Some(geom)
+    objectives::card_geometry(width, height, layout, telemetry, font)
 }
 
 fn draw_objective_card(

@@ -625,136 +625,177 @@ pub fn snapshot_scene_with_draw_distance(
     } else {
         1.0
     };
-    let visible = arena
-        .process_scene_visibility(
-            scene,
-            crate::scene_visibility::SceneVisibilityOptions {
-                viewport: target,
-                render_number,
-                use_occlusion: true,
-            },
-        )
-        .map_err(|e| format!("Canonical visibility: {e:?}"))?;
-    let view = active_lod_view(arena, scene, quality)?;
-    let camera = arena
-        .scene_active_camera(scene)
-        .map_err(|e| e.to_string())?
-        .ok_or("Canonical Scene has no active camera")?;
-    // CullSector still processes the backdrop even inside a closed interior.
-    // Render's later AddSectorFGroups gate reads the PRIMARY sector's visible
-    // bit, not the backdrop's CULLED bit (render.cpp, mafia-re eb5a921).
-    let primary = arena.scene(scene).map_err(|e| e.to_string())?.sectors[0];
-    let draw_backdrop = arena
-        .sector(primary)
-        .map_err(|e| e.to_string())?
-        .sector_flags
-        & crate::scene_visibility::VISIBLE
-        != 0;
-    let backdrop = if draw_backdrop {
-        visible.backdrop.as_slice()
-    } else {
-        &[]
-    };
-    // Backdrop meshes live around origin `[0, 0, 0]` and are rendered with the
-    // translation-free backdrop view-projection (`0x324`), matching
-    // `scene_visibility.rs` (`camera_pc = [0.0; 3]`). Measuring LOD distance
-    // from the world-space camera would cull skybox domes (`zapad`/`Box03`)
-    // whenever the player is far from world origin (e.g., Freeride at ~1985 m).
-    let backdrop_view = crate::inspection_lod::InspectionLodView {
-        camera_pc: [0.0; 3],
-        rs_lod_quality: view.rs_lod_quality,
-    };
-    let backdrop_snapshot = if backdrop.is_empty() {
-        None
-    } else {
-        Some(
-            crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
-                arena,
-                backdrop,
-                backdrop_view,
-                camera,
-            )?,
-        )
-    };
-    let mirror_frames: Vec<_> = arena
-        .scene_mirrors(scene)
-        .map_err(|e| e.to_string())?
-        .iter()
-        .copied()
-        .filter(|&f| {
-            !visible.main.contains(&f)
-                && !visible.near.contains(&f)
-                && arena.graph.frame_is_on(f).unwrap_or(false)
-                && match arena.get_sector(f).ok().flatten() {
-                    Some(sector) => arena
-                        .sector(sector)
-                        .is_ok_and(|s| s.sector_flags & crate::scene_visibility::VISIBLE != 0),
-                    None => draw_backdrop,
+    let scaled_camera_range = if (quality - 1.0).abs() > f32::EPSILON {
+        if let Some(camera) = arena
+            .scene_active_camera(scene)
+            .map_err(|e| e.to_string())?
+        {
+            let fields = arena.camera(camera).map_err(|e| e.to_string())?;
+            if let (Some(near), Some(far)) = (fields.scalar(0x144), fields.scalar(0x148)) {
+                let scaled_far = (far * quality).max(near + 0.02);
+                if near >= 0.001
+                    && far > near + 0.01
+                    && scaled_far.is_finite()
+                    && (scaled_far - far).abs() > f32::EPSILON
+                {
+                    arena
+                        .camera_set_range(camera, near, scaled_far)
+                        .map_err(|e| e.to_string())?;
+                    Some((camera, near, far))
+                } else {
+                    None
                 }
-        })
-        .collect();
-    let world_frames: Vec<_> = visible
-        .main
-        .iter()
-        .chain(&visible.near)
-        .chain(&mirror_frames)
-        .copied()
-        .collect();
-    let mut world_snapshot = crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
-        arena,
-        &world_frames,
-        view,
-        camera,
-    )?;
-    let (scene_meshes, draw_frames, lighting, reflections, backdrop_draws, world_offset) =
-        if let Some(mut bg) = backdrop_snapshot {
-            let bg_count = bg.draw_frames.len();
-            bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
-            bg.draw_frames.append(&mut world_snapshot.draw_frames);
-            bg.lighting.append(&mut world_snapshot.lighting);
-            bg.reflections.append(&mut world_snapshot.reflections);
-            (
-                bg.scene,
-                bg.draw_frames,
-                bg.lighting,
-                bg.reflections,
-                (0..bg_count).collect::<Vec<_>>(),
-                bg_count,
-            )
+            } else {
+                None
+            }
         } else {
-            (
-                world_snapshot.scene,
-                world_snapshot.draw_frames,
-                world_snapshot.lighting,
-                world_snapshot.reflections,
-                Vec::new(),
-                0usize,
+            None
+        }
+    } else {
+        None
+    };
+    let result = (|| -> Result<CanonicalSceneSnapshot, String> {
+        let visible = arena
+            .process_scene_visibility(
+                scene,
+                crate::scene_visibility::SceneVisibilityOptions {
+                    viewport: target,
+                    render_number,
+                    use_occlusion: true,
+                },
+            )
+            .map_err(|e| format!("Canonical visibility: {e:?}"))?;
+        let view = active_lod_view(arena, scene, quality)?;
+        let camera = arena
+            .scene_active_camera(scene)
+            .map_err(|e| e.to_string())?
+            .ok_or("Canonical Scene has no active camera")?;
+        // CullSector still processes the backdrop even inside a closed interior.
+        // Render's later AddSectorFGroups gate reads the PRIMARY sector's visible
+        // bit, not the backdrop's CULLED bit (render.cpp, mafia-re eb5a921).
+        let primary = arena.scene(scene).map_err(|e| e.to_string())?.sectors[0];
+        let draw_backdrop = arena
+            .sector(primary)
+            .map_err(|e| e.to_string())?
+            .sector_flags
+            & crate::scene_visibility::VISIBLE
+            != 0;
+        let backdrop = if draw_backdrop {
+            visible.backdrop.as_slice()
+        } else {
+            &[]
+        };
+        // Backdrop meshes live around origin `[0, 0, 0]` and are rendered with the
+        // translation-free backdrop view-projection (`0x324`), matching
+        // `scene_visibility.rs` (`camera_pc = [0.0; 3]`). Measuring LOD distance
+        // from the world-space camera would cull skybox domes (`zapad`/`Box03`)
+        // whenever the player is far from world origin (e.g., Freeride at ~1985 m).
+        let backdrop_view = crate::inspection_lod::InspectionLodView {
+            camera_pc: [0.0; 3],
+            rs_lod_quality: view.rs_lod_quality,
+        };
+        let backdrop_snapshot = if backdrop.is_empty() {
+            None
+        } else {
+            Some(
+                crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
+                    arena,
+                    backdrop,
+                    backdrop_view,
+                    camera,
+                )?,
             )
         };
-    let world_indices = |members: &[crate::frame_transform::FrameKey]| -> Vec<usize> {
-        draw_frames[world_offset..]
+        let mirror_frames: Vec<_> = arena
+            .scene_mirrors(scene)
+            .map_err(|e| e.to_string())?
             .iter()
-            .enumerate()
-            .filter_map(|(i, f)| members.contains(f).then_some(world_offset + i))
-            .collect()
-    };
-    let mut main_draws: Vec<usize> = world_indices(&visible.main);
-    if !mirror_frames.is_empty() {
-        main_draws.extend(world_indices(&mirror_frames));
+            .copied()
+            .filter(|&f| {
+                !visible.main.contains(&f)
+                    && !visible.near.contains(&f)
+                    && arena.graph.frame_is_on(f).unwrap_or(false)
+                    && match arena.get_sector(f).ok().flatten() {
+                        Some(sector) => arena
+                            .sector(sector)
+                            .is_ok_and(|s| s.sector_flags & crate::scene_visibility::VISIBLE != 0),
+                        None => draw_backdrop,
+                    }
+            })
+            .collect();
+        let world_frames: Vec<_> = visible
+            .main
+            .iter()
+            .chain(&visible.near)
+            .chain(&mirror_frames)
+            .copied()
+            .collect();
+        let mut world_snapshot =
+            crate::car_inspection::snapshot_selected_frames_with_view_and_camera(
+                arena,
+                &world_frames,
+                view,
+                camera,
+            )?;
+        let (scene_meshes, draw_frames, lighting, reflections, backdrop_draws, world_offset) =
+            if let Some(mut bg) = backdrop_snapshot {
+                let bg_count = bg.draw_frames.len();
+                bg.scene.meshes.append(&mut world_snapshot.scene.meshes);
+                bg.draw_frames.append(&mut world_snapshot.draw_frames);
+                bg.lighting.append(&mut world_snapshot.lighting);
+                bg.reflections.append(&mut world_snapshot.reflections);
+                (
+                    bg.scene,
+                    bg.draw_frames,
+                    bg.lighting,
+                    bg.reflections,
+                    (0..bg_count).collect::<Vec<_>>(),
+                    bg_count,
+                )
+            } else {
+                (
+                    world_snapshot.scene,
+                    world_snapshot.draw_frames,
+                    world_snapshot.lighting,
+                    world_snapshot.reflections,
+                    Vec::new(),
+                    0usize,
+                )
+            };
+        let world_indices = |members: &[crate::frame_transform::FrameKey]| -> Vec<usize> {
+            draw_frames[world_offset..]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| members.contains(f).then_some(world_offset + i))
+                .collect()
+        };
+        let mut main_draws: Vec<usize> = world_indices(&visible.main);
+        if !mirror_frames.is_empty() {
+            main_draws.extend(world_indices(&mirror_frames));
+        }
+        let draws = ScenePassDraws {
+            backdrop: backdrop_draws,
+            main: main_draws,
+            near: world_indices(&visible.near),
+        };
+        let (_, frame) = camera_frame(arena, scene, viewport, draws)?;
+        Ok(CanonicalSceneSnapshot {
+            scene: scene_meshes,
+            frame,
+            draw_frames,
+            lighting,
+            reflections,
+        })
+    })();
+    if let Some((camera, near, far)) = scaled_camera_range {
+        let restore = arena
+            .camera_set_range(camera, near, far)
+            .map_err(|e| e.to_string());
+        if result.is_ok() {
+            restore?;
+        }
     }
-    let draws = ScenePassDraws {
-        backdrop: backdrop_draws,
-        main: main_draws,
-        near: world_indices(&visible.near),
-    };
-    let (_, frame) = camera_frame(arena, scene, viewport, draws)?;
-    Ok(CanonicalSceneSnapshot {
-        scene: scene_meshes,
-        frame,
-        draw_frames,
-        lighting,
-        reflections,
-    })
+    result
 }
 
 #[cfg(test)]

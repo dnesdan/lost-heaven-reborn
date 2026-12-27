@@ -4,7 +4,8 @@
 
 The [generated dashboard](README.md#rewrite-progress) counts functions from
 the public ledger and [rewrite overlay](docs/rewrite-overlay.json). Its
-reference is [mafia-re](https://github.com/Marvisak/mafia-re) at `2a0d9f5`.
+reference is [mafia-re](https://github.com/Marvisak/mafia-re) at `2a0d9f5`
+(upstream parity re-verified with 0 new upstream commits).
 An entry documents a bounded Rust implementation and its evidence. It
 does not measure campaign completion, percentage of instructions executed
 in a real session, visual accuracy or coverage of every caller.
@@ -52,15 +53,18 @@ file from a silent mix. It does not check physical speaker output.
 
 | Area | Available in the Rust host | Further evidence or work needed |
 | --- | --- | --- |
-| Assets and animation | Archive and loose-file loading, scene models, skeletal clips, dialogue and recordings | More derived actor formats, scale and morph tracks, animation event timing |
-| Movement and combat | Static and dynamic collision, live actor targets, ammunition, hits, explosions and script events | Full tactical AI, rigid-body contacts, exact weapon timing and item physics |
-| Vehicles and police | Driving, road pursuit, officers leaving cars, vehicle damage, fire and racing | Traffic lane changes, complete officer coordination and part physics |
-| Graphics | wgpu scene rendering, material effects, projected contact shadows and lights | Planar reflections, dynamic shadows and comparisons with the original renderer |
-| Input and audio | Keyboard and mouse, menu and camera input, speech and effects | Hardware controllers, spatial mixing and platform-specific playback |
-| Saves | Rust binary saves, checkpoint metadata and transfer of selected live state | Arbitrary original mid-mission VM snapshots and complete restore equivalence |
+| Assets and animation | Archive and loose-file loading, scene models, skeletal clips with repeated-time 5DS sampling, rifle stance (`0x0800`), dialogue and recordings | More derived actor formats, scale and morph tracks, animation event timing |
+| Movement and combat | Static and dynamic collision (`VECT_SET`/`COLL_TESTLINE`), door/office waypoint pathing, live actor targets, full 15-weapon `predmety.def` arsenal with Mosin-Nagant scope zoom/reticle, ammunition, hits, synchronous `CAR_EXPLOSION` with occupant death, and native script events (`CARLIGHT` 193–197, `EMITPARTICLE`/`STOPPARTICLE`) | Full tactical AI, rigid-body contacts, exact weapon timing and item physics |
+| Vehicles and police | Driving, installed Autodrom circuit racing with 3D rivals, active 3D police vehicle pursuit, officers leaving cars, vehicle damage/destruction (preserved across saves), fire, Gas Station refueling, Salieri's Garage (25 cars + 19 Extreme prototypes) and Yellow Pete's Gunshop | Traffic lane changes, complete officer coordination and part physics |
+| Graphics | wgpu scene rendering, material effects, projected contact shadows and lights, opt-in half-res planar mirror/water reflections (bit-identical when disabled), depth-biased ground-projected `HeadlightCone` / scorch `Decal` / `Lensflare` WorldFX (kinds 8–10), `I3DLIGHT_LAYEREDFOG` height fog, MSAA 4× / anisotropic filtering (1×/4×/16×) / draw-distance options (`LHR_OPTIONS_V2`), and responsive 1080p/1440p/4K/ultrawide HUD scaling | Dynamic D3D8 shadow maps and pixel-level comparisons with the original renderer |
+| Input and audio | Keyboard and mouse, menu and camera input, speech and effects, constant-power 3D stereo audio panning (`stereo_pan_gains` & `SpatialAudioSources`) and 14-track city radio (`N`/`B`) | Hardware controllers and platform-specific interactive audio verification |
+| Saves | Backwards-compatible Rust binary saves with v3 extensions (`GAR1`/`ARS1`) and `LHR_SAVE_V2`, vehicle damage/destruction persistence, garage/inventory chapter transitions, and `LHR_OPTIONS_V2` | Arbitrary original mid-mission VM snapshots and complete restore equivalence |
 
 Earlier runs recorded scene starts across 79 scenes, Linux Vulkan captures
 and macOS Metal rendering. Those observations concern earlier revisions.
+An automated synthetic and opt-in retail E2E smoke harness
+([e2e_smoke_harness.rs](crates/lhr-engine/tests/e2e_smoke_harness.rs))
+exercises core runtime flows across synthetic and installed data.
 On Windows, a separate DX12 window test supplies key events to the same
 handler as interactive play and captures frames with F12. The test checks
 the mission outcome and tracked owners after restart and shutdown. It

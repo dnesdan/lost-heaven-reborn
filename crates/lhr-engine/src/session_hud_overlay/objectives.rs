@@ -166,7 +166,7 @@ pub(super) fn card_geometry(
     let card_w = (310.0 * sc).min(0.32 * w);
     let pad_x = 11.0 * sc;
     let inner_w = card_w - 2.0 * pad_x;
-    let x = w - margin - card_w;
+    let x = (w - margin - card_w - layout.safe_x).max(0.0);
     let y = card_top(width, height, layout, hud, x, margin, font);
     let body = Lettering::new(font, 16.0 * sc);
     let header = Lettering::new(font, 13.0 * sc);

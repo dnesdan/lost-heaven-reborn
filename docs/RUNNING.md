@@ -35,14 +35,20 @@ Use WASD to walk or drive, Shift to sprint, Ctrl to crouch and Space to
 jump or apply the handbrake. Press E to interact. When stealing a car, the
 vehicle and the player's permissions determine whether the attempt can
 start and how long it takes. Press E again to enter after opening the lock.
-Use H for the horn, L for headlights and F5 for the speed limiter.
+Use H for the horn, L for headlights, F5 for the speed limiter, and N / B
+to switch across the 14-track Lost Heaven city radio.
 
-Select a weapon family with 1–6. Press the same key again to cycle through
-weapons in that family. Scripted chapters use the character's inventory,
-so a slot may be empty. Press Q to holster or draw, F or the left mouse
-button to attack and R to reload. Use E near a searchable body, a first-aid
-cabinet, a door or a movable box. Press Q while carrying a box to put it
-down. Use G for a nearby host medkit where available.
+Select a weapon family with 1–6, or cycle across the full 15-weapon
+`predmety.def` arsenal with `[` / `]` or the mouse wheel. Press the same
+number key again to cycle through weapons in that family. Scripted chapters
+use the character's inventory, so a slot may be empty. Press Q to holster or
+draw, F or the left mouse button to attack, R to reload, and Z to toggle the
+Mosin-Nagant telescopic sniper scope (FOV zoom and reticle overlay). Use E
+near a searchable body, a first-aid cabinet, a door or a movable box. Press Q
+while carrying a box to put it down. Press G to refuel at a Gas Station
+(`$25`) or to use a nearby host medkit where available. In Freeride, press F6
+for Salieri's Garage (up to 25 stored cars plus 19 Extreme prototypes) and F7
+for Yellow Pete's Gunshop (Freeride cash economy).
 
 Hold the right mouse button or press F4 for mouse look. Use the arrow keys
 to orbit the camera, C to change view, Tab or M for the map and F12 for a
@@ -51,13 +57,22 @@ pause menu. R retries after a mission failure or arrest. In script-driven
 chapters, the mission requests each transition. Enter does not skip an
 objective. Other chapters can still prompt for Enter.
 
+The 9-item Options menu (`LHR_OPTIONS_V2`) configures MSAA 4×, anisotropic
+filtering (1×/4×/16×), draw-distance multiplier, and opt-in half-res planar
+mirror/water reflections (bit-identical when disabled). HUD layout scales
+responsively across 1080p, 1440p, 4K and ultrawide viewports with
+objective-card clearance, and audio uses constant-power 3D stereo panning.
+
 In story mode, reach Fairplay through the preceding scene for the
-five-lap race against twelve opponents. The script handles the result.
-Starting `mise06-autodrom` directly selects the standalone race with three
-opponents. Use Enter when its results screen offers a continuation.
+five-lap race on the installed Autodrom circuit against twelve 3D opponents.
+The script handles the result. Starting `mise06-autodrom` directly selects
+the standalone race with three opponents. Use Enter when its results screen
+offers a continuation.
 
 The pause menu saves to the first slot of the active profile under
-`lost-heaven-reborn/saves` in the user's data directory. On Windows this
+`lost-heaven-reborn/saves` in the user's data directory (with backwards-compatible
+binary save v3 extensions `GAR1`/`ARS1` and `LHR_SAVE_V2`, preserving vehicle
+damage/destruction, garage storage and arsenal state). On Windows this
 is under `%LOCALAPPDATA%`. Keep backups of existing profiles. The host can
 restore an active story race. Elsewhere in script-driven chapters, a
 manual save is refused because it cannot yet restore a running program,
@@ -105,6 +120,15 @@ The default is the system temporary directory.
 ```powershell
 $env:WGPU_BACKEND = 'dx12'
 cargo test --release --locked -p lhr-engine --bin lhr-engine window_tests::installed_window_taxi_failure_and_retry -- --ignored --nocapture --test-threads=1
+```
+
+An automated synthetic and opt-in retail E2E smoke harness also lives in
+`crates/lhr-engine/tests/e2e_smoke_harness.rs`:
+
+```powershell
+cargo test --locked -p lhr-engine --test e2e_smoke_harness
+$env:LHR_GAME_ROOT = 'D:\Games\Mafia'
+cargo test --release --locked -p lhr-engine --test e2e_smoke_harness -- --ignored --test-threads=1
 ```
 
 ### Headless `--gameplay-script` showcases
@@ -1024,11 +1048,15 @@ These commands follow the current CLI and dependency configuration. Initial
 native Windows baseline results at `5d22891` (Rust 1.99.1 MSVC + VS Build
 Tools, RX 6700 XT) verified `cargo check`/`cargo test`/`cargo build`, the
 MISE01 CPU `--mission-load-probe` (`3183` objects / `293` actors,
-`PrefixComplete`), and headless captures. Subsequent Milestones 22–43 verified
+`PrefixComplete`), and headless captures. Subsequent Milestones 22–49 verified
 native Windows Vulkan / Direct3D 12 (`WGPU_BACKEND=dx12`) interactive gameplay,
 Czech Main Menu, 79/79 retail scenes, live `.rep` cutscenes, 3D shadows &
-deformation, 3-tier police, 19/19 Extreme challenges, Racing Championship,
-primary binary mid-mission saves, CPAL audio / WAV export, and `zero_leaks=true`
+deformation, opt-in half-res planar reflections, WorldFX projectors & height fog,
+MSAA 4× / anisotropic / draw-distance options, responsive 1080p–4K/ultrawide HUD,
+full 15-weapon arsenal & city services, active 3D police pursuits, installed
+Autodrom circuit racing, 19/19 Extreme challenges, Racing Championship,
+primary binary saves (v3 `GAR1`/`ARS1` & `LHR_SAVE_V2`), 3D stereo panning &
+14-track city radio, synthetic + retail E2E smoke harness, and `zero_leaks=true`
 teardown.
 `cargo +1.99.1 test --workspace --locked` runs the Rust tests, but does not
 replace all checks in `scripts/test.sh`.

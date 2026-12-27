@@ -59,6 +59,7 @@ fn basic_vertex(position: vec3<f32>, uv: vec2<f32>) -> Output {
  return result;
 }
 @fragment fn fragment(input: Output) -> @location(0) vec4<f32> {
+ if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  return textureSample(color_texture, color_sampler, input.uv);
 }
 
@@ -127,12 +128,14 @@ fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>
  return clamp(base_rgb + accum, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 @fragment fn fragment_lab(input: Output) -> @location(0) vec4<f32> {
+ if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
  let color = lab_color(input, textureSample(color_texture, color_sampler, input.uv), normal);
  return vec4<f32>(apply_dynamic_lights(input.world, normal, color.rgb), color.a);
 }
 // Host inspection cutoff, not reconstructed original alpha-test behavior.
 @fragment fn fragment_inspection_cutout(input: Output) -> @location(0) vec4<f32> {
+ if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
  let color = textureSample(color_texture, color_sampler, input.uv);
  if color.a < 0.5 { discard; }
@@ -178,21 +181,23 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
  let ground_env = mix(horizon * 0.55, ground, pow(down_t, 0.55));
  var env_rgb = mix(ground_env, sky_env, smoothstep(-0.08, 0.08, r.y));
  if lab.planar_reflection.x > 0.5 {
-   var refl_uv = frag_pos / max(lab.viewport_wind.xy, vec2<f32>(1.0));
-   if abs(normal.y) > 0.85 {
+   let plane_dist = abs(world.y - lab.planar_reflection.y);
+   let planar_weight = (1.0 - smoothstep(1.5, 4.0, plane_dist)) * smoothstep(0.85, 0.94, abs(normal.y));
+   if planar_weight > 0.001 {
+     var refl_uv = frag_pos / max(lab.viewport_wind.xy, vec2<f32>(1.0));
      let t = lab.eye_time.w;
      let ripple = lab.planar_reflection.z;
      refl_uv += vec2<f32>(
        sin(world.x * 1.3 + t * 2.4) * cos(world.z * 1.1 - t * 1.9),
        cos(world.z * 1.4 + t * 2.1) * sin(world.x * 0.9 + t * 1.7),
      ) * ripple;
+     refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
+     var planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
+     if lab.viewport_wind.w != 0.0 {
+       planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
+     }
+     env_rgb = mix(env_rgb, clamp(planar_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.85 * planar_weight);
    }
-   refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
-   var planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
-   if lab.viewport_wind.w != 0.0 {
-     planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
-   }
-   env_rgb = mix(env_rgb, clamp(planar_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.85);
  }
  let sun_raw = lab.sun_direction_ambient.xyz;
  let sun_len = length(sun_raw);
@@ -207,6 +212,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
 }
 
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {
+ if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
  let color = lab_color(input, original_color(input), normal);
  let lit = apply_dynamic_lights(input.world, normal, color.rgb);
@@ -216,6 +222,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
 // An sRGB attachment encodes shader RGB on write. Decode the original code
 // values here so opaque Original draws retain their source color bytes.
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
+ if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
  let lit = lab_color(input, original_color(input), normal);
  let dynamic_lit = apply_dynamic_lights(input.world, normal, lit.rgb);

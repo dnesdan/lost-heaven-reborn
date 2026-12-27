@@ -1,6 +1,6 @@
 # Progress
 
-## Current state (Milestones 36–43)
+## Current state (Milestones 36–49)
 
 The standalone Rust engine is playable today on Vulkan / Direct3D 12
 (`WGPU_BACKEND=dx12`) / Metal (defaults to Vulkan on Windows) across **all 79/79 retail
@@ -81,13 +81,44 @@ with **zero stubs**.
   + `SaveGameActorHead` records for player, 6 weapon slots, car, enemies,
   Extreme, police, and championship, loaded directly on *Nahrát hru* without
   needing `.lhrsave`).
+- **M45 (`1bd2381` — Installed Circuit Racing, Active 3D Police Pursuit &
+  Damage Persistence):** installed Autodrom circuit racing with 3D rivals,
+  active 3D police vehicle pursuit, and vehicle damage/destruction state
+  preserved across saves.
+- **M46 (`c5d805a` — Native `scene2.bin` Campaign VM Across Chapters):**
+  native campaign VM execution across chapters covering `CARLIGHT` (opcodes
+  193–197), `EMITPARTICLE`/`STOPPARTICLE`, synchronous `CAR_EXPLOSION` with
+  occupant death, `VECT_SET`/`COLL_TESTLINE`, traffic visibility, door/office
+  waypoint pathing, garage & inventory chapter transitions, and repeated-time
+  5DS animation sampling.
+- **M47 (`b3e72a8` — Full 15-Weapon Arsenal, City Services & Binary Save v3):**
+  full 15-weapon `predmety.def` arsenal with `HumanWeaponStance::Rifle`
+  (`0x0800`), `[`/`]` & mouse-wheel weapon cycling, Mosin-Nagant telescopic
+  sniper scope (`Z` toggle, FOV zoom & reticle overlay), `city_services.rs`
+  (Gas Station refueling `[G]` `$25`, Salieri's Garage `F6` with up to 25
+  stored cars + 19 Extreme prototypes, Yellow Pete's Gunshop `F7` with
+  Freeride cash economy), and backwards-compatible binary save v3 extensions
+  (`GAR1`/`ARS1`) & `LHR_SAVE_V2`.
+- **M48 (`b3e72a8` — Planar Reflections, WorldFX Projectors, Height Fog,
+  Quality Options & 4K/Ultrawide HUD):** `lhr-render` opt-in half-res planar
+  mirror/water reflections (bit-identical when disabled), depth-biased
+  ground-projected `HeadlightCone`, scorch `Decal`, and `Lensflare` WorldFX
+  (kinds 8–10), `I3DLIGHT_LAYEREDFOG` height fog, MSAA 4× / anisotropic
+  filtering (1×/4×/16×) / draw-distance multiplier in `LHR_OPTIONS_V2`
+  (9-item Options menu), and responsive 1080p/1440p/4K/ultrawide HUD scaling
+  with objective-card clearance.
+- **M49 (`b3e72a8` — 3D Stereo Audio Panning, City Radio, Upstream Parity &
+  E2E Smoke Harness):** constant-power 3D stereo audio panning
+  (`stereo_pan_gains` & `SpatialAudioSources`), 14-track Lost Heaven city
+  radio switching (`N`/`B`), upstream `mafia-re` parity verified at `2a0d9f5`
+  (0 new upstream commits), and automated synthetic + retail E2E smoke harness
+  (`crates/lhr-engine/tests/e2e_smoke_harness.rs`).
 
 **Remaining long-term native parity work** (detailed in [GOALS](GOALS.md) and
 [COVERAGE](../COVERAGE.md)): full native-script-only campaign execution without
-Rust host helpers, hardware planar mirror render-to-texture and dynamic D3D8
-shadow maps, binary cross-compatibility with arbitrary retail `Game.exe`
-mid-mission VM/script save snapshots, and macOS/Linux interactive audio
-verification.
+Rust host helpers, dynamic D3D8 shadow maps, binary cross-compatibility with
+arbitrary retail `Game.exe` mid-mission VM/script save snapshots, and
+macOS/Linux interactive audio verification.
 
 The live function rewrite dashboard is generated into [README.md](../README.md)
 by `scripts/rewrite_progress.py`. Full commit history lives in `git log`; the
