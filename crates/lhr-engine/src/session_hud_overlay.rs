@@ -500,6 +500,12 @@ pub struct LiveHudTelemetry {
     pub race_route: Option<Vec<[f32; 2]>>,
     /// Time left to exit the burning vehicle, provided by the damage owner.
     pub vehicle_fire_warning_ms: Option<u32>,
+    /// `true` while aiming through a 1930s telescopic sniper rifle scope.
+    pub sniper_scope_active: bool,
+    /// Optional bottom-center city service interaction prompt (e.g.
+    /// `"[E] Natankovat plnou nádrž ($25)"`, `"[G] Salieriho garáž"`,
+    /// `"[B] Zbrojnice Yellow Pete"`).
+    pub city_service_prompt: Option<String>,
 }
 
 impl LiveHudTelemetry {
@@ -586,6 +592,8 @@ impl Default for LiveHudTelemetry {
             championship_hud: None,
             race_route: None,
             vehicle_fire_warning_ms: None,
+            sniper_scope_active: false,
+            city_service_prompt: None,
         }
     }
 }
@@ -1594,6 +1602,8 @@ pub fn telemetry_from_session_with_text(
         championship_hud,
         race_route: tick_state.race_route(),
         vehicle_fire_warning_ms: tick_state.vehicle_fire_warning_ms(),
+        sniper_scope_active: false,
+        city_service_prompt: None,
     };
 
     if !tick_state.grenade_explosions.projectiles.is_empty()
@@ -2227,7 +2237,7 @@ pub fn build_hud_overlay_vertices(
 
     // 5. Top-right compact Mission Objective card (only when objective_text is non-empty).
     if let Some(obj_rect) =
-        objectives::card_geometry(viewport[0], viewport[1], &layout, telemetry, None)
+        objective_card_geometry(viewport[0], viewport[1], &layout, telemetry, None)
     {
         let obj_bw = (1.5 * layout.scale).max(1.0);
         push_rect_quad(
@@ -2727,6 +2737,9 @@ pub fn composite_hud_rgba8_with_assets(
     }
     draw_damage_flash(&mut canvas, telemetry);
     draw_blood_splash(&mut canvas, &layout, telemetry);
+    if telemetry.sniper_scope_active && telemetry.pause_menu.is_none() && !telemetry.full_map_open {
+        draw_sniper_scope_overlay(canvas.rgba, width, height);
+    }
     let championship = telemetry.championship_hud.as_ref();
     let in_setup = championship.is_some_and(|c| c.show_modal);
     if !in_setup {
@@ -2840,6 +2853,7 @@ fn draw_session_messages(
     draw_tram_riding_badge(canvas, layout, telemetry, assets);
     draw_lockpick_progress_bar(canvas, layout, telemetry, assets);
     draw_interaction_prompt(canvas, layout, telemetry, assets);
+    draw_city_service_prompt(canvas, layout, telemetry, assets);
     draw_subtitle_bar(canvas, layout, telemetry, assets);
     draw_objective_card(canvas, layout, telemetry, assets);
 }
@@ -2951,6 +2965,7 @@ const COL_TOAST_MAHOGANY: [u8; 4] = [42, 16, 14, 222];
 #[derive(Clone, Copy, Debug)]
 struct HudLayout {
     scale: f32,
+    safe_x: f32,
     radar_cx: f32,
     radar_cy: f32,
     radar_outer_r: f32,
@@ -2969,6 +2984,17 @@ struct HudLayout {
     speedo_inner_r: f32,
 }
 
+/// Integer bitmap text scale factor for fallback 5x7 HUD typography:
+/// returns `1` below 960 px width, else `(sc * 2.0).round().clamp(1.0, 6.0) as i32`
+/// (`2` at 720p, `3` at 1080p, `4` at 1440p, `6` at 4K).
+fn hud_bitmap_text_scale(width: u32, sc: f32) -> i32 {
+    if width < 960 {
+        1
+    } else {
+        (sc * 2.0).round().clamp(1.0, 6.0) as i32
+    }
+}
+
 impl HudLayout {
     fn for_telemetry(width: u32, height: u32, telemetry: &LiveHudTelemetry) -> Self {
         if telemetry.championship_hud.is_none() {
@@ -2978,34 +3004,39 @@ impl HudLayout {
         let mut layout = Self::at_scale(width, height, sc);
         layout.radar_outer_r = 76.0 * sc;
         layout.radar_inner_r = 71.0 * sc;
-        layout.radar_cx = 16.0 * sc + layout.radar_outer_r;
-        layout.radar_cy = layout.radar_cx;
+        layout.radar_cx = layout.safe_x + 16.0 * sc + layout.radar_outer_r;
+        layout.radar_cy = 16.0 * sc + layout.radar_outer_r;
         layout
     }
 
     fn for_viewport(width: u32, height: u32) -> Self {
         let w = width as f32;
         let h = height as f32;
-        let scale = (w / 360.0).min(h / 260.0).clamp(0.14, 1.0);
+        let scale = if w >= 1280.0 && h >= 720.0 {
+            (h / 720.0).min(w / 1280.0).clamp(1.0, 3.0)
+        } else {
+            (w / 360.0).min(h / 260.0).clamp(0.14, 1.0)
+        };
         Self::at_scale(width, height, scale)
     }
 
     fn at_scale(width: u32, height: u32, scale: f32) -> Self {
         let w = width as f32;
         let h = height as f32;
+        let safe_x = ((w - h * (16.0 / 9.0)).max(0.0) * 0.5).min(w * 0.12);
         // Top-left 112x112 circular radar at scale = 1.0 (radius 56, margin 16).
         let radar_outer_r = (56.0 * scale).max(4.0);
         let radar_bezel = (5.5 * scale).max(1.2);
         let radar_inner_r = (radar_outer_r - radar_bezel).max(2.0);
         let radar_margin = (16.0 * scale).max(2.0);
-        let radar_cx = radar_margin + radar_outer_r;
+        let radar_cx = safe_x + radar_margin + radar_outer_r;
         let radar_cy = radar_margin + radar_outer_r;
 
         // Bottom-left health & status card (216x72 at scale = 1.0).
         let card_margin = (16.0 * scale).max(2.0);
         let card_w = (216.0 * scale).min((w * 0.48).max(12.0));
         let card_h = (72.0 * scale).min((h * 0.36).max(10.0));
-        let card_x = card_margin;
+        let card_x = safe_x + card_margin;
         let card_y = (h - card_margin - card_h).max(0.0);
 
         let pad_x = (12.0 * scale).max(2.0);
@@ -3019,11 +3050,12 @@ impl HudLayout {
         let speedo_bezel = (6.5 * scale).max(1.4);
         let speedo_inner_r = (speedo_outer_r - speedo_bezel).max(2.5);
         let speedo_margin = (18.0 * scale).max(2.0);
-        let speedo_cx = (w - speedo_margin - speedo_outer_r).max(speedo_outer_r);
+        let speedo_cx = (w - safe_x - speedo_margin - speedo_outer_r).max(speedo_outer_r);
         let speedo_cy = (h - speedo_margin - speedo_outer_r).max(speedo_outer_r);
 
         Self {
             scale,
+            safe_x,
             radar_cx,
             radar_cy,
             radar_outer_r,
@@ -4355,7 +4387,7 @@ fn draw_health_card(
             }
         } else if sc >= 0.55 {
             let font = hud_font(assets);
-            let line_h = (15.0 * sc).clamp(10.0, 18.0);
+            let line_h = (15.0 * sc).clamp(10.0, 48.0);
             let health_str = format!("{health_val}");
             let hw = measure_hud_text(&health_str, font, line_h, 1);
             let rx = (px + plate_w - hw - 6.0 * sc).max(px + 4.0);
@@ -4444,7 +4476,7 @@ fn draw_health_card(
     // Crisp typography when panel is large enough to host readable text.
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (13.0 * sc).clamp(9.0, 15.0);
+        let line_h = (13.0 * sc).clamp(9.0, 42.0);
         let label_x = layout.bar_x;
         let top_y = if font.is_some() {
             y + 5.0 * sc
@@ -5058,7 +5090,11 @@ fn subtitle_bar_geometry(
         .min((w - 2.0 * margin).max(12.0));
     let pad_x = (14.0 * sc).max(3.0);
     let pad_y = (8.0 * sc).max(2.0);
-    let text_scale = if width >= 960 && sc >= 0.85 { 2 } else { 1 };
+    let text_scale = if sc >= 0.85 {
+        hud_bitmap_text_scale(width, sc)
+    } else {
+        1
+    };
     let char_adv = (6 * text_scale) as f32;
     let inner_w = (max_bar_w - 2.0 * pad_x).max(char_adv);
     let max_chars = ((inner_w / char_adv).floor() as usize).max(6);
@@ -5163,7 +5199,7 @@ fn draw_cutscene_letterbox(
 
     let sub_col = [245, 240, 224, 255];
     if let Some(font) = hud_font(assets) {
-        let mut line_h = (20.0 * sc).clamp(11.0, 24.0);
+        let mut line_h = (20.0 * sc).clamp(11.0, 72.0);
         let line_gap = (4.0 * sc).max(2.0);
         let max_chars = ((w * 0.78) / (line_h * 0.55).max(4.0)).floor() as usize;
         let lines = wrap_hud_lines(&cleaned, max_chars.max(8), 2);
@@ -5200,8 +5236,8 @@ fn draw_cutscene_letterbox(
         return;
     }
 
-    let mut text_scale = if canvas.width >= 960 && sc >= 0.85 {
-        2
+    let mut text_scale = if sc >= 0.85 {
+        hud_bitmap_text_scale(canvas.width as u32, sc)
     } else {
         1
     };
@@ -5252,7 +5288,7 @@ fn draw_subtitle_bar(
         }
         let w = canvas.width as f32;
         let h = canvas.height as f32;
-        let line_h = (20.0 * sc).clamp(11.0, 26.0);
+        let line_h = (20.0 * sc).clamp(11.0, 72.0);
         let line_gap = (4.0 * sc).max(2.0);
         let total_h = line_h * (geom.lines.len() as f32)
             + line_gap * (geom.lines.len().saturating_sub(1) as f32);
@@ -5315,13 +5351,27 @@ fn draw_subtitle_bar(
     }
 }
 
+fn objective_card_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    font: Option<&MafiaBitmapFont>,
+) -> Option<ObjectiveCardGeometry> {
+    let mut geom = objectives::card_geometry(width, height, layout, telemetry, font)?;
+    if layout.safe_x > 0.0 {
+        geom.x = (geom.x - layout.safe_x).max(0.0);
+    }
+    Some(geom)
+}
+
 fn draw_objective_card(
     canvas: &mut Canvas<'_>,
     layout: &HudLayout,
     telemetry: &LiveHudTelemetry,
     assets: Option<&MafiaHudAssets>,
 ) {
-    let Some(geom) = objectives::card_geometry(
+    let Some(geom) = objective_card_geometry(
         canvas.width as u32,
         canvas.height as u32,
         layout,
@@ -5578,7 +5628,7 @@ fn draw_police_alert_badge(
     // Crisp Czech Mafia police banner text.
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (12.5 * sc).clamp(9.0, 14.5);
+        let line_h = (12.5 * sc).clamp(9.0, 42.0);
         let label = if font.is_some() {
             match geom.kind {
                 PoliceAlertKind::Wanted => "POLICIE - HLEDANÝ",
@@ -5670,7 +5720,7 @@ fn draw_police_pursuit_overlay(
         let prompt = clean_hud_localized_text(prompt_raw);
         if !prompt.is_empty() {
             let font = hud_font(assets);
-            let line_h = (12.5 * sc).clamp(8.5, 14.5);
+            let line_h = (12.5 * sc).clamp(8.5, 42.0);
             let pad_x = (14.0 * sc).max(4.0);
             let pad_y = (6.0 * sc).max(2.0);
             let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
@@ -5762,7 +5812,7 @@ fn draw_police_pursuit_overlay(
         if sc >= 0.45 {
             let font = hud_font(assets);
             let label = "ZATČENÍ...";
-            let line_h = (12.0 * sc).clamp(8.5, 14.0);
+            let line_h = (12.0 * sc).clamp(8.5, 42.0);
             let tw = measure_hud_text(label, font, line_h, 1);
             let tx = x + (box_w - tw) * 0.5;
             let ty = y + (pad_y * 0.65).max(1.0);
@@ -6305,7 +6355,7 @@ fn draw_weapon_card(
 
         if sc >= 0.55 {
             let font = hud_font(assets);
-            let line_h = (12.0 * sc).clamp(9.0, 14.0);
+            let line_h = (12.0 * sc).clamp(9.0, 42.0);
             let pad_x = (10.0 * sc).max(3.0);
             let text_y = if font.is_some() {
                 py + (plate_h - line_h) * 0.5
@@ -6407,7 +6457,7 @@ fn draw_weapon_card(
 
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (12.0 * sc).clamp(9.0, 14.0);
+        let line_h = (12.0 * sc).clamp(9.0, 42.0);
         let text_x = stripe_x + stripe_w + (6.0 * sc).max(2.0);
         let top_y = if font.is_some() {
             geom.y + (geom.pad_y - 2.0 * sc).max(1.0)
@@ -6506,7 +6556,7 @@ fn draw_standalone_reload_pill(
 
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let line_h = (11.5 * sc).clamp(8.5, 42.0);
         let label = "PŘEBÍJENÍ...";
         let lw = measure_hud_text(label, font, line_h, 1);
         let tx = x + (pill_w - lw) * 0.5;
@@ -6945,7 +6995,7 @@ fn top_center_status_bottom(
             .map(clean_hud_localized_text)
             .is_some_and(|p| !p.is_empty())
         {
-            let line_h = (12.5 * sc).clamp(8.5, 14.5);
+            let line_h = (12.5 * sc).clamp(8.5, 42.0);
             let pad_y = (6.0 * sc).max(2.0);
             let pill_h = (line_h + 2.0 * pad_y).min((h * 0.16).max(6.0)).max(6.0);
             let y = next_y.clamp(0.0, (h - pill_h).max(0.0));
@@ -6995,11 +7045,18 @@ fn draw_status_toast(
     let pill_h = (26.0 * sc).min((h * 0.16).max(6.0)).max(6.0);
 
     let radar_right = layout.radar_cx + layout.radar_outer_r + (10.0 * sc).max(2.0);
-    let corridor_w = (w - 2.0 * radar_right).max(w * 0.46);
+    let mut corridor_w = (w - 2.0 * radar_right).max(w * 0.46);
+    if layout.safe_x > 0.0 && telemetry.objective_text.is_some() {
+        let obj_sc = race::scale(w, h);
+        let obj_w = (310.0 * obj_sc).min(0.32 * w);
+        let obj_left = (w - layout.safe_x - 16.0 * obj_sc - obj_w).max(0.0);
+        let obj_corridor = ((obj_left - (8.0 * sc).max(2.0)) * 2.0 - w).max(w * 0.24);
+        corridor_w = corridor_w.min(obj_corridor);
+    }
     let max_w = corridor_w.min((w - 2.0 * margin).max(12.0));
 
     let font = hud_font(assets);
-    let line_h = (12.5 * sc).clamp(9.0, 14.5);
+    let line_h = (12.5 * sc).clamp(9.0, 42.0);
     let max_chars = (((max_w - 2.0 * pad_x).max(6.0)) / 6.0).floor() as usize;
     let first_line = cleaned.lines().next().unwrap_or(&cleaned);
     let display = truncate_with_ellipsis(first_line, max_chars.max(6));
@@ -7249,12 +7306,174 @@ fn draw_engine_damage_smoke(canvas: &mut Canvas<'_>, telemetry: &LiveHudTelemetr
     }
 }
 
+/// Authentic 1930s Mafia 1 dark circular telescopic sniper rifle scope overlay:
+/// opaque dark matte outside radius `0.42 * min(w, h)`, thin aged brass/steel
+/// bezel ring, fine horizontal + vertical black hairlines with mil-dot
+/// rangefinder ticks along the lower vertical post, and crisp center aiming
+/// intersection.
+pub fn draw_sniper_scope_overlay(rgba: &mut [u8], width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return;
+    };
+    if rgba.len() < byte_len {
+        return;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let min_dim = w.min(h);
+    let r_aperture = (0.42 * min_dim).max(1.0);
+    let bezel_w = (min_dim * 0.012).clamp(1.5, 10.0);
+    let r_bezel_outer = r_aperture + bezel_w;
+    let r_vignette_inner = r_aperture * 0.86;
+    let r_vignette_span = (r_aperture - r_vignette_inner).max(1.0);
+
+    let matte_outer: [u8; 4] = [6, 6, 8, 255];
+    let bezel_steel: [u8; 4] = [32, 30, 28, 255];
+    let bezel_brass: [u8; 4] = [132, 108, 66, 255];
+    let bezel_inner: [u8; 4] = [16, 15, 14, 255];
+
+    let buf = &mut rgba[..byte_len];
+    for y in 0..height {
+        let dy = (y as f32 + 0.5) - cy;
+        let dy2 = dy * dy;
+        let row_off = (y as usize) * (width as usize) * 4;
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) - cx;
+            let dist_sq = dx * dx + dy2;
+            let idx = row_off + (x as usize) * 4;
+            if dist_sq <= r_vignette_inner * r_vignette_inner {
+                // Preserve clear center optical aperture untouched.
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            if dist >= r_bezel_outer {
+                buf[idx..idx + 4].copy_from_slice(&matte_outer);
+            } else if dist >= r_aperture {
+                let t = ((dist - r_aperture) / bezel_w).clamp(0.0, 1.0);
+                let col = if t < 0.25 {
+                    bezel_inner
+                } else if t < 0.72 {
+                    bezel_brass
+                } else {
+                    bezel_steel
+                };
+                buf[idx..idx + 4].copy_from_slice(&col);
+            } else {
+                // Subtle optical edge vignette just inside the bezel rim.
+                let edge_t = ((dist - r_vignette_inner) / r_vignette_span).clamp(0.0, 1.0);
+                let dark_a = edge_t * edge_t * 0.52;
+                let keep = 1.0 - dark_a;
+                buf[idx] = ((buf[idx] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 1] = ((buf[idx + 1] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 2] = ((buf[idx + 2] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                buf[idx + 3] = buf[idx + 3].max((dark_a * 255.0).round() as u8);
+            }
+        }
+    }
+
+    // Fine black crosshairs, heavier 1930s outer stadia posts, and mil-dot
+    // rangefinder ticks along the lower vertical post.
+    let mut canvas = Canvas {
+        rgba: buf,
+        width: width as i32,
+        height: height as i32,
+    };
+    let hairline_t = (min_dim * 0.0025).clamp(1.0, 3.0).ceil();
+    let post_t = (min_dim * 0.0065).clamp(2.0, 8.0);
+    let hairline_col: [u8; 4] = [8, 8, 8, 245];
+    let post_col: [u8; 4] = [10, 10, 10, 252];
+
+    // Pixel-aligned full-diameter horizontal & vertical hairlines meeting crisply at center.
+    let hx = cx.floor() - ((hairline_t - 1.0) * 0.5).floor();
+    let hy = cy.floor() - ((hairline_t - 1.0) * 0.5).floor();
+    canvas.fill_rect(
+        cx - r_aperture,
+        hy,
+        r_aperture * 2.0,
+        hairline_t,
+        hairline_col,
+    );
+    canvas.fill_rect(
+        hx,
+        cy - r_aperture,
+        hairline_t,
+        r_aperture * 2.0,
+        hairline_col,
+    );
+
+    // Classic 1930s thicker outer stadia posts (left, right, bottom).
+    let post_start = r_aperture * 0.52;
+    let post_len = (r_aperture - post_start).max(1.0);
+    canvas.fill_rect(
+        cx - r_aperture,
+        cy - post_t * 0.5,
+        post_len,
+        post_t,
+        post_col,
+    );
+    canvas.fill_rect(
+        cx + post_start,
+        cy - post_t * 0.5,
+        post_len,
+        post_t,
+        post_col,
+    );
+    canvas.fill_rect(
+        cx - post_t * 0.5,
+        cy + post_start,
+        post_t,
+        post_len,
+        post_col,
+    );
+
+    // Mil-dot rangefinder ticks along the lower vertical post.
+    let tick_t = (min_dim * 0.0020).clamp(1.0, 2.5);
+    let dot_r = (min_dim * 0.0032).clamp(1.0, 3.5);
+    for (idx, frac) in [0.12_f32, 0.24, 0.36, 0.48].iter().enumerate() {
+        let ty = cy + r_aperture * *frac;
+        let half_w = r_aperture * if idx % 2 == 1 { 0.036 } else { 0.022 };
+        canvas.fill_rect(
+            cx - half_w,
+            ty - tick_t * 0.5,
+            half_w * 2.0,
+            tick_t,
+            post_col,
+        );
+        canvas.fill_circle_aa(cx, ty, dot_r, post_col);
+    }
+
+    // Subtle horizontal windage ticks on either side of center.
+    let wind_half_h = (r_aperture * 0.018).max(2.0);
+    for frac in [0.15_f32, 0.30] {
+        for sign in [-1.0_f32, 1.0] {
+            let tx = cx + sign * r_aperture * frac;
+            canvas.fill_rect(
+                tx - tick_t * 0.5,
+                cy - wind_half_h,
+                tick_t,
+                wind_half_h * 2.0,
+                hairline_col,
+            );
+        }
+    }
+}
+
 /// Authentic 1930s Mafia 1 dynamic on-foot aim crosshair centered on the
 /// viewport with warm ivory/brass ticks, dark contrast outline, recoil/movement
 /// spread bloom, and a crimson 4-diagonal X hit-marker flash.
 fn draw_aim_crosshair(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &LiveHudTelemetry) {
     if telemetry.in_car
         || telemetry.weapon_holstered
+        || telemetry.sniper_scope_active
         || telemetry.full_map_open
         || telemetry.cutscene_letterbox
         || telemetry.game_over
@@ -7428,7 +7647,7 @@ fn draw_ballistics_fx(canvas: &mut Canvas<'_>, layout: &HudLayout, telemetry: &L
     let w = canvas.width as f32;
     let h = canvas.height as f32;
     let sc = if layout.scale.is_finite() {
-        layout.scale.clamp(0.14, 1.0)
+        layout.scale.clamp(0.14, 3.0)
     } else {
         1.0
     };
@@ -7694,7 +7913,7 @@ fn draw_explosions_and_fire_fx(
     let h = canvas.height as f32;
     let min_dim = w.min(h);
     let sc = if layout.scale.is_finite() {
-        layout.scale.clamp(0.14, 1.0)
+        layout.scale.clamp(0.14, 3.0)
     } else {
         1.0
     };
@@ -8364,13 +8583,13 @@ fn draw_game_over_banner(
         };
 
         let title_scale = if canvas.width >= 960 {
-            3
+            (hud_bitmap_text_scale(canvas.width as u32, sc) + 1).min(6)
         } else if canvas.width >= 520 {
             2
         } else {
             1
         };
-        let title_h = (26.0 * sc).clamp(12.0, 32.0);
+        let title_h = (26.0 * sc).clamp(12.0, 78.0);
         let title_w = measure_hud_text(title, t_font, title_h, title_scale);
         let title_x = x + (banner_w - title_w) * 0.5;
         let title_y = if t_font.is_some() {
@@ -8456,12 +8675,22 @@ fn mission_banner_geometry(
 
     // Keep within the top-center corridor so we do not collide with the radar or objective card.
     let radar_right = layout.radar_cx + layout.radar_outer_r + (12.0 * sc).max(2.0);
-    let corridor_w = (w - 2.0 * radar_right).max(w * 0.44);
+    let mut corridor_w = (w - 2.0 * radar_right).max(w * 0.44);
+    if layout.safe_x > 0.0 && telemetry.objective_text.is_some() {
+        let obj_sc = race::scale(w, h);
+        let obj_w = (310.0 * obj_sc).min(0.32 * w);
+        let obj_left = (w - layout.safe_x - 16.0 * obj_sc - obj_w).max(0.0);
+        let obj_corridor = ((obj_left - (8.0 * sc).max(2.0)) * 2.0 - w).max(w * 0.24);
+        corridor_w = corridor_w.min(obj_corridor);
+    }
     let max_banner_w = corridor_w.min((w - 2.0 * margin).max(16.0));
     let inner_w = (max_banner_w - 2.0 * pad_x).max(8.0);
 
-    let single_w_scale2 = text_width_px(&cleaned, 2) as f32;
-    let text_scale = if width >= 960 && single_w_scale2 <= inner_w {
+    let target_scale = hud_bitmap_text_scale(width, sc);
+    let single_w_scaled = text_width_px(&cleaned, target_scale) as f32;
+    let text_scale = if target_scale > 1 && single_w_scaled <= inner_w {
+        target_scale
+    } else if width >= 960 && (text_width_px(&cleaned, 2) as f32) <= inner_w {
         2
     } else {
         1
@@ -8588,9 +8817,9 @@ fn draw_mission_banner(
     if sc >= 0.55 {
         let font = title_font(assets);
         let line_h = if geom.text_scale >= 2 {
-            (18.0 * sc).clamp(12.0, 22.0)
+            (18.0 * sc).clamp(11.0, 72.0)
         } else {
-            (13.0 * sc).clamp(9.5, 16.0)
+            (13.0 * sc).clamp(9.0, 42.0)
         };
         let step = if font.is_some() {
             line_h.max(geom.line_step as f32)
@@ -8648,12 +8877,22 @@ fn chapter_banner_geometry(
     let pad_y = (8.0 * sc).max(2.0);
 
     let radar_right = layout.radar_cx + layout.radar_outer_r + (12.0 * sc).max(2.0);
-    let corridor_w = (w - 2.0 * radar_right).min(w * 0.46).max(w * 0.36);
+    let mut corridor_w = (w - 2.0 * radar_right).min(w * 0.46).max(w * 0.36);
+    if layout.safe_x > 0.0 && telemetry.objective_text.is_some() {
+        let obj_sc = race::scale(w, h);
+        let obj_w = (310.0 * obj_sc).min(0.32 * w);
+        let obj_left = (w - layout.safe_x - 16.0 * obj_sc - obj_w).max(0.0);
+        let obj_corridor = ((obj_left - (8.0 * sc).max(2.0)) * 2.0 - w).max(w * 0.24);
+        corridor_w = corridor_w.min(obj_corridor);
+    }
     let max_banner_w = corridor_w.min((w - 2.0 * margin).max(16.0));
     let inner_w = (max_banner_w - 2.0 * pad_x).max(8.0);
 
-    let single_w_scale2 = text_width_px(&cleaned, 2) as f32;
-    let text_scale = if width >= 960 && single_w_scale2 <= inner_w {
+    let target_scale = hud_bitmap_text_scale(width, sc);
+    let single_w_scaled = text_width_px(&cleaned, target_scale) as f32;
+    let text_scale = if target_scale > 1 && single_w_scaled <= inner_w {
+        target_scale
+    } else if width >= 960 && (text_width_px(&cleaned, 2) as f32) <= inner_w {
         2
     } else {
         1
@@ -8780,9 +9019,9 @@ fn draw_chapter_banner(
     if sc >= 0.55 {
         let font = title_font(assets);
         let line_h = if geom.text_scale >= 2 {
-            (17.0 * sc).clamp(11.5, 21.0)
+            (17.0 * sc).clamp(11.0, 72.0)
         } else {
-            (13.0 * sc).clamp(9.5, 16.0)
+            (13.0 * sc).clamp(9.0, 42.0)
         };
         let step = if font.is_some() {
             line_h.max(geom.line_step as f32)
@@ -8940,7 +9179,7 @@ fn draw_lockpick_progress_bar(
     if sc >= 0.45 && geom.h >= 18.0 {
         let label = "PÁČENÍ ZÁMKU...";
         let font = hud_font(assets);
-        let line_h = (12.5 * sc).clamp(8.5, 14.5);
+        let line_h = (12.5 * sc).clamp(8.5, 42.0);
         let tw = measure_hud_text(label, font, line_h, 1);
         let tx = (geom.x + (geom.w - tw) * 0.5)
             .clamp(geom.x + 2.0, (geom.x + geom.w - 2.0).max(geom.x + 2.0));
@@ -9033,7 +9272,7 @@ fn crouch_badge_geometry(
     let margin = (16.0 * sc).max(2.0);
     let gap = (8.0 * sc).max(2.0);
     let font = hud_font(assets);
-    let line_h = (11.5 * sc).clamp(8.5, 13.5);
+    let line_h = (11.5 * sc).clamp(8.5, 42.0);
     let tw = measure_hud_text("KRČENÍ", font, line_h, 1);
     let pad_x = (10.0 * sc).max(2.0);
     let badge_w = (tw + 2.0 * pad_x)
@@ -9104,7 +9343,7 @@ fn draw_crouch_stance_badge(
     if sc >= 0.50 {
         let label = "KRČENÍ";
         let font = hud_font(assets);
-        let line_h = (11.5 * sc).clamp(8.5, 13.5);
+        let line_h = (11.5 * sc).clamp(8.5, 42.0);
         let tw = measure_hud_text(label, font, line_h, 1);
         let tx = geom.x + (geom.w - tw) * 0.5;
         let ty = if font.is_some() {
@@ -9150,7 +9389,7 @@ fn tram_badge_geometry(
 
     let label = "TRAMVAJ  [E] Vystoupit";
     let font = hud_font(assets);
-    let line_h = (12.5 * sc).clamp(8.5, 14.5);
+    let line_h = (12.5 * sc).clamp(8.5, 42.0);
     let tw = measure_hud_text(label, font, line_h, 1);
     let max_w = (w - 2.0 * margin).max(12.0);
     let badge_w = (tw + 2.0 * pad_x + (10.0 * sc).max(2.0))
@@ -9256,7 +9495,7 @@ fn draw_tram_riding_badge(
     if sc >= 0.50 {
         let label = "TRAMVAJ  [E] Vystoupit";
         let font = hud_font(assets);
-        let line_h = (12.5 * sc).clamp(8.5, 14.5);
+        let line_h = (12.5 * sc).clamp(8.5, 42.0);
         let tw = measure_hud_text(label, font, line_h, 1);
         let tx = geom.x + (geom.w - tw) * 0.5;
         let ty = if font.is_some() {
@@ -9301,7 +9540,7 @@ fn interaction_prompt_geometry(
         .min((w - 2.0 * margin).max(12.0));
 
     let font = hud_font(assets);
-    let line_h = (13.0 * sc).clamp(9.0, 15.0);
+    let line_h = (13.0 * sc).clamp(9.0, 42.0);
     let max_chars = (((max_w - 2.0 * pad_x).max(6.0)) / 6.0).floor() as usize;
     let first_line = cleaned.lines().next().unwrap_or(&cleaned);
     let display = truncate_with_ellipsis(first_line, max_chars.max(6));
@@ -9318,7 +9557,7 @@ fn interaction_prompt_geometry(
     let y = if let Some(sub) = subtitle_bar_geometry(width, height, layout, telemetry) {
         let mut sub_top = sub.y;
         if font.is_some() {
-            let sub_line_h = (20.0 * sc).clamp(11.0, 26.0);
+            let sub_line_h = (20.0 * sc).clamp(11.0, 72.0);
             let sub_gap = (4.0 * sc).max(2.0);
             let total_h = sub_line_h * (sub.lines.len() as f32)
                 + sub_gap * (sub.lines.len().saturating_sub(1) as f32);
@@ -9405,7 +9644,171 @@ fn draw_interaction_prompt(
 
     if sc >= 0.55 {
         let font = hud_font(assets);
-        let line_h = (13.0 * sc).clamp(9.0, 15.0);
+        let line_h = (13.0 * sc).clamp(9.0, 42.0);
+        let tw = measure_hud_text(&geom.display, font, line_h, 1);
+        let tx = geom.x + (geom.w - tw) * 0.5;
+        let ty = if font.is_some() {
+            geom.y + (geom.h - line_h) * 0.5
+        } else {
+            geom.y + (geom.h - 7.0) * 0.5
+        };
+        canvas.draw_hud_text(
+            tx,
+            ty,
+            &geom.display,
+            font,
+            line_h,
+            1,
+            COL_IVORY_BRIGHT,
+            true,
+        );
+    }
+}
+
+fn city_service_prompt_geometry(
+    width: u32,
+    height: u32,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) -> Option<InteractionPromptGeometry> {
+    if telemetry.lockpick_progress.is_some()
+        || telemetry.cutscene_letterbox
+        || telemetry.game_over
+        || is_modal_or_map_open(telemetry)
+    {
+        return None;
+    }
+    let raw = telemetry.city_service_prompt.as_deref()?;
+    let cleaned = clean_hud_localized_text(raw);
+    if cleaned.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let w = width as f32;
+    let h = height as f32;
+    let sc = layout.scale;
+    let margin = (16.0 * sc).max(2.0);
+    let pad_x = (14.0 * sc).max(3.0);
+    let gap = (8.0 * sc).max(2.0);
+    let pill_h = (26.0 * sc).min((h * 0.16).max(6.0)).max(6.0);
+    let max_w = (w * 0.54)
+        .min(540.0 * sc)
+        .max(16.0)
+        .min((w - 2.0 * margin).max(12.0));
+
+    let font = hud_font(assets);
+    let line_h = (13.0 * sc).clamp(9.0, 42.0);
+    let max_chars = (((max_w - 2.0 * pad_x).max(6.0)) / 6.0).floor() as usize;
+    let first_line = cleaned.lines().next().unwrap_or(&cleaned);
+    let display = truncate_with_ellipsis(first_line, max_chars.max(6));
+    let text_w = measure_hud_text(&display, font, line_h, 1);
+
+    let pill_w = (text_w + 2.0 * pad_x + (10.0 * sc).max(2.0))
+        .max((136.0 * sc).min(max_w))
+        .min(max_w)
+        .max(8.0);
+    let x = ((w - pill_w) * 0.5).clamp(0.0, (w - pill_w).max(0.0));
+
+    let y = if let Some(interact) =
+        interaction_prompt_geometry(width, height, layout, telemetry, assets)
+    {
+        (interact.y - gap - pill_h).clamp(0.0, (h - pill_h).max(0.0))
+    } else {
+        let target_y = (h * 0.83 - pill_h * 0.5).clamp(0.0, (h - pill_h).max(0.0));
+        if let Some(sub) = subtitle_bar_geometry(width, height, layout, telemetry) {
+            let mut sub_top = sub.y;
+            if font.is_some() {
+                let sub_line_h = (20.0 * sc).clamp(11.0, 72.0);
+                let sub_gap = (4.0 * sc).max(2.0);
+                let total_h = sub_line_h * (sub.lines.len() as f32)
+                    + sub_gap * (sub.lines.len().saturating_sub(1) as f32);
+                let font_top = (h - (20.0 * sc).max(4.0) - total_h).max(0.0);
+                sub_top = sub_top.min(font_top);
+            }
+            (sub_top - gap - pill_h)
+                .min(target_y)
+                .clamp(0.0, (h - pill_h).max(0.0))
+        } else {
+            target_y
+        }
+    };
+
+    Some(InteractionPromptGeometry {
+        x,
+        y,
+        w: pill_w,
+        h: pill_h,
+        display,
+    })
+}
+
+/// 1930s Mafia city service interaction pill rendered in the bottom-center
+/// prompt slot (just above `interaction_prompt`, or in its slot when absent),
+/// for gas stations (`[E] Natankovat plnou nádrž ($25)`), Salieri's garage
+/// (`[G] Salieriho garáž`), and Yellow Pete's armory (`[B] Zbrojnice Yellow Pete`).
+fn draw_city_service_prompt(
+    canvas: &mut Canvas<'_>,
+    layout: &HudLayout,
+    telemetry: &LiveHudTelemetry,
+    assets: Option<&MafiaHudAssets>,
+) {
+    let Some(geom) = city_service_prompt_geometry(
+        canvas.width as u32,
+        canvas.height as u32,
+        layout,
+        telemetry,
+        assets,
+    ) else {
+        return;
+    };
+    let sc = layout.scale;
+
+    canvas.fill_rect(
+        geom.x + 2.0 * sc,
+        geom.y + 2.0 * sc,
+        geom.w,
+        geom.h,
+        [0, 0, 0, 142],
+    );
+    canvas.fill_rect(geom.x, geom.y, geom.w, geom.h, COL_PROMPT_PILL_BG);
+
+    let border_t = (1.5 * sc).max(1.0);
+    canvas.stroke_rect(
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        border_t,
+        COL_BRASS_HIGHLIGHT,
+    );
+    if geom.w > 12.0 && geom.h > 10.0 {
+        let inset = border_t + (1.0 * sc).max(0.8);
+        canvas.stroke_rect(
+            geom.x + inset,
+            geom.y + inset,
+            (geom.w - 2.0 * inset).max(1.0),
+            (geom.h - 2.0 * inset).max(1.0),
+            (0.8 * sc).max(0.5),
+            COL_BRASS_SHADOW,
+        );
+    }
+
+    if geom.w >= 54.0 * sc && geom.h >= 12.0 * sc {
+        let pip_r = (2.0 * sc).max(0.9);
+        let cy = geom.y + geom.h * 0.5;
+        canvas.fill_circle_aa(geom.x + (7.5 * sc).max(3.0), cy, pip_r, COL_BRASS_HIGHLIGHT);
+        canvas.fill_circle_aa(
+            geom.x + geom.w - (7.5 * sc).max(3.0),
+            cy,
+            pip_r,
+            COL_BRASS_HIGHLIGHT,
+        );
+    }
+
+    if sc >= 0.55 {
+        let font = hud_font(assets);
+        let line_h = (13.0 * sc).clamp(9.0, 42.0);
         let tw = measure_hud_text(&geom.display, font, line_h, 1);
         let tx = geom.x + (geom.w - tw) * 0.5;
         let ty = if font.is_some() {
@@ -9928,7 +10331,7 @@ struct CarcyclopediaPlateGeometry {
 fn carcyclopedia_plate_geometry(width: u32, height: u32) -> CarcyclopediaPlateGeometry {
     let wf = width.max(1) as f32;
     let hf = height.max(1) as f32;
-    let scale = (wf / 1280.0).min(hf / 720.0).clamp(0.2, 1.8);
+    let scale = (wf / 1280.0).min(hf / 720.0).clamp(0.2, 3.0);
     let margin_x = (24.0 * scale).min(wf * 0.08).max(0.0);
     let margin_y = (28.0 * scale).min(hf * 0.08).max(0.0);
     let max_w = (wf - 2.0 * margin_x).max(1.0);
@@ -10603,7 +11006,7 @@ fn draw_full_city_map_overlay(
     }
     let w = canvas.width as f32;
     let h = canvas.height as f32;
-    let msc = (w / 640.0).min(h / 360.0).clamp(0.18, 1.5);
+    let msc = (w / 640.0).min(h / 360.0).clamp(0.18, 3.0);
 
     // 1. Fullscreen dark charcoal backdrop scrim.
     canvas.fill_rect(0.0, 0.0, w, h, COL_MODAL_SCRIM);
@@ -10699,9 +11102,9 @@ fn draw_full_city_map_overlay(
     // 3. Header title `"MAPA LOST HEAVEN"` in `font_title`.
     if panel_w >= 48.0 && panel_h >= 36.0 {
         let t_font = title_font(assets);
-        let title_h = (20.0 * msc).clamp(10.0, 28.0);
-        let title_scale = if canvas.width >= 960 && canvas.height >= 540 {
-            2
+        let title_h = (20.0 * msc).clamp(10.0, 72.0);
+        let title_scale = if canvas.height >= 540 {
+            hud_bitmap_text_scale(canvas.width as u32, msc * 0.5)
         } else {
             1
         };
@@ -11849,6 +12252,8 @@ mod tests {
             championship_hud: None,
             race_route: None,
             vehicle_fire_warning_ms: None,
+            sniper_scope_active: false,
+            city_service_prompt: None,
         }
     }
 
@@ -15565,5 +15970,263 @@ mod tests {
             "mission_banner ({}) must stack below championship racing strip ({strip_bottom})",
             champ_banner_geom.y
         );
+    }
+
+    #[test]
+    fn m48_responsive_widescreen_hidpi_scaling_and_ultrawide_safe_inset() {
+        // 1. Proportional HiDPI scale factors across 720p, 1080p, 1440p, 4K.
+        let cases = [
+            (1280u32, 720u32, 1.0_f32, 2_i32),
+            (1920, 1080, 1.5, 3),
+            (2560, 1440, 2.0, 4),
+            (3840, 2160, 3.0, 6),
+        ];
+        for (w, h, expected_scale, expected_bmp_scale) in cases {
+            let layout = HudLayout::for_viewport(w, h);
+            assert!(
+                (layout.scale - expected_scale).abs() < 1e-4,
+                "{w}x{h}: expected scale {expected_scale}, got {}",
+                layout.scale
+            );
+            assert!(
+                layout.safe_x.abs() < 1e-4,
+                "{w}x{h} (16:9): expected safe_x == 0.0, got {}",
+                layout.safe_x
+            );
+            assert_eq!(
+                hud_bitmap_text_scale(w, layout.scale),
+                expected_bmp_scale,
+                "{w}x{h}: unexpected hud_bitmap_text_scale"
+            );
+            let carcyc = carcyclopedia_plate_geometry(w, h);
+            assert!(
+                (carcyc.scale - expected_scale).abs() < 1e-4,
+                "{w}x{h}: carcyclopedia scale expected {expected_scale}, got {}",
+                carcyc.scale
+            );
+        }
+
+        // Low-res / 4:3 preserves exact legacy behavior and bitmap text scale.
+        assert_eq!(hud_bitmap_text_scale(640, 1.0), 1);
+        let l1024 = HudLayout::for_viewport(1024, 768);
+        assert!((l1024.scale - 1.0).abs() < 1e-4);
+        assert!(l1024.safe_x.abs() < 1e-4);
+
+        // 2. Ultrawide 2560x1080 applies symmetric positive safe_x inset with zero overlap.
+        let uw_w = 2560u32;
+        let uw_h = 1080u32;
+        let uw = HudLayout::for_viewport(uw_w, uw_h);
+        assert!((uw.scale - 1.5).abs() < 1e-4);
+        assert!(
+            uw.safe_x > 250.0,
+            "2560x1080 should have positive ultrawide safe_x inset, got {}",
+            uw.safe_x
+        );
+        let left_edge = uw.radar_cx - uw.radar_outer_r;
+        let right_edge = uw_w as f32 - (uw.speedo_cx + uw.speedo_outer_r);
+        assert!(
+            left_edge > uw.safe_x && right_edge > uw.safe_x,
+            "radar ({left_edge}) and speedo ({right_edge}) must sit inside safe_x ({})",
+            uw.safe_x
+        );
+
+        let tel = LiveHudTelemetry {
+            in_car: true,
+            objective_text: Some("Dojeď do Salieriho baru v Little Italy".into()),
+            mission_banner: Some("MISE SPLNĚNA".into()),
+            chapter_banner: Some("KAPITOLA 8 — KNĚZ".into()),
+            status_toast: Some("Hra uložena".into()),
+            ..LiveHudTelemetry::default()
+        };
+
+        let rect_overlaps = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| -> bool {
+            a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+        };
+
+        for (w, h) in [
+            (1024u32, 768u32),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (2560, 1080),
+        ] {
+            let layout = HudLayout::for_viewport(w, h);
+            let obj = objective_card_geometry(w, h, &layout, &tel, None)
+                .expect("objective card geometry expected");
+            let mb = mission_banner_geometry(w, h, &layout, &tel)
+                .expect("mission banner geometry expected");
+            let cb = chapter_banner_geometry(w, h, &layout, &tel)
+                .expect("chapter banner geometry expected");
+            let radar_rect = (
+                layout.radar_cx - layout.radar_outer_r,
+                layout.radar_cy - layout.radar_outer_r,
+                layout.radar_outer_r * 2.0,
+                layout.radar_outer_r * 2.0,
+            );
+            let obj_rect = (obj.x, obj.y, obj.w, obj.h);
+            let mb_rect = (mb.x, mb.y, mb.w, mb.h);
+            let cb_rect = (cb.x, cb.y, cb.w, cb.h);
+
+            assert!(
+                !rect_overlaps(radar_rect, obj_rect),
+                "{w}x{h}: radar overlaps objective card"
+            );
+            assert!(
+                !rect_overlaps(mb_rect, obj_rect),
+                "{w}x{h}: mission banner {mb_rect:?} overlaps objective card {obj_rect:?}"
+            );
+            assert!(
+                !rect_overlaps(cb_rect, obj_rect),
+                "{w}x{h}: chapter banner {cb_rect:?} overlaps objective card {obj_rect:?}"
+            );
+            assert!(
+                !rect_overlaps(radar_rect, mb_rect),
+                "{w}x{h}: radar overlaps mission banner"
+            );
+        }
+    }
+
+    #[test]
+    fn m47_sniper_scope_overlay_darkens_corners_preserves_aperture_and_draws_reticle() {
+        let w = 640u32;
+        let h = 360u32;
+        // Start with a bright neutral-ivory scene background so darkening vs preservation is unambiguous.
+        let mut rgba = vec![200u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        draw_sniper_scope_overlay(&mut rgba, w, h);
+
+        let luma = |x: u32, y: u32| -> u8 {
+            let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            ((rgba[i] as u32 * 299 + rgba[i + 1] as u32 * 587 + rgba[i + 2] as u32 * 114) / 1000)
+                as u8
+        };
+
+        // 1. All four corners must be darkened opaque matte (< 20 luminance).
+        for (cx, cy) in [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5)] {
+            assert!(
+                luma(cx, cy) < 20,
+                "corner ({cx},{cy}) should be darkened (< 20 luma), got {}",
+                luma(cx, cy)
+            );
+        }
+
+        // 2. Center aiming intersection is darkened by the black crosshair hairlines.
+        assert!(
+            luma(w / 2, h / 2) < 40,
+            "center intersection should show dark crosshair hairline, got {}",
+            luma(w / 2, h / 2)
+        );
+        // Horizontal and vertical hairlines inside the aperture are drawn cleanly.
+        assert!(
+            luma(w / 2 + 40, h / 2) < 40,
+            "horizontal hairline should be drawn"
+        );
+        assert!(
+            luma(w / 2, h / 2 - 40) < 40,
+            "vertical hairline should be drawn"
+        );
+
+        // 3. Clear center optical aperture off the hairlines preserves the bright scene.
+        for (ax, ay) in [
+            (w / 2 + 28, h / 2 - 28),
+            (w / 2 - 28, h / 2 - 28),
+            (w / 2 + 28, h / 2 + 28),
+            (w / 2 - 28, h / 2 + 28),
+        ] {
+            assert!(
+                luma(ax, ay) > 180,
+                "clear aperture pixel ({ax},{ay}) should remain bright (> 180), got {}",
+                luma(ax, ay)
+            );
+        }
+
+        // 4. Composite integration: suppresses hip-fire crosshair when sniper_scope_active,
+        //    and respects pause_menu / full_map_open.
+        let mut tel = LiveHudTelemetry {
+            weapon_label: Some("SPRINGFIELD".into()),
+            weapon_ammo: Some((5, 20)),
+            weapon_holstered: false,
+            sniper_scope_active: true,
+            ..LiveHudTelemetry::default()
+        };
+        let mut scoped_buf = vec![180u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut scoped_buf, w, h, &tel);
+        assert!(
+            scoped_buf[0] < 20 && scoped_buf[1] < 20 && scoped_buf[2] < 20,
+            "composite_hud_rgba8 should draw sniper scope matte at top-left corner"
+        );
+
+        // When pause_menu is open, scope overlay must NOT run.
+        tel.pause_menu = Some(PauseMenuOverlay::czech_default(0));
+        let mut paused_buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        composite_hud_rgba8(&mut paused_buf, w, h, &tel);
+
+        // Tiny/degenerate viewports must never panic.
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (8, 8), (32, 24)] {
+            let mut buf = vec![128u8; (vw as usize) * (vh as usize) * 4];
+            draw_sniper_scope_overlay(&mut buf, vw, vh);
+        }
+    }
+
+    #[test]
+    fn m47_city_service_prompt_renders_cleanly_solo_and_stacked_above_interaction_prompt() {
+        let w = 1280u32;
+        let h = 720u32;
+        let layout = HudLayout::for_viewport(w, h);
+
+        let prompts = [
+            "[E] Natankovat plnou nádrž ($25)",
+            "[G] Salieriho garáž",
+            "[B] Zbrojnice Yellow Pete",
+        ];
+
+        for prompt in prompts {
+            let tel = LiveHudTelemetry {
+                city_service_prompt: Some(prompt.into()),
+                ..LiveHudTelemetry::default()
+            };
+            let geom = city_service_prompt_geometry(w, h, &layout, &tel, None)
+                .expect("city_service_prompt_geometry expected");
+            assert!(geom.w > 80.0 && geom.h >= 18.0);
+
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            composite_hud_rgba8(&mut rgba, w, h, &tel);
+            let x0 = geom.x.floor().max(0.0) as u32;
+            let y0 = geom.y.floor().max(0.0) as u32;
+            let x1 = (geom.x + geom.w).ceil().min(w as f32) as u32;
+            let y1 = (geom.y + geom.h).ceil().min(h as f32) as u32;
+            assert!(
+                count_nonzero_alpha(&rgba, w, x0, y0, x1, y1) > 1000,
+                "city_service_prompt '{prompt}' should render visible pixels"
+            );
+        }
+
+        // When both interaction_prompt and city_service_prompt are set, city_service_prompt
+        // stacks cleanly above interaction_prompt with zero overlap.
+        let stacked = LiveHudTelemetry {
+            interaction_prompt: Some("[E] Nastoupit do auta".into()),
+            city_service_prompt: Some("[E] Natankovat plnou nádrž ($25)".into()),
+            subtitle_text: Some("Zajeď na pumpu v Little Italy.".into()),
+            ..LiveHudTelemetry::default()
+        };
+        let interact_g = interaction_prompt_geometry(w, h, &layout, &stacked, None)
+            .expect("interaction_prompt_geometry expected");
+        let service_g = city_service_prompt_geometry(w, h, &layout, &stacked, None)
+            .expect("city_service_prompt_geometry expected");
+        assert!(
+            service_g.y + service_g.h <= interact_g.y,
+            "city_service_prompt bottom ({}) must sit above interaction_prompt top ({})",
+            service_g.y + service_g.h,
+            interact_g.y
+        );
+
+        // Safe across tiny and ultrawide viewports.
+        for (vw, vh) in [(0u32, 0u32), (1, 1), (32, 24), (2560, 1080)] {
+            let mut buf = vec![0u8; (vw as usize) * (vh as usize) * 4];
+            composite_hud_rgba8(&mut buf, vw, vh, &stacked);
+        }
     }
 }

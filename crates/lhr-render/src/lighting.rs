@@ -170,7 +170,11 @@ impl Renderer {
                             },
                         ],
                     });
-                    let material = Arc::new(GpuMaterial { texture, group });
+                    let material = Arc::new(GpuMaterial {
+                        texture,
+                        group,
+                        repeat: [false; 2],
+                    });
                     cache.insert(
                         key,
                         CachedMaterial {

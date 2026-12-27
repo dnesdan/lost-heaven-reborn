@@ -20,7 +20,7 @@
 //!   [`release_gameplay_audio_bridge`].
 #![forbid(unsafe_code)]
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_4, PI, SQRT_2, TAU};
 
 use crate::car_actor::CarActorState;
 use crate::frame_lookup::MAX_LOOKUP_VISITS;
@@ -1975,6 +1975,14 @@ const SPATIAL_TRAM_MAX_M: f32 = 60.0;
 /// Spatial rolloff reference and maximum distances (meters) for an approaching pursuer.
 const SPATIAL_PURSUER_REF_M: f32 = 5.0;
 const SPATIAL_PURSUER_MAX_M: f32 = 45.0;
+/// Spatial rolloff reference and maximum distances (meters) for a 3D explosion boom.
+const SPATIAL_EXPLOSION_REF_M: f32 = 12.0;
+const SPATIAL_EXPLOSION_MAX_M: f32 = 120.0;
+/// Spatial rolloff reference and maximum distances (meters) for an NPC 3D voice-over.
+const SPATIAL_VOICE_REF_M: f32 = 4.0;
+const SPATIAL_VOICE_MAX_M: f32 = 35.0;
+/// Duration of the procedural 3D explosion rumble burst at 44,100 Hz (~1.25 s).
+const EXPLOSION_BOOM_SAMPLES: u32 = 55_125;
 
 /// Compute finite-guarded inverse-distance spatial attenuation gain in `0.0..=1.0`.
 ///
@@ -2004,6 +2012,127 @@ pub fn spatial_distance_gain(distance_m: f32, ref_distance_m: f32, max_distance_
         return 0.0;
     }
     ((raw - floor) / denom).clamp(0.0, 1.0)
+}
+
+fn sanitize_finite_pos3(pos: [f32; 3]) -> Option<[f32; 3]> {
+    if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+fn vec3_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Compute constant-power 3D stereo panning gains `(gain_l, gain_r)` with
+/// finite-guarded inverse-distance attenuation via [`spatial_distance_gain`].
+///
+/// - Centered (`pan == 0.0`) yields `(atten, atten)`.
+/// - Hard-left (`pan == -1.0`) yields `(atten * SQRT_2, 0.0)`.
+/// - Hard-right (`pan == +1.0`) yields `(0.0, atten * SQRT_2)`.
+/// - Non-finite inputs or distances `>= max_dist_m` yield `(0.0, 0.0)`.
+pub fn stereo_pan_gains(
+    source_pos: [f32; 3],
+    cam_pos: [f32; 3],
+    cam_right: [f32; 3],
+    ref_dist_m: f32,
+    max_dist_m: f32,
+) -> (f32, f32) {
+    if sanitize_finite_pos3(source_pos).is_none()
+        || sanitize_finite_pos3(cam_pos).is_none()
+        || sanitize_finite_pos3(cam_right).is_none()
+        || !ref_dist_m.is_finite()
+        || !max_dist_m.is_finite()
+    {
+        return (0.0, 0.0);
+    }
+
+    let delta = [
+        source_pos[0] - cam_pos[0],
+        source_pos[1] - cam_pos[1],
+        source_pos[2] - cam_pos[2],
+    ];
+    let dist_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !dist_sq.is_finite() {
+        return (0.0, 0.0);
+    }
+    let dist = dist_sq.sqrt();
+    let atten = spatial_distance_gain(dist, ref_dist_m, max_dist_m);
+    if atten <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let pan = if dist <= 1e-5 {
+        0.0
+    } else {
+        let right_len_sq =
+            cam_right[0] * cam_right[0] + cam_right[1] * cam_right[1] + cam_right[2] * cam_right[2];
+        if !right_len_sq.is_finite() || right_len_sq <= 1e-12 {
+            0.0
+        } else {
+            let inv_right = 1.0 / right_len_sq.sqrt();
+            let rx = cam_right[0] * inv_right;
+            let ry = cam_right[1] * inv_right;
+            let rz = cam_right[2] * inv_right;
+            let dot = delta[0] * rx + delta[1] * ry + delta[2] * rz;
+            if dot.is_finite() {
+                (dot / dist).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let angle = (pan + 1.0) * FRAC_PI_4;
+    let raw_l = atten * angle.cos() * SQRT_2;
+    let raw_r = atten * angle.sin() * SQRT_2;
+    let gain_l = if raw_l.is_finite() && raw_l > 1e-6 {
+        raw_l
+    } else {
+        0.0
+    };
+    let gain_r = if raw_r.is_finite() && raw_r > 1e-6 {
+        raw_r
+    } else {
+        0.0
+    };
+    (gain_l, gain_r)
+}
+
+/// 3D world-space listener pose and optional spatial sound source positions
+/// consumed by [`GameplayAudioBridge::set_spatial_sources`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialAudioSources {
+    pub listener_pos: [f32; 3],
+    pub listener_right: [f32; 3],
+    pub nearest_traffic_pos: Option<[f32; 3]>,
+    pub nearest_tram_pos: Option<[f32; 3]>,
+    pub pursuer_pos: Option<[f32; 3]>,
+    pub siren_pos: Option<[f32; 3]>,
+    pub gunshot_pos: Option<[f32; 3]>,
+    pub explosion_pos: Option<[f32; 3]>,
+    pub voice_pos: Option<[f32; 3]>,
+}
+
+impl Default for SpatialAudioSources {
+    fn default() -> Self {
+        Self {
+            listener_pos: [0.0; 3],
+            listener_right: [1.0, 0.0, 0.0],
+            nearest_traffic_pos: None,
+            nearest_tram_pos: None,
+            pursuer_pos: None,
+            siren_pos: None,
+            gunshot_pos: None,
+            explosion_pos: None,
+            voice_pos: None,
+        }
+    }
 }
 
 /// Persistent gameplay audio state and leak-tracked `RuntimeAudio` slot
@@ -2068,6 +2197,10 @@ pub struct GameplayAudioBridge {
     voice_gain: f32,
     speech: Option<speech::SpeechPlayback>,
     spatial_sample_index: u64,
+    spatial_sources: SpatialAudioSources,
+    explosion_boom_pos: Option<[f32; 3]>,
+    explosion_boom_remaining_samples: u32,
+    explosion_boom_elapsed_samples: u32,
     owned_sounds: Vec<SoundId>,
 }
 
@@ -2118,6 +2251,10 @@ impl Default for GameplayAudioBridge {
             voice_gain: 0.0,
             speech: None,
             spatial_sample_index: 0,
+            spatial_sources: SpatialAudioSources::default(),
+            explosion_boom_pos: None,
+            explosion_boom_remaining_samples: 0,
+            explosion_boom_elapsed_samples: 0,
             owned_sounds: Vec::new(),
         }
     }
@@ -2143,6 +2280,54 @@ impl GameplayAudioBridge {
         self.nearest_traffic_dist_m = sanitize(nearest_traffic_dist_m);
         self.nearest_tram_dist_m = sanitize(nearest_tram_dist_m);
         self.pursuer_dist_m = sanitize(pursuer_dist_m);
+        self.spatial_sources.nearest_traffic_pos = None;
+        self.spatial_sources.nearest_tram_pos = None;
+        self.spatial_sources.pursuer_pos = None;
+    }
+
+    /// Update 3D listener pose and spatial sound source positions for stereo
+    /// panning in [`Self::mix_music_into`] and 3D `RuntimeAudio` placement in
+    /// [`sync_gameplay_audio`].
+    ///
+    /// Also refreshes `nearest_traffic_dist_m`, `nearest_tram_dist_m`, and
+    /// `pursuer_dist_m` for compatibility with distance-based observers.
+    pub fn set_spatial_sources(&mut self, sources: SpatialAudioSources) {
+        let listener_pos = sanitize_finite_pos3(sources.listener_pos).unwrap_or([0.0; 3]);
+        let listener_right = sanitize_finite_pos3(sources.listener_right)
+            .filter(|r| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) > 1e-12)
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let sanitized = SpatialAudioSources {
+            listener_pos,
+            listener_right,
+            nearest_traffic_pos: sources.nearest_traffic_pos.and_then(sanitize_finite_pos3),
+            nearest_tram_pos: sources.nearest_tram_pos.and_then(sanitize_finite_pos3),
+            pursuer_pos: sources.pursuer_pos.and_then(sanitize_finite_pos3),
+            siren_pos: sources.siren_pos.and_then(sanitize_finite_pos3),
+            gunshot_pos: sources.gunshot_pos.and_then(sanitize_finite_pos3),
+            explosion_pos: sources.explosion_pos.and_then(sanitize_finite_pos3),
+            voice_pos: sources.voice_pos.and_then(sanitize_finite_pos3),
+        };
+        self.nearest_traffic_dist_m = sanitized
+            .nearest_traffic_pos
+            .map(|p| vec3_distance(listener_pos, p));
+        self.nearest_tram_dist_m = sanitized
+            .nearest_tram_pos
+            .map(|p| vec3_distance(listener_pos, p));
+        self.pursuer_dist_m = sanitized
+            .pursuer_pos
+            .map(|p| vec3_distance(listener_pos, p));
+        self.spatial_sources = sanitized;
+    }
+
+    /// Trigger a procedural 3D stereo-panned explosion rumble burst mixed inside
+    /// [`Self::mix_music_into`]. When `source_pos` is `None`, falls back to
+    /// `spatial_sources.explosion_pos` or centered stereo if unset.
+    pub fn trigger_explosion_boom(&mut self, source_pos: Option<[f32; 3]>) {
+        self.explosion_boom_pos = source_pos
+            .and_then(sanitize_finite_pos3)
+            .or(self.spatial_sources.explosion_pos);
+        self.explosion_boom_remaining_samples = EXPLOSION_BOOM_SAMPLES;
+        self.explosion_boom_elapsed_samples = 0;
     }
 
     /// Current active automatic 4-speed audio gear (`1..=4`) tracked for
@@ -2298,6 +2483,37 @@ impl GameplayAudioBridge {
         self.music_gain = clamp01(gain);
     }
 
+    /// Decode an explicit OGG soundtrack asset at `track_path` from
+    /// `installation` (bounded by `max_seconds`) and start looping playback at
+    /// `gain`, reusing [`mafia_music::decode_ogg_to_stereo_f32`] and
+    /// [`Self::set_music_pcm`].
+    ///
+    /// Returns `Ok(false)` if the OGG file is absent from `installation`, or
+    /// `Ok(true)` if the track is loaded (or already active).
+    pub fn load_and_play_track_path(
+        &mut self,
+        installation: &lhr_assets::Installation,
+        track_path: &str,
+        gain: f32,
+        max_seconds: f32,
+    ) -> Result<bool, String> {
+        let normalized = track_path.replace('\\', "/");
+        if self.music_track.as_deref() == Some(normalized.as_str()) && self.music_pcm.len() >= 2 {
+            self.music_gain = clamp01(gain);
+            return Ok(true);
+        }
+        let Some(ogg_bytes) = installation
+            .read_optional(&normalized)
+            .map_err(|error| format!("reading music track {track_path}: {error:?}"))?
+        else {
+            return Ok(false);
+        };
+        let pcm = mafia_music::decode_ogg_to_stereo_f32(&ogg_bytes, max_seconds)?;
+        self.set_music_pcm(pcm, gain);
+        self.music_track = Some(normalized);
+        Ok(true)
+    }
+
     /// Resolve the Mafia 1 OGG soundtrack for `mission` / `mise01_phase`,
     /// decode it from `installation` (bounded by `max_seconds`), and start
     /// looping playback at `gain`.
@@ -2313,21 +2529,7 @@ impl GameplayAudioBridge {
         max_seconds: f32,
     ) -> Result<bool, String> {
         let track = mafia_music::music_track_for_mission(mission, mise01_phase);
-        if self.music_track.as_deref() == Some(track) && self.music_pcm.len() >= 2 {
-            self.music_gain = clamp01(gain);
-            return Ok(true);
-        }
-        let normalized = track.replace('\\', "/");
-        let Some(ogg_bytes) = installation
-            .read_optional(&normalized)
-            .map_err(|error| format!("reading music track {track}: {error:?}"))?
-        else {
-            return Ok(false);
-        };
-        let pcm = mafia_music::decode_ogg_to_stereo_f32(&ogg_bytes, max_seconds)?;
-        self.set_music_pcm(pcm, gain);
-        self.music_track = Some(track.to_string());
-        Ok(true)
+        self.load_and_play_track_path(installation, track, gain, max_seconds)
     }
 
     /// Start a one-shot stereo voice-over PCM clip (interleaved stereo `f32` at
@@ -2533,16 +2735,100 @@ impl GameplayAudioBridge {
         }
         let mut voice_active = voice_gain > 0.0 && self.has_voice();
 
-        let traffic_gain = self.nearest_traffic_dist_m.map_or(0.0, |d| {
-            spatial_distance_gain(d, SPATIAL_TRAFFIC_REF_M, SPATIAL_TRAFFIC_MAX_M)
-        }) * sfx_vol;
-        let tram_gain = self.nearest_tram_dist_m.map_or(0.0, |d| {
-            spatial_distance_gain(d, SPATIAL_TRAM_REF_M, SPATIAL_TRAM_MAX_M)
-        }) * sfx_vol;
-        let pursuer_gain = self.pursuer_dist_m.map_or(0.0, |d| {
-            spatial_distance_gain(d, SPATIAL_PURSUER_REF_M, SPATIAL_PURSUER_MAX_M)
-        }) * sfx_vol;
-        let spatial_active = traffic_gain > 1e-4 || tram_gain > 1e-4 || pursuer_gain > 1e-4;
+        let listener_pos = self.spatial_sources.listener_pos;
+        let listener_right = self.spatial_sources.listener_right;
+
+        let (traffic_gain_l, traffic_gain_r) =
+            if let Some(pos) = self.spatial_sources.nearest_traffic_pos {
+                let (gl, gr) = stereo_pan_gains(
+                    pos,
+                    listener_pos,
+                    listener_right,
+                    SPATIAL_TRAFFIC_REF_M,
+                    SPATIAL_TRAFFIC_MAX_M,
+                );
+                (gl * sfx_vol, gr * sfx_vol)
+            } else {
+                let g = self.nearest_traffic_dist_m.map_or(0.0, |d| {
+                    spatial_distance_gain(d, SPATIAL_TRAFFIC_REF_M, SPATIAL_TRAFFIC_MAX_M)
+                }) * sfx_vol;
+                (g, g)
+            };
+        let (tram_gain_l, tram_gain_r) = if let Some(pos) = self.spatial_sources.nearest_tram_pos {
+            let (gl, gr) = stereo_pan_gains(
+                pos,
+                listener_pos,
+                listener_right,
+                SPATIAL_TRAM_REF_M,
+                SPATIAL_TRAM_MAX_M,
+            );
+            (gl * sfx_vol, gr * sfx_vol)
+        } else {
+            let g = self.nearest_tram_dist_m.map_or(0.0, |d| {
+                spatial_distance_gain(d, SPATIAL_TRAM_REF_M, SPATIAL_TRAM_MAX_M)
+            }) * sfx_vol;
+            (g, g)
+        };
+        let (pursuer_gain_l, pursuer_gain_r) = if let Some(pos) = self.spatial_sources.pursuer_pos {
+            let (gl, gr) = stereo_pan_gains(
+                pos,
+                listener_pos,
+                listener_right,
+                SPATIAL_PURSUER_REF_M,
+                SPATIAL_PURSUER_MAX_M,
+            );
+            (gl * sfx_vol, gr * sfx_vol)
+        } else {
+            let g = self.pursuer_dist_m.map_or(0.0, |d| {
+                spatial_distance_gain(d, SPATIAL_PURSUER_REF_M, SPATIAL_PURSUER_MAX_M)
+            }) * sfx_vol;
+            (g, g)
+        };
+        let (boom_gain_l, boom_gain_r) = if self.explosion_boom_remaining_samples > 0 {
+            if let Some(pos) = self
+                .explosion_boom_pos
+                .or(self.spatial_sources.explosion_pos)
+            {
+                let (gl, gr) = stereo_pan_gains(
+                    pos,
+                    listener_pos,
+                    listener_right,
+                    SPATIAL_EXPLOSION_REF_M,
+                    SPATIAL_EXPLOSION_MAX_M,
+                );
+                (gl * sfx_vol, gr * sfx_vol)
+            } else {
+                (sfx_vol, sfx_vol)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let (voice_pan_l, voice_pan_r) = if let Some(pos) = self.spatial_sources.voice_pos {
+            stereo_pan_gains(
+                pos,
+                listener_pos,
+                listener_right,
+                SPATIAL_VOICE_REF_M,
+                SPATIAL_VOICE_MAX_M,
+            )
+        } else {
+            (1.0, 1.0)
+        };
+
+        let traffic_active = traffic_gain_l > 1e-4 || traffic_gain_r > 1e-4;
+        let tram_active = tram_gain_l > 1e-4 || tram_gain_r > 1e-4;
+        let pursuer_active = pursuer_gain_l > 1e-4 || pursuer_gain_r > 1e-4;
+        let mut boom_active =
+            self.explosion_boom_remaining_samples > 0 && (boom_gain_l > 1e-4 || boom_gain_r > 1e-4);
+        if self.explosion_boom_remaining_samples > 0 && !boom_active {
+            // Advance muted/out-of-range explosion burst so it expires naturally.
+            let frames = (stereo_out.len() / 2) as u32;
+            self.explosion_boom_remaining_samples =
+                self.explosion_boom_remaining_samples.saturating_sub(frames);
+            self.explosion_boom_elapsed_samples =
+                self.explosion_boom_elapsed_samples.saturating_add(frames);
+        }
+        let mut spatial_active = traffic_active || tram_active || pursuer_active || boom_active;
 
         if !music_active && !voice_active && !spatial_active {
             self.streams.block.clear();
@@ -2591,10 +2877,10 @@ impl GameplayAudioBridge {
                 let vl = self.voice_pcm[self.voice_cursor];
                 let vr = self.voice_pcm[self.voice_cursor + 1];
                 if vl.is_finite() {
-                    mix_l += vl * voice_gain;
+                    mix_l += vl * voice_gain * voice_pan_l;
                 }
                 if vr.is_finite() {
-                    mix_r += vr * voice_gain;
+                    mix_r += vr * voice_gain * voice_pan_r;
                 }
                 self.voice_cursor += 2;
                 if self.voice_cursor + 1 >= voice_len {
@@ -2620,21 +2906,21 @@ impl GameplayAudioBridge {
                 };
 
                 // Subtle low-frequency traffic engine/tire rumble (58 Hz + 116 Hz).
-                if traffic_gain > 1e-4 {
+                if traffic_active {
                     let throb = 0.80 + 0.20 * sin_phase(4.5, 0.0);
                     let sig_l = (0.65 * sin_phase(58.0, 0.0) + 0.35 * sin_phase(116.0, 0.0))
                         * throb
                         * 0.10
-                        * traffic_gain;
+                        * traffic_gain_l;
                     let sig_r = (0.65 * sin_phase(58.0, 0.25) + 0.35 * sin_phase(116.0, 0.50))
                         * throb
                         * 0.10
-                        * traffic_gain;
+                        * traffic_gain_r;
                     add_spatial(sig_l, sig_r);
                 }
 
                 // Metallic rhythmic streetcar/tram rail rumble (46 Hz base + 2.4 Hz rail-joint clack).
-                if tram_gain > 1e-4 {
+                if tram_active {
                     let rail_base = sin_phase(46.0, 0.0) * 0.55;
                     let clack_pulse = (0.5 + 0.5 * sin_phase(2.4, 0.0)).powi(4);
                     let metallic_l = (0.60 * sin_phase(185.0, 0.0) + 0.40 * sin_phase(310.0, 0.0))
@@ -2643,27 +2929,53 @@ impl GameplayAudioBridge {
                         + 0.40 * sin_phase(310.0, 0.60))
                         * (0.25 + 0.75 * clack_pulse);
                     add_spatial(
-                        (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain,
-                        (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain,
+                        (rail_base + 0.45 * metallic_l) * 0.11 * tram_gain_l,
+                        (rail_base + 0.45 * metallic_r) * 0.11 * tram_gain_r,
                     );
                 }
 
                 // Tense approaching pursuer engine growl (92 Hz + 184 Hz + 276 Hz with 9 Hz throb).
-                if pursuer_gain > 1e-4 {
+                if pursuer_active {
                     let growl_mod = 0.72 + 0.28 * sin_phase(9.0, 0.0);
                     let growl_l = (0.55 * sin_phase(92.0, 0.0)
                         + 0.30 * sin_phase(184.0, 0.0)
                         + 0.15 * sin_phase(276.0, 0.0))
                         * growl_mod
                         * 0.13
-                        * pursuer_gain;
+                        * pursuer_gain_l;
                     let growl_r = (0.55 * sin_phase(92.0, 0.20)
                         + 0.30 * sin_phase(184.0, 0.40)
                         + 0.15 * sin_phase(276.0, 0.60))
                         * growl_mod
                         * 0.13
-                        * pursuer_gain;
+                        * pursuer_gain_r;
                     add_spatial(growl_l, growl_r);
+                }
+
+                // Procedural 3D explosion boom: decayed low-pass sub-rumble burst.
+                if boom_active {
+                    let bt = (self.explosion_boom_elapsed_samples as f32)
+                        / SPATIAL_AMBIENT_SAMPLE_RATE_HZ;
+                    let env = (-bt * 4.5).exp();
+                    let sub_l = (0.55 * sin_phase(38.0, 0.0)
+                        + 0.30 * sin_phase(64.0, 0.4)
+                        + 0.15 * sin_phase(98.0, 0.9))
+                        * env
+                        * 0.42;
+                    let sub_r = (0.55 * sin_phase(38.0, 0.15)
+                        + 0.30 * sin_phase(64.0, 0.55)
+                        + 0.15 * sin_phase(98.0, 1.05))
+                        * env
+                        * 0.42;
+                    add_spatial(sub_l * boom_gain_l, sub_r * boom_gain_r);
+                    self.explosion_boom_elapsed_samples =
+                        self.explosion_boom_elapsed_samples.saturating_add(1);
+                    self.explosion_boom_remaining_samples =
+                        self.explosion_boom_remaining_samples.saturating_sub(1);
+                    if self.explosion_boom_remaining_samples == 0 {
+                        boom_active = false;
+                        spatial_active = traffic_active || tram_active || pursuer_active;
+                    }
                 }
             }
 
@@ -3539,13 +3851,17 @@ pub fn sync_gameplay_audio(
         Some(cues.footstep_pitch),
         report.player_pos,
     );
+    let gunshot_pos = bridge
+        .spatial_sources
+        .gunshot_pos
+        .unwrap_or(report.player_pos);
     let gunshot_synced = sync_oneshot_slot(
         audio,
         &mut bridge.gunshot_slot,
         cues.gunshot_triggered,
         cues.gunshot_gain,
         None,
-        report.player_pos,
+        gunshot_pos,
     );
     let car_door_synced = sync_oneshot_slot(
         audio,
@@ -3555,13 +3871,17 @@ pub fn sync_gameplay_audio(
         None,
         report.player_pos,
     );
+    let siren_pos = bridge
+        .spatial_sources
+        .siren_pos
+        .unwrap_or(report.player_pos);
     let siren_synced = sync_continuous_slot(
         audio,
         &mut bridge.siren_slot,
         cues.siren_active,
         cues.siren_gain,
         None,
-        report.player_pos,
+        siren_pos,
         report.player_velocity,
     );
     let glass_shatter_synced = sync_oneshot_slot(
@@ -5117,6 +5437,209 @@ pub(crate) mod tests {
 
         release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
         assert_eq!(bridge.owned_sound_count(), 0);
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn stereo_pan_gains_left_center_right_max_distance_and_nan_safety() {
+        let cam_pos = [0.0, 0.0, 0.0];
+        let cam_right = [1.0, 0.0, 0.0];
+
+        // Centered straight ahead (pan == 0.0) -> (atten, atten)
+        let (cl, cr) = stereo_pan_gains([0.0, 0.0, 5.0], cam_pos, cam_right, 6.0, 48.0);
+        assert!((cl - 1.0).abs() < 1e-5, "expected centered L=1.0, got {cl}");
+        assert!((cr - 1.0).abs() < 1e-5, "expected centered R=1.0, got {cr}");
+
+        // Centered at same position as listener -> (1.0, 1.0)
+        let (sl, sr) = stereo_pan_gains(cam_pos, cam_pos, cam_right, 6.0, 48.0);
+        assert!((sl - 1.0).abs() < 1e-5);
+        assert!((sr - 1.0).abs() < 1e-5);
+
+        // Hard left (-X) -> (atten * SQRT_2, 0.0)
+        let (ll, lr) = stereo_pan_gains([-5.0, 0.0, 0.0], cam_pos, cam_right, 6.0, 48.0);
+        assert!(
+            (ll - SQRT_2).abs() < 1e-5,
+            "expected hard-left L=SQRT_2, got {ll}"
+        );
+        assert_eq!(lr, 0.0, "expected hard-left R=0.0, got {lr}");
+
+        // Hard right (+X) -> (0.0, atten * SQRT_2)
+        let (rl, rr) = stereo_pan_gains([5.0, 0.0, 0.0], cam_pos, cam_right, 6.0, 48.0);
+        assert_eq!(rl, 0.0, "expected hard-right L=0.0, got {rl}");
+        assert!(
+            (rr - SQRT_2).abs() < 1e-5,
+            "expected hard-right R=SQRT_2, got {rr}"
+        );
+
+        // Unnormalized cam_right scales cleanly.
+        let (rl2, rr2) = stereo_pan_gains([5.0, 0.0, 0.0], cam_pos, [5.0, 0.0, 0.0], 6.0, 48.0);
+        assert_eq!(rl2, 0.0);
+        assert!((rr2 - SQRT_2).abs() < 1e-5);
+
+        // Beyond max distance -> (0.0, 0.0)
+        assert_eq!(
+            stereo_pan_gains([60.0, 0.0, 0.0], cam_pos, cam_right, 6.0, 48.0),
+            (0.0, 0.0)
+        );
+
+        // NaN / Inf / degenerate safety -> (0.0, 0.0)
+        assert_eq!(
+            stereo_pan_gains([f32::NAN, 0.0, 0.0], cam_pos, cam_right, 6.0, 48.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            stereo_pan_gains(
+                [5.0, 0.0, 0.0],
+                [f32::INFINITY, 0.0, 0.0],
+                cam_right,
+                6.0,
+                48.0
+            ),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            stereo_pan_gains([5.0, 0.0, 0.0], cam_pos, [0.0, f32::NAN, 0.0], 6.0, 48.0),
+            (0.0, 0.0)
+        );
+        // Zero right vector falls back to centered pan (atten, atten)
+        let (zl, zr) = stereo_pan_gains([5.0, 0.0, 0.0], cam_pos, [0.0, 0.0, 0.0], 6.0, 48.0);
+        assert!((zl - 1.0).abs() < 1e-5);
+        assert!((zr - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn spatial_sources_pan_traffic_explosion_and_voice_and_keep_none_voice_centered() {
+        let rms_lr = |buf: &[f32]| -> (f32, f32) {
+            let mut sum_l = 0.0_f64;
+            let mut sum_r = 0.0_f64;
+            let frames = buf.len() / 2;
+            for chunk in buf.as_chunks::<2>().0 {
+                sum_l += f64::from(chunk[0]) * f64::from(chunk[0]);
+                sum_r += f64::from(chunk[1]) * f64::from(chunk[1]);
+            }
+            (
+                (sum_l / frames as f64).sqrt() as f32,
+                (sum_r / frames as f64).sqrt() as f32,
+            )
+        };
+
+        // 1. Traffic hard-left vs hard-right
+        let mut bridge = GameplayAudioBridge::default();
+        bridge.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            nearest_traffic_pos: Some([-5.0, 0.0, 0.0]),
+            ..SpatialAudioSources::default()
+        });
+        let mut left_buf = vec![0.0_f32; 2048];
+        assert_eq!(bridge.mix_music_into(&mut left_buf), 1024);
+        let (ll, lr) = rms_lr(&left_buf);
+        assert!(
+            ll > 0.01 && lr < 1e-5,
+            "expected hard-left traffic, got L={ll}, R={lr}"
+        );
+
+        // 2. Explosion boom hard-right
+        let mut bridge_boom = GameplayAudioBridge::default();
+        bridge_boom.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            ..SpatialAudioSources::default()
+        });
+        bridge_boom.trigger_explosion_boom(Some([10.0, 0.0, 0.0]));
+        let mut boom_buf = vec![0.0_f32; 2048];
+        assert_eq!(bridge_boom.mix_music_into(&mut boom_buf), 1024);
+        let (bl, br) = rms_lr(&boom_buf);
+        assert!(
+            br > 0.05 && bl < 1e-5,
+            "expected hard-right boom, got L={bl}, R={br}"
+        );
+
+        // 3. Voice with voice_pos == None stays centered; voice_pos on right pans right
+        let mut bridge_voice = GameplayAudioBridge::default();
+        bridge_voice.play_voice_pcm(vec![0.4, 0.4, 0.4, 0.4], 1.0);
+        let mut centered_voice = vec![0.0_f32; 4];
+        assert_eq!(bridge_voice.mix_music_into(&mut centered_voice), 2);
+        assert!((centered_voice[0] - centered_voice[1]).abs() < 1e-6);
+        assert!(centered_voice[0] > 0.3);
+
+        bridge_voice.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            voice_pos: Some([3.0, 0.0, 0.0]),
+            ..SpatialAudioSources::default()
+        });
+        bridge_voice.play_voice_pcm(vec![0.4, 0.4, 0.4, 0.4], 1.0);
+        let mut right_voice = vec![0.0_f32; 4];
+        assert_eq!(bridge_voice.mix_music_into(&mut right_voice), 2);
+        assert_eq!(right_voice[0], 0.0);
+        assert!(right_voice[1] > 0.4);
+    }
+
+    #[test]
+    fn load_and_play_track_path_returns_false_for_missing_track_and_sync_uses_siren_gunshot_pos() {
+        let fixture = TempAudioFixture::new("spatial-slots");
+        fixture.write("Sounds/sirene1.wav", &make_sine_wav(22_050, 660.0, 200));
+        fixture.write("Sounds/colt_l.wav", &make_sine_wav(22_050, 330.0, 120));
+
+        let installation = lhr_assets::Installation::open(&fixture.0).unwrap();
+        let mut session = MissionLoadSession::new(
+            lhr_assets::Installation::open(&fixture.0).unwrap(),
+            Pc24PrecisionState::default(),
+        )
+        .unwrap();
+        let mut bridge = GameplayAudioBridge::default();
+
+        assert!(!bridge
+            .load_and_play_track_path(&installation, "sounds/music/city_music_01.ogg", 0.7, 5.0,)
+            .unwrap());
+
+        assert!(bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Siren,
+                session.audio(),
+                &installation,
+                SFX_SIREN_PATH,
+            )
+            .unwrap());
+        assert!(bridge
+            .attach_owned_sound_from_installation(
+                GameplayAudioSlot::Gunshot,
+                session.audio(),
+                &installation,
+                SFX_GUNSHOT_PATH,
+            )
+            .unwrap());
+
+        bridge.set_spatial_sources(SpatialAudioSources {
+            listener_pos: [0.0, 0.0, 0.0],
+            listener_right: [1.0, 0.0, 0.0],
+            siren_pos: Some([-12.0, 0.0, 0.0]),
+            gunshot_pos: Some([15.0, 0.0, 0.0]),
+            ..SpatialAudioSources::default()
+        });
+        bridge.set_siren(true);
+        bridge.trigger_gunshot();
+
+        let report = sync_gameplay_audio(
+            &mut session,
+            &mut bridge,
+            &AudioCueInput {
+                dt_s: 0.05,
+                player_pos: [0.0, 0.0, 0.0],
+                camera_pos: [0.0, 2.0, -5.0],
+                camera_target: [0.0, 2.0, 0.0],
+                ..AudioCueInput::default()
+            },
+        )
+        .unwrap();
+        assert!(report.siren_synced);
+        assert!(report.gunshot_synced);
+
+        release_gameplay_audio_bridge(&mut session, &mut bridge).unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),
             MissionOwnedCounts::default()

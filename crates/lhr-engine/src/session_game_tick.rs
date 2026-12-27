@@ -348,6 +348,10 @@ pub struct LiveWeaponInventory {
     /// Exact carried items backing the six shortcuts when the VM owns them.
     /// The standalone host inventory has no actor items.
     pub inventory_items: [Option<u16>; 6],
+    /// Bitmask of unlocked `GAMEITEM_*` weapons across the 15-weapon Mafia 1 arsenal.
+    pub unlocked_weapons_mask: u32,
+    /// Active retail `GAMEITEM_*` ID assigned to each of the 6 quick slots.
+    pub slot_item_ids: [u16; 6],
     /// Selected family (pistol, long gun, shotgun, melee, Molotov, grenade).
     pub active_slot: usize,
     /// `true` when holstered (`POUZDRO`), `false` when drawn.
@@ -358,6 +362,15 @@ impl Default for LiveWeaponInventory {
     fn default() -> Self {
         Self {
             inventory_items: [None; 6],
+            unlocked_weapons_mask: crate::combat_gameplay::DEFAULT_UNLOCKED_WEAPONS_MASK,
+            slot_item_ids: [
+                crate::combat_gameplay::GAMEITEM_COLT_1911,
+                crate::combat_gameplay::GAMEITEM_THOMPSON_1928,
+                crate::combat_gameplay::GAMEITEM_PUMP_SHOTGUN,
+                crate::combat_gameplay::GAMEITEM_BASEBALL_BAT,
+                crate::combat_gameplay::GAMEITEM_MOLOTOV,
+                crate::combat_gameplay::GAMEITEM_FRAG_GRENADE,
+            ],
             slots: [
                 WeaponSlotState {
                     label: "COLT 1911",
@@ -419,6 +432,170 @@ impl LiveWeaponInventory {
     pub fn active(&self) -> &WeaponSlotState {
         let idx = self.active_slot.min(self.slots.len() - 1);
         &self.slots[idx]
+    }
+
+    /// Returns the active retail `GAMEITEM_*` ID for the selected slot.
+    pub fn active_item_id(&self) -> u16 {
+        let idx = self.active_slot.min(self.slots.len() - 1);
+        self.inventory_items[idx].unwrap_or(self.slot_item_ids[idx])
+    }
+
+    /// Returns the [`crate::combat_gameplay::MafiaWeaponSpec`] for the currently active weapon.
+    pub fn active_spec(&self) -> Option<&'static crate::combat_gameplay::MafiaWeaponSpec> {
+        crate::combat_gameplay::mafia_weapon_spec(self.active_item_id())
+    }
+
+    /// Returns `true` when the active weapon has an optical scope (`ITEMF_SCOPE`, Mosin-Nagant).
+    pub fn active_has_scope(&self) -> bool {
+        self.active_spec().is_some_and(|spec| spec.has_scope)
+    }
+
+    /// Returns `true` when the active weapon is a rifle (Springfield or Mosin-Nagant).
+    pub fn active_is_rifle(&self) -> bool {
+        self.active_spec()
+            .is_some_and(|spec| spec.kind == crate::combat_gameplay::MafiaWeaponKind::Rifle)
+    }
+
+    /// Returns `true` when `item_id` is unlocked in `unlocked_weapons_mask`.
+    pub const fn is_weapon_unlocked(&self, item_id: u16) -> bool {
+        (self.unlocked_weapons_mask & crate::combat_gameplay::weapon_unlock_bit(item_id)) != 0
+    }
+
+    /// Unlocks `item_id`, assigns it to its quick slot, draws it, and updates
+    /// label/ammo/fire-rate metadata.
+    pub fn equip_item_id(&mut self, item_id: u16, refill_ammo: bool) -> bool {
+        let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(item_id) else {
+            return false;
+        };
+        let slot_idx = spec.slot_index.min(self.slots.len() - 1);
+        let changed_item = self.slot_item_ids[slot_idx] != item_id;
+        self.unlocked_weapons_mask |= crate::combat_gameplay::weapon_unlock_bit(item_id);
+        self.slot_item_ids[slot_idx] = item_id;
+        self.active_slot = slot_idx;
+        self.holstered = false;
+
+        let entry = &mut self.slots[slot_idx];
+        entry.label = spec.hud_label;
+        entry.cooldown_ms = spec.cooldown_ms;
+        entry.is_throwable = spec.kind == crate::combat_gameplay::MafiaWeaponKind::Thrown;
+
+        match spec.kind {
+            crate::combat_gameplay::MafiaWeaponKind::Melee => {
+                entry.loaded = 0;
+                entry.reserve = 0;
+                entry.mag_size = 0;
+            }
+            crate::combat_gameplay::MafiaWeaponKind::Thrown => {
+                let cap = if item_id == crate::combat_gameplay::GAMEITEM_MOLOTOV {
+                    crate::combat_gameplay::MOLOTOV_MAX_AMMO
+                } else {
+                    crate::combat_gameplay::GRENADE_MAX_AMMO
+                }
+                .min(u32::from(u16::MAX)) as u16;
+                entry.mag_size = cap;
+                entry.reserve = 0;
+                if refill_ammo {
+                    entry.loaded = cap;
+                } else if changed_item {
+                    entry.loaded = (spec.mag_size.min(u32::from(u16::MAX)) as u16).min(cap);
+                }
+            }
+            crate::combat_gameplay::MafiaWeaponKind::Pistol
+            | crate::combat_gameplay::MafiaWeaponKind::Smg
+            | crate::combat_gameplay::MafiaWeaponKind::Shotgun
+            | crate::combat_gameplay::MafiaWeaponKind::Rifle => {
+                let mag = spec.mag_size.min(u32::from(u16::MAX)) as u16;
+                let res = spec.max_reserve.min(u32::from(u16::MAX)) as u16;
+                entry.mag_size = mag;
+                if refill_ammo || changed_item {
+                    entry.loaded = mag;
+                    entry.reserve = res;
+                }
+            }
+        }
+        true
+    }
+
+    /// Cycles across all unlocked `GAMEITEM_*` weapons in deterministic arsenal order
+    /// (`[` / `]` / mouse wheel), equipping and returning the newly active `item_id`.
+    pub fn cycle_owned_weapon(&mut self, delta: i8) -> Option<u16> {
+        let mut owned = [0u16; 15];
+        let mut count = 0usize;
+        for spec in &crate::combat_gameplay::MAFIA_WEAPON_SPECS {
+            if self.is_weapon_unlocked(spec.item_id) {
+                owned[count] = spec.item_id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let step = if delta == 0 {
+            1isize
+        } else {
+            isize::from(delta)
+        };
+        let current_id = self.active_item_id();
+        let next_idx = if self.holstered {
+            if step >= 0 {
+                0
+            } else {
+                count - 1
+            }
+        } else if let Some(pos) = owned[..count].iter().position(|&id| id == current_id) {
+            (pos as isize + step).rem_euclid(count as isize) as usize
+        } else {
+            0
+        };
+        let next_id = owned[next_idx];
+        self.equip_item_id(next_id, false);
+        Some(next_id)
+    }
+
+    /// Projects this live inventory into a [`crate::combat_gameplay::WeaponLoadout`]
+    /// for city services such as Yellow Pete's Gunshop.
+    pub fn to_weapon_loadout(self) -> crate::combat_gameplay::WeaponLoadout {
+        let mut loadout = crate::combat_gameplay::WeaponLoadout::default();
+        loadout.active_slot = self.active_slot.min(loadout.slots.len() - 1);
+        loadout.holstered = self.holstered;
+        loadout.unlocked_weapons_mask = self.unlocked_weapons_mask;
+        loadout.slot_item_ids = self.slot_item_ids;
+        for (dst, src) in loadout.slots.iter_mut().zip(self.slots.iter()) {
+            dst.label = src.label;
+            dst.loaded = u32::from(src.loaded);
+            dst.reserve = u32::from(src.reserve);
+            dst.cooldown_ms = src.cooldown_ms;
+        }
+        loadout
+    }
+
+    /// Synchronizes unlocked arsenal, slot assignments, and ammo back from a
+    /// [`crate::combat_gameplay::WeaponLoadout`] after a gunshop purchase.
+    pub fn sync_from_weapon_loadout(&mut self, loadout: &crate::combat_gameplay::WeaponLoadout) {
+        self.active_slot = loadout.active_slot.min(self.slots.len() - 1);
+        self.holstered = loadout.holstered;
+        self.unlocked_weapons_mask = loadout.unlocked_weapons_mask;
+        self.slot_item_ids = loadout.slot_item_ids;
+        for (idx, (dst, src)) in self.slots.iter_mut().zip(loadout.slots.iter()).enumerate() {
+            dst.label = src.label;
+            dst.loaded = src.loaded.min(u32::from(u16::MAX)) as u16;
+            dst.reserve = src.reserve.min(u32::from(u16::MAX)) as u16;
+            dst.cooldown_ms = src.cooldown_ms;
+            if let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(self.slot_item_ids[idx]) {
+                dst.is_throwable = spec.kind == crate::combat_gameplay::MafiaWeaponKind::Thrown;
+                dst.mag_size = match spec.kind {
+                    crate::combat_gameplay::MafiaWeaponKind::Melee => 0,
+                    crate::combat_gameplay::MafiaWeaponKind::Thrown => {
+                        if spec.item_id == crate::combat_gameplay::GAMEITEM_MOLOTOV {
+                            crate::combat_gameplay::MOLOTOV_MAX_AMMO as u16
+                        } else {
+                            crate::combat_gameplay::GRENADE_MAX_AMMO as u16
+                        }
+                    }
+                    _ => spec.mag_size.min(u32::from(u16::MAX)) as u16,
+                };
+            }
+        }
     }
 
     /// Select a 1-based weapon slot (`1` = Colt 1911, `2` = Thompson 1928,
@@ -588,7 +765,11 @@ pub struct GameplayInputState {
     /// `Some(3)` for Pump Shotgun, `Some(4)` for Baseball Bat,
     /// `Some(5)` for Molotov, `Some(6)` for Frag Grenade.
     pub select_weapon_slot: Option<u8>,
+    /// Cycle across owned weapons (`-1` = `[` / wheel down, `+1` = `]` / wheel up).
+    pub cycle_weapon_delta: i8,
     pub toggle_holster: bool,
+    /// Toggle optical sniper scope (`Z`) when carrying a scoped rifle (Mosin-Nagant).
+    pub toggle_sniper_scope_pressed: bool,
     pub fire_weapon: bool,
     pub reload_weapon: bool,
     /// Press `G` to use a nearby wall Medkit station (`+50 HP`).
@@ -735,6 +916,25 @@ pub struct GameplaySessionState {
     pub lip_sync_fallback_jaw: Option<(FrameKey, [f32; 3], SQuat)>,
     /// Remaining duration (ms) for fallback jaw lip-sync articulation.
     pub lip_sync_fallback_ms: u32,
+    /// `true` while looking through the optical sniper scope (Mosin-Nagant `id=14`).
+    pub sniper_scope_active: bool,
+    /// Saved camera vertical FOV (radians) prior to entering sniper scope zoom,
+    /// restored cleanly on scope exit, retry, and `release_gameplay_tick_host`.
+    pub sniper_saved_fov_rad: Option<f32>,
+    /// Contextual city-service HUD prompt (e.g. gas station refueling).
+    pub city_service_prompt: Option<String>,
+    /// Salieri's Garage persistent vehicle roster & modal UI state.
+    pub salieri_garage: crate::city_services::SalieriGarageState,
+    /// Yellow Pete's Gunshop modal UI state.
+    pub yellow_pete_gunshop: crate::city_services::YellowPeteGunshopState,
+    /// World-space position of the nearest living-city traffic vehicle (for 3D audio).
+    pub nearest_traffic_pos: Option<[f32; 3]>,
+    /// World-space position of the nearest active tram/wagon (for 3D audio).
+    pub nearest_tram_pos: Option<[f32; 3]>,
+    /// World-space position of the nearest chasing pursuer vehicle (for 3D audio).
+    pub pursuer_pos: Option<[f32; 3]>,
+    /// World-space position of an explosion triggered on the most recent tick (for 3D audio).
+    pub recent_explosion_pos: Option<[f32; 3]>,
     pub initialized_from_scene: bool,
 }
 
@@ -863,6 +1063,15 @@ impl PartialEq for GameplaySessionState {
             lip_sync_face_frame,
             lip_sync_fallback_jaw,
             lip_sync_fallback_ms,
+            sniper_scope_active,
+            sniper_saved_fov_rad,
+            city_service_prompt,
+            salieri_garage,
+            yellow_pete_gunshop,
+            nearest_traffic_pos,
+            nearest_tram_pos,
+            pursuer_pos,
+            recent_explosion_pos,
             initialized_from_scene,
         } = self;
 
@@ -964,6 +1173,15 @@ impl PartialEq for GameplaySessionState {
             && *lip_sync_face_frame == other.lip_sync_face_frame
             && *lip_sync_fallback_jaw == other.lip_sync_fallback_jaw
             && *lip_sync_fallback_ms == other.lip_sync_fallback_ms
+            && *sniper_scope_active == other.sniper_scope_active
+            && *sniper_saved_fov_rad == other.sniper_saved_fov_rad
+            && *city_service_prompt == other.city_service_prompt
+            && *salieri_garage == other.salieri_garage
+            && *yellow_pete_gunshop == other.yellow_pete_gunshop
+            && *nearest_traffic_pos == other.nearest_traffic_pos
+            && *nearest_tram_pos == other.nearest_tram_pos
+            && *pursuer_pos == other.pursuer_pos
+            && *recent_explosion_pos == other.recent_explosion_pos
             && *initialized_from_scene == other.initialized_from_scene
     }
 }
@@ -1069,6 +1287,15 @@ impl Default for GameplaySessionState {
             lip_sync_face_frame: None,
             lip_sync_fallback_jaw: None,
             lip_sync_fallback_ms: 0,
+            sniper_scope_active: false,
+            sniper_saved_fov_rad: None,
+            city_service_prompt: None,
+            salieri_garage: crate::city_services::SalieriGarageState::default(),
+            yellow_pete_gunshop: crate::city_services::YellowPeteGunshopState::default(),
+            nearest_traffic_pos: None,
+            nearest_tram_pos: None,
+            pursuer_pos: None,
+            recent_explosion_pos: None,
             initialized_from_scene: false,
         }
     }
@@ -2743,6 +2970,9 @@ impl MissionLoadSession {
             extensions: crate::binary_savegame::BinarySaveExtensions {
                 vehicles: self.save_vehicle_damage(tracked_car_actor),
                 race: self.gameplay_tick.saved_race(),
+                garage_cars: gt.salieri_garage.stored_cars.clone(),
+                unlocked_weapons_mask: gt.weapons.unlocked_weapons_mask,
+                slot_weapon_ids: gt.weapons.slot_item_ids,
             },
             player,
             car,
@@ -2978,6 +3208,33 @@ impl MissionLoadSession {
         self.gameplay_tick.weapons.active_slot = usize::from(snapshot.player.active_slot)
             .min(self.gameplay_tick.weapons.slots.len() - 1);
         self.gameplay_tick.weapons.holstered = snapshot.player.holstered;
+        self.gameplay_tick.salieri_garage.stored_cars = snapshot.extensions.garage_cars.clone();
+        if snapshot.extensions.unlocked_weapons_mask != 0 {
+            self.gameplay_tick.weapons.unlocked_weapons_mask =
+                snapshot.extensions.unlocked_weapons_mask;
+            self.gameplay_tick.weapons.slot_item_ids = snapshot.extensions.slot_weapon_ids;
+            for (idx, &item_id) in snapshot.extensions.slot_weapon_ids.iter().enumerate() {
+                if let Some(spec) = crate::combat_gameplay::mafia_weapon_spec(item_id) {
+                    let slot = &mut self.gameplay_tick.weapons.slots[idx];
+                    slot.label = spec.hud_label;
+                    slot.cooldown_ms = spec.cooldown_ms;
+                    slot.is_throwable =
+                        spec.kind == crate::combat_gameplay::MafiaWeaponKind::Thrown;
+                    slot.mag_size = match spec.kind {
+                        crate::combat_gameplay::MafiaWeaponKind::Melee => 0,
+                        crate::combat_gameplay::MafiaWeaponKind::Thrown => {
+                            if item_id == crate::combat_gameplay::GAMEITEM_MOLOTOV {
+                                crate::combat_gameplay::MOLOTOV_MAX_AMMO as u16
+                            } else {
+                                crate::combat_gameplay::GRENADE_MAX_AMMO as u16
+                            }
+                        }
+                        _ => spec.mag_size.min(u32::from(u16::MAX)) as u16,
+                    };
+                }
+            }
+        }
+        self.restore_sniper_scope_fov();
 
         // Restore car telemetry. Headlights need the final seat owner below.
         if let Some(car) = snapshot.car {
@@ -3976,6 +4233,12 @@ impl MissionLoadSession {
                 }
 
                 self.gameplay_tick.combat.reset_for_retry();
+                self.restore_sniper_scope_fov();
+                self.gameplay_tick.city_service_prompt = None;
+                self.gameplay_tick.nearest_traffic_pos = None;
+                self.gameplay_tick.nearest_tram_pos = None;
+                self.gameplay_tick.pursuer_pos = None;
+                self.gameplay_tick.recent_explosion_pos = None;
                 self.restore_player_lives(100, 100);
                 self.gameplay_tick.weapons = LiveWeaponInventory::default();
                 self.gameplay_tick.police.reset();
@@ -4085,6 +4348,8 @@ impl MissionLoadSession {
                 effective_input.fire_weapon = false;
                 effective_input.reload_weapon = false;
                 effective_input.use_medkit_pressed = false;
+                effective_input.cycle_weapon_delta = 0;
+                effective_input.toggle_sniper_scope_pressed = false;
             }
         }
 
@@ -4422,6 +4687,8 @@ impl MissionLoadSession {
         dt_sec: f32,
         input: &GameplayInputState,
     ) -> Result<CoreTickOutput, String> {
+        self.gameplay_tick.recent_explosion_pos = None;
+        self.gameplay_tick.city_service_prompt = None;
         let scene = self
             .scene()
             .map_err(|error| format!("tick_gameplay scene: {error:?}"))?;
@@ -4547,6 +4814,23 @@ impl MissionLoadSession {
         // Handle weapon selection (`1`/`2`/`3`/`4`/`5`/`6`) and holster toggle (`Q`) before
         // locomotion so stance-specific orientation & animation select immediately.
         self.select_player_weapon(input)?;
+        if input.cycle_weapon_delta != 0
+            && self.gameplay_tick.in_car.is_none()
+            && self.gameplay_tick.in_tram.is_none()
+            && !self.gameplay_tick.combat.game_over
+            && self.uses_host_weapons()
+            && self
+                .gameplay_tick
+                .weapons
+                .cycle_owned_weapon(input.cycle_weapon_delta)
+                .is_some()
+        {
+            self.gameplay_tick.combat.reload_remaining_ms = 0;
+            self.gameplay_tick.combat.fire_cooldown_ms = 0;
+            if !self.gameplay_tick.weapons.active_has_scope() {
+                self.gameplay_tick.sniper_scope_active = false;
+            }
+        }
 
         // Advance active vehicle lockpicking before locomotion (cancels on movement/jump/shoot).
         self.tick_lockpick(dt_ms, input, player_actor, player_frame, health_before_tick)?;
@@ -5008,6 +5292,7 @@ impl MissionLoadSession {
         self.apply_gameplay_explosions(projectiles, wrecks, dt_ms)?;
         let mut explosion_near = self.take_script_blast_alert();
         for ev in explosion_events {
+            self.gameplay_tick.recent_explosion_pos = Some(ev.pos);
             explosion_near |= self.apply_host_explosion_reactions(ev, player_pos);
         }
 
@@ -5234,9 +5519,58 @@ impl MissionLoadSession {
         // Rotate and auto-collect dropped 3D weapon pickups on walk-over.
         self.tick_dropped_weapons(player_pos, dt_sec);
 
+        // Gas station refueling (`C_pumper` + retail Lost Heaven gas stations).
+        if in_car_now
+            && speed_kmh < 6.0
+            && self.gameplay_tick.combat.car_fuel < 0.99
+            && !self.gameplay_tick.combat.game_over
+        {
+            let extra_pumps = self.collect_live_pumper_positions();
+            if let Some(prox) = crate::city_services::nearest_gas_station(player_pos, &extra_pumps)
+            {
+                if input.use_medkit_pressed {
+                    let outcome = crate::city_services::try_refuel_vehicle(
+                        &mut self.gameplay_tick.combat.car_fuel,
+                        &mut self.gameplay_tick.freeride_economy.cash_usd,
+                        self.gameplay_tick.freeride_economy.active,
+                    );
+                    self.gameplay_tick
+                        .freeride_economy
+                        .set_toast(outcome.toast, 2800);
+                    if outcome.refueled {
+                        if let (Some(actor), Some(loader)) =
+                            (self.gameplay_tick.in_car, self.loader.as_mut())
+                        {
+                            if let Ok((car, _)) =
+                                loader.content.actors.world.car_and_services_mut(actor)
+                            {
+                                if car.game_init_entered() {
+                                    let _ =
+                                        car.publish_host_fuel(self.gameplay_tick.combat.car_fuel);
+                                }
+                            }
+                        }
+                    } else {
+                        self.gameplay_tick.city_service_prompt = Some(format!(
+                            "[G] Natankovat plnou nádrž (${}) — {}",
+                            crate::city_services::GAS_REFUEL_COST_USD,
+                            prox.name
+                        ));
+                    }
+                } else {
+                    self.gameplay_tick.city_service_prompt = Some(format!(
+                        "[G] Natankovat plnou nádrž (${}) — {}",
+                        crate::city_services::GAS_REFUEL_COST_USD,
+                        prox.name
+                    ));
+                }
+            }
+        }
+
         // Handle wall Medkit heal (`G`). Only consume a one-use Medkit when Tommy
         // actually needs healing (`player_health < player_max_health`).
-        if input.use_medkit_pressed
+        if !in_car_now
+            && input.use_medkit_pressed
             && !self.gameplay_tick.combat.game_over
             && self.gameplay_tick.combat.player_health < self.gameplay_tick.combat.player_max_health
             && self
@@ -5251,6 +5585,41 @@ impl MissionLoadSession {
                     .combat
                     .set_toast(format!("LÉKÁRNIČKA (+{healed} HP)"), 2200);
             }
+        }
+
+        // Optical sniper scope (`ITEMF_SCOPE` / Mosin-Nagant `id=14`):
+        // Toggle with `Z` while on foot with a scoped rifle drawn; auto-disable
+        // when entering a vehicle, holstering, switching away, or on game over.
+        let scope_eligible = !in_vehicle
+            && !self.gameplay_tick.weapons.holstered
+            && self.gameplay_tick.weapons.active_has_scope()
+            && !self.gameplay_tick.combat.game_over;
+        if input.toggle_sniper_scope_pressed && scope_eligible {
+            self.gameplay_tick.sniper_scope_active = !self.gameplay_tick.sniper_scope_active;
+        }
+        if !scope_eligible {
+            self.gameplay_tick.sniper_scope_active = false;
+        }
+        if let Some(cam) = active_camera {
+            if self.gameplay_tick.sniper_scope_active {
+                if self.gameplay_tick.sniper_saved_fov_rad.is_none() {
+                    let prev_fov = self
+                        .arena
+                        .camera_fov(cam)
+                        .ok()
+                        .flatten()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(60.0_f32.to_radians());
+                    self.gameplay_tick.sniper_saved_fov_rad = Some(prev_fov);
+                }
+                let _ = self
+                    .arena
+                    .camera_set_fov(cam, crate::player_actor::SNIPER_CAMERA_FOV);
+            } else if let Some(saved_fov) = self.gameplay_tick.sniper_saved_fov_rad.take() {
+                let _ = self.arena.camera_set_fov(cam, saved_fov);
+            }
+        } else if !self.gameplay_tick.sniper_scope_active {
+            self.gameplay_tick.sniper_saved_fov_rad = None;
         }
         if melee_swung && !in_vehicle {
             if let Some(pframe) = player_frame {
@@ -5348,7 +5717,7 @@ impl MissionLoadSession {
     ) -> (Option<f32>, Option<f32>, Option<f32>) {
         let player_xz = [player_pos[0], player_pos[2]];
 
-        let mut nearest_traffic: Option<f32> = None;
+        let mut nearest_traffic: Option<(f32, [f32; 3])> = None;
         if self.city_traffic_visible() {
             for car in &self.gameplay_tick.city_tick.traffic_cars {
                 let pos = self
@@ -5356,7 +5725,9 @@ impl MissionLoadSession {
                     .frame_world_position(car.frame)
                     .unwrap_or(car.pos);
                 if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
-                    nearest_traffic = Some(nearest_traffic.map_or(d, |cur| cur.min(d)));
+                    if nearest_traffic.is_none_or(|(cur, _)| d < cur) {
+                        nearest_traffic = Some((d, pos));
+                    }
                 }
             }
         }
@@ -5403,22 +5774,33 @@ impl MissionLoadSession {
             }
         }
 
-        let mut nearest_tram: Option<f32> = None;
+        let mut nearest_tram: Option<(f32, [f32; 3])> = None;
         for frame in tram_frames {
             if let Ok(pos) = self.arena.frame_world_position(frame) {
                 if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
-                    nearest_tram = Some(nearest_tram.map_or(d, |cur| cur.min(d)));
+                    if nearest_tram.is_none_or(|(cur, _)| d < cur) {
+                        nearest_tram = Some((d, pos));
+                    }
                 }
             }
         }
         for pos in tram_fallback_positions {
             if let Some(d) = dist_xz_finite(player_xz, [pos[0], pos[2]]) {
-                nearest_tram = Some(nearest_tram.map_or(d, |cur| cur.min(d)));
+                if nearest_tram.is_none_or(|(cur, _)| d < cur) {
+                    nearest_tram = Some((d, pos));
+                }
             }
         }
 
-        let pursuer_dist = self.nearest_script_pursuer(player_xz);
-        (nearest_traffic, nearest_tram, pursuer_dist)
+        let nearest_pursuer = self.nearest_script_pursuer_pos(player_xz);
+        self.gameplay_tick.nearest_traffic_pos = nearest_traffic.map(|(_, pos)| pos);
+        self.gameplay_tick.nearest_tram_pos = nearest_tram.map(|(_, pos)| pos);
+        self.gameplay_tick.pursuer_pos = nearest_pursuer.map(|(_, pos)| pos);
+        (
+            nearest_traffic.map(|(d, _)| d),
+            nearest_tram.map(|(d, _)| d),
+            nearest_pursuer.map(|(d, _)| d),
+        )
     }
 
     /// Sync a hit to the standalone shooter and advance the councilman
@@ -6800,6 +7182,8 @@ impl MissionLoadSession {
         let carrying = self.player_carry_action().is_some();
         let stance = if carrying || self.gameplay_tick.weapons.holstered {
             HumanWeaponStance::Unarmed
+        } else if self.gameplay_tick.weapons.active_is_rifle() {
+            HumanWeaponStance::Rifle
         } else {
             match self.gameplay_tick.weapons.active_slot {
                 0 => HumanWeaponStance::Pistol,
@@ -10984,7 +11368,7 @@ impl MissionLoadSession {
     /// visibility if currently seated in a vehicle, releases caller references
     /// on loaded idle/walk animation sets, and resets `self.gameplay_tick` to
     /// its default state.
-    pub(crate) fn release_gameplay_tick_host(&mut self) -> Result<(), String> {
+    pub fn release_gameplay_tick_host(&mut self) -> Result<(), String> {
         self.finish_failed_mission_garage()?;
         self.release_script_drives()?;
         self.release_script_presentation()?;
@@ -11152,8 +11536,110 @@ impl MissionLoadSession {
 
         self.gameplay_tick.grenade_explosions.clear();
         self.gameplay_tick.hostile_ai.clear();
+        self.restore_sniper_scope_fov();
         self.gameplay_tick = GameplaySessionState::default();
         Ok(())
+    }
+
+    /// Restores the saved camera FOV if sniper scope zoom was active and clears
+    /// scope state cleanly.
+    fn restore_sniper_scope_fov(&mut self) {
+        self.gameplay_tick.sniper_scope_active = false;
+        if let Some(saved_fov) = self.gameplay_tick.sniper_saved_fov_rad.take() {
+            if let Ok(Some(scene_key)) = self.scene() {
+                if let Ok(Some(cam)) = self.arena.scene_active_camera(scene_key) {
+                    let _ = self.arena.camera_set_fov(cam, saved_fov);
+                }
+            }
+        }
+    }
+
+    /// Collects world-space positions of any live `C_pumper` actors in the scene
+    /// for gas station refueling proximity checks.
+    fn collect_live_pumper_positions(&self) -> Vec<[f32; 3]> {
+        let Some(loader) = self.loader.as_ref() else {
+            return Vec::new();
+        };
+        let world = &loader.content.actors.world;
+        let mut out = Vec::new();
+        for source in [ActorSource::Primary, ActorSource::Static] {
+            for slot in world.source(source) {
+                let Some(actor) = *slot else {
+                    continue;
+                };
+                let Ok(st) = world.state(actor) else {
+                    continue;
+                };
+                if st.vtable != ActorVtable::Pumper {
+                    continue;
+                }
+                let pos = self
+                    .resolve_live_actor_frame(actor)
+                    .and_then(|f| self.frame_world_or_local_pos(f))
+                    .unwrap_or_else(|| st.pos());
+                if pos.iter().all(|v| v.is_finite()) {
+                    out.push(pos);
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshot the loaded scene with a user-configured draw-distance multiplier
+    /// (`0.75`, `1.0`, or `1.5`).
+    pub fn snapshot_loaded_scene_with_draw_distance(
+        &mut self,
+        target: [u32; 2],
+        sequence: &mut crate::scene_render::SceneSnapshotSequence,
+        draw_distance_multiplier: f32,
+    ) -> Result<crate::scene_render::CanonicalSceneSnapshot, String> {
+        self.global_program_source_admission()?;
+        if target.contains(&0) || target.iter().any(|&v| v > 8192) {
+            return Err("mission snapshot viewport outside supported range".into());
+        }
+        let number = sequence.next_number()?;
+        Pc24PrecisionState::run_owner(
+            self,
+            |session| &mut session.precision,
+            |session| {
+                let scene = session
+                    .scene()
+                    .map_err(|error| format!("mission snapshot scene: {error:?}"))?
+                    .ok_or("mission snapshot Scene unavailable")?;
+                session
+                    .resources
+                    .set_viewport(
+                        &session.arena,
+                        scene,
+                        [0, 0, target[0] as i32, target[1] as i32],
+                    )
+                    .map_err(|error| format!("mission snapshot viewport: {error:?}"))?;
+                let camera = session
+                    .arena
+                    .scene_active_camera(scene)
+                    .map_err(|error| format!("mission snapshot camera: {error:?}"))?
+                    .ok_or("mission snapshot active camera unavailable")?;
+                session
+                    .arena
+                    .camera_set_aspect_ratio(camera, target[0] as f32 / target[1] as f32)
+                    .map_err(|error| format!("mission snapshot aspect: {error:?}"))?;
+                let viewport = session
+                    .resources
+                    .construction(scene)
+                    .and_then(|construction| construction.viewport_projection)
+                    .ok_or("mission snapshot canonical viewport unavailable")?;
+                let mut snapshot = crate::scene_render::snapshot_scene_with_draw_distance(
+                    &mut session.arena,
+                    scene,
+                    viewport,
+                    target,
+                    number,
+                    draw_distance_multiplier,
+                )?;
+                session.shade_vehicle_wrecks(&mut snapshot);
+                Ok(snapshot)
+            },
+        )
     }
 }
 
@@ -17910,6 +18396,203 @@ pub(super) mod tests {
         );
 
         session.release_gameplay_tick_host().unwrap();
+        session.discard_terminal().unwrap();
+        assert_eq!(
+            session.owned_counts().unwrap(),
+            MissionOwnedCounts::default()
+        );
+    }
+
+    #[test]
+    fn m47_m48_m49_sniper_scope_gas_refuel_and_save_v3_roundtrip() {
+        let fixture = TestFixture::new("m47_m48_m49_wiring");
+        let (mut session, scene, cam) = open_gameplay_test_session(&fixture);
+        let station_pos = crate::city_services::RETAIL_GAS_STATIONS[0].pos;
+        let (player, _) = spawn_dummy_actor(&mut session, scene, 2, station_pos, [0.0, 0.0, 1.0]);
+        let (car, _) = spawn_dummy_actor(
+            &mut session,
+            scene,
+            4,
+            [station_pos[0] + 1.0, station_pos[1], station_pos[2]],
+            [0.0, 0.0, 1.0],
+        );
+        session.game_inline.set_player(Some(player));
+        session.gameplay_tick.unlocked_cars.push(car);
+
+        // Set known initial camera FOV.
+        let initial_fov = 1.0_f32;
+        session.arena.camera_set_fov(cam, initial_fov).unwrap();
+
+        // 1. Equip Mosin-Nagant (id=14) and verify Rifle stance + sniper scope toggle/FOV narrow.
+        assert!(session
+            .gameplay_tick
+            .weapons
+            .equip_item_id(crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT, true));
+        assert!(session.gameplay_tick.weapons.active_is_rifle());
+        assert!(session.gameplay_tick.weapons.active_has_scope());
+
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_sniper_scope_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().sniper_scope_active);
+        assert_eq!(
+            session.gameplay_tick_state().sniper_saved_fov_rad,
+            Some(initial_fov)
+        );
+        let scoped_fov = session.arena.camera_fov(cam).unwrap().unwrap();
+        assert!(
+            (scoped_fov - crate::player_actor::SNIPER_CAMERA_FOV).abs() < 1e-5,
+            "expected narrowed sniper FOV, got {scoped_fov}"
+        );
+
+        // Holster auto-disables scope and restores original FOV.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_holster: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.gameplay_tick_state().sniper_scope_active);
+        assert_eq!(session.gameplay_tick_state().sniper_saved_fov_rad, None);
+        let restored_fov = session.arena.camera_fov(cam).unwrap().unwrap();
+        assert!((restored_fov - initial_fov).abs() < 1e-5);
+
+        // Re-draw Mosin-Nagant, enable scope, then cycle weapon -> auto-disables scope.
+        assert!(session
+            .gameplay_tick
+            .weapons
+            .equip_item_id(crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT, false));
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_sniper_scope_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().sniper_scope_active);
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    cycle_weapon_delta: 1,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(!session.gameplay_tick_state().sniper_scope_active);
+        assert!((session.arena.camera_fov(cam).unwrap().unwrap() - initial_fov).abs() < 1e-5);
+
+        // 2. Gas station refueling in Freeride: enter car at pump with low fuel.
+        session.gameplay_tick.freeride_economy.active = true;
+        session.gameplay_tick.freeride_economy.cash_usd = 200;
+        session.gameplay_tick.combat.car_fuel = 0.4;
+        let r_enter = session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    enter_exit_car_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(r_enter.in_car);
+        let prompt = session
+            .gameplay_tick_state()
+            .city_service_prompt
+            .as_deref()
+            .expect("expected gas station prompt near Works Quarter pump");
+        assert!(
+            prompt.contains("[G] Natankovat"),
+            "unexpected gas prompt: {prompt}"
+        );
+
+        // Press G (`use_medkit_pressed`) -> refills car_fuel to 1.0 and deducts $25.
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    use_medkit_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!((session.gameplay_tick_state().combat.car_fuel - 1.0).abs() < 1e-5);
+        assert_eq!(
+            session.gameplay_tick_state().freeride_economy.cash_usd,
+            200 - crate::city_services::GAS_REFUEL_COST_USD
+        );
+
+        // 3. BinarySaveSnapshot v3 round-trip of GAR1 (garage_cars) & ARS1 (arsenal).
+        assert!(session.gameplay_tick.salieri_garage.park_car("bolt_v8"));
+        assert!(session
+            .gameplay_tick
+            .salieri_garage
+            .park_car("lassiter_v16"));
+        assert!(session
+            .gameplay_tick
+            .weapons
+            .equip_item_id(crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT, true));
+        let expected_mask = session.gameplay_tick.weapons.unlocked_weapons_mask;
+        let expected_slots = session.gameplay_tick.weapons.slot_item_ids;
+
+        let snap = session.capture_binary_save_snapshot("freeride", &[]);
+        assert_eq!(
+            snap.extensions.garage_cars,
+            vec!["bolt_v8".to_string(), "lassiter_v16".to_string()]
+        );
+        assert_eq!(snap.extensions.unlocked_weapons_mask, expected_mask);
+        assert_eq!(snap.extensions.slot_weapon_ids, expected_slots);
+
+        crate::binary_savegame::save_binary_slot(&fixture.0, 0, "Tommy", 1, &snap).unwrap();
+        let decoded = crate::binary_savegame::load_binary_slot(&fixture.0, 0, 1).unwrap();
+
+        // Wipe in-memory garage & arsenal, then restore from decoded v3 snapshot.
+        session.gameplay_tick.salieri_garage.stored_cars.clear();
+        session.gameplay_tick.weapons = LiveWeaponInventory::default();
+        session.apply_binary_save_snapshot(&decoded).unwrap();
+        assert_eq!(
+            session.gameplay_tick_state().salieri_garage.stored_cars,
+            vec!["bolt_v8".to_string(), "lassiter_v16".to_string()]
+        );
+        assert_eq!(
+            session.gameplay_tick_state().weapons.unlocked_weapons_mask,
+            expected_mask
+        );
+        assert_eq!(
+            session.gameplay_tick_state().weapons.slot_item_ids,
+            expected_slots
+        );
+
+        // 4. Enable scope again and verify release_gameplay_tick_host restores FOV & zero_leaks=true.
+        session.gameplay_tick.in_car = None;
+        assert!(session
+            .gameplay_tick
+            .weapons
+            .equip_item_id(crate::combat_gameplay::GAMEITEM_MOSIN_NAGANT, false));
+        session
+            .tick_gameplay(
+                16,
+                &GameplayInputState {
+                    toggle_sniper_scope_pressed: true,
+                    ..GameplayInputState::default()
+                },
+            )
+            .unwrap();
+        assert!(session.gameplay_tick_state().sniper_scope_active);
+
+        session.release_gameplay_tick_host().unwrap();
+        assert!((session.arena.camera_fov(cam).unwrap().unwrap() - initial_fov).abs() < 1e-5);
         session.discard_terminal().unwrap();
         assert_eq!(
             session.owned_counts().unwrap(),

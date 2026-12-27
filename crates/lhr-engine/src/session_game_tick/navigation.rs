@@ -129,16 +129,20 @@ impl MissionLoadSession {
         }
     }
 
-    pub(super) fn nearest_script_pursuer(&self, player_xz: [f32; 2]) -> Option<f32> {
+    pub(super) fn nearest_script_pursuer_pos(
+        &self,
+        player_xz: [f32; 2],
+    ) -> Option<(f32, [f32; 3])> {
         let world = &self.loader.as_ref()?.content.actors.world;
         self.sledovacka
             .elements()
             .iter()
             .filter(|e| self.chases_player(e))
             .filter_map(|e| {
-                let [x, _, z] = world.car(e.car).ok()?.drive_position().ok()?;
-                super::dist_xz_finite(player_xz, [x, z])
+                let pos = world.car(e.car).ok()?.drive_position().ok()?;
+                let d = super::dist_xz_finite(player_xz, [pos[0], pos[2]])?;
+                Some((d, pos))
             })
-            .min_by(f32::total_cmp)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }

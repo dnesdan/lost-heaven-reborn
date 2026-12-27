@@ -160,6 +160,9 @@ pub enum WorldFxKind {
     Solid = 5,
     Shadow = 6,
     GlassShard = 7,
+    HeadlightCone = 8,
+    Decal = 9,
+    Lensflare = 10,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -372,6 +375,8 @@ pub(crate) struct WorldFxVertex {
 }
 
 pub(crate) struct WorldFxGpu {
+    ground_alpha_pipeline: wgpu::RenderPipeline,
+    ground_additive_pipeline: wgpu::RenderPipeline,
     alpha_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     vertex_buffer: Option<wgpu::Buffer>,
@@ -379,8 +384,118 @@ pub(crate) struct WorldFxGpu {
     index_buffer: Option<wgpu::Buffer>,
     index_capacity: usize,
     shadow_indices: Range<u32>,
+    ground_alpha_indices: Range<u32>,
     alpha_indices: Range<u32>,
+    ground_additive_indices: Range<u32>,
     additive_indices: Range<u32>,
+}
+
+const GROUND_OVERLAY_DEPTH_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: -128,
+    slope_scale: -1.0,
+    clamp: 0.0,
+};
+
+fn build_world_fx_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    camera_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("World FX pipeline layout"),
+        bind_group_layouts: &[camera_layout],
+        push_constant_ranges: &[],
+    });
+    let make_pipeline = |label, blend, bias| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vertex_world_fx"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<WorldFxVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32x2
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fragment_world_fx"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: material::ORIGINAL_DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias,
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    };
+    let additive_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    (
+        make_pipeline(
+            "World FX ground alpha pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            GROUND_OVERLAY_DEPTH_BIAS,
+        ),
+        make_pipeline(
+            "World FX ground additive pipeline",
+            additive_blend,
+            GROUND_OVERLAY_DEPTH_BIAS,
+        ),
+        make_pipeline(
+            "World FX alpha pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::DepthBiasState::default(),
+        ),
+        make_pipeline(
+            "World FX additive pipeline",
+            additive_blend,
+            wgpu::DepthBiasState::default(),
+        ),
+    )
 }
 
 impl WorldFxGpu {
@@ -389,88 +504,48 @@ impl WorldFxGpu {
         shader: &wgpu::ShaderModule,
         camera_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
+        sample_count: u32,
     ) -> Self {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("World FX pipeline layout"),
-            bind_group_layouts: &[camera_layout],
-            push_constant_ranges: &[],
-        });
-        let make_pipeline = |label, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vertex_world_fx"),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<WorldFxVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3,
-                            1 => Float32x2,
-                            2 => Float32x4,
-                            3 => Float32x2
-                        ],
-                    }],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fragment_world_fx"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: material::ORIGINAL_DEPTH_FORMAT,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let additive_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
+        let (ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline) =
+            build_world_fx_pipelines(device, shader, camera_layout, format, sample_count);
         Self {
-            alpha_pipeline: make_pipeline(
-                "World FX alpha pipeline",
-                wgpu::BlendState::ALPHA_BLENDING,
-            ),
-            additive_pipeline: make_pipeline("World FX additive pipeline", additive_blend),
+            ground_alpha_pipeline,
+            ground_additive_pipeline,
+            alpha_pipeline,
+            additive_pipeline,
             vertex_buffer: None,
             vertex_capacity: 0,
             index_buffer: None,
             index_capacity: 0,
             shadow_indices: 0..0,
+            ground_alpha_indices: 0..0,
             alpha_indices: 0..0,
+            ground_additive_indices: 0..0,
             additive_indices: 0..0,
         }
     }
 
+    pub(crate) fn rebuild_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        camera_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) {
+        let (ground_alpha_pipeline, ground_additive_pipeline, alpha_pipeline, additive_pipeline) =
+            build_world_fx_pipelines(device, shader, camera_layout, format, sample_count);
+        self.ground_alpha_pipeline = ground_alpha_pipeline;
+        self.ground_additive_pipeline = ground_additive_pipeline;
+        self.alpha_pipeline = alpha_pipeline;
+        self.additive_pipeline = additive_pipeline;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.shadow_indices = 0..0;
+        self.ground_alpha_indices = 0..0;
         self.alpha_indices = 0..0;
+        self.ground_additive_indices = 0..0;
         self.additive_indices = 0..0;
     }
 
@@ -514,22 +589,49 @@ impl WorldFxGpu {
                 indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             };
 
+        let is_ground_overlay = |kind: WorldFxKind| {
+            matches!(
+                kind,
+                WorldFxKind::Shadow | WorldFxKind::Decal | WorldFxKind::HeadlightCone
+            )
+        };
+
+        // Draw order: Shadow -> Decal/GroundAlpha -> Alpha -> GroundAdditive(HeadlightCone) -> Additive(Lensflare/etc.).
         for quad in batch.quads.iter().filter(|q| q.kind == WorldFxKind::Shadow) {
             emit(&mut vertices, &mut indices, quad);
         }
         let shadow_end = indices.len() as u32;
+        for quad in batch.quads.iter().filter(|q| {
+            q.kind != WorldFxKind::Shadow
+                && is_ground_overlay(q.kind)
+                && q.blend == WorldFxBlend::Alpha
+        }) {
+            emit(&mut vertices, &mut indices, quad);
+        }
+        let ground_alpha_end = indices.len() as u32;
+
         for quad in batch
             .quads
             .iter()
-            .filter(|q| q.kind != WorldFxKind::Shadow && q.blend == WorldFxBlend::Alpha)
+            .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Alpha)
         {
             emit(&mut vertices, &mut indices, quad);
         }
         let alpha_end = indices.len() as u32;
+
+        for quad in batch.quads.iter().filter(|q| {
+            q.kind != WorldFxKind::Shadow
+                && is_ground_overlay(q.kind)
+                && q.blend == WorldFxBlend::Additive
+        }) {
+            emit(&mut vertices, &mut indices, quad);
+        }
+        let ground_additive_end = indices.len() as u32;
+
         for quad in batch
             .quads
             .iter()
-            .filter(|q| q.kind != WorldFxKind::Shadow && q.blend == WorldFxBlend::Additive)
+            .filter(|q| !is_ground_overlay(q.kind) && q.blend == WorldFxBlend::Additive)
         {
             emit(&mut vertices, &mut indices, quad);
         }
@@ -564,8 +666,10 @@ impl WorldFxGpu {
             queue.write_buffer(ib, 0, bytemuck::cast_slice(&indices));
         }
         self.shadow_indices = 0..shadow_end;
-        self.alpha_indices = shadow_end..alpha_end;
-        self.additive_indices = alpha_end..additive_end;
+        self.ground_alpha_indices = shadow_end..ground_alpha_end;
+        self.alpha_indices = ground_alpha_end..alpha_end;
+        self.ground_additive_indices = alpha_end..ground_additive_end;
+        self.additive_indices = ground_additive_end..additive_end;
         Ok(())
     }
 
@@ -575,7 +679,9 @@ impl WorldFxGpu {
         camera_group: &'a wgpu::BindGroup,
     ) {
         if self.shadow_indices.is_empty()
+            && self.ground_alpha_indices.is_empty()
             && self.alpha_indices.is_empty()
+            && self.ground_additive_indices.is_empty()
             && self.additive_indices.is_empty()
         {
             return;
@@ -587,12 +693,20 @@ impl WorldFxGpu {
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
         if !self.shadow_indices.is_empty() {
-            pass.set_pipeline(&self.alpha_pipeline);
+            pass.set_pipeline(&self.ground_alpha_pipeline);
             pass.draw_indexed(self.shadow_indices.clone(), 0, 0..1);
+        }
+        if !self.ground_alpha_indices.is_empty() {
+            pass.set_pipeline(&self.ground_alpha_pipeline);
+            pass.draw_indexed(self.ground_alpha_indices.clone(), 0, 0..1);
         }
         if !self.alpha_indices.is_empty() {
             pass.set_pipeline(&self.alpha_pipeline);
             pass.draw_indexed(self.alpha_indices.clone(), 0, 0..1);
+        }
+        if !self.ground_additive_indices.is_empty() {
+            pass.set_pipeline(&self.ground_additive_pipeline);
+            pass.draw_indexed(self.ground_additive_indices.clone(), 0, 0..1);
         }
         if !self.additive_indices.is_empty() {
             pass.set_pipeline(&self.additive_pipeline);
@@ -782,6 +896,9 @@ mod tests {
     fn world_fx_ground_quad_and_new_kinds_validate_and_layout_corners() {
         assert_eq!(WorldFxKind::Shadow as u32, 6);
         assert_eq!(WorldFxKind::GlassShard as u32, 7);
+        assert_eq!(WorldFxKind::HeadlightCone as u32, 8);
+        assert_eq!(WorldFxKind::Decal as u32, 9);
+        assert_eq!(WorldFxKind::Lensflare as u32, 10);
 
         let mut batch = WorldFxBatch::new();
         batch.push_ground_quad(

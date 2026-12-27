@@ -10,6 +10,9 @@ struct LabEnvironment {
  fog_color_start: vec4<f32>,
  fog: vec4<f32>,
  viewport_wind: vec4<f32>,
+ planar_reflection: vec4<f32>,
+ layered_fog_color_density: vec4<f32>,
+ layered_fog_heights_enabled: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> lab: LabEnvironment;
 struct DynamicLight {
@@ -23,6 +26,8 @@ struct DynamicLightsUniform {
  lights: array<DynamicLight, 8>,
 };
 @group(0) @binding(2) var<uniform> dynamic_lights: DynamicLightsUniform;
+@group(0) @binding(3) var planar_reflection_texture: texture_2d<f32>;
+@group(0) @binding(4) var planar_reflection_sampler: sampler;
 @group(1) @binding(0) var color_texture: texture_2d<f32>;
 @group(1) @binding(1) var color_sampler: sampler;
 struct Output { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) uv2: vec2<f32>, @location(2) diffuse: vec4<f32>, @location(3) world: vec3<f32> };
@@ -80,6 +85,16 @@ fn lab_color(input: Output, source: vec4<f32>, normal: vec3<f32>) -> vec4<f32> {
    let distance = length(input.world - lab.eye_time.xyz);
    let amount = clamp((distance - lab.fog_color_start.w) / (lab.fog.x - lab.fog_color_start.w), 0.0, 1.0);
    rgb = mix(rgb, lab.fog_color_start.rgb, amount);
+ }
+ if lab.layered_fog_heights_enabled.z != 0.0 {
+   let bottom_y = lab.layered_fog_heights_enabled.x;
+   let top_y = lab.layered_fog_heights_enabled.y;
+   let density = lab.layered_fog_color_density.w;
+   let span = max(top_y - bottom_y, 0.001);
+   let height_t = clamp((top_y - input.world.y) / span, 0.0, 1.0);
+   let dist = length(input.world - lab.eye_time.xyz);
+   let layer_amount = clamp(1.0 - exp(-dist * density * height_t), 0.0, 1.0);
+   rgb = mix(rgb, lab.layered_fog_color_density.rgb, layer_amount);
  }
  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), source.a);
 }
@@ -146,7 +161,7 @@ fn original_color(input: Output) -> vec4<f32> {
  return color;
 }
 
-fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, frag_pos: vec2<f32>) -> vec3<f32> {
  let strength = material.reflection.w;
  if strength <= 0.001 { return base_rgb; }
  if lab.controls.x != 0.0 && lab.controls.w >= 2.0 { return base_rgb; }
@@ -161,7 +176,24 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) ->
  let down_t = clamp(-r.y, 0.0, 1.0);
  let sky_env = mix(horizon, zenith, pow(up_t, 0.65));
  let ground_env = mix(horizon * 0.55, ground, pow(down_t, 0.55));
- let env_rgb = mix(ground_env, sky_env, smoothstep(-0.08, 0.08, r.y));
+ var env_rgb = mix(ground_env, sky_env, smoothstep(-0.08, 0.08, r.y));
+ if lab.planar_reflection.x > 0.5 {
+   var refl_uv = frag_pos / max(lab.viewport_wind.xy, vec2<f32>(1.0));
+   if abs(normal.y) > 0.85 {
+     let t = lab.eye_time.w;
+     let ripple = lab.planar_reflection.z;
+     refl_uv += vec2<f32>(
+       sin(world.x * 1.3 + t * 2.4) * cos(world.z * 1.1 - t * 1.9),
+       cos(world.z * 1.4 + t * 2.1) * sin(world.x * 0.9 + t * 1.7),
+     ) * ripple;
+   }
+   refl_uv = clamp(refl_uv, vec2<f32>(0.002), vec2<f32>(0.998));
+   var planar_rgb = textureSampleLevel(planar_reflection_texture, planar_reflection_sampler, refl_uv, 0.0).rgb;
+   if lab.viewport_wind.w != 0.0 {
+     planar_rgb = select(planar_rgb * 12.92, 1.055 * pow(max(planar_rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055, planar_rgb > vec3<f32>(0.0031308));
+   }
+   env_rgb = mix(env_rgb, clamp(planar_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.85);
+ }
  let sun_raw = lab.sun_direction_ambient.xyz;
  let sun_len = length(sun_raw);
  let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), sun_raw / max(sun_len, 0.0001), sun_len > 0.0001);
@@ -178,7 +210,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) ->
  let normal = lab_normal(input);
  let color = lab_color(input, original_color(input), normal);
  let lit = apply_dynamic_lights(input.world, normal, color.rgb);
- return vec4<f32>(apply_reflection(input.world, normal, lit), color.a);
+ return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy), color.a);
 }
 
 // An sRGB attachment encodes shader RGB on write. Decode the original code
@@ -187,7 +219,7 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>) ->
  let normal = lab_normal(input);
  let lit = lab_color(input, original_color(input), normal);
  let dynamic_lit = apply_dynamic_lights(input.world, normal, lit.rgb);
- let color = vec4<f32>(apply_reflection(input.world, normal, dynamic_lit), lit.a);
+ let color = vec4<f32>(apply_reflection(input.world, normal, dynamic_lit, input.position.xy), lit.a);
  let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
  return vec4<f32>(rgb, color.a);
 }
@@ -353,7 +385,7 @@ struct WorldFxOutput {
    }
    rgb = input.color.rgb;
    alpha = clamp(input.color.a * mask, 0.0, 0.85);
- } else {
+ } else if kind == 7u {
    // GlassShard (kind == 7u): sharp asymmetric tumbling reflective glass shard with cyan-white specular glint.
    let c = cos(phase);
    let s = sin(phase);
@@ -370,6 +402,50 @@ struct WorldFxOutput {
    let glint = clamp(streak * 0.90 + rim, 0.0, 1.0);
    rgb = mix(input.color.rgb, vec3<f32>(1.0, 1.0, 1.0), glint);
    alpha = clamp(input.color.a * mask * (0.72 + 0.28 * glint), 0.0, 1.0);
+ } else if kind == 8u {
+   // HeadlightCone: soft twin-beam trapezoidal road cone expanding along uv.y with quadratic falloff.
+   let y = clamp(input.uv.y, 0.0, 1.0);
+   let x = input.uv.x * 2.0 - 1.0;
+   let half_w = mix(0.28, 0.98, y);
+   let beam_sep = mix(0.22, 0.34, y);
+   let beam_w = mix(0.20, 0.56, y);
+   let left_d = abs(x + beam_sep) / max(beam_w, 0.001);
+   let right_d = abs(x - beam_sep) / max(beam_w, 0.001);
+   let left_beam = 1.0 - smoothstep(0.15, 1.0, left_d);
+   let right_beam = 1.0 - smoothstep(0.15, 1.0, right_d);
+   let cone_d = abs(x) / max(half_w, 0.001);
+   let cone_fill = (1.0 - smoothstep(0.20, 1.0, cone_d)) * 0.45;
+   let near_fade = smoothstep(0.0, 0.08, y);
+   let dist_atten = (1.0 - y) * (1.0 - y);
+   let mask = clamp((max(left_beam, right_beam) * 0.85 + cone_fill) * near_fade * dist_atten, 0.0, 1.0);
+   rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.98, 0.90), clamp(dist_atten * 0.35, 0.0, 0.35));
+   alpha = input.color.a * mask;
+ } else if kind == 9u {
+   // Decal: charred scorch / tire skid mark radial decal with organic edge.
+   let r = length(p);
+   let angle = select(atan2(p.y, p.x), 0.0, r < 0.0001) + phase;
+   let irregularity = 0.86 + 0.10 * sin(angle * 5.0 + phase) + 0.06 * cos(angle * 9.0 - phase * 1.7);
+   let d = r / max(irregularity, 0.1);
+   let core = exp(-d * d * 3.2);
+   let outer = 1.0 - smoothstep(0.25, 0.98, d);
+   let edge_fade = 1.0 - smoothstep(0.82, 1.0, r);
+   let mask = clamp((core * 0.55 + outer * 0.65) * edge_fade, 0.0, 1.0);
+   let soot_ring = smoothstep(0.25, 0.75, d);
+   rgb = mix(input.color.rgb * 0.55, input.color.rgb, soot_ring);
+   alpha = clamp(input.color.a * mask, 0.0, 0.90);
+ } else {
+   // Lensflare (kind == 10u): 6-point diffraction starburst + warm corona halo + hot center core.
+   let r = length(p);
+   let angle = select(atan2(p.y, p.x), 0.0, r < 0.0001) + phase;
+   let rays = pow(abs(cos(angle * 3.0)), 14.0);
+   let ray_len = 1.0 - smoothstep(0.05, 0.98, r);
+   let starburst = rays * ray_len * 0.75;
+   let corona = exp(-r * r * 3.8) * (1.0 - smoothstep(0.20, 1.0, r)) * 0.65;
+   let core = exp(-r * r * 24.0);
+   let outer_fade = 1.0 - smoothstep(0.88, 1.0, r);
+   let mask = clamp((core + corona + starburst) * outer_fade, 0.0, 1.0);
+   rgb = mix(input.color.rgb, vec3<f32>(1.0, 0.99, 0.94), clamp(core * 0.92 + starburst * 0.3, 0.0, 1.0));
+   alpha = input.color.a * mask;
  }
  if alpha < 0.002 { discard; }
  var out_rgb = max(rgb, vec3<f32>(0.0));

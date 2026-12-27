@@ -149,16 +149,39 @@ impl Playback {
                 }
             }
         }
-        let (nearest_traffic_dist, nearest_tram_dist, pursuer_dist) = {
-            let ab = &session.gameplay_tick_state().audio_bridge;
+        let (nearest_traffic_pos, nearest_tram_pos, pursuer_pos, recent_explosion_pos, siren_pos) = {
+            let tick_state = session.gameplay_tick_state();
             (
-                ab.nearest_traffic_dist_m,
-                ab.nearest_tram_dist_m,
-                ab.pursuer_dist_m,
+                tick_state.nearest_traffic_pos,
+                tick_state.nearest_tram_pos,
+                tick_state.pursuer_pos,
+                tick_state.recent_explosion_pos,
+                siren_needed.then_some(tick_state.pursuer_pos).flatten(),
             )
         };
-        self.bridge
-            .set_spatial_distances(nearest_traffic_dist, nearest_tram_dist, pursuer_dist);
+        let fx = report.camera_target[0] - report.camera_pos[0];
+        let fz = report.camera_target[2] - report.camera_pos[2];
+        let flen = fx.hypot(fz);
+        let cam_right = if flen.is_finite() && flen > 1e-4 {
+            [fz / flen, 0.0, -fx / flen]
+        } else {
+            let (sy, cy) = report.player_yaw.sin_cos();
+            [cy, 0.0, -sy]
+        };
+        self.bridge.set_spatial_sources(SpatialAudioSources {
+            listener_pos: report.camera_pos,
+            listener_right: cam_right,
+            nearest_traffic_pos,
+            nearest_tram_pos,
+            pursuer_pos,
+            siren_pos,
+            gunshot_pos: None,
+            explosion_pos: recent_explosion_pos,
+            voice_pos: None,
+        });
+        if let Some(boom_pos) = recent_explosion_pos {
+            self.bridge.trigger_explosion_boom(Some(boom_pos));
+        }
         sync_gameplay_audio(session, &mut self.bridge, &report.audio_input)?;
         Ok(())
     }

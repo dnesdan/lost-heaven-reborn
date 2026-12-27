@@ -415,6 +415,14 @@ impl CanonicalSceneState {
         viewport: [u32; 2],
         render_number: u32,
     ) -> Result<CanonicalSceneSnapshot, String> {
+        self.snapshot_with_draw_distance(viewport, render_number, 1.0)
+    }
+    pub fn snapshot_with_draw_distance(
+        &mut self,
+        viewport: [u32; 2],
+        render_number: u32,
+        draw_distance_multiplier: f32,
+    ) -> Result<CanonicalSceneSnapshot, String> {
         let mut snapshot = crate::native_precision::Pc24PrecisionState::run_owner(
             self,
             |o| &mut o.precision,
@@ -435,7 +443,7 @@ impl CanonicalSceneState {
                 o.arena
                     .camera_set_aspect_ratio(camera, viewport[0] as f32 / viewport[1] as f32)
                     .map_err(|e| e.to_string())?;
-                snapshot_scene(
+                snapshot_scene_with_draw_distance(
                     &mut o.arena,
                     scene,
                     o.resources
@@ -444,6 +452,7 @@ impl CanonicalSceneState {
                         .ok_or("Canonical Scene viewport absent")?,
                     viewport,
                     render_number,
+                    draw_distance_multiplier,
                 )
             },
         )?;
@@ -601,6 +610,21 @@ pub fn snapshot_scene(
     target: [u32; 2],
     render_number: u32,
 ) -> Result<CanonicalSceneSnapshot, String> {
+    snapshot_scene_with_draw_distance(arena, scene, viewport, target, render_number, 1.0)
+}
+pub fn snapshot_scene_with_draw_distance(
+    arena: &mut ModelArena,
+    scene: SceneKey,
+    viewport: SceneViewport,
+    target: [u32; 2],
+    render_number: u32,
+    draw_distance_multiplier: f32,
+) -> Result<CanonicalSceneSnapshot, String> {
+    let quality = if draw_distance_multiplier.is_finite() && draw_distance_multiplier > 0.0 {
+        draw_distance_multiplier.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     let visible = arena
         .process_scene_visibility(
             scene,
@@ -611,7 +635,7 @@ pub fn snapshot_scene(
             },
         )
         .map_err(|e| format!("Canonical visibility: {e:?}"))?;
-    let view = active_lod_view(arena, scene, 1.)?;
+    let view = active_lod_view(arena, scene, quality)?;
     let camera = arena
         .scene_active_camera(scene)
         .map_err(|e| e.to_string())?

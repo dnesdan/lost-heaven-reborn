@@ -20,7 +20,7 @@ pub use lighting::{LightingMode, LightingUploadStatistics, MeshLighting};
 use material::PipelineKey;
 pub use material::{AlphaMode, FrontFace, MaterialQueue, OriginalMaterial, RenderMaterial};
 pub use ordered_screen::OrderedScreenBatch;
-pub use scene_frame::{SceneRenderFrame, SceneRenderPass};
+pub use scene_frame::{PlanarReflectionConfig, SceneRenderFrame, SceneRenderPass};
 pub use world_fx::{
     DynamicLight, WorldFxBatch, WorldFxBlend, WorldFxKind, WorldFxQuad, MAX_DYNAMIC_LIGHTS,
     MAX_WORLD_FX_QUADS,
@@ -170,6 +170,7 @@ struct Draw {
 struct GpuMaterial {
     group: wgpu::BindGroup,
     texture: wgpu::Texture,
+    repeat: [bool; 2],
 }
 struct CachedMaterial {
     source: Weak<Texture>,
@@ -178,7 +179,20 @@ struct CachedMaterial {
 type MaterialCache = HashMap<(usize, bool), CachedMaterial>;
 struct DepthTarget {
     size: [u32; 2],
+    sample_count: u32,
     view: wgpu::TextureView,
+}
+struct MsaaColorTarget {
+    size: [u32; 2],
+    sample_count: u32,
+    view: wgpu::TextureView,
+}
+struct PlanarReflectionTarget {
+    size: [u32; 2],
+    sample_count: u32,
+    color_view: wgpu::TextureView,
+    msaa_color_view: Option<wgpu::TextureView>,
+    depth_view: wgpu::TextureView,
 }
 
 /// Keep the queue paired with the device for a window's entire lifetime.
@@ -188,10 +202,25 @@ struct DepthTarget {
 pub struct RenderDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    msaa_x4_formats: [bool; 4],
+    depth_msaa_x4: bool,
 }
 
 impl RenderDevice {
     pub async fn request(adapter: &wgpu::Adapter) -> Result<Self, String> {
+        let supports_x4 = |fmt: wgpu::TextureFormat| {
+            adapter
+                .get_texture_format_features(fmt)
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+        };
+        let msaa_x4_formats = [
+            supports_x4(wgpu::TextureFormat::Rgba8Unorm),
+            supports_x4(wgpu::TextureFormat::Rgba8UnormSrgb),
+            supports_x4(wgpu::TextureFormat::Bgra8Unorm),
+            supports_x4(wgpu::TextureFormat::Bgra8UnormSrgb),
+        ];
+        let depth_msaa_x4 = supports_x4(material::ORIGINAL_DEPTH_FORMAT);
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -204,7 +233,25 @@ impl RenderDevice {
             )
             .await
             .map_err(|_| "Graphics device initialization failed")?;
-        Ok(Self { device, queue })
+        Ok(Self {
+            device,
+            queue,
+            msaa_x4_formats,
+            depth_msaa_x4,
+        })
+    }
+
+    fn supports_msaa_x4(&self, format: wgpu::TextureFormat) -> bool {
+        if !self.depth_msaa_x4 {
+            return false;
+        }
+        match format {
+            wgpu::TextureFormat::Rgba8Unorm => self.msaa_x4_formats[0],
+            wgpu::TextureFormat::Rgba8UnormSrgb => self.msaa_x4_formats[1],
+            wgpu::TextureFormat::Bgra8Unorm => self.msaa_x4_formats[2],
+            wgpu::TextureFormat::Bgra8UnormSrgb => self.msaa_x4_formats[3],
+            _ => false,
+        }
     }
 }
 
@@ -212,6 +259,7 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     format: wgpu::TextureFormat,
+    shader: wgpu::ShaderModule,
     pipeline: wgpu::RenderPipeline,
     backdrop_pipeline: wgpu::RenderPipeline,
     inspection_cutout_pipeline: wgpu::RenderPipeline,
@@ -226,6 +274,10 @@ pub struct Renderer {
     lab_buffer: wgpu::Buffer,
     dynamic_lights_buffer: wgpu::Buffer,
     zero_dynamic_lights_buffer: wgpu::Buffer,
+    planar_reflection: PlanarReflectionConfig,
+    planar_fallback_view: wgpu::TextureView,
+    planar_reflection_sampler: wgpu::Sampler,
+    planar_target: RefCell<Option<PlanarReflectionTarget>>,
     world_fx: world_fx::WorldFxGpu,
     lab_weather_pipeline: wgpu::RenderPipeline,
     lab_environment: LabEnvironment,
@@ -238,10 +290,16 @@ pub struct Renderer {
     material_layout: wgpu::BindGroupLayout,
     original_pipelines: HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     linear: bool,
+    anisotropy_clamp: u16,
+    msaa_samples: u32,
+    msaa_x4_supported: bool,
+    msaa_x4_formats: [bool; 4],
+    depth_msaa_x4: bool,
     materials: RefCell<MaterialCache>,
     lighting_materials: RefCell<MaterialCache>,
     lighting_uploads: lighting::LightingUploadStatistics,
     depth: RefCell<Option<DepthTarget>>,
+    msaa_color: RefCell<Option<MsaaColorTarget>>,
 }
 impl Renderer {
     /// Opt-in host inspection policy: discard sampled alpha below 0.5.
@@ -279,6 +337,144 @@ impl Renderer {
         RenderDevice {
             device: self.device.clone(),
             queue: self.queue.clone(),
+            msaa_x4_formats: self.msaa_x4_formats,
+            depth_msaa_x4: self.depth_msaa_x4,
+        }
+    }
+
+    pub fn msaa_samples(&self) -> u32 {
+        self.msaa_samples
+    }
+
+    pub fn anisotropy_clamp(&self) -> u16 {
+        self.anisotropy_clamp
+    }
+
+    /// Configure opt-in half-res planar reflections for mirrors and water surfaces.
+    /// Disabled by default so existing rendering remains 100% bit-identical.
+    pub fn set_planar_reflection(&mut self, mut config: PlanarReflectionConfig) {
+        if !config.plane_y.is_finite() {
+            config.plane_y = 0.0;
+        }
+        if !config.ripple_strength.is_finite() {
+            config.ripple_strength = 0.012;
+        } else {
+            config.ripple_strength = config.ripple_strength.clamp(0.0, 0.25);
+        }
+        config.scale_divisor = config.scale_divisor.clamp(1, 8);
+        self.planar_reflection = config;
+    }
+
+    /// Set scene MSAA sample count (`1` or `4`). Falls back to `1` if the adapter
+    /// does not support `MULTISAMPLE_X4` for the target/depth formats.
+    /// Rebuilds scene and world FX pipelines while keeping overlays and weather at 1x.
+    pub fn set_msaa_samples(&mut self, samples: u32) -> Result<u32, String> {
+        if !matches!(samples, 1 | 4) {
+            return Err(format!(
+                "Unsupported MSAA sample count {samples}: expected 1 or 4"
+            ));
+        }
+        let actual = if samples == 4 && !self.msaa_x4_supported {
+            1
+        } else {
+            samples
+        };
+        if actual == self.msaa_samples {
+            return Ok(actual);
+        }
+        let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) = build_scene_pipelines(
+            &self.device,
+            &self.shader,
+            &self.camera_layout,
+            &self.texture_layout,
+            self.format,
+            actual,
+        );
+        let original_pipelines = build_original_pipelines(
+            &self.device,
+            &self.shader,
+            &self.camera_layout,
+            &self.texture_layout,
+            &self.material_layout,
+            self.format,
+            actual,
+        );
+        self.world_fx.rebuild_pipelines(
+            &self.device,
+            &self.shader,
+            &self.camera_layout,
+            self.format,
+            actual,
+        );
+        self.pipeline = pipeline;
+        self.backdrop_pipeline = backdrop_pipeline;
+        self.inspection_cutout_pipeline = inspection_cutout_pipeline;
+        self.original_pipelines = original_pipelines;
+        self.msaa_samples = actual;
+        *self.depth.borrow_mut() = None;
+        *self.msaa_color.borrow_mut() = None;
+        *self.planar_target.borrow_mut() = None;
+        Ok(actual)
+    }
+
+    /// Set texture anisotropic filtering clamp (`1`, `4`, or `16`).
+    /// Rebuilds existing texture samplers and bind groups cleanly.
+    pub fn set_anisotropy_clamp(&mut self, clamp: u16) {
+        let normalized = match clamp {
+            16 => 16,
+            4 => 4,
+            _ => 1,
+        };
+        if normalized == self.anisotropy_clamp {
+            return;
+        }
+        self.anisotropy_clamp = normalized;
+        let mut rebuilt: HashMap<usize, Arc<GpuMaterial>> = HashMap::new();
+        let rebuild_mat = |old: &Arc<GpuMaterial>,
+                           rebuilt: &mut HashMap<usize, Arc<GpuMaterial>>|
+         -> Arc<GpuMaterial> {
+            let ptr = Arc::as_ptr(old) as usize;
+            if let Some(existing) = rebuilt.get(&ptr) {
+                return Arc::clone(existing);
+            }
+            let sampler =
+                create_material_sampler(&self.device, self.linear, old.repeat, normalized);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &old.texture.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let next = Arc::new(GpuMaterial {
+                group,
+                texture: old.texture.clone(),
+                repeat: old.repeat,
+            });
+            rebuilt.insert(ptr, Arc::clone(&next));
+            next
+        };
+
+        for draw in &mut self.draws {
+            let same_lighting = Arc::ptr_eq(&draw.lighting_material, &draw.material);
+            draw.material = rebuild_mat(&draw.material, &mut rebuilt);
+            if same_lighting {
+                draw.lighting_material = Arc::clone(&draw.material);
+            }
+        }
+        let mut cache = self.materials.borrow_mut();
+        cache.retain(|_, cached| cached.source.strong_count() != 0);
+        for cached in cache.values_mut() {
+            cached.material = rebuild_mat(&cached.material, &mut rebuilt);
         }
     }
 
@@ -288,7 +484,13 @@ impl Renderer {
         format: wgpu::TextureFormat,
         linear: bool,
     ) -> Result<Self, String> {
-        let RenderDevice { device, queue } = gpu;
+        let msaa_x4_supported = gpu.supports_msaa_x4(format);
+        let RenderDevice {
+            device,
+            queue,
+            msaa_x4_formats,
+            depth_msaa_x4,
+        } = gpu;
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -322,7 +524,61 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
+        });
+        let planar_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Planar reflection fallback 1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &planar_fallback_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8, 0, 0, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            planar_fallback_texture.size(),
+        );
+        let planar_fallback_view = planar_fallback_texture.create_view(&Default::default());
+        let planar_reflection_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Planar reflection sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
         });
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -362,6 +618,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: dynamic_lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&planar_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
                 },
             ],
         });
@@ -403,141 +667,22 @@ impl Renderer {
             label: None,
             source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
         });
+        let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) =
+            build_scene_pipelines(&device, &shader, &camera_layout, &texture_layout, format, 1);
+        let original_pipelines = build_original_pipelines(
+            &device,
+            &shader,
+            &camera_layout,
+            &texture_layout,
+            &material_layout,
+            format,
+            1,
+        );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&camera_layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let scene_pipeline = |fragment_entry, depth_enabled| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(if depth_enabled {
-                        "vertex_lab"
-                    } else {
-                        "vertex"
-                    }),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: 20,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
-                    }],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fragment_entry),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: material::ORIGINAL_DEPTH_FORMAT,
-                    depth_write_enabled: depth_enabled,
-                    depth_compare: if depth_enabled {
-                        wgpu::CompareFunction::Less
-                    } else {
-                        wgpu::CompareFunction::Always
-                    },
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let pipeline = scene_pipeline("fragment_lab", true);
-        let backdrop_pipeline = scene_pipeline("fragment", false);
-        let inspection_cutout_pipeline = scene_pipeline("fragment_inspection_cutout", true);
-        let original_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Original material pipeline layout"),
-            bind_group_layouts: &[
-                &camera_layout,
-                &texture_layout,
-                &material_layout,
-                &texture_layout,
-            ],
-            push_constant_ranges: &[],
-        });
-        let mut original_pipelines = HashMap::new();
-        for depth_enabled in [true, false] {
-            for alpha in [
-                AlphaMode::Opaque,
-                AlphaMode::ColorKey,
-                AlphaMode::Blend,
-                AlphaMode::Additive,
-            ] {
-                for two_sided in [false, true] {
-                    for front_face in [FrontFace::CounterClockwise, FrontFace::Clockwise] {
-                        for visual_z_bias in [false, true] {
-                            let key = PipelineKey {
-                                alpha,
-                                two_sided,
-                                front_face,
-                                visual_z_bias,
-                            };
-                            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some("Original material draw"),
-                        layout: Some(&original_layout),
-                        vertex: wgpu::VertexState {
-                            module: &shader,
-                            entry_point: Some("vertex_original"),
-                            buffers: &[wgpu::VertexBufferLayout {
-                                array_stride: 20,
-                                step_mode: wgpu::VertexStepMode::Vertex,
-                                attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
-                            }, wgpu::VertexBufferLayout { array_stride: 24, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![2=>Float32x2,3=>Float32x4] }],
-                            compilation_options: Default::default(),
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &shader,
-                            entry_point: Some(if format.is_srgb() {
-                                "fragment_original_srgb"
-                            } else {
-                                "fragment_original"
-                            }),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format,
-                                blend: material::blend(alpha),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                            compilation_options: Default::default(),
-                        }),
-                        primitive: wgpu::PrimitiveState {
-                            cull_mode: (!two_sided).then_some(wgpu::Face::Back),
-                            front_face: match front_face {
-                                FrontFace::CounterClockwise => wgpu::FrontFace::Ccw,
-                                FrontFace::Clockwise => wgpu::FrontFace::Cw,
-                            },
-                            ..Default::default()
-                        },
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: material::ORIGINAL_DEPTH_FORMAT,
-                            depth_write_enabled: depth_enabled,
-                            depth_compare: if depth_enabled { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always },
-                            stencil: Default::default(),
-                            bias: material::visual_depth_bias(material::ORIGINAL_DEPTH_FORMAT, visual_z_bias),
-                        }),
-                        multisample: Default::default(),
-                        multiview: None,
-                        cache: None,
-                    });
-                            original_pipelines.insert((key, depth_enabled), pipeline);
-                        }
-                    }
-                }
-            }
-        }
         let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(&layout),
@@ -602,9 +747,17 @@ impl Renderer {
                     binding: 2,
                     resource: zero_dynamic_lights_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&planar_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
+                },
             ],
         });
-        let world_fx = world_fx::WorldFxGpu::new(&device, &shader, &camera_layout, format);
+        let world_fx = world_fx::WorldFxGpu::new(&device, &shader, &camera_layout, format, 1);
         let weather_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Engine Lab precipitation layout"),
             bind_group_layouts: &[&camera_layout],
@@ -642,6 +795,7 @@ impl Renderer {
             &texture_layout,
             &material_layout,
             linear,
+            1,
             &scene.meshes,
             &mut materials,
         )?;
@@ -649,6 +803,7 @@ impl Renderer {
             device,
             queue,
             format,
+            shader,
             pipeline,
             backdrop_pipeline,
             inspection_cutout_pipeline,
@@ -663,6 +818,10 @@ impl Renderer {
             lab_buffer,
             dynamic_lights_buffer,
             zero_dynamic_lights_buffer,
+            planar_reflection: PlanarReflectionConfig::default(),
+            planar_fallback_view,
+            planar_reflection_sampler,
+            planar_target: RefCell::new(None),
             world_fx,
             lab_weather_pipeline,
             lab_environment: LabEnvironment::default(),
@@ -675,10 +834,16 @@ impl Renderer {
             material_layout,
             original_pipelines,
             linear,
+            anisotropy_clamp: 1,
+            msaa_samples: 1,
+            msaa_x4_supported,
+            msaa_x4_formats,
+            depth_msaa_x4,
             materials: RefCell::new(materials),
             lighting_materials: RefCell::new(MaterialCache::new()),
             lighting_uploads: Default::default(),
             depth: RefCell::new(None),
+            msaa_color: RefCell::new(None),
         })
     }
     /// Replace a contiguous set of draws on the existing device. Unaffected
@@ -698,6 +863,7 @@ impl Renderer {
             &self.texture_layout,
             &self.material_layout,
             self.linear,
+            self.anisotropy_clamp,
             meshes,
             &mut self.materials.borrow_mut(),
         )?;
@@ -873,10 +1039,9 @@ impl Renderer {
     }
     fn depth_view(&self, width: u32, height: u32) -> wgpu::TextureView {
         let mut cached = self.depth.borrow_mut();
-        if let Some(target) = cached
-            .as_ref()
-            .filter(|target| target.size == [width, height])
-        {
+        if let Some(target) = cached.as_ref().filter(|target| {
+            target.size == [width, height] && target.sample_count == self.msaa_samples
+        }) {
             return target.view.clone();
         }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -887,7 +1052,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: self.msaa_samples,
             dimension: wgpu::TextureDimension::D2,
             format: material::ORIGINAL_DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -896,9 +1061,120 @@ impl Renderer {
         let view = texture.create_view(&Default::default());
         *cached = Some(DepthTarget {
             size: [width, height],
+            sample_count: self.msaa_samples,
             view: view.clone(),
         });
         view
+    }
+    fn msaa_color_view(&self, width: u32, height: u32) -> Option<wgpu::TextureView> {
+        if self.msaa_samples <= 1 {
+            return None;
+        }
+        let mut cached = self.msaa_color.borrow_mut();
+        if let Some(target) = cached.as_ref().filter(|target| {
+            target.size == [width, height] && target.sample_count == self.msaa_samples
+        }) {
+            return Some(target.view.clone());
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Scene MSAA color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: self.msaa_samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        *cached = Some(MsaaColorTarget {
+            size: [width, height],
+            sample_count: self.msaa_samples,
+            view: view.clone(),
+        });
+        Some(view)
+    }
+    fn planar_reflection_target(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> (
+        wgpu::TextureView,
+        Option<wgpu::TextureView>,
+        wgpu::TextureView,
+    ) {
+        let mut cached = self.planar_target.borrow_mut();
+        if let Some(target) = cached
+            .as_ref()
+            .filter(|t| t.size == [width, height] && t.sample_count == self.msaa_samples)
+        {
+            return (
+                target.color_view.clone(),
+                target.msaa_color_view.clone(),
+                target.depth_view.clone(),
+            );
+        }
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Planar reflection color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let msaa_color_view = if self.msaa_samples > 1 {
+            let msaa_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Planar reflection MSAA color"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: self.msaa_samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            Some(msaa_tex.create_view(&Default::default()))
+        } else {
+            None
+        };
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Planar reflection depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: self.msaa_samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: material::ORIGINAL_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+        *cached = Some(PlanarReflectionTarget {
+            size: [width, height],
+            sample_count: self.msaa_samples,
+            color_view: color_view.clone(),
+            msaa_color_view: msaa_color_view.clone(),
+            depth_view: depth_view.clone(),
+        });
+        (color_view, msaa_color_view, depth_view)
     }
     /// Render a scene followed by the final mesh as an alpha-composited design-canvas overlay.
     pub fn render_with_overlay(
@@ -944,16 +1220,21 @@ impl Renderer {
         self.queue.write_buffer(
             &self.lab_buffer,
             0,
-            bytemuck::bytes_of(&self.lab_uniform(width, height, preview, preview, eye)),
+            bytemuck::bytes_of(&self.lab_uniform(width, height, preview, preview, eye, false)),
         );
         let depth_view = self.depth_view(width, height);
+        let msaa_view = self.msaa_color_view(width, height);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
+            let (color_view, resolve_target) = match &msaa_view {
+                Some(msaa) => (msaa, Some(view)),
+                None => (view, None),
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
+                    view: color_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(self.lab_clear_color(preview)),
                         store: wgpu::StoreOp::Store,
@@ -1283,12 +1564,235 @@ fn write_capture(width: u32, height: u32, rgba: &[u8], path: &Path) -> Result<()
     Ok(())
 }
 
+fn create_material_sampler(
+    device: &wgpu::Device,
+    linear: bool,
+    repeat: [bool; 2],
+    anisotropy_clamp: u16,
+) -> wgpu::Sampler {
+    let filter = if linear || anisotropy_clamp > 1 {
+        wgpu::FilterMode::Linear
+    } else {
+        wgpu::FilterMode::Nearest
+    };
+    let mipmap_filter = if anisotropy_clamp > 1 {
+        wgpu::FilterMode::Linear
+    } else {
+        wgpu::FilterMode::Nearest
+    };
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter,
+        anisotropy_clamp: anisotropy_clamp.max(1),
+        address_mode_u: if repeat[0] {
+            wgpu::AddressMode::Repeat
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        },
+        address_mode_v: if repeat[1] {
+            wgpu::AddressMode::Repeat
+        } else {
+            wgpu::AddressMode::ClampToEdge
+        },
+        ..Default::default()
+    })
+}
+
+fn build_scene_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    camera_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[camera_layout, texture_layout],
+        push_constant_ranges: &[],
+    });
+    let scene_pipeline = |fragment_entry, depth_enabled| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(if depth_enabled {
+                    "vertex_lab"
+                } else {
+                    "vertex"
+                }),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment_entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: material::ORIGINAL_DEPTH_FORMAT,
+                depth_write_enabled: depth_enabled,
+                depth_compare: if depth_enabled {
+                    wgpu::CompareFunction::Less
+                } else {
+                    wgpu::CompareFunction::Always
+                },
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        })
+    };
+    (
+        scene_pipeline("fragment_lab", true),
+        scene_pipeline("fragment", false),
+        scene_pipeline("fragment_inspection_cutout", true),
+    )
+}
+
+fn build_original_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    camera_layout: &wgpu::BindGroupLayout,
+    texture_layout: &wgpu::BindGroupLayout,
+    material_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> HashMap<(PipelineKey, bool), wgpu::RenderPipeline> {
+    let original_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Original material pipeline layout"),
+        bind_group_layouts: &[
+            camera_layout,
+            texture_layout,
+            material_layout,
+            texture_layout,
+        ],
+        push_constant_ranges: &[],
+    });
+    let mut original_pipelines = HashMap::new();
+    for depth_enabled in [true, false] {
+        for alpha in [
+            AlphaMode::Opaque,
+            AlphaMode::ColorKey,
+            AlphaMode::Blend,
+            AlphaMode::Additive,
+        ] {
+            for two_sided in [false, true] {
+                for front_face in [FrontFace::CounterClockwise, FrontFace::Clockwise] {
+                    for visual_z_bias in [false, true] {
+                        let key = PipelineKey {
+                            alpha,
+                            two_sided,
+                            front_face,
+                            visual_z_bias,
+                        };
+                        let pipeline =
+                            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                                label: Some("Original material draw"),
+                                layout: Some(&original_layout),
+                                vertex: wgpu::VertexState {
+                                    module: shader,
+                                    entry_point: Some("vertex_original"),
+                                    buffers: &[
+                                        wgpu::VertexBufferLayout {
+                                            array_stride: 20,
+                                            step_mode: wgpu::VertexStepMode::Vertex,
+                                            attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2],
+                                        },
+                                        wgpu::VertexBufferLayout {
+                                            array_stride: 24,
+                                            step_mode: wgpu::VertexStepMode::Vertex,
+                                            attributes: &wgpu::vertex_attr_array![2=>Float32x2,3=>Float32x4],
+                                        },
+                                    ],
+                                    compilation_options: Default::default(),
+                                },
+                                fragment: Some(wgpu::FragmentState {
+                                    module: shader,
+                                    entry_point: Some(if format.is_srgb() {
+                                        "fragment_original_srgb"
+                                    } else {
+                                        "fragment_original"
+                                    }),
+                                    targets: &[Some(wgpu::ColorTargetState {
+                                        format,
+                                        blend: material::blend(alpha),
+                                        write_mask: wgpu::ColorWrites::ALL,
+                                    })],
+                                    compilation_options: Default::default(),
+                                }),
+                                primitive: wgpu::PrimitiveState {
+                                    cull_mode: (!two_sided).then_some(wgpu::Face::Back),
+                                    front_face: match front_face {
+                                        FrontFace::CounterClockwise => wgpu::FrontFace::Ccw,
+                                        FrontFace::Clockwise => wgpu::FrontFace::Cw,
+                                    },
+                                    ..Default::default()
+                                },
+                                depth_stencil: Some(wgpu::DepthStencilState {
+                                    format: material::ORIGINAL_DEPTH_FORMAT,
+                                    depth_write_enabled: depth_enabled,
+                                    depth_compare: if depth_enabled {
+                                        wgpu::CompareFunction::LessEqual
+                                    } else {
+                                        wgpu::CompareFunction::Always
+                                    },
+                                    stencil: Default::default(),
+                                    bias: material::visual_depth_bias(
+                                        material::ORIGINAL_DEPTH_FORMAT,
+                                        visual_z_bias,
+                                    ),
+                                }),
+                                multisample: wgpu::MultisampleState {
+                                    count: sample_count,
+                                    mask: !0,
+                                    alpha_to_coverage_enabled: false,
+                                },
+                                multiview: None,
+                                cache: None,
+                            });
+                        original_pipelines.insert((key, depth_enabled), pipeline);
+                    }
+                }
+            }
+        }
+    }
+    original_pipelines
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_meshes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
     linear: bool,
+    anisotropy_clamp: u16,
     meshes: &[Mesh],
     materials: &mut MaterialCache,
 ) -> Result<Vec<Draw>, String> {
@@ -1373,26 +1877,7 @@ fn upload_meshes(
                 },
                 texture.size(),
             );
-            let filter = if linear {
-                wgpu::FilterMode::Linear
-            } else {
-                wgpu::FilterMode::Nearest
-            };
-            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: filter,
-                min_filter: filter,
-                address_mode_u: if tex.repeat[0] {
-                    wgpu::AddressMode::Repeat
-                } else {
-                    wgpu::AddressMode::ClampToEdge
-                },
-                address_mode_v: if tex.repeat[1] {
-                    wgpu::AddressMode::Repeat
-                } else {
-                    wgpu::AddressMode::ClampToEdge
-                },
-                ..Default::default()
-            });
+            let sampler = create_material_sampler(device, linear, tex.repeat, anisotropy_clamp);
             let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: texture_layout,
@@ -1412,6 +1897,7 @@ fn upload_meshes(
             let material = Arc::new(GpuMaterial {
                 texture,
                 group: material,
+                repeat: tex.repeat,
             });
             materials.insert(
                 key,

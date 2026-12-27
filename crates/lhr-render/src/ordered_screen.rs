@@ -194,6 +194,7 @@ impl OrderedScreenBatch<'_> {
             &renderer.texture_layout,
             &renderer.material_layout,
             renderer.linear,
+            renderer.anisotropy_clamp,
             std::slice::from_ref(&mesh),
             &mut renderer.materials.borrow_mut(),
         )?);
@@ -294,6 +295,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.zero_dynamic_lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.planar_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.planar_reflection_sampler),
                 },
             ],
         });

@@ -66,6 +66,15 @@ pub struct ExtractedFogLight {
     pub far_frac: f32,
 }
 
+/// Extracted `I3DLIGHT_LAYEREDFOG` (type `8`) height-attenuated fog parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtractedLayeredFog {
+    pub color: [f32; 3],
+    pub bottom_y: f32,
+    pub top_y: f32,
+    pub density: f32,
+}
+
 /// Extracted directional sun/moon light (`I3DLIGHT_DIRECTIONAL`, type `3`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtractedSunLight {
@@ -78,6 +87,7 @@ pub struct ExtractedSunLight {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExtractedSceneAtmosphere {
     pub fog_light: Option<ExtractedFogLight>,
+    pub layered_fog: Option<ExtractedLayeredFog>,
     pub ambient_color: Option<[f32; 3]>,
     pub sun_light: Option<ExtractedSunLight>,
     pub camera_far: f32,
@@ -91,6 +101,7 @@ impl Default for ExtractedSceneAtmosphere {
     fn default() -> Self {
         Self {
             fog_light: None,
+            layered_fog: None,
             ambient_color: None,
             sun_light: None,
             camera_far: DEFAULT_CAMERA_FAR_M,
@@ -311,6 +322,44 @@ pub fn extract_scene_atmosphere(session: &MissionLoadSession) -> ExtractedSceneA
                 5 | 7 if out.fog_light.is_none() => {
                     out.fog_light = read_fog_light_from_key(arena, light_key);
                 }
+                8 if out.layered_fog.is_none() => {
+                    // I3DLIGHT_LAYEREDFOG: height-attenuated ground/river mist.
+                    let color = sanitize_rgb(light.color);
+                    if rgb_is_nonzero(color) {
+                        let base_y = if light.position[1].is_finite() {
+                            light.position[1].clamp(-10_000.0, 10_000.0)
+                        } else {
+                            0.0
+                        };
+                        let r0 = if light.range[0].is_finite() {
+                            light.range[0].clamp(-1_000.0, 1_000.0)
+                        } else {
+                            -5.0
+                        };
+                        let r1 = if light.range[1].is_finite() {
+                            light.range[1].clamp(-1_000.0, 1_000.0)
+                        } else {
+                            12.0
+                        };
+                        let bottom_y = (base_y + r0.min(r1)).clamp(-99_999.0, 99_998.0);
+                        let top_y = if (r1 - r0).abs() > 0.1 {
+                            (base_y + r0.max(r1)).clamp(bottom_y + 0.1, 99_999.0)
+                        } else {
+                            (bottom_y + 12.0).clamp(bottom_y + 0.1, 99_999.0)
+                        };
+                        let density = if light.intensity.is_finite() && light.intensity > 0.0 {
+                            (light.intensity * 0.02).clamp(0.001, 0.5)
+                        } else {
+                            0.015
+                        };
+                        out.layered_fog = Some(ExtractedLayeredFog {
+                            color,
+                            bottom_y,
+                            top_y,
+                            density,
+                        });
+                    }
+                }
                 4 => {
                     // I3DLIGHT_AMBIENT: scaled_color = color * intensity.
                     let raw = if light.scaled_color.iter().all(|v| v.is_finite())
@@ -398,14 +447,30 @@ fn sun_angles_from_direction(direction: [f32; 3]) -> (f32, f32) {
 
 /// Build a validated [`LabEnvironment`] purely from [`ExtractedSceneAtmosphere`]
 /// and `mission_name`. Returns `(env, fog_from_scene, ambient_from_scene, weather_from_scene)`.
+#[allow(dead_code)]
 pub fn build_lab_environment(
     atmosphere: &ExtractedSceneAtmosphere,
     mission_name: &str,
 ) -> (LabEnvironment, bool, bool, bool) {
-    let camera_far = if atmosphere.camera_far.is_finite() && atmosphere.camera_far > 10.0 {
-        atmosphere.camera_far.clamp(10.0, 100_000.0)
+    build_lab_environment_with_draw_distance(atmosphere, mission_name, 1.0)
+}
+
+/// Build a validated [`LabEnvironment`] from [`ExtractedSceneAtmosphere`],
+/// `mission_name`, and user `draw_distance_multiplier` (`0.75 | 1.0 | 1.5`).
+pub fn build_lab_environment_with_draw_distance(
+    atmosphere: &ExtractedSceneAtmosphere,
+    mission_name: &str,
+    draw_distance_multiplier: f32,
+) -> (LabEnvironment, bool, bool, bool) {
+    let dist_scale = if draw_distance_multiplier.is_finite() && draw_distance_multiplier > 0.0 {
+        draw_distance_multiplier.clamp(0.5, 2.0)
     } else {
-        DEFAULT_CAMERA_FAR_M
+        1.0
+    };
+    let camera_far = if atmosphere.camera_far.is_finite() && atmosphere.camera_far > 10.0 {
+        (atmosphere.camera_far * dist_scale).clamp(10.0, 100_000.0)
+    } else {
+        (DEFAULT_CAMERA_FAR_M * dist_scale).clamp(10.0, 100_000.0)
     };
 
     let ambient_color = atmosphere
@@ -521,6 +586,41 @@ pub fn build_lab_environment(
         (Weather::Clear, 0.0, 0.15, false)
     };
 
+    let defaults = LabEnvironment::default();
+    let (
+        layered_fog_enabled,
+        layered_fog_color,
+        layered_fog_bottom_y,
+        layered_fog_top_y,
+        layered_fog_density,
+    ) = match atmosphere.layered_fog {
+        Some(lf) if rgb_is_nonzero(sanitize_rgb(lf.color)) => {
+            let bottom = if lf.bottom_y.is_finite() {
+                lf.bottom_y.clamp(-99_999.0, 99_998.0)
+            } else {
+                defaults.layered_fog_bottom_y
+            };
+            let top = if lf.top_y.is_finite() && lf.top_y > bottom {
+                lf.top_y.clamp(bottom + 0.1, 99_999.0)
+            } else {
+                (bottom + 12.0).clamp(bottom + 0.1, 99_999.0)
+            };
+            let density = if lf.density.is_finite() {
+                lf.density.clamp(0.0, 10.0)
+            } else {
+                defaults.layered_fog_density
+            };
+            (true, sanitize_rgb(lf.color), bottom, top, density)
+        }
+        _ => (
+            false,
+            defaults.layered_fog_color,
+            defaults.layered_fog_bottom_y,
+            defaults.layered_fog_top_y,
+            defaults.layered_fog_density,
+        ),
+    };
+
     let env = LabEnvironment {
         enabled: true,
         background,
@@ -539,20 +639,45 @@ pub fn build_lab_environment(
         precipitation,
         wind,
         debug_view: DebugView::Source,
+        layered_fog_enabled,
+        layered_fog_color,
+        layered_fog_bottom_y,
+        layered_fog_top_y,
+        layered_fog_density,
     };
 
     (env, fog_from_scene, ambient_from_scene, weather_from_scene)
 }
 
 /// Derive a complete [`SessionVisualEnvironment`] from a live [`MissionLoadSession`].
+#[allow(dead_code)]
 pub fn derive_session_visual_environment(
     session: &MissionLoadSession,
     mission_name: &str,
     fallback_camera_pos_pc: [f32; 3],
 ) -> SessionVisualEnvironment {
+    derive_session_visual_environment_with_draw_distance(
+        session,
+        mission_name,
+        fallback_camera_pos_pc,
+        1.0,
+    )
+}
+
+/// Derive a complete [`SessionVisualEnvironment`] with a user draw-distance multiplier.
+pub fn derive_session_visual_environment_with_draw_distance(
+    session: &MissionLoadSession,
+    mission_name: &str,
+    fallback_camera_pos_pc: [f32; 3],
+    draw_distance_multiplier: f32,
+) -> SessionVisualEnvironment {
     let atmosphere = extract_scene_atmosphere(session);
     let (environment, fog_from_scene, ambient_from_scene, weather_from_scene) =
-        build_lab_environment(&atmosphere, mission_name);
+        build_lab_environment_with_draw_distance(
+            &atmosphere,
+            mission_name,
+            draw_distance_multiplier,
+        );
     let eye = presentation_camera_eye(session, fallback_camera_pos_pc);
     SessionVisualEnvironment {
         environment,
@@ -572,7 +697,33 @@ pub fn apply_session_visual_environment(
     fallback_camera_pos_pc: [f32; 3],
     preview_seconds: f32,
 ) -> Result<SessionVisualEnvironment, String> {
-    let derived = derive_session_visual_environment(session, mission_name, fallback_camera_pos_pc);
+    apply_session_visual_environment_with_draw_distance(
+        renderer,
+        session,
+        mission_name,
+        fallback_camera_pos_pc,
+        preview_seconds,
+        1.0,
+    )
+}
+
+/// Derive and apply the mission's authentic visual environment with a user
+/// draw-distance multiplier.
+#[allow(dead_code)]
+pub fn apply_session_visual_environment_with_draw_distance(
+    renderer: &mut Renderer,
+    session: &MissionLoadSession,
+    mission_name: &str,
+    fallback_camera_pos_pc: [f32; 3],
+    preview_seconds: f32,
+    draw_distance_multiplier: f32,
+) -> Result<SessionVisualEnvironment, String> {
+    let derived = derive_session_visual_environment_with_draw_distance(
+        session,
+        mission_name,
+        fallback_camera_pos_pc,
+        draw_distance_multiplier,
+    );
     let seconds = if preview_seconds.is_finite() && preview_seconds >= 0.0 {
         preview_seconds % MAX_LAB_PREVIEW_SECONDS
     } else {
@@ -596,6 +747,7 @@ mod tests {
                 near_frac: 0.30,
                 far_frac: 1.00,
             }),
+            layered_fog: None,
             ambient_color: Some([0.4693, 0.5512, 0.6981]),
             sun_light: Some(ExtractedSunLight {
                 color: [0.804, 0.596, 0.361],
@@ -638,6 +790,7 @@ mod tests {
                 near_frac: 0.20,
                 far_frac: 0.90,
             }),
+            layered_fog: None,
             ambient_color: Some([0.1083, 0.1272, 0.1611]),
             sun_light: Some(ExtractedSunLight {
                 color: [0.537, 0.604, 0.627],
@@ -727,6 +880,7 @@ mod tests {
                 near_frac: f32::NAN,
                 far_frac: -5.0,
             }),
+            layered_fog: None,
             ambient_color: Some([f32::NEG_INFINITY, 2.5, 0.5]),
             sun_light: Some(ExtractedSunLight {
                 color: [1.0, 1.0, 1.0],
@@ -751,5 +905,29 @@ mod tests {
             reflect_eye_to_gpu([2.0e9, -2.0e9, 10.0]),
             [MAX_LAB_EYE_COORD, -MAX_LAB_EYE_COORD, -10.0]
         );
+    }
+
+    #[test]
+    fn layered_fog_and_draw_distance_multiplier_populate_valid_environment() {
+        let atmo = ExtractedSceneAtmosphere {
+            layered_fog: Some(ExtractedLayeredFog {
+                color: [0.42, 0.48, 0.55],
+                bottom_y: -3.0,
+                top_y: 12.0,
+                density: 0.035,
+            }),
+            camera_far: 200.0,
+            ..ExtractedSceneAtmosphere::default()
+        };
+        let (env_near, _, _, _) = build_lab_environment_with_draw_distance(&atmo, "freeride", 0.75);
+        let (env_far, _, _, _) = build_lab_environment_with_draw_distance(&atmo, "freeride", 1.5);
+        assert!(env_near.validate().is_ok());
+        assert!(env_far.validate().is_ok());
+        assert!(env_near.layered_fog_enabled);
+        assert_eq!(env_near.layered_fog_color, [0.42, 0.48, 0.55]);
+        assert_eq!(env_near.layered_fog_bottom_y, -3.0);
+        assert_eq!(env_near.layered_fog_top_y, 12.0);
+        assert!((env_near.layered_fog_density - 0.035).abs() < 1e-6);
+        assert!(env_far.fog_end > env_near.fog_end);
     }
 }

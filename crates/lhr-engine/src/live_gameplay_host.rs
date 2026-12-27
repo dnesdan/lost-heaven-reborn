@@ -21,12 +21,15 @@ pub(crate) mod session_visual_environment;
 #[path = "live_gameplay_host/window_tests.rs"]
 mod window_tests;
 
-use self::session_visual_environment::apply_session_visual_environment;
+use self::session_visual_environment::{
+    apply_session_visual_environment, apply_session_visual_environment_with_draw_distance,
+};
 use lhr_engine::binary_savegame::profile::ProfileProgress;
 #[cfg(test)]
 use lhr_engine::load_save_ui::{ProfileFileHead, PROFILE_MAGIC, PROFILE_VERSION};
 use lhr_engine::{
     car_database::CarDatabase,
+    city_services::{SalieriGarageEntryKind, GARAGE_REPAIR_COST_USD},
     cutscene_camera::CutsceneTimelineState,
     frame_transform::FrameKind,
     game_camera_projection::GameCameraProjection,
@@ -65,11 +68,13 @@ use lhr_engine::{
     session_input::KeyboardMouseInput,
     session_vehicle_audio_bridge::{
         mafia_music, release_gameplay_audio_bridge, select_authentic_gameplay_sound_paths,
-        sync_gameplay_audio, GameplayAudioBridge,
+        sync_gameplay_audio, GameplayAudioBridge, SpatialAudioSources,
     },
     session_world_fx,
 };
-use lhr_render::{Mesh, MeshLighting, RenderMaterial, Renderer, Scene, Vertex};
+use lhr_render::{
+    Mesh, MeshLighting, PlanarReflectionConfig, RenderMaterial, Renderer, Scene, Vertex,
+};
 use std::{
     collections::HashSet,
     ops::Range,
@@ -80,7 +85,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
@@ -1610,7 +1615,10 @@ pub struct InteractiveInputTracker {
     pending_toggle_headlights: bool,
     pending_toggle_speed_limiter: bool,
     pending_select_weapon: Option<u8>,
+    pending_cycle_weapon_delta: i8,
     pending_toggle_holster: bool,
+    pending_toggle_sniper_scope: bool,
+    pending_radio_delta: i8,
     pending_fire_weapon: bool,
     pending_reload: bool,
     pending_use_medkit: bool,
@@ -1671,7 +1679,12 @@ impl InteractiveInputTracker {
                 KeyCode::Digit4 => self.pending_select_weapon = Some(4),
                 KeyCode::Digit5 => self.pending_select_weapon = Some(5),
                 KeyCode::Digit6 => self.pending_select_weapon = Some(6),
+                KeyCode::BracketLeft => self.pending_cycle_weapon_delta = -1,
+                KeyCode::BracketRight => self.pending_cycle_weapon_delta = 1,
                 KeyCode::KeyQ => self.pending_toggle_holster = true,
+                KeyCode::KeyZ => self.pending_toggle_sniper_scope = true,
+                KeyCode::KeyN => self.pending_radio_delta = 1,
+                KeyCode::KeyB => self.pending_radio_delta = -1,
                 KeyCode::KeyF => self.pending_fire_weapon = true,
                 KeyCode::KeyG => self.pending_use_medkit = true,
                 KeyCode::KeyR => {
@@ -1702,6 +1715,23 @@ impl InteractiveInputTracker {
             }
             _ => {}
         }
+    }
+
+    /// Process a mouse wheel vertical scroll delta (`> 0` cycles next weapon, `< 0` previous).
+    pub fn on_mouse_wheel(&mut self, delta_y: f32) {
+        if !delta_y.is_finite() {
+            return;
+        }
+        if delta_y > 0.0 {
+            self.pending_cycle_weapon_delta = 1;
+        } else if delta_y < 0.0 {
+            self.pending_cycle_weapon_delta = -1;
+        }
+    }
+
+    /// Consume a pending city radio cycle delta (`+1` for `N`, `-1` for `B`, `0` if none).
+    pub fn take_radio_delta(&mut self) -> i8 {
+        std::mem::take(&mut self.pending_radio_delta)
     }
 
     /// Process absolute cursor coordinates `(x, y)` from `WindowEvent::CursorMoved`.
@@ -1740,7 +1770,10 @@ impl InteractiveInputTracker {
         self.pending_toggle_headlights = false;
         self.pending_toggle_speed_limiter = false;
         self.pending_select_weapon = None;
+        self.pending_cycle_weapon_delta = 0;
         self.pending_toggle_holster = false;
+        self.pending_toggle_sniper_scope = false;
+        self.pending_radio_delta = 0;
         self.pending_fire_weapon = false;
         self.pending_reload = false;
         self.pending_use_medkit = false;
@@ -1776,7 +1809,9 @@ impl InteractiveInputTracker {
         let toggle_headlights = std::mem::take(&mut self.pending_toggle_headlights);
         let toggle_speed_limiter = std::mem::take(&mut self.pending_toggle_speed_limiter);
         let select_weapon_slot = self.pending_select_weapon.take();
+        let cycle_weapon_delta = std::mem::take(&mut self.pending_cycle_weapon_delta);
         let toggle_holster = std::mem::take(&mut self.pending_toggle_holster);
+        let toggle_sniper_scope_pressed = std::mem::take(&mut self.pending_toggle_sniper_scope);
         let fire_weapon = std::mem::take(&mut self.pending_fire_weapon);
         let reload_weapon = std::mem::take(&mut self.pending_reload);
         let use_medkit_pressed = std::mem::take(&mut self.pending_use_medkit);
@@ -1809,7 +1844,9 @@ impl InteractiveInputTracker {
             toggle_headlights,
             toggle_speed_limiter,
             select_weapon_slot,
+            cycle_weapon_delta,
             toggle_holster,
+            toggle_sniper_scope_pressed,
             fire_weapon,
             reload_weapon,
             use_medkit_pressed,
@@ -2745,6 +2782,8 @@ fn build_live_hud_telemetry(
     hud.crosshair_spread = tick_state.crosshair_spread();
     hud.crosshair_hit_flash = tick_state.crosshair_hit_flash();
     hud.engine_smoke_alpha = tick_state.engine_smoke_alpha;
+    hud.sniper_scope_active = tick_state.sniper_scope_active;
+    hud.city_service_prompt = tick_state.city_service_prompt.clone();
     let cam_delta_sq = (summary.camera_target[0] - summary.camera_pos[0]).powi(2)
         + (summary.camera_target[1] - summary.camera_pos[1]).powi(2)
         + (summary.camera_target[2] - summary.camera_pos[2]).powi(2);
@@ -2824,6 +2863,8 @@ fn build_save_profile_from_session(
         cash_usd: tick_state.freeride_economy.cash_usd,
         fares_completed: tick_state.freeride_economy.fares_completed,
         completed_missions: Vec::new(),
+        garage_cars: Vec::new(),
+        unlocked_weapons_mask: 0,
     }
 }
 
@@ -3508,7 +3549,35 @@ fn handle_next_chapter_enter_key(
 }
 
 const PAUSE_MENU_ITEM_COUNT: usize = 5;
-const OPTIONS_MENU_ITEM_COUNT: usize = 6;
+
+fn is_planar_reflection_mission(mission: &str) -> bool {
+    let lower = mission.trim().to_ascii_lowercase();
+    lower.starts_with("freeride")
+        || lower == "mise01"
+        || lower.starts_with("mise14")
+        || lower.starts_with("freekrajina")
+}
+
+fn apply_renderer_graphics_options(renderer: &mut Renderer, options: &GameOptions, mission: &str) {
+    if let Err(err) = renderer.set_msaa_samples(options.msaa_samples) {
+        eprintln!(
+            "Note: MSAA {}x unavailable on active adapter ({err})",
+            options.msaa_samples
+        );
+    }
+    renderer.set_anisotropy_clamp(options.anisotropy);
+    let reflection = if is_planar_reflection_mission(mission) {
+        PlanarReflectionConfig {
+            enabled: true,
+            plane_y: -4.8,
+            ripple_strength: 0.012,
+            scale_divisor: 2,
+        }
+    } else {
+        PlanarReflectionConfig::default()
+    };
+    renderer.set_planar_reflection(reflection);
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct OptionsMenuKeyResult {
@@ -3527,6 +3596,7 @@ fn handle_options_menu_key(
     repeat: bool,
     is_synthetic: bool,
 ) -> OptionsMenuKeyResult {
+    let item_count = options.menu_items().len().max(1);
     if state == ElementState::Released {
         if *options_menu_open {
             let _ = input.on_key(code, state, repeat, is_synthetic);
@@ -3571,15 +3641,14 @@ fn handle_options_menu_key(
             }
         }
         KeyCode::ArrowUp => {
-            *options_selected_index =
-                (*options_selected_index + OPTIONS_MENU_ITEM_COUNT - 1) % OPTIONS_MENU_ITEM_COUNT;
+            *options_selected_index = (*options_selected_index + item_count - 1) % item_count;
             OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: false,
             }
         }
         KeyCode::ArrowDown => {
-            *options_selected_index = (*options_selected_index + 1) % OPTIONS_MENU_ITEM_COUNT;
+            *options_selected_index = (*options_selected_index + 1) % item_count;
             OptionsMenuKeyResult {
                 consumed: true,
                 changed_or_closed: false,
@@ -3813,6 +3882,7 @@ pub struct LiveGameplaySessionController {
     options: GameOptions,
     options_menu_open: bool,
     options_selected_index: usize,
+    active_radio_track: Option<String>,
     full_map_open: bool,
     raw_mouse_motion_seen: bool,
     use_scene_camera: bool,
@@ -3951,6 +4021,15 @@ impl LiveGameplaySessionController {
         mut bundle: LiveSessionBootBundle,
     ) -> Self {
         let options = GameOptions::load_from_dir(&save_profile::default_save_dir());
+        apply_renderer_graphics_options(&mut bundle.renderer, &options, &config.mission);
+        let _ = apply_session_visual_environment_with_draw_distance(
+            &mut bundle.renderer,
+            &bundle.session,
+            &config.mission,
+            bundle.boot_info.initial_player_pos,
+            0.0,
+            options.draw_distance_multiplier,
+        );
         bundle
             .audio
             .bridge
@@ -4064,6 +4143,7 @@ impl LiveGameplaySessionController {
             options,
             options_menu_open: false,
             options_selected_index: 0,
+            active_radio_track: None,
             full_map_open: false,
             raw_mouse_motion_seen: false,
             use_scene_camera,
@@ -4272,6 +4352,7 @@ impl LiveGameplaySessionController {
     }
 
     fn apply_and_save_options(&mut self) {
+        apply_renderer_graphics_options(&mut self.renderer, &self.options, &self.config.mission);
         self.audio
             .bridge
             .set_volume_levels(self.options.music_volume, self.options.sfx_volume);
@@ -4383,6 +4464,199 @@ impl LiveGameplaySessionController {
             return GameplayKeyOutcome::Continue;
         }
         let championship_modal_open = self.session.gameplay_tick_state().championship_modal_open();
+        // F6: Salieri's Garage modal; F7: Yellow Pete's Gunshop modal.
+        if !self.pause_menu_open && !self.options_menu_open && !championship_modal_open {
+            if state == ElementState::Pressed && !repeat && !is_synthetic {
+                if code == KeyCode::F6 {
+                    let tick_state = self.session.gameplay_tick_state_mut();
+                    if tick_state.salieri_garage.modal_open {
+                        tick_state.salieri_garage.close();
+                        self.last_redraw = Some(Instant::now());
+                        self.accumulated_ms = 0;
+                    } else {
+                        tick_state.yellow_pete_gunshop.close();
+                        tick_state.salieri_garage.open();
+                        self.full_map_open = false;
+                        self.input.on_focus_lost();
+                    }
+                    return GameplayKeyOutcome::Continue;
+                }
+                if code == KeyCode::F7 {
+                    let tick_state = self.session.gameplay_tick_state_mut();
+                    if tick_state.yellow_pete_gunshop.modal_open {
+                        tick_state.yellow_pete_gunshop.close();
+                        self.last_redraw = Some(Instant::now());
+                        self.accumulated_ms = 0;
+                    } else {
+                        tick_state.salieri_garage.close();
+                        tick_state.yellow_pete_gunshop.open();
+                        self.full_map_open = false;
+                        self.input.on_focus_lost();
+                    }
+                    return GameplayKeyOutcome::Continue;
+                }
+            }
+
+            if self.session.gameplay_tick_state().salieri_garage.modal_open {
+                if state == ElementState::Released {
+                    let _ = self.input.on_key(code, state, repeat, is_synthetic);
+                    return GameplayKeyOutcome::Continue;
+                }
+                if !is_synthetic {
+                    let tick_state = self.session.gameplay_tick_state_mut();
+                    let entries = tick_state
+                        .salieri_garage
+                        .menu_entries(tick_state.campaign_chapter.extreme.completed_mask);
+                    match code {
+                        KeyCode::Escape if !repeat => {
+                            tick_state.salieri_garage.close();
+                            self.last_redraw = Some(Instant::now());
+                            self.accumulated_ms = 0;
+                        }
+                        KeyCode::ArrowUp | KeyCode::KeyW => {
+                            tick_state.salieri_garage.move_selection(-1, entries.len());
+                        }
+                        KeyCode::ArrowDown | KeyCode::KeyS => {
+                            tick_state.salieri_garage.move_selection(1, entries.len());
+                        }
+                        KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
+                            if let Some(entry) =
+                                entries.get(tick_state.salieri_garage.selected_index)
+                            {
+                                match &entry.kind {
+                                    SalieriGarageEntryKind::ParkCurrentCar => {
+                                        if tick_state.in_car.is_some() {
+                                            let car_id = format!(
+                                                "auto_{}",
+                                                tick_state.salieri_garage.stored_cars.len() + 1
+                                            );
+                                            if tick_state.salieri_garage.park_car(&car_id) {
+                                                tick_state.combat.set_toast(
+                                                    format!("Vůz zaparkován v garáži ({car_id})."),
+                                                    2600,
+                                                );
+                                            } else {
+                                                tick_state.combat.set_toast(
+                                                    "Salieriho garáž je plná nebo vůz již stojí uvnitř.",
+                                                    2600,
+                                                );
+                                            }
+                                        } else {
+                                            tick_state.combat.set_toast(
+                                                "Pro zaparkování musíš sedět ve vozidle.",
+                                                2400,
+                                            );
+                                        }
+                                    }
+                                    SalieriGarageEntryKind::RepairCurrentCar => {
+                                        if tick_state.in_car.is_some() {
+                                            let charge = tick_state.freeride_economy.active;
+                                            if charge
+                                                && tick_state.freeride_economy.cash_usd
+                                                    < GARAGE_REPAIR_COST_USD
+                                            {
+                                                tick_state.combat.set_toast(
+                                                    format!(
+                                                        "Nedostatek peněz na opravu (${GARAGE_REPAIR_COST_USD})."
+                                                    ),
+                                                    2600,
+                                                );
+                                            } else {
+                                                if charge {
+                                                    tick_state.freeride_economy.cash_usd =
+                                                        tick_state
+                                                            .freeride_economy
+                                                            .cash_usd
+                                                            .saturating_sub(GARAGE_REPAIR_COST_USD);
+                                                }
+                                                tick_state.combat.car_health = 100.0;
+                                                tick_state.engine_smoke_alpha = 0.0;
+                                                let msg = if charge {
+                                                    format!(
+                                                        "Vůz opraven v Salieriho garáži (-${GARAGE_REPAIR_COST_USD})."
+                                                    )
+                                                } else {
+                                                    "Vůz opraven v Salieriho garáži.".to_string()
+                                                };
+                                                tick_state.combat.set_toast(msg, 2600);
+                                            }
+                                        } else {
+                                            tick_state.combat.set_toast(
+                                                "Pro opravu musíš sedět ve vozidle.",
+                                                2400,
+                                            );
+                                        }
+                                    }
+                                    SalieriGarageEntryKind::SpawnCar { display_name, .. } => {
+                                        tick_state.combat.set_toast(
+                                            format!("Vybrán vůz z garáže: {display_name}"),
+                                            2600,
+                                        );
+                                        tick_state.salieri_garage.close();
+                                        self.last_redraw = Some(Instant::now());
+                                        self.accumulated_ms = 0;
+                                    }
+                                    SalieriGarageEntryKind::Close => {
+                                        tick_state.salieri_garage.close();
+                                        self.last_redraw = Some(Instant::now());
+                                        self.accumulated_ms = 0;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return GameplayKeyOutcome::Continue;
+            }
+
+            if self
+                .session
+                .gameplay_tick_state()
+                .yellow_pete_gunshop
+                .modal_open
+            {
+                if state == ElementState::Released {
+                    let _ = self.input.on_key(code, state, repeat, is_synthetic);
+                    return GameplayKeyOutcome::Continue;
+                }
+                if !is_synthetic {
+                    let tick_state = self.session.gameplay_tick_state_mut();
+                    match code {
+                        KeyCode::Escape if !repeat => {
+                            tick_state.yellow_pete_gunshop.close();
+                            self.last_redraw = Some(Instant::now());
+                            self.accumulated_ms = 0;
+                        }
+                        KeyCode::ArrowUp | KeyCode::KeyW => {
+                            tick_state.yellow_pete_gunshop.move_selection(-1);
+                        }
+                        KeyCode::ArrowDown | KeyCode::KeyS => {
+                            tick_state.yellow_pete_gunshop.move_selection(1);
+                        }
+                        KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
+                            let idx = tick_state.yellow_pete_gunshop.selected_index;
+                            let mut loadout = tick_state.weapons.to_weapon_loadout();
+                            let outcome = tick_state.yellow_pete_gunshop.try_purchase(
+                                idx,
+                                &mut tick_state.freeride_economy.cash_usd,
+                                tick_state.freeride_economy.active,
+                                &mut loadout,
+                            );
+                            if outcome.bought {
+                                tick_state.weapons.sync_from_weapon_loadout(&loadout);
+                                if !tick_state.weapons.active_has_scope() {
+                                    tick_state.sniper_scope_active = false;
+                                }
+                            }
+                            tick_state.combat.set_toast(outcome.toast, 2800);
+                        }
+                        _ => {}
+                    }
+                }
+                return GameplayKeyOutcome::Continue;
+            }
+        }
         if championship_modal_open {
             self.full_map_open = false;
         } else if handle_full_map_key(
@@ -4507,11 +4781,26 @@ impl LiveGameplaySessionController {
     }
 
     fn mouse_look_enabled(&self) -> bool {
+        let tick = self.session.gameplay_tick_state();
         !self.pause_menu_open
             && !self.options_menu_open
             && !self.full_map_open
+            && !tick.salieri_garage.modal_open
+            && !tick.yellow_pete_gunshop.modal_open
             && !self.script_menu.is_open()
             && !self.session.campaign_failed()
+    }
+
+    /// Forward a mouse wheel scroll event to cycle owned weapons when no modal is open.
+    pub fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if !self.mouse_look_enabled() {
+            return;
+        }
+        let delta_y = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+        };
+        self.input.on_mouse_wheel(delta_y);
     }
 
     /// Forward one mouse button event to the live gameplay input tracker when
@@ -4584,8 +4873,16 @@ impl LiveGameplaySessionController {
             return Err(format!("script menu failed: {error}"));
         }
         self.refresh_script_menu();
+        let city_service_modal_open = {
+            let tick = self.session.gameplay_tick_state();
+            tick.salieri_garage.modal_open || tick.yellow_pete_gunshop.modal_open
+        };
         let now = Instant::now();
-        if self.pause_menu_open || self.options_menu_open || self.gameplay_stopped() {
+        if self.pause_menu_open
+            || self.options_menu_open
+            || city_service_modal_open
+            || self.gameplay_stopped()
+        {
             // A modal return or a scene change must not release a burst of old ticks.
             self.last_redraw = Some(now);
             self.accumulated_ms = 0;
@@ -4638,6 +4935,27 @@ impl LiveGameplaySessionController {
                     self.has_ticked = true;
                     FIXED_TICK_MS
                 } else {
+                    let radio_delta = self.input.take_radio_delta();
+                    if radio_delta != 0 {
+                        let (track_path, track_title) = mafia_music::cycle_city_radio_track(
+                            self.active_radio_track.as_deref(),
+                            isize::from(radio_delta),
+                        );
+                        self.active_radio_track = Some(track_path.to_string());
+                        if let Ok(installation) = lhr_assets::Installation::open(&self.config.root)
+                        {
+                            let _ = self.audio.bridge.load_and_play_track_path(
+                                &installation,
+                                track_path,
+                                0.35,
+                                mafia_music::MAX_MUSIC_SECONDS,
+                            );
+                        }
+                        self.session
+                            .gameplay_tick_state_mut()
+                            .combat
+                            .set_toast(format!("RÁDIO: {track_title}"), 2600);
+                    }
                     let input = self.input.take_tick_input();
                     let report = self
                         .session
@@ -4671,7 +4989,11 @@ impl LiveGameplaySessionController {
 
         let mut snapshot = self
             .session
-            .snapshot_loaded_scene(viewport, &mut self.sequence)
+            .snapshot_loaded_scene_with_draw_distance(
+                viewport,
+                &mut self.sequence,
+                self.options.draw_distance_multiplier,
+            )
             .map_err(|error| format!("Scene snapshot failed: {error}"))?;
         if let Some(cc) = self.carcyclopedia.as_ref() {
             let (turntable_anchor_pc, showroom_camera_pc) =
@@ -4723,12 +5045,13 @@ impl LiveGameplaySessionController {
         } else {
             self.summary.tick_count as f32 * (FIXED_TICK_MS as f32 * 0.001)
         };
-        apply_session_visual_environment(
+        apply_session_visual_environment_with_draw_distance(
             &mut self.renderer,
             &self.session,
             &self.config.mission,
             self.summary.camera_pos,
             preview_seconds,
+            self.options.draw_distance_multiplier,
         )
         .map_err(|error| format!("Visual environment update failed: {error}"))?;
         let world_fx_summary = self.summary.to_world_fx_summary();
@@ -4801,10 +5124,35 @@ impl LiveGameplaySessionController {
                 CAMERA_MODE_LABELS[0],
             );
             telemetry.speedometer_mph = self.options.speedometer_mph;
-            telemetry.full_map_open =
-                self.full_map_open && !self.pause_menu_open && !self.options_menu_open;
+            telemetry.full_map_open = self.full_map_open
+                && !self.pause_menu_open
+                && !self.options_menu_open
+                && !city_service_modal_open;
             if self.pause_menu_open {
                 telemetry.pause_menu = Some(PauseMenuOverlay::czech_default(self.pause_selected));
+            } else {
+                let tick_state = self.session.gameplay_tick_state();
+                if tick_state.salieri_garage.modal_open {
+                    let entries = tick_state
+                        .salieri_garage
+                        .menu_entries(tick_state.campaign_chapter.extreme.completed_mask);
+                    telemetry.pause_menu = Some(PauseMenuOverlay {
+                        title: "SALIERIHO GARÁŽ".into(),
+                        items: entries.into_iter().map(|e| e.label).collect(),
+                        selected_index: tick_state.salieri_garage.selected_index,
+                        footer_hint: "SIPKY: VYBER | ENTER: POTVRDIT | ESC/F6: ZAVRIT".into(),
+                    });
+                } else if tick_state.yellow_pete_gunshop.modal_open {
+                    let entries = tick_state
+                        .yellow_pete_gunshop
+                        .menu_entries(tick_state.freeride_economy.active);
+                    telemetry.pause_menu = Some(PauseMenuOverlay {
+                        title: "ZBROJNICE YELLOW PETE".into(),
+                        items: entries.into_iter().map(|e| e.label).collect(),
+                        selected_index: tick_state.yellow_pete_gunshop.selected_index,
+                        footer_hint: "SIPKY: VYBER | ENTER: KOUPIT/VYBAVIT | ESC/F7: ZAVRIT".into(),
+                    });
+                }
             }
             if self.options_menu_open {
                 telemetry.options_menu = Some(self.build_options_menu_overlay());
@@ -4823,6 +5171,7 @@ impl LiveGameplaySessionController {
         if self.carcyclopedia.is_none()
             && !self.pause_menu_open
             && !self.options_menu_open
+            && !city_service_modal_open
             && !self.gameplay_stopped()
             && !self.session.present_mission_frame()?
         {
@@ -5153,6 +5502,11 @@ impl ApplicationHandler for InteractiveGameplayApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(controller) = self.controller.as_mut() {
                     controller.handle_mouse_button(button, state);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(controller) = self.controller.as_mut() {
+                    controller.handle_mouse_wheel(delta);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -6823,6 +7177,8 @@ mod tests {
             cash_usd: 1450,
             fares_completed: 7,
             completed_missions: vec!["MISE01".to_string()],
+            garage_cars: Vec::new(),
+            unlocked_weapons_mask: 0,
         };
         let mut taxi = profile.clone();
         taxi.mission_name = "mise02a-taxi".into();
@@ -6940,7 +7296,7 @@ mod tests {
         );
         assert!((options.music_volume - initial_music).abs() < 1e-6);
 
-        // ArrowUp wraps 0 -> 5 ("Zpět"); ArrowDown wraps 5 -> 0 -> 1 -> 2 (speedometer_mph).
+        // ArrowUp wraps 0 -> 8 ("Zpět"); ArrowDown wraps 8 -> 0 -> 1 -> 2 (speedometer_mph).
         assert_eq!(
             handle_options_menu_key(
                 &mut open,
@@ -6957,7 +7313,7 @@ mod tests {
                 changed_or_closed: false,
             }
         );
-        assert_eq!(selected, 5);
+        assert_eq!(selected, 8);
         for expected in [0, 1, 2] {
             let res = handle_options_menu_key(
                 &mut open,
@@ -6994,8 +7350,8 @@ mod tests {
         assert!(options.speedometer_mph);
         assert!(open);
 
-        // Navigate to row 5 ("Zpět") and press Enter to close.
-        for expected in [3, 4, 5] {
+        // Navigate to row 8 ("Zpět") and press Enter to close.
+        for expected in [3, 4, 5, 6, 7, 8] {
             handle_options_menu_key(
                 &mut open,
                 &mut selected,
@@ -7094,9 +7450,10 @@ mod tests {
             footer_hint: "SIPKY: VYBER/ZMENA | ENTER: PREPNUT | ESC: ZPET".into(),
         };
         assert_eq!(overlay.title, "NASTAVENÍ");
-        assert_eq!(overlay.items.len(), OPTIONS_MENU_ITEM_COUNT);
+        assert_eq!(overlay.items.len(), options.menu_items().len());
+        assert_eq!(overlay.items.len(), 9);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
-        assert_eq!(overlay.items[5], "Zpět");
+        assert_eq!(overlay.items[8], "Zpět");
     }
 
     #[test]
@@ -7903,6 +8260,8 @@ mod tests {
             cash_usd: 500,
             fares_completed: 2,
             completed_missions: Vec::new(),
+            garage_cars: Vec::new(),
+            unlocked_weapons_mask: 0,
         };
         let (prof_path, save_path) =
             mirror_native_encrypted_save_headers(&tmp_dir, &profile, 0, "Tommy").unwrap();

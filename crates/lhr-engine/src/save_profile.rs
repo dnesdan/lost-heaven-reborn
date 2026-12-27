@@ -7,13 +7,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Current on-disk format version for `.lhrsave` files.
+/// Current on-disk format version for legacy `.lhrsave` files (`LHR_SAVE_V1`).
 pub const SAVE_PROFILE_VERSION: u32 = 1;
+/// Extended format version supporting `garage_cars` and `unlocked_weapons_mask` (`LHR_SAVE_V2`).
+pub const SAVE_PROFILE_VERSION_V2: u32 = 2;
 pub const ACTIVE_PROFILE_FILE: &str = "active_profile.txt";
 
-const SAVE_HEADER: &str = "LHR_SAVE_V1";
+const SAVE_HEADER_V1: &str = "LHR_SAVE_V1";
+const SAVE_HEADER_V2: &str = "LHR_SAVE_V2";
 const MIN_SLOT: u8 = 1;
 const MAX_SLOT: u8 = 3;
+const MAX_PROFILE_GARAGE_CARS: usize = crate::city_services::MAX_GARAGE_CARS;
 
 /// Serializable player and mission progression snapshot for a save slot.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +32,8 @@ pub struct GameSaveProfile {
     pub cash_usd: i32,
     pub fares_completed: u32,
     pub completed_missions: Vec<String>,
+    pub garage_cars: Vec<String>,
+    pub unlocked_weapons_mask: u32,
 }
 
 impl GameSaveProfile {
@@ -100,7 +106,7 @@ fn sanitize_finite(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Serializes a profile into the deterministic `LHR_SAVE_V1` key=value format.
+/// Serializes a profile into the deterministic `LHR_SAVE_V1` / `LHR_SAVE_V2` key=value format.
 pub fn serialize_profile(profile: &GameSaveProfile) -> String {
     let mission_name = sanitize_text(&profile.mission_name);
     let pos = [
@@ -118,10 +124,30 @@ pub fn serialize_profile(profile: &GameSaveProfile) -> String {
         .filter(|m| !m.is_empty())
         .collect::<Vec<_>>()
         .join(",");
+    let garage_cars: Vec<String> = profile
+        .garage_cars
+        .iter()
+        .map(|c| sanitize_mission_list_item(c))
+        .filter(|c| !c.is_empty())
+        .take(MAX_PROFILE_GARAGE_CARS)
+        .collect();
+    let use_v2 = profile.version >= SAVE_PROFILE_VERSION_V2
+        || !garage_cars.is_empty()
+        || profile.unlocked_weapons_mask != 0;
+    let header = if use_v2 {
+        SAVE_HEADER_V2
+    } else {
+        SAVE_HEADER_V1
+    };
+    let effective_version = if use_v2 {
+        SAVE_PROFILE_VERSION_V2
+    } else {
+        profile.version
+    };
 
     let mut out = String::with_capacity(256);
-    let _ = writeln!(out, "{SAVE_HEADER}");
-    let _ = writeln!(out, "version={}", profile.version);
+    let _ = writeln!(out, "{header}");
+    let _ = writeln!(out, "version={effective_version}");
     let _ = writeln!(out, "slot={}", profile.slot);
     let _ = writeln!(out, "mission_name={mission_name}");
     let _ = writeln!(out, "player_pos={},{},{}", pos[0], pos[1], pos[2]);
@@ -131,6 +157,16 @@ pub fn serialize_profile(profile: &GameSaveProfile) -> String {
     let _ = writeln!(out, "cash_usd={}", profile.cash_usd);
     let _ = writeln!(out, "fares_completed={}", profile.fares_completed);
     let _ = writeln!(out, "completed_missions={completed}");
+    if !garage_cars.is_empty() {
+        let _ = writeln!(out, "garage_cars={}", garage_cars.join(","));
+    }
+    if profile.unlocked_weapons_mask != 0 {
+        let _ = writeln!(
+            out,
+            "unlocked_weapons_mask={}",
+            profile.unlocked_weapons_mask
+        );
+    }
     out
 }
 
@@ -145,16 +181,16 @@ fn parse_finite_f32(raw: &str, field: &str) -> Result<f32, String> {
     Ok(value)
 }
 
-/// Strictly parses an `LHR_SAVE_V1` document into a [`GameSaveProfile`].
+/// Strictly parses an `LHR_SAVE_V1` or `LHR_SAVE_V2` document into a [`GameSaveProfile`].
 pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
     let mut lines = raw.lines();
     let header = lines
         .next()
         .map(str::trim)
         .ok_or_else(|| "empty save profile".to_string())?;
-    if header != SAVE_HEADER {
+    if header != SAVE_HEADER_V1 && header != SAVE_HEADER_V2 {
         return Err(format!(
-            "invalid save header '{header}': expected '{SAVE_HEADER}'"
+            "invalid save header '{header}': expected '{SAVE_HEADER_V1}' or '{SAVE_HEADER_V2}'"
         ));
     }
 
@@ -168,6 +204,8 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
     let mut cash_usd: Option<i32> = None;
     let mut fares_completed: Option<u32> = None;
     let mut completed_missions: Option<Vec<String>> = None;
+    let mut garage_cars: Option<Vec<String>> = None;
+    let mut unlocked_weapons_mask: Option<u32> = None;
 
     for (idx, line) in lines.enumerate() {
         let trimmed = line.trim();
@@ -186,9 +224,9 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
                 let parsed: u32 = value
                     .parse()
                     .map_err(|_| format!("invalid version '{value}' on line {line_no}"))?;
-                if parsed != SAVE_PROFILE_VERSION {
+                if parsed != SAVE_PROFILE_VERSION && parsed != SAVE_PROFILE_VERSION_V2 {
                     return Err(format!(
-                        "unsupported save version {parsed}: expected {SAVE_PROFILE_VERSION}"
+                        "unsupported save version {parsed}: expected {SAVE_PROFILE_VERSION} or {SAVE_PROFILE_VERSION_V2}"
                     ));
                 }
                 version = Some(parsed);
@@ -260,6 +298,30 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
                 };
                 completed_missions = Some(list);
             }
+            "garage_cars" => {
+                let list: Vec<String> = if value.is_empty() {
+                    Vec::new()
+                } else {
+                    value
+                        .split(',')
+                        .map(sanitize_mission_list_item)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                if list.len() > MAX_PROFILE_GARAGE_CARS {
+                    return Err(format!(
+                        "garage_cars count {} exceeds {MAX_PROFILE_GARAGE_CARS} on line {line_no}",
+                        list.len()
+                    ));
+                }
+                garage_cars = Some(list);
+            }
+            "unlocked_weapons_mask" => {
+                let parsed: u32 = value.parse().map_err(|_| {
+                    format!("invalid unlocked_weapons_mask '{value}' on line {line_no}")
+                })?;
+                unlocked_weapons_mask = Some(parsed);
+            }
             other => {
                 return Err(format!("unknown key '{other}' on line {line_no}"));
             }
@@ -280,6 +342,8 @@ pub fn parse_profile(raw: &str) -> Result<GameSaveProfile, String> {
         fares_completed: fares_completed
             .ok_or_else(|| "missing required key 'fares_completed'".to_string())?,
         completed_missions: completed_missions.unwrap_or_default(),
+        garage_cars: garage_cars.unwrap_or_default(),
+        unlocked_weapons_mask: unlocked_weapons_mask.unwrap_or(0),
     })
 }
 
@@ -292,7 +356,14 @@ pub fn save_slot(dir: &Path, slot: u8, profile: &GameSaveProfile) -> Result<Path
     }
 
     let mut normalized = profile.clone();
-    normalized.version = SAVE_PROFILE_VERSION;
+    normalized.version = if normalized.version >= SAVE_PROFILE_VERSION_V2
+        || !normalized.garage_cars.is_empty()
+        || normalized.unlocked_weapons_mask != 0
+    {
+        SAVE_PROFILE_VERSION_V2
+    } else {
+        SAVE_PROFILE_VERSION
+    };
     normalized.slot = slot;
     normalized.mission_name = sanitized_mission;
 
@@ -377,6 +448,8 @@ mod tests {
             cash_usd: 450,
             fares_completed: 3,
             completed_missions: vec!["intro".to_string(), "mise00-tutorial".to_string()],
+            garage_cars: Vec::new(),
+            unlocked_weapons_mask: 0,
         }
     }
 
@@ -506,5 +579,40 @@ completed_missions=
         p.cash_usd = 750;
         p.player_health = -10;
         assert_eq!(p.summary_label(), "Slot 2: mise01-ulice | $750 | HP 0");
+    }
+
+    #[test]
+    fn v2_garage_and_arsenal_round_trip_while_v1_stays_readable() {
+        let mut p = sample_profile(1);
+        p.version = SAVE_PROFILE_VERSION_V2;
+        p.garage_cars = vec!["bolt_ace".to_string(), "fordhot".to_string()];
+        p.unlocked_weapons_mask = 0x0000_fc7c;
+
+        let encoded = serialize_profile(&p);
+        assert!(encoded.starts_with("LHR_SAVE_V2\n"));
+        assert!(encoded.contains("garage_cars=bolt_ace,fordhot\n"));
+        assert!(encoded.contains("unlocked_weapons_mask=64636\n"));
+
+        let decoded = parse_profile(&encoded).expect("parse v2");
+        assert_eq!(decoded, p);
+
+        // Legacy v1 without optional fields still parses cleanly with defaults.
+        let v1_raw = "\
+LHR_SAVE_V1
+version=1
+slot=2
+mission_name=freeride
+player_pos=0,0,0
+player_yaw=0
+player_health=100
+car_health=100
+cash_usd=250
+fares_completed=1
+completed_missions=
+";
+        let parsed_v1 = parse_profile(v1_raw).expect("parse v1");
+        assert_eq!(parsed_v1.version, SAVE_PROFILE_VERSION);
+        assert!(parsed_v1.garage_cars.is_empty());
+        assert_eq!(parsed_v1.unlocked_weapons_mask, 0);
     }
 }

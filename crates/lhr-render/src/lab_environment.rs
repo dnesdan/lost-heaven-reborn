@@ -41,6 +41,11 @@ pub struct LabEnvironment {
     pub precipitation: f32,
     pub wind: f32,
     pub debug_view: DebugView,
+    pub layered_fog_enabled: bool,
+    pub layered_fog_color: [f32; 3],
+    pub layered_fog_bottom_y: f32,
+    pub layered_fog_top_y: f32,
+    pub layered_fog_density: f32,
 }
 impl Default for LabEnvironment {
     fn default() -> Self {
@@ -62,6 +67,11 @@ impl Default for LabEnvironment {
             precipitation: 0.5,
             wind: 0.15,
             debug_view: DebugView::Source,
+            layered_fog_enabled: false,
+            layered_fog_color: [0.45, 0.50, 0.56],
+            layered_fog_bottom_y: -5.,
+            layered_fog_top_y: 15.,
+            layered_fog_density: 0.02,
         }
     }
 }
@@ -75,6 +85,7 @@ impl LabEnvironment {
             .iter()
             .chain(&self.sun_color)
             .chain(&self.fog_color)
+            .chain(&self.layered_fog_color)
             .any(|&v| !within(v, 0., 1.))
             || !within(self.ambient, 0., 2.)
             || !within(self.sun_intensity, 0., 4.)
@@ -87,6 +98,10 @@ impl LabEnvironment {
             || self.fog_end <= self.fog_start
             || !within(self.precipitation, 0., 1.)
             || !within(self.wind, -2., 2.)
+            || !within(self.layered_fog_bottom_y, -100_000., 100_000.)
+            || !within(self.layered_fog_top_y, -100_000., 100_000.)
+            || self.layered_fog_top_y <= self.layered_fog_bottom_y
+            || !within(self.layered_fog_density, 0., 10.)
         {
             return Err("Engine Lab environment is outside its supported range".into());
         }
@@ -106,6 +121,9 @@ pub(super) struct LabUniform {
     fog_color_start: [f32; 4],
     fog: [f32; 4],
     viewport_wind: [f32; 4],
+    planar_reflection: [f32; 4],
+    layered_fog_color_density: [f32; 4],
+    layered_fog_heights_enabled: [f32; 4],
 }
 
 impl Renderer {
@@ -157,11 +175,13 @@ impl Renderer {
         active: bool,
         transform: bool,
         eye_override: Option<[f32; 3]>,
+        planar_reflection_active: bool,
     ) -> LabUniform {
         let e = self.lab_environment;
         let eye = eye_override.unwrap_or(self.lab_eye);
         let azimuth = e.sun_azimuth_degrees.to_radians();
         let elevation = e.sun_elevation_degrees.to_radians();
+        let pr = self.planar_reflection;
         LabUniform {
             model: if transform {
                 self.lab_model_transform
@@ -209,6 +229,24 @@ impl Renderer {
                 height as f32,
                 e.wind,
                 u8::from(self.format.is_srgb()) as f32,
+            ],
+            planar_reflection: [
+                u8::from(active && planar_reflection_active && pr.enabled) as f32,
+                pr.plane_y,
+                pr.ripple_strength,
+                0.,
+            ],
+            layered_fog_color_density: [
+                e.layered_fog_color[0],
+                e.layered_fog_color[1],
+                e.layered_fog_color[2],
+                e.layered_fog_density,
+            ],
+            layered_fog_heights_enabled: [
+                e.layered_fog_bottom_y,
+                e.layered_fog_top_y,
+                u8::from(active && e.enabled && e.layered_fog_enabled) as f32,
+                0.,
             ],
         }
     }

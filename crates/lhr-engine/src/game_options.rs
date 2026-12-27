@@ -6,14 +6,17 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const OPTIONS_HEADER: &str = "LHR_OPTIONS_V1";
+const OPTIONS_HEADER_V1: &str = "LHR_OPTIONS_V1";
+const OPTIONS_HEADER_V2: &str = "LHR_OPTIONS_V2";
 const OPTIONS_FILENAME: &str = "options.lhropt";
 
 const DEFAULT_MUSIC_VOLUME: f32 = 0.75;
 const DEFAULT_SFX_VOLUME: f32 = 0.85;
 const VOLUME_STEP: f32 = 0.1;
+const ANISOTROPY_STEPS: [u16; 3] = [1, 4, 16];
+const DRAW_DISTANCE_STEPS: [f32; 3] = [0.75, 1.0, 1.5];
 
-/// Persistent player preferences for audio, HUD units, driving assists, and effects.
+/// Persistent player preferences for audio, HUD units, driving assists, effects, and graphics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameOptions {
     pub music_volume: f32,
@@ -22,6 +25,9 @@ pub struct GameOptions {
     pub speed_limiter_default: bool,
     pub rain_effects_enabled: bool,
     pub freeride_preset_index: usize,
+    pub msaa_samples: u32,
+    pub anisotropy: u16,
+    pub draw_distance_multiplier: f32,
 }
 
 impl Default for GameOptions {
@@ -33,8 +39,45 @@ impl Default for GameOptions {
             speed_limiter_default: false,
             rain_effects_enabled: true,
             freeride_preset_index: 0,
+            msaa_samples: 1,
+            anisotropy: 1,
+            draw_distance_multiplier: 1.0,
         }
     }
+}
+
+fn sanitize_msaa(samples: u32) -> u32 {
+    if samples == 4 {
+        4
+    } else {
+        1
+    }
+}
+
+fn sanitize_anisotropy(clamp: u16) -> u16 {
+    match clamp {
+        16 => 16,
+        4 => 4,
+        _ => 1,
+    }
+}
+
+fn sanitize_draw_distance(mult: f32) -> f32 {
+    if !mult.is_finite() {
+        return 1.0;
+    }
+    if mult < 0.875 {
+        0.75
+    } else if mult > 1.25 {
+        1.5
+    } else {
+        1.0
+    }
+}
+
+fn cycle_index(current: usize, len: usize, delta: i32) -> usize {
+    let step = if delta < 0 { -1 } else { 1 };
+    (current as isize + step).rem_euclid(len as isize) as usize
 }
 
 fn sanitize_volume(value: f32, fallback: f32) -> f32 {
@@ -52,10 +95,13 @@ fn step_volume(current: f32, fallback: f32, delta: i32) -> f32 {
 }
 
 impl GameOptions {
-    /// Returns the 6 Czech options menu rows in display order.
+    /// Returns the 9 Czech options menu rows in display order.
     pub fn menu_items(&self) -> Vec<String> {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
         let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
+        let msaa = sanitize_msaa(self.msaa_samples);
+        let aniso = sanitize_anisotropy(self.anisotropy);
+        let draw_dist = sanitize_draw_distance(self.draw_distance_multiplier);
         vec![
             format!("Hlasitost hudby: {} %", (music * 100.0).round() as u32),
             format!("Hlasitost zvuků: {} %", (sfx * 100.0).round() as u32),
@@ -79,13 +125,26 @@ impl GameOptions {
                     "VYPNUTO"
                 }
             ),
+            format!(
+                "Vyhlazování (MSAA): {}",
+                if msaa == 4 { "4x" } else { "VYPNUTO" }
+            ),
+            format!(
+                "Anizotropní filtrování: {}",
+                match aniso {
+                    16 => "16x",
+                    4 => "4x",
+                    _ => "VYPNUTO",
+                }
+            ),
+            format!("Dohlednost: {} %", (draw_dist * 100.0).round() as u32),
             "Zpět".to_string(),
         ]
     }
 
     /// Adjusts the selected options row.
     ///
-    /// Returns `true` only when row `5` (`"Zpět"`) is confirmed with `delta == 0`.
+    /// Returns `true` only when row `8` (`"Zpět"`) is confirmed with `delta == 0`.
     pub fn adjust_item(&mut self, index: usize, delta: i32) -> bool {
         match index {
             0 => {
@@ -108,27 +167,61 @@ impl GameOptions {
                 self.rain_effects_enabled = !self.rain_effects_enabled;
                 false
             }
-            5 => delta == 0,
+            5 => {
+                self.msaa_samples = if sanitize_msaa(self.msaa_samples) == 4 {
+                    1
+                } else {
+                    4
+                };
+                false
+            }
+            6 => {
+                let current = ANISOTROPY_STEPS
+                    .iter()
+                    .position(|&v| v == sanitize_anisotropy(self.anisotropy))
+                    .unwrap_or(0);
+                self.anisotropy =
+                    ANISOTROPY_STEPS[cycle_index(current, ANISOTROPY_STEPS.len(), delta)];
+                false
+            }
+            7 => {
+                let snapped = sanitize_draw_distance(self.draw_distance_multiplier);
+                let current = DRAW_DISTANCE_STEPS
+                    .iter()
+                    .position(|&v| (v - snapped).abs() < 1e-4)
+                    .unwrap_or(1);
+                self.draw_distance_multiplier =
+                    DRAW_DISTANCE_STEPS[cycle_index(current, DRAW_DISTANCE_STEPS.len(), delta)];
+                false
+            }
+            8 => delta == 0,
             _ => false,
         }
     }
 
-    /// Serializes options into the deterministic `LHR_OPTIONS_V1` key=value format.
+    /// Serializes options into the deterministic `LHR_OPTIONS_V2` key=value format.
     pub fn serialize(&self) -> String {
         let music = sanitize_volume(self.music_volume, DEFAULT_MUSIC_VOLUME);
         let sfx = sanitize_volume(self.sfx_volume, DEFAULT_SFX_VOLUME);
-        let mut out = String::with_capacity(192);
-        let _ = writeln!(out, "{OPTIONS_HEADER}");
+        let msaa = sanitize_msaa(self.msaa_samples);
+        let aniso = sanitize_anisotropy(self.anisotropy);
+        let draw_dist = sanitize_draw_distance(self.draw_distance_multiplier);
+        let mut out = String::with_capacity(256);
+        let _ = writeln!(out, "{OPTIONS_HEADER_V2}");
         let _ = writeln!(out, "music_volume={music:.4}");
         let _ = writeln!(out, "sfx_volume={sfx:.4}");
         let _ = writeln!(out, "speedometer_mph={}", self.speedometer_mph);
         let _ = writeln!(out, "speed_limiter_default={}", self.speed_limiter_default);
         let _ = writeln!(out, "rain_effects_enabled={}", self.rain_effects_enabled);
         let _ = writeln!(out, "freeride_preset_index={}", self.freeride_preset_index);
+        let _ = writeln!(out, "msaa_samples={msaa}");
+        let _ = writeln!(out, "anisotropy={aniso}");
+        let _ = writeln!(out, "draw_distance_multiplier={draw_dist:.2}");
         out
     }
 
-    /// Parses options from the `LHR_OPTIONS_V1` key=value format with finite/clamped validation.
+    /// Parses options from `LHR_OPTIONS_V1` (defaulting new graphics fields) or
+    /// `LHR_OPTIONS_V2` key=value format with finite/clamped validation.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut lines = raw
             .lines()
@@ -138,9 +231,9 @@ impl GameOptions {
         let header = lines
             .next()
             .ok_or_else(|| "options file is empty".to_string())?;
-        if header != OPTIONS_HEADER {
+        if header != OPTIONS_HEADER_V1 && header != OPTIONS_HEADER_V2 {
             return Err(format!(
-                "invalid options header '{header}': expected '{OPTIONS_HEADER}'"
+                "invalid options header '{header}': expected '{OPTIONS_HEADER_V1}' or '{OPTIONS_HEADER_V2}'"
             ));
         }
 
@@ -191,6 +284,37 @@ impl GameOptions {
                     options.freeride_preset_index = value
                         .parse::<usize>()
                         .map_err(|e| format!("invalid freeride_preset_index '{value}': {e}"))?;
+                }
+                "msaa_samples" => {
+                    let parsed = value
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid msaa_samples '{value}': {e}"))?;
+                    if !matches!(parsed, 1 | 4) {
+                        return Err(format!(
+                            "unsupported msaa_samples '{value}': expected 1 or 4"
+                        ));
+                    }
+                    options.msaa_samples = parsed;
+                }
+                "anisotropy" => {
+                    let parsed = value
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid anisotropy '{value}': {e}"))?;
+                    if !matches!(parsed, 1 | 4 | 16) {
+                        return Err(format!(
+                            "unsupported anisotropy '{value}': expected 1, 4, or 16"
+                        ));
+                    }
+                    options.anisotropy = parsed;
+                }
+                "draw_distance_multiplier" => {
+                    let parsed = value
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid draw_distance_multiplier '{value}': {e}"))?;
+                    if !parsed.is_finite() || parsed <= 0.0 {
+                        return Err(format!("invalid draw_distance_multiplier '{value}'"));
+                    }
+                    options.draw_distance_multiplier = sanitize_draw_distance(parsed);
                 }
                 _ => {}
             }
@@ -244,8 +368,12 @@ mod tests {
         assert!(!opts.speed_limiter_default);
         assert!(opts.rain_effects_enabled);
         assert_eq!(opts.freeride_preset_index, 0);
+        assert_eq!(opts.msaa_samples, 1);
+        assert_eq!(opts.anisotropy, 1);
+        assert_eq!(opts.draw_distance_multiplier, 1.0);
 
         let items = opts.menu_items();
+        assert_eq!(items.len(), 9);
         assert_eq!(
             items,
             vec![
@@ -254,13 +382,16 @@ mod tests {
                 "Jednotky rychlosti: KM/H",
                 "Omezovač rychlosti (F5): VYPNUTO",
                 "Efekty počasí a částic: ZAPNUTO",
+                "Vyhlazování (MSAA): VYPNUTO",
+                "Anizotropní filtrování: VYPNUTO",
+                "Dohlednost: 100 %",
                 "Zpět",
             ]
         );
     }
 
     #[test]
-    fn adjust_item_updates_volumes_toggles_and_back_action() {
+    fn adjust_item_updates_volumes_toggles_graphics_and_back_action() {
         let mut opts = GameOptions::default();
 
         assert!(!opts.adjust_item(0, 1));
@@ -280,19 +411,46 @@ mod tests {
         assert!(!opts.adjust_item(4, -1));
         assert!(!opts.rain_effects_enabled);
 
+        // MSAA toggle 1 <-> 4
         assert!(!opts.adjust_item(5, 1));
+        assert_eq!(opts.msaa_samples, 4);
+        assert!(!opts.adjust_item(5, 0));
+        assert_eq!(opts.msaa_samples, 1);
         assert!(!opts.adjust_item(5, -1));
-        assert!(opts.adjust_item(5, 0));
+        assert_eq!(opts.msaa_samples, 4);
+
+        // Anisotropy cycle 1 -> 4 -> 16 -> 1
+        assert!(!opts.adjust_item(6, 1));
+        assert_eq!(opts.anisotropy, 4);
+        assert!(!opts.adjust_item(6, 1));
+        assert_eq!(opts.anisotropy, 16);
+        assert!(!opts.adjust_item(6, -1));
+        assert_eq!(opts.anisotropy, 4);
+
+        // Draw distance cycle 1.0 -> 1.5 -> 0.75 -> 1.0
+        assert!(!opts.adjust_item(7, 1));
+        assert_eq!(opts.draw_distance_multiplier, 1.5);
+        assert!(!opts.adjust_item(7, 1));
+        assert_eq!(opts.draw_distance_multiplier, 0.75);
+        assert!(!opts.adjust_item(7, -1));
+        assert_eq!(opts.draw_distance_multiplier, 1.5);
+
+        assert!(!opts.adjust_item(8, 1));
+        assert!(!opts.adjust_item(8, -1));
+        assert!(opts.adjust_item(8, 0));
         assert!(!opts.adjust_item(99, 0));
 
         let items = opts.menu_items();
         assert_eq!(items[2], "Jednotky rychlosti: MPH");
         assert_eq!(items[3], "Omezovač rychlosti (F5): ZAPNUTO");
         assert_eq!(items[4], "Efekty počasí a částic: VYPNUTO");
+        assert_eq!(items[5], "Vyhlazování (MSAA): 4x");
+        assert_eq!(items[6], "Anizotropní filtrování: 4x");
+        assert_eq!(items[7], "Dohlednost: 150 %");
     }
 
     #[test]
-    fn serialize_and_parse_roundtrip_and_validation() {
+    fn serialize_and_parse_v1_v2_roundtrip_and_validation() {
         let opts = GameOptions {
             music_volume: 0.4,
             sfx_volume: 0.9,
@@ -300,11 +458,23 @@ mod tests {
             speed_limiter_default: true,
             rain_effects_enabled: false,
             freeride_preset_index: 3,
+            msaa_samples: 4,
+            anisotropy: 16,
+            draw_distance_multiplier: 1.5,
         };
         let raw = opts.serialize();
-        assert!(raw.starts_with("LHR_OPTIONS_V1\n"));
-        let parsed = GameOptions::parse(&raw).expect("valid options should parse");
+        assert!(raw.starts_with("LHR_OPTIONS_V2\n"));
+        let parsed = GameOptions::parse(&raw).expect("valid V2 options should parse");
         assert_eq!(parsed, opts);
+
+        // V1 backward compatibility: missing graphics fields default cleanly.
+        let v1_raw = "LHR_OPTIONS_V1\nmusic_volume=0.5\nspeedometer_mph=true\n";
+        let v1_parsed = GameOptions::parse(v1_raw).expect("V1 options should remain readable");
+        assert_eq!(v1_parsed.music_volume, 0.5);
+        assert!(v1_parsed.speedometer_mph);
+        assert_eq!(v1_parsed.msaa_samples, 1);
+        assert_eq!(v1_parsed.anisotropy, 1);
+        assert_eq!(v1_parsed.draw_distance_multiplier, 1.0);
 
         // Out-of-range finite volumes clamp to 0.0..=1.0.
         let clamped = GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=2.5\nsfx_volume=-0.5\n")
@@ -312,9 +482,13 @@ mod tests {
         assert_eq!(clamped.music_volume, 1.0);
         assert_eq!(clamped.sfx_volume, 0.0);
 
-        // Non-finite volumes and bad headers are rejected.
+        // Non-finite volumes, invalid graphics values, and bad headers are rejected.
         assert!(GameOptions::parse("LHR_OPTIONS_V1\nmusic_volume=NaN\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V1\nsfx_volume=inf\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nmsaa_samples=8\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\nanisotropy=2\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\ndraw_distance_multiplier=NaN\n").is_err());
+        assert!(GameOptions::parse("LHR_OPTIONS_V2\ndraw_distance_multiplier=-1.0\n").is_err());
         assert!(GameOptions::parse("WRONG_HEADER\nmusic_volume=0.5\n").is_err());
         assert!(GameOptions::parse("LHR_OPTIONS_V1\nmalformed_line\n").is_err());
     }
@@ -332,6 +506,9 @@ mod tests {
             speed_limiter_default: false,
             rain_effects_enabled: false,
             freeride_preset_index: 2,
+            msaa_samples: 4,
+            anisotropy: 4,
+            draw_distance_multiplier: 0.75,
         };
         let path = expected.save_to_dir(&dir).expect("save should succeed");
         assert_eq!(path, dir.join("options.lhropt"));

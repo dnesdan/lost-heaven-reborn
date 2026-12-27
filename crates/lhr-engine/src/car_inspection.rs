@@ -1016,16 +1016,37 @@ fn snapshot_arena_tree_inner(
                     }
                 }
             };
-            let reflection = match material {
-                Some(m) if m.env_texture.is_some() || (m.flags & (0x80000 | 0x01000000)) != 0 => {
-                    let strength = if m.env_alpha.is_finite() {
-                        m.env_alpha.clamp(0.18, 0.72)
-                    } else {
-                        0.35
-                    };
-                    (strength, [1.0, 1.0, 1.0])
+            let is_water_surface = {
+                let frame_is_water = arena
+                    .frame_name_or_empty(*frame)
+                    .ok()
+                    .is_some_and(is_water_name_bytes);
+                let tex_is_water = resources
+                    .source_materials(*object)
+                    .ok()
+                    .and_then(|mats| {
+                        mats.get(group_number)
+                            .or_else(|| (mats.len() == 1).then(|| &mats[0]))
+                    })
+                    .is_some_and(|m| is_water_name_bytes(m.texture.as_bytes()));
+                frame_is_water || tex_is_water
+            };
+            let reflection = if is_water_surface {
+                (0.72, [0.78, 0.88, 0.94])
+            } else {
+                match material {
+                    Some(m)
+                        if m.env_texture.is_some() || (m.flags & (0x80000 | 0x01000000)) != 0 =>
+                    {
+                        let strength = if m.env_alpha.is_finite() {
+                            m.env_alpha.clamp(0.18, 0.72)
+                        } else {
+                            0.35
+                        };
+                        (strength, [1.0, 1.0, 1.0])
+                    }
+                    _ => (0.0, [1.0, 1.0, 1.0]),
                 }
-                _ => (0.0, [1.0, 1.0, 1.0]),
             };
             lighting.push(saved_lighting);
             reflections.push(reflection);
@@ -1159,6 +1180,18 @@ fn snapshot_arena_tree_inner(
         budgeted_bytes: bytes,
         lod_culled_meshes,
     })
+}
+
+fn is_water_name_bytes(raw: &[u8]) -> bool {
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
+    let Ok(name) = std::str::from_utf8(trimmed) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("voda")
+        || lower.contains("water")
+        || lower.contains("reka")
+        || lower.contains("river")
 }
 
 fn sanitize_mirror_rgb(raw: [f32; 3]) -> [f32; 3] {

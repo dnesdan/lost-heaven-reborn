@@ -70,6 +70,104 @@ pub const ALL_RETAIL_MUSIC_TRACKS: [&str; 37] = [
     "sounds/music/mise02-ulicka.ogg",
 ];
 
+/// All 14 retail Lost Heaven city jazz/swing radio tracks (`AB.dta`) mapped to
+/// clean Czech 1930s display titles for in-car / Freeride radio switching.
+pub const CITY_RADIO_TRACKS: [(&str, &str); 14] = [
+    (
+        "sounds/music/city_music_01.ogg",
+        "Rádio Lost Heaven — Skladba 1 (Little Italy)",
+    ),
+    (
+        "sounds/music/city_music_02.ogg",
+        "Rádio Lost Heaven — Skladba 2 (Central Island)",
+    ),
+    (
+        "sounds/music/city_music_03.ogg",
+        "Rádio Lost Heaven — Skladba 3 (Downtown)",
+    ),
+    (
+        "sounds/music/city_music_04.ogg",
+        "Rádio Lost Heaven — Skladba 4 (New Ark)",
+    ),
+    (
+        "sounds/music/city_music_05.ogg",
+        "Rádio Lost Heaven — Skladba 5 (Noční město)",
+    ),
+    (
+        "sounds/music/city_music_06.ogg",
+        "Rádio Lost Heaven — Skladba 6 (Chinatown)",
+    ),
+    (
+        "sounds/music/city_music_07.ogg",
+        "Rádio Lost Heaven — Skladba 7 (Works Quarter)",
+    ),
+    (
+        "sounds/music/city_music_08.ogg",
+        "Rádio Lost Heaven — Skladba 8 (Oakwood)",
+    ),
+    (
+        "sounds/music/city_music_09.ogg",
+        "Rádio Lost Heaven — Skladba 9 (Oak Hill)",
+    ),
+    (
+        "sounds/music/city_music_10.ogg",
+        "Rádio Lost Heaven — Skladba 10 (Přístav)",
+    ),
+    (
+        "sounds/music/city_music_11.ogg",
+        "Rádio Lost Heaven — Skladba 11 (Hoboken)",
+    ),
+    (
+        "sounds/music/city_music_12.ogg",
+        "Rádio Lost Heaven — Skladba 12 (Swing Club)",
+    ),
+    (
+        "sounds/music/city_music_13.ogg",
+        "Rádio Lost Heaven — Skladba 13 (Velký orchestr)",
+    ),
+    (
+        "sounds/music/city_music_15.ogg",
+        "Rádio Lost Heaven — Skladba 14 (Noční jazz)",
+    ),
+];
+
+/// Cycle through [`CITY_RADIO_TRACKS`] by `delta` (e.g. `+1` for next track `N`,
+/// `-1` for previous track `B`), wrapping cleanly modulo 14.
+///
+/// When `current_path` is `None` or not in [`CITY_RADIO_TRACKS`], stepping
+/// forward (`delta >= 0`) starts from track 1 (`city_music_01.ogg`), and
+/// stepping backward (`delta < 0`) wraps from the end (`city_music_15.ogg`).
+pub fn cycle_city_radio_track(
+    current_path: Option<&str>,
+    delta: isize,
+) -> (&'static str, &'static str) {
+    let len = CITY_RADIO_TRACKS.len() as i128;
+    let delta_i128 = delta as i128;
+    let current_idx = current_path.and_then(|raw| {
+        let normalized = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        CITY_RADIO_TRACKS
+            .iter()
+            .position(|(path, _)| *path == normalized)
+    });
+
+    let next_idx = match current_idx {
+        Some(idx) => (idx as i128 + delta_i128).rem_euclid(len) as usize,
+        None => {
+            if delta_i128 >= 0 {
+                if delta_i128 == 0 {
+                    0
+                } else {
+                    (delta_i128 - 1).rem_euclid(len) as usize
+                }
+            } else {
+                delta_i128.rem_euclid(len) as usize
+            }
+        }
+    };
+
+    CITY_RADIO_TRACKS[next_idx]
+}
+
 /// Resolve the authentic Mafia 1 `SOUNDS\MUSIC\*.ogg` soundtrack path (from `AB.dta`)
 /// for any campaign chapter, Salieri briefing, intermezzo, cutscene, showroom,
 /// Freeride Extreme, or Freeride district scene.
@@ -1004,5 +1102,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn city_radio_track_catalog_and_cycling_wrap_around_and_unknown_start() {
+        assert_eq!(CITY_RADIO_TRACKS.len(), 14);
+        for (path, title) in CITY_RADIO_TRACKS {
+            assert!(
+                ALL_RETAIL_MUSIC_TRACKS.contains(&path),
+                "radio track {path} missing from ALL_RETAIL_MUSIC_TRACKS"
+            );
+            assert!(!title.is_empty());
+        }
+
+        // Unknown / None start.
+        assert_eq!(cycle_city_radio_track(None, 0), CITY_RADIO_TRACKS[0]);
+        assert_eq!(cycle_city_radio_track(None, 1), CITY_RADIO_TRACKS[0]);
+        assert_eq!(cycle_city_radio_track(None, -1), CITY_RADIO_TRACKS[13]);
+        assert_eq!(
+            cycle_city_radio_track(Some("sounds/music/01 - main theme.ogg"), 1),
+            CITY_RADIO_TRACKS[0]
+        );
+        assert_eq!(
+            cycle_city_radio_track(Some("sounds/music/01 - main theme.ogg"), -1),
+            CITY_RADIO_TRACKS[13]
+        );
+
+        // Forward wrap-around across all 14 tracks (13 -> 0).
+        let mut cur = CITY_RADIO_TRACKS[0].0;
+        for step in 1..=14 {
+            let (next_path, next_title) = cycle_city_radio_track(Some(cur), 1);
+            assert_eq!(
+                (next_path, next_title),
+                CITY_RADIO_TRACKS[step % CITY_RADIO_TRACKS.len()]
+            );
+            cur = next_path;
+        }
+        assert_eq!(cur, CITY_RADIO_TRACKS[0].0);
+
+        // Backward wrap-around (0 -> 13 -> 12).
+        let (prev, _) = cycle_city_radio_track(Some(CITY_RADIO_TRACKS[0].0), -1);
+        assert_eq!(prev, "sounds/music/city_music_15.ogg");
+        let (prev2, _) = cycle_city_radio_track(Some(prev), -1);
+        assert_eq!(prev2, "sounds/music/city_music_13.ogg");
+
+        // Case-insensitive & backslash path normalization.
+        let (norm_next, _) = cycle_city_radio_track(Some("SOUNDS\\MUSIC\\CITY_MUSIC_15.OGG"), 1);
+        assert_eq!(norm_next, "sounds/music/city_music_01.ogg");
+
+        // Extreme delta values never panic or overflow.
+        let _ = cycle_city_radio_track(Some(CITY_RADIO_TRACKS[0].0), isize::MIN);
+        let _ = cycle_city_radio_track(None, isize::MAX);
     }
 }

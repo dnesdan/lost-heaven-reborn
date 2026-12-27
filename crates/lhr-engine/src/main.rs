@@ -3208,8 +3208,6 @@ fn cycle_freeride_preset(index: &mut usize) -> (&'static str, &'static str) {
     FREERIDE_PRESETS[*index]
 }
 
-const OPTIONS_MENU_ITEM_COUNT: usize = 6;
-
 fn build_options_menu_overlay(
     options: &lhr_engine::game_options::GameOptions,
     selected_index: usize,
@@ -3238,22 +3236,22 @@ fn handle_options_menu_key(
     options: &mut lhr_engine::game_options::GameOptions,
     code: KeyCode,
 ) -> OptionsMenuKeyOutcome {
+    let item_count = options.menu_items().len().max(1);
     if !*open {
         if matches!(code, KeyCode::KeyO | KeyCode::Digit6) {
             *open = true;
-            *selected_index = (*selected_index).min(OPTIONS_MENU_ITEM_COUNT - 1);
+            *selected_index = (*selected_index).min(item_count - 1);
             return OptionsMenuKeyOutcome::RefreshOverlay { save: false };
         }
         return OptionsMenuKeyOutcome::Ignored;
     }
     match code {
         KeyCode::ArrowUp | KeyCode::KeyW => {
-            *selected_index =
-                (*selected_index + OPTIONS_MENU_ITEM_COUNT - 1) % OPTIONS_MENU_ITEM_COUNT;
+            *selected_index = (*selected_index + item_count - 1) % item_count;
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         }
         KeyCode::ArrowDown | KeyCode::KeyS => {
-            *selected_index = (*selected_index + 1) % OPTIONS_MENU_ITEM_COUNT;
+            *selected_index = (*selected_index + 1) % item_count;
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         }
         KeyCode::ArrowLeft | KeyCode::KeyA => {
@@ -4688,6 +4686,11 @@ impl ApplicationHandler for MainShellApp {
                 WindowEvent::MouseInput { state, button, .. } => {
                     if let Some(controller) = self.state.active_mut() {
                         controller.handle_mouse_button(button, state);
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    if let Some(controller) = self.state.active_mut() {
+                        controller.handle_mouse_wheel(delta);
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -8052,17 +8055,18 @@ mod menu_live_gameplay_state_machine_tests {
 
         let overlay = build_options_menu_overlay(&options, idx);
         assert_eq!(overlay.title, "NASTAVENÍ");
-        assert_eq!(overlay.items.len(), OPTIONS_MENU_ITEM_COUNT);
+        assert_eq!(overlay.items.len(), options.menu_items().len());
+        assert_eq!(overlay.items.len(), 9);
         assert_eq!(overlay.selected_index, 2);
         assert_eq!(overlay.items[2], "Jednotky rychlosti: MPH");
 
-        // Wrap ArrowUp from 0 -> 5 ("Zpět"), then Enter closes modal.
+        // Wrap ArrowUp from 0 -> 8 ("Zpět"), then Enter closes modal.
         idx = 0;
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::ArrowUp),
             OptionsMenuKeyOutcome::RefreshOverlay { save: false }
         );
-        assert_eq!(idx, 5);
+        assert_eq!(idx, 8);
         assert_eq!(
             handle_options_menu_key(&mut open, &mut idx, &mut options, KeyCode::Enter),
             OptionsMenuKeyOutcome::RefreshOverlay { save: true }

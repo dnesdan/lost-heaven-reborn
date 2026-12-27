@@ -23,18 +23,332 @@ pub const DAMAGE_FLASH_DURATION_MS: u32 = 320;
 /// Manual weapon reload duration in milliseconds.
 pub const RELOAD_DURATION_MS: u32 = 900;
 
-/// Weapon slot index for the Colt 1911 pistol.
+/// Total number of quick-select weapon slots (`1..=6`).
+pub const WEAPON_SLOT_COUNT: usize = 6;
+
+/// Weapon slot index for the Colt 1911 pistol (or equipped pistol).
 pub const SLOT_COLT_1911: usize = 0;
-/// Weapon slot index for the Thompson 1928 submachine gun.
+/// Weapon slot index for the Thompson 1928 submachine gun (or equipped SMG/rifle).
 pub const SLOT_THOMPSON_1928: usize = 1;
-/// Weapon slot index for the Pump Shotgun.
+/// Weapon slot index for the Pump Shotgun (or equipped shotgun).
 pub const SLOT_PUMP_SHOTGUN: usize = 2;
-/// Weapon slot index for the Baseball Bat (melee).
+/// Weapon slot index for the Baseball Bat (or equipped melee weapon).
 pub const SLOT_BASEBALL_BAT: usize = 3;
 /// Weapon slot index for the Molotov Cocktail (throwable, hotkey `5`).
 pub const SLOT_MOLOTOV: usize = 4;
 /// Weapon slot index for the Frag Grenade (throwable, hotkey `6`).
 pub const SLOT_GRENADE: usize = 5;
+/// Alias for [`SLOT_GRENADE`] (Frag Grenade quick slot).
+pub const SLOT_FRAG_GRENADE: usize = SLOT_GRENADE;
+
+/// Retail `tables/predmety.def` item IDs for the 15-weapon Mafia 1 arsenal.
+pub const GAMEITEM_KNUCKLEDUSTER: u16 = 2;
+pub const GAMEITEM_KNIFE: u16 = 3;
+pub const GAMEITEM_BASEBALL_BAT: u16 = 4;
+pub const GAMEITEM_MOLOTOV: u16 = 5;
+pub const GAMEITEM_COLT_DETECTIVE: u16 = 6;
+pub const GAMEITEM_SW_MODEL_27: u16 = 7;
+pub const GAMEITEM_SW_MODEL_10: u16 = 8;
+pub const GAMEITEM_COLT_1911: u16 = 9;
+pub const GAMEITEM_THOMPSON_1928: u16 = 10;
+pub const GAMEITEM_PUMP_SHOTGUN: u16 = 11;
+pub const GAMEITEM_SAWED_OFF: u16 = 12;
+pub const GAMEITEM_SPRINGFIELD: u16 = 13;
+pub const GAMEITEM_MOSIN_NAGANT: u16 = 14;
+pub const GAMEITEM_FRAG_GRENADE: u16 = 15;
+pub const GAMEITEM_CROWBAR: u16 = 25;
+
+/// Default retail item IDs occupying the 6 quick slots `[Pistol, SMG/Rifle, Shotgun, Melee, Molotov, Grenade]`.
+pub const DEFAULT_SLOT_ITEM_IDS: [u16; WEAPON_SLOT_COUNT] = [
+    GAMEITEM_COLT_1911,
+    GAMEITEM_THOMPSON_1928,
+    GAMEITEM_PUMP_SHOTGUN,
+    GAMEITEM_BASEBALL_BAT,
+    GAMEITEM_MOLOTOV,
+    GAMEITEM_FRAG_GRENADE,
+];
+
+/// Returns the bitmask bit for a retail `predmety.def` weapon `item_id` (`0..32`).
+pub const fn weapon_unlock_bit(item_id: u16) -> u32 {
+    if item_id < 32 {
+        1u32 << item_id
+    } else {
+        0
+    }
+}
+
+/// Default bitmask with all 6 starter weapons unlocked (`9, 10, 11, 4, 5, 15`).
+pub const DEFAULT_UNLOCKED_WEAPONS_MASK: u32 = weapon_unlock_bit(GAMEITEM_COLT_1911)
+    | weapon_unlock_bit(GAMEITEM_THOMPSON_1928)
+    | weapon_unlock_bit(GAMEITEM_PUMP_SHOTGUN)
+    | weapon_unlock_bit(GAMEITEM_BASEBALL_BAT)
+    | weapon_unlock_bit(GAMEITEM_MOLOTOV)
+    | weapon_unlock_bit(GAMEITEM_FRAG_GRENADE);
+
+/// Weapon family classification for the 15-weapon Mafia 1 arsenal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MafiaWeaponKind {
+    Melee,
+    Pistol,
+    Smg,
+    Shotgun,
+    Rifle,
+    Thrown,
+}
+
+/// Authentic Mafia 1 weapon specification matching retail `tables/predmety.def`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MafiaWeaponSpec {
+    pub item_id: u16,
+    pub czech_name: &'static str,
+    pub hud_label: &'static str,
+    pub model_4ds: &'static str,
+    pub kind: MafiaWeaponKind,
+    pub slot_index: usize,
+    pub mag_size: u32,
+    pub max_reserve: u32,
+    pub damage: i32,
+    pub cooldown_ms: u32,
+    pub price_usd: i32,
+    pub close_range: bool,
+    pub has_scope: bool,
+}
+
+/// Full 15-weapon Mafia 1 retail arsenal table (`tables/predmety.def`).
+pub const MAFIA_WEAPON_SPECS: [MafiaWeaponSpec; 15] = [
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_KNUCKLEDUSTER,
+        czech_name: "Boxer",
+        hud_label: "BOXER",
+        model_4ds: "2boxer.4ds",
+        kind: MafiaWeaponKind::Melee,
+        slot_index: SLOT_BASEBALL_BAT,
+        mag_size: 0,
+        max_reserve: 0,
+        damage: 28,
+        cooldown_ms: 340,
+        price_usd: 15,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_KNIFE,
+        czech_name: "Nůž",
+        hud_label: "NŮŽ",
+        model_4ds: "2knife.4ds",
+        kind: MafiaWeaponKind::Melee,
+        slot_index: SLOT_BASEBALL_BAT,
+        mag_size: 0,
+        max_reserve: 0,
+        damage: 38,
+        cooldown_ms: 360,
+        price_usd: 25,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_BASEBALL_BAT,
+        czech_name: "Baseballová pálka",
+        hud_label: "BASEBALLKA",
+        model_4ds: "2bbat1.4ds",
+        kind: MafiaWeaponKind::Melee,
+        slot_index: SLOT_BASEBALL_BAT,
+        mag_size: 0,
+        max_reserve: 0,
+        damage: 45,
+        cooldown_ms: BAT_SWING_COOLDOWN_MS,
+        price_usd: 30,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_CROWBAR,
+        czech_name: "Páčidlo",
+        hud_label: "PÁČIDLO",
+        model_4ds: "2crowbar.4ds",
+        kind: MafiaWeaponKind::Melee,
+        slot_index: SLOT_BASEBALL_BAT,
+        mag_size: 0,
+        max_reserve: 0,
+        damage: 42,
+        cooldown_ms: 400,
+        price_usd: 20,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_COLT_DETECTIVE,
+        czech_name: "Colt Detective Special",
+        hud_label: "COLT DETECTIVE",
+        model_4ds: "2coltds.4ds",
+        kind: MafiaWeaponKind::Pistol,
+        slot_index: SLOT_COLT_1911,
+        mag_size: 6,
+        max_reserve: 30,
+        damage: 30,
+        cooldown_ms: 500,
+        price_usd: 60,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_SW_MODEL_10,
+        czech_name: "S&W Model 10 M&P",
+        hud_label: "S&W MODEL 10",
+        model_4ds: "2sw10.4ds",
+        kind: MafiaWeaponKind::Pistol,
+        slot_index: SLOT_COLT_1911,
+        mag_size: 6,
+        max_reserve: 30,
+        damage: 40,
+        cooldown_ms: 500,
+        price_usd: 80,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_SW_MODEL_27,
+        czech_name: "S&W Model 27 Magnum",
+        hud_label: "S&W MAGNUM",
+        model_4ds: "2sw27.4ds",
+        kind: MafiaWeaponKind::Pistol,
+        slot_index: SLOT_COLT_1911,
+        mag_size: 6,
+        max_reserve: 30,
+        damage: 75,
+        cooldown_ms: 500,
+        price_usd: 140,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_COLT_1911,
+        czech_name: "Colt 1911",
+        hud_label: "COLT 1911",
+        model_4ds: "2c1911.4ds",
+        kind: MafiaWeaponKind::Pistol,
+        slot_index: SLOT_COLT_1911,
+        mag_size: 7,
+        max_reserve: 35,
+        damage: 55,
+        cooldown_ms: 250,
+        price_usd: 110,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_THOMPSON_1928,
+        czech_name: "Thompson 1928",
+        hud_label: "THOMPSON 1928",
+        model_4ds: "2tommy.4ds",
+        kind: MafiaWeaponKind::Smg,
+        slot_index: SLOT_THOMPSON_1928,
+        mag_size: 50,
+        max_reserve: 200,
+        damage: 50,
+        cooldown_ms: 90,
+        price_usd: 280,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_PUMP_SHOTGUN,
+        czech_name: "Pumpovací brokovnice",
+        hud_label: "PUMP SHOTGUN",
+        model_4ds: "2shotgun.4ds",
+        kind: MafiaWeaponKind::Shotgun,
+        slot_index: SLOT_PUMP_SHOTGUN,
+        mag_size: 8,
+        max_reserve: 32,
+        damage: 65,
+        cooldown_ms: 650,
+        price_usd: 220,
+        close_range: true,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_SAWED_OFF,
+        czech_name: "Upilovaná brokovnice",
+        hud_label: "SAWED-OFF",
+        model_4ds: "2sawoff2.4ds",
+        kind: MafiaWeaponKind::Shotgun,
+        slot_index: SLOT_PUMP_SHOTGUN,
+        mag_size: 2,
+        max_reserve: 30,
+        damage: 75,
+        cooldown_ms: 220,
+        price_usd: 240,
+        close_range: true,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_SPRINGFIELD,
+        czech_name: "US Rifle M1903 Springfield",
+        hud_label: "SPRINGFIELD",
+        model_4ds: "2m1903.4ds",
+        kind: MafiaWeaponKind::Rifle,
+        slot_index: SLOT_THOMPSON_1928,
+        mag_size: 5,
+        max_reserve: 30,
+        damage: 80,
+        cooldown_ms: 950,
+        price_usd: 300,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_MOSIN_NAGANT,
+        czech_name: "Mosin-Nagant 1891/30",
+        hud_label: "MOSIN-NAGANT",
+        model_4ds: "2mosin.4ds",
+        kind: MafiaWeaponKind::Rifle,
+        slot_index: SLOT_THOMPSON_1928,
+        mag_size: 5,
+        max_reserve: 30,
+        damage: 100,
+        cooldown_ms: 1050,
+        price_usd: 380,
+        close_range: false,
+        has_scope: true,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_MOLOTOV,
+        czech_name: "Molotovův koktejl",
+        hud_label: MOLOTOV_LABEL,
+        model_4ds: "2mol.4ds",
+        kind: MafiaWeaponKind::Thrown,
+        slot_index: SLOT_MOLOTOV,
+        mag_size: MOLOTOV_INITIAL_AMMO,
+        max_reserve: 0,
+        damage: 0,
+        cooldown_ms: MOLOTOV_COOLDOWN_MS,
+        price_usd: 40,
+        close_range: false,
+        has_scope: false,
+    },
+    MafiaWeaponSpec {
+        item_id: GAMEITEM_FRAG_GRENADE,
+        czech_name: "Granát",
+        hud_label: GRENADE_LABEL,
+        model_4ds: "2grenade.4ds",
+        kind: MafiaWeaponKind::Thrown,
+        slot_index: SLOT_GRENADE,
+        mag_size: GRENADE_INITIAL_AMMO,
+        max_reserve: 0,
+        damage: 0,
+        cooldown_ms: GRENADE_COOLDOWN_MS,
+        price_usd: 60,
+        close_range: false,
+        has_scope: false,
+    },
+];
+
+/// Look up an authentic Mafia 1 weapon spec by retail `tables/predmety.def` `item_id`.
+pub fn mafia_weapon_spec(item_id: u16) -> Option<&'static MafiaWeaponSpec> {
+    MAFIA_WEAPON_SPECS
+        .iter()
+        .find(|spec| spec.item_id == item_id)
+}
 
 /// 1-based hotkey weapon slot for the Colt 1911 pistol.
 pub const WEAPON_SLOT_COLT_1911: u8 = 1;
@@ -162,14 +476,10 @@ impl HitBodyPart {
 }
 
 /// Computes authentic `C_human::Hit(HIT_SHOT)` shot damage and knockdown state
-/// (`mafia-re/game/actors/C_human.cpp:3854-3891`).
-///
-/// - Applies [`HitBodyPart::damage_multiplier`].
-/// - For `SLOT_PUMP_SHOTGUN` (`ITEMF_CLOSE_RANGE`):
-///   - `dist² < 25.0` (`< 5.0 m`): knocks the target down (`knockdown = true`).
-///   - `dist² < 9.0` (`< 3.0 m`): instant lethal (`energy = 0.0`, damage floored at `100.0`).
-pub fn compute_authentic_shot_damage(
-    weapon_slot: usize,
+/// (`mafia-re/game/actors/C_human.cpp:3854-3891`) with an explicit `close_range`
+/// (`ITEMF_CLOSE_RANGE`) flag covering both Pump Shotgun and Sawed-Off Shotgun.
+pub fn compute_authentic_shot_damage_ex(
+    close_range: bool,
     base_damage: f32,
     part: HitBodyPart,
     distance_m: f32,
@@ -181,7 +491,7 @@ pub fn compute_authentic_shot_damage(
     let mut damage = base_damage * part.damage_multiplier();
     let mut knockdown = false;
 
-    if weapon_slot == SLOT_PUMP_SHOTGUN && distance_m.is_finite() && distance_m >= 0.0 {
+    if close_range && distance_m.is_finite() && distance_m >= 0.0 {
         let dist_sq = distance_m * distance_m;
         if dist_sq < CLOSE_RANGE_KNOCKDOWN_DIST_SQ {
             knockdown = true;
@@ -192,6 +502,40 @@ pub fn compute_authentic_shot_damage(
     }
 
     (damage, knockdown)
+}
+
+/// Computes authentic `C_human::Hit(HIT_SHOT)` shot damage and knockdown state
+/// using a retail `tables/predmety.def` `item_id` (both `GAMEITEM_PUMP_SHOTGUN`
+/// and `GAMEITEM_SAWED_OFF` carry `close_range = true`).
+pub fn compute_authentic_shot_damage_for_item(
+    item_id: u16,
+    base_damage: f32,
+    part: HitBodyPart,
+    distance_m: f32,
+) -> (f32, bool) {
+    let close_range = mafia_weapon_spec(item_id).is_some_and(|spec| spec.close_range);
+    compute_authentic_shot_damage_ex(close_range, base_damage, part, distance_m)
+}
+
+/// Computes authentic `C_human::Hit(HIT_SHOT)` shot damage and knockdown state
+/// (`mafia-re/game/actors/C_human.cpp:3854-3891`).
+///
+/// - Applies [`HitBodyPart::damage_multiplier`].
+/// - For `SLOT_PUMP_SHOTGUN` (`ITEMF_CLOSE_RANGE`, Pump Shotgun & Sawed-Off Shotgun):
+///   - `dist² < 25.0` (`< 5.0 m`): knocks the target down (`knockdown = true`).
+///   - `dist² < 9.0` (`< 3.0 m`): instant lethal (`energy = 0.0`, damage floored at `100.0`).
+pub fn compute_authentic_shot_damage(
+    weapon_slot: usize,
+    base_damage: f32,
+    part: HitBodyPart,
+    distance_m: f32,
+) -> (f32, bool) {
+    compute_authentic_shot_damage_ex(
+        weapon_slot == SLOT_PUMP_SHOTGUN,
+        base_damage,
+        part,
+        distance_m,
+    )
 }
 
 /// Single weapon slot entry in [`WeaponLoadout`] covering firearms, melee, and throwables.
@@ -205,10 +549,13 @@ pub struct WeaponLoadoutSlot {
 }
 
 /// Six-slot player weapon loadout supporting keys `1..=6` (Colt 1911, Thompson 1928,
-/// Pump Shotgun, Baseball Bat, Molotov Cocktail, and Frag Grenade).
+/// Pump Shotgun, Baseball Bat, Molotov Cocktail, and Frag Grenade) plus full 15-weapon
+/// Mafia 1 arsenal tracking (`slot_item_ids` and `unlocked_weapons_mask`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WeaponLoadout {
-    pub slots: [WeaponLoadoutSlot; 6],
+    pub slots: [WeaponLoadoutSlot; WEAPON_SLOT_COUNT],
+    pub slot_item_ids: [u16; WEAPON_SLOT_COUNT],
+    pub unlocked_weapons_mask: u32,
     pub active_slot: usize,
     pub holstered: bool,
 }
@@ -260,6 +607,8 @@ impl Default for WeaponLoadout {
                     cooldown_ms: GRENADE_COOLDOWN_MS,
                 },
             ],
+            slot_item_ids: DEFAULT_SLOT_ITEM_IDS,
+            unlocked_weapons_mask: DEFAULT_UNLOCKED_WEAPONS_MASK,
             active_slot: SLOT_COLT_1911,
             holstered: true,
         }
@@ -271,6 +620,126 @@ impl WeaponLoadout {
     pub fn active(&self) -> &WeaponLoadoutSlot {
         let idx = self.active_slot.min(self.slots.len() - 1);
         &self.slots[idx]
+    }
+
+    /// Returns the retail `tables/predmety.def` `item_id` of the active slot.
+    pub fn active_item_id(&self) -> u16 {
+        let idx = self.active_slot.min(self.slot_item_ids.len() - 1);
+        self.slot_item_ids[idx]
+    }
+
+    /// Returns the [`MafiaWeaponSpec`] for the currently active slot, if known.
+    pub fn active_spec(&self) -> Option<&'static MafiaWeaponSpec> {
+        mafia_weapon_spec(self.active_item_id())
+    }
+
+    /// Returns `true` when the active weapon has an optical scope (Mosin-Nagant 1891/30).
+    pub fn active_has_scope(&self) -> bool {
+        self.active_spec().is_some_and(|spec| spec.has_scope)
+    }
+
+    /// Returns `true` when the active weapon is a rifle (Springfield or Mosin-Nagant).
+    pub fn active_is_rifle(&self) -> bool {
+        self.active_spec()
+            .is_some_and(|spec| spec.kind == MafiaWeaponKind::Rifle)
+    }
+
+    /// Returns `true` when the active weapon has `ITEMF_CLOSE_RANGE` (Pump Shotgun or Sawed-Off).
+    pub fn active_is_close_range(&self) -> bool {
+        self.active_spec().is_some_and(|spec| spec.close_range)
+    }
+
+    /// Returns `true` if the given retail `item_id` is unlocked in `unlocked_weapons_mask`.
+    pub const fn is_weapon_unlocked(&self, item_id: u16) -> bool {
+        (self.unlocked_weapons_mask & weapon_unlock_bit(item_id)) != 0
+    }
+
+    /// Unlocks `item_id`, places it in its category quick slot
+    /// (Pistol->0, SMG/Rifle->1, Shotgun->2, Melee->3, Molotov->4, Grenade->5),
+    /// selects & draws it, and updates slot label/ammo/fire-rate metadata.
+    pub fn equip_item_id(&mut self, item_id: u16, refill_ammo: bool) -> bool {
+        let Some(spec) = mafia_weapon_spec(item_id) else {
+            return false;
+        };
+        let slot = spec.slot_index;
+        let changed_item = self.slot_item_ids[slot] != item_id;
+        self.unlocked_weapons_mask |= weapon_unlock_bit(item_id);
+        self.slot_item_ids[slot] = item_id;
+        self.active_slot = slot;
+        self.holstered = false;
+
+        let entry = &mut self.slots[slot];
+        entry.label = spec.hud_label;
+        entry.cooldown_ms = spec.cooldown_ms;
+
+        match spec.kind {
+            MafiaWeaponKind::Melee => {
+                entry.loaded = 0;
+                entry.reserve = 0;
+                entry.max_ammo = 0;
+            }
+            MafiaWeaponKind::Thrown => {
+                let cap = if item_id == GAMEITEM_MOLOTOV {
+                    MOLOTOV_MAX_AMMO
+                } else {
+                    GRENADE_MAX_AMMO
+                };
+                entry.max_ammo = cap;
+                entry.reserve = 0;
+                if refill_ammo {
+                    entry.loaded = cap;
+                } else if changed_item {
+                    entry.loaded = spec.mag_size.min(cap);
+                }
+            }
+            MafiaWeaponKind::Pistol
+            | MafiaWeaponKind::Smg
+            | MafiaWeaponKind::Shotgun
+            | MafiaWeaponKind::Rifle => {
+                entry.max_ammo = spec.mag_size.saturating_add(spec.max_reserve);
+                if refill_ammo || changed_item {
+                    entry.loaded = spec.mag_size;
+                    entry.reserve = spec.max_reserve;
+                }
+            }
+        }
+        true
+    }
+
+    /// Cycles across all unlocked `GAMEITEM_*` weapons in deterministic arsenal order
+    /// (for `[` / `]` keys and mouse wheel), equipping and returning the newly active `item_id`.
+    pub fn cycle_owned_weapon(&mut self, delta: i8) -> Option<u16> {
+        let mut owned = [0u16; 15];
+        let mut count = 0usize;
+        for spec in &MAFIA_WEAPON_SPECS {
+            if self.is_weapon_unlocked(spec.item_id) {
+                owned[count] = spec.item_id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let step = if delta == 0 {
+            1isize
+        } else {
+            isize::from(delta)
+        };
+        let current_id = self.active_item_id();
+        let next_idx = if self.holstered {
+            if step >= 0 {
+                0
+            } else {
+                count - 1
+            }
+        } else if let Some(pos) = owned[..count].iter().position(|&id| id == current_id) {
+            (pos as isize + step).rem_euclid(count as isize) as usize
+        } else {
+            0
+        };
+        let next_id = owned[next_idx];
+        self.equip_item_id(next_id, false);
+        Some(next_id)
     }
 
     /// Selects a 1-based weapon slot (`1..=6`) and draws it.
@@ -2013,5 +2482,79 @@ mod tests {
             }
         }
         assert_eq!(tracker.active_count(), MAX_HOSTILE_SHOOTERS);
+    }
+
+    #[test]
+    fn full_15_weapon_arsenal_specs_equip_cycle_and_close_range_damage() {
+        assert_eq!(MAFIA_WEAPON_SPECS.len(), 15);
+
+        // Verify all 15 authentic retail predmety.def item IDs are unique and present.
+        let expected_ids = [2u16, 3, 4, 25, 6, 8, 7, 9, 10, 11, 12, 13, 14, 5, 15];
+        for id in expected_ids {
+            assert!(
+                mafia_weapon_spec(id).is_some(),
+                "missing weapon spec for item_id {id}"
+            );
+        }
+        assert!(mafia_weapon_spec(99).is_none());
+
+        let mut loadout = WeaponLoadout::default();
+        assert_eq!(loadout.slot_item_ids, [9, 10, 11, 4, 5, 15]);
+        assert_eq!(loadout.active_item_id(), GAMEITEM_COLT_1911);
+        assert!(!loadout.active_has_scope());
+        assert!(!loadout.active_is_rifle());
+        assert!(!loadout.active_is_close_range());
+
+        // Equip Mosin-Nagant (14): unlocks bit 14, places in slot 1 (SMG/Rifle), sets scope & rifle flags.
+        assert!(loadout.equip_item_id(GAMEITEM_MOSIN_NAGANT, true));
+        assert_eq!(loadout.active_slot, SLOT_THOMPSON_1928);
+        assert_eq!(loadout.active_item_id(), GAMEITEM_MOSIN_NAGANT);
+        assert_eq!(loadout.active().label, "MOSIN-NAGANT");
+        assert_eq!(loadout.active().loaded, 5);
+        assert_eq!(loadout.active().reserve, 30);
+        assert_eq!(loadout.active().cooldown_ms, 1050);
+        assert!(loadout.active_has_scope());
+        assert!(loadout.active_is_rifle());
+        assert!(!loadout.active_is_close_range());
+        assert!(loadout.is_weapon_unlocked(GAMEITEM_MOSIN_NAGANT));
+
+        // Equip Springfield (13): rifle without scope.
+        assert!(loadout.equip_item_id(GAMEITEM_SPRINGFIELD, false));
+        assert!(loadout.active_is_rifle());
+        assert!(!loadout.active_has_scope());
+
+        // Equip Sawed-Off Shotgun (12): slot 2, close_range = true, 2/30 ammo, 220ms cooldown.
+        assert!(loadout.equip_item_id(GAMEITEM_SAWED_OFF, true));
+        assert_eq!(loadout.active_slot, SLOT_PUMP_SHOTGUN);
+        assert_eq!(loadout.active().loaded, 2);
+        assert_eq!(loadout.active().reserve, 30);
+        assert_eq!(loadout.active().cooldown_ms, 220);
+        assert!(loadout.active_is_close_range());
+
+        // Both Pump Shotgun (11) and Sawed-Off (12) get authentic <5m knockdown & <3m instant lethal.
+        for shotgun_id in [GAMEITEM_PUMP_SHOTGUN, GAMEITEM_SAWED_OFF] {
+            let (dmg_mid, kd_mid) =
+                compute_authentic_shot_damage_for_item(shotgun_id, 75.0, HitBodyPart::Body, 4.0);
+            assert!(kd_mid, "shotgun {shotgun_id} must knock down at 4m");
+            assert!((dmg_mid - 75.0).abs() < 1e-5);
+
+            let (dmg_pb, kd_pb) =
+                compute_authentic_shot_damage_for_item(shotgun_id, 75.0, HitBodyPart::Arm, 2.0);
+            assert!(kd_pb, "shotgun {shotgun_id} must knock down at 2m");
+            assert!(
+                dmg_pb >= CLOSE_RANGE_INSTANT_LETHAL_DAMAGE,
+                "shotgun {shotgun_id} must be instant-lethal at 2m"
+            );
+        }
+
+        // Cycle owned weapons forward and backward across unlocked arsenal.
+        let before_cycle = loadout.active_item_id();
+        let next_id = loadout.cycle_owned_weapon(1).expect("cycle forward");
+        assert_ne!(next_id, before_cycle);
+        let back_id = loadout.cycle_owned_weapon(-1).expect("cycle backward");
+        assert_eq!(back_id, before_cycle);
+
+        // Invalid item ID returns false.
+        assert!(!loadout.equip_item_id(999, true));
     }
 }

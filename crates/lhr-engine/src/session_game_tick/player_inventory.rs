@@ -135,6 +135,8 @@ impl LiveWeaponInventory {
         Self {
             slots: [EMPTY; 6],
             inventory_items: [None; 6],
+            unlocked_weapons_mask: 0,
+            slot_item_ids: [0; 6],
             active_slot: 0,
             holstered: true,
         }
@@ -173,6 +175,8 @@ impl LiveWeaponInventory {
                 }
             }
             next.inventory_items[index] = Some(item.id);
+            next.slot_item_ids[index] = item.id;
+            next.unlocked_weapons_mask |= crate::combat_gameplay::weapon_unlock_bit(item.id);
             next.slots[index] = slot(weapon, item);
             if item.id == hand.id {
                 next.active_slot = index;

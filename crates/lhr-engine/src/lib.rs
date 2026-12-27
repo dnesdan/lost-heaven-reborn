@@ -50,6 +50,7 @@ pub mod car_runtime;
 pub mod car_state_source;
 pub mod cheat_detector;
 pub mod city_base_cache;
+pub mod city_services;
 pub mod clock;
 pub mod clock_actor;
 pub mod collision_dispatch;

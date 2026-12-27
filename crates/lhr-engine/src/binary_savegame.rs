@@ -57,6 +57,7 @@ const MAX_VEHICLE_NAME: usize = 512;
 const MAX_VEHICLE_PARTS: usize = 32;
 pub(crate) const MAX_SAVED_DENTS: usize = 16;
 const MAX_EXTENSIONS: usize = 32;
+const MAX_GARAGE_CARS: usize = crate::city_services::MAX_GARAGE_CARS;
 
 /// Serialized player actor state (`ACTOR_PLAYER` record).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -126,6 +127,12 @@ pub struct BinaryVehicleDamage {
 pub struct BinarySaveExtensions {
     pub vehicles: Vec<BinaryVehicleDamage>,
     pub(crate) race: Option<SavedRace>,
+    /// Player-parked vehicles stored in Salieri's Garage (`GAR1`, max 25).
+    pub garage_cars: Vec<String>,
+    /// Bitmask of unlocked `tables/predmety.def` weapon item IDs (`ARS1`).
+    pub unlocked_weapons_mask: u32,
+    /// Retail `item_id` assigned to each of the 6 quick weapon slots (`ARS1`).
+    pub slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS],
 }
 
 /// Serialized campaign chapter enemy actor state (`ACTOR_ENTITY` record).
@@ -276,6 +283,17 @@ fn validate_snapshot(snapshot: &BinarySaveSnapshot) -> Result<(), String> {
     }
 
     validate_vehicle_damage(&snapshot.extensions.vehicles)?;
+    if snapshot.extensions.garage_cars.len() > MAX_GARAGE_CARS {
+        return Err(format!(
+            "garage_cars count {} exceeds {MAX_GARAGE_CARS}",
+            snapshot.extensions.garage_cars.len()
+        ));
+    }
+    for car_id in &snapshot.extensions.garage_cars {
+        if car_id.trim().is_empty() || car_id.len() > MAX_MISSION_NAME_BYTES {
+            return Err("invalid garage_cars entry length".into());
+        }
+    }
     if let Some(race) = &snapshot.extensions.race {
         race.validate_round(snapshot.championship_active, snapshot.championship_round)?;
     }
@@ -374,6 +392,10 @@ fn write_u8(buf: &mut Vec<u8>, v: u8) {
     buf.push(v);
 }
 
+fn write_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
 fn write_bool(buf: &mut Vec<u8>, v: bool) {
     buf.push(u8::from(v));
 }
@@ -425,6 +447,11 @@ impl<'a> Cursor<'a> {
 
     fn read_u8(&mut self, label: &str) -> Result<u8, String> {
         Ok(self.read_bytes(1, label)?[0])
+    }
+
+    fn read_u16(&mut self, label: &str) -> Result<u16, String> {
+        let b = self.read_bytes(2, label)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
     fn read_bool(&mut self, label: &str) -> Result<bool, String> {
@@ -559,7 +586,74 @@ fn encode_extensions(buf: &mut Vec<u8>, extensions: &BinarySaveExtensions) {
     if let Some(race) = &extensions.race {
         section(race.tag(), &race.encode());
     }
+    if !extensions.garage_cars.is_empty() {
+        section(b"GAR1", &encode_garage_cars(&extensions.garage_cars));
+    }
+    if extensions.unlocked_weapons_mask != 0
+        || extensions.slot_weapon_ids != [0; BINARY_WEAPON_SLOTS]
+    {
+        section(
+            b"ARS1",
+            &encode_arsenal(extensions.unlocked_weapons_mask, extensions.slot_weapon_ids),
+        );
+    }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+}
+
+fn encode_garage_cars(cars: &[String]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, cars.len() as u32);
+    for car in cars {
+        write_str(&mut buf, car.trim());
+    }
+    buf
+}
+
+fn decode_garage_cars(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut c = Cursor::new(bytes);
+    let count = c.read_u32("garage_cars.count")? as usize;
+    if count > MAX_GARAGE_CARS {
+        return Err(format!(
+            "garage_cars count {count} exceeds {MAX_GARAGE_CARS}"
+        ));
+    }
+    let mut cars = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entry = c.read_str(MAX_MISSION_NAME_BYTES, "garage_cars.entry")?;
+        if entry.trim().is_empty() {
+            return Err("empty garage_cars entry".into());
+        }
+        cars.push(entry);
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in GAR1 section".into());
+    }
+    Ok(cars)
+}
+
+fn encode_arsenal(
+    unlocked_weapons_mask: u32,
+    slot_weapon_ids: [u16; BINARY_WEAPON_SLOTS],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + BINARY_WEAPON_SLOTS * 2);
+    write_u32(&mut buf, unlocked_weapons_mask);
+    for id in slot_weapon_ids {
+        write_u16(&mut buf, id);
+    }
+    buf
+}
+
+fn decode_arsenal(bytes: &[u8]) -> Result<(u32, [u16; BINARY_WEAPON_SLOTS]), String> {
+    let mut c = Cursor::new(bytes);
+    let mask = c.read_u32("arsenal.unlocked_weapons_mask")?;
+    let mut slot_ids = [0u16; BINARY_WEAPON_SLOTS];
+    for slot in &mut slot_ids {
+        *slot = c.read_u16("arsenal.slot_weapon_id")?;
+    }
+    if c.remaining() != 0 {
+        return Err("trailing data in ARS1 section".into());
+    }
+    Ok((mask, slot_ids))
 }
 
 fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String> {
@@ -587,6 +681,12 @@ fn decode_extensions(g: &mut Cursor<'_>) -> Result<BinarySaveExtensions, String>
             } else {
                 SavedRace::decode(payload)?
             });
+        } else if tag == b"GAR1" {
+            extensions.garage_cars = decode_garage_cars(payload)?;
+        } else if tag == b"ARS1" {
+            let (mask, slot_ids) = decode_arsenal(payload)?;
+            extensions.unlocked_weapons_mask = mask;
+            extensions.slot_weapon_ids = slot_ids;
         }
     }
     Ok(extensions)
@@ -1904,6 +2004,39 @@ mod tests {
         let loaded_champ = load_binary_slot(&dir, 0, 3).expect("load championship slot");
         assert!(loaded_champ.championship_active);
         assert_eq!(loaded_champ.championship_round, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn milestone47_garage_and_arsenal_extensions_round_trip_and_validate_capacity() {
+        let dir = unique_test_dir("m47_garage_arsenal");
+        let mut snap = rich_snapshot();
+        snap.extensions.garage_cars = vec![
+            "bolt_ace".to_string(),
+            "fordhot".to_string(),
+            "lassiter_v16".to_string(),
+        ];
+        snap.extensions.unlocked_weapons_mask =
+            crate::combat_gameplay::DEFAULT_UNLOCKED_WEAPONS_MASK | (1 << 14) | (1 << 12);
+        snap.extensions.slot_weapon_ids = [7, 14, 12, 25, 5, 15];
+
+        save_binary_slot(&dir, 0, "Tommy", 1, &snap).expect("save v3 with GAR1/ARS1");
+        let loaded = load_binary_slot(&dir, 0, 1).expect("load v3 with GAR1/ARS1");
+        assert_eq!(loaded, snap);
+        assert_eq!(loaded.extensions.garage_cars.len(), 3);
+        assert_eq!(loaded.extensions.slot_weapon_ids, [7, 14, 12, 25, 5, 15]);
+
+        // Reject > 25 garage cars on save and decode.
+        let mut too_many = snap.clone();
+        too_many.extensions.garage_cars = (0..=MAX_GARAGE_CARS)
+            .map(|i| format!("car_{i:02}"))
+            .collect();
+        assert!(save_binary_slot(&dir, 0, "Tommy", 2, &too_many).is_err());
+
+        let mut bad_gar = Vec::new();
+        write_u32(&mut bad_gar, (MAX_GARAGE_CARS + 1) as u32);
+        assert!(decode_garage_cars(&bad_gar).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

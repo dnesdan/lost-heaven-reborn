@@ -135,8 +135,9 @@ pub fn active_listener(
 #[path = "scene_render_owner.rs"]
 mod owner;
 pub use owner::{
-    cleanup_failure_slots, inspect_cleanup_failure, snapshot_scene, CanonicalSceneOwner,
-    CanonicalSceneSnapshot, CanonicalSceneState,
+    cleanup_failure_slots, inspect_cleanup_failure, snapshot_scene,
+    snapshot_scene_with_draw_distance, CanonicalSceneOwner, CanonicalSceneSnapshot,
+    CanonicalSceneState,
 };
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ fn saves(mission: &str, cash: i32) -> (BinarySaveSnapshot, GameSaveProfile) {
         cash_usd: cash,
         fares_completed: 0,
         completed_missions: Vec::new(),
+        garage_cars: Vec::new(),
+        unlocked_weapons_mask: 0,
     };
     (binary, text)
 }

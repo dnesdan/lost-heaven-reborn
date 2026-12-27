@@ -24,13 +24,14 @@ const CROSSFADE_INCOMING_WEIGHT: f32 = 0.05;
 const CROSSFADE_OUTGOING_WEIGHT: f32 = 0.95;
 
 /// Equipped weapon stance selecting the upper-byte bank in
-/// `ORIGINAL_ANIMATION_CATALOG` (`0x0000`, `0x0200`, `0x0400`).
+/// `ORIGINAL_ANIMATION_CATALOG` (`0x0000`, `0x0200`, `0x0400`, `0x0800`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum HumanWeaponStance {
     #[default]
     Unarmed,
     Pistol,
     Smg,
+    Rifle,
 }
 
 /// Logical locomotion / action state for a human actor.
@@ -123,12 +124,13 @@ pub fn catalog_codes_for(key: HumanAnimKey) -> (u32, u32) {
                 HumanWeaponStance::Unarmed => 0x0000,
                 HumanWeaponStance::Pistol => 0x0200,
                 HumanWeaponStance::Smg => 0x0400,
+                HumanWeaponStance::Rifle => 0x0800,
             };
             let base = if key.crouched {
                 match key.stance {
                     HumanWeaponStance::Unarmed => 0x2000,
                     HumanWeaponStance::Pistol => 0x4000,
-                    HumanWeaponStance::Smg => 0x8000,
+                    HumanWeaponStance::Smg | HumanWeaponStance::Rifle => 0x8000,
                 }
             } else {
                 standing_base
@@ -548,10 +550,11 @@ mod tests {
     use crate::animation_catalog::ORIGINAL_ANIMATION_CATALOG;
     use crate::animation_set_store::AnimationSetArena;
 
-    const ALL_STANCES: [HumanWeaponStance; 3] = [
+    const ALL_STANCES: [HumanWeaponStance; 4] = [
         HumanWeaponStance::Unarmed,
         HumanWeaponStance::Pistol,
         HumanWeaponStance::Smg,
+        HumanWeaponStance::Rifle,
     ];
 
     const ALL_LOCOS: [HumanLocomotionKind; 16] = [
@@ -656,6 +659,7 @@ mod tests {
             (HumanWeaponStance::Unarmed, 0x0000u32),
             (HumanWeaponStance::Pistol, 0x0200u32),
             (HumanWeaponStance::Smg, 0x0400u32),
+            (HumanWeaponStance::Rifle, 0x0800u32),
         ];
         let loco_offsets = [
             (HumanLocomotionKind::Idle, 0x0001u32),
@@ -694,7 +698,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked_pairs, 96);
+        assert_eq!(checked_pairs, 128);
 
         // Verify authentic Mafia 1 crouch banks (0x2000 unarmed, 0x4000 pistol, 0x8000 SMG)
         // and Jump / Lockpick / AlertAim / Firing action codes.
@@ -763,6 +767,85 @@ mod tests {
             catalog_filename(0x0253),
             Some(b"enm roh pis stoj fire01 L.i3d".as_slice())
         );
+    }
+
+    #[test]
+    fn rifle_stance_resolves_authentic_catalog_clips_standing_and_crouched() {
+        let standing_cases = [
+            (
+                HumanLocomotionKind::Idle,
+                0x0801u32,
+                0x0001u32,
+                b"breath04a.i3d".as_slice(),
+            ),
+            (
+                HumanLocomotionKind::Run,
+                0x0805u32,
+                0x0005u32,
+                b"run4.i3d".as_slice(),
+            ),
+            (
+                HumanLocomotionKind::Walk,
+                0x0806u32,
+                0x0006u32,
+                b"walk4.i3d".as_slice(),
+            ),
+            (
+                HumanLocomotionKind::Back,
+                0x0807u32,
+                0x0007u32,
+                b"back4.i3d".as_slice(),
+            ),
+            (
+                HumanLocomotionKind::StrafeLeft,
+                0x080bu32,
+                0x000bu32,
+                b"strafL4.i3d".as_slice(),
+            ),
+            (
+                HumanLocomotionKind::StrafeRight,
+                0x080cu32,
+                0x000cu32,
+                b"strafR4.i3d".as_slice(),
+            ),
+        ];
+
+        for (loco, expected_primary, expected_fallback, expected_file) in standing_cases {
+            let (primary, fallback) =
+                catalog_codes_for(HumanAnimKey::new(HumanWeaponStance::Rifle, loco));
+            assert_eq!(primary, expected_primary, "standing Rifle {loco:?}");
+            assert_eq!(
+                fallback, expected_fallback,
+                "standing Rifle fallback {loco:?}"
+            );
+            assert_eq!(
+                catalog_filename(primary),
+                Some(expected_file),
+                "standing Rifle filename for 0x{primary:04x}"
+            );
+
+            let (crouch_primary, crouch_fallback) = catalog_codes_for(HumanAnimKey::new_crouched(
+                HumanWeaponStance::Rifle,
+                loco,
+                true,
+            ));
+            let offset = expected_primary & 0x00ff;
+            assert_eq!(crouch_primary, 0x8000 | offset, "crouched Rifle {loco:?}");
+            assert_eq!(
+                crouch_fallback,
+                0x0800 | offset,
+                "crouched Rifle fallback {loco:?}"
+            );
+            assert!(
+                catalog_filename(crouch_primary).is_some(),
+                "crouched Rifle primary 0x{crouch_primary:04x} missing"
+            );
+            assert_eq!(
+                catalog_filename(crouch_fallback),
+                Some(expected_file),
+                "crouched Rifle fallback 0x{crouch_fallback:04x} should map to standing clip"
+            );
+        }
     }
 
     #[test]

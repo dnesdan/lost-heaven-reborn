@@ -9,7 +9,7 @@
 
 use crate::actor_world::{ActorSource, ActorVtable};
 use crate::frame_lookup::ModelFrameLookup;
-use crate::frame_transform::{frm_wmat_valid, FrameKey};
+use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
 use crate::grenade_explosions::ThrowableKind;
 use crate::mission_load_session::{GameTickReport, MissionLoadSession};
 use crate::model_loading::ModelKey;
@@ -1574,6 +1574,253 @@ pub fn build_session_world_fx(
         &cam,
         safe_time,
     );
+
+    // 10. Ground-projected scorch decals (`WorldFxKind::Decal`) under active fire zones & recent explosions.
+    for exp in &gs.grenade_explosions.explosions {
+        if !is_finite_vec3(exp.pos) {
+            continue;
+        }
+        let decal_r = if exp.radius_m.is_finite() {
+            (exp.radius_m * 0.45).clamp(1.2, 5.5)
+        } else {
+            2.4
+        };
+        let center_pc = [exp.pos[0], exp.pos[1] + 0.03, exp.pos[2]];
+        batch.push_ground_quad(
+            reflect_z(center_pc),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            decal_r,
+            decal_r,
+            [0.05, 0.04, 0.035, 0.72],
+            WorldFxKind::Decal,
+            WorldFxBlend::Alpha,
+            sanitize_finite(exp.pos[0]) * 0.37,
+        );
+    }
+    for fz in &gs.grenade_explosions.fire_zones {
+        let intensity = fz.intensity();
+        if intensity <= 0.01 || !is_finite_vec3(fz.pos) {
+            continue;
+        }
+        let radius = if fz.radius_m.is_finite() {
+            (fz.radius_m * 1.15).clamp(0.45, 5.0)
+        } else {
+            1.6
+        };
+        let center_pc = [fz.pos[0], fz.pos[1] + 0.03, fz.pos[2]];
+        batch.push_ground_quad(
+            reflect_z(center_pc),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            radius,
+            radius,
+            [0.06, 0.05, 0.04, (0.65 * intensity).clamp(0.15, 0.75)],
+            WorldFxKind::Decal,
+            WorldFxBlend::Alpha,
+            sanitize_finite(fz.flicker_phase),
+        );
+    }
+
+    // 11. Projective ground headlight cones (`WorldFxKind::HeadlightCone`) & headlight lensflares.
+    if session.headlights_active() {
+        let car_pos = sanitize_vec3(summary.player_pos);
+        let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
+        let half_len = 8.5_f32;
+        let cone_center_pc = [
+            car_pos[0] + fwd_pc[0] * (2.2 + half_len),
+            car_pos[1] + 0.045,
+            car_pos[2] + fwd_pc[2] * (2.2 + half_len),
+        ];
+        batch.push_ground_quad(
+            reflect_z(cone_center_pc),
+            reflect_z(right_pc),
+            reflect_z(fwd_pc),
+            2.6,
+            half_len,
+            [1.0, 0.93, 0.74, 0.34],
+            WorldFxKind::HeadlightCone,
+            WorldFxBlend::Additive,
+            0.0,
+        );
+        // Subtle twin headlight lensflares on the player car lamps.
+        for side_sign in [-1.0_f32, 1.0_f32] {
+            let lamp_pc = [
+                car_pos[0] + fwd_pc[0] * 2.15 + right_pc[0] * (0.65 * side_sign),
+                car_pos[1] + 0.78,
+                car_pos[2] + fwd_pc[2] * 2.15 + right_pc[2] * (0.65 * side_sign),
+            ];
+            let lamp_rh = reflect_z(lamp_pc);
+            let to_cam = Vec3::from_array(cam.eye) - Vec3::from_array(lamp_rh);
+            let fwd_rh = Vec3::from_array(reflect_z(fwd_pc));
+            let facing = to_cam
+                .try_normalize()
+                .map(|dir| dir.dot(fwd_rh).max(0.0))
+                .unwrap_or(0.0);
+            let alpha = (0.28 + 0.52 * facing).clamp(0.0, 0.85);
+            batch.push_billboard(
+                lamp_rh,
+                cam.right,
+                cam.up,
+                0.32 + 0.22 * facing,
+                0.32 + 0.22 * facing,
+                [1.0, 0.94, 0.78, alpha],
+                WorldFxKind::Lensflare,
+                WorldFxBlend::Additive,
+                safe_time * 0.4 + side_sign,
+            );
+        }
+    }
+
+    // Nearest night traffic cars receive ground headlight cones and front-facing lamp lensflares.
+    if session.city_traffic_visible() && session.game_state().night_mission() {
+        let max_dist_sq = MAX_TRAFFIC_HEADLIGHT_DIST_M * MAX_TRAFFIC_HEADLIGHT_DIST_M;
+        let mut nearest: [Option<(f32, usize)>; 4] = [None; 4];
+        for (idx, car) in gs.city_tick.traffic_cars.iter().enumerate() {
+            if (gs.in_car.is_some() && car.car_actor == gs.in_car)
+                || gs.vehicle_disabled(car.frame)
+                || !is_finite_vec3(car.pos)
+                || !is_finite_vec3(car.dir)
+            {
+                continue;
+            }
+            let horiz_len_sq = car.dir[0] * car.dir[0] + car.dir[2] * car.dir[2];
+            if !horiz_len_sq.is_finite() || horiz_len_sq < 1e-6 {
+                continue;
+            }
+            let d_sq = dist_sq_3d(car.pos, cam_pc);
+            if !d_sq.is_finite() || d_sq > max_dist_sq {
+                continue;
+            }
+            for slot in 0..nearest.len() {
+                if nearest[slot].is_none_or(|(d, _)| d_sq < d) {
+                    for shift in (slot + 1..nearest.len()).rev() {
+                        nearest[shift] = nearest[shift - 1];
+                    }
+                    nearest[slot] = Some((d_sq, idx));
+                    break;
+                }
+            }
+        }
+        for (d_sq, idx) in nearest.into_iter().flatten() {
+            let car = &gs.city_tick.traffic_cars[idx];
+            let (fwd_pc, right_pc) = horizontal_basis_from_dir_pc(car.dir);
+            let fade = shadow_distance_fade(d_sq, MAX_TRAFFIC_HEADLIGHT_DIST_M);
+            let half_len = 6.5_f32;
+            let cone_center_pc = [
+                car.pos[0] + fwd_pc[0] * (2.1 + half_len),
+                car.pos[1] + 0.045,
+                car.pos[2] + fwd_pc[2] * (2.1 + half_len),
+            ];
+            batch.push_ground_quad(
+                reflect_z(cone_center_pc),
+                reflect_z(right_pc),
+                reflect_z(fwd_pc),
+                2.1,
+                half_len,
+                [1.0, 0.90, 0.68, (0.26 * fade).clamp(0.0, 0.35)],
+                WorldFxKind::HeadlightCone,
+                WorldFxBlend::Additive,
+                0.0,
+            );
+            let fwd_rh = Vec3::from_array(reflect_z(fwd_pc));
+            for side_sign in [-1.0_f32, 1.0_f32] {
+                let lamp_pc = [
+                    car.pos[0] + fwd_pc[0] * 2.05 + right_pc[0] * (0.60 * side_sign),
+                    car.pos[1] + 0.76,
+                    car.pos[2] + fwd_pc[2] * 2.05 + right_pc[2] * (0.60 * side_sign),
+                ];
+                let lamp_rh = reflect_z(lamp_pc);
+                let to_cam = Vec3::from_array(cam.eye) - Vec3::from_array(lamp_rh);
+                let facing = to_cam
+                    .try_normalize()
+                    .map(|dir| dir.dot(fwd_rh))
+                    .unwrap_or(0.0);
+                if facing > 0.15 {
+                    batch.push_billboard(
+                        lamp_rh,
+                        cam.right,
+                        cam.up,
+                        0.36 * facing,
+                        0.36 * facing,
+                        [1.0, 0.92, 0.72, (0.72 * facing * fade).clamp(0.0, 0.85)],
+                        WorldFxKind::Lensflare,
+                        WorldFxBlend::Additive,
+                        safe_time * 0.35 + side_sign,
+                    );
+                }
+            }
+        }
+    }
+
+    // 12. Scene `FrameKind::Lensflare` billboards & subtle daytime sun corona.
+    if let Ok(Some(scene_key)) = session.scene() {
+        if let Ok(owned) = arena.scene_owned_frames(scene_key) {
+            let max_flare_dist_sq = 180.0_f32 * 180.0_f32;
+            let cam_fwd_v = Vec3::from_array(cam.fwd);
+            let cam_eye_v = Vec3::from_array(cam.eye);
+            for &frame in owned {
+                let Ok(st) = arena.state(frame) else {
+                    continue;
+                };
+                if st.kind != FrameKind::Lensflare || (st.flags & 1) == 0 {
+                    continue;
+                }
+                let m = if frm_wmat_valid(st.flags) {
+                    st.world.elements
+                } else {
+                    st.local.elements
+                };
+                let pos_pc = [m[12], m[13], m[14]];
+                if !is_finite_vec3(pos_pc) {
+                    continue;
+                }
+                let d_sq = dist_sq_3d(pos_pc, cam_pc);
+                if !d_sq.is_finite() || d_sq > max_flare_dist_sq || d_sq < 0.25 {
+                    continue;
+                }
+                let pos_rh = reflect_z(pos_pc);
+                let to_flare = Vec3::from_array(pos_rh) - cam_eye_v;
+                if to_flare.dot(cam_fwd_v) <= 0.1 {
+                    continue;
+                }
+                let fade = shadow_distance_fade(d_sq, 180.0);
+                batch.push_billboard(
+                    pos_rh,
+                    cam.right,
+                    cam.up,
+                    0.85,
+                    0.85,
+                    [1.0, 0.92, 0.78, (0.65 * fade).clamp(0.0, 0.80)],
+                    WorldFxKind::Lensflare,
+                    WorldFxBlend::Additive,
+                    safe_time * 0.25 + (frame.0 as f32) * 0.31,
+                );
+            }
+        }
+    }
+    if !session.game_state().night_mission() {
+        let to_sun_pc = [-sun_dir_pc[0], -sun_dir_pc[1], -sun_dir_pc[2]];
+        if let Some(to_sun_rh) = Vec3::from_array(reflect_z(to_sun_pc)).try_normalize() {
+            let sun_dot = Vec3::from_array(cam.fwd).dot(to_sun_rh);
+            if sun_dot > 0.65 {
+                let strength = ((sun_dot - 0.65) / 0.35).clamp(0.0, 1.0);
+                let sun_pos_rh = (Vec3::from_array(cam.eye) + to_sun_rh * 90.0).to_array();
+                batch.push_billboard(
+                    sun_pos_rh,
+                    cam.right,
+                    cam.up,
+                    9.5,
+                    9.5,
+                    [1.0, 0.94, 0.78, (strength * 0.55).clamp(0.0, 0.60)],
+                    WorldFxKind::Lensflare,
+                    WorldFxBlend::Additive,
+                    safe_time * 0.12,
+                );
+            }
+        }
+    }
+
     push_script_particles(&mut batch, session, &cam, safe_time);
 
     batch
@@ -2111,5 +2358,90 @@ mod tests {
             assert!(spark.corners.iter().flatten().all(|v| v.is_finite()));
             assert!(spark.corners[0][2] < 0.0);
         }
+    }
+
+    #[test]
+    fn world_fx_emits_headlight_cones_scorch_decals_and_lensflares() {
+        let (mut session, root) = make_empty_session("m48-cones-decals-flares");
+        let summary = default_summary();
+        session.game_inline_mut().set_night_mission(true);
+
+        {
+            let gs = session.gameplay_tick_state_mut();
+            gs.in_car = Some(ActorReferenceId::from_existing(3));
+            let _ = gs
+                .grenade_explosions
+                .trigger_explosion([10.0, 1.0, 30.0], 12.0, 300.0);
+            let _ = gs
+                .grenade_explosions
+                .trigger_molotov_fire([12.0, 1.0, 26.0]);
+            gs.city_tick.traffic_cars.push(ActiveTrafficCarState {
+                pool_index: 0,
+                frame: FrameKey(30),
+                car_actor: None,
+                from_id: 0,
+                to_id: 1,
+                seg_progress: 0.0,
+                seg_length: 20.0,
+                pos: [10.0, 1.0, 32.0],
+                dir: [0.0, 0.0, -1.0], // oncoming toward camera
+                speed_mps: 8.0,
+                target_speed_mps: 8.0,
+                lane_offset_m: 0.0,
+                wheel_spin_rad: 0.0,
+                wheel_frames: Vec::new(),
+            });
+        }
+
+        let batch = build_session_world_fx(&session, &summary, 1.5);
+        let cones: Vec<_> = batch
+            .quads
+            .iter()
+            .filter(|q| q.kind == WorldFxKind::HeadlightCone)
+            .collect();
+        let decals: Vec<_> = batch
+            .quads
+            .iter()
+            .filter(|q| q.kind == WorldFxKind::Decal)
+            .collect();
+        let flares: Vec<_> = batch
+            .quads
+            .iter()
+            .filter(|q| q.kind == WorldFxKind::Lensflare)
+            .collect();
+        assert!(
+            cones.len() >= 2,
+            "expected player + traffic headlight cones, got {}",
+            cones.len()
+        );
+        assert!(
+            !decals.is_empty(),
+            "expected scorch decals under explosion & fire zones"
+        );
+        assert!(
+            flares.len() >= 4,
+            "expected player + oncoming traffic headlight lensflares, got {}",
+            flares.len()
+        );
+
+        // Daytime sun corona when looking toward -DEFAULT_SUN_DIR_PC.
+        session.game_inline_mut().set_night_mission(false);
+        session.gameplay_tick_state_mut().in_car = None;
+        let sun_look = GameplayTickSummary {
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw: 0.0,
+            camera_pos: [0.0, 2.0, 0.0],
+            camera_target: [3.5, 10.5, 3.5],
+        };
+        let day_batch = build_session_world_fx(&session, &sun_look, 2.0);
+        assert!(
+            day_batch
+                .quads
+                .iter()
+                .any(|q| q.kind == WorldFxKind::Lensflare),
+            "expected daytime sun corona lensflare when looking toward the sun"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
