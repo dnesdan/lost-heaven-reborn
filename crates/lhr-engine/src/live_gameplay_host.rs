@@ -3013,6 +3013,14 @@ fn capture_frame_with_hud(
         preview_seconds,
     )
     .map_err(|error| format!("World FX and dynamic lights setup failed: {error}"))?;
+    if let Some(plane_y) = snapshot.detected_water_plane_y {
+        renderer.set_planar_reflection(PlanarReflectionConfig {
+            enabled: true,
+            plane_y,
+            ripple_strength: 0.012,
+            scale_divisor: 2,
+        });
+    }
     gpu_sync.sync(
         renderer,
         snapshot.scene.meshes,
@@ -5357,6 +5365,14 @@ impl LiveGameplaySessionController {
             preview_seconds,
         )
         .map_err(|error| format!("World FX and dynamic lights update failed: {error}"))?;
+        if let Some(plane_y) = snapshot.detected_water_plane_y {
+            self.renderer.set_planar_reflection(PlanarReflectionConfig {
+                enabled: true,
+                plane_y,
+                ripple_strength: 0.012,
+                scale_divisor: 2,
+            });
+        }
         self.gpu_sync.sync(
             &mut self.renderer,
             snapshot.scene.meshes,

@@ -644,6 +644,7 @@ pub fn build_lab_environment_with_draw_distance(
         layered_fog_bottom_y,
         layered_fog_top_y,
         layered_fog_density,
+        water_uv_scroll: [0.0, 0.0],
     };
 
     (env, fog_from_scene, ambient_from_scene, weather_from_scene)
@@ -718,7 +719,7 @@ pub fn apply_session_visual_environment_with_draw_distance(
     preview_seconds: f32,
     draw_distance_multiplier: f32,
 ) -> Result<SessionVisualEnvironment, String> {
-    let derived = derive_session_visual_environment_with_draw_distance(
+    let mut derived = derive_session_visual_environment_with_draw_distance(
         session,
         mission_name,
         fallback_camera_pos_pc,
@@ -729,6 +730,21 @@ pub fn apply_session_visual_environment_with_draw_distance(
     } else {
         0.0
     };
+    if seconds > 0.0 {
+        derived.environment.water_uv_scroll = [
+            (seconds * 0.035).rem_euclid(1.0),
+            (seconds * 0.018).rem_euclid(1.0),
+        ];
+    }
+    let night = is_night_mission(mission_name);
+    renderer.set_shadow_map(lhr_render::ShadowMapConfig {
+        enabled: !night,
+        resolution: 1024,
+        half_extent: 65.0,
+        bias: 0.0018,
+        strength: 0.38,
+        focus_center: derived.eye,
+    });
     renderer.set_lab_environment(derived.environment, derived.eye, seconds)?;
     Ok(derived)
 }

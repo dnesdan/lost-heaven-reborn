@@ -73,6 +73,65 @@ impl Renderer {
                 .any(|&i| self.draws[i].reflection_parameters[3] > 0.001);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let shadow_map_for_main = if self.shadow_map.enabled && !frame.main.draws.is_empty() {
+            let sun_vp = self.sun_view_projection();
+            let shadow_view = self.shadow_map_view(self.shadow_map.resolution);
+            let shadow_cam_buf =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Sun shadow camera uniform"),
+                        contents: bytemuck::cast_slice(&sun_vp.to_cols_array()),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+            let shadow_cam_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Sun shadow camera bind group"),
+                layout: &self.shadow_camera_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: shadow_cam_buf.as_entire_binding(),
+                }],
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Sun directional shadow pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &shadow_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_bind_group(0, &shadow_cam_group, &[]);
+                for &index in &frame.main.draws {
+                    let draw = &self.draws[index];
+                    let casts_shadow = match draw.policy {
+                        RenderMaterial::Legacy | RenderMaterial::OriginalNull { .. } => true,
+                        RenderMaterial::Original(m) => {
+                            matches!(m.alpha, AlphaMode::Opaque | AlphaMode::ColorKey)
+                                && matches!(
+                                    m.queue,
+                                    MaterialQueue::Opaque | MaterialQueue::ColorKey
+                                )
+                        }
+                    };
+                    if !casts_shadow {
+                        continue;
+                    }
+                    pass.set_vertex_buffer(0, draw.vertex.slice(..));
+                    pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..draw.count, 0, 0..1);
+                }
+            }
+            Some((shadow_view, sun_vp))
+        } else {
+            None
+        };
         let planar_view_for_main = if run_planar_reflection {
             let divisor = self.planar_reflection.scale_divisor.max(1);
             let refl_w = (width / divisor).max(1);
@@ -174,6 +233,16 @@ impl Renderer {
                             resource: wgpu::BindingResource::Sampler(
                                 &self.planar_reflection_sampler,
                             ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.shadow_fallback_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                         },
                     ],
                 });
@@ -313,18 +382,29 @@ impl Renderer {
                 // Backdrop geometry retains source color and ignores host
                 // lighting, fog, debug views and model transforms.
                 let use_planar = number == 1 && planar_view_for_main.is_some();
+                let mut lab_data =
+                    self.lab_uniform(width, height, number != 0, false, None, use_planar);
+                let shadow_tex_view = if number == 1 {
+                    if let Some((ref shadow_view, sun_vp)) = shadow_map_for_main {
+                        lab_data.sun_view_proj = sun_vp.to_cols_array_2d();
+                        lab_data.shadow_params = [
+                            1.0,
+                            self.shadow_map.strength,
+                            self.shadow_map.bias,
+                            1.0 / self.shadow_map.resolution as f32,
+                        ];
+                        shadow_view
+                    } else {
+                        &self.shadow_fallback_view
+                    }
+                } else {
+                    &self.shadow_fallback_view
+                };
                 let environment =
                     self.device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("Canonical Scene host preview parameters"),
-                            contents: bytemuck::bytes_of(&self.lab_uniform(
-                                width,
-                                height,
-                                number != 0,
-                                false,
-                                None,
-                                use_planar,
-                            )),
+                            contents: bytemuck::bytes_of(&lab_data),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
                 let lights = if number == 0 {
@@ -362,6 +442,14 @@ impl Renderer {
                             resource: wgpu::BindingResource::Sampler(
                                 &self.planar_reflection_sampler,
                             ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(shadow_tex_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                         },
                     ],
                 })
@@ -1239,5 +1327,165 @@ mod tests {
         assert_eq!(renderer.anisotropy_clamp(), 1);
         let rgba_1x = renderer.readback_scene_frame(64, 64, &frame).unwrap();
         assert_eq!(rgba_1x.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan or Metal adapter; run with --ignored"]
+    fn directional_shadow_map_disabled_is_bit_identical_and_enabled_darkens_occluded_receiver() {
+        let instance = instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+
+        // Large bright receiver floor quad at y = 0.0, covering x,z in [-10, 10].
+        let floor = Mesh {
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0, 1.0, 1.0, 1.0],
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: [0.0, 0.0, 0.0],
+            }),
+            vertices: [
+                [-10.0, 0.0, 10.0],
+                [10.0, 0.0, 10.0],
+                [10.0, 0.0, -10.0],
+                [-10.0, 0.0, -10.0],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![220, 220, 220, 255],
+                repeat: [false; 2],
+            })),
+        };
+        // Caster quad at y = 3.0, centered at x = +3.0, z = 0.0 (x in [1.5, 4.5], z in [-1.5, 1.5]).
+        // With sun azimuth = 90 deg, elevation = 45 deg, sun_dir = (+0.707, +0.707, 0),
+        // so the shadow falls directly onto the floor at x in [-1.5, 1.5], z in [-1.5, 1.5].
+        let caster = Mesh {
+            material: RenderMaterial::Original(OriginalMaterial {
+                color: [1.0, 1.0, 1.0, 1.0],
+                alpha: AlphaMode::Opaque,
+                queue: MaterialQueue::Opaque,
+                has_texture: true,
+                color_key_reference: 0,
+                two_sided: true,
+                front_face: FrontFace::CounterClockwise,
+                visual_z_bias: false,
+                sort_center: [3.0, 3.0, 0.0],
+            }),
+            vertices: [
+                [1.5, 3.0, 1.5],
+                [4.5, 3.0, 1.5],
+                [4.5, 3.0, -1.5],
+                [1.5, 3.0, -1.5],
+            ]
+            .map(|position| Vertex {
+                position,
+                uv: [0.5, 0.5],
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(Arc::new(Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![200, 80, 80, 255],
+                repeat: [false; 2],
+            })),
+        };
+        let scene = Scene {
+            meshes: vec![floor, caster],
+        };
+        let mut renderer = pollster::block_on(Renderer::with_adapter(
+            &adapter,
+            &scene,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+        ))
+        .unwrap();
+
+        let eye = Vec3::new(0.0, 8.0, 8.0);
+        let target = Vec3::new(0.0, 0.0, 0.0);
+        let vp = Mat4::perspective_rh(50f32.to_radians(), 1.0, 0.1, 100.0)
+            * Mat4::look_at_rh(eye, target, Vec3::Y);
+        renderer
+            .set_lab_environment(
+                LabEnvironment {
+                    enabled: false,
+                    sun_azimuth_degrees: 90.0,
+                    sun_elevation_degrees: 45.0,
+                    ..Default::default()
+                },
+                eye.to_array(),
+                0.0,
+            )
+            .unwrap();
+        let frame = SceneRenderFrame {
+            initial_cull: None,
+            viewport: [0, 0, 64, 64],
+            backdrop: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+            main: SceneRenderPass {
+                view_projection: vp,
+                draws: vec![0, 1],
+            },
+            near: SceneRenderPass {
+                view_projection: Mat4::IDENTITY,
+                draws: vec![],
+            },
+        };
+
+        // 1) Disabled by default: explicit disabled config must be 100% bit-identical.
+        let baseline = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        renderer.set_shadow_map(ShadowMapConfig {
+            enabled: false,
+            resolution: 512,
+            half_extent: 15.0,
+            bias: 0.002,
+            strength: 0.55,
+            focus_center: [0.0, 0.0, 0.0],
+        });
+        let disabled = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        assert_eq!(baseline, disabled);
+
+        // 2) Enabled: center receiver pixel (32, 32) under caster shadow must be visibly darker,
+        //    while unoccluded floor on the left (12, 36) remains bright.
+        renderer.set_shadow_map(ShadowMapConfig {
+            enabled: true,
+            resolution: 512,
+            half_extent: 15.0,
+            bias: 0.002,
+            strength: 0.55,
+            focus_center: [0.0, 0.0, 0.0],
+        });
+        let shadowed = renderer.readback_scene_frame(64, 64, &frame).unwrap();
+        assert_ne!(baseline, shadowed);
+
+        let base_center = &baseline[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+        let shad_center = &shadowed[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+        let base_lit = &baseline[(36 * 64 + 12) * 4..(36 * 64 + 12) * 4 + 4];
+        let shad_lit = &shadowed[(36 * 64 + 12) * 4..(36 * 64 + 12) * 4 + 4];
+
+        assert_eq!(base_center, &[220, 220, 220, 255]);
+        assert!(
+            shad_center[0] < base_center[0].saturating_sub(60)
+                && shad_center[1] < base_center[1].saturating_sub(60)
+                && shad_center[2] < base_center[2].saturating_sub(60),
+            "expected occluded receiver pixel to be darkened: baseline={base_center:?}, shadowed={shad_center:?}"
+        );
+        assert_eq!(
+            shad_lit, base_lit,
+            "expected unoccluded floor pixel to stay bright: baseline={base_lit:?}, shadowed={shad_lit:?}"
+        );
     }
 }

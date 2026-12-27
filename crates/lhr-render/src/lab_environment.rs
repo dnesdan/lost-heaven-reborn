@@ -46,6 +46,7 @@ pub struct LabEnvironment {
     pub layered_fog_bottom_y: f32,
     pub layered_fog_top_y: f32,
     pub layered_fog_density: f32,
+    pub water_uv_scroll: [f32; 2],
 }
 impl Default for LabEnvironment {
     fn default() -> Self {
@@ -72,6 +73,7 @@ impl Default for LabEnvironment {
             layered_fog_bottom_y: -5.,
             layered_fog_top_y: 15.,
             layered_fog_density: 0.02,
+            water_uv_scroll: [0.0, 0.0],
         }
     }
 }
@@ -102,6 +104,7 @@ impl LabEnvironment {
             || !within(self.layered_fog_top_y, -100_000., 100_000.)
             || self.layered_fog_top_y <= self.layered_fog_bottom_y
             || !within(self.layered_fog_density, 0., 10.)
+            || self.water_uv_scroll.iter().any(|v| !v.is_finite())
         {
             return Err("Engine Lab environment is outside its supported range".into());
         }
@@ -124,6 +127,9 @@ pub(super) struct LabUniform {
     pub(super) planar_reflection: [f32; 4],
     layered_fog_color_density: [f32; 4],
     layered_fog_heights_enabled: [f32; 4],
+    pub(super) sun_view_proj: [[f32; 4]; 4],
+    pub(super) shadow_params: [f32; 4],
+    water_uv_scroll: [f32; 4],
 }
 
 impl Renderer {
@@ -247,6 +253,15 @@ impl Renderer {
                 e.layered_fog_top_y,
                 u8::from(active && e.enabled && e.layered_fog_enabled) as f32,
                 0.,
+            ],
+            sun_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            shadow_params: [0.0; 4],
+            water_uv_scroll: [
+                e.water_uv_scroll[0],
+                e.water_uv_scroll[1],
+                u8::from(active && (e.water_uv_scroll[0] != 0.0 || e.water_uv_scroll[1] != 0.0))
+                    as f32,
+                0.0,
             ],
         }
     }

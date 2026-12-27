@@ -25,6 +25,8 @@ pub struct CarInspectionScene {
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
     /// Per-draw Fresnel environment reflection `(strength, rgb_tint)` parallel to `scene.meshes`.
     pub reflections: Vec<(f32, [f32; 3])>,
+    /// Detected elevation (`Y` in PC/RH world space) of horizontal water surfaces in this snapshot.
+    pub detected_water_plane_y: Option<f32>,
     pub visited_frames: usize,
     pub visible_meshes: usize,
     pub omitted_material_effects: usize,
@@ -534,6 +536,7 @@ fn snapshot_arena_tree_inner(
             draw_frames: Vec::new(),
             lighting: Vec::new(),
             reflections: Vec::new(),
+            detected_water_plane_y: None,
             visited_frames: seen.len(),
             visible_meshes: 0,
             omitted_material_effects: 0,
@@ -547,6 +550,7 @@ fn snapshot_arena_tree_inner(
     let mut draw_frames = Vec::new();
     let mut lighting = Vec::new();
     let mut reflections = Vec::new();
+    let mut water_plane_ys = Vec::new();
     let mut atlas_textures = BTreeMap::<(usize, u64), Arc<Texture>>::new();
     let mut textures = InspectionImages::default();
     let mut omitted = 0usize;
@@ -1032,6 +1036,7 @@ fn snapshot_arena_tree_inner(
                 frame_is_water || tex_is_water
             };
             let reflection = if is_water_surface {
+                collect_horizontal_water_ys(&vertices, &indices, &mut water_plane_ys);
                 (0.72, [0.78, 0.88, 0.94])
             } else {
                 match material {
@@ -1173,6 +1178,7 @@ fn snapshot_arena_tree_inner(
         draw_frames,
         lighting,
         reflections,
+        detected_water_plane_y: median_water_plane_y(&mut water_plane_ys),
         visited_frames: seen.len(),
         visible_meshes: frames.len() + materialized_mirrors,
         omitted_material_effects: omitted,
@@ -1192,6 +1198,50 @@ fn is_water_name_bytes(raw: &[u8]) -> bool {
         || lower.contains("water")
         || lower.contains("reka")
         || lower.contains("river")
+}
+
+fn collect_horizontal_water_ys(vertices: &[Vertex], indices: &[u32], out_ys: &mut Vec<f32>) {
+    for tri in indices.as_chunks::<3>().0 {
+        let (Some(v0), Some(v1), Some(v2)) = (
+            vertices.get(tri[0] as usize),
+            vertices.get(tri[1] as usize),
+            vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let p0 = v0.position;
+        let p1 = v1.position;
+        let p2 = v2.position;
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let len_sq = nx * nx + ny * ny + nz * nz;
+        if !len_sq.is_finite() || len_sq <= 1e-10 {
+            continue;
+        }
+        if (ny.abs() / len_sq.sqrt()) > 0.85 {
+            let mean_y = (p0[1] + p1[1] + p2[1]) / 3.0;
+            if mean_y.is_finite() {
+                out_ys.push(mean_y);
+            }
+        }
+    }
+}
+
+fn median_water_plane_y(water_ys: &mut [f32]) -> Option<f32> {
+    if water_ys.is_empty() {
+        return None;
+    }
+    water_ys.sort_by(f32::total_cmp);
+    let mid = water_ys.len() / 2;
+    let y = if water_ys.len() % 2 == 1 {
+        water_ys[mid]
+    } else {
+        0.5 * (water_ys[mid - 1] + water_ys[mid])
+    };
+    y.is_finite().then_some(y)
 }
 
 fn sanitize_mirror_rgb(raw: [f32; 3]) -> [f32; 3] {
@@ -2266,6 +2316,109 @@ mod tests {
         );
 
         arena.close(model).unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn detected_water_plane_y_extracts_horizontal_water_elevation_and_none_without_water() {
+        use crate::model_loading::tests::frame;
+
+        let path = std::env::temp_dir().join(format!(
+            "lhr-water-plane-y-{}-{}",
+            std::process::id(),
+            crate::frame_lookup::incarnation()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let installation = lhr_assets::Installation::open(&path).unwrap();
+
+        let make_quad = |name: &str, y: f32| {
+            let mut visual = frame(1, None, [0.0, 0.0, 0.0]);
+            visual.name = name.into();
+            visual.name_bytes = name.as_bytes().to_vec();
+            visual.visual = Some(0);
+            visual.render_flags = 0;
+            visual.logic_flags = 0;
+            visual.lods.push(lhr_assets::Lod {
+                distance: 0.0,
+                uv_only: None,
+                vertices: [
+                    [-10.0, y, -10.0],
+                    [10.0, y, -10.0],
+                    [10.0, y, 10.0],
+                    [-10.0, y, 10.0],
+                ]
+                .map(|position| lhr_assets::Vertex {
+                    position,
+                    normal: [0.0, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                })
+                .to_vec(),
+                groups: vec![lhr_assets::FaceGroup {
+                    material: 0,
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                }],
+            });
+            visual
+        };
+        let plain_mat = lhr_assets::Material {
+            flags: 0,
+            ambient: [0.; 3],
+            diffuse: [1.; 3],
+            texture: String::new(),
+            emission: [0.; 3],
+            opacity: 1.0,
+            alpha_texture: None,
+            reflection: None,
+            environment_texture: None,
+            animation: None,
+        };
+
+        // 1. Horizontal water quad at y = 3.25 -> detected_water_plane_y == Some(3.25).
+        let mut arena = ModelArena::default();
+        let scene = arena.construct_scene_owner_prefix().unwrap();
+        let water_model = arena.create_model().unwrap();
+        arena.scene_add_frame(scene, water_model.root()).unwrap();
+        arena
+            .load_parsed_into_model(
+                water_model,
+                Arc::new(lhr_assets::Model {
+                    materials: vec![plain_mat.clone()],
+                    frames: vec![make_quad("reka_surface", 3.25)],
+                }),
+            )
+            .unwrap();
+        arena
+            .load_plain_visual_resources(water_model, &installation)
+            .unwrap();
+        let water_snapshot = snapshot_arena_tree(&mut arena, water_model.root()).unwrap();
+        let detected = water_snapshot
+            .detected_water_plane_y
+            .expect("expected horizontal water quad elevation");
+        assert!(
+            (detected - 3.25).abs() < 1e-5,
+            "expected detected_water_plane_y == 3.25, got {detected}"
+        );
+        arena.close(water_model).unwrap();
+
+        // 2. Non-water horizontal quad -> detected_water_plane_y == None.
+        let dry_model = arena.create_model().unwrap();
+        arena.scene_add_frame(scene, dry_model.root()).unwrap();
+        arena
+            .load_parsed_into_model(
+                dry_model,
+                Arc::new(lhr_assets::Model {
+                    materials: vec![plain_mat],
+                    frames: vec![make_quad("asphalt_road", 0.0)],
+                }),
+            )
+            .unwrap();
+        arena
+            .load_plain_visual_resources(dry_model, &installation)
+            .unwrap();
+        let dry_snapshot = snapshot_arena_tree(&mut arena, dry_model.root()).unwrap();
+        assert_eq!(dry_snapshot.detected_water_plane_y, None);
+        arena.close(dry_model).unwrap();
+
         std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -304,6 +304,14 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.planar_reflection_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
             ],
         });
         let mut encoder = self

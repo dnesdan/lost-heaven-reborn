@@ -13,6 +13,9 @@ struct LabEnvironment {
  planar_reflection: vec4<f32>,
  layered_fog_color_density: vec4<f32>,
  layered_fog_heights_enabled: vec4<f32>,
+ sun_view_proj: mat4x4<f32>,
+ shadow_params: vec4<f32>,
+ water_uv_scroll: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> lab: LabEnvironment;
 struct DynamicLight {
@@ -28,6 +31,8 @@ struct DynamicLightsUniform {
 @group(0) @binding(2) var<uniform> dynamic_lights: DynamicLightsUniform;
 @group(0) @binding(3) var planar_reflection_texture: texture_2d<f32>;
 @group(0) @binding(4) var planar_reflection_sampler: sampler;
+@group(0) @binding(5) var sun_shadow_texture: texture_depth_2d;
+@group(0) @binding(6) var sun_shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var color_texture: texture_2d<f32>;
 @group(1) @binding(1) var color_sampler: sampler;
 struct Output { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) uv2: vec2<f32>, @location(2) diffuse: vec4<f32>, @location(3) world: vec3<f32> };
@@ -39,6 +44,9 @@ fn basic_vertex(position: vec3<f32>, uv: vec2<f32>) -> Output {
  result.uv2 = vec2<f32>(0.0);
  result.diffuse = vec4<f32>(0.0);
  return result;
+}
+@vertex fn vs_shadow(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+ return camera.view_projection * vec4<f32>(position, 1.0);
 }
 @vertex fn vertex(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Output {
  return basic_vertex(position, uv);
@@ -127,11 +135,32 @@ fn apply_dynamic_lights(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>
  }
  return clamp(base_rgb + accum, vec3<f32>(0.0), vec3<f32>(1.0));
 }
+fn sample_sun_shadow(world_pos: vec3<f32>) -> f32 {
+ if lab.shadow_params.x < 0.5 { return 1.0; }
+ let clip = lab.sun_view_proj * vec4<f32>(world_pos, 1.0);
+ let ndc = clip.xyz / clip.w;
+ let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+ if uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+   return 1.0;
+ }
+ let half_t = lab.shadow_params.w * 0.5;
+ let depth = ndc.z - lab.shadow_params.z;
+ let s0 = textureSampleCompareLevel(sun_shadow_texture, sun_shadow_sampler, uv + vec2<f32>(-half_t, -half_t), depth);
+ let s1 = textureSampleCompareLevel(sun_shadow_texture, sun_shadow_sampler, uv + vec2<f32>( half_t, -half_t), depth);
+ let s2 = textureSampleCompareLevel(sun_shadow_texture, sun_shadow_sampler, uv + vec2<f32>(-half_t,  half_t), depth);
+ let s3 = textureSampleCompareLevel(sun_shadow_texture, sun_shadow_sampler, uv + vec2<f32>( half_t,  half_t), depth);
+ let pcf = (s0 + s1 + s2 + s3) * 0.25;
+ return mix(1.0 - lab.shadow_params.y, 1.0, pcf);
+}
 @fragment fn fragment_lab(input: Output) -> @location(0) vec4<f32> {
  if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
  let color = lab_color(input, textureSample(color_texture, color_sampler, input.uv), normal);
- return vec4<f32>(apply_dynamic_lights(input.world, normal, color.rgb), color.a);
+ var lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ if lab.shadow_params.x > 0.5 {
+   lit *= sample_sun_shadow(input.world);
+ }
+ return vec4<f32>(lit, color.a);
 }
 // Host inspection cutoff, not reconstructed original alpha-test behavior.
 @fragment fn fragment_inspection_cutout(input: Output) -> @location(0) vec4<f32> {
@@ -149,8 +178,12 @@ struct MaterialParameters { color: vec4<f32>, cutoff: vec4<f32>, reflection: vec
 @group(3) @binding(1) var lighting_sampler: sampler;
 // Original material decisions only; legacy inspection and menu shaders above
 // keep their separately selected presentation policy.
-fn original_color(input: Output) -> vec4<f32> {
- let base = textureSample(color_texture, color_sampler, input.uv);
+fn original_color(input: Output, normal: vec3<f32>) -> vec4<f32> {
+ var uv = input.uv;
+ if lab.water_uv_scroll.z > 0.5 && material.reflection.w > 0.5 && abs(normal.y) > 0.85 {
+   uv += lab.water_uv_scroll.xy;
+ }
+ let base = textureSample(color_texture, color_sampler, uv);
  var color = base * material.color;
  if material.cutoff.y == 1.0 {
    let illumination = clamp(textureSample(lighting_texture, lighting_sampler, input.uv2).rgb + input.diffuse.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -214,8 +247,11 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
 @fragment fn fragment_original(input: Output) -> @location(0) vec4<f32> {
  if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
- let color = lab_color(input, original_color(input), normal);
- let lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ let color = lab_color(input, original_color(input, normal), normal);
+ var lit = apply_dynamic_lights(input.world, normal, color.rgb);
+ if lab.shadow_params.x > 0.5 {
+   lit *= sample_sun_shadow(input.world);
+ }
  return vec4<f32>(apply_reflection(input.world, normal, lit, input.position.xy), color.a);
 }
 
@@ -224,8 +260,11 @@ fn apply_reflection(world: vec3<f32>, normal: vec3<f32>, base_rgb: vec3<f32>, fr
 @fragment fn fragment_original_srgb(input: Output) -> @location(0) vec4<f32> {
  if lab.planar_reflection.w > 0.5 && input.world.y < lab.planar_reflection.y { discard; }
  let normal = lab_normal(input);
- let lit = lab_color(input, original_color(input), normal);
- let dynamic_lit = apply_dynamic_lights(input.world, normal, lit.rgb);
+ let lit = lab_color(input, original_color(input, normal), normal);
+ var dynamic_lit = apply_dynamic_lights(input.world, normal, lit.rgb);
+ if lab.shadow_params.x > 0.5 {
+   dynamic_lit *= sample_sun_shadow(input.world);
+ }
  let color = vec4<f32>(apply_reflection(input.world, normal, dynamic_lit, input.position.xy), lit.a);
  let rgb = select(color.rgb / 12.92, pow((color.rgb + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), color.rgb > vec3<f32>(0.04045));
  return vec4<f32>(rgb, color.a);

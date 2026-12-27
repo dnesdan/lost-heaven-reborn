@@ -134,6 +134,7 @@ pub struct CanonicalSceneSnapshot {
     pub draw_frames: Vec<crate::frame_transform::FrameKey>,
     pub lighting: Vec<Option<lhr_render::MeshLighting>>,
     pub reflections: Vec<(f32, [f32; 3])>,
+    pub detected_water_plane_y: Option<f32>,
 }
 impl CanonicalSceneOwner {
     pub fn open(
@@ -737,6 +738,7 @@ pub fn snapshot_scene_with_draw_distance(
                 view,
                 camera,
             )?;
+        let detected_water_plane_y = world_snapshot.detected_water_plane_y;
         let (scene_meshes, draw_frames, lighting, reflections, backdrop_draws, world_offset) =
             if let Some(mut bg) = backdrop_snapshot {
                 let bg_count = bg.draw_frames.len();
@@ -785,6 +787,7 @@ pub fn snapshot_scene_with_draw_distance(
             draw_frames,
             lighting,
             reflections,
+            detected_water_plane_y,
         })
     })();
     if let Some((camera, near, far)) = scaled_camera_range {

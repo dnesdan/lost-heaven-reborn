@@ -188,6 +188,35 @@ struct MsaaColorTarget {
     sample_count: u32,
     view: wgpu::TextureView,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowMapConfig {
+    pub enabled: bool,
+    pub resolution: u32,
+    pub half_extent: f32,
+    pub bias: f32,
+    pub strength: f32,
+    pub focus_center: [f32; 3],
+}
+
+impl Default for ShadowMapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resolution: 1024,
+            half_extent: 65.0,
+            bias: 0.0018,
+            strength: 0.42,
+            focus_center: [0.0; 3],
+        }
+    }
+}
+
+struct ShadowMapTarget {
+    resolution: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 struct PlanarReflectionTarget {
     size: [u32; 2],
     sample_count: u32,
@@ -279,6 +308,12 @@ pub struct Renderer {
     planar_fallback_view: wgpu::TextureView,
     planar_reflection_sampler: wgpu::Sampler,
     planar_target: RefCell<Option<PlanarReflectionTarget>>,
+    shadow_map: ShadowMapConfig,
+    shadow_fallback_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_camera_layout: wgpu::BindGroupLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_target: RefCell<Option<ShadowMapTarget>>,
     world_fx: world_fx::WorldFxGpu,
     lab_weather_pipeline: wgpu::RenderPipeline,
     lab_environment: LabEnvironment,
@@ -364,6 +399,33 @@ impl Renderer {
         }
         config.scale_divisor = config.scale_divisor.clamp(1, 8);
         self.planar_reflection = config;
+    }
+
+    /// Configure opt-in directional sun shadow mapping.
+    /// Disabled by default so existing rendering remains 100% bit-identical.
+    pub fn set_shadow_map(&mut self, mut config: ShadowMapConfig) {
+        config.resolution = config.resolution.clamp(256, 2048);
+        if !config.half_extent.is_finite() || config.half_extent <= 0.0 {
+            config.half_extent = 65.0;
+        } else {
+            config.half_extent = config.half_extent.clamp(0.5, 10_000.0);
+        }
+        if !config.bias.is_finite() {
+            config.bias = 0.0018;
+        } else {
+            config.bias = config.bias.clamp(0.0, 0.1);
+        }
+        if !config.strength.is_finite() {
+            config.strength = 0.42;
+        } else {
+            config.strength = config.strength.clamp(0.0, 0.85);
+        }
+        for c in &mut config.focus_center {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
+        self.shadow_map = config;
     }
 
     /// Set scene MSAA sample count (`1` or `4`). Falls back to `1` if the adapter
@@ -541,6 +603,22 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let planar_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -581,6 +659,65 @@ impl Renderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        let shadow_fallback_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Sun shadow map fallback 1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_fallback_view = shadow_fallback_texture.create_view(&Default::default());
+        {
+            let mut init_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Initialize fallback shadow depth"),
+            });
+            let _pass = init_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Clear fallback shadow depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &shadow_fallback_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            drop(_pass);
+            queue.submit(Some(init_encoder.finish()));
+        }
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Sun shadow comparison sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let shadow_camera_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Sun shadow camera layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&Mat4::IDENTITY.to_cols_array()),
@@ -628,6 +765,14 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&shadow_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -667,6 +812,47 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Sun shadow pipeline layout"),
+                bind_group_layouts: &[&shadow_camera_layout],
+                push_constant_ranges: &[],
+            });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sun shadow depth pass"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 20,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
         });
         let (pipeline, backdrop_pipeline, inspection_cutout_pipeline) =
             build_scene_pipelines(&device, &shader, &camera_layout, &texture_layout, format, 1);
@@ -756,6 +942,14 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&planar_reflection_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&shadow_fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
             ],
         });
         let world_fx = world_fx::WorldFxGpu::new(&device, &shader, &camera_layout, format, 1);
@@ -823,6 +1017,12 @@ impl Renderer {
             planar_fallback_view,
             planar_reflection_sampler,
             planar_target: RefCell::new(None),
+            shadow_map: ShadowMapConfig::default(),
+            shadow_fallback_view,
+            shadow_sampler,
+            shadow_camera_layout,
+            shadow_pipeline,
+            shadow_target: RefCell::new(None),
             world_fx,
             lab_weather_pipeline,
             lab_environment: LabEnvironment::default(),
@@ -1098,6 +1298,68 @@ impl Renderer {
             view: view.clone(),
         });
         Some(view)
+    }
+    fn shadow_map_view(&self, resolution: u32) -> wgpu::TextureView {
+        let mut cached = self.shadow_target.borrow_mut();
+        if let Some(target) = cached
+            .as_ref()
+            .filter(|target| target.resolution == resolution)
+        {
+            return target.view.clone();
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Sun shadow map depth"),
+            size: wgpu::Extent3d {
+                width: resolution,
+                height: resolution,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        *cached = Some(ShadowMapTarget {
+            resolution,
+            _texture: texture,
+            view: view.clone(),
+        });
+        view
+    }
+    fn sun_view_projection(&self) -> Mat4 {
+        let e = self.lab_environment;
+        let azimuth = e.sun_azimuth_degrees.to_radians();
+        let elevation = e.sun_elevation_degrees.to_radians();
+        let mut sun_dir = Vec3::new(
+            elevation.cos() * azimuth.sin(),
+            elevation.sin(),
+            elevation.cos() * azimuth.cos(),
+        );
+        if !sun_dir.is_finite() || sun_dir.length_squared() < 1e-6 {
+            sun_dir = Vec3::new(0.4, 0.85, 0.35);
+        }
+        sun_dir = sun_dir.normalize();
+        let center = Vec3::from_array(self.shadow_map.focus_center);
+        let half_extent = self.shadow_map.half_extent;
+        let sun_eye = center + sun_dir * (half_extent * 2.0);
+        let up = if sun_dir.y.abs() > 0.98 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let view = Mat4::look_at_rh(sun_eye, center, up);
+        let proj = Mat4::orthographic_rh(
+            -half_extent,
+            half_extent,
+            -half_extent,
+            half_extent,
+            0.1,
+            half_extent * 4.0,
+        );
+        proj * view
     }
     fn planar_reflection_target(
         &self,

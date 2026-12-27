@@ -8,8 +8,10 @@
 #![forbid(unsafe_code)]
 
 use crate::actor_world::{ActorSource, ActorVtable};
+use crate::collision_query::{CollisionLineOutputs, CollisionLineRequest, CollisionTraversalState};
 use crate::frame_lookup::ModelFrameLookup;
 use crate::frame_transform::{frm_wmat_valid, FrameKey, FrameKind};
+use crate::game_collision::{GameCollision, NoDynamicCollisionResolver};
 use crate::grenade_explosions::ThrowableKind;
 use crate::mission_load_session::{GameTickReport, MissionLoadSession};
 use crate::model_loading::ModelKey;
@@ -87,6 +89,67 @@ fn sanitize_vec3(v: [f32; 3]) -> [f32; 3] {
         sanitize_finite(v[1]).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD),
         sanitize_finite(v[2]).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD),
     ]
+}
+
+fn flush_collision_coord(value: f32) -> f32 {
+    if value.is_normal() {
+        value.clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD)
+    } else {
+        0.0
+    }
+}
+
+/// Static line-of-sight occlusion check for `I3D_lensflare` billboards via
+/// `GameCollision::test_line_v` (`selector = -1`, static level geometry only).
+///
+/// Both `cam_eye_pc` and `target_pc` are in PC left-handed world coordinates
+/// (`+Z` forward). Returns `true` when no static collision level is loaded
+/// (so synthetic tests without KLZ geometry never hide flares) or when no
+/// static surface intersects the segment before `max_fraction`.
+pub fn lensflare_has_line_of_sight(
+    collision: &GameCollision,
+    cam_eye_pc: [f32; 3],
+    target_pc: [f32; 3],
+    max_fraction: f32,
+) -> bool {
+    if collision.level().is_none() {
+        return true;
+    }
+    if !is_finite_vec3(cam_eye_pc) || !is_finite_vec3(target_pc) {
+        return true;
+    }
+    let origin = [
+        flush_collision_coord(cam_eye_pc[0]),
+        flush_collision_coord(cam_eye_pc[1]),
+        flush_collision_coord(cam_eye_pc[2]),
+    ];
+    let delta = [
+        flush_collision_coord(target_pc[0] - origin[0]),
+        flush_collision_coord(target_pc[1] - origin[1]),
+        flush_collision_coord(target_pc[2] - origin[2]),
+    ];
+    let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+    if !len_sq.is_finite() || len_sq < 1e-8 {
+        return true;
+    }
+    let cutoff = if max_fraction.is_finite() {
+        max_fraction.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let request = CollisionLineRequest {
+        origin,
+        delta,
+        selector: -1,
+        reject_mask: 0,
+    };
+    let mut outputs = CollisionLineOutputs::default();
+    let mut traversal = CollisionTraversalState::default();
+    let mut resolver = NoDynamicCollisionResolver;
+    !matches!(
+        collision.test_line_v(&request, &mut outputs, &mut traversal, &mut resolver),
+        Ok(Some(hit)) if hit.fraction.is_finite() && hit.fraction >= 0.0 && hit.fraction < cutoff
+    )
 }
 
 fn is_finite_vec3(v: [f32; 3]) -> bool {
@@ -1623,6 +1686,8 @@ pub fn build_session_world_fx(
     }
 
     // 11. Projective ground headlight cones (`WorldFxKind::HeadlightCone`) & headlight lensflares.
+    let collision = session.collision();
+    let cam_eye_pc = reflect_z(cam.eye);
     if session.headlights_active() {
         let car_pos = sanitize_vec3(summary.player_pos);
         let (fwd_pc, right_pc) = horizontal_basis_pc(summary.player_yaw);
@@ -1650,6 +1715,9 @@ pub fn build_session_world_fx(
                 car_pos[1] + 0.78,
                 car_pos[2] + fwd_pc[2] * 2.15 + right_pc[2] * (0.65 * side_sign),
             ];
+            if !lensflare_has_line_of_sight(collision, cam_eye_pc, lamp_pc, 0.96) {
+                continue;
+            }
             let lamp_rh = reflect_z(lamp_pc);
             let to_cam = Vec3::from_array(cam.eye) - Vec3::from_array(lamp_rh);
             let fwd_rh = Vec3::from_array(reflect_z(fwd_pc));
@@ -1736,7 +1804,9 @@ pub fn build_session_world_fx(
                     .try_normalize()
                     .map(|dir| dir.dot(fwd_rh))
                     .unwrap_or(0.0);
-                if facing > 0.15 {
+                if facing > 0.15
+                    && lensflare_has_line_of_sight(collision, cam_eye_pc, lamp_pc, 0.96)
+                {
                     batch.push_billboard(
                         lamp_rh,
                         cam.right,
@@ -1784,6 +1854,9 @@ pub fn build_session_world_fx(
                 if to_flare.dot(cam_fwd_v) <= 0.1 {
                     continue;
                 }
+                if !lensflare_has_line_of_sight(collision, cam_eye_pc, pos_pc, 0.96) {
+                    continue;
+                }
                 let fade = shadow_distance_fade(d_sq, 180.0);
                 batch.push_billboard(
                     pos_rh,
@@ -1804,19 +1877,23 @@ pub fn build_session_world_fx(
         if let Some(to_sun_rh) = Vec3::from_array(reflect_z(to_sun_pc)).try_normalize() {
             let sun_dot = Vec3::from_array(cam.fwd).dot(to_sun_rh);
             if sun_dot > 0.65 {
-                let strength = ((sun_dot - 0.65) / 0.35).clamp(0.0, 1.0);
-                let sun_pos_rh = (Vec3::from_array(cam.eye) + to_sun_rh * 90.0).to_array();
-                batch.push_billboard(
-                    sun_pos_rh,
-                    cam.right,
-                    cam.up,
-                    9.5,
-                    9.5,
-                    [1.0, 0.94, 0.78, (strength * 0.55).clamp(0.0, 0.60)],
-                    WorldFxKind::Lensflare,
-                    WorldFxBlend::Additive,
-                    safe_time * 0.12,
-                );
+                let to_sun_dir_pc = reflect_z(to_sun_rh.to_array());
+                let sun_target_pc = add_scaled(cam_eye_pc, to_sun_dir_pc, 180.0);
+                if lensflare_has_line_of_sight(collision, cam_eye_pc, sun_target_pc, 1.0) {
+                    let strength = ((sun_dot - 0.65) / 0.35).clamp(0.0, 1.0);
+                    let sun_pos_rh = (Vec3::from_array(cam.eye) + to_sun_rh * 90.0).to_array();
+                    batch.push_billboard(
+                        sun_pos_rh,
+                        cam.right,
+                        cam.up,
+                        9.5,
+                        9.5,
+                        [1.0, 0.94, 0.78, (strength * 0.55).clamp(0.0, 0.60)],
+                        WorldFxKind::Lensflare,
+                        WorldFxBlend::Additive,
+                        safe_time * 0.12,
+                    );
+                }
             }
         }
     }
@@ -2443,5 +2520,192 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lensflare_los_occludes_behind_static_wall_and_passes_unobstructed() {
+        use crate::game_collision::{
+            CollisionLevelScene, LoadCollisionOutcome, LodVertexBuffer, KLZ_LEVEL_VERTICES,
+            KLZ_MAGIC,
+        };
+        use lhr_assets::klz::PrimitiveKind;
+        use std::convert::Infallible;
+
+        struct StaticKlzScene {
+            bytes: Vec<u8>,
+        }
+        impl CollisionLevelScene for StaticKlzScene {
+            type Error = Infallible;
+            fn read_source(&mut self, _name: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+                Ok(Some(self.bytes.clone()))
+            }
+            fn find_frame_fast(&mut self, _name: &[u8]) -> Result<Option<FrameKey>, Self::Error> {
+                Ok(None)
+            }
+            fn frame_type(&mut self, _frame: FrameKey) -> Result<u32, Self::Error> {
+                Ok(0)
+            }
+            fn set_visual_space_world(&mut self, _frame: FrameKey) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn lock_lod0_vertices(
+                &mut self,
+                _frame: FrameKey,
+            ) -> Result<Option<LodVertexBuffer>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        // Empty collision without a loaded tree always permits lensflares.
+        let empty = GameCollision::default();
+        assert!(lensflare_has_line_of_sight(
+            &empty,
+            [0.0, 2.0, 0.0],
+            [0.0, 2.0, 20.0],
+            0.96,
+        ));
+
+        // Build a synthetic static wall at z = 10.0 spanning x in [-5, 5], y in [0, 8].
+        let raw_tris = [
+            (
+                [[-5.0_f32, 0.0, 10.0], [5.0, 0.0, 10.0], [5.0, 8.0, 10.0]],
+                [0.0_f32, 0.0, -1.0],
+            ),
+            (
+                [[-5.0_f32, 0.0, 10.0], [5.0, 8.0, 10.0], [-5.0, 8.0, 10.0]],
+                [0.0_f32, 0.0, -1.0],
+            ),
+        ];
+        let mut tris: Vec<([[f32; 3]; 3], [f32; 3])> = raw_tris
+            .into_iter()
+            .map(|(mut verts, normal)| {
+                verts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                (verts, normal)
+            })
+            .collect();
+        tris.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |buf: &mut Vec<u8>, v: f32| buf.extend_from_slice(&v.to_le_bytes());
+
+        let face_count = tris.len() as u32;
+        let vertex_count = face_count * 3;
+        let mut data = Vec::new();
+        push_f32(&mut data, -50.0); // min_x
+        push_f32(&mut data, -50.0); // min_z
+        push_f32(&mut data, 50.0); // max_x
+        push_f32(&mut data, 50.0); // max_z
+        push_f32(&mut data, 100.0); // cell_size_x
+        push_f32(&mut data, 100.0); // cell_size_z
+        push_u32(&mut data, 1); // width
+        push_u32(&mut data, 1); // height
+        push_f32(&mut data, 100.0); // dyn_cell_size
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, face_count);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, vertex_count);
+        push_u32(&mut data, 0);
+        assert_eq!(data.len(), 0x68);
+
+        data.resize(data.len() + 20, 0);
+        for (idx, (verts, outward_n)) in tris.iter().enumerate() {
+            let v_base = (idx * 3) as u32;
+            let stored_n = [-outward_n[0], -outward_n[1], -outward_n[2]];
+            let p0 = verts[0];
+            let d = -(stored_n[0] * p0[0] + stored_n[1] * p0[1] + stored_n[2] * p0[2]);
+            push_u32(&mut data, 0);
+            push_u32(&mut data, (u32::from(KLZ_LEVEL_VERTICES) << 16) | v_base);
+            push_u32(&mut data, v_base + 1);
+            push_u32(&mut data, v_base + 2);
+            push_f32(&mut data, stored_n[0]);
+            push_f32(&mut data, stored_n[1]);
+            push_f32(&mut data, stored_n[2]);
+            push_f32(&mut data, d);
+        }
+        for (verts, _) in &tris {
+            for v in verts {
+                push_f32(&mut data, v[0]);
+                push_f32(&mut data, v[1]);
+                push_f32(&mut data, v[2]);
+            }
+        }
+        push_u32(&mut data, 0); // sentinel
+        push_u32(&mut data, face_count);
+        push_u32(&mut data, 0);
+        push_u32(&mut data, 0);
+        push_f32(&mut data, 20.0); // max_y
+        for idx in 0..tris.len() {
+            let offset = (idx * 32) as u32;
+            push_u32(
+                &mut data,
+                (u32::from(PrimitiveKind::Triangle.tag()) << 24) | offset,
+            );
+        }
+        let pad = face_count as usize + (((4 - (face_count & 3)) & 3) as usize);
+        data.resize(data.len() + pad, 0);
+
+        let mut file = Vec::new();
+        push_u32(&mut file, KLZ_MAGIC);
+        push_u32(&mut file, 5);
+        push_u32(&mut file, 0x18);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        push_u32(&mut file, 0);
+        file.extend_from_slice(&data);
+
+        let mut collision = GameCollision::default();
+        let mut scene = StaticKlzScene { bytes: file };
+        assert_eq!(
+            collision.load_collision("wall.klz", false, &mut scene),
+            Ok(LoadCollisionOutcome::Installed)
+        );
+
+        let cam_eye = [0.0, 2.0, 0.0];
+        // Unobstructed lamp in front of the wall (z = 5) and open sky above the wall (at z = 10, y = 11.5 > 8).
+        assert!(lensflare_has_line_of_sight(
+            &collision,
+            cam_eye,
+            [0.0, 2.0, 5.0],
+            0.96,
+        ));
+        assert!(lensflare_has_line_of_sight(
+            &collision,
+            cam_eye,
+            [0.0, 40.0, 40.0],
+            1.0,
+        ));
+        // Wall at z = 10 sits directly between camera (z = 0) and lamp behind wall (z = 20).
+        assert!(!lensflare_has_line_of_sight(
+            &collision,
+            cam_eye,
+            [0.0, 2.0, 20.0],
+            0.96,
+        ));
+        // Sun ray passing through the wall at z = 10 is occluded (max_fraction = 1.0).
+        assert!(!lensflare_has_line_of_sight(
+            &collision,
+            cam_eye,
+            [0.0, 4.0, 180.0],
+            1.0,
+        ));
+        // Lamp mounted flush on the wall housing (wall at 10.0 / 10.1 = 0.990 >= 0.96) does not self-occlude.
+        assert!(lensflare_has_line_of_sight(
+            &collision,
+            cam_eye,
+            [0.0, 2.0, 10.1],
+            0.96,
+        ));
     }
 }
